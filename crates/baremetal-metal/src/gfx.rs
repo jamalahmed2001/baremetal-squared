@@ -1521,29 +1521,94 @@ pub(crate) struct StaticSamplers {
     _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
-impl StaticSamplers {
-    /// Passes `root` with the table's address at its offset to `f`, using a stack buffer when
-    /// `<= 512` bytes so common dispatches and draws never allocate.
-    fn with_args<R>(t: Option<&Self>, root: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
-        let Some(t) = t else { return f(root) };
-        let need = root.len().max(t.offset + 8);
-        let addr = t.gpu_address.to_le_bytes();
-        if need <= 512 {
-            let mut buf = [0u8; 512];
-            buf[..root.len()].copy_from_slice(root);
-            buf[t.offset..t.offset + 8].copy_from_slice(&addr);
-            return f(&buf[..need]);
-        }
+/// Common root / static-sampler arg length: stay on a `[u8; 256]` stack when it fits.
+const ROOT_ARGS_STACK: usize = 256;
+
+fn with_patched_root_args<R>(
+    root: &[u8],
+    offset: usize,
+    gpu_address: u64,
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    let need = root.len().max(offset + 8);
+    let addr = gpu_address.to_le_bytes();
+    if need <= ROOT_ARGS_STACK {
+        let mut buf = [0u8; ROOT_ARGS_STACK];
+        buf[..root.len()].copy_from_slice(root);
+        buf[offset..offset + 8].copy_from_slice(&addr);
+        f(&buf[..need])
+    } else {
         let mut v = root.to_vec();
-        if v.len() < t.offset + 8 {
-            v.resize(t.offset + 8, 0);
+        if v.len() < offset + 8 {
+            v.resize(offset + 8, 0);
         }
-        v[t.offset..t.offset + 8].copy_from_slice(&addr);
+        v[offset..offset + 8].copy_from_slice(&addr);
         f(&v)
+    }
+}
+
+fn with_root_mut_scratch<R>(src: &[u8], min_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let need = src.len().max(min_len);
+    if need <= ROOT_ARGS_STACK {
+        let mut buf = [0u8; ROOT_ARGS_STACK];
+        buf[..src.len()].copy_from_slice(src);
+        f(&mut buf[..need])
+    } else {
+        let mut v = src.to_vec();
+        if v.len() < need {
+            v.resize(need, 0);
+        }
+        f(&mut v)
+    }
+}
+
+impl StaticSamplers {
+    /// `root` with the cached table GPU address at `offset`; stack when `<= 256` bytes.
+    fn with_args<R>(t: Option<&Self>, root: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+        match t {
+            None => f(root),
+            Some(t) => with_patched_root_args(root, t.offset, t.gpu_address, f),
+        }
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
         t.map(|t| ProtocolObject::from_ref(&*t.table))
+    }
+}
+
+#[cfg(test)]
+mod static_samplers_with_args_tests {
+    use super::{with_patched_root_args, StaticSamplers, ROOT_ARGS_STACK};
+
+    #[test]
+    fn with_args_stack_and_vec_paths_write_cached_gpu_address_le() {
+        let addr = 0x1122_3344_5566_7788u64;
+        let le = addr.to_le_bytes();
+
+        with_patched_root_args(&[1, 2], 4, addr, |patched| {
+            assert_eq!(
+                patched,
+                &[1, 2, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+            );
+        });
+        StaticSamplers::with_args(None, &[9, 8, 7], |root| {
+            assert_eq!(root, &[9, 8, 7], "None leaves root untouched");
+        });
+
+        let mut big = vec![0xABu8; ROOT_ARGS_STACK + 1];
+        big[0] = 1;
+        with_patched_root_args(&big, 0, addr, |patched| {
+            assert_eq!(patched.len(), ROOT_ARGS_STACK + 1);
+            assert_eq!(&patched[..8], &le);
+            assert_eq!(patched[8], 0xAB);
+        });
+
+        let full = [0xCDu8; ROOT_ARGS_STACK];
+        with_patched_root_args(&full, ROOT_ARGS_STACK - 8, addr, |patched| {
+            assert_eq!(patched.len(), ROOT_ARGS_STACK);
+            assert_eq!(&patched[ROOT_ARGS_STACK - 8..], &le);
+            assert_eq!(patched[0], 0xCD);
+        });
     }
 }
 
@@ -2647,7 +2712,7 @@ impl Metal {
     fn patch_hw_rt_ir_header(
         &self,
         resource_heap: Option<&Heap>,
-        root_scratch: &mut Vec<u8>,
+        root_scratch: &mut [u8],
         tlas_root_offset: u32,
         header_va: u64,
     ) -> Option<u32> {
@@ -2666,7 +2731,7 @@ impl Metal {
         }
         let offset = tlas_root_offset as usize;
         if root_scratch.len() < offset + 4 {
-            root_scratch.resize(offset + 4, 0);
+            return None;
         }
         let index = slot as u32;
         root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
@@ -2677,7 +2742,7 @@ impl Metal {
     fn patch_hw_rt_vrt1_headers(
         &self,
         resource_heap: Option<&Heap>,
-        root_scratch: &mut Vec<u8>,
+        root_scratch: &mut [u8],
         tlas_root_offset: u32,
         ring_idx: usize,
         header_vas: &[u64; crate::bvh_metal::VRT1_HEADER_COUNT],
@@ -2702,7 +2767,7 @@ impl Metal {
         }
         let offset = tlas_root_offset as usize;
         if root_scratch.len() < offset + 4 {
-            root_scratch.resize(offset + 4, 0);
+            return None;
         }
         let index = base_slot as u32;
         root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
@@ -2750,7 +2815,7 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         resource_heap: Option<&Heap>,
-        root_scratch: &mut Vec<u8>,
+        root_scratch: &mut [u8],
         tlas_root_offset: u32,
         held: &mut Held,
     ) {
@@ -7851,47 +7916,46 @@ fn bind_root_compute_into(
     if let (Some(offset), Some(metal)) = (hw_rt, metal) {
         // HW-RT always rebuilds bytes so the IR AS heap index lands before setBytes.
         StaticSamplers::with_args(statics, &root.0, |root| {
-            let mut scratch = root.to_vec();
-            metal.use_hw_rt_tlas_compute(e, heaps.resource, &mut scratch, offset, held);
-            if !scratch.is_empty() {
-                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-                unsafe {
-                    e.setBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    )
-                };
-            }
+            with_root_mut_scratch(root, offset as usize + 4, |scratch| {
+                metal.use_hw_rt_tlas_compute(e, heaps.resource, scratch, offset, held);
+                if !scratch.is_empty() {
+                    // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                    unsafe {
+                        e.setBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        )
+                    };
+                }
+            });
         });
     } else if let (Some(offset), Some((headers, ring_idx))) = (hw_rt, rt_vrt1) {
         // Parallel worker path: coordinator already populated reserved heap slots & CB residency.
         StaticSamplers::with_args(statics, &root.0, |root| {
-            let mut scratch = root.to_vec();
-            if let Some(heap) = heaps.resource {
-                let base_slot = heap.count()
-                    + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
-                        * crate::bvh_metal::VRT1_HEADER_COUNT;
-                let off = offset as usize;
-                if scratch.len() < off + 4 {
-                    scratch.resize(off + 4, 0);
+            with_root_mut_scratch(root, offset as usize + 4, |scratch| {
+                if let Some(heap) = heaps.resource {
+                    let base_slot = heap.count()
+                        + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                            * crate::bvh_metal::VRT1_HEADER_COUNT;
+                    let off = offset as usize;
+                    scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
                 }
-                scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
-            }
-            let h_res = ProtocolObject::from_ref(headers);
-            if held.use_changed(h_res, MTLResourceUsage::Read.0, 0) {
-                e.useResource_usage(h_res, MTLResourceUsage::Read);
-            }
-            if !scratch.is_empty() {
-                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-                unsafe {
-                    e.setBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    )
-                };
-            }
+                let h_res = ProtocolObject::from_ref(headers);
+                if held.use_changed(h_res, MTLResourceUsage::Read.0, 0) {
+                    e.useResource_usage(h_res, MTLResourceUsage::Read);
+                }
+                if !scratch.is_empty() {
+                    // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                    unsafe {
+                        e.setBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        )
+                    };
+                }
+            });
         });
     } else {
         StaticSamplers::with_args(statics, &root.0, |root| {
@@ -8027,24 +8091,26 @@ fn bind_root_render_into(
         && let Some(metal) = metal
     {
         let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
+        let patch_min = offset as usize + 4;
         if metal.residency_sets
             && let Some((headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind_headers_only()
         {
-            let mut scratch = fragment.0.clone();
-            if metal
-                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, ring_idx, &header_vas)
-                .is_some()
-                && !scratch.is_empty()
-            {
-                // SAFETY: setBytes copies before returning.
-                unsafe {
-                    e.setFragmentBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    );
+            with_root_mut_scratch(&fragment.0, patch_min, |scratch| {
+                if metal
+                    .patch_hw_rt_vrt1_headers(heaps.resource, scratch, offset, ring_idx, &header_vas)
+                    .is_some()
+                    && !scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
                 }
-            }
+            });
             // `rt_residency_set` on the CB already covers headers, TLASes, and all BLAS children;
             // keep `headers` read-used once for safety in case `encode_hw_rt_build_wait` wasn't called.
             let r = ProtocolObject::from_ref(&*headers);
@@ -8053,21 +8119,22 @@ fn bind_root_render_into(
             }
         } else if let Some((tlases, children, headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind()
         {
-            let mut scratch = fragment.0.clone();
-            if metal
-                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, ring_idx, &header_vas)
-                .is_some()
-                && !scratch.is_empty()
-            {
-                // SAFETY: setBytes copies before returning.
-                unsafe {
-                    e.setFragmentBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    );
+            with_root_mut_scratch(&fragment.0, patch_min, |scratch| {
+                if metal
+                    .patch_hw_rt_vrt1_headers(heaps.resource, scratch, offset, ring_idx, &header_vas)
+                    .is_some()
+                    && !scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
                 }
-            }
+            });
             let r = ProtocolObject::from_ref(&*headers);
             if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
                 e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
@@ -8085,21 +8152,22 @@ fn bind_root_render_into(
                 }
             }
         } else if let Some((tlas, children, header, header_va)) = metal.hw_rt_tlas_bind() {
-            let mut scratch = fragment.0.clone();
-            if metal
-                .patch_hw_rt_ir_header(heaps.resource, &mut scratch, offset, header_va)
-                .is_some()
-                && !scratch.is_empty()
-            {
-                // SAFETY: setBytes copies before returning.
-                unsafe {
-                    e.setFragmentBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    );
+            with_root_mut_scratch(&fragment.0, patch_min, |scratch| {
+                if metal
+                    .patch_hw_rt_ir_header(heaps.resource, scratch, offset, header_va)
+                    .is_some()
+                    && !scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
                 }
-            }
+            });
             let r = ProtocolObject::from_ref(&*header);
             if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
                 e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);

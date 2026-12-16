@@ -455,6 +455,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
+    /// Root::View MRU: `(gen, spans_replaced, base, run_len, buf, base_ptr)` — range hit, no PoolTable lock.
+    root_view_mru: RefCell<[Option<(u64, u64, u64, u64, Rc<B::Buffer>, *const u8)>; 4]>,
+    root_view_mru_cursor: Cell<u8>,
     release_generation: Cell<u64>,
     /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and the pair slots are as they were.
     args_memo: RefCell<ArgsMemo<B>>,
@@ -1538,6 +1541,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
+            root_view_mru: RefCell::new([None, None, None, None]),
+            root_view_mru_cursor: Cell::new(0),
             release_generation: Cell::new(u64::MAX),
             args_memo: RefCell::new(ArgsMemo { memory: u64::MAX, pairs: 0, bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
@@ -2464,6 +2469,47 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok((buf, ptr))
     }
 
+    /// `Root::View` resolve via 4-entry MRU `(gen, spans_replaced, base, run_len, buf, base_ptr)`.
+    #[inline]
+    fn resolve_root_view(&self, addr: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
+        const LEN: u64 = 1;
+        let mem_gen = self.memory.generation();
+        let replaced = self.spans_replaced.get();
+        {
+            let mru = self.root_view_mru.borrow();
+            for e in mru.iter() {
+                if let Some((g, sr, base, run_len, buf, base_ptr)) = e
+                    && *g == mem_gen
+                    && *sr == replaced
+                    && addr >= *base
+                    && addr
+                        .checked_add(LEN)
+                        .is_some_and(|end| end <= base.saturating_add(*run_len))
+                {
+                    let ptr =
+                        (*base_ptr as usize).wrapping_add((addr - *base) as usize) as *const u8;
+                    return Ok((buf.clone(), ptr));
+                }
+            }
+        }
+        let (buf, ptr) = self.resolve(addr, LEN)?;
+        let mem_gen = self.memory.generation();
+        let replaced = self.spans_replaced.get();
+        if let Some(m) = self.memory.mapping_at(addr) {
+            let run_end = m.at.saturating_add(m.len);
+            if addr.checked_add(LEN).is_some_and(|end| end <= run_end) {
+                let offset_in_run = (addr - m.at) as usize;
+                let ptr_base = (ptr as usize).wrapping_sub(offset_in_run) as *const u8;
+                let mut mru = self.root_view_mru.borrow_mut();
+                let i = (self.root_view_mru_cursor.get() as usize) & 3;
+                mru[i] = Some((mem_gen, replaced, m.at, m.len, buf.clone(), ptr_base));
+                self.root_view_mru_cursor
+                    .set(self.root_view_mru_cursor.get().wrapping_add(1));
+            }
+        }
+        Ok((buf, ptr))
+    }
+
     /// Parallel-prep fill deps went stale (memory / resources / span *replacement*).
     /// `fill_deps.spans` holds [`Self::spans_replaced`] (not `spans_made`).
     #[inline]
@@ -2551,6 +2597,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
         self.purge_memory_cache(generation);
         self.span_mru.borrow_mut().clear();
+        *self.root_view_mru.borrow_mut() = [None, None, None, None];
         let mut kept = Vec::new();
         // A wrap over pages of a released pool no longer matches the mappings there: later
         // mirrors make new ones, while removed wraps stay in `held_pools` until GPU work finishes.
@@ -6961,26 +7008,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let (buf, gpu) = if let Some(hit) = memo.as_ref().and_then(|m| m.bufs.get(a)) {
                         hit.clone()
                     } else {
-                        crate::native::freed::check(*a, 1, "resolve");
-                        if let Some((pool, ptr)) = self.memory.resolve(*a, 1) {
-                            let buf = self.pool_buf_at(pool.id, pool.base, pool.len, ptr, addr::PAGE)?;
-                            let made = (buf.clone(), self.backend.gpu_address(&buf, ptr));
-                            if let Some(m) = memo.as_mut() {
-                                if m.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
-                                    m.bufs.clear();
-                                }
-                                m.bufs.insert(*a, made.clone());
+                        // Drop memo before resolve: forget_released may clear args_memo.
+                        drop(memo.take());
+                        let (buf, ptr) = self.resolve_root_view(*a)?;
+                        let made = (buf.clone(), self.backend.gpu_address(&buf, ptr));
+                        let mut m = self.args_memo.borrow_mut();
+                        m.revalidate(
+                            &self.memory,
+                            self.memory.generation(),
+                            self.contract.borrow().pairs.epoch,
+                        );
+                        // Only a pool mapping is kept in the memo (host/span can change without it).
+                        if self.memory.mapping_at(*a).is_some() {
+                            if m.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
+                                m.bufs.clear();
                             }
-                            made
-                        } else {
-                            drop(memo.take());
-                            let (buf, ptr) = self.resolve(*a, 1)?;
-                            let at = self.backend.gpu_address(&buf, ptr);
-                            let mut m = self.args_memo.borrow_mut();
-                            m.revalidate(&self.memory, self.memory.generation(), self.contract.borrow().pairs.epoch);
-                            memo = Some(m);
-                            (buf, at)
+                            m.bufs.insert(*a, made.clone());
                         }
+                        memo = Some(m);
+                        made
                     };
                     bufs.push(buf);
                     if kind == super::list::View::Cbv {
@@ -7045,7 +7091,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn root_buffer(&self, a: u64) -> Result<(Rc<B::Buffer>, u64), PrepError> {
         let gpu = |buf: &Rc<B::Buffer>, ptr| self.backend.gpu_address(buf, ptr);
         if !self.args_memo_on {
-            let (buf, ptr) = self.resolve(a, 1)?;
+            let (buf, ptr) = self.resolve_root_view(a)?;
             let at = gpu(&buf, ptr);
             return Ok((buf, at));
         }
@@ -7055,20 +7101,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(hit) = memo.bufs.get(&a) {
             return Ok(hit.clone());
         }
-        crate::native::freed::check(a, 1, "resolve");
-        // Only a pool mapping is kept: a host-memory buffer or a span can change without the pool table.
-        let Some((pool, ptr)) = self.memory.resolve(a, 1) else {
-            drop(memo);
-            let (buf, ptr) = self.resolve(a, 1)?;
-            let at = gpu(&buf, ptr);
-            return Ok((buf, at));
-        };
-        let buf = self.pool_buf_at(pool.id, pool.base, pool.len, ptr, addr::PAGE)?;
+        drop(memo);
+        let (buf, ptr) = self.resolve_root_view(a)?;
         let made = (buf.clone(), gpu(&buf, ptr));
-        if memo.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
-            memo.bufs.clear();
+        // Only a pool mapping is kept: a host-memory buffer or a span can change without the pool table.
+        if self.memory.mapping_at(a).is_some() {
+            let mut memo = self.args_memo.borrow_mut();
+            memo.revalidate(
+                &self.memory,
+                self.memory.generation(),
+                self.contract.borrow().pairs.epoch,
+            );
+            if memo.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
+                memo.bufs.clear();
+            }
+            memo.bufs.insert(a, made.clone());
         }
-        memo.bufs.insert(a, made.clone());
         Ok(made)
     }
 
@@ -7596,15 +7644,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         p: &mut Prep<B>,
         bufs: &mut Vec<Rc<B::Buffer>>,
     ) -> Result<(), PrepError> {
+        // One take for the whole root: preserves Vec capacity across slots (unlike per-slot take).
+        let mut args = std::mem::take(&mut p.root);
         for (i, r) in root.iter().enumerate() {
-            let args = std::mem::take(&mut p.root);
-            p.root = match r
+            args = match r
                 .as_ref()
                 .ok_or_else(|| PrepError::never_set(i))?
             {
                 Root::Constants(w) => args.constants(w),
                 Root::View(a) => {
-                    let (buf, ptr) = self.resolve(*a, 1)?;
+                    let (buf, ptr) = self.resolve_root_view(*a)?;
                     let gpu = self.backend.gpu_address(&buf, ptr);
                     bufs.push(buf);
                     p.untracked_resources = true;
@@ -7613,6 +7662,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Root::Table(h, at) => args.address(self.backend.heap_address(&h.heap, *at)),
             };
         }
+        p.root = args;
         Ok(())
     }
 
@@ -13480,6 +13530,82 @@ mod tests {
             untracked_resources: false,
             root_cbv_reads: (0, 0),
         }
+    }
+
+    /// Root-view MRU matches `resolve` on repeated/offset hits; misses when gen or spans_replaced advance.
+    #[test]
+    fn root_view_mru_hits_within_run_and_misses_on_gen_or_spans_replaced() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 1,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        const VA: u64 = 0x7000_0000;
+        const RUN: u64 = 0x1_0000;
+        h.memory().mapped(VA as usize, RUN as usize, &pool, 0);
+
+        let (buf0, ptr0) = h.resolve(VA, 1).unwrap();
+        let (mru0, mru_ptr0) = h.resolve_root_view(VA).unwrap();
+        assert!(Rc::ptr_eq(&buf0, &mru0));
+        assert_eq!(ptr0, mru_ptr0);
+
+        // Offset within the same pool run: same buffer, ptr advanced.
+        let off = 0x180u64;
+        let (want_buf, want_ptr) = h.resolve(VA + off, 1).unwrap();
+        let (hit_buf, hit_ptr) = h.resolve_root_view(VA + off).unwrap();
+        assert!(Rc::ptr_eq(&want_buf, &hit_buf));
+        assert_eq!(want_ptr, hit_ptr);
+        assert!(Rc::ptr_eq(&hit_buf, &mru0));
+        assert_eq!(hit_ptr as usize, (mru_ptr0 as usize) + off as usize);
+
+        // Cached: a second identical resolve_root_view still matches resolve.
+        let (again_buf, again_ptr) = h.resolve_root_view(VA + off).unwrap();
+        assert!(Rc::ptr_eq(&again_buf, &want_buf));
+        assert_eq!(again_ptr, want_ptr);
+        assert!(
+            h.root_view_mru.borrow().iter().flatten().any(|(g, sr, base, run_len, ..)| {
+                *g == h.memory.generation()
+                    && *sr == h.spans_replaced.get()
+                    && *base == VA
+                    && *run_len == RUN
+            }),
+            "pool run must sit in root_view_mru"
+        );
+
+        // spans_replaced bump invalidates without clearing the slot contents.
+        h.spans_replaced.set(h.spans_replaced.get() + 1);
+        let before = h.root_view_mru.borrow().iter().flatten().count();
+        assert!(before > 0);
+        let (after_sr_buf, after_sr_ptr) = h.resolve_root_view(VA).unwrap();
+        let (ser_buf, ser_ptr) = h.resolve(VA, 1).unwrap();
+        assert!(Rc::ptr_eq(&after_sr_buf, &ser_buf));
+        assert_eq!(after_sr_ptr, ser_ptr);
+
+        // Generation bump (new mapping) invalidates prior ring entries.
+        let gen_before = h.memory.generation();
+        h.memory().mapped((VA + RUN) as usize, RUN as usize, &pool, RUN as usize);
+        let mem_gen = h.memory.generation();
+        assert_ne!(mem_gen, gen_before);
+        let (g_buf, g_ptr) = h.resolve_root_view(VA + RUN + 0x40).unwrap();
+        let (g_ser_buf, g_ser_ptr) = h.resolve(VA + RUN + 0x40, 1).unwrap();
+        assert!(Rc::ptr_eq(&g_buf, &g_ser_buf));
+        assert_eq!(g_ptr, g_ser_ptr);
+        assert!(
+            h.root_view_mru.borrow().iter().flatten().any(|(g, ..)| *g == mem_gen),
+            "fresh run must re-enter MRU under the new generation"
+        );
+        // Lookup under the new generation must not accept a stale gen_before ring entry.
+        let (old_va_buf, old_va_ptr) = h.resolve_root_view(VA).unwrap();
+        let (old_ser_buf, old_ser_ptr) = h.resolve(VA, 1).unwrap();
+        assert!(Rc::ptr_eq(&old_va_buf, &old_ser_buf));
+        assert_eq!(old_va_ptr, old_ser_ptr);
+
+        let _ = mem;
     }
 
     #[cfg(target_os = "macos")]
