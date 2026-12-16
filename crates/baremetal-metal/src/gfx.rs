@@ -222,7 +222,8 @@ impl<'a> Order<'a> {
     }
 
     /// Persistent queue-wide fence (`BAREMETAL_QUEUE_FENCE_ORDER`): one `MTLFence` shared across CBs.
-    fn with_persistent_fence(
+    /// Also used for main-thread guest encode before the async worker continues on the same `qf`.
+    pub(super) fn with_persistent_fence(
         dev: &'a ProtocolObject<dyn MTLDevice>,
         fence: MtlFence,
         started: bool,

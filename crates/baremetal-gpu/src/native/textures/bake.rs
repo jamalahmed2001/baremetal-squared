@@ -3004,8 +3004,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     return;
                 }
             }
-            // Local miss: claim across workers so frame/camera CBVs are parsed once per submit.
-            if no_deps && !claim_shared_cbv(shared_table_dedup, work, heap_start, addr, max_len) {
+            // Cross-worker claim only for large CBVs (≥1 KB): small inline tables stay lock-free
+            // in local `seen_buffers_inline`; frame/camera 4 KB CBVs still dedupe across workers.
+            if no_deps
+                && max_len >= 1024
+                && !claim_shared_cbv(shared_table_dedup, work, heap_start, addr, max_len)
+            {
                 return;
             }
             if fast && !probe_only {
@@ -4296,9 +4300,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.finish_heap_draw_scan(scan);
     }
 
-    /// Scans `lists` into `scan`; ≥64 cmds → 6-way `bake_scan_workers` + shared table/CBV dedup.
+    /// Scans `lists` into `scan`; ≥128 cmds → 6-way `bake_scan_workers` + shared table/CBV dedup.
     fn visit_lists_heap_draws(&mut self, lists: &[&NativeList<B>], scan: &mut HeapDrawScan<B>) {
-        const PARALLEL_MIN_CMDS: usize = 64;
+        const PARALLEL_MIN_CMDS: usize = 128;
         const SLOTS: usize = 6;
 
         let total_cmds: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();

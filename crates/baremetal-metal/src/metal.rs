@@ -391,6 +391,7 @@ impl Queue {
         self.8.get()
     }
 
+    /// Coordinator may set `true` when enqueueing a fence-ordered async CB (before the worker finishes).
     pub(crate) fn set_fence_started(&self, started: bool) {
         self.8.set(started);
     }

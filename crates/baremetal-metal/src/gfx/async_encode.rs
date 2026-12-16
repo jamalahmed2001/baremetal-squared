@@ -1456,6 +1456,8 @@ struct AsyncJob {
     queue_fence: Option<SendObj<dyn MTLFence>>,
     /// Seed from coordinator `queue.fence_started()` / `last_enc_render()` on first async use.
     fence_seed: (bool, bool),
+    /// After main-thread guest updated `qf`: `Some((true, false))`; else `None` (read carry).
+    fence_override: Option<(bool, bool)>,
     has_passes: bool,
 }
 
@@ -1505,6 +1507,7 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         use_queue_fence,
         queue_fence,
         fence_seed,
+        fence_override,
         has_passes,
     } = job;
     WORKER_REBUILD.with(|cell| {
@@ -1563,7 +1566,13 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
                     return;
                 }
             };
-            let (started, prior_render) = {
+            let (started, prior_render) = if let Some(ovr) = fence_override {
+                worker_fence_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(queue_id, ovr);
+                ovr
+            } else {
                 let mut map = worker_fence_state()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -1782,14 +1791,13 @@ impl Metal {
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
 
-        // Persistent queue fence (`BAREMETAL_QUEUE_FENCE_ORDER`) on the FIFO async worker.
+        // Persistent queue fence (`BAREMETAL_QUEUE_FENCE_ORDER`); guest CBs stay here (enqueue FIFO, no drain).
         let mut use_queue_fence = false;
         let mut queue_fence: Option<SendObj<dyn MTLFence>> = None;
         let mut leave_queue_fence: Option<SendObj<dyn MTLFence>> = None;
-        let want_fence_order = self.queue_fence_order
-            && set_on_queue
-            && !fence_on_barrier
-            && guest.is_empty();
+        let mut fence_override: Option<(bool, bool)> = None;
+        let had_guest = !guest.is_empty();
+        let want_fence_order = self.queue_fence_order && set_on_queue && !fence_on_barrier;
         if want_fence_order {
             if let Some(qf) = queue.queue_fence(&self.dev) {
                 use_queue_fence = true;
@@ -1864,21 +1872,47 @@ impl Metal {
             for (ev, raw) in initial_waits.drain(..) {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
             }
-            if base_seq > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+            if use_queue_fence {
+                if base_seq > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                    queue.3.set(0);
+                }
+                let qf = queue_fence
+                    .as_ref()
+                    .map(|f| f.0.clone())
+                    .expect("use_queue_fence sets queue_fence");
+                let guest_order = Order::with_persistent_fence(
+                    &self.dev,
+                    qf,
+                    queue.fence_started(),
+                    false,
+                );
+                self.encode_guest(&cb, Some(&guest_order), guest)
+                    .map_err(SubmitFailure::uncommitted)?;
+                queue.set_fence_started(true);
+                queue.set_last_enc_render(false);
+                fence_override = Some((true, false));
+                waits_encoded = true;
+            } else {
+                if base_seq > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                }
+                let leave_pre = leave_queue_fence.take().map(|f| f.0);
+                let guest_order = set_on_queue.then(|| {
+                    Order::new(&self.dev, false)
+                        .with_fence_pool(&queue.4)
+                        .with_pre_fence(leave_pre)
+                });
+                self.encode_guest(&cb, guest_order.as_ref(), guest)
+                    .map_err(SubmitFailure::uncommitted)?;
+                pre_fence = guest_order.and_then(Order::take_guest_fence).map(SendObj);
+                waits_encoded = true;
             }
-            let leave_pre = leave_queue_fence.take().map(|f| f.0);
-            let guest_order = set_on_queue.then(|| {
-                Order::new(&self.dev, false)
-                    .with_fence_pool(&queue.4)
-                    .with_pre_fence(leave_pre)
-            });
-            self.encode_guest(&cb, guest_order.as_ref(), guest)
-                .map_err(SubmitFailure::uncommitted)?;
-            pre_fence = guest_order.and_then(Order::take_guest_fence).map(SendObj);
-            waits_encoded = true;
         } else if let Some(f) = leave_queue_fence.take() {
             pre_fence = Some(f);
+        }
+        if use_queue_fence && !had_guest && has_passes {
+            queue.set_fence_started(true);
         }
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
@@ -1895,7 +1929,9 @@ impl Metal {
 
         // Fence-ordered: drain a prior shared-event once, then clear `.3` (no per-CB signal).
         let (wait_seq, signal_seq) = if use_queue_fence {
-            let wait = if base_seq > 0 {
+            let wait = if waits_encoded {
+                0
+            } else if base_seq > 0 {
                 queue.3.set(0);
                 base_seq
             } else {
@@ -1972,6 +2008,7 @@ impl Metal {
             use_queue_fence,
             queue_fence,
             fence_seed,
+            fence_override,
             has_passes,
         });
         if send_res.is_err() {
@@ -2250,6 +2287,152 @@ mod tests {
             0,
             "fence-ordered async CBs must not raise the queue shared event"
         );
+        for j in 0..N {
+            let a = j as u32;
+            let expect = 3 * (2 * a + 1);
+            assert_eq!(get(2, j), expect, "c[{j}]");
+            assert_eq!(get(1, j), expect, "b[{j}]");
+        }
+    }
+
+    /// Guest + non-guest CBs under queue-fence order stay ordered without `drain()` / `queue.2` raises.
+    #[test]
+    fn async_encode_queue_fence_order_guest_and_work_no_drain() {
+        use baremetal_backend::guest_descriptor::{
+            buffer_dword3, buffer_words, checked_words, GuestEntry, GuestJob, VIEW_TAG,
+        };
+        use baremetal_shader::emit::HEAP_VIEWS;
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 4096;
+        const FIRST: u32 = 8;
+        const PAGE: usize = 1 << 16;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        if !q.is_ordered() {
+            return;
+        }
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 3, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        // Stage one guest translate so CB1 is a `!guest.is_empty()` fence-ordered async submit.
+        let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+        let pool_mem = Region::new(PAGE, None).unwrap();
+        let pool = m.wrap_title_memory(pool_mem.ptr, PAGE).unwrap();
+        m.write_buffer(&heap, (FIRST + 2) as usize, &pool, pool.base, PAGE as u32);
+        let (table, table_ptr) = m.host_buffer((4096 + 2) * 4).unwrap();
+        // SAFETY: table holds L1 and block 0 entry 0.
+        unsafe {
+            table_ptr.cast::<u32>().write(0);
+            table_ptr.cast::<[u32; 2]>().add(2048).write([FIRST + 2, 0]);
+        }
+        let words = buffer_words(128, 0, 256, buffer_dword3(true));
+        let [check, lo, hi, count, kind] = checked_words([0, 1], words);
+        let packed = [VIEW_TAG, 0, 1, check, lo, hi, count, kind];
+        let mut slot = [0u8; 32];
+        for (bytes, word) in slot.chunks_exact_mut(4).zip(packed) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let entries = [GuestEntry { index: 0, slot }];
+        let (addresses, _) = m.host_buffer(32).unwrap();
+        let (strides, _) = m.host_buffer(HEAP_VIEWS as usize * 8).unwrap();
+        assert!(m
+            .translate_guest(
+                &heap,
+                &GuestJob {
+                    entries: &entries,
+                    table: Some(&table),
+                    pairs_first: FIRST,
+                    addresses: Some(&addresses),
+                    strides: Some(&strides),
+                    verify: false,
+                },
+            )
+            .is_empty());
+        assert!(!m.guest.pending.borrow().is_empty(), "guest pending staged");
+
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        // CB1: guest + compute (must not drain).
+        let d1 = [step(0, 1, 2, 1)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d1)], signals: &[] },
+        )
+        .unwrap();
+        assert!(m.guest.pending.borrow().is_empty(), "guest consumed without fallback drain");
+        // CB2–4: non-guest fence-ordered work continues the chain.
+        let d2 = [step(1, 2, 3, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d2)], signals: &[] },
+        )
+        .unwrap();
+        let d3 = [step(2, 1, 1, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d3)], signals: &[] },
+        )
+        .unwrap();
+        let d4 = [step(1, 2, 1, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d4)], signals: &[(&done, 1)] },
+        )
+        .unwrap();
+        assert!(m.wait(&done, 1, 5000));
+        drain();
+        sync_queue_fence_state(&q);
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
+
+        assert_eq!(
+            q.order_state().1,
+            0,
+            "guest + work fence-ordered async CBs must not raise the queue shared event"
+        );
+        assert!(q.fence_started(), "persistent fence should have been updated");
         for j in 0..N {
             let a = j as u32;
             let expect = 3 * (2 * a + 1);

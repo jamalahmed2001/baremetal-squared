@@ -1664,6 +1664,59 @@ impl<J: Send + 'static> Fifo<J> {
 
 /// Cap on same-queue Signals absorbed onto one Submit.
 const SUBMIT_SIGNAL_COALESCE: usize = 8;
+/// Cap on additional same-queue Submits absorbed onto one Submit.
+const SUBMIT_SUBMIT_COALESCE: usize = 4;
+/// Cap on total list recordings in one coalesced Submit.
+const SUBMIT_LISTS_COALESCE: usize = 16;
+
+/// Consecutive same-queue Submits may merge (default ON; `BAREMETAL_COALESCE_SUBMITS=0` off).
+fn coalesce_submits_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COALESCE_SUBMITS").as_deref() != Ok("0"))
+}
+
+/// Peeked FIFO job shape for Submit coalescing decisions (keys only; no recordings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoalesceNext<'a> {
+    Submit { queue: usize, keys: &'a [usize] },
+    Signal { queue: usize },
+    Other,
+}
+
+/// Whether one peeked job may join the current Submit window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsorbAction {
+    TakeSubmit,
+    TakeSignal,
+    Stop,
+}
+
+/// Pure state machine for absorbing a peeked job onto an in-flight Submit.
+/// Never [`AbsorbAction::TakeSubmit`] after `signal_phase` (Submit must run after that Signal).
+fn try_absorb_submit_or_signal(
+    queue: usize,
+    current_keys: &[usize],
+    absorbed_submits: usize,
+    signals_len: usize,
+    signal_phase: bool,
+    next: CoalesceNext<'_>,
+) -> AbsorbAction {
+    match next {
+        CoalesceNext::Submit { queue: sq, keys }
+            if !signal_phase
+                && sq == queue
+                && absorbed_submits < SUBMIT_SUBMIT_COALESCE
+                && current_keys.len() + keys.len() <= SUBMIT_LISTS_COALESCE
+                && keys.iter().all(|k| !current_keys.contains(k)) =>
+        {
+            AbsorbAction::TakeSubmit
+        }
+        CoalesceNext::Signal { queue: sq } if sq == queue && signals_len < SUBMIT_SIGNAL_COALESCE => {
+            AbsorbAction::TakeSignal
+        }
+        _ => AbsorbAction::Stop,
+    }
+}
 
 /// Submit worker with Submit+Signal CB coalescing; keeps [`Fifo::spawn`] for its unit test.
 fn spawn_submit_fifo(name: &str, capacity: usize) -> Option<Fifo<Queued>> {
@@ -1791,41 +1844,87 @@ fn run_job(job: Job) {
     }
 }
 
-/// Coalesce trailing same-queue Signals onto Submit; other jobs use [`run_job`].
+/// Coalesce consecutive same-queue Submits then trailing same-queue Signals; other jobs use [`run_job`].
 fn run_submit_job(
     rx: &std::sync::mpsc::Receiver<Queued>,
     depth: &std::sync::atomic::AtomicUsize,
     job: Job,
     pending: &mut Option<Queued>,
 ) {
-    let Job::Submit { queue, lists } = job else {
+    let Job::Submit { queue, mut lists } = job else {
         run_job(job);
         return;
     };
     let mut signals = Vec::new();
+    let mut absorbed = 0usize;
+    let mut absorbed_submits = 0usize;
+    let mut signal_phase = !coalesce_submits_enabled();
     loop {
-        if signals.len() >= SUBMIT_SIGNAL_COALESCE {
+        if signal_phase && signals.len() >= SUBMIT_SIGNAL_COALESCE {
             break;
         }
         match rx.try_recv() {
-            Ok(Queued(Job::Signal {
-                queue: sq,
-                fence,
-                initial,
-                value,
-            })) if sq == queue => {
-                signals.push((fence, initial, value));
-            }
-            Ok(other) => {
-                *pending = Some(other);
-                break;
+            Ok(Queued(next)) => {
+                let current_keys: Vec<usize> = lists.iter().map(|(k, _)| *k).collect();
+                let action = match &next {
+                    Job::Submit { queue: sq, lists: more } => {
+                        let more_keys: Vec<usize> = more.iter().map(|(k, _)| *k).collect();
+                        try_absorb_submit_or_signal(
+                            queue,
+                            &current_keys,
+                            absorbed_submits,
+                            signals.len(),
+                            signal_phase,
+                            CoalesceNext::Submit {
+                                queue: *sq,
+                                keys: &more_keys,
+                            },
+                        )
+                    }
+                    Job::Signal { queue: sq, .. } => try_absorb_submit_or_signal(
+                        queue,
+                        &current_keys,
+                        absorbed_submits,
+                        signals.len(),
+                        signal_phase,
+                        CoalesceNext::Signal { queue: *sq },
+                    ),
+                    _ => AbsorbAction::Stop,
+                };
+                match action {
+                    AbsorbAction::TakeSubmit => {
+                        let Job::Submit { lists: more, .. } = next else {
+                            unreachable!("TakeSubmit only for Submit");
+                        };
+                        lists.extend(more);
+                        absorbed += 1;
+                        absorbed_submits += 1;
+                    }
+                    AbsorbAction::TakeSignal => {
+                        let Job::Signal {
+                            fence,
+                            initial,
+                            value,
+                            ..
+                        } = next
+                        else {
+                            unreachable!("TakeSignal only for Signal");
+                        };
+                        signals.push((fence, initial, value));
+                        absorbed += 1;
+                        signal_phase = true;
+                    }
+                    AbsorbAction::Stop => {
+                        *pending = Some(Queued(next));
+                        break;
+                    }
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty)
             | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
         }
     }
-    let absorbed = signals.len();
-    for _ in 0..absorbed {
+    for _ in 0..signals.len() {
         fence_access::prepare_queue(queue);
     }
     KEPT.with_borrow_mut(|kept| {
@@ -1834,8 +1933,9 @@ fn run_submit_job(
         let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
         submit_now_with_signals(queue as This, &Lists::Owned(&recordings), &signals);
     });
-    for _ in 0..absorbed {
-        depth.fetch_sub(1, Ordering::AcqRel);
+    // Main job is decremented by the worker loop; subtract every absorbed Submit/Signal here.
+    if absorbed > 0 {
+        depth.fetch_sub(absorbed, Ordering::AcqRel);
     }
 }
 
@@ -1863,6 +1963,89 @@ fn the_submit_queue_runs_jobs_in_order_and_counts_them() {
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "depth never returned to 0");
         std::thread::yield_now();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn submit_coalesce_state_machine_absorbs_submits_then_signals() {
+    // Two same-queue Submits with disjoint keys + one same-queue Signal → one Submit + one Signal.
+    let mut keys = vec![1usize, 2];
+    let mut absorbed_submits = 0;
+    let mut signals = 0usize;
+    let mut signal_phase = false;
+    let mut pending_kind = None::<&'static str>;
+    let peeked = [
+        CoalesceNext::Submit {
+            queue: 7,
+            keys: &[3, 4],
+        },
+        CoalesceNext::Signal { queue: 7 },
+        CoalesceNext::Other,
+    ];
+    for next in peeked {
+        match try_absorb_submit_or_signal(7, &keys, absorbed_submits, signals, signal_phase, next) {
+            AbsorbAction::TakeSubmit => {
+                if let CoalesceNext::Submit { keys: more, .. } = next {
+                    keys.extend_from_slice(more);
+                    absorbed_submits += 1;
+                }
+            }
+            AbsorbAction::TakeSignal => {
+                signals += 1;
+                signal_phase = true;
+            }
+            AbsorbAction::Stop => {
+                pending_kind = Some(match next {
+                    CoalesceNext::Submit { .. } => "submit",
+                    CoalesceNext::Signal { .. } => "signal",
+                    CoalesceNext::Other => "other",
+                });
+                break;
+            }
+        }
+    }
+    assert_eq!(keys, vec![1, 2, 3, 4]);
+    assert_eq!(absorbed_submits, 1);
+    assert_eq!(signals, 1);
+    assert_eq!(pending_kind, Some("other"));
+
+    // Duplicate list key between two same-queue Submits → not coalesced (FIFO preserved).
+    assert_eq!(
+        try_absorb_submit_or_signal(
+            1,
+            &[10, 11],
+            0,
+            0,
+            false,
+            CoalesceNext::Submit {
+                queue: 1,
+                keys: &[11, 12],
+            },
+        ),
+        AbsorbAction::Stop
+    );
+
+    // Submit → Signal → Submit: second Submit must not absorb before the Signal runs.
+    assert_eq!(
+        try_absorb_submit_or_signal(
+            1,
+            &[1],
+            0,
+            1,
+            true,
+            CoalesceNext::Submit {
+                queue: 1,
+                keys: &[2],
+            },
+        ),
+        AbsorbAction::Stop
+    );
+
+    // Submit(q1) → Wait(q1) → Submit(q1): Wait stops coalescing.
+    assert_eq!(
+        try_absorb_submit_or_signal(1, &[1], 0, 0, false, CoalesceNext::Other),
+        AbsorbAction::Stop
+    );
 }
 
 /// Where a submission's lists are: the title's, locked one at a time, or ones the submit thread owns.

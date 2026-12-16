@@ -527,6 +527,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     retired_spans: RefCell<std::collections::VecDeque<RetiredSpan<B::Buffer>>>,
     /// The pool-table generation [`Self::refresh_spans`] last ran for.
     span_generation: std::cell::Cell<u64>,
+    /// Floor for mem-dep stamps (`CachedMirror.memory` / `Span.generation` / `MirrorStamp.memory`):
+    /// `validated >= floor && validated <= live gen` ⇒ still current. Raised on real remap / purge only.
+    mem_dep_floor: std::cell::Cell<u64>,
     /// Span buffers made so far (each gets the next number as its version).
     spans_made: std::cell::Cell<u64>,
     /// Times an existing `(start, size)` span was replaced (layout remap). Fresh creations do not
@@ -1616,6 +1619,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             retired_spans: RefCell::default(),
             // Not a generation the table has: the first submission checks.
             span_generation: std::cell::Cell::new(u64::MAX),
+            mem_dep_floor: std::cell::Cell::new(0),
             spans_made: std::cell::Cell::new(0),
             spans_replaced: std::cell::Cell::new(0),
             // Not a count the host has had: the first look goes through them.
@@ -2198,16 +2202,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         };
-        // `revalidate_memory_cache` skips untouched mem_dep entries in O(1) via `pool_touched`.
-        self.revalidate_memory_cache(generation, own_same, pool_touched);
         let mut stale = std::mem::take(&mut *self.stale_spans_scratch.borrow_mut());
         stale.clear();
-        if no_remap {
-            // Generation-only bump: layouts cannot have changed when the change log is empty.
-            for s in self.spans.borrow_mut().values_mut() {
-                s.generation = generation;
-            }
-        } else {
+        // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)).
+        if !no_remap {
+            // Untouched mem_dep entries bump in O(1) via `pool_touched`; then raise the floor.
+            self.revalidate_memory_cache(generation, own_same, pool_touched);
             for (&k, s) in self.spans.borrow_mut().iter_mut() {
                 if s.generation != generation {
                     if !pool_touched(&(k.0 as u64, k.1 as u64))
@@ -2219,6 +2219,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
             }
+            self.mem_dep_floor.set(generation);
         }
         // Null-view retries only where mappings over the range changed (or own buffers appeared).
         let touched = |range: &(u64, u64)| !own_same || pool_touched(range);
@@ -2332,7 +2333,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(unmapped());
         }
         if let Some(s) = spans.get_mut(&(start, size))
-            && s.generation == generation
+            && self.mem_dep_current(s.generation, generation)
         {
             s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
@@ -3705,15 +3706,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.fixed_null() {
             return true;
         }
-        if stamp.memory != memory {
+        if !self.mem_dep_current(stamp.memory, memory) {
             return false;
         }
         if stamp.is_direct_pool() { return true; }
         self.stamp_resources_current(stamp, epoch)
     }
 
+    /// Whether a mem-dep validation stamp is still current under [`Self::mem_dep_floor`].
+    #[inline(always)]
+    fn mem_dep_current(&self, validated: u64, current: u64) -> bool {
+        validated >= self.mem_dep_floor.get() && validated <= current
+    }
+
     /// Validation for `mirror_cache` entries: checks `memory_independent`, `fixed_null`, or
-    /// revalidated `c.memory`, plus resource version / epoch.
+    /// revalidated `c.memory` against [`Self::mem_dep_floor`], plus resource version / epoch.
+    #[inline(always)]
     fn cached_entry_current(
         &self,
         c: &mirror_cache::CachedMirror<B::Descriptor>,
@@ -3723,7 +3731,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if c.stamp.fixed_null() {
             return true;
         }
-        if !c.stamp.memory_independent() && c.memory.get() != memory {
+        if !c.stamp.memory_independent() && !self.mem_dep_current(c.memory.get(), memory) {
             return false;
         }
         self.stamp_resources_current(&c.stamp, epoch)
@@ -5050,6 +5058,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     keep_placed_srv: bool,
                     heap_kind: HeapKind,
                     deps: table_clean::Dependencies,
+                    mem_dep_floor: u64,
                     view_tag: u32,
                 }
                 // SAFETY: workers only perform immutable reads on the ctx targets and volatile heap
@@ -5086,6 +5095,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     keep_placed_srv: self.keep_placed_srv,
                     heap_kind: heap.kind,
                     deps: dependencies,
+                    mem_dep_floor: self.mem_dep_floor.get(),
                     view_tag,
                 };
                 let part_ranges = partition_remirror_spans::<PARTS>(slot_spans, total_slots);
@@ -5178,7 +5188,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Some(stamp) => {
                                 same_record(&stamp.record, &record)
                                     && (stamp.fixed_null()
-                                        || (stamp.memory == ctx.deps.memory
+                                        || (stamp.memory >= ctx.mem_dep_floor
+                                            && stamp.memory <= ctx.deps.memory
                                             && (stamp.is_direct_pool()
                                                 || stamp.epoch.get() == ctx.deps.resources)))
                             }
@@ -5230,7 +5241,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         if c.kind == ctx.heap_kind
                                             && (c.stamp.fixed_null()
                                                 || ((c.stamp.memory_independent()
-                                                    || c.memory.get() == ctx.deps.memory)
+                                                    || (c.memory.get() >= ctx.mem_dep_floor
+                                                        && c.memory.get() <= ctx.deps.memory))
                                                     && (c.stamp.epoch.get() == ctx.deps.resources
                                                         || c.stamp.resources().is_some_and(
                                                             |(key, version)| {
@@ -13991,6 +14003,154 @@ mod tests {
                 "spans_replaced bump during scan must refuse clean mark"
             );
         }
+    }
+
+    /// Seed a mem_dep `CachedMirror` for refresh_spans floor tests.
+    fn seed_mem_dep_mirror(
+        h: &NativeHost<super::mirror_tests::Recording>,
+        record: [u8; 12],
+        addr: usize,
+        len: usize,
+        memory: u64,
+    ) {
+        use super::mirror_cache::CachedMirror;
+        // Heap stays registered on the host; leak the guest slot storage for the test process.
+        let slots = Box::leak(Box::new([0u32; 16]));
+        let heap = h
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 1)
+            .expect("test heap");
+        h.backend.clear_entry(&heap.heap, 0);
+        let desc = h.backend.capture_descriptor(&heap.heap, 0);
+        let entry = Rc::new(CachedMirror {
+            stamp: Rc::new(MirrorStamp::new(
+                record,
+                memory,
+                1,
+                false,
+                false,
+                false,
+                Some((1, 1)),
+            )),
+            memory: Cell::new(memory),
+            observed_frame: Cell::new(u64::MAX),
+            kind: HeapKind::Resource,
+            entry: desc,
+            typed: std::cell::OnceCell::new(),
+            pending: (false, false),
+            has_aux: true,
+            span: Some(((addr, len), 1)),
+            title: None,
+            image: None,
+            twin_uav: None,
+            twin_srv: None,
+            depth_srv: None,
+            stride: 0,
+            image_word: 0,
+            address: [0; 8],
+            sampler_words: [0; 4],
+        });
+        let mut cache = h.mirror_cache.borrow_mut();
+        let mut idx = h.mirror_cache_index.borrow_mut();
+        let replacing = cache.contains_key(&record);
+        idx.record_entry(record, &entry, replacing);
+        entry.observed_frame.set(cache.touch());
+        cache.insert(record, entry);
+    }
+
+    /// Generation-only bump (`pool_created` → empty change log) keeps mem_dep entries valid in O(1)
+    /// without touching their `memory` cells or raising `mem_dep_floor`.
+    #[test]
+    fn refresh_spans_no_remap_keeps_mem_dep_without_scan() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use super::mirror_cache::MirrorCacheMap;
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 0x10_0000,
+            memory_entry: None,
+        };
+        h.memory.pool_created(&pool);
+        h.memory.mapped(0x7000_0000, 0x10000, &pool, 0);
+        h.memory.mapped(0x7001_0000, 0x10000, &pool, 0x10000);
+        let gen0 = h.memory.generation();
+        h.refresh_spans();
+        assert_eq!(h.mem_dep_floor.get(), gen0);
+
+        let r_keep = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(10, 1);
+        seed_mem_dep_mirror(&h, r_keep, 0x7000_0000, 0x10000, gen0);
+        assert!(h.cached_entry_current(
+            h.mirror_cache.borrow().get(&r_keep).unwrap(),
+            gen0,
+            1
+        ));
+        let mem_before = h.mirror_cache.borrow().get(&r_keep).unwrap().memory.get();
+        let floor_before = h.mem_dep_floor.get();
+        let cache_len_before = h.mirror_cache.borrow().len();
+
+        // Unrelated pool_created: generation bumps, change log empty → no_remap.
+        h.memory.pool_created(&PoolInfo {
+            id: 99,
+            base: 0x4000_0000,
+            len: 0x1000,
+            memory_entry: None,
+        });
+        let gen1 = h.memory.generation();
+        assert!(gen1 > gen0);
+        assert_eq!(h.memory.changed_since(gen0), Some(vec![]));
+        h.refresh_spans();
+
+        assert_eq!(h.mem_dep_floor.get(), floor_before, "no_remap must not raise the floor");
+        let c = h.mirror_cache.borrow();
+        let entry = c.get(&r_keep).expect("untouched mem_dep entry must survive");
+        assert_eq!(entry.memory.get(), mem_before, "O(1) path must not rewrite memory cells");
+        assert!(
+            h.cached_entry_current(entry, gen1, 1),
+            "floor-aware currency must accept the unmoved stamp"
+        );
+        assert_eq!(c.len(), cache_len_before);
+    }
+
+    /// Real remap raises `mem_dep_floor`, evicts touched mem_dep entries, and keeps untouched ones
+    /// (bumped to the new generation).
+    #[test]
+    fn refresh_spans_remap_raises_floor_and_evicts_touched() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use super::mirror_cache::MirrorCacheMap;
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 0x10_0000,
+            memory_entry: None,
+        };
+        h.memory.pool_created(&pool);
+        h.memory.mapped(0x7000_0000, 0x10000, &pool, 0);
+        h.memory.mapped(0x7001_0000, 0x10000, &pool, 0x10000);
+        let gen0 = h.memory.generation();
+        h.refresh_spans();
+
+        let r_keep = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(11, 1);
+        let r_drop = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(12, 1);
+        seed_mem_dep_mirror(&h, r_keep, 0x7000_0000, 0x10000, gen0);
+        seed_mem_dep_mirror(&h, r_drop, 0x7001_0000, 0x10000, gen0);
+
+        h.memory.unmapped(0x7001_0000, 0x10000);
+        let gen1 = h.memory.generation();
+        assert!(gen1 > gen0);
+        let changed = h.memory.changed_since(gen0).expect("change log must cover gen0");
+        assert!(!changed.is_empty());
+        h.refresh_spans();
+
+        assert_eq!(h.mem_dep_floor.get(), gen1);
+        let cache = h.mirror_cache.borrow();
+        let kept = cache.get(&r_keep).expect("untouched range must survive");
+        assert_eq!(kept.memory.get(), gen1);
+        assert!(h.cached_entry_current(kept, gen1, 1));
+        assert!(cache.get(&r_drop).is_none(), "touched range must be evicted");
+        assert_eq!(cache.len(), 1);
     }
 
     /// `refresh_spans` returns in O(1) when `(memory.generation, spans_made)` match the last run

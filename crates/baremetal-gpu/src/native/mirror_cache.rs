@@ -262,7 +262,7 @@ impl MirrorCacheIndex {
         self.mem_dep.clear();
     }
 
-    fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>, replacing: bool) {
+    pub(super) fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>, replacing: bool) {
         if !c.stamp.fixed_null() {
             match c.stamp.resources() {
                 Some((r, _)) => self.by_res.entry(r).or_default().push(record),
@@ -348,7 +348,7 @@ impl<E> MirrorCacheMap<E> {
     }
 
     #[inline(always)]
-    fn make_record(idx: u32, ver: u32) -> [u8; 12] {
+    pub(super) fn make_record(idx: u32, ver: u32) -> [u8; 12] {
         let mut r = [0u8; 12];
         r[0..4].copy_from_slice(&Self::TAG_BYTES);
         r[4..8].copy_from_slice(&idx.to_le_bytes());
@@ -416,7 +416,7 @@ impl<E> MirrorCacheMap<E> {
     }
 
     #[inline(always)]
-    fn touch(&self) -> u64 {
+    pub(super) fn touch(&self) -> u64 {
         let g = self.touch_gen.get().wrapping_add(1);
         self.touch_gen.set(g);
         g
@@ -554,7 +554,8 @@ fn evict_on_limit<E>(
 pub(super) struct CachedMirror<E> {
     pub(super) stamp: Rc<MirrorStamp>,
     /// Latest pool-table generation this cached entry is known valid for. Updated in place by
-    /// `refresh_spans` when an unrelated pool remap leaves this entry's backing range untouched.
+    /// `refresh_spans` on a real remap when the backing range is untouched; generation-only bumps
+    /// leave it alone and rely on `NativeHost::mem_dep_floor` (`validated >= floor`).
     pub(super) memory: Cell<u64>,
     /// Last-touch generation (`MirrorCacheMap::touch_gen`) for hot-preserving limit eviction.
     pub(super) observed_frame: Cell<u64>,
@@ -577,8 +578,14 @@ pub(super) struct CachedMirror<E> {
 }
 
 impl<E> CachedMirror<E> {
-    pub(super) fn current_memory(&self, memory: u64) -> bool {
-        self.stamp.fixed_null() || self.stamp.memory_independent() || self.memory.get() == memory
+    #[inline(always)]
+    pub(super) fn current_memory(&self, memory: u64, floor: u64) -> bool {
+        self.stamp.fixed_null()
+            || self.stamp.memory_independent()
+            || {
+                let v = self.memory.get();
+                v >= floor && v <= memory
+            }
     }
 
     pub(super) fn revalidate_memory(
@@ -657,13 +664,14 @@ fn purge_mem_dep<E>(
     cache: &mut MirrorCacheMap<E>,
     mem_dep: &mut Vec<MemDepEntry>,
     generation: u64,
+    floor: u64,
     mut on_remove: impl FnMut([u8; 12]),
 ) {
     let mut i = 0;
     while i < mem_dep.len() {
         let e = mem_dep[i];
         let keep = match cache.get_mem_dep(&e) {
-            Some(c) => c.current_memory(generation),
+            Some(c) => c.current_memory(generation, floor),
             None => {
                 mem_dep.swap_remove(i);
                 continue;
@@ -806,12 +814,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn purge_memory_cache(&self, generation: u64) {
+        // Raise the floor first so floor-aware currency rejects every pre-generation stamp.
+        self.mem_dep_floor.set(generation);
         let mut cache = self.mirror_cache.borrow_mut();
         if cache.is_empty() {
             return;
         }
+        let floor = self.mem_dep_floor.get();
         let mut idx = self.mirror_cache_index.borrow_mut();
-        purge_mem_dep(&mut *cache, &mut idx.mem_dep, generation, |record| {
+        purge_mem_dep(&mut *cache, &mut idx.mem_dep, generation, floor, |record| {
             self.note_cache_removal(record, false);
         });
     }
@@ -831,7 +842,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
         };
         if c.kind != heap.kind || !self.cached_entry_current(c, memory, epoch)
-            || c.span.is_some_and(|(key, version)| self.spans.borrow().get(&key).is_none_or(|s| s.version != version))
+            || c.span.is_some_and(|(key, version)| {
+                self.spans.borrow().get(&key).is_none_or(|s| s.version != version)
+            })
         {
             self.note_cache_removal(record, false);
             cache.remove(&record);
@@ -864,9 +877,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Some(title) = c.title {
             heap.title_views.borrow_mut().insert(index, title);
-        } else {
-            let mut title = heap.title_views.borrow_mut();
-            if !title.is_empty() { title.remove(&index); }
+        } else if !heap.title_views.borrow().is_empty() {
+            heap.title_views.borrow_mut().remove(&index);
         }
         if let Some(key) = c.twin_uav {
             heap.twin_uavs.borrow_mut().insert(index, key);
