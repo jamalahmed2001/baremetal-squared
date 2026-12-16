@@ -5443,8 +5443,25 @@ fn make_host_pipe(
             // Use the source mesh identity for the once-per-shader output-limit warning,
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
+                let mesh_name = format!("mesh {}", mesh.hash);
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
+                let made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name);
+                if matches!(
+                    made,
+                    Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
+                        | Pipe::Refused(why::CONVERSION)
+                ) && baremetal_shader::emit::f16_packed_enabled()
+                    && let Ok(fb) = mesh.native_linked_no_f16_packed(pixel)
+                {
+                    let prev_wait = t.compile_wait;
+                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    let more_fb: Vec<&baremetal_shader::emit::HostShader> = fb.passes[1..].iter().map(|p| &**p).collect();
+                    let retried = t.render_pipe_passes(&fb.passes[0], &more_fb, fb.pixel.as_deref(), g, &mesh_name);
+                    t.compile_wait = prev_wait;
+                    retried
+                } else {
+                    made
+                }
             }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
@@ -5516,7 +5533,11 @@ fn make_host_pipe(
                     && let Some((_, src)) = stages.iter().find(|s| s.0 == "compute")
                     && let Ok(cs_fb) = src.native_no_f16_packed()
                 {
-                    t.compute_pipe(&cs_fb, &name)
+                    let prev_wait = t.compile_wait;
+                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    let retried = t.compute_pipe(&cs_fb, &name);
+                    t.compile_wait = prev_wait;
+                    retried
                 } else {
                     made
                 }
@@ -5552,12 +5573,16 @@ fn make_host_pipe(
                         }
                     });
                     if vs_fb.is_some() || ps_fb.is_some() {
-                        t.render_pipe(
+                        let prev_wait = t.compile_wait;
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        let retried = t.render_pipe(
                             vs_fb.as_deref().unwrap_or(vs),
                             ps_fb.as_deref().or_else(|| find("pixel")),
                             &g,
                             &name,
-                        )
+                        );
+                        t.compile_wait = prev_wait;
+                        retried
                     } else {
                         made
                     }

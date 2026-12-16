@@ -645,7 +645,9 @@ fn encode_piece_passes<'p>(
         {
             for i in n..target_idx {
                 compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
-                if let Pass::Render(c) = &passes[i] {
+                if let Pass::Render(c) = &passes[i]
+                    && is_clear_only_render(c)
+                {
                     folded_clears.push(c);
                 }
             }
@@ -665,55 +667,62 @@ fn encode_piece_passes<'p>(
             Pass::Render(rp) => {
                 let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                 let fc = std::mem::take(&mut folded_clears);
-                // Cap before a later multi_clear_fold so fold-into-draw still wins.
-                let coalesced = if fc.is_empty() && clear_fold_enabled() {
-                    let coalesce_end = match plan_multi_clear_fold(passes, n, range.end) {
-                        Some((fold_start, _)) if fold_start > n => fold_start,
-                        _ => range.end,
+                if fc.is_empty() && is_skippable_noop_render(rp) {
+                    // Already ordered; drop so a noop cannot split fold/merge neighbours.
+                    Ok(())
+                } else {
+                    // Cap before a later multi_clear_fold so fold-into-draw still wins.
+                    let coalesced = if fc.is_empty() && clear_fold_enabled() {
+                        let coalesce_end = match plan_multi_clear_fold(passes, n, range.end) {
+                            Some((fold_start, _)) if fold_start > n => fold_start,
+                            _ => range.end,
+                        };
+                        plan_coalesced_clear_only(passes, n, coalesce_end)
+                    } else {
+                        None
                     };
-                    plan_coalesced_clear_only(passes, n, coalesce_end)
-                } else {
-                    None
-                };
-                if let Some(run_end) = coalesced {
-                    for i in n + 1..run_end {
-                        compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
-                    }
-                    consumed = run_end - n;
-                    encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
-                } else {
-                    let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
-                    if merge_render_passes_enabled() && !rp.draws.is_empty() {
-                        while n + consumed < range.end {
-                            if let Pass::Render(next) = &passes[n + consumed]
-                                && can_merge_render_passes(rp, next)
-                            {
-                                merged_tail.push(next);
-                                consumed += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        // Tail order_before_pass before the single merged render encoder (blit merge does the same).
-                        for i in n + 1..n + consumed {
+                    if let Some(run_end) = coalesced {
+                        for i in n + 1..run_end {
                             compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                         }
-                    }
-                    let drop_color_store = opt_cb_stores_enabled()
-                        && adjacent_clear_kills_color_store(
+                        consumed = run_end - n;
+                        encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
+                    } else {
+                        let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
+                        if merge_render_passes_enabled() && !rp.draws.is_empty() {
+                            while n + consumed < range.end {
+                                match &passes[n + consumed] {
+                                    Pass::Render(next) if is_skippable_noop_render(next) => {
+                                        consumed += 1;
+                                    }
+                                    Pass::Render(next) if can_merge_render_passes(rp, next) => {
+                                        merged_tail.push(next);
+                                        consumed += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            // Tail order_before_pass before the single merged render encoder (blit merge does the same).
+                            for i in n + 1..n + consumed {
+                                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                            }
+                        }
+                        let drop_color_store = opt_cb_stores_enabled()
+                            && adjacent_clear_kills_color_store(
+                                rp,
+                                passes.get(n + consumed).filter(|_| n + consumed < range.end),
+                            );
+                        encode_render_worker(
+                            shared,
+                            ctx,
+                            cb,
                             rp,
-                            passes.get(n + consumed).filter(|_| n + consumed < range.end),
-                        );
-                    encode_render_worker(
-                        shared,
-                        ctx,
-                        cb,
-                        rp,
-                        &fc,
-                        &merged_tail,
-                        drop_color_store,
-                        order_ref,
-                    )
+                            &fc,
+                            &merged_tail,
+                            drop_color_store,
+                            order_ref,
+                        )
+                    }
                 }
             }
             Pass::Blit(ops) => {
@@ -1584,6 +1593,21 @@ pub(crate) fn is_noop_empty_render_pass(
         && !has_resolve
 }
 
+/// 0-draw non-clear pass without `barrier_before`; fold/merge/coalesce skip it (still ordered).
+#[inline]
+fn is_skippable_noop_render(rp: &RenderPass<'_, Metal>) -> bool {
+    !rp.barrier_before
+        && is_noop_empty_render_pass(
+            rp.draws.len(),
+            rp.color.iter().any(|c| c.clear.is_some()),
+            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+            rp.depth
+                .as_ref()
+                .is_some_and(|d| d.clear_stencil.is_some()),
+            false, // ColorTarget has no resolve attachment today
+        )
+}
+
 fn merge_render_passes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
@@ -1836,13 +1860,14 @@ fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Me
                 .iter()
                 .any(|n| n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture))
     });
+    // Per-plane fold: complementary depth/stencil clears OK; apply_folded_clear writes only present planes.
     let depth_ok = match (&clear.depth, &next.depth) {
         (None, _) => true,
         (Some(c), Some(n)) => {
             tex_ptr(c.texture) == tex_ptr(n.texture)
-                && n.clear.is_none()
-                && n.clear_stencil.is_none()
                 && fits(c.texture)
+                && (c.clear.is_none() || n.clear.is_none())
+                && (c.clear_stencil.is_none() || n.clear_stencil.is_none())
         }
         (Some(_), None) => false,
     };
@@ -1877,6 +1902,13 @@ fn plan_multi_clear_fold_inner(
     while m < end {
         match &passes[m] {
             Pass::Render(ck) if is_clear_only_render(ck) => m += 1,
+            Pass::Render(ck)
+                if is_skippable_noop_render(ck)
+                    && (require_target_draws
+                        || (m + 1 < end && matches!(passes.get(m + 1), Some(Pass::Render(_))))) =>
+            {
+                m += 1
+            }
             _ => break,
         }
     }
@@ -1895,6 +1927,7 @@ fn plan_multi_clear_fold_inner(
     }
     for start in n..m {
         let ok = (start..m).all(|i| match &passes[i] {
+            Pass::Render(c) if is_skippable_noop_render(c) => true,
             Pass::Render(c) => clear_fold_compatible(c, target),
             _ => false,
         });
@@ -2049,19 +2082,25 @@ fn plan_coalesced_clear_only_inner<'a>(
         return None;
     }
     let mut run_end = start + 1;
+    let mut clear_count = 1usize;
     while run_end < end {
         let Pass::Render(ck) = &passes[run_end] else {
             break;
         };
+        if is_skippable_noop_render(ck) {
+            run_end += 1;
+            continue;
+        }
         if !is_clear_only_render(ck) || !clear_only_matches_geom(ck, geom) {
             break;
         }
         if !try_extend_coalesced_clears(&mut colors, &mut depth, ck) {
             break;
         }
+        clear_count += 1;
         run_end += 1;
     }
-    if run_end < start + 2 {
+    if clear_count < 2 {
         return None;
     }
     Some((run_end, colors, depth))
@@ -2101,6 +2140,7 @@ fn encode_coalesced_clear_only_worker(
 }
 
 // Targetless / depth-only (empty color) already merge via vacuous zip; never across barrier/clear.
+// Callers skip `is_skippable_noop_render` next; empty-draw here still stops a non-skippable noop.
 fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
     // Indirect/count OK: gates for all merged passes hoist into one compute encoder before the shared render encoder.
     if next.barrier_before
@@ -2989,6 +3029,112 @@ mod multi_clear_fold_tests {
             "barrier_before on the first clear of a compatible run must still fold"
         );
     }
+
+    #[test]
+    fn complementary_depth_stencil_planes_fold_without_clobber() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let ds = depth_stencil_tex(&m);
+
+        // Depth-only clear into a draw that already clears stencil.
+        let cd = clear_depth(&ds, 1.0);
+        let mut draw_stencil = draw_gbuffer(&rt0, &rt1, &ds);
+        draw_stencil.depth.as_mut().unwrap().clear_stencil = Some(0);
+        assert!(
+            clear_fold_compatible(&cd, &draw_stencil),
+            "depth-only clear must fold into a stencil-clearing draw"
+        );
+        assert_eq!(
+            folded_depth_stencil_values(&[&cd], &draw_stencil),
+            (Some(1.0), None),
+            "folded clear must set depth only; stencil plane on the draw stays untouched"
+        );
+        // Both planes fold cleanly into a gbuffer draw without clobbering.
+        let cs_pair = clear_stencil(&ds, 0);
+        let draw_both = draw_gbuffer(&rt0, &rt1, &ds);
+        assert_eq!(
+            plan_multi_clear_fold_inner(
+                &[Pass::Render(cd), Pass::Render(cs_pair), Pass::Render(draw_both)],
+                0,
+                3,
+                false
+            ),
+            Some((0, 2))
+        );
+
+        // Stencil-only clear into a draw that already clears depth.
+        let cs = clear_stencil(&ds, 0);
+        let mut draw_depth = draw_gbuffer(&rt0, &rt1, &ds);
+        draw_depth.depth.as_mut().unwrap().clear = Some(1.0);
+        assert!(
+            clear_fold_compatible(&cs, &draw_depth),
+            "stencil-only clear must fold into a depth-clearing draw"
+        );
+        assert_eq!(
+            folded_depth_stencil_values(&[&cs], &draw_depth),
+            (None, Some(0)),
+            "folded clear must set stencil only; depth plane on the draw stays untouched"
+        );
+
+        // Same-plane collision still rejected.
+        let cd2 = clear_depth(&ds, 1.0);
+        let mut draw_depth2 = draw_gbuffer(&rt0, &rt1, &ds);
+        draw_depth2.depth.as_mut().unwrap().clear = Some(0.5);
+        assert!(!clear_fold_compatible(&cd2, &draw_depth2));
+    }
+
+    fn noop_pass<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn skippable_noop_does_not_block_clear_fold() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        let noop = noop_pass(&rt0);
+        let cd = clear_depth(&depth, 1.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        assert!(is_skippable_noop_render(&noop));
+        let passes = [
+            Pass::Render(c0),
+            Pass::Render(noop),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 3)),
+            "skippable noop between clears and draw must not block multi-clear fold"
+        );
+
+        let c_only = clear_color(&rt0, [0.0, 0.0, 0.0, 1.0]);
+        let noop2 = noop_pass(&rt0);
+        let draw2 = draw_gbuffer(&rt0, &rt1, &depth);
+        assert_eq!(
+            plan_multi_clear_fold_inner(
+                &[Pass::Render(c_only), Pass::Render(noop2), Pass::Render(draw2)],
+                0,
+                3,
+                false
+            ),
+            Some((0, 2)),
+            "skippable noop between clear and draw must not block fold"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3124,6 +3270,53 @@ mod coalesced_clear_only_tests {
             plan_coalesced_clear_only_inner(&many, 0, many.len()).expect("cap at 8");
         assert_eq!(run_end, 8, "9th distinct color must stop before exceeding Metal's 8");
         assert_eq!(colors.len(), 8);
+    }
+
+    #[test]
+    fn skippable_noop_between_clears_does_not_block_coalesce() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let noop = RenderPass {
+            color: vec![ColorTarget {
+                texture: &a,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(is_skippable_noop_render(&noop));
+        let passes = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(noop),
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        let (run_end, colors, _) =
+            plan_coalesced_clear_only_inner(&passes, 0, passes.len()).expect("coalesce");
+        assert_eq!(run_end, 3);
+        assert_eq!(colors.len(), 2);
+
+        let alone = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &a,
+                    clear: None,
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert!(
+            plan_coalesced_clear_only_inner(&alone, 0, alone.len()).is_none(),
+            "clear + trailing noop alone must not count as a coalesced multi-clear run"
+        );
     }
 }
 
@@ -3357,6 +3550,64 @@ mod render_pass_merge_tests {
         assert!(
             !can_merge_render_passes(&d0, &d_clear),
             "a depth clear on the next pass must still block merging"
+        );
+    }
+
+    #[test]
+    fn skippable_noop_between_draws_does_not_block_merge() {
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let first = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, None, None)],
+            Some([0.0, 0.0, 0.0, 1.0]),
+            false,
+        );
+        let noop = color_pass(&tex, Vec::new(), None, false);
+        let second = color_pass(&tex, vec![arrays_draw(&pipe, None, None)], None, false);
+        assert!(super::is_skippable_noop_render(&noop));
+        assert!(
+            !can_merge_render_passes(&first, &noop),
+            "can_merge still rejects empty-draw next; callers skip noops explicitly"
+        );
+        assert!(can_merge_render_passes(&first, &second));
+
+        // Mirror encode_piece_passes merge loop: skip noop, then merge second.
+        let tail = [&noop, &second];
+        let mut consumed = 0usize;
+        let mut merged = 0usize;
+        while consumed < tail.len() {
+            let next = tail[consumed];
+            if super::is_skippable_noop_render(next) {
+                consumed += 1;
+            } else if can_merge_render_passes(&first, next) {
+                merged += 1;
+                consumed += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(consumed, 2);
+        assert_eq!(merged, 1);
+
+        let barred_noop = color_pass(&tex, Vec::new(), None, true);
+        assert!(!super::is_skippable_noop_render(&barred_noop));
+        let barred_tail = [&barred_noop, &second];
+        let mut consumed_bar = 0usize;
+        while consumed_bar < barred_tail.len() {
+            let next = barred_tail[consumed_bar];
+            if super::is_skippable_noop_render(next) {
+                consumed_bar += 1;
+            } else if can_merge_render_passes(&first, next) {
+                consumed_bar += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(
+            consumed_bar, 0,
+            "noop with barrier_before must still stop the merge run"
         );
     }
 }

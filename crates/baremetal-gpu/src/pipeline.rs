@@ -433,6 +433,13 @@ fn linked_slots() -> &'static LinkedMap {
     SLOTS.get_or_init(Default::default)
 }
 
+/// In-memory cache for [`Shader::native_linked_no_f16_packed`] (not [`linked_slots`] / disk).
+#[cfg(target_os = "macos")]
+fn linked_no_f16_slots() -> &'static LinkedMap {
+    static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
 #[cfg(target_os = "macos")]
 impl Shader {
     fn linked_key(&self, pixel: Option<&Shader>) -> LinkKey {
@@ -507,6 +514,34 @@ impl Shader {
                 ),
             }
             Ok(linked)
+        })
+        .clone()
+    }
+
+    /// Link with F16_PACKED off; cached in [`linked_no_f16_slots`], never the f16_packed=1 disk cache.
+    pub(crate) fn native_linked_no_f16_packed(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
+        let key = self.linked_key(pixel);
+        let slot = Arc::clone(
+            linked_no_f16_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        );
+        slot.get_or_init(|| {
+            let mesh = self.container_again()?;
+            let ps = pixel.map(Shader::container_again).transpose()?;
+            let options = linked_options(ps.as_deref());
+            let fit = crate::native::shaders::mesh_fit();
+            let fitted = baremetal_shader::emit::with_f16_packed_disabled(|| {
+                #[cfg(test)]
+                assert!(
+                    !baremetal_shader::emit::f16_packed_enabled(),
+                    "native_linked_no_f16_packed must link with F16_PACKED forced off"
+                );
+                link_fitted(&mesh, ps.as_deref(), fit, options)
+            })?;
+            Ok(Linked::from_fitted(fitted))
         })
         .clone()
     }
@@ -2186,6 +2221,46 @@ mod pieces_tests {
         pipeline(p).shaders[0].at.store(0x10, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(native_threads(p).1.err().as_deref(), Some("its container is no longer in title memory"));
         release(p);
+    }
+
+    /// Forces F16_PACKED off for linked mesh+pixel, refuses without panic, caches per LinkKey.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_linked_no_f16_packed_disables_f16_and_caches_refusal() {
+        let before = baremetal_shader::emit::f16_packed_enabled();
+        let mesh = Shader::for_test("mesh", b"off-lock linked no-f16 mesh, non-container");
+        let pixel = Shader::for_test("pixel", b"off-lock linked no-f16 pixel, non-container");
+        let other = Shader::for_test("pixel", b"off-lock linked no-f16 other pixel");
+
+        let first = mesh.native_linked_no_f16_packed(Some(&pixel));
+        assert!(first.is_err(), "invalid container must refuse");
+        assert_eq!(baremetal_shader::emit::f16_packed_enabled(), before);
+
+        let second = mesh.native_linked_no_f16_packed(Some(&pixel));
+        assert_eq!(first.as_ref().err(), second.as_ref().err());
+
+        // A different LinkKey is a separate slot (not the cached pair above).
+        let other_err = mesh.native_linked_no_f16_packed(Some(&other));
+        assert!(other_err.is_err());
+        assert!(
+            linked_no_f16_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&mesh.linked_key(Some(&other)))
+                .is_some_and(|slot| slot.get().is_some()),
+            "other pixel pair must be cached under its own LinkKey"
+        );
+        // The f16_packed=1 linked map must stay untouched.
+        assert!(!mesh.linked_in_memory(Some(&pixel)));
+        assert!(!mesh.linked_in_memory(Some(&other)));
+
+        baremetal_shader::emit::with_f16_packed_disabled(|| {
+            assert!(!baremetal_shader::emit::f16_packed_enabled());
+            let again = mesh.native_linked_no_f16_packed(Some(&pixel));
+            assert!(again.is_err());
+            assert!(!baremetal_shader::emit::f16_packed_enabled());
+        });
+        assert_eq!(baremetal_shader::emit::f16_packed_enabled(), before);
     }
 
     /// Forces F16_PACKED off, refuses an invalid container without panic, caches in `native_no_f16`.
