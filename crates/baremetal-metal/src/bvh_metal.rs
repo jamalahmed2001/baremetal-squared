@@ -472,6 +472,23 @@ fn rt_scratch_per_job_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_SCRATCH_PER_JOB").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_METAL_RT_TLAS_USAGE`: PreferFastIntersection (default), `fast` = PreferFastBuild, `none`.
+fn tlas_usage() -> MTLAccelerationStructureUsage {
+    static USAGE: std::sync::OnceLock<MTLAccelerationStructureUsage> = std::sync::OnceLock::new();
+    *USAGE.get_or_init(|| match std::env::var("BAREMETAL_METAL_RT_TLAS_USAGE").as_deref() {
+        Ok("fast") => MTLAccelerationStructureUsage::PreferFastBuild,
+        Ok("none") => MTLAccelerationStructureUsage::None,
+        _ => MTLAccelerationStructureUsage::PreferFastIntersection,
+    })
+}
+
+/// AS-encoder batch kind: BLAS↔TLAS always splits (AGX overlap); same-phase may share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsEncoderPhase {
+    Blas,
+    Tlas,
+}
+
 /// Next per-job scratch `(offset, next_cursor)`; 256 B aligned, wraps to 0 above `cap`.
 pub(crate) fn plan_scratch_offset(cursor: usize, needed: usize, cap: usize) -> (usize, usize) {
     let aligned = needed.max(1).div_ceil(SCRATCH_ALIGN) * SCRATCH_ALIGN;
@@ -604,6 +621,8 @@ pub struct BvhMetalCache {
     /// Open batched AS-build command buffer (committed by [`Self::flush_pending_builds`]).
     pending_cb: Option<CommandBuffer>,
     pending_encoder: Option<AccelEncoder>,
+    /// Phase of [`Self::pending_encoder`] (`None` when no encoder is open).
+    pending_encoder_phase: Option<AsEncoderPhase>,
     /// Reused Metal queue for batched live AS builds (avoids allocating a queue per BLAS/TLAS).
     build_queue: Option<Retained<CommandQueue>>,
     /// Cross-queue GPU fence: `build_queue` signals; compute/render RTGI waits (`MTLSharedEvent`).
@@ -699,7 +718,7 @@ impl BvhMetalCache {
         self.pending_cb.is_some()
     }
 
-    /// Whether an AS command encoder is open on the pending CB (BLAS+TLAS share one encoder).
+    /// Whether an AS command encoder is open on the pending CB (same-phase batches share it).
     pub fn has_pending_as_encoder(&self) -> bool {
         self.pending_encoder.is_some()
     }
@@ -721,6 +740,7 @@ impl BvhMetalCache {
             if let Some(encoder) = self.pending_encoder.take() {
                 encoder.endEncoding();
             }
+            self.pending_encoder_phase = None;
             let committed = if let Some(cb) = self.pending_cb.take() {
                 if let Some(event) = self.build_event.as_ref() {
                     let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
@@ -875,6 +895,17 @@ impl BvhMetalCache {
         if let Some(encoder) = self.pending_encoder.take() {
             encoder.endEncoding();
         }
+        self.pending_encoder_phase = None;
+    }
+
+    /// Split on Blas↔Tlas; reuse encoder for same phase. Returns whether a split occurred.
+    fn begin_as_encoder_phase(&mut self, phase: AsEncoderPhase) -> bool {
+        let split = self.pending_encoder_phase.is_some_and(|p| p != phase);
+        if split {
+            self.end_pending_as_encoder();
+        }
+        self.pending_encoder_phase = Some(phase);
+        split
     }
 
     fn pending_cb_for(
@@ -1027,6 +1058,7 @@ impl BvhMetalCache {
         structure: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        phase: AsEncoderPhase,
     ) -> Result<(), Fallback> {
         let dev = queue.device();
         let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
@@ -1037,6 +1069,7 @@ impl BvhMetalCache {
             self.ensure_scratch(&dev, scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
+        self.begin_as_encoder_phase(phase);
         {
             let encoder = self.pending_encoder_for(queue)?;
             encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
@@ -1092,6 +1125,7 @@ impl BvhMetalCache {
             });
             (buf.clone(), slot)
         };
+        self.begin_as_encoder_phase(AsEncoderPhase::Blas);
         if let Ok(encoder) = self.pending_encoder_for(queue) {
             encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
                 structure,
@@ -1163,6 +1197,7 @@ impl BvhMetalCache {
             let Some(dst) = dev.newAccelerationStructureWithSize(compact_size) else {
                 break;
             };
+            self.begin_as_encoder_phase(AsEncoderPhase::Blas);
             let Ok(encoder) = self.pending_encoder_for(queue) else {
                 break;
             };
@@ -1224,6 +1259,7 @@ impl BvhMetalCache {
             self.ensure_scratch(&dev, scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
+        self.begin_as_encoder_phase(AsEncoderPhase::Blas);
         {
             let encoder = self.pending_encoder_for(queue)?;
             // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize;
@@ -2810,7 +2846,7 @@ fn build_live_blas(
     };
     // SAFETY: descriptor is an NSObject subclass; retained until flush commits the CB.
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(queue, &structure, &desc, hold)?;
+    cache.encode_build(queue, &structure, &desc, hold, AsEncoderPhase::Blas)?;
     Ok(MetalBvh {
         structure,
         primitive_nodes: Vec::new(),
@@ -2874,7 +2910,7 @@ fn update_live_blas(
         cache.encode_refit(queue, &existing.structure, &dest, &desc, hold)?;
         cache.pending_hold.push(hold_src);
     } else {
-        cache.encode_build(queue, &dest, &desc, hold)?;
+        cache.encode_build(queue, &dest, &desc, hold, AsEncoderPhase::Blas)?;
     }
     Ok(Rc::new(MetalBvh {
         structure: dest,
@@ -2988,12 +3024,7 @@ fn build_live_tlas<'a>(
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
     // Default to PreferFastIntersection on macOS 26+ (srt54558 #153: PreferFastBuild inflates
     // 1.8k-2.6k-instance TLAS RTGI traversal cost by +15..25 ms/f on Apple Silicon).
-    let tlas_usage = match std::env::var("BAREMETAL_METAL_RT_TLAS_USAGE").as_deref() {
-        Ok("fast") => MTLAccelerationStructureUsage::PreferFastBuild,
-        Ok("none") => MTLAccelerationStructureUsage::None,
-        _ => MTLAccelerationStructureUsage::PreferFastIntersection,
-    };
-    desc.setUsage(tlas_usage);
+    desc.setUsage(tlas_usage());
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need_as = sizes.accelerationStructureSize;
     let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {
@@ -3008,13 +3039,10 @@ fn build_live_tlas<'a>(
         ring.structures[slot] = Some(structure.clone());
         structure
     };
-    // Op::Split (matches metalx): end BLAS encoder so Metal finishes BLAS builds/refits
-    // before the TLAS encoder reads them (AGX AS encoders overlap commands within one encoder).
-    cache.end_pending_as_encoder();
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(queue, &structure, &desc, hold_desc)?;
+    cache.encode_build(queue, &structure, &desc, hold_desc, AsEncoderPhase::Tlas)?;
     cache.pending_hold.push(hold_buf);
     Ok(MetalTlas {
         structure,
@@ -3176,6 +3204,42 @@ mod hw_rt_force_opaque {
     }
 }
 
+#[cfg(test)]
+mod as_encoder_phase_tests {
+    use super::*;
+
+    #[test]
+    fn phase_state_machine_splits_only_on_blas_tlas_transitions() {
+        let mut cache = BvhMetalCache::default();
+        assert_eq!(cache.pending_encoder_phase, None);
+
+        // BLAS → BLAS: no split
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Blas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Blas));
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Blas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Blas));
+
+        // BLAS → TLAS: splits
+        assert!(cache.begin_as_encoder_phase(AsEncoderPhase::Tlas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Tlas));
+
+        // TLAS → TLAS: no split
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Tlas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Tlas));
+
+        // TLAS → BLAS: splits
+        assert!(cache.begin_as_encoder_phase(AsEncoderPhase::Blas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Blas));
+
+        cache.flush_pending_builds();
+        assert_eq!(cache.pending_encoder_phase, None);
+
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Tlas));
+        cache.end_pending_as_encoder();
+        assert_eq!(cache.pending_encoder_phase, None);
+    }
+}
+
 // Module name sorts before `hw_rt_*` so this GPU test locks the OnceLock ON first.
 #[cfg(test)]
 mod a_rt_scratch_per_job {
@@ -3284,7 +3348,7 @@ mod a_rt_scratch_per_job {
                 cache.pending_scratch_cursor > 0,
                 "per-job scratch cursor must advance past offset 0"
             );
-            // TLAS must join the same AS encoder (no mid-batch encoder split).
+            // TLAS opens a new AS encoder after BLAS (phase split) on the same pending CB.
             let instances: Vec<LiveInstance> = (0..N)
                 .map(|i| LiveInstance {
                     blas_va: 0xD100 + i as u64,
