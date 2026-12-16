@@ -80,7 +80,7 @@ pub(super) struct Check {
     /// Mode::On only: deps under which `last_clean` entries were verified `is_clean`.
     last_clean_deps: Option<table_clean::Dependencies>,
     /// Tiny MRU of exact tables already known clean this submit (avoids RefCell+HashMap).
-    last_clean: [table_clean::Table; 8],
+    last_clean: [Option<table_clean::Table>; 8],
     last_clean_n: u8,
     last_clean_i: u8,
     /// `clean_tables.invalidations()` stamp under which `last_clean` is sound.
@@ -94,6 +94,7 @@ impl Check {
     #[inline]
     pub(super) fn clear_clean_mru(&mut self) {
         self.last_clean_deps = None;
+        self.last_clean = [None; 8];
         self.last_clean_n = 0;
         self.last_clean_i = 0;
     }
@@ -118,7 +119,9 @@ impl Check {
         {
             return false;
         }
-        self.last_clean[..self.last_clean_n as usize].contains(&table)
+        self.last_clean[..self.last_clean_n as usize]
+            .iter()
+            .any(|e| *e == Some(table))
     }
 
     #[inline]
@@ -131,17 +134,21 @@ impl Check {
             return;
         }
         if self.last_clean_deps != Some(deps) {
+            self.last_clean = [None; 8];
             self.last_clean_deps = Some(deps);
-            self.last_clean[0] = table;
+            self.last_clean[0] = Some(table);
             self.last_clean_n = 1;
             self.last_clean_i = 1;
             return;
         }
-        if self.last_clean[..self.last_clean_n as usize].contains(&table) {
+        if self.last_clean[..self.last_clean_n as usize]
+            .iter()
+            .any(|e| *e == Some(table))
+        {
             return;
         }
         let i = (self.last_clean_i as usize) & 7;
-        self.last_clean[i] = table;
+        self.last_clean[i] = Some(table);
         self.last_clean_i = self.last_clean_i.wrapping_add(1);
         if self.last_clean_n < 8 {
             self.last_clean_n += 1;
@@ -1373,22 +1380,29 @@ mod tests {
     }
 
     #[test]
-    fn clean_mru_hits_across_four_alternating_tables() {
+    fn clean_mru_hits_across_eight_alternating_tables_and_invalidates() {
         let deps = table_clean::Dependencies {
             memory: 1,
             resources: 2,
             spans: 3,
         };
         let mut check = Check::default();
+        // Eight distinct compute/render roots — full MRU capacity.
         let tables = [
             (0x1000u64, std::ptr::null(), 0usize, 16usize),
             (0x1000, std::ptr::null(), 16, 32),
             (0x2000, std::ptr::null(), 0, 16),
             (0x2000, std::ptr::null(), 16, 32),
+            (0x3000, std::ptr::null(), 0, 16),
+            (0x3000, std::ptr::null(), 16, 32),
+            (0x4000, std::ptr::null(), 0, 16),
+            (0x4000, std::ptr::null(), 16, 32),
         ];
         for &t in &tables {
             check.note_clean(t, deps);
         }
+        assert_eq!(check.last_clean_n, 8);
+        assert!(check.last_clean.iter().all(|e| e.is_some()));
         // Alternating draw/dispatch roots must stay in the 8-entry MRU.
         for _ in 0..3 {
             for &t in &tables {
@@ -1398,6 +1412,31 @@ mod tests {
                 );
             }
         }
+        // Ninth distinct table circularly displaces the oldest; the new one hits.
+        let ninth = (0x5000u64, std::ptr::null(), 0usize, 16usize);
+        check.note_clean(ninth, deps);
+        assert!(check.is_mru_clean(ninth, deps));
+        assert!(!check.is_mru_clean(tables[0], deps));
+        for &t in &tables[1..] {
+            assert!(check.is_mru_clean(t, deps));
+        }
+        // mru_inv / invalidations() advance clears the MRU (CopyDescriptors/CreateView).
+        check.mru_inv = 1;
+        check.sync_mru_inv(2);
+        assert_eq!(check.mru_inv, 2);
+        assert_eq!(check.last_clean_n, 0);
+        for &t in &tables {
+            assert!(!check.is_mru_clean(t, deps));
+        }
+        assert!(!check.is_mru_clean(ninth, deps));
+        // pool_gen / resources_epoch / spans_made (deps) bump also invalidates.
+        check.note_clean(tables[0], deps);
+        assert!(check.is_mru_clean(tables[0], deps));
+        let bumped = table_clean::Dependencies {
+            resources: 9,
+            ..deps
+        };
+        assert!(!check.is_mru_clean(tables[0], bumped));
         check.clear_clean_mru();
         for &t in &tables {
             assert!(!check.is_mru_clean(t, deps));

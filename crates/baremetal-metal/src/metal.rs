@@ -161,6 +161,9 @@ pub struct Metal {
     pub(crate) side_programs: Vec<String>,
     /// The second queue of each queue that moved a pass there, by the first queue's pointer.
     pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
+    /// `BAREMETAL_QUEUE_FENCE_ORDER=1`: consecutive command buffers on an ordered queue are chained
+    /// with one persistent `MTLFence` instead of a full `MTLSharedEvent` pipeline drain.
+    pub(crate) queue_fence_order: bool,
     /// Compute passes moved to a second queue so far.
     pub(crate) side_moves: std::cell::Cell<u64>,
 }
@@ -352,6 +355,10 @@ pub struct Queue(
     /// Last command buffer on this queue ended with a render-only order-fence update
     /// (`BAREMETAL_CB_CARRY`): the next buffer may wait for that fence only before fragment.
     pub(crate) std::cell::Cell<bool>,
+    /// Persistent queue-wide `MTLFence` for `BAREMETAL_QUEUE_FENCE_ORDER` (lazy).
+    pub(crate) std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLFence>>>>,
+    /// Whether `.7` was updated by a prior fence-ordered command buffer on this queue.
+    pub(crate) std::cell::Cell<bool>,
 );
 
 impl Queue {
@@ -366,6 +373,33 @@ impl Queue {
 
     pub(crate) fn set_last_enc_render(&self, render_only: bool) {
         self.6.set(render_only);
+    }
+
+    /// Lazily creates the persistent queue-wide fence used by `BAREMETAL_QUEUE_FENCE_ORDER`.
+    pub(crate) fn queue_fence(
+        &self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+    ) -> Option<Retained<ProtocolObject<dyn MTLFence>>> {
+        let mut slot = self.7.borrow_mut();
+        if slot.is_none() {
+            *slot = dev.newFence();
+        }
+        slot.clone()
+    }
+
+    pub(crate) fn fence_started(&self) -> bool {
+        self.8.get()
+    }
+
+    pub(crate) fn set_fence_started(&self, started: bool) {
+        self.8.set(started);
+    }
+
+    /// Drops the persistent fence slot after a queue recovery/reset so the next submit allocates fresh.
+    pub(crate) fn reset_queue_fence(&self) {
+        *self.7.borrow_mut() = None;
+        self.8.set(false);
+        self.6.set(false);
     }
 
     /// Number of committed command buffers on this queue not yet completed.
@@ -935,6 +969,7 @@ impl Metal {
             side_programs: side_programs(),
             sides: Default::default(),
             side_moves: Default::default(),
+            queue_fence_order: std::env::var("BAREMETAL_QUEUE_FENCE_ORDER").as_deref() == Ok("1"),
         })
     }
 
@@ -1033,6 +1068,12 @@ impl Metal {
     pub fn with_heap_sets(mut self) -> Metal {
         self.residency_sets = sets_supported(&self.dev);
         self.pool_sets = false;
+        self
+    }
+
+    /// Order consecutive command buffers with a persistent `MTLFence` (`BAREMETAL_QUEUE_FENCE_ORDER`).
+    pub fn with_queue_fence_order(mut self, on: bool) -> Metal {
+        self.queue_fence_order = on;
         self
     }
 
@@ -1377,6 +1418,8 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             order,
             std::cell::Cell::new(0),
             Default::default(),
+            Default::default(),
+            std::cell::Cell::new(false),
             Default::default(),
             std::cell::Cell::new(false),
         );
@@ -1986,6 +2029,82 @@ mod tests {
             count: None,
             barrier_before: crate::backend::BarrierBefore::Required,
         }
+    }
+
+    /// `BAREMETAL_QUEUE_FENCE_ORDER`: four consecutive single-CB submits on one ordered queue, with
+    /// no D3D12 fence waits between them, stay ordered by the persistent queue fence (compute and
+    /// a render clear), and produce exact output bytes.
+    #[test]
+    fn queue_fence_order_two_cbs_preserve_compute_and_render_order() {
+        use crate::resources::{ClearRect, Format, GraphicsBackend, Pass, PassSubmission, ResourceBackend, TextureDesc};
+        let Some(m) = backend() else { return };
+        if !sets_supported(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        assert!(q.is_ordered(), "heap sets must order the queue");
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let mem = Mem::new(&m);
+        mem.set(0, |i| i as u32);
+        mem.set(1, |_| 0);
+        mem.set(2, |_| 0);
+        let target = m
+            .create_texture(&TextureDesc {
+                render_target: true,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 4, 4)
+            })
+            .unwrap();
+        let rects = [ClearRect { left: 0, top: 0, right: 4, bottom: 4 }];
+
+        // CB1: b = 2a + 1
+        let d1 = [step(&m, &p, &mem, (0, 1), (2, 1))];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d1)], signals: &[] },
+        )
+        .unwrap();
+        // CB2: c = 3b
+        let d2 = [step(&m, &p, &mem, (1, 2), (3, 0))];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d2)], signals: &[] },
+        )
+        .unwrap();
+        // CB3: render clear (orders after prior compute via the persistent fence)
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::ClearColorRects {
+                    target: &target,
+                    color: [0.0, 1.0, 0.0, 1.0],
+                    rects: &rects,
+                }],
+                signals: &[],
+            },
+        )
+        .unwrap();
+        // CB4: b = c * 1 (reads CB2's c); final CPU wait only
+        let d4 = [step(&m, &p, &mem, (2, 1), (1, 0))];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d4)], signals: &[(&done, 1)] },
+        )
+        .unwrap();
+        assert!(m.wait(&done, 1, 5000));
+        assert_eq!(q.order_state().1, 0, "fence-ordered CBs must not raise the queue shared event");
+        assert!(q.fence_started(), "persistent fence should have been updated");
+        for j in 0..N {
+            let a = j as u32;
+            assert_eq!(mem.get(2, j), 3 * (2 * a + 1), "c[{j}]");
+            assert_eq!(mem.get(1, j), 3 * (2 * a + 1), "b[{j}] after final copy");
+        }
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        m.read_texture(&target, 0, 0, &mut pixels, 4 * 4, 0);
+        assert_eq!(&pixels[..4], &[0, 255, 0, 255], "render clear must have run after prior CBs");
     }
 
     /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for

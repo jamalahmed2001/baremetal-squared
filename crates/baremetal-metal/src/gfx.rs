@@ -221,6 +221,29 @@ impl<'a> Order<'a> {
         }
     }
 
+    /// Persistent queue-wide fence (`BAREMETAL_QUEUE_FENCE_ORDER`): one `MTLFence` shared across CBs.
+    fn with_persistent_fence(
+        dev: &'a ProtocolObject<dyn MTLDevice>,
+        fence: MtlFence,
+        started: bool,
+        prior_render_only: bool,
+    ) -> Self {
+        Self {
+            dev,
+            single: Some((fence, Cell::new(started))),
+            fence_pool: None,
+            pool_cursor: Cell::new(0),
+            prev_wave: RefCell::new(Vec::new()),
+            curr_wave: RefCell::new(Vec::new()),
+            prev_wave_render_only: Cell::new(false),
+            curr_wave_render_only: Cell::new(prior_render_only),
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        self.single.as_ref().is_some_and(|(_, s)| s.get())
+    }
+
     fn with_fence_pool(mut self, fence_pool: &'a RefCell<Vec<MtlFence>>) -> Self {
         self.fence_pool = Some(fence_pool);
         self
@@ -4549,7 +4572,8 @@ impl GraphicsBackend for Metal {
                 .passes
                 .iter()
                 .any(|p| matches!(p, Pass::Compute(d) if self.side_program(d)));
-        if !has_side {
+        // `BAREMETAL_QUEUE_FENCE_ORDER`: never let async_encode bypass fence/event transitions.
+        if !has_side && !self.queue_fence_order {
             if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
                 return res;
             }
@@ -4593,20 +4617,57 @@ impl GraphicsBackend for Metal {
         // With residency sets the encoders do not name what they reach through a heap (nor, with
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
-        // before.
+        // before. `BAREMETAL_QUEUE_FENCE_ORDER` replaces the cross-CB shared-event drain with one
+        // persistent queue fence (fail closed: missing fence falls back to the event path).
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| {
-            let mut o = Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4);
-            if cb_carry_enabled() && rr_frag_wait_enabled() && queue.last_enc_render() {
-                o.carry_from_prior_render();
+        let want_fence_order = self.queue_fence_order
+            && set_on_queue
+            && !fence_on_barrier
+            && pieces.is_none()
+            && !work.passes.is_empty();
+        let qf = want_fence_order.then(|| queue.queue_fence(&self.dev)).flatten();
+        let fence_ordered = qf.is_some();
+        let leave_fence = queue.fence_started() && !fence_ordered;
+        let prior_render_only = queue.last_enc_render();
+        let fence_was_started = queue.fence_started();
+        if work.passes.is_empty() && self.queue_fence_order && fence_was_started {
+            if let Some(qf) = queue.queue_fence(&self.dev)
+                && let Some(blit) = cb.blitCommandEncoder()
+            {
+                blit.waitForFence(&qf);
+                blit.endEncoding();
             }
-            o
+        }
+        let order = ordered.then(|| {
+            if let Some(fence) = qf {
+                Order::with_persistent_fence(&self.dev, fence, fence_was_started, prior_render_only)
+            } else {
+                let mut o = Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4);
+                if leave_fence {
+                    if let Some(f) = queue.queue_fence(&self.dev) {
+                        o = o.with_pre_fence(Some(f));
+                    }
+                } else if cb_carry_enabled() && rr_frag_wait_enabled() && prior_render_only {
+                    o.carry_from_prior_render();
+                }
+                o
+            }
         });
+        if leave_fence {
+            queue.set_fence_started(false);
+            queue.clear_last_enc_render();
+        }
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        if queue.3.get() > 0 {
+        // Fence-ordered CBs drain a prior event once, then clear `.3` so later fence CBs skip it.
+        if fence_ordered {
+            if queue.3.get() > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+                queue.3.set(0);
+            }
+        } else if queue.3.get() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
@@ -4622,7 +4683,9 @@ impl GraphicsBackend for Metal {
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
             Vec::new()
         };
-        if ordered { queue.3.set(queue.3.get() + 1); }
+        if ordered && !fence_ordered {
+            queue.3.set(queue.3.get() + 1);
+        }
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -4888,20 +4951,36 @@ impl GraphicsBackend for Metal {
         // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
         // refuses the re-encode, fills and events are held for the completion handler (`Owed`'s
         // refund), none signalled on the GPU.
+        let had_refused_fills = !refused_fills.is_empty();
         let held =
-            !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
-        if ordered && !held {
+            had_refused_fills && self.encode_blit(&cb, &refused_fills, order).is_err();
+        // Fence-ordered CBs skip the shared-event signal unless refused fills force a drain for
+        // the next CB; leaving fence-order also signals so the next event-ordered CB is race-free.
+        let signal_queue_event = if fence_ordered {
+            had_refused_fills
+        } else {
+            ordered || held
+        };
+        if signal_queue_event && fence_ordered {
+            let n = queue.3.get() + 1;
+            queue.3.set(n);
+        }
+        if signal_queue_event && !held && (ordered || fence_ordered) {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
-        if ordered {
+        if signal_queue_event && (ordered || fence_ordered) {
             events.push((queue.2.clone(), queue.3.get()));
-        } else if held {
+        } else if held && !ordered && !fence_ordered {
             // An unordered queue: its next command buffer waits for this order event, which the
             // handler raises after the fills (see the top, #478).
             let n = queue.3.get() + 1;
             queue.3.set(n);
             events.push((queue.2.clone(), n));
+        }
+        if fence_ordered && had_refused_fills {
+            queue.set_fence_started(false);
+            queue.clear_last_enc_render();
         }
         for (f, v) in work.signals {
             match f.encode_signal(&self.dev, *v) {
@@ -5074,7 +5153,10 @@ impl GraphicsBackend for Metal {
         }
         // The textures this submission reads may still be uploading on the helpers.
         upload_rounds::wait(upload_rounds::started());
-        if cb_carry_enabled() {
+        if fence_ordered && !had_refused_fills {
+            queue.set_fence_started(order.is_some_and(|o| o.is_started()));
+            queue.set_last_enc_render(order.is_some_and(|o| o.ends_render_only()));
+        } else if cb_carry_enabled() && !leave_fence {
             queue.set_last_enc_render(order.is_some_and(|o| o.ends_render_only()));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());

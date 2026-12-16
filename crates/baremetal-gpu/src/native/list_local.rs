@@ -1917,7 +1917,7 @@ fn scan_fast_list_slice(
     mut fast_verify: Option<&mut super::textures::bake::HeapDrawScan<Metal>>,
 ) {
     use super::textures::bake::RootRef;
-    let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
+    let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::with_capacity(16);
     if recorded {
         for &index in fast.bake_cmds.get(start..end).unwrap_or(&[]) {
             scan_one_fast_cmd(t, fast, index, true, scan, &mut fast_verify, &mut root_refs);

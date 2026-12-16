@@ -275,6 +275,23 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.get() != 0) {
             return None;
         }
+        let fence_on_barrier = fence_on_barrier();
+        // `BAREMETAL_QUEUE_FENCE_ORDER`: keep the whole submission as one CB so consecutive
+        // submissions chain on the persistent queue fence instead of a shared-event drain.
+        if self.queue_fence_order
+            && queue.1.get()
+            && !fence_on_barrier
+            && guest.is_empty()
+            && !work.passes.is_empty()
+        {
+            let guest = std::mem::take(guest);
+            return Some(self.submit_passes_parallel_chunks(
+                queue,
+                work,
+                guest,
+                &[0..work.passes.len()],
+            ));
+        }
         let max_workers =
             parallel_max_workers(work.passes.len(), per, self.passes_per_buffer.is_some());
         if max_workers < 2 {
@@ -383,6 +400,17 @@ impl Metal {
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
+        let want_fence_order = self.queue_fence_order
+            && set_on_queue
+            && !fence_on_barrier
+            && num_chunks == 1
+            && guest.is_empty()
+            && !work.passes.is_empty();
+        let qf = want_fence_order.then(|| queue.queue_fence(&self.dev)).flatten();
+        let fence_ordered = qf.is_some();
+        let leave_fence = !fence_ordered && queue.fence_started();
+        let fence_was_started = queue.fence_started();
+        let prior_render_only = queue.last_enc_render();
         let has_hw_rt_compute = work.passes.iter().any(|p| match p {
             Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
             _ => false,
@@ -426,23 +454,52 @@ impl Metal {
         let base_serial = SERIAL.fetch_add(num_chunks as u64, std::sync::atomic::Ordering::AcqRel);
         let mut chunk0_pre_fence: Option<crate::encode_parallel::SendObj<dyn MTLFence>> = None;
         let mut chunk0_waits_encoded = false;
-        if !guest.is_empty() {
-            for (ev, raw) in initial_waits.drain(..) {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+        let mut persistent_fence: Option<(
+            crate::encode_parallel::SendObj<dyn MTLFence>,
+            bool,
+            bool,
+        )> = None;
+        if fence_ordered {
+            if let Some(f) = qf {
+                persistent_fence = Some((
+                    crate::encode_parallel::SendObj(f),
+                    fence_was_started,
+                    prior_render_only,
+                ));
             }
             if base_seq > 0 {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                queue.3.set(0);
             }
-            let guest_order =
-                set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
-            // Carry the guest encoder's fence into the worker in place of the serial
-            // fused compute encoder's buffer barrier.
-            self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
-                .map_err(SubmitFailure::uncommitted)?;
-            chunk0_pre_fence = guest_order
-                .and_then(Order::take_guest_fence)
-                .map(crate::encode_parallel::SendObj);
-            chunk0_waits_encoded = true;
+        } else {
+            let mut leave_pre = None;
+            if leave_fence {
+                leave_pre = queue.queue_fence(&self.dev);
+                queue.set_fence_started(false);
+                queue.clear_last_enc_render();
+            }
+            if !guest.is_empty() {
+                for (ev, raw) in initial_waits.drain(..) {
+                    cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                }
+                if base_seq > 0 {
+                    cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                }
+                let guest_order = set_on_queue.then(|| {
+                    Order::new(&self.dev, false)
+                        .with_fence_pool(&queue.4)
+                        .with_pre_fence(leave_pre.take())
+                });
+                // Carry the guest encoder's fence into the worker in place of the serial
+                // fused compute encoder's buffer barrier.
+                self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
+                    .map_err(SubmitFailure::uncommitted)?;
+                chunk0_pre_fence = guest_order
+                    .and_then(Order::take_guest_fence)
+                    .map(crate::encode_parallel::SendObj);
+                chunk0_waits_encoded = true;
+            } else if let Some(f) = leave_pre {
+                chunk0_pre_fence = Some(crate::encode_parallel::SendObj(f));
+            }
         }
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
@@ -458,7 +515,9 @@ impl Metal {
         for cb in &cbs {
             cb.enqueue();
         }
-        queue.3.set(base_seq + num_chunks as u64);
+        if !fence_ordered {
+            queue.3.set(base_seq + num_chunks as u64);
+        }
 
         let gate_pso = self.gate_pipeline().ok();
         let gates_pso = self.gate_kernel(&self.gates, "gates").ok();
@@ -481,21 +540,30 @@ impl Metal {
         let commit_queue = crate::encode_parallel::ReorderCommitQueue::<PendingChunkCommit>::new();
 
         let mut worker_pool = self.encode_workers.borrow_mut();
-        let mut chunk_outcomes: Vec<(Vec<usize>, Option<String>)> =
-            vec![(Vec::new(), None); num_chunks];
+        let mut chunk_outcomes: Vec<(Vec<usize>, Option<String>, bool, bool, bool)> =
+            vec![(Vec::new(), None, false, false, false); num_chunks];
 
+        let fence_wait_seq = if fence_ordered && base_seq > 0 { base_seq } else { 0 };
         let mut jobs: Vec<_> = cbs
             .into_iter()
             .enumerate()
             .map(|(idx, cb)| {
-                let wait_seq = if idx == 0 {
+                let wait_seq = if fence_ordered {
+                    fence_wait_seq
+                } else if idx == 0 {
                     if chunk0_waits_encoded { 0 } else { base_seq }
                 } else {
                     base_seq + idx as u64
                 };
+                let signal_seq = if fence_ordered {
+                    1
+                } else {
+                    base_seq + idx as u64 + 1
+                };
                 let waits = if idx == 0 { std::mem::take(&mut initial_waits) } else { Vec::new() };
                 let signals = if idx + 1 == num_chunks { std::mem::take(&mut final_signals) } else { Vec::new() };
                 let pre_fence = if idx == 0 { chunk0_pre_fence.take() } else { None };
+                let pers = if idx == 0 { persistent_fence.take() } else { None };
                 let wrap = |v: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
                     v.into_iter().map(|(e, val)| (crate::encode_parallel::SendObj(e), val)).collect::<Vec<_>>()
                 };
@@ -505,11 +573,13 @@ impl Metal {
                     crate::encode_parallel::SendObj(cb),
                     chunks[idx].clone(),
                     wait_seq,
-                    base_seq + idx as u64 + 1,
+                    signal_seq,
                     wrap(waits),
                     wrap(signals),
                     if idx + 1 == num_chunks { work.signals.len() } else { 0 },
                     pre_fence,
+                    pers,
+                    fence_ordered,
                 )
             })
             .collect();
@@ -535,7 +605,7 @@ impl Metal {
                 closures.push(move || {
                     if let Some(job) = job.take() {
                         let _pool = SubmitPool::push();
-                        *outcome = encode_and_commit_chunk(
+                        *outcome = encode_and_commit_chunk_ex(
                             shared,
                             ctx,
                             queue_id,
@@ -550,7 +620,7 @@ impl Metal {
                 });
             }
             pool.dispatch(closures, || {
-                *last_outcome = encode_and_commit_chunk(
+                *last_outcome = encode_and_commit_chunk_ex(
                     &shared,
                     last_ctx,
                     queue_id,
@@ -590,10 +660,26 @@ impl Metal {
 
         let mut refused = Vec::new();
         let mut first_error = None;
-        for (chunk_refused, chunk_err) in chunk_outcomes {
+        let mut ended_started = false;
+        let mut ended_render_only = false;
+        let mut fell_back_event = false;
+        for (chunk_refused, chunk_err, started, render_only, used_event) in chunk_outcomes {
             refused.extend(chunk_refused);
             if first_error.is_none() {
                 first_error = chunk_err;
+            }
+            ended_started = started;
+            ended_render_only = render_only;
+            fell_back_event |= used_event;
+        }
+        if fence_ordered {
+            if fell_back_event {
+                queue.3.set(1);
+                queue.set_fence_started(false);
+                queue.clear_last_enc_render();
+            } else {
+                queue.set_fence_started(ended_started);
+                queue.set_last_enc_render(ended_render_only);
             }
         }
         if first_error.is_none() {
@@ -792,6 +878,7 @@ fn encode_piece_passes<'p>(
     (refused, first_error, refused_fills)
 }
 
+/// Async encode path keeps the original job shape; wraps [`encode_and_commit_chunk_ex`].
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn encode_and_commit_chunk(
     shared: &WorkerShared<'_>,
@@ -815,7 +902,61 @@ pub(super) fn encode_and_commit_chunk(
     ),
     commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
 ) -> (Vec<usize>, Option<String>) {
-    let (chunk_idx, serial, cb_obj, range, wait_seq, signal_seq, waits, signals, signal_count, pre_fence) = job;
+    let (a, b, c, d, e, f, g, h, i, pre) = job;
+    let (refused, err, _, _, _) = encode_and_commit_chunk_ex(
+        shared,
+        ctx,
+        queue_id,
+        queue_event,
+        passes,
+        plans,
+        ambient_passes,
+        (a, b, c, d, e, f, g, h, i, pre, None, false),
+        commit_queue,
+    );
+    (refused, err)
+}
+
+/// Returns `(refused, error, fence_started, ends_render_only, used_queue_event_signal)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn encode_and_commit_chunk_ex(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    queue_id: usize,
+    queue_event: &ProtocolObject<dyn MTLSharedEvent>,
+    passes: &[Pass<'_, Metal>],
+    plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    job: (
+        usize,
+        u64,
+        crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
+        std::ops::Range<usize>,
+        u64,
+        u64,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        usize,
+        Option<crate::encode_parallel::SendObj<dyn MTLFence>>,
+        Option<(crate::encode_parallel::SendObj<dyn MTLFence>, bool, bool)>,
+        bool,
+    ),
+    commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
+) -> (Vec<usize>, Option<String>, bool, bool, bool) {
+    let (
+        chunk_idx,
+        serial,
+        cb_obj,
+        range,
+        wait_seq,
+        signal_seq,
+        waits,
+        signals,
+        signal_count,
+        pre_fence,
+        persistent_fence,
+        fence_ordered,
+    ) = job;
     let cb = &*cb_obj.0;
     for (ev, raw) in &waits {
         cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
@@ -826,26 +967,48 @@ pub(super) fn encode_and_commit_chunk(
     let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
     let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
     let order = shared.set_on_queue.then(|| {
-        Order::new(shared.dev, shared.fence_on_barrier)
-            .with_fence_pool(&local_fence_pool)
-            .with_pre_fence(pre_fence)
+        if let Some((f, started, prior_render_only)) = persistent_fence {
+            Order::with_persistent_fence(
+                shared.dev,
+                f.into_inner(),
+                started,
+                prior_render_only,
+            )
+        } else {
+            Order::new(shared.dev, shared.fence_on_barrier)
+                .with_fence_pool(&local_fence_pool)
+                .with_pre_fence(pre_fence)
+        }
     });
     let order_ref = order.as_ref();
 
     let (refused, first_error, mut refused_fills) =
         encode_piece_passes(shared, ctx, cb, passes, plans, ambient_passes, &range, order_ref);
 
-    let held = !refused_fills.is_empty()
+    let had_refused_fills = !refused_fills.is_empty();
+    let held = had_refused_fills
         && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
+    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
+    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
     drop(order);
     ctx.fence_pool = local_fence_pool.into_inner();
 
+    // Fence-ordered single CB: skip the queue shared-event signal unless refused fills force a
+    // drain so the next CB can wait on `queue.2`.
+    let use_queue_signal = if fence_ordered {
+        had_refused_fills
+    } else {
+        true
+    };
+
     let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
         Vec::with_capacity(signals.len() + 1);
-    if !held {
-        cb.encodeSignalEvent_value(ProtocolObject::from_ref(queue_event), signal_seq);
+    if use_queue_signal {
+        if !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(queue_event), signal_seq);
+        }
+        events.push((queue_event.retain(), signal_seq));
     }
-    events.push((queue_event.retain(), signal_seq));
     for (ev, raw) in signals {
         if !held {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.0), raw);
@@ -945,7 +1108,13 @@ pub(super) fn encode_and_commit_chunk(
             drop(commit);
         },
     );
-    (refused, first_error)
+    (
+        refused,
+        first_error,
+        ended_started,
+        ended_render_only,
+        fence_ordered && use_queue_signal,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
