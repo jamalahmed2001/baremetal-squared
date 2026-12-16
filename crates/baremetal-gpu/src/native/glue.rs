@@ -2147,6 +2147,22 @@ pub(crate) fn fence_poll(fence: This) {
     if FAILED.load(Ordering::Relaxed) {
         return;
     }
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::AtomicU64;
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+        const MIN_POLL_GAP_US: u64 = 250;
+        let now_us = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let prev = LAST_POLL_US.load(Ordering::Relaxed);
+        if now_us.saturating_sub(prev) < MIN_POLL_GAP_US
+            || LAST_POLL_US
+                .compare_exchange(prev, now_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+    }
     let initial = crate::fence::initial(fence);
     if let Some(mut guard) = try_lock_kind(Metric::HoldFence) {
         if let Some(t) = guard.as_mut() {

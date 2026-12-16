@@ -1561,7 +1561,7 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, old));
         }
         // Fresh build at this VA: it is a root, not an alias of something else.
-        self.blas_alias.remove(&guest_va);
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         let builder = match BvhBuilder::with_mode(queue, mode) {
             Ok(builder) => builder,
             Err(reason) => {
@@ -1633,7 +1633,7 @@ impl BvhMetalCache {
         let bottoms = &self.bottom;
         let aliases = &self.blas_alias;
         let tlas = match builder.build_top(bytes, |address| {
-            let root = resolve_alias(aliases, address);
+            let root = resolve_blas_alias_root(aliases, address);
             let hash = blas_hash(address).or_else(|| blas_hash(root))?;
             bottoms
                 .get(&(address, hash))
@@ -1963,7 +1963,7 @@ impl BvhMetalCache {
             {
                 self.bottom.remove(&(guest_va, old));
             }
-            self.blas_alias.remove(&guest_va);
+            clear_stale_blas_alias(&mut self.blas_alias, guest_va);
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
             self.bottom.insert(key, updated);
@@ -1976,7 +1976,7 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, old));
         }
         // Fresh geometry build: this VA is a root again (clear any prior alias role).
-        self.blas_alias.remove(&guest_va);
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         let refittable = allow_update || is_update;
         let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
         if !refittable {
@@ -2031,7 +2031,7 @@ impl BvhMetalCache {
             resolved.clear();
             resolved.reserve(instances.len());
             for inst in instances {
-                let root = resolve_alias(&self.blas_alias, inst.blas_va);
+                let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
                 let hash = self
                     .bottom_generation
                     .get(&inst.blas_va)
@@ -2076,7 +2076,7 @@ impl BvhMetalCache {
         self.blas_touch_gen = self.blas_touch_gen.saturating_add(1);
         let tick = self.blas_touch_gen;
         self.bottom_lru.insert(guest_va, tick);
-        let root = resolve_alias(&self.blas_alias, guest_va);
+        let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
         if root != guest_va {
             self.bottom_lru.insert(root, tick);
         }
@@ -2109,7 +2109,7 @@ impl BvhMetalCache {
             .get(&guest_va)
             .copied()
             .or_else(|| {
-                let root = resolve_alias(&self.blas_alias, guest_va);
+                let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
                 self.bottom_generation.get(&root).copied()
             })
     }
@@ -2119,7 +2119,7 @@ impl BvhMetalCache {
         if self.bottom_generation.contains_key(&guest_va) {
             return true;
         }
-        let root = resolve_alias(&self.blas_alias, guest_va);
+        let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
         root != guest_va && self.bottom_generation.contains_key(&root)
     }
 
@@ -2129,7 +2129,7 @@ impl BvhMetalCache {
         let root = if self.bottom_generation.contains_key(&guest_va) {
             guest_va
         } else {
-            let root = resolve_alias(&self.blas_alias, guest_va);
+            let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
             if root == guest_va || !self.bottom_generation.contains_key(&root) {
                 return None;
             }
@@ -2163,7 +2163,7 @@ impl BvhMetalCache {
         if dst == 0 || src == 0 || dst == src {
             return;
         }
-        let root = resolve_alias(&self.blas_alias, src);
+        let root = resolve_blas_alias_root(&self.blas_alias, src);
         let src_hash = self
             .bottom_generation
             .get(&src)
@@ -2180,11 +2180,7 @@ impl BvhMetalCache {
                     self.bottom.remove(&(dst, old));
                 }
                 self.bottom.insert((dst, hash), bvh);
-                if root != dst {
-                    self.blas_alias.insert(dst, root);
-                } else {
-                    self.blas_alias.remove(&dst);
-                }
+                record_blas_alias(&mut self.blas_alias, dst, root);
                 if let Some(sig) = self.blas_sig.get(&root).copied() {
                     self.blas_sig.insert(dst, sig);
                 }
@@ -2696,15 +2692,44 @@ impl crate::metal::Metal {
     }
 }
 
-/// Follow `dst → root` aliases (bounded) so `A → B → C` resolves to `A`.
-fn resolve_alias(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
-    for _ in 0..8 {
+/// Bounded walk (`dst → root`, ≤16 hops) so `A ← B ← C` resolves `C` to `A`.
+fn resolve_blas_alias_root(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
+    for _ in 0..16 {
         match aliases.get(&va).copied() {
             Some(root) if root != va => va = root,
             _ => break,
         }
     }
     va
+}
+
+/// Insert `dest → root` after resolving `source`; never stores a self-alias.
+fn record_blas_alias(aliases: &mut HashMap<u64, u64>, dest: u64, source: u64) {
+    let root = resolve_blas_alias_root(aliases, source);
+    if root != dest {
+        aliases.insert(dest, root);
+    } else {
+        aliases.remove(&dest);
+    }
+}
+
+/// On a fresh BLAS at `guest_va`: drop its alias entry; retarget any `* → guest_va` to its prior root.
+fn clear_stale_blas_alias(aliases: &mut HashMap<u64, u64>, guest_va: u64) {
+    let prior_root = aliases
+        .get(&guest_va)
+        .copied()
+        .filter(|&root| root != guest_va);
+    aliases.remove(&guest_va);
+    let Some(root) = prior_root else {
+        return;
+    };
+    let retarget: Vec<u64> = aliases
+        .iter()
+        .filter_map(|(&dst, &src)| (src == guest_va).then_some(dst))
+        .collect();
+    for dst in retarget {
+        record_blas_alias(aliases, dst, root);
+    }
 }
 
 /// Hash of BLAS layout fields that affect Metal AS sizes (not buffer pointers/data).
@@ -3135,6 +3160,7 @@ fn update_live_blas(
     geometries: &[LiveTriangleGeom<'_>],
     existing: &Rc<MetalBvh>,
 ) -> Result<Rc<MetalBvh>, Fallback> {
+    clear_stale_blas_alias(&mut cache.blas_alias, guest_va);
     let dev = queue.device();
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
         return Err(Fallback::UnsupportedDevice);
@@ -4066,6 +4092,70 @@ mod a_rt_scratch_per_job {
             sizes.iter().all(|&s| s > 0),
             "all 8 acceleration structures must have non-zero size: {sizes:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod blas_alias_tests {
+    use super::{clear_stale_blas_alias, record_blas_alias, resolve_blas_alias_root};
+    use std::collections::HashMap;
+
+    #[test]
+    fn chained_copy_aliases_resolve_to_root() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        const B: u64 = 0xB000;
+        const C: u64 = 0xC000;
+        // A → B → C (copy/compaction chain): each insert stores dest → root A.
+        record_blas_alias(&mut aliases, B, A);
+        record_blas_alias(&mut aliases, C, B);
+        assert_eq!(aliases.get(&B), Some(&A));
+        assert_eq!(aliases.get(&C), Some(&A), "C must point at root A, not intermediate B");
+        assert_eq!(resolve_blas_alias_root(&aliases, C), A);
+        assert_eq!(resolve_blas_alias_root(&aliases, B), A);
+        assert_eq!(resolve_blas_alias_root(&aliases, A), A);
+    }
+
+    #[test]
+    fn self_alias_is_never_inserted() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        record_blas_alias(&mut aliases, A, A);
+        assert!(aliases.is_empty());
+        // Root already resolves to A: recording dest=A, source=A stays empty.
+        record_blas_alias(&mut aliases, 0xB000, A);
+        record_blas_alias(&mut aliases, A, 0xB000);
+        assert!(!aliases.contains_key(&A), "A → A must not be stored");
+        assert_eq!(aliases.get(&0xB000), Some(&A));
+    }
+
+    #[test]
+    fn fresh_blas_at_alias_clears_stale_without_corrupting_others() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        const B: u64 = 0xB000;
+        const C: u64 = 0xC000;
+        const D: u64 = 0xD000;
+        const E: u64 = 0xE000;
+        const F: u64 = 0xF000;
+        record_blas_alias(&mut aliases, B, A);
+        record_blas_alias(&mut aliases, C, B); // collapses to C → A
+        record_blas_alias(&mut aliases, D, A); // unrelated alias of A
+        record_blas_alias(&mut aliases, E, F); // unrelated chain
+        // Pre-collapsed leftover: someone still pointed at intermediate B.
+        aliases.insert(0xC100, B);
+
+        clear_stale_blas_alias(&mut aliases, B);
+        assert!(!aliases.contains_key(&B), "stale B → A must be cleared");
+        assert_eq!(aliases.get(&C), Some(&A));
+        assert_eq!(aliases.get(&D), Some(&A));
+        assert_eq!(aliases.get(&E), Some(&F));
+        assert_eq!(
+            aliases.get(&0xC100),
+            Some(&A),
+            "aliases that pointed at B retarget to prior root A"
+        );
+        assert_eq!(resolve_blas_alias_root(&aliases, C), A);
     }
 }
 

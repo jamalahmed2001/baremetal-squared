@@ -2561,8 +2561,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 }
 
 /// The value a wait tests: from the pool via an aligned atomic load when the address lies in a
-/// live pool mapping (zero syscalls), else read from the process's own memory through `safe_read`
-/// (which may fault-free fail: the read is checked by the kernel).
+/// live pool mapping (zero syscalls), else a userspace plain read on macOS, else read from the
+/// process's own memory through `safe_read` (which may fault-free fail: the read is checked by
+/// the kernel).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
     if n == 0 {
@@ -2574,6 +2575,10 @@ fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
         return Some(val);
     }
     let mut v = [0u8; 8];
+    #[cfg(target_os = "macos")]
+    if usize::try_from(address).is_ok_and(|a| memory.read_plain(a, &mut v[..n])) {
+        return Some(u64::from_le_bytes(v));
+    }
     crate::native::safe_read(address as *const u8, &mut v[..n]).then(|| u64::from_le_bytes(v))
 }
 
@@ -3040,6 +3045,36 @@ mod timer_cpu_tests {
         assert_eq!(read_title(&memory, addr, 8), Some(word));
         memory.mapped(0x1000, 64, &null_pool, 0);
         assert_eq!(read_title(&memory, 0x1000, 4), None);
+    }
+
+    /// Mapped readable pool returns the exact little-endian value (atomic / plain-read fast
+    /// path); an unmapped address returns `None` without faulting.
+    #[test]
+    fn read_title_plain_read_returns_le_value_and_none_unmapped() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        #[repr(align(16))]
+        struct AlignedPool([u8; 64]);
+
+        let mut backing = Box::new(AlignedPool([0u8; 64]));
+        let base = backing.0.as_ptr() as usize;
+        let va: usize = 0x3000_0000;
+        let memory = PoolTable::default();
+        let info = PoolInfo { id: 8, base, len: backing.0.len(), memory_entry: None };
+        memory.pool_created(&info);
+        memory.mapped(va, backing.0.len(), &info, 0);
+
+        let want: u64 = 0xFEDC_BA98_7654_3210;
+        backing.0[..8].copy_from_slice(&want.to_le_bytes());
+        assert_eq!(read_title(&memory, va as u64, 8), Some(want));
+        assert_eq!(read_title(&memory, va as u64, 4), Some(0x7654_3210));
+        assert_eq!(read_title(&memory, va as u64, 2), Some(0x3210));
+        assert_eq!(read_title(&memory, va as u64, 1), Some(0x10));
+
+        assert_eq!(read_title(&memory, 0, 8), None);
+        assert_eq!(read_title(&memory, 0x1000, 4), None);
+
+        drop(backing);
     }
 
     #[test]
