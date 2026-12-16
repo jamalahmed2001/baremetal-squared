@@ -3,6 +3,7 @@
 use crate::bvh_decode::{self, Instance, Mode, POINTER_BITS, Snapshot};
 pub use crate::bvh_decode::Fallback;
 use crate::rt_gpu_sanitize::{self as sanitize, Mode as SanitizeMode};
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSArray, NSString};
@@ -195,6 +196,22 @@ pub type HwRtMetalBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type SharedBuffer = HwRtMetalBuffer;
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type AccelEncoder = Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>;
+type ComputeEncoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
+
+/// Queued BLAS build/refit deferred while a sanitize compute encoder stays open (batch Compute→BLAS).
+enum PendingBlasOp {
+    Build {
+        structure: AccelerationStructure,
+        desc: Retained<MTLAccelerationStructureDescriptor>,
+        scratch_len: usize,
+    },
+    Refit {
+        source: AccelerationStructure,
+        dest: AccelerationStructure,
+        desc: Retained<MTLAccelerationStructureDescriptor>,
+        scratch_len: usize,
+    },
+}
 
 /// Pack MetalX's `IRRaytracingAccelerationStructureGPUHeader`.
 pub(crate) fn ir_as_slot_header(resource_id: u64, contributions_va: u64) -> [u8; IR_AS_HEADER_BYTES] {
@@ -394,6 +411,8 @@ pub struct MetalTlas {
 struct BlasRefitRing {
     structures: [Option<AccelerationStructure>; TLAS_RING],
     i: usize,
+    /// Cached Metal AS sizes for this VA: `(layout_hash, as_size, refit_scratch, build_scratch)`.
+    sizes_cache: Option<(u64, usize, usize, usize)>,
 }
 
 impl BlasRefitRing {
@@ -470,6 +489,23 @@ pub fn blas_compact_enabled() -> bool {
 fn rt_scratch_per_job_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_SCRATCH_PER_JOB").as_deref() == Ok("1"))
+}
+
+/// `BAREMETAL_METAL_RT_TLAS_USAGE`: PreferFastIntersection (default), `fast` = PreferFastBuild, `none`.
+fn tlas_usage() -> MTLAccelerationStructureUsage {
+    static USAGE: std::sync::OnceLock<MTLAccelerationStructureUsage> = std::sync::OnceLock::new();
+    *USAGE.get_or_init(|| match std::env::var("BAREMETAL_METAL_RT_TLAS_USAGE").as_deref() {
+        Ok("fast") => MTLAccelerationStructureUsage::PreferFastBuild,
+        Ok("none") => MTLAccelerationStructureUsage::None,
+        _ => MTLAccelerationStructureUsage::PreferFastIntersection,
+    })
+}
+
+/// AS-encoder batch kind: BLAS↔TLAS always splits (AGX overlap); same-phase may share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsEncoderPhase {
+    Blas,
+    Tlas,
 }
 
 /// Next per-job scratch `(offset, next_cursor)`; 256 B aligned, wraps to 0 above `cap`.
@@ -604,6 +640,14 @@ pub struct BvhMetalCache {
     /// Open batched AS-build command buffer (committed by [`Self::flush_pending_builds`]).
     pending_cb: Option<CommandBuffer>,
     pending_encoder: Option<AccelEncoder>,
+    /// Phase of [`Self::pending_encoder`] (`None` when no encoder is open).
+    pending_encoder_phase: Option<AsEncoderPhase>,
+    /// Open VF6 sanitize compute encoder (left open across dynamic BLAS refits; ended once before BLAS AS).
+    pending_compute_encoder: Option<ComputeEncoder>,
+    /// BLAS build/refit ops queued while [`Self::pending_compute_encoder`] is open (drained into one AS encoder).
+    pending_blas_ops: Vec<PendingBlasOp>,
+    /// Queue retained for draining [`Self::pending_blas_ops`] from [`Self::flush_pending_builds`].
+    pending_drain_queue: Option<Retained<CommandQueue>>,
     /// Reused Metal queue for batched live AS builds (avoids allocating a queue per BLAS/TLAS).
     build_queue: Option<Retained<CommandQueue>>,
     /// Cross-queue GPU fence: `build_queue` signals; compute/render RTGI waits (`MTLSharedEvent`).
@@ -699,7 +743,7 @@ impl BvhMetalCache {
         self.pending_cb.is_some()
     }
 
-    /// Whether an AS command encoder is open on the pending CB (BLAS+TLAS share one encoder).
+    /// Whether an AS command encoder is open on the pending CB (same-phase batches share it).
     pub fn has_pending_as_encoder(&self) -> bool {
         self.pending_encoder.is_some()
     }
@@ -718,9 +762,23 @@ impl BvhMetalCache {
     /// Signals [`Self::build_event`] so other `MTLCommandQueue`s can GPU-wait before tracing.
     pub fn flush_pending_builds(&mut self) {
         objc2::rc::autoreleasepool(|_| {
+            // Compute → BLAS AS before ending the CB (batched sanitize + deferred BLAS ops).
+            if self.pending_compute_encoder.is_some() || !self.pending_blas_ops.is_empty() {
+                if let Some(q) = self
+                    .pending_drain_queue
+                    .clone()
+                    .or_else(|| self.build_queue.clone())
+                {
+                    let _ = self.drain_pending_blas_ops(&q);
+                } else {
+                    self.end_pending_compute_encoder();
+                    self.pending_blas_ops.clear();
+                }
+            }
             if let Some(encoder) = self.pending_encoder.take() {
                 encoder.endEncoding();
             }
+            self.pending_encoder_phase = None;
             let committed = if let Some(cb) = self.pending_cb.take() {
                 if let Some(event) = self.build_event.as_ref() {
                     let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
@@ -749,6 +807,7 @@ impl BvhMetalCache {
                 false
             };
             self.pending_queue = 0;
+            self.pending_drain_queue = None;
             self.pending_hold.clear();
             self.pending_scratch_cursor = 0;
             self.pending_scratch_gen = None;
@@ -875,6 +934,189 @@ impl BvhMetalCache {
         if let Some(encoder) = self.pending_encoder.take() {
             encoder.endEncoding();
         }
+        self.pending_encoder_phase = None;
+    }
+
+    fn end_pending_compute_encoder(&mut self) {
+        if let Some(encoder) = self.pending_compute_encoder.take() {
+            encoder.endEncoding();
+        }
+    }
+
+    /// End open sanitize compute (once), then drain queued BLAS ops into one Blas AS encoder.
+    fn drain_pending_blas_ops(&mut self, queue: &CommandQueue) -> Result<(), Fallback> {
+        self.end_pending_compute_encoder();
+        if self.pending_blas_ops.is_empty() {
+            return Ok(());
+        }
+        let ops = std::mem::take(&mut self.pending_blas_ops);
+        for op in ops {
+            self.encode_pending_blas_op(queue, op)?;
+        }
+        Ok(())
+    }
+
+    /// Mid-drain scratch wrap: commit BLAS-so-far without dropping holds or advancing sanitize ring.
+    fn commit_pending_cb_for_scratch_wrap(&mut self) {
+        self.end_pending_as_encoder();
+        if let Some(cb) = self.pending_cb.take() {
+            if let Some(event) = self.build_event.as_ref() {
+                let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
+                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
+                for (buf, entries) in self.pending_compact_batches.drain(..) {
+                    if !entries.is_empty() {
+                        self.inflight_compact_batches.push_back(CompactSizeBatch {
+                            signal_val: next,
+                            buf,
+                            entries,
+                        });
+                    }
+                }
+            } else {
+                self.pending_compact_batches.clear();
+            }
+            cb.commit();
+            static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *SYNC_BUILD.get_or_init(|| {
+                std::env::var("BAREMETAL_HW_RT_SYNC_BUILD").as_deref() == Ok("1")
+            }) {
+                cb.waitUntilCompleted();
+            }
+        }
+        self.pending_queue = 0;
+        self.pending_scratch_cursor = 0;
+        self.pending_scratch_gen = None;
+        // Keep pending_hold + pending_drain_queue: remaining BLAS ops still need them.
+    }
+
+    fn encode_pending_blas_op(
+        &mut self,
+        queue: &CommandQueue,
+        op: PendingBlasOp,
+    ) -> Result<(), Fallback> {
+        let dev = queue.device();
+        let scratch_len = match &op {
+            PendingBlasOp::Build { scratch_len, .. } | PendingBlasOp::Refit { scratch_len, .. } => {
+                *scratch_len
+            }
+        };
+        if rt_scratch_per_job_enabled() {
+            let (offset, _) =
+                plan_scratch_offset(self.pending_scratch_cursor, scratch_len, SCRATCH_PER_JOB_CAP);
+            if offset == 0 && self.pending_scratch_cursor > 0 && self.pending_encoder.is_some() {
+                self.commit_pending_cb_for_scratch_wrap();
+            }
+        }
+        let (scratch, offset) = if rt_scratch_per_job_enabled() {
+            self.allocate_scratch_slice(queue, scratch_len)?
+        } else {
+            self.ensure_scratch(&dev, scratch_len)?;
+            (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
+        };
+        self.begin_as_encoder_phase(AsEncoderPhase::Blas);
+        {
+            let encoder = self.pending_encoder_for(queue)?;
+            match op {
+                PendingBlasOp::Build { structure, desc, .. } => {
+                    encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                        &structure, &desc, &scratch, offset,
+                    );
+                }
+                PendingBlasOp::Refit {
+                    source,
+                    dest,
+                    desc,
+                    ..
+                } => {
+                    // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize.
+                    unsafe {
+                        encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                            &source,
+                            &desc,
+                            Some(&dest),
+                            Some(&scratch),
+                            offset,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_pending_blas_build(
+        &mut self,
+        queue: &CommandQueue,
+        structure: &ProtocolObject<dyn MTLAccelerationStructure>,
+        desc: &MTLAccelerationStructureDescriptor,
+        hold: Retained<AnyObject>,
+        scratch_len: usize,
+    ) {
+        if self.pending_drain_queue.is_none() {
+            self.pending_drain_queue = Some(queue.retain());
+        }
+        self.pending_blas_ops.push(PendingBlasOp::Build {
+            structure: structure.retain(),
+            desc: desc.retain(),
+            scratch_len,
+        });
+        self.pending_hold.push(hold);
+    }
+
+    fn queue_pending_blas_refit(
+        &mut self,
+        queue: &CommandQueue,
+        source: &ProtocolObject<dyn MTLAccelerationStructure>,
+        dest: &ProtocolObject<dyn MTLAccelerationStructure>,
+        desc: &MTLAccelerationStructureDescriptor,
+        hold: Retained<AnyObject>,
+        scratch_len: usize,
+    ) {
+        if self.pending_drain_queue.is_none() {
+            self.pending_drain_queue = Some(queue.retain());
+        }
+        self.pending_blas_ops.push(PendingBlasOp::Refit {
+            source: source.retain(),
+            dest: dest.retain(),
+            desc: desc.retain(),
+            scratch_len,
+        });
+        self.pending_hold.push(hold);
+    }
+
+    /// Reuse (or open) the pending sanitize compute encoder on `pending_cb`.
+    fn pending_compute_encoder_for(
+        &mut self,
+        queue: &CommandQueue,
+    ) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>, Fallback> {
+        self.end_pending_as_encoder();
+        let _ = self.pending_cb_for(queue)?;
+        if self.pending_compute_encoder.is_none() {
+            let encoder = self
+                .pending_cb
+                .as_ref()
+                .expect("CB open")
+                .computeCommandEncoder()
+                .ok_or(Fallback::MetalBuildFailed)?;
+            self.pending_compute_encoder = Some(encoder);
+            if self.pending_drain_queue.is_none() {
+                self.pending_drain_queue = Some(queue.retain());
+            }
+        }
+        Ok(self
+            .pending_compute_encoder
+            .as_ref()
+            .expect("pending compute encoder just opened"))
+    }
+
+    /// Split on Blas↔Tlas; reuse encoder for same phase. Returns whether a split occurred.
+    fn begin_as_encoder_phase(&mut self, phase: AsEncoderPhase) -> bool {
+        let split = self.pending_encoder_phase.is_some_and(|p| p != phase);
+        if split {
+            self.end_pending_as_encoder();
+        }
+        self.pending_encoder_phase = Some(phase);
+        split
     }
 
     fn pending_cb_for(
@@ -903,6 +1145,11 @@ impl BvhMetalCache {
         &mut self,
         queue: &CommandQueue,
     ) -> Result<&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, Fallback> {
+        // One encoder at a time: compute must already be ended (via drain_pending_blas_ops).
+        debug_assert!(
+            self.pending_compute_encoder.is_none(),
+            "AS encoder opened while sanitize compute still open"
+        );
         let _ = self.pending_cb_for(queue)?;
         if self.pending_encoder.is_none() {
             let encoder = self
@@ -1027,16 +1274,32 @@ impl BvhMetalCache {
         structure: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        phase: AsEncoderPhase,
+        scratch_len: Option<usize>,
     ) -> Result<(), Fallback> {
-        let dev = queue.device();
-        let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
-        let scratch_len = sizes.buildScratchBufferSize.max(1);
+        let scratch_len = scratch_len.unwrap_or_else(|| {
+            let sizes = queue.device().accelerationStructureSizesWithDescriptor(desc);
+            sizes.buildScratchBufferSize.max(1)
+        });
+        // Batch with open sanitize compute: defer BLAS into pending_blas_ops (one AS encoder later).
+        if phase == AsEncoderPhase::Blas && self.pending_compute_encoder.is_some() {
+            self.queue_pending_blas_build(queue, structure, desc, hold, scratch_len);
+            return Ok(());
+        }
+        // TLAS (or leftover queued BLAS) must run after Compute → BLAS drain.
+        if phase == AsEncoderPhase::Tlas
+            || self.pending_compute_encoder.is_some()
+            || !self.pending_blas_ops.is_empty()
+        {
+            self.drain_pending_blas_ops(queue)?;
+        }
         let (scratch, offset) = if rt_scratch_per_job_enabled() {
             self.allocate_scratch_slice(queue, scratch_len)?
         } else {
-            self.ensure_scratch(&dev, scratch_len)?;
+            self.ensure_scratch(&queue.device(), scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
+        self.begin_as_encoder_phase(phase);
         {
             let encoder = self.pending_encoder_for(queue)?;
             encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
@@ -1092,6 +1355,9 @@ impl BvhMetalCache {
             });
             (buf.clone(), slot)
         };
+        // Compact size queries need an AS encoder; flush batched sanitize→BLAS first.
+        let _ = self.drain_pending_blas_ops(queue);
+        self.begin_as_encoder_phase(AsEncoderPhase::Blas);
         if let Ok(encoder) = self.pending_encoder_for(queue) {
             encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
                 structure,
@@ -1163,6 +1429,11 @@ impl BvhMetalCache {
             let Some(dst) = dev.newAccelerationStructureWithSize(compact_size) else {
                 break;
             };
+            // Compact reads BLAS size; flush batched sanitize→BLAS before encoding compact.
+            if self.drain_pending_blas_ops(queue).is_err() {
+                break;
+            }
+            self.begin_as_encoder_phase(AsEncoderPhase::Blas);
             let Ok(encoder) = self.pending_encoder_for(queue) else {
                 break;
             };
@@ -1214,20 +1485,30 @@ impl BvhMetalCache {
         dest: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        scratch_len: Option<usize>,
     ) -> Result<(), Fallback> {
-        let dev = queue.device();
-        let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
-        let scratch_len = sizes.refitScratchBufferSize.max(1);
+        let scratch_len = scratch_len.unwrap_or_else(|| {
+            let sizes = queue.device().accelerationStructureSizesWithDescriptor(desc);
+            sizes.refitScratchBufferSize.max(1)
+        });
+        if self.pending_compute_encoder.is_some() {
+            self.queue_pending_blas_refit(queue, source, dest, desc, hold, scratch_len);
+            return Ok(());
+        }
+        if !self.pending_blas_ops.is_empty() {
+            self.drain_pending_blas_ops(queue)?;
+        }
         let (scratch, offset) = if rt_scratch_per_job_enabled() {
             self.allocate_scratch_slice(queue, scratch_len)?
         } else {
-            self.ensure_scratch(&dev, scratch_len)?;
+            self.ensure_scratch(&queue.device(), scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
+        self.begin_as_encoder_phase(AsEncoderPhase::Blas);
         {
             let encoder = self.pending_encoder_for(queue)?;
             // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize;
-            // scratch sized from Metal query.
+            // scratch sized from Metal query (or caller-supplied cache).
             unsafe {
                 encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
                     source,
@@ -1280,7 +1561,7 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, old));
         }
         // Fresh build at this VA: it is a root, not an alias of something else.
-        self.blas_alias.remove(&guest_va);
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         let builder = match BvhBuilder::with_mode(queue, mode) {
             Ok(builder) => builder,
             Err(reason) => {
@@ -1352,7 +1633,7 @@ impl BvhMetalCache {
         let bottoms = &self.bottom;
         let aliases = &self.blas_alias;
         let tlas = match builder.build_top(bytes, |address| {
-            let root = resolve_alias(aliases, address);
+            let root = resolve_blas_alias_root(aliases, address);
             let hash = blas_hash(address).or_else(|| blas_hash(root))?;
             bottoms
                 .get(&(address, hash))
@@ -1682,7 +1963,7 @@ impl BvhMetalCache {
             {
                 self.bottom.remove(&(guest_va, old));
             }
-            self.blas_alias.remove(&guest_va);
+            clear_stale_blas_alias(&mut self.blas_alias, guest_va);
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
             self.bottom.insert(key, updated);
@@ -1695,7 +1976,7 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, old));
         }
         // Fresh geometry build: this VA is a root again (clear any prior alias role).
-        self.blas_alias.remove(&guest_va);
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         let refittable = allow_update || is_update;
         let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
         if !refittable {
@@ -1750,7 +2031,7 @@ impl BvhMetalCache {
             resolved.clear();
             resolved.reserve(instances.len());
             for inst in instances {
-                let root = resolve_alias(&self.blas_alias, inst.blas_va);
+                let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
                 let hash = self
                     .bottom_generation
                     .get(&inst.blas_va)
@@ -1795,7 +2076,7 @@ impl BvhMetalCache {
         self.blas_touch_gen = self.blas_touch_gen.saturating_add(1);
         let tick = self.blas_touch_gen;
         self.bottom_lru.insert(guest_va, tick);
-        let root = resolve_alias(&self.blas_alias, guest_va);
+        let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
         if root != guest_va {
             self.bottom_lru.insert(root, tick);
         }
@@ -1828,7 +2109,7 @@ impl BvhMetalCache {
             .get(&guest_va)
             .copied()
             .or_else(|| {
-                let root = resolve_alias(&self.blas_alias, guest_va);
+                let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
                 self.bottom_generation.get(&root).copied()
             })
     }
@@ -1838,7 +2119,7 @@ impl BvhMetalCache {
         if self.bottom_generation.contains_key(&guest_va) {
             return true;
         }
-        let root = resolve_alias(&self.blas_alias, guest_va);
+        let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
         root != guest_va && self.bottom_generation.contains_key(&root)
     }
 
@@ -1848,7 +2129,7 @@ impl BvhMetalCache {
         let root = if self.bottom_generation.contains_key(&guest_va) {
             guest_va
         } else {
-            let root = resolve_alias(&self.blas_alias, guest_va);
+            let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
             if root == guest_va || !self.bottom_generation.contains_key(&root) {
                 return None;
             }
@@ -1882,7 +2163,7 @@ impl BvhMetalCache {
         if dst == 0 || src == 0 || dst == src {
             return;
         }
-        let root = resolve_alias(&self.blas_alias, src);
+        let root = resolve_blas_alias_root(&self.blas_alias, src);
         let src_hash = self
             .bottom_generation
             .get(&src)
@@ -1899,11 +2180,7 @@ impl BvhMetalCache {
                     self.bottom.remove(&(dst, old));
                 }
                 self.bottom.insert((dst, hash), bvh);
-                if root != dst {
-                    self.blas_alias.insert(dst, root);
-                } else {
-                    self.blas_alias.remove(&dst);
-                }
+                record_blas_alias(&mut self.blas_alias, dst, root);
                 if let Some(sig) = self.blas_sig.get(&root).copied() {
                     self.blas_sig.insert(dst, sig);
                 }
@@ -2415,15 +2692,62 @@ impl crate::metal::Metal {
     }
 }
 
-/// Follow `dst → root` aliases (bounded) so `A → B → C` resolves to `A`.
-fn resolve_alias(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
-    for _ in 0..8 {
+/// Bounded walk (`dst → root`, ≤16 hops) so `A ← B ← C` resolves `C` to `A`.
+fn resolve_blas_alias_root(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
+    for _ in 0..16 {
         match aliases.get(&va).copied() {
             Some(root) if root != va => va = root,
             _ => break,
         }
     }
     va
+}
+
+/// Insert `dest → root` after resolving `source`; never stores a self-alias.
+fn record_blas_alias(aliases: &mut HashMap<u64, u64>, dest: u64, source: u64) {
+    let root = resolve_blas_alias_root(aliases, source);
+    if root != dest {
+        aliases.insert(dest, root);
+    } else {
+        aliases.remove(&dest);
+    }
+}
+
+/// On a fresh BLAS at `guest_va`: drop its alias entry; retarget any `* → guest_va` to its prior root.
+fn clear_stale_blas_alias(aliases: &mut HashMap<u64, u64>, guest_va: u64) {
+    let prior_root = aliases
+        .get(&guest_va)
+        .copied()
+        .filter(|&root| root != guest_va);
+    aliases.remove(&guest_va);
+    let Some(root) = prior_root else {
+        return;
+    };
+    let retarget: Vec<u64> = aliases
+        .iter()
+        .filter_map(|(&dst, &src)| (src == guest_va).then_some(dst))
+        .collect();
+    for dst in retarget {
+        record_blas_alias(aliases, dst, root);
+    }
+}
+
+/// Hash of BLAS layout fields that affect Metal AS sizes (not buffer pointers/data).
+fn blas_geom_layout_hash(geometries: &[LiveTriangleGeom<'_>], usage_bits: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    geometries.len().hash(&mut hasher);
+    usage_bits.hash(&mut hasher);
+    for g in geometries {
+        g.vertex_count.hash(&mut hasher);
+        g.vertex_stride.hash(&mut hasher);
+        g.vertex_format.hash(&mut hasher);
+        g.index_count.hash(&mut hasher);
+        g.index_stride.hash(&mut hasher);
+        g.opaque.hash(&mut hasher);
+        g.transform.is_some().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn live_blas_descriptor(
@@ -2566,6 +2890,7 @@ fn prepare_sanitized_overrides(
     if cache.ensure_sanitize(&dev).is_none() {
         return Ok(overrides);
     }
+    // AS encoder cannot stay open alongside sanitize compute; BLAS ops stay queued.
     cache.end_pending_as_encoder();
     let _ = cache.pending_cb_for(queue)?;
 
@@ -2681,83 +3006,81 @@ fn encode_sanitize_jobs(
         let pass = cache.sanitize.as_ref().ok_or(Fallback::MetalBuildFailed)?;
         (pass.scan.clone(), pass.write.clone())
     };
-    let cb = cache.pending_cb_for(queue)?;
-    let encoder = cb
-        .computeCommandEncoder()
-        .ok_or(Fallback::MetalBuildFailed)?;
-
-    for (geom_i, job, rec_buf) in jobs {
-        let g = &geometries[*geom_i];
-        let s = overrides[*geom_i].as_ref().expect("job has override");
-        let params = job.params.bytes();
-        for (pso, is_write) in [(&scan, false), (&write, true)] {
-            encoder.setComputePipelineState(pso);
-            // SAFETY: offsets within resolved title / staging buffers.
-            unsafe {
-                encoder.setBuffer_offset_atIndex(
-                    Some(g.vertex),
-                    job.vertex_bind as usize,
-                    sanitize::VERTICES_INDEX as usize,
-                );
-                let idx_buf = g.index.map(|(b, _)| b);
-                encoder.setBuffer_offset_atIndex(
-                    idx_buf,
-                    job.index_bind as usize,
-                    sanitize::INDICES_INDEX as usize,
-                );
-                if is_write {
+    // Keep one compute encoder open across ~50 dynamic BLAS sanitizes; do not endEncoding yet.
+    let mut hold_recs: Vec<Retained<AnyObject>> = Vec::with_capacity(jobs.len());
+    {
+        let encoder = cache.pending_compute_encoder_for(queue)?;
+        for (geom_i, job, rec_buf) in jobs {
+            let g = &geometries[*geom_i];
+            let s = overrides[*geom_i].as_ref().expect("job has override");
+            let params = job.params.bytes();
+            for (pso, is_write) in [(&scan, false), (&write, true)] {
+                encoder.setComputePipelineState(pso);
+                // SAFETY: offsets within resolved title / staging buffers.
+                unsafe {
                     encoder.setBuffer_offset_atIndex(
-                        Some(&s.vertex),
-                        job.out_vertex_bind as usize,
-                        sanitize::OUT_VERTICES_INDEX as usize,
+                        Some(g.vertex),
+                        job.vertex_bind as usize,
+                        sanitize::VERTICES_INDEX as usize,
                     );
+                    let idx_buf = g.index.map(|(b, _)| b);
                     encoder.setBuffer_offset_atIndex(
-                        s.index.as_ref().map(|(b, _)| &**b),
-                        job.out_index_bind as usize,
-                        sanitize::OUT_INDICES_INDEX as usize,
+                        idx_buf,
+                        job.index_bind as usize,
+                        sanitize::INDICES_INDEX as usize,
                     );
-                } else {
+                    if is_write {
+                        encoder.setBuffer_offset_atIndex(
+                            Some(&s.vertex),
+                            job.out_vertex_bind as usize,
+                            sanitize::OUT_VERTICES_INDEX as usize,
+                        );
+                        encoder.setBuffer_offset_atIndex(
+                            s.index.as_ref().map(|(b, _)| &**b),
+                            job.out_index_bind as usize,
+                            sanitize::OUT_INDICES_INDEX as usize,
+                        );
+                    } else {
+                        encoder.setBuffer_offset_atIndex(
+                            None,
+                            0,
+                            sanitize::OUT_VERTICES_INDEX as usize,
+                        );
+                        encoder.setBuffer_offset_atIndex(
+                            None,
+                            0,
+                            sanitize::OUT_INDICES_INDEX as usize,
+                        );
+                    }
                     encoder.setBuffer_offset_atIndex(
-                        None,
-                        0,
-                        sanitize::OUT_VERTICES_INDEX as usize,
+                        Some(rec_buf),
+                        job.record_bind as usize,
+                        sanitize::RECORDS_INDEX as usize,
                     );
-                    encoder.setBuffer_offset_atIndex(
-                        None,
-                        0,
-                        sanitize::OUT_INDICES_INDEX as usize,
+                    encoder.setBytes_length_atIndex(
+                        NonNull::from(&params).cast(),
+                        sanitize::PARAMS_BYTES,
+                        sanitize::PARAMS_INDEX as usize,
                     );
                 }
-                encoder.setBuffer_offset_atIndex(
-                    Some(rec_buf),
-                    job.record_bind as usize,
-                    sanitize::RECORDS_INDEX as usize,
-                );
-                encoder.setBytes_length_atIndex(
-                    NonNull::from(&params).cast(),
-                    sanitize::PARAMS_BYTES,
-                    sanitize::PARAMS_INDEX as usize,
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: job.groups[0] as usize,
+                        height: job.groups[1] as usize,
+                        depth: job.groups[2] as usize,
+                    },
+                    MTLSize {
+                        width: sanitize::THREADS as usize,
+                        height: 1,
+                        depth: 1,
+                    },
                 );
             }
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                MTLSize {
-                    width: job.groups[0] as usize,
-                    height: job.groups[1] as usize,
-                    depth: job.groups[2] as usize,
-                },
-                MTLSize {
-                    width: sanitize::THREADS as usize,
-                    height: 1,
-                    depth: 1,
-                },
-            );
+            // SAFETY: MTLBuffer is an NSObject subclass.
+            hold_recs.push(unsafe { Retained::cast_unchecked(rec_buf.clone()) });
         }
-        // Hold any overflow single-use record buffer until CB flush.
-        // SAFETY: MTLBuffer is an NSObject subclass.
-        let hold_rec: Retained<AnyObject> = unsafe { Retained::cast_unchecked(rec_buf.clone()) };
-        cache.pending_hold.push(hold_rec);
     }
-    encoder.endEncoding();
+    cache.pending_hold.extend(hold_recs);
     Ok(())
 }
 
@@ -2796,6 +3119,7 @@ fn build_live_blas(
     }
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
+    let build_scratch = sizes.buildScratchBufferSize.max(1);
     let structure = if let Some(existing) = reuse.filter(|s| s.size() >= need) {
         existing.clone()
     } else {
@@ -2810,7 +3134,14 @@ fn build_live_blas(
     };
     // SAFETY: descriptor is an NSObject subclass; retained until flush commits the CB.
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(queue, &structure, &desc, hold)?;
+    cache.encode_build(
+        queue,
+        &structure,
+        &desc,
+        hold,
+        AsEncoderPhase::Blas,
+        Some(build_scratch),
+    )?;
     Ok(MetalBvh {
         structure,
         primitive_nodes: Vec::new(),
@@ -2829,6 +3160,7 @@ fn update_live_blas(
     geometries: &[LiveTriangleGeom<'_>],
     existing: &Rc<MetalBvh>,
 ) -> Result<Rc<MetalBvh>, Fallback> {
+    clear_stale_blas_alias(&mut cache.blas_alias, guest_va);
     let dev = queue.device();
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
         return Err(Fallback::UnsupportedDevice);
@@ -2837,9 +3169,28 @@ fn update_live_blas(
     hold_sanitized(cache, &overrides);
     let sanitized = live_geoms_with_overrides(geometries, &overrides);
     let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
-    desc.setUsage(blas_refit_usage());
-    let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
-    let need = sizes.accelerationStructureSize;
+    let usage = blas_refit_usage();
+    desc.setUsage(usage);
+    let layout_hash = blas_geom_layout_hash(&sanitized, usage.bits() as usize);
+    let cached = cache
+        .blas_refit_pool
+        .get(&guest_va)
+        .and_then(|r| r.sizes_cache)
+        .filter(|(h, _, _, _)| *h == layout_hash);
+    let (need, refit_scratch, build_scratch) = if let Some((_, as_sz, refit_sc, build_sc)) = cached
+    {
+        (as_sz, refit_sc.max(1), build_sc.max(1))
+    } else {
+        let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
+        let entry = (
+            layout_hash,
+            sizes.accelerationStructureSize,
+            sizes.refitScratchBufferSize,
+            sizes.buildScratchBufferSize,
+        );
+        cache.blas_refit_pool.entry(guest_va).or_default().sizes_cache = Some(entry);
+        (entry.1, entry.2.max(1), entry.3.max(1))
+    };
     let (slot, reused) = {
         let ring = cache.blas_refit_pool.entry(guest_va).or_default();
         let slot = ring.next_slot();
@@ -2871,10 +3222,24 @@ fn update_live_blas(
         // Retain source AS until the refit CB commits.
         let hold_src: Retained<AnyObject> =
             unsafe { Retained::cast_unchecked(existing.structure.clone()) };
-        cache.encode_refit(queue, &existing.structure, &dest, &desc, hold)?;
+        cache.encode_refit(
+            queue,
+            &existing.structure,
+            &dest,
+            &desc,
+            hold,
+            Some(refit_scratch),
+        )?;
         cache.pending_hold.push(hold_src);
     } else {
-        cache.encode_build(queue, &dest, &desc, hold)?;
+        cache.encode_build(
+            queue,
+            &dest,
+            &desc,
+            hold,
+            AsEncoderPhase::Blas,
+            Some(build_scratch),
+        )?;
     }
     Ok(Rc::new(MetalBvh {
         structure: dest,
@@ -2988,14 +3353,10 @@ fn build_live_tlas<'a>(
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
     // Default to PreferFastIntersection on macOS 26+ (srt54558 #153: PreferFastBuild inflates
     // 1.8k-2.6k-instance TLAS RTGI traversal cost by +15..25 ms/f on Apple Silicon).
-    let tlas_usage = match std::env::var("BAREMETAL_METAL_RT_TLAS_USAGE").as_deref() {
-        Ok("fast") => MTLAccelerationStructureUsage::PreferFastBuild,
-        Ok("none") => MTLAccelerationStructureUsage::None,
-        _ => MTLAccelerationStructureUsage::PreferFastIntersection,
-    };
-    desc.setUsage(tlas_usage);
+    desc.setUsage(tlas_usage());
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need_as = sizes.accelerationStructureSize;
+    let build_scratch = sizes.buildScratchBufferSize.max(1);
     let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {
         existing
     } else {
@@ -3008,13 +3369,17 @@ fn build_live_tlas<'a>(
         ring.structures[slot] = Some(structure.clone());
         structure
     };
-    // Op::Split (matches metalx): end BLAS encoder so Metal finishes BLAS builds/refits
-    // before the TLAS encoder reads them (AGX AS encoders overlap commands within one encoder).
-    cache.end_pending_as_encoder();
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(queue, &structure, &desc, hold_desc)?;
+    cache.encode_build(
+        queue,
+        &structure,
+        &desc,
+        hold_desc,
+        AsEncoderPhase::Tlas,
+        Some(build_scratch),
+    )?;
     cache.pending_hold.push(hold_buf);
     Ok(MetalTlas {
         structure,
@@ -3121,6 +3486,107 @@ fn resource_id(id: MTLResourceID) -> u64 {
 }
 
 #[cfg(test)]
+mod blas_geom_layout_hash_tests {
+    use super::*;
+
+    fn sample_geom<'a>(
+        vertex: &'a ProtocolObject<dyn MTLBuffer>,
+        vertex_offset: usize,
+        index: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+        transform: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+        vertex_count: u32,
+        index_count: u32,
+        vertex_format: u32,
+        opaque: bool,
+    ) -> LiveTriangleGeom<'a> {
+        LiveTriangleGeom {
+            vertex,
+            vertex_offset,
+            vertex_stride: 12,
+            vertex_count,
+            vertex_format,
+            index,
+            index_stride: 4,
+            index_count,
+            transform,
+            opaque,
+        }
+    }
+
+    #[test]
+    fn layout_hash_matches_identical_layouts_differs_on_fields() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let dev = &metal.dev;
+        let verts_a = upload(dev, &[[0f32; 3]; 3]).expect("verts_a");
+        let verts_b = upload(dev, &[[1f32; 3]; 3]).expect("verts_b");
+        let idx_a = upload(dev, &[0u32, 1, 2]).expect("idx_a");
+        let idx_b = upload(dev, &[2u32, 1, 0]).expect("idx_b");
+        let xform = upload(dev, &[0f32; 12]).expect("xform");
+
+        let mk = |vertex_count, index_count, vertex_format, opaque, with_xform| {
+            sample_geom(
+                &verts_a,
+                0,
+                Some((&idx_a, 0)),
+                if with_xform {
+                    Some((&xform, 0))
+                } else {
+                    None
+                },
+                vertex_count,
+                index_count,
+                vertex_format,
+                opaque,
+            )
+        };
+        let base = mk(3, 3, MTL_FLOAT3, true, false);
+        // Different buffers/offsets must not affect the layout hash.
+        let same_layout = sample_geom(
+            &verts_b,
+            64,
+            Some((&idx_b, 16)),
+            None,
+            3,
+            3,
+            MTL_FLOAT3,
+            true,
+        );
+        let usage = 1usize;
+        let base_hash = blas_geom_layout_hash(std::slice::from_ref(&base), usage);
+        assert_eq!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&same_layout), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(6, 3, MTL_FLOAT3, true, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 6, MTL_FLOAT3, true, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 3, 31, true, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 3, MTL_FLOAT3, false, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 3, MTL_FLOAT3, true, true)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&base), usage + 1)
+        );
+    }
+}
+
+#[cfg(test)]
 mod hw_rt_force_opaque {
     use super::*;
 
@@ -3173,6 +3639,307 @@ mod hw_rt_force_opaque {
         );
         let structure = finish(&queue, &dev, &desc).expect("Apple9 Refit|PreferFastIntersection");
         assert!(structure.size() > 0);
+    }
+}
+
+// Module name sorts early so sanitize OnceLock is armed before other HW-RT GPU tests.
+#[cfg(test)]
+mod a_sanitize_blas_batch_encoder {
+    use super::*;
+
+    fn identity_instance(id: u32, blas_va: u64, tx: f32) -> LiveInstance {
+        LiveInstance {
+            blas_va,
+            transform: [
+                [1.0, 0.0, 0.0, tx],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: id,
+            mask: 0xFF,
+            contribution: 0,
+            flags: 0,
+        }
+    }
+
+    /// Multiple sanitized BLAS refits share one compute encoder + one Blas AS encoder; TLAS follows.
+    #[test]
+    fn sanitized_blas_refits_batch_compute_then_blas_then_tlas() {
+        crate::rt_gpu_sanitize::arm_mode_for_test(crate::rt_gpu_sanitize::Mode::Fix);
+        // SAFETY: test-only process-global env for sync build / flush ordering asserts.
+        unsafe {
+            std::env::set_var("BAREMETAL_HW_RT_SYNC_BUILD", "1");
+        }
+
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            crate::rt_gpu_sanitize::disarm_mode_for_test();
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            crate::rt_gpu_sanitize::disarm_mode_for_test();
+            return;
+        }
+
+        const N: usize = 4;
+        let mut vbufs = Vec::with_capacity(N);
+        let mut ibufs = Vec::with_capacity(N);
+        for i in 0..N {
+            let x = i as f32 * 2.0;
+            let verts: [[f32; 3]; 3] = [
+                [x, 0.0, 0.0],
+                [x + 1.0, 0.0, 0.0],
+                [x, 1.0, 0.0],
+            ];
+            let indices: [u32; 3] = [0, 1, 2];
+            vbufs.push(upload(&dev, &verts).expect("verts"));
+            ibufs.push(upload(&dev, &indices).expect("indices"));
+        }
+
+        // Seed refittable BLASes + TLAS, then flush so the next frame only batches refits.
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            for i in 0..N {
+                let geom = LiveTriangleGeom {
+                    vertex: &vbufs[i],
+                    vertex_offset: 0,
+                    vertex_stride: 12,
+                    vertex_count: 3,
+                    vertex_format: MTL_FLOAT3,
+                    index: Some((&ibufs[i], 0)),
+                    index_stride: 4,
+                    index_count: 3,
+                    transform: None,
+                    opaque: true,
+                };
+                cache
+                    .ensure_blas(
+                        &queue,
+                        0xB100 + i as u64,
+                        1,
+                        &[geom],
+                        0x51C0 + i as u64,
+                        false,
+                        true,
+                    )
+                    .expect("initial sanitized BLAS");
+            }
+            let instances: Vec<LiveInstance> = (0..N)
+                .map(|i| identity_instance(10 + i as u32, 0xB100 + i as u64, 0.0))
+                .collect();
+            let _ = cache
+                .ensure_tlas(&queue, 0xC100, 1, &instances)
+                .expect("seed TLAS");
+            cache.flush_pending_builds();
+        }
+
+        // Per-frame path: N sanitized refits must share one compute encoder + queue BLAS ops.
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            for i in 0..N {
+                let x = i as f32 * 2.0 + 0.25;
+                let verts: [[f32; 3]; 3] = [
+                    [x, 0.0, 0.0],
+                    [x + 1.0, 0.0, 0.0],
+                    [x, 1.0, 0.0],
+                ];
+                // SAFETY: shared upload buffer; CPU write before AS encode.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        verts.as_ptr().cast::<u8>(),
+                        vbufs[i].contents().as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(&verts),
+                    );
+                }
+                let geom = LiveTriangleGeom {
+                    vertex: &vbufs[i],
+                    vertex_offset: 0,
+                    vertex_stride: 12,
+                    vertex_count: 3,
+                    vertex_format: MTL_FLOAT3,
+                    index: Some((&ibufs[i], 0)),
+                    index_stride: 4,
+                    index_count: 3,
+                    transform: None,
+                    opaque: true,
+                };
+                cache
+                    .ensure_blas(
+                        &queue,
+                        0xB100 + i as u64,
+                        2,
+                        &[geom],
+                        0x51C0 + i as u64,
+                        true,
+                        true,
+                    )
+                    .expect("sanitized BLAS refit");
+            }
+            assert!(
+                cache.pending_compute_encoder.is_some(),
+                "sanitize compute encoder must stay open across BLAS refit batch"
+            );
+            assert_eq!(
+                cache.pending_blas_ops.len(),
+                N,
+                "each sanitized BLAS refit must queue into pending_blas_ops"
+            );
+            assert!(
+                cache.pending_encoder.is_none(),
+                "BLAS AS encoder must not open while sanitize compute is batching"
+            );
+
+            let instances: Vec<LiveInstance> = (0..N)
+                .map(|i| identity_instance(10 + i as u32, 0xB100 + i as u64, 0.0))
+                .collect();
+            let _tlas = cache
+                .ensure_tlas(&queue, 0xC100, 2, &instances)
+                .expect("batched TLAS after sanitized BLAS refits");
+
+            // Drain order: compute ended → BLAS AS drained → TLAS phase open.
+            assert!(
+                cache.pending_compute_encoder.is_none(),
+                "TLAS must end pending_compute_encoder first"
+            );
+            assert!(
+                cache.pending_blas_ops.is_empty(),
+                "TLAS must drain pending_blas_ops into one Blas AS encoder"
+            );
+            assert_eq!(
+                cache.pending_encoder_phase,
+                Some(AsEncoderPhase::Tlas),
+                "after BLAS drain, TLAS must open its own AS encoder phase"
+            );
+            assert!(cache.has_pending_builds() && cache.has_pending_as_encoder());
+            cache.flush_pending_builds();
+            assert!(cache.pending_compute_encoder.is_none());
+            assert!(cache.pending_blas_ops.is_empty());
+            assert!(!cache.has_pending_builds());
+        }
+
+        // RayQuery must hit valid geometry after Compute → BLAS → TLAS flush.
+        let (bound, children) = {
+            let cache = metal.bvh_metal.borrow();
+            let key = cache.latest_top.expect("latest TLAS");
+            let tlas = cache.top.get(&key).expect("tlas");
+            (tlas.structure.clone(), tlas.children.clone())
+        };
+        let shader = NSString::from_str(
+            r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void batch_probe(instance_acceleration_structure accel [[buffer(0)]],
+                        device uint *out [[buffer(1)]],
+                        uint id [[thread_position_in_grid]]) {
+    // Nudged triangles sit at x = i*2+0.25 .. i*2+1.25; probe centers.
+    float xs[4] = {0.5f, 2.5f, 4.5f, 6.5f};
+    ray r;
+    r.origin = float3(xs[id], 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[id] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+}
+"#,
+        );
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(&shader, None)
+            .unwrap();
+        let function = lib
+            .newFunctionWithName(&NSString::from_str("batch_probe"))
+            .unwrap();
+        let pso = metal
+            .dev
+            .newComputePipelineStateWithFunction_error(&function)
+            .unwrap();
+        let out = metal
+            .dev
+            .newBufferWithLength_options(N * 4, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        {
+            let cb = queue.commandBuffer().unwrap();
+            if let Some((event, value)) = metal.hw_rt_sync_event() {
+                if value > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
+                }
+            }
+            let encoder = cb.computeCommandEncoder().unwrap();
+            encoder.setComputePipelineState(&pso);
+            // SAFETY: bindings match the kernel.
+            unsafe {
+                encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+                encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+            }
+            for child in &children {
+                encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+            }
+            encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+            let size = MTLSize {
+                width: N,
+                height: 1,
+                depth: 1,
+            };
+            encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+            encoder.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(
+                cb.status(),
+                MTLCommandBufferStatus::Completed,
+                "{:?}",
+                cb.error()
+            );
+        }
+        // SAFETY: GPU finished; N u32 hit ids.
+        let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), N) };
+        for (i, &id) in words.iter().enumerate() {
+            assert_eq!(id, 10 + i as u32, "RayQuery must hit sanitized BLAS instance {i}");
+        }
+
+        crate::rt_gpu_sanitize::disarm_mode_for_test();
+    }
+}
+
+#[cfg(test)]
+mod as_encoder_phase_tests {
+    use super::*;
+
+    #[test]
+    fn phase_state_machine_splits_only_on_blas_tlas_transitions() {
+        let mut cache = BvhMetalCache::default();
+        assert_eq!(cache.pending_encoder_phase, None);
+
+        // BLAS → BLAS: no split
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Blas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Blas));
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Blas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Blas));
+
+        // BLAS → TLAS: splits
+        assert!(cache.begin_as_encoder_phase(AsEncoderPhase::Tlas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Tlas));
+
+        // TLAS → TLAS: no split
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Tlas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Tlas));
+
+        // TLAS → BLAS: splits
+        assert!(cache.begin_as_encoder_phase(AsEncoderPhase::Blas));
+        assert_eq!(cache.pending_encoder_phase, Some(AsEncoderPhase::Blas));
+
+        cache.flush_pending_builds();
+        assert_eq!(cache.pending_encoder_phase, None);
+
+        assert!(!cache.begin_as_encoder_phase(AsEncoderPhase::Tlas));
+        cache.end_pending_as_encoder();
+        assert_eq!(cache.pending_encoder_phase, None);
     }
 }
 
@@ -3284,7 +4051,7 @@ mod a_rt_scratch_per_job {
                 cache.pending_scratch_cursor > 0,
                 "per-job scratch cursor must advance past offset 0"
             );
-            // TLAS must join the same AS encoder (no mid-batch encoder split).
+            // TLAS opens a new AS encoder after BLAS (phase split) on the same pending CB.
             let instances: Vec<LiveInstance> = (0..N)
                 .map(|i| LiveInstance {
                     blas_va: 0xD100 + i as u64,
@@ -3325,6 +4092,70 @@ mod a_rt_scratch_per_job {
             sizes.iter().all(|&s| s > 0),
             "all 8 acceleration structures must have non-zero size: {sizes:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod blas_alias_tests {
+    use super::{clear_stale_blas_alias, record_blas_alias, resolve_blas_alias_root};
+    use std::collections::HashMap;
+
+    #[test]
+    fn chained_copy_aliases_resolve_to_root() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        const B: u64 = 0xB000;
+        const C: u64 = 0xC000;
+        // A → B → C (copy/compaction chain): each insert stores dest → root A.
+        record_blas_alias(&mut aliases, B, A);
+        record_blas_alias(&mut aliases, C, B);
+        assert_eq!(aliases.get(&B), Some(&A));
+        assert_eq!(aliases.get(&C), Some(&A), "C must point at root A, not intermediate B");
+        assert_eq!(resolve_blas_alias_root(&aliases, C), A);
+        assert_eq!(resolve_blas_alias_root(&aliases, B), A);
+        assert_eq!(resolve_blas_alias_root(&aliases, A), A);
+    }
+
+    #[test]
+    fn self_alias_is_never_inserted() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        record_blas_alias(&mut aliases, A, A);
+        assert!(aliases.is_empty());
+        // Root already resolves to A: recording dest=A, source=A stays empty.
+        record_blas_alias(&mut aliases, 0xB000, A);
+        record_blas_alias(&mut aliases, A, 0xB000);
+        assert!(!aliases.contains_key(&A), "A → A must not be stored");
+        assert_eq!(aliases.get(&0xB000), Some(&A));
+    }
+
+    #[test]
+    fn fresh_blas_at_alias_clears_stale_without_corrupting_others() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        const B: u64 = 0xB000;
+        const C: u64 = 0xC000;
+        const D: u64 = 0xD000;
+        const E: u64 = 0xE000;
+        const F: u64 = 0xF000;
+        record_blas_alias(&mut aliases, B, A);
+        record_blas_alias(&mut aliases, C, B); // collapses to C → A
+        record_blas_alias(&mut aliases, D, A); // unrelated alias of A
+        record_blas_alias(&mut aliases, E, F); // unrelated chain
+        // Pre-collapsed leftover: someone still pointed at intermediate B.
+        aliases.insert(0xC100, B);
+
+        clear_stale_blas_alias(&mut aliases, B);
+        assert!(!aliases.contains_key(&B), "stale B → A must be cleared");
+        assert_eq!(aliases.get(&C), Some(&A));
+        assert_eq!(aliases.get(&D), Some(&A));
+        assert_eq!(aliases.get(&E), Some(&F));
+        assert_eq!(
+            aliases.get(&0xC100),
+            Some(&A),
+            "aliases that pointed at B retarget to prior root A"
+        );
+        assert_eq!(resolve_blas_alias_root(&aliases, C), A);
     }
 }
 

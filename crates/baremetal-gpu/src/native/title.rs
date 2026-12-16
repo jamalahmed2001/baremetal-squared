@@ -1172,6 +1172,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        self.submit_with_signals(queue, segments, &[]);
+    }
+
+    /// [`Self::submit_synced`] plus same-queue Signals enqueued before the one [`Self::pump`].
+    pub(crate) fn submit_with_signals(
+        &mut self,
+        queue: usize,
+        segments: Vec<(NativeList<B>, Vec<Wait>)>,
+        signals: &[(usize, u64, u64)],
+    ) {
         (self.handles.pause)();
         let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
@@ -1201,12 +1211,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
             self.held.push(queue, Item::Segment(seg, Vec::new()));
         }
+        for &(fence, initial, value) in signals {
+            self.enqueue_signal_no_pump(queue, fence, initial, value);
+        }
         self.pump();
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
     /// until submission succeeds, including when no earlier work is held.
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
+        self.enqueue_signal_no_pump(queue, fence, initial, value);
+        self.pump();
+    }
+
+    /// [`Self::signal_queue`] without the final [`Self::pump`] (for attach-to-work coalescing).
+    pub(crate) fn enqueue_signal_no_pump(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         (self.handles.pause)();
         let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
         if value > r.0 {
@@ -1231,7 +1250,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.actions.insert(n, action);
         self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
         self.held.push(queue, Item::Signal(n, 0));
-        self.pump();
     }
 
     /// Queues a host-only fence signal behind the work on `queue`, without adding the fence to
@@ -2561,8 +2579,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 }
 
 /// The value a wait tests: from the pool via an aligned atomic load when the address lies in a
-/// live pool mapping (zero syscalls), else read from the process's own memory through `safe_read`
-/// (which may fault-free fail: the read is checked by the kernel).
+/// live pool mapping (zero syscalls), else a userspace plain read on macOS, else read from the
+/// process's own memory through `safe_read` (which may fault-free fail: the read is checked by
+/// the kernel).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
     if n == 0 {
@@ -2574,6 +2593,10 @@ fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
         return Some(val);
     }
     let mut v = [0u8; 8];
+    #[cfg(target_os = "macos")]
+    if usize::try_from(address).is_ok_and(|a| memory.read_plain(a, &mut v[..n])) {
+        return Some(u64::from_le_bytes(v));
+    }
     crate::native::safe_read(address as *const u8, &mut v[..n]).then(|| u64::from_le_bytes(v))
 }
 
@@ -3040,6 +3063,36 @@ mod timer_cpu_tests {
         assert_eq!(read_title(&memory, addr, 8), Some(word));
         memory.mapped(0x1000, 64, &null_pool, 0);
         assert_eq!(read_title(&memory, 0x1000, 4), None);
+    }
+
+    /// Mapped readable pool returns the exact little-endian value (atomic / plain-read fast
+    /// path); an unmapped address returns `None` without faulting.
+    #[test]
+    fn read_title_plain_read_returns_le_value_and_none_unmapped() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        #[repr(align(16))]
+        struct AlignedPool([u8; 64]);
+
+        let mut backing = Box::new(AlignedPool([0u8; 64]));
+        let base = backing.0.as_ptr() as usize;
+        let va: usize = 0x3000_0000;
+        let memory = PoolTable::default();
+        let info = PoolInfo { id: 8, base, len: backing.0.len(), memory_entry: None };
+        memory.pool_created(&info);
+        memory.mapped(va, backing.0.len(), &info, 0);
+
+        let want: u64 = 0xFEDC_BA98_7654_3210;
+        backing.0[..8].copy_from_slice(&want.to_le_bytes());
+        assert_eq!(read_title(&memory, va as u64, 8), Some(want));
+        assert_eq!(read_title(&memory, va as u64, 4), Some(0x7654_3210));
+        assert_eq!(read_title(&memory, va as u64, 2), Some(0x3210));
+        assert_eq!(read_title(&memory, va as u64, 1), Some(0x10));
+
+        assert_eq!(read_title(&memory, 0, 8), None);
+        assert_eq!(read_title(&memory, 0x1000, 4), None);
+
+        drop(backing);
     }
 
     #[test]
@@ -3848,5 +3901,37 @@ mod gpu_wait_lowering_tests {
         assert_eq!(c3.len(), 1);
         assert_eq!(c3[0].queue, q3);
         assert_eq!(c3[0].waits, vec![(vf, seq2)]);
+    }
+
+    /// Work + same-queue signal via `submit_with_signals` is one execute, not two.
+    #[test]
+    fn submit_with_signals_attaches_to_single_execute() {
+        let va: usize = 0x5800_0000;
+        let (_backing, memory) = test_pool(309, va);
+        let mut t = Title::new(EventWaitBackend::new(false), memory);
+        t.set_texture_back(false);
+
+        let q = *t.queue(1).unwrap();
+        let f = t.fence(20, 0).unwrap();
+        let f_id = f.0;
+
+        t.submit_synced(1, vec![(fill_list(va as u64, 0x11), vec![])]);
+        t.signal_queue(1, 20, 0, 7);
+        let separate = t.host.backend.take_submits();
+        assert_eq!(separate.len(), 2, "submit then signal must be two executes without coalescing");
+        assert!(separate[0].passes > 0);
+        assert_eq!(separate[1].signals, vec![(f_id, 7)]);
+        assert_eq!(separate[1].passes, 0, "standalone signal is an empty CB");
+
+        t.submit_with_signals(1, vec![(fill_list((va + 16) as u64, 0x22), vec![])], &[(20, 0, 9)]);
+        let coalesced = t.host.backend.take_submits();
+        assert_eq!(coalesced.len(), 1, "work + same-queue signal must share one execute");
+        assert_eq!(coalesced[0].queue, q);
+        assert!(coalesced[0].passes > 0);
+        assert!(
+            coalesced[0].signals.iter().any(|&(id, v)| id == f_id && v == 9),
+            "fence signal must be attached to the work CB: {:?}",
+            coalesced[0].signals
+        );
     }
 }

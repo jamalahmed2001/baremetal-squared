@@ -795,14 +795,14 @@ impl<B: ComputeBackend> Pages<B> {
 
     pub fn byte_len(&self) -> usize { self.len }
 
-    /// Whether the leading `words.len()` dwords already stored in this shared GPU buffer match
-    /// `words` bit-for-bit.
-    pub fn words_equal(&self, words: &[u32]) -> bool {
+    /// Whether the table starts with exactly `words` (a rebuild that would write them again).
+    pub fn holds(&self, words: &[u32]) -> bool {
         if words.len() * 4 > self.len {
             return false;
         }
-        // SAFETY: `words.len() * 4 <= self.len` in the host shared buffer owned by `self.buf`.
-        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) == words }
+        // SAFETY: inside the buffer `buf` keeps, which is dword aligned; only the host writes it.
+        let current = unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) };
+        current == words
     }
 
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
@@ -1433,6 +1433,18 @@ mod tests {
         }
         assert_eq!(def.keys.len(), PAIRS - 1);
         assert_eq!(chunked.keys.len(), PAIRS);
+    }
+
+    #[test]
+    fn pages_holds_matching_prefix_and_rejects_mismatch_or_oversize() {
+        let backend = crate::native::host::mirror_tests::Recording::default();
+        let pages = Pages::new(&backend, 64).unwrap();
+        let words = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        pages.write(&words);
+        assert!(pages.holds(&words));
+        assert!(pages.holds(&words[..2]));
+        assert!(!pages.holds(&[0x1111_1111, 0x2222_2222, 0x3333_3333, 0xDEAD_BEEF]));
+        assert!(!pages.holds(&[0u32; 1 << 14]));
     }
 
     #[test]

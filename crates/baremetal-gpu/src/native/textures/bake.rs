@@ -1393,15 +1393,84 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
-    pool_gen: u64,
+    /// Pool generation at last scan/revalidation. `Cell` so an unrelated remap can bump it on a
+    /// cache hit without `HashMap::get_mut` (same pattern as [`Self::validated_frame`]).
+    pool_gen: std::cell::Cell<u64>,
     /// Last presented frame (`crate::frame::current()`) at which this held segment was freshly
     /// scanned or revalidated (`BAREMETAL_HELD_REVAL_ONCE_A_FRAME`, default ON).
     validated_frame: std::cell::Cell<u64>,
 }
 
+/// Same 64 KiB page overlap test as `host.rs::refresh_spans`'s `pool_touched`.
+fn pool_range_overlaps_changed(addr: u64, len: u64, changed: &[(usize, usize)]) -> bool {
+    const PAGE: u64 = 1 << 16;
+    let a = (addr & !(PAGE - 1)) as usize;
+    let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+    let i = changed.partition_point(|&(_, end)| end <= a);
+    changed.get(i).is_some_and(|&(start, _)| start < b as usize)
+}
+
+/// Whether any held-segment dependency (buffers, table-record spans, texture-index words) overlaps
+/// pool remap ranges from [`PoolTable::changed_since`].
+fn held_deps_overlap_pool_changes<B: PresentBackend + DescriptorBackend>(
+    bufs: &[BufRec],
+    deps: &HeldDeps<B>,
+    changed: &[(usize, usize)],
+) -> bool {
+    if changed.is_empty() {
+        return false;
+    }
+    for b in bufs {
+        if pool_range_overlaps_changed(b.addr, b.len as u64, changed) {
+            return true;
+        }
+    }
+    for (heap, at, end, _) in &deps.records {
+        let step = u64::from(crate::descriptor::increment(u32::from(heap.kind == HeapKind::Sampler)).unwrap_or(32));
+        let addr = heap.start.saturating_add((*at as u64).saturating_mul(step));
+        let len = ((*end as u64).saturating_sub(*at as u64)).saturating_mul(step);
+        if pool_range_overlaps_changed(addr, len, changed) {
+            return true;
+        }
+    }
+    for &(addr, _) in &deps.words {
+        if pool_range_overlaps_changed(addr, 4, changed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `true` when `deps.pool_gen` still matches `pool_gen`, or when it is older but
+/// [`PoolTable::changed_since`] shows no overlap with this segment's dependencies (fail-closed on
+/// log overflow). `since_cache` dedupes `changed_since` per distinct cached generation.
+fn held_pool_gen_ok<B: PresentBackend + DescriptorBackend>(
+    memory: &PoolTable,
+    bufs: &[BufRec],
+    deps: &HeldDeps<B>,
+    pool_gen: u64,
+    since_cache: &mut HashMap<u64, Option<Vec<(usize, usize)>>>,
+) -> bool {
+    let cached = deps.pool_gen.get();
+    if cached == pool_gen {
+        return true;
+    }
+    if cached > pool_gen {
+        return false;
+    }
+    let changed = since_cache
+        .entry(cached)
+        .or_insert_with(|| memory.changed_since(cached));
+    match changed.as_ref() {
+        Some(ranges) => !held_deps_overlap_pool_changes(bufs, deps, ranges),
+        None => false,
+    }
+}
+
 /// `BAREMETAL_HELD_REVAL_ONCE_A_FRAME` (default ON; `0` off): skip re-hashing unchanged held
 /// command-list segments across the ~17 intra-frame submissions once validated in the current
-/// presented frame (`pool_gen` changes and brand-new held segments still scan immediately).
+/// presented frame (overlapping pool remaps and brand-new held segments still scan immediately;
+/// unrelated remaps keep the cache via [`held_pool_gen_ok`]).
 pub(in crate::native) fn held_reval_once_a_frame() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_HELD_REVAL_ONCE_A_FRAME").as_deref() != Ok("0"))
@@ -1413,6 +1482,91 @@ pub(in crate::native) fn parallel_sync_named_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_SYNC_NAMED").as_deref() != Ok("0"))
 }
+
+#[inline]
+fn native_list_scan_cmd_count<B: PresentBackend + DescriptorBackend>(list: &NativeList<B>) -> usize {
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        list.heap_draw_cmds.len()
+    } else {
+        list.cmds.len()
+    }
+}
+
+fn warm_native_list_readable<B: PresentBackend + DescriptorBackend>(
+    title: &Title<B>,
+    list: &NativeList<B>,
+    cache: &mut HashMap<u64, bool>,
+) {
+    let mut note = |heap: &Rc<NativeHeap<B>>| {
+        cache
+            .entry(heap.start)
+            .or_insert_with(|| title.host.records_readable_heap(heap));
+    };
+    for cmd in &list.cmds {
+        match cmd {
+            Cmd::Draw {
+                heaps: (Some(h), _),
+                root,
+                ..
+            }
+            | Cmd::Dispatch {
+                heaps: (Some(h), _),
+                root,
+                ..
+            } => {
+                note(h);
+                for r in root.iter().flatten() {
+                    if let Root::Table(th, _) = r {
+                        note(th);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_native_list_scan_chunks<B: PresentBackend + DescriptorBackend>(
+    list: &NativeList<B>,
+    chunk_size: usize,
+    out: &mut Vec<KeepListScanChunk<B>>,
+) {
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        let n = list.heap_draw_cmds.len();
+        if n == 0 {
+            return;
+        }
+        let mut start = 0;
+        while start < n {
+            let end = (start + chunk_size).min(n);
+            out.push(KeepListScanChunk::Slice {
+                list: list as *const NativeList<B>,
+                start,
+                end,
+            });
+            start = end;
+        }
+    } else if !list.cmds.is_empty() {
+        out.push(KeepListScanChunk::Whole(list as *const NativeList<B>));
+    }
+}
+
+enum KeepListScanChunk<B: PresentBackend + DescriptorBackend> {
+    Slice {
+        list: *const NativeList<B>,
+        start: usize,
+        end: usize,
+    },
+    Whole(*const NativeList<B>),
+}
+// SAFETY: chunks claimed once; list refs stay live until helpers::run joins + merge.
+unsafe impl<B: PresentBackend + DescriptorBackend> Sync for KeepListScanChunk<B> {}
+impl<B: PresentBackend + DescriptorBackend> Clone for KeepListScanChunk<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B: PresentBackend + DescriptorBackend> Copy for KeepListScanChunk<B> {}
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
 fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -> u64 {
@@ -1426,7 +1580,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0, validated_frame: std::cell::Cell::new(0) };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0) };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -2306,6 +2460,9 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// With `bufs`: the records and words read besides.
     deps: Option<HeldDeps<B>>,
     since: Option<std::time::Instant>,
+    /// Reused across `ensure_sources_with_fast` Off/Verify calls (avoids per-heap `Vec::new`).
+    ensure_misses: Vec<(usize, bool)>,
+    ensure_miss_records: Vec<[u8; 12]>,
 }
 
 /// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
@@ -2373,6 +2530,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             bufs: None,
             deps: None,
             since: None,
+            ensure_misses: Vec::new(),
+            ensure_miss_records: Vec::new(),
         }
     }
 
@@ -2433,6 +2592,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.bufs = None;
         self.deps = None;
         self.since = None;
+        self.ensure_misses.clear();
+        self.ensure_miss_records.clear();
     }
 
     /// Lightweight reset when taking back a scratch scan that was already cleared on restore.
@@ -2477,6 +2638,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.bufs = None;
         self.deps = None;
         self.since = None;
+        self.ensure_misses.clear();
+        self.ensure_miss_records.clear();
     }
 
     pub(crate) fn visit_draw<'a>(
@@ -3908,7 +4071,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Takes the 6-slot parallel list-scan worker pool (matches SYNC_THREADS; creates on first use).
-    #[cfg(target_os = "macos")]
     pub(crate) fn take_bake_scan_workers(&mut self, fast: bool) -> Box<[HeapDrawScan<B>; 6]> {
         let memory = self.host.memory();
         match self.bake_scan_workers.take() {
@@ -3918,7 +4080,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Returns workers after merge; clears in place so the next submit reuses capacity.
-    #[cfg(target_os = "macos")]
     pub(crate) fn put_bake_scan_workers(&mut self, mut workers: Box<[HeapDrawScan<B>; 6]>) {
         let memory = self.host.memory();
         for w in workers.iter_mut() {
@@ -3934,19 +4095,39 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         #[cfg(target_os = "macos")]
         let _ensure = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncNamedEnsure);
+        // Park miss scratch on Title so Off/Verify ensure can reuse it while `scan` is borrowed.
+        let mut misses = std::mem::take(&mut scan.ensure_misses);
+        let mut miss_records = std::mem::take(&mut scan.ensure_miss_records);
+        misses.clear();
+        miss_records.clear();
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
         for (part, work) in [(&mut scan.draws, Work::Draws), (&mut scan.dispatches, Work::Dispatches)] {
             for slot in &mut part.heaps {
                 let Some(heap) = slot.heap.take() else { continue };
                 slot.clear_bits();
-                if slot.indices.len() > 1 {
+                if slot.indices.is_empty() {
+                    slot.draws = 0;
+                    continue;
+                }
+                // Bitset/ordered scans often already produce sorted unique indices.
+                if slot.indices.len() > 1 && !slot.indices.is_sorted() {
                     slot.indices.sort_unstable();
                 }
-                self.ensure_heap_draw_sources(&heap, &slot.indices, &slot.pipeline, slot.draws, work);
+                self.ensure_heap_draw_sources_into(
+                    &heap,
+                    &slot.indices,
+                    &slot.pipeline,
+                    slot.draws,
+                    work,
+                    &mut misses,
+                    &mut miss_records,
+                );
                 slot.indices.clear();
                 slot.draws = 0;
             }
         }
+        scan.ensure_misses = misses;
+        scan.ensure_miss_records = miss_records;
         self.restore_bake_scan_scratch(scan);
         BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
     }
@@ -3999,6 +4180,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         tracing::debug!("BAREMETAL_BAKE_SCAN_FAST=verify: transient concurrent mutation during scan");
                     }
                 }
+            } else if fast_mode == FastMode::On && parallel_sync_named_enabled() {
+                let collected: Vec<&NativeList<B>> = lists.collect();
+                self.visit_lists_heap_draws(&collected, &mut scan);
             } else {
                 for list in lists {
                     scan.visit_native_list(self, list);
@@ -4007,6 +4191,115 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         self.scan_held(&mut scan);
         self.finish_heap_draw_scan(scan);
+    }
+
+    /// Scans `lists` into `scan`; ≥128 cmds → 6-way `bake_scan_workers` + shared table dedup.
+    fn visit_lists_heap_draws(&mut self, lists: &[&NativeList<B>], scan: &mut HeapDrawScan<B>) {
+        const PARALLEL_MIN_CMDS: usize = 128;
+        const SLOTS: usize = 6;
+
+        let total_cmds: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
+        if total_cmds < PARALLEL_MIN_CMDS {
+            for &list in lists {
+                scan.visit_native_list(self, list);
+            }
+            return;
+        }
+
+        let chunk_size = total_cmds.div_ceil(SLOTS).clamp(8, 128);
+        let mut work_items: Vec<KeepListScanChunk<B>> =
+            Vec::with_capacity(total_cmds.div_ceil(chunk_size).saturating_add(lists.len()));
+        for &list in lists {
+            push_native_list_scan_chunks(list, chunk_size, &mut work_items);
+        }
+        if work_items.is_empty() {
+            return;
+        }
+
+        self.host.begin_mirror_scope();
+        let mut readable = HashMap::default();
+        for &list in lists {
+            warm_native_list_readable(self, list, &mut readable);
+        }
+
+        let resources_lock = std::sync::Mutex::new(());
+        let shared_tables = SharedTableScanDedup::default();
+        let fast = scan.fast;
+        let memory = self.host.memory();
+        let mut workers = self.take_bake_scan_workers(fast);
+        let readable_ptr = &readable as *const _;
+        let lock_ptr = &resources_lock as *const std::sync::Mutex<()>;
+        let tables_ptr = &shared_tables as *const SharedTableScanDedup;
+        for w in workers.iter_mut() {
+            w.prepare_worker_reuse(memory.clone(), fast, readable_ptr, lock_ptr, tables_ptr);
+        }
+
+        use std::cell::UnsafeCell;
+        let outs: [UnsafeCell<HeapDrawScan<B>>; SLOTS] = (*workers).map(UnsafeCell::new);
+        struct Outs<B: PresentBackend + DescriptorBackend>(*const [UnsafeCell<HeapDrawScan<B>>; SLOTS]);
+        // SAFETY: each slot claimed once; pointee lives until after join + merge.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for Outs<B> {}
+        struct Ctx<B: PresentBackend + DescriptorBackend> {
+            title: *const Title<B>,
+            work: *const [KeepListScanChunk<B>],
+        }
+        // SAFETY: TITLE held; lists immutable for the duration of helpers::run.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for Ctx<B> {}
+
+        let outs_ptr = Outs(&outs);
+        let ctx = Ctx {
+            title: self as *const Title<B>,
+            work: work_items.as_slice() as *const [KeepListScanChunk<B>],
+        };
+        let next_item = AtomicUsize::new(0);
+        let next_slot = AtomicUsize::new(0);
+        let work = || {
+            let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+            if slot >= SLOTS {
+                return;
+            }
+            let (outs_ref, ctx_ref) = (&outs_ptr, &ctx);
+            // SAFETY: slot claimed once; outs/ctx live until join.
+            let (local, title, items) = unsafe {
+                (
+                    &mut *(*outs_ref.0)[slot].get(),
+                    &*ctx_ref.title,
+                    &*ctx_ref.work,
+                )
+            };
+            loop {
+                let i = next_item.fetch_add(1, Ordering::Relaxed);
+                let Some(chunk) = items.get(i) else { break };
+                match *chunk {
+                    KeepListScanChunk::Slice { list, start, end } => {
+                        // SAFETY: list outlives helpers::run (caller holds refs).
+                        let list = unsafe { &*list };
+                        local.visit_native_list_cmd_indices(
+                            title,
+                            list,
+                            &list.heap_draw_cmds[start..end],
+                        );
+                    }
+                    KeepListScanChunk::Whole(list) => {
+                        // SAFETY: list outlives helpers::run (caller holds refs).
+                        local.visit_native_list(title, unsafe { &*list });
+                    }
+                }
+            }
+        };
+        if !super::helpers::run(&work) {
+            for _ in 0..SLOTS {
+                work();
+            }
+        }
+        let mut reused = outs.map(|cell| cell.into_inner());
+        for w in reused.iter_mut() {
+            scan.merge_from(w);
+        }
+        self.put_bake_scan_workers(Box::new(reused));
+        drop(shared_tables);
+        drop(resources_lock);
+        drop(work_items);
     }
 
     /// Submission-sync pass accepting pre-deduplicated recording-time [`BindlessHints`] so callers
@@ -4036,7 +4329,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// [`Self::scan_held`] in the given modes. `BAREMETAL_BAKE_HELD_ONCE` keeps a segment's
-    /// result across submissions until `pool_gen`, the segment, or its dependencies change.
+    /// result across submissions until an overlapping pool remap, the segment, or its
+    /// dependencies change (unrelated remaps keep the cache via [`held_pool_gen_ok`]).
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
@@ -4079,6 +4373,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
         // Prefill `hashed` / `records_hashed` on the helpers so `held_unchanged` is O(1) per span.
+        let mut pool_since = HashMap::default();
         if !probe && held.len() >= 8 && sub_fast && parallel_held_reval_enabled() {
             self.prehash_held_reval(
                 held,
@@ -4092,6 +4387,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 records_hashed,
                 reval_tlb,
                 readable_heaps,
+                &mut pool_since,
             );
         }
         for (n, list) in held.iter().enumerate() {
@@ -4111,14 +4407,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 twice_missed += d;
             }
             let key = Rc::as_ptr(list) as usize;
-            // Kept only while `pool_gen`, table records, and buffer bytes still match.
+            // Kept while hash_mode/age match and either pool_gen matches or changed_since shows no
+            // overlap with this segment's buffers / table records / texture-index words.
             let hit = match cache.get(&key).filter(|e| {
-                e.6.hash_mode == hash_mode
-                    && e.6.pool_gen == pool_gen
-                    && serial.saturating_sub(e.1) <= age
+                e.6.hash_mode == hash_mode && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if skip_same_frame && e.6.validated_frame.get() == cur_frame {
+                    if !held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since) {
+                        changed += 1;
+                        None
+                    } else if skip_same_frame && e.6.validated_frame.get() == cur_frame {
+                        e.6.pool_gen.set(pool_gen);
                         Some(&e.2)
                     } else if self.held_unchanged(
                         &e.4,
@@ -4130,6 +4429,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         reval_tlb,
                         readable_heaps,
                     ) {
+                        e.6.pool_gen.set(pool_gen);
                         e.6.validated_frame.set(cur_frame);
                         revalidated += 1;
                         Some(&e.2)
@@ -4246,7 +4546,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode,
-            pool_gen: self.host.memory().generation(),
+            pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(crate::frame::current()),
         });
         // The caller's scan opens the mirror scope when it absorbs this.
@@ -4284,6 +4584,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         records_hashed: &mut HashMap<(u64, usize, usize), HeldHash>,
         map_cache: &mut MapCache,
         readable_heaps: &mut HashMap<u64, bool>,
+        pool_since: &mut HashMap<u64, Option<Vec<(usize, usize)>>>,
     ) {
         struct RecJob {
             key: (u64, usize, usize),
@@ -4316,9 +4617,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let key = Rc::as_ptr(list) as usize;
             let Some(e) = cache.get(&key) else { continue };
             if e.6.hash_mode != hash_mode
-                || e.6.pool_gen != pool_gen
                 || serial.saturating_sub(e.1) > age
                 || skip_frame.is_some_and(|f| e.6.validated_frame.get() == f)
+                || !held_pool_gen_ok(&memory, &e.4, &e.6, pool_gen, pool_since)
             {
                 continue;
             }
@@ -4646,7 +4947,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Legacy,
-            pool_gen: self.host.memory().generation(),
+            pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(0),
         });
         sub.visit_native_list(self, list);
@@ -4673,7 +4974,34 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         draws: u64,
         work: Work,
     ) -> Sources {
-        self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, ensure_memo_mode(), ensure_fast_mode())
+        let (mut misses, mut miss_records) = self.take_ensure_miss_scratch();
+        let found = self.ensure_heap_draw_sources_into(heap, indices, pipeline, draws, work, &mut misses, &mut miss_records);
+        self.put_ensure_miss_scratch(misses, miss_records);
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_heap_draw_sources_into(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+        draws: u64,
+        work: Work,
+        misses: &mut Vec<(usize, bool)>,
+        miss_records: &mut Vec<[u8; 12]>,
+    ) -> Sources {
+        self.ensure_sources_with_fast_into(
+            heap,
+            indices,
+            pipeline,
+            draws,
+            work,
+            ensure_memo_mode(),
+            ensure_fast_mode(),
+            misses,
+            miss_records,
+        )
     }
 
     /// [`Self::ensure_heap_draw_sources`] with the memo mode (`BAREMETAL_ENSURE_MEMO`).
@@ -4689,6 +5017,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, memo, ensure_fast_mode())
     }
 
+    fn take_ensure_miss_scratch(&mut self) -> (Vec<(usize, bool)>, Vec<[u8; 12]>) {
+        if let Some(s) = self.bake_scan_scratch.as_mut() {
+            let mut misses = std::mem::take(&mut s.ensure_misses);
+            let mut miss_records = std::mem::take(&mut s.ensure_miss_records);
+            misses.clear();
+            miss_records.clear();
+            (misses, miss_records)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    fn put_ensure_miss_scratch(&mut self, misses: Vec<(usize, bool)>, miss_records: Vec<[u8; 12]>) {
+        if let Some(s) = self.bake_scan_scratch.as_mut() {
+            s.ensure_misses = misses;
+            s.ensure_miss_records = miss_records;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_sources_with_fast(
         &mut self,
@@ -4699,6 +5046,38 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         work: Work,
         memo: Option<bool>,
         fast: FastMode,
+    ) -> Sources {
+        if fast == FastMode::On {
+            return self.ensure_sources_fast_on(heap, indices, pipeline, draws, work);
+        }
+        let (mut misses, mut miss_records) = self.take_ensure_miss_scratch();
+        let found = self.ensure_sources_with_fast_into(
+            heap,
+            indices,
+            pipeline,
+            draws,
+            work,
+            memo,
+            fast,
+            &mut misses,
+            &mut miss_records,
+        );
+        self.put_ensure_miss_scratch(misses, miss_records);
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_sources_with_fast_into(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+        draws: u64,
+        work: Work,
+        memo: Option<bool>,
+        fast: FastMode,
+        misses: &mut Vec<(usize, bool)>,
+        miss_records: &mut Vec<[u8; 12]>,
     ) -> Sources {
         if fast == FastMode::On {
             return self.ensure_sources_fast_on(heap, indices, pipeline, draws, work);
@@ -4730,23 +5109,35 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     fast_skips.insert(index, (record, None));
                     continue;
                 }
-                match dense.get(index) {
-                    EnsureFastSlot::NonTextureRecord { record: r } if crate::native::host::same_record(&r, &record) => {
+                match dense.get_mut(index) {
+                    Some(EnsureFastSlot::NonTextureRecord { record: r }) if crate::native::host::same_record(r, &record) => {
                         neg_hits += 1;
                         fast_skips.insert(index, (record, None));
                     }
-                    EnsureFastSlot::NonTextureObj { record: r, object_epoch: ep } if crate::native::host::same_record(&r, &record) && ep == object_epoch => {
-                        neg_hits += 1;
-                        fast_skips.insert(index, (record, None));
-                    }
-                    EnsureFastSlot::Texture { record: r, key, version, rv_epoch, .. }
-                        if crate::native::host::same_record(&r, &record)
-                            && images_cur.get(index) == Some(&key)
-                            && (rv_epoch == rv_epoch_now || resource_versions.get(&key).copied().unwrap_or(0) == version)
-                            && mirrored_cur.get(index).is_some_and(|st| st.carries(&record, key, version)) =>
+                    Some(EnsureFastSlot::NonTextureObj { record: r, object_epoch: ep })
+                        if crate::native::host::same_record(r, &record) && *ep == object_epoch =>
                     {
+                        neg_hits += 1;
+                        fast_skips.insert(index, (record, None));
+                    }
+                    Some(EnsureFastSlot::Texture {
+                        record: r,
+                        key,
+                        version,
+                        rv_epoch,
+                        ..
+                    }) if crate::native::host::same_record(r, &record)
+                        && images_cur.get(index) == Some(key)
+                        && (*rv_epoch == rv_epoch_now
+                            || resource_versions.get(key).copied().unwrap_or(0) == *version)
+                        && mirrored_cur
+                            .get(index)
+                            .is_some_and(|st| st.carries(&record, *key, *version)) =>
+                    {
+                        // Refresh so the next On submission can skip resource_versions entirely.
+                        *rv_epoch = rv_epoch_now;
                         tex_hits += 1;
-                        fast_skips.insert(index, (record, Some((key, version))));
+                        fast_skips.insert(index, (record, Some((*key, *version))));
                     }
                     _ => {}
                 }
@@ -4767,8 +5158,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // Read each slot and check the memo outside the view table's lock (#13): memo hits and
         // non-view records take no lock and allocate nothing, and `entry_record` never runs under
         // the view table's lock.
-        let mut misses = Vec::new();
-        let mut miss_records = Vec::new();
+        misses.clear();
+        miss_records.clear();
         for &index in indices {
             let record = self.host.entry_record(heap, index);
             // The full pass below ends with the texture shown and nothing queued, and stamps it
@@ -4803,10 +5194,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // the view table. The make pass below takes no lock of it: nothing there records or
         // forgets a view. The title may rewrite these slots meanwhile (#46): the dense memo below
         // keeps the record that was decoded, never a re-read one (#31).
-        let shown = crate::native::host::NativeHost::<B>::records_shown(&miss_records);
+        let shown = crate::native::host::NativeHost::<B>::records_shown(miss_records);
         #[cfg(test)]
         tests::AFTER_MISS_DECODE.with(|f| f.borrow_mut().as_mut().map(|f| f()));
-        for (((index, memoed), shown), rec) in misses.into_iter().zip(shown).zip(miss_records) {
+        for (((index, memoed), shown), rec) in misses.drain(..).zip(shown).zip(miss_records.drain(..)) {
             // No "no texture" memo: that answer also depends on the object behind the record, which
             // can turn into a texture with the record unchanged.
             let Some((key, placed)) = shown.and_then(crate::native::host::NativeHost::<B>::shown_texture) else {
@@ -5207,10 +5598,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             for (index, record, key, placed) in tex_slow.drain(..) {
                 found.textures += 1;
                 let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
-                let shown = heap.shows_at(index) == Some(key)
-                    && self.host.texture_at(key).is_some()
-                    && mir == "mir=ok";
-                if !shown {
+                let shows_key = heap.shows_at(index) == Some(key);
+                let has_tex = self.host.texture_at(key).is_some();
+                let shown = shows_key && has_tex && mir == "mir=ok";
+                let shows_key = if !shown {
                     found.null += 1;
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
@@ -5246,7 +5637,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             "a heap-indexed draw names a texture its entry did not show: made again before the draw"
                         );
                     }
-                }
+                    now
+                } else {
+                    true
+                };
                 let owner = self.owner_of(key);
                 let owner = self.sharing_object(owner).unwrap_or(owner);
                 let stamp = self.sync_serial.saturating_add(1);
@@ -5278,7 +5672,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
-                    && heap.shows_at(index) == Some(key)
+                    && shows_key
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
                 if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
@@ -5824,6 +6218,98 @@ mod tests {
         drop((memory, slots, scratch));
     }
 
+    /// Version-matched Texture hits must refresh `rv_epoch` so the next submission skips
+    /// `resource_versions` entirely; a real version bump must still invalidate cleanly and match Off.
+    #[test]
+    fn ensure_sources_fast_on_refreshes_rv_epoch_on_version_matched_hit() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let texture = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = texture as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let index = 2usize;
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, View::Shader(key, None));
+        let record = crate::native::host::record_at(handle);
+
+        t.host.register_texture(key, &Rc::new(11));
+        let version = t.host.resource_version(key);
+        assert!(version > 0);
+        assert!(t.host.mirror(handle).is_ok_and(|done| done));
+        assert_eq!(heap.shows_at(index), Some(key));
+
+        // Prime the dense Texture slot via the slow path, then stale rv_epoch only.
+        let primed = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(primed.textures, 1);
+        // Bump resources_epoch via an unrelated key so this texture's version stays valid.
+        t.host.register_texture(key ^ 0x1000, &Rc::new(22));
+        let rv_epoch_now = t.host.resources_epoch();
+        assert!(rv_epoch_now > version);
+        assert_eq!(t.host.resource_version(key), version);
+        {
+            let dense = t.ensure_dense.get_mut(&heap.start).expect("dense");
+            let Some(EnsureFastSlot::Texture {
+                rv_epoch,
+                images_ver,
+                mirrored_ver,
+                version: slot_ver,
+                ..
+            }) = dense.get_mut(index)
+            else {
+                panic!("expected Texture dense slot after prime");
+            };
+            assert_eq!(*slot_ver, version);
+            *rv_epoch = 0;
+            // Keep map versions current so only the stale rv_epoch forces a HashMap confirm.
+            *images_ver = heap.images.borrow().of.version();
+            *mirrored_ver = heap.mirrored.borrow().version();
+        }
+
+        let on = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on.textures, 1);
+        assert_eq!(on.memo_hits, 1, "version match must still hit");
+        match t.ensure_dense[&heap.start].get(index) {
+            EnsureFastSlot::Texture { rv_epoch, version: v, record: r, .. } => {
+                assert!(crate::native::host::same_record(&r, &record));
+                assert_eq!(v, version);
+                assert_eq!(rv_epoch, t.host.resources_epoch(), "rv_epoch refreshed on version-matched hit");
+            }
+            _ => panic!("expected Texture slot after version-matched hit"),
+        }
+
+        let on_again = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on_again.textures, 1);
+        assert_eq!(on_again.memo_hits, 1, "refreshed rv_epoch enables O(1) hit next time");
+
+        let off = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(
+            (on_again.textures, on_again.null, on_again.made, on_again.still_null, on_again.not_uploaded),
+            (off.textures, off.null, off.made, off.still_null, off.not_uploaded),
+            "On hit output must match Off"
+        );
+
+        t.host.register_texture(key, &Rc::new(33));
+        assert_ne!(t.host.resource_version(key), version);
+        let after_bump = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(after_bump.memo_hits, 0, "version advance must miss the stale dense slot");
+        assert_eq!(after_bump.textures, 1);
+        assert_eq!(after_bump.made, 1, "miss must re-mirror the updated texture version");
+        let steady_after_bump = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(steady_after_bump.memo_hits, 1, "dense slot refreshed to new version");
+        let off_bump = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(
+            (steady_after_bump.textures, steady_after_bump.null, steady_after_bump.made, steady_after_bump.still_null),
+            (off_bump.textures, off_bump.null, off_bump.made, off_bump.still_null),
+        );
+        drop((memory, slots));
+    }
+
     /// The CPU fast-path switches of #1 are on with nothing set, off with `0`, and keep `verify`.
     #[test]
     fn fast_modes_default_on_zero_off_verify_kept() {
@@ -6113,7 +6599,7 @@ mod tests {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
-            pool_gen: 0,
+            pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
         });
         held_scan.visit_draw(
@@ -6131,7 +6617,7 @@ mod tests {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
-            pool_gen: 0,
+            pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
         });
         held_scan.visit_draw(
@@ -6658,6 +7144,112 @@ mod tests {
         drop((pool_mem, records));
     }
 
+    /// Parallel `visit_lists_heap_draws` (multi-list and single ≥128) must match serial finds.
+    #[test]
+    fn parallel_keep_heap_draw_sources_matches_serial_multi_and_single_large() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{ComputePso, NativeList};
+        use crate::native::memory::PoolObserver as _;
+        use baremetal_backend::resources::HeapKind;
+
+        if !parallel_sync_named_enabled() {
+            return;
+        }
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        pool_mem[0] = 7;
+        pool_mem[1] = 19;
+        pool_mem[2] = 23;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7100_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 64 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 64).unwrap();
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7100_0000, 256));
+
+        let heap_b = Binding {
+            heap: true,
+            name: "parallel_keep".into(),
+            table_entries: vec![(0, 1)],
+            bake_buf_masks: Some({
+                let mut m = [0u64; 16];
+                m[0] = 1;
+                m
+            }),
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_b),
+        });
+
+        let make_list = |n: usize, idx_base: u32| {
+            let mut list = NativeList::<Recording>::default();
+            list.set_heaps(Some(&heap), None);
+            list.set_compute_pipeline(&pso);
+            list.set_compute_root_table(0, &heap, 0);
+            for i in 0..n {
+                list.set_compute_root_constants(1, &[idx_base.wrapping_add(i as u32) % 64]);
+                list.dispatch(1, 1, 1).unwrap();
+            }
+            assert_eq!(list.heap_draw_cmds_synced, list.cmds.len());
+            list
+        };
+
+        let assert_parallel_matches = |title: &mut Title<Recording>, lists: &[&NativeList<Recording>]| {
+            let total: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
+            assert!(
+                total >= 128,
+                "fixture needs ≥128 scan cmds for parallel path, got {total}"
+            );
+            let mut serial = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+            for &list in lists {
+                serial.visit_native_list(title, list);
+            }
+            let expected = serial.found_sorted_by_work();
+            assert!(
+                !expected[0].is_empty() || !expected[1].is_empty(),
+                "fixture must discover at least one heap index"
+            );
+
+            for _ in 0..3 {
+                let mut parallel = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+                title.visit_lists_heap_draws(lists, &mut parallel);
+                assert_eq!(
+                    parallel.found_sorted_by_work(),
+                    expected,
+                    "parallel keep scan must match serial visit_native_list"
+                );
+            }
+        };
+
+        // Multi-list: 4×36 synced heap draws (≥128 across lists).
+        let multi: [NativeList<Recording>; 4] = [
+            make_list(36, 0),
+            make_list(36, 1),
+            make_list(36, 2),
+            make_list(36, 3),
+        ];
+        let multi_refs: [&NativeList<Recording>; 4] = [&multi[0], &multi[1], &multi[2], &multi[3]];
+        assert_parallel_matches(&mut title, &multi_refs);
+
+        // Single large list ≥128 cmds chunked across workers.
+        let large = make_list(160, 5);
+        assert!(native_list_scan_cmd_count(&large) >= 128);
+        assert_parallel_matches(&mut title, &[&large]);
+
+        drop((pool_mem, records));
+    }
+
     /// Repeated draws/dispatches with identical root table spans and CBVs must match a legacy
     /// (`fast=false`) scan's `found_sorted_by_work` (exact-claim + buffer dedup is bit-exact).
     #[test]
@@ -6729,5 +7321,91 @@ mod tests {
         assert_eq!(once.found_sorted_by_work(), deduped);
 
         drop((pool_mem, records));
+    }
+
+    /// Unrelated pool remaps must not force a held-segment rescan; overlapping remaps must.
+    #[test]
+    fn held_scan_skips_unrelated_pool_gen_and_rescans_overlapping() {
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Binding, NativeList, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut buf_bytes = [0u32; 1024];
+        buf_bytes[1023] = 3;
+        let data = buf_bytes.as_mut_ptr();
+        let va = 0x10000usize;
+        let pool = PoolInfo {
+            id: 1,
+            base: data as usize,
+            len: std::mem::size_of_val(&buf_bytes),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = [0u32; 8 * 8];
+        let records = views.as_mut_ptr();
+        let heap = t.host.heap(HeapKind::Resource, records as u64, 8).unwrap();
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            heap: true,
+            views: vec![(1, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_view(1, va as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+
+        let scan = |t: &mut Title<Recording>| {
+            t.sync_serial += 1;
+            let mut scan = HeapDrawScan::new(mem.clone());
+            t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+            (
+                scan.found().0,
+                t.held_scanned.values().next().map(|e| e.1),
+                t.held_scanned.values().next().map(|e| e.6.pool_gen.get()),
+            )
+        };
+
+        let (found, serial0, gen0) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        let serial0 = serial0.expect("cached");
+        let gen0 = gen0.expect("cached");
+
+        // (a) Map/unmap an unrelated 64 KiB range far from the held CBV — cache hit.
+        let mut other = vec![0u8; 0x1_0000];
+        let other_pool = PoolInfo {
+            id: 2,
+            base: other.as_mut_ptr() as usize,
+            len: other.len(),
+            memory_entry: None,
+        };
+        mem.mapped(0x8000_0000, 0x1_0000, &other_pool, 0);
+        assert!(mem.generation() > gen0, "unrelated map must bump pool_gen");
+        let (found, serial, pool_g) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        assert_eq!(serial, Some(serial0), "unrelated remap must not rescan held segment");
+        assert_eq!(pool_g, Some(mem.generation()), "hit must refresh cached pool_gen");
+        mem.unmapped(0x8000_0000, 0x1_0000);
+        let (found, serial, _) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        assert_eq!(serial, Some(serial0), "unrelated unmap must not rescan held segment");
+
+        // (b) Remap the held CBV's own range — cache miss / rescan.
+        mem.unmapped(va, pool.len);
+        mem.mapped(va, pool.len, &pool, 0);
+        let (found, serial, _) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        assert_ne!(serial, Some(serial0), "overlapping pool remap must force a rescan");
+
+        drop((buf_bytes, views, other));
     }
 }

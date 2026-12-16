@@ -221,9 +221,53 @@ impl<'a> Order<'a> {
         }
     }
 
+    /// Persistent queue-wide fence (`BAREMETAL_QUEUE_FENCE_ORDER`): one `MTLFence` shared across CBs.
+    fn with_persistent_fence(
+        dev: &'a ProtocolObject<dyn MTLDevice>,
+        fence: MtlFence,
+        started: bool,
+        prior_render_only: bool,
+    ) -> Self {
+        Self {
+            dev,
+            single: Some((fence, Cell::new(started))),
+            fence_pool: None,
+            pool_cursor: Cell::new(0),
+            prev_wave: RefCell::new(Vec::new()),
+            curr_wave: RefCell::new(Vec::new()),
+            prev_wave_render_only: Cell::new(false),
+            curr_wave_render_only: Cell::new(prior_render_only),
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        self.single.as_ref().is_some_and(|(_, s)| s.get())
+    }
+
     fn with_fence_pool(mut self, fence_pool: &'a RefCell<Vec<MtlFence>>) -> Self {
         self.fence_pool = Some(fence_pool);
         self
+    }
+
+    /// `BAREMETAL_CB_CARRY`: reuse an already-updated persistent queue fence (`fence_pool[0]`)
+    /// from the prior command buffer that ended render-only so the first render encoder waits
+    /// before fragment only (never sets `started = true` on a fresh un-updated `MTLFence`).
+    fn carry_from_prior_render(&mut self) {
+        if let Some(pool) = self.fence_pool
+            && let Some(shared_fence) = pool.borrow().first().cloned()
+            && self.single.is_some()
+        {
+            self.single = Some((shared_fence, Cell::new(true)));
+            self.curr_wave_render_only.set(true);
+        }
+    }
+
+    /// Whether this order's single fence was last updated by a render-only wave.
+    fn ends_render_only(&self) -> bool {
+        self.single
+            .as_ref()
+            .is_some_and(|(_, started)| started.get())
+            && self.curr_wave_render_only.get()
     }
 
     /// Seeds this `Order` with an `MTLFence` already updated by an earlier encoder on the same
@@ -387,12 +431,37 @@ fn rr_frag_wait_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_RR_FRAG_WAIT").as_deref() == Ok("1"))
 }
 
+fn cb_carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CB_CARRY").as_deref() == Ok("1"))
+}
+
 fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool) -> MTLRenderStages {
     if enabled && signal_render_only && allow_frag {
         MTLRenderStages::Fragment
     } else {
         MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh
     }
+}
+
+/// Whether attaching `a` and attaching `b` write the same texels in the same format (#745 C1.2).
+pub(super) fn same_attachment_tex(a: &Texture, b: &Texture) -> bool {
+    if a.target_layers != b.target_layers {
+        return false;
+    }
+    if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+        return true;
+    }
+    let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+        return false;
+    };
+    Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+        && a.tex.pixelFormat() == b.tex.pixelFormat()
+        && a.tex.textureType() == b.tex.textureType()
+        && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+        && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+        && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+        && a.tex.arrayLength() == b.tex.arrayLength()
 }
 
 fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
@@ -408,6 +477,56 @@ fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
 
 fn render_allows_rr_frag_wait(rp: &RenderPass<'_, Metal>) -> bool {
     rp.draws.iter().all(|d| !draw_blocks_rr_frag_wait(d))
+}
+
+#[cfg(test)]
+mod cb_carry_tests {
+    use super::*;
+
+    /// `BAREMETAL_CB_CARRY` + `BAREMETAL_RR_FRAG_WAIT`: a carried render-only prior CB selects
+    /// fragment-only wait stages on a single-fence `Order`; a non-render mark widens them again.
+    #[test]
+    fn cb_carry_render_only_stage_selection() {
+        let all = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+        assert_eq!(rr_frag_wait_stages(true, true, true), MTLRenderStages::Fragment);
+        assert_eq!(rr_frag_wait_stages(true, false, true), all);
+        assert_eq!(rr_frag_wait_stages(false, true, true), all);
+
+        let metal = Metal::new().expect("Metal device");
+        let queue = metal.create_queue().unwrap();
+        assert!(!queue.last_enc_render());
+        queue.set_last_enc_render(true);
+        assert!(queue.last_enc_render());
+
+        let mut order = Order::new(&metal.dev, false).with_fence_pool(&queue.4);
+        assert!(order.single.is_some(), "single fence when fence_on_barrier is off");
+        // Seed persistent pool[0] as a prior CB would have after updating it.
+        if let Some((f, _)) = &order.single {
+            queue.4.borrow_mut().push(f.clone());
+        }
+        order.carry_from_prior_render();
+        assert!(order.ends_render_only());
+        assert_eq!(
+            rr_frag_wait_stages(true, order.curr_wave_render_only.get(), true),
+            MTLRenderStages::Fragment,
+        );
+        assert_eq!(
+            order.render_wait_stages(true),
+            rr_frag_wait_stages(rr_frag_wait_enabled(), true, true),
+        );
+
+        order.mark_wave_non_render();
+        assert!(!order.ends_render_only());
+        assert_eq!(
+            rr_frag_wait_stages(true, order.curr_wave_render_only.get(), true),
+            all,
+        );
+
+        queue.clear_last_enc_render();
+        assert!(!queue.last_enc_render());
+        queue.set_last_enc_render(order.ends_render_only());
+        assert!(!queue.last_enc_render());
+    }
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
@@ -1521,29 +1640,94 @@ pub(crate) struct StaticSamplers {
     _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
-impl StaticSamplers {
-    /// Passes `root` with the table's address at its offset to `f`, using a stack buffer when
-    /// `<= 512` bytes so common dispatches and draws never allocate.
-    fn with_args<R>(t: Option<&Self>, root: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
-        let Some(t) = t else { return f(root) };
-        let need = root.len().max(t.offset + 8);
-        let addr = t.gpu_address.to_le_bytes();
-        if need <= 512 {
-            let mut buf = [0u8; 512];
-            buf[..root.len()].copy_from_slice(root);
-            buf[t.offset..t.offset + 8].copy_from_slice(&addr);
-            return f(&buf[..need]);
-        }
+/// Common root / static-sampler arg length: stay on a `[u8; 256]` stack when it fits.
+const ROOT_ARGS_STACK: usize = 256;
+
+fn with_patched_root_args<R>(
+    root: &[u8],
+    offset: usize,
+    gpu_address: u64,
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    let need = root.len().max(offset + 8);
+    let addr = gpu_address.to_le_bytes();
+    if need <= ROOT_ARGS_STACK {
+        let mut buf = [0u8; ROOT_ARGS_STACK];
+        buf[..root.len()].copy_from_slice(root);
+        buf[offset..offset + 8].copy_from_slice(&addr);
+        f(&buf[..need])
+    } else {
         let mut v = root.to_vec();
-        if v.len() < t.offset + 8 {
-            v.resize(t.offset + 8, 0);
+        if v.len() < offset + 8 {
+            v.resize(offset + 8, 0);
         }
-        v[t.offset..t.offset + 8].copy_from_slice(&addr);
+        v[offset..offset + 8].copy_from_slice(&addr);
         f(&v)
+    }
+}
+
+fn with_root_mut_scratch<R>(src: &[u8], min_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let need = src.len().max(min_len);
+    if need <= ROOT_ARGS_STACK {
+        let mut buf = [0u8; ROOT_ARGS_STACK];
+        buf[..src.len()].copy_from_slice(src);
+        f(&mut buf[..need])
+    } else {
+        let mut v = src.to_vec();
+        if v.len() < need {
+            v.resize(need, 0);
+        }
+        f(&mut v)
+    }
+}
+
+impl StaticSamplers {
+    /// `root` with the cached table GPU address at `offset`; stack when `<= 256` bytes.
+    fn with_args<R>(t: Option<&Self>, root: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+        match t {
+            None => f(root),
+            Some(t) => with_patched_root_args(root, t.offset, t.gpu_address, f),
+        }
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
         t.map(|t| ProtocolObject::from_ref(&*t.table))
+    }
+}
+
+#[cfg(test)]
+mod static_samplers_with_args_tests {
+    use super::{with_patched_root_args, StaticSamplers, ROOT_ARGS_STACK};
+
+    #[test]
+    fn with_args_stack_and_vec_paths_write_cached_gpu_address_le() {
+        let addr = 0x1122_3344_5566_7788u64;
+        let le = addr.to_le_bytes();
+
+        with_patched_root_args(&[1, 2], 4, addr, |patched| {
+            assert_eq!(
+                patched,
+                &[1, 2, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+            );
+        });
+        StaticSamplers::with_args(None, &[9, 8, 7], |root| {
+            assert_eq!(root, &[9, 8, 7], "None leaves root untouched");
+        });
+
+        let mut big = vec![0xABu8; ROOT_ARGS_STACK + 1];
+        big[0] = 1;
+        with_patched_root_args(&big, 0, addr, |patched| {
+            assert_eq!(patched.len(), ROOT_ARGS_STACK + 1);
+            assert_eq!(&patched[..8], &le);
+            assert_eq!(patched[8], 0xAB);
+        });
+
+        let full = [0xCDu8; ROOT_ARGS_STACK];
+        with_patched_root_args(&full, ROOT_ARGS_STACK - 8, addr, |patched| {
+            assert_eq!(patched.len(), ROOT_ARGS_STACK);
+            assert_eq!(&patched[ROOT_ARGS_STACK - 8..], &le);
+            assert_eq!(patched[0], 0xCD);
+        });
     }
 }
 
@@ -2647,7 +2831,7 @@ impl Metal {
     fn patch_hw_rt_ir_header(
         &self,
         resource_heap: Option<&Heap>,
-        root_scratch: &mut Vec<u8>,
+        root_scratch: &mut [u8],
         tlas_root_offset: u32,
         header_va: u64,
     ) -> Option<u32> {
@@ -2666,7 +2850,7 @@ impl Metal {
         }
         let offset = tlas_root_offset as usize;
         if root_scratch.len() < offset + 4 {
-            root_scratch.resize(offset + 4, 0);
+            return None;
         }
         let index = slot as u32;
         root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
@@ -2677,7 +2861,7 @@ impl Metal {
     fn patch_hw_rt_vrt1_headers(
         &self,
         resource_heap: Option<&Heap>,
-        root_scratch: &mut Vec<u8>,
+        root_scratch: &mut [u8],
         tlas_root_offset: u32,
         ring_idx: usize,
         header_vas: &[u64; crate::bvh_metal::VRT1_HEADER_COUNT],
@@ -2702,7 +2886,7 @@ impl Metal {
         }
         let offset = tlas_root_offset as usize;
         if root_scratch.len() < offset + 4 {
-            root_scratch.resize(offset + 4, 0);
+            return None;
         }
         let index = base_slot as u32;
         root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
@@ -2750,8 +2934,9 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         resource_heap: Option<&Heap>,
-        root_scratch: &mut Vec<u8>,
+        root_scratch: &mut [u8],
         tlas_root_offset: u32,
+        held: &mut Held,
     ) {
         if self.residency_sets
             && let Some((headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind_headers_only()
@@ -2765,7 +2950,10 @@ impl Metal {
             );
             // `rt_residency_set` on the CB already covers headers, TLASes, and all BLAS children;
             // keep `headers` read-used once for safety in case `encode_hw_rt_build_wait` wasn't called.
-            e.useResource_usage(ProtocolObject::from_ref(&*headers), MTLResourceUsage::Read);
+            let r = ProtocolObject::from_ref(&*headers);
+            if held.use_changed(r, MTLResourceUsage::Read.0, 0) {
+                e.useResource_usage(r, MTLResourceUsage::Read);
+            }
             return;
         }
         if let Some((tlases, children, headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind() {
@@ -4344,6 +4532,10 @@ impl GraphicsBackend for Metal {
         p.targetless
     }
 
+    fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
+        same_attachment_tex(a, b)
+    }
+
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
@@ -4373,12 +4565,24 @@ impl GraphicsBackend for Metal {
         if let Some(res) = self.try_submit_passes_mtl4(queue, work, &guest) {
             return res;
         }
-        if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
-            return res;
+        let has_side = !self.side_programs.is_empty()
+            && per == 0
+            && self.samples.borrow().is_none()
+            && work
+                .passes
+                .iter()
+                .any(|p| matches!(p, Pass::Compute(d) if self.side_program(d)));
+        // `BAREMETAL_QUEUE_FENCE_ORDER`: never let async_encode bypass fence/event transitions.
+        if !has_side && !self.queue_fence_order {
+            if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
+                return res;
+            }
         }
         async_encode::drain();
-        if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
-            return res;
+        if !has_side {
+            if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
+                return res;
+            }
         }
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
@@ -4413,14 +4617,57 @@ impl GraphicsBackend for Metal {
         // With residency sets the encoders do not name what they reach through a heap (nor, with
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
-        // before.
+        // before. `BAREMETAL_QUEUE_FENCE_ORDER` replaces the cross-CB shared-event drain with one
+        // persistent queue fence (fail closed: missing fence falls back to the event path).
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4));
+        let want_fence_order = self.queue_fence_order
+            && set_on_queue
+            && !fence_on_barrier
+            && pieces.is_none()
+            && !work.passes.is_empty();
+        let qf = want_fence_order.then(|| queue.queue_fence(&self.dev)).flatten();
+        let fence_ordered = qf.is_some();
+        let leave_fence = queue.fence_started() && !fence_ordered;
+        let prior_render_only = queue.last_enc_render();
+        let fence_was_started = queue.fence_started();
+        if work.passes.is_empty() && self.queue_fence_order && fence_was_started {
+            if let Some(qf) = queue.queue_fence(&self.dev)
+                && let Some(blit) = cb.blitCommandEncoder()
+            {
+                blit.waitForFence(&qf);
+                blit.endEncoding();
+            }
+        }
+        let order = ordered.then(|| {
+            if let Some(fence) = qf {
+                Order::with_persistent_fence(&self.dev, fence, fence_was_started, prior_render_only)
+            } else {
+                let mut o = Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4);
+                if leave_fence {
+                    if let Some(f) = queue.queue_fence(&self.dev) {
+                        o = o.with_pre_fence(Some(f));
+                    }
+                } else if cb_carry_enabled() && rr_frag_wait_enabled() && prior_render_only {
+                    o.carry_from_prior_render();
+                }
+                o
+            }
+        });
+        if leave_fence {
+            queue.set_fence_started(false);
+            queue.clear_last_enc_render();
+        }
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        if queue.3.get() > 0 {
+        // Fence-ordered CBs drain a prior event once, then clear `.3` so later fence CBs skip it.
+        if fence_ordered {
+            if queue.3.get() > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+                queue.3.set(0);
+            }
+        } else if queue.3.get() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
@@ -4436,7 +4683,9 @@ impl GraphicsBackend for Metal {
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
             Vec::new()
         };
-        if ordered { queue.3.set(queue.3.get() + 1); }
+        if ordered && !fence_ordered {
+            queue.3.set(queue.3.get() + 1);
+        }
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -4484,13 +4733,61 @@ impl GraphicsBackend for Metal {
         let mut first = 0;
         let mut wave = compute_barriers::WaveState::default();
         let mut inline_encoded_until = 0;
+        // BAREMETAL_SIDE_QUEUE (#745 C5.1): not for a submission in pieces or a timed one.
+        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        let mut side_wait: Option<u64> = None;
+        let mut side_moved = false;
         for (n, pass) in work.passes.iter().enumerate() {
-            compute_barriers::order_before_pass(order, pass, &mut wave);
             let already_inlined = n < inline_encoded_until;
+            let barrier_before_side = match pass {
+                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+                Pass::Render(rp) => rp.barrier_before || wave.has_render,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
+            };
+            if !already_inlined
+                && barrier_before_side
+                && let Some(value) = side_wait.take()
+                && let Some(done) = self.side_done(queue)
+            {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+            }
+            compute_barriers::order_before_pass(order, pass, &mut wave);
+            // A compute pass that the next pass does not wait for may run beside it on a second queue.
+            let next_in_wave = || match work.passes.get(n + 1) {
+                Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before.is_set()),
+                Some(Pass::Render(rp)) => !rp.barrier_before && !wave.has_render,
+                _ => false,
+            };
             let encoded = if already_inlined {
                 Ok(())
             } else {
                 match pass {
+                Pass::Compute(dispatches)
+                    if side_on
+                        && (n > 0 || guest.is_empty())
+                        && next_in_wave()
+                        && self.side_program(dispatches) =>
+                {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                        Some((value, encoded)) => {
+                            side_wait = Some(value);
+                            side_moved = true;
+                            encoded
+                        }
+                        None => {
+                            let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
+                            self.encode_compute(
+                                &cb,
+                                dispatches,
+                                set_on_queue,
+                                order,
+                                &mut attached_heaps,
+                                pass_guest,
+                            )
+                        }
+                    }
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
@@ -4643,25 +4940,47 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
+        // A pass still on the second queue ends with the submission: before its fills and signals.
+        if let Some(value) = side_wait.take()
+            && let Some(done) = self.side_done(queue)
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+        }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before the queue's order event
         // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
         // refuses the re-encode, fills and events are held for the completion handler (`Owed`'s
         // refund), none signalled on the GPU.
+        let had_refused_fills = !refused_fills.is_empty();
         let held =
-            !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
-        if ordered && !held {
+            had_refused_fills && self.encode_blit(&cb, &refused_fills, order).is_err();
+        // Fence-ordered CBs skip the shared-event signal unless refused fills force a drain for
+        // the next CB; leaving fence-order also signals so the next event-ordered CB is race-free.
+        let signal_queue_event = if fence_ordered {
+            had_refused_fills
+        } else {
+            ordered || held
+        };
+        if signal_queue_event && fence_ordered {
+            let n = queue.3.get() + 1;
+            queue.3.set(n);
+        }
+        if signal_queue_event && !held && (ordered || fence_ordered) {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
-        if ordered {
+        if signal_queue_event && (ordered || fence_ordered) {
             events.push((queue.2.clone(), queue.3.get()));
-        } else if held {
+        } else if held && !ordered && !fence_ordered {
             // An unordered queue: its next command buffer waits for this order event, which the
             // handler raises after the fills (see the top, #478).
             let n = queue.3.get() + 1;
             queue.3.set(n);
             events.push((queue.2.clone(), n));
+        }
+        if fence_ordered && had_refused_fills {
+            queue.set_fence_started(false);
+            queue.clear_last_enc_render();
         }
         for (f, v) in work.signals {
             match f.encode_signal(&self.dev, *v) {
@@ -4750,6 +5069,10 @@ impl GraphicsBackend for Metal {
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        // A failed command buffer may not have raised its second queue's `go`: the CPU does.
+        let side_go = side_moved
+            .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
+            .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -4811,6 +5134,9 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+                if let Some((go, value)) = &side_go {
+                    raise_at_least(go, *value);
+                }
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4827,6 +5153,12 @@ impl GraphicsBackend for Metal {
         }
         // The textures this submission reads may still be uploading on the helpers.
         upload_rounds::wait(upload_rounds::started());
+        if fence_ordered && !had_refused_fills {
+            queue.set_fence_started(order.is_some_and(|o| o.is_started()));
+            queue.set_last_enc_render(order.is_some_and(|o| o.ends_render_only()));
+        } else if cb_carry_enabled() && !leave_fence {
+            queue.set_last_enc_render(order.is_some_and(|o| o.ends_render_only()));
+        }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit_gate);
         drop(commit);
@@ -5886,6 +6218,114 @@ pub(crate) fn track_event(
     }
     events.0.push(objc2::rc::Weak::from_retained(&event));
     event
+}
+
+/// The second queue of one title queue (`BAREMETAL_SIDE_QUEUE`, #745 C5.1). The first queue's
+/// command buffer raises `go` where a moved compute pass would have started; the second queue's
+/// command buffer waits for it, runs the pass, and raises `done`, which the first waits for at the
+/// next barrier. One per first queue: a second queue shared by two could hold one queue's pass
+/// behind another's `go` while that queue waits for the first, through the title's fences.
+pub(crate) struct Side {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The last value given to `go` and `done` (they rise together, one per moved pass).
+    raised: Cell<u64>,
+    /// Whether the pool's residency set is on the second queue too.
+    pool: Cell<bool>,
+}
+
+/// Raises `event` to at least `value` from the CPU: the GPU will not, because the command buffer
+/// that should have failed.
+fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    if event.signaledValue() < value {
+        event.setSignaledValue(value);
+    }
+}
+
+impl Metal {
+    /// Whether every dispatch of `dispatches` runs a program `BAREMETAL_SIDE_QUEUE` names.
+    fn side_program(&self, dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+        if self.side_programs.is_empty() || dispatches.is_empty() {
+            return false;
+        }
+        let names = self.pipe_names.borrow();
+        dispatches.iter().all(|d| {
+            let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            names.get(&key).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                self.side_programs.iter().any(|h| name.contains(h.as_str()))
+            })
+        })
+    }
+
+    /// Encodes compute pass `dispatches` on the second queue of `queue` after `cb`'s work so far,
+    /// and returns the `done` value `cb` must wait for before its next barrier; `None` (nothing
+    /// encoded or committed anywhere) when the second queue cannot take it.
+    fn encode_on_side(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+    ) -> Option<(u64, Result<(), String>)> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let mut sides = self.sides.borrow_mut();
+        let side = match sides.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Side {
+                queue: self.dev.newCommandQueue()?,
+                go: track_event(self.dev.newSharedEvent()?),
+                done: track_event(self.dev.newSharedEvent()?),
+                raised: Cell::new(0),
+                pool: Cell::new(false),
+            }),
+        };
+        // The pool's set is on the first queue (the encoders then name no title buffer): the
+        // second needs it too.
+        if set_on_queue && self.pool_sets && !side.pool.get() {
+            let pool = self.pool_set.borrow();
+            let set = pool.as_ref()?;
+            side.queue.addResidencySet(set);
+            side.pool.set(true);
+        }
+        let scb = side.queue.commandBuffer()?;
+        let value = side.raised.get() + 1;
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        let mut heaps = Vec::new();
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps, Vec::new());
+        // Raised even when the pass was refused: `go` is already encoded on the first queue.
+        scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
+        side.raised.set(value);
+        let done = side.done.clone();
+        let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let b = unsafe { b.as_ref() };
+            if let Some(e) = b.error() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!(
+                        "metal: second-queue command buffer failed: {e:?} ({})",
+                        e.localizedDescription()
+                    );
+                }
+                // The first queue waits for `done` at its next barrier.
+                raise_at_least(&done, value);
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        scb.commit();
+        self.side_moves.set(self.side_moves.get() + 1);
+        Some((value, encoded))
+    }
+
+    /// `queue`'s second queue's `done` event (`encode_on_side`).
+    fn side_done(&self, queue: &Queue) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        self.sides.borrow().get(&key).map(|s| s.done.clone())
+    }
 }
 
 /// A residency mutation holds a read guard through its commit. Terminal cleanup holds the
@@ -7847,47 +8287,46 @@ fn bind_root_compute_into(
     if let (Some(offset), Some(metal)) = (hw_rt, metal) {
         // HW-RT always rebuilds bytes so the IR AS heap index lands before setBytes.
         StaticSamplers::with_args(statics, &root.0, |root| {
-            let mut scratch = root.to_vec();
-            metal.use_hw_rt_tlas_compute(e, heaps.resource, &mut scratch, offset);
-            if !scratch.is_empty() {
-                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-                unsafe {
-                    e.setBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    )
-                };
-            }
+            with_root_mut_scratch(root, offset as usize + 4, |scratch| {
+                metal.use_hw_rt_tlas_compute(e, heaps.resource, scratch, offset, held);
+                if !scratch.is_empty() {
+                    // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                    unsafe {
+                        e.setBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        )
+                    };
+                }
+            });
         });
     } else if let (Some(offset), Some((headers, ring_idx))) = (hw_rt, rt_vrt1) {
         // Parallel worker path: coordinator already populated reserved heap slots & CB residency.
         StaticSamplers::with_args(statics, &root.0, |root| {
-            let mut scratch = root.to_vec();
-            if let Some(heap) = heaps.resource {
-                let base_slot = heap.count()
-                    + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
-                        * crate::bvh_metal::VRT1_HEADER_COUNT;
-                let off = offset as usize;
-                if scratch.len() < off + 4 {
-                    scratch.resize(off + 4, 0);
+            with_root_mut_scratch(root, offset as usize + 4, |scratch| {
+                if let Some(heap) = heaps.resource {
+                    let base_slot = heap.count()
+                        + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                            * crate::bvh_metal::VRT1_HEADER_COUNT;
+                    let off = offset as usize;
+                    scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
                 }
-                scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
-            }
-            let h_res = ProtocolObject::from_ref(headers);
-            if held.use_changed(h_res, MTLResourceUsage::Read.0, 0) {
-                e.useResource_usage(h_res, MTLResourceUsage::Read);
-            }
-            if !scratch.is_empty() {
-                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-                unsafe {
-                    e.setBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    )
-                };
-            }
+                let h_res = ProtocolObject::from_ref(headers);
+                if held.use_changed(h_res, MTLResourceUsage::Read.0, 0) {
+                    e.useResource_usage(h_res, MTLResourceUsage::Read);
+                }
+                if !scratch.is_empty() {
+                    // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                    unsafe {
+                        e.setBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        )
+                    };
+                }
+            });
         });
     } else {
         StaticSamplers::with_args(statics, &root.0, |root| {
@@ -8023,75 +8462,173 @@ fn bind_root_render_into(
         && let Some(metal) = metal
     {
         let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
-        if let Some((tlases, children, headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind() {
-            let mut scratch = fragment.0.clone();
-            if metal
-                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, ring_idx, &header_vas)
-                .is_some()
-                && !scratch.is_empty()
-            {
-                // SAFETY: setBytes copies before returning.
-                unsafe {
-                    e.setFragmentBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    );
+        let patch_min = offset as usize + 4;
+        if metal.residency_sets
+            && let Some((headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind_headers_only()
+        {
+            with_root_mut_scratch(&fragment.0, patch_min, |scratch| {
+                if metal
+                    .patch_hw_rt_vrt1_headers(heaps.resource, scratch, offset, ring_idx, &header_vas)
+                    .is_some()
+                    && !scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
+                }
+            });
+            // `rt_residency_set` on the CB already covers headers, TLASes, and all BLAS children;
+            // keep `headers` read-used once for safety in case `encode_hw_rt_build_wait` wasn't called.
+            let r = ProtocolObject::from_ref(&*headers);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
+        } else if let Some((tlases, children, headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind()
+        {
+            with_root_mut_scratch(&fragment.0, patch_min, |scratch| {
+                if metal
+                    .patch_hw_rt_vrt1_headers(heaps.resource, scratch, offset, ring_idx, &header_vas)
+                    .is_some()
+                    && !scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
+                }
+            });
+            let r = ProtocolObject::from_ref(&*headers);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
+            for tlas in &tlases {
+                let r = ProtocolObject::from_ref(&**tlas);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
                 }
             }
-            e.useResource_usage_stages(
-                ProtocolObject::from_ref(&*headers),
-                MTLResourceUsage::Read,
-                stages,
-            );
-            for tlas in &tlases {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&**tlas),
-                    MTLResourceUsage::Read,
-                    stages,
-                );
-            }
             for child in &children {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&**child),
-                    MTLResourceUsage::Read,
-                    stages,
-                );
+                let r = ProtocolObject::from_ref(&**child);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+                }
             }
         } else if let Some((tlas, children, header, header_va)) = metal.hw_rt_tlas_bind() {
-            let mut scratch = fragment.0.clone();
-            if metal
-                .patch_hw_rt_ir_header(heaps.resource, &mut scratch, offset, header_va)
-                .is_some()
-                && !scratch.is_empty()
-            {
-                // SAFETY: setBytes copies before returning.
-                unsafe {
-                    e.setFragmentBytes_length_atIndex(
-                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
-                        scratch.len(),
-                        ARGUMENT_BUFFER,
-                    );
+            with_root_mut_scratch(&fragment.0, patch_min, |scratch| {
+                if metal
+                    .patch_hw_rt_ir_header(heaps.resource, scratch, offset, header_va)
+                    .is_some()
+                    && !scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
+                }
+            });
+            let r = ProtocolObject::from_ref(&*header);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
+            let r = ProtocolObject::from_ref(&*tlas);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
+            for child in &children {
+                let r = ProtocolObject::from_ref(&**child);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
                 }
             }
-            e.useResource_usage_stages(
-                ProtocolObject::from_ref(&*header),
-                MTLResourceUsage::Read,
-                stages,
-            );
-            e.useResource_usage_stages(
-                ProtocolObject::from_ref(&*tlas),
-                MTLResourceUsage::Read,
-                stages,
-            );
-            for child in &children {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&**child),
-                    MTLResourceUsage::Read,
-                    stages,
-                );
+        }
+    }
+}
+
+/// One `useResources:count:usage:stages:` when N>1; `useResource_usage_stages` when N==1.
+#[inline]
+fn use_render_resources_batched(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    scratch: &mut [NonNull<ProtocolObject<dyn MTLResource>>],
+    usage: MTLResourceUsage,
+    stages: MTLRenderStages,
+) {
+    match scratch.len() {
+        0 => {}
+        1 => {
+            // SAFETY: scratch[0] is a live MTLResource retained by the draw buffers.
+            e.useResource_usage_stages(unsafe { scratch[0].as_ref() }, usage, stages);
+        }
+        n => {
+            if let Some(ptr) = NonNull::new(scratch.as_mut_ptr()) {
+                // SAFETY: scratch holds live MTLResource pointers for this encoder call.
+                unsafe { e.useResources_count_usage_stages(ptr, n, usage, stages) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod use_render_resources_batched_tests {
+    use super::*;
+    use crate::backend::ComputeBackend;
+
+    #[test]
+    fn batched_use_resources_count_usage_stages_on_apple9_render() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) {
+            return;
+        }
+        let (b0, _) = metal.host_buffer(64).unwrap();
+        let (b1, _) = metal.host_buffer(64).unwrap();
+        let (b2, _) = metal.host_buffer(64).unwrap();
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        let stages = MTLRenderStages::Vertex | MTLRenderStages::Fragment;
+        let mut scratch = vec![
+            NonNull::from(ProtocolObject::from_ref(&*b0.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b1.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b2.buf)),
+        ];
+        let color = metal
+            .create_texture(&TextureDesc {
+                render_target: true,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 4, 4)
+            })
+            .unwrap();
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: color attachment 0 exists.
+        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setTexture(Some(&color.tex));
+        a.setLoadAction(MTLLoadAction::DontCare);
+        a.setStoreAction(MTLStoreAction::DontCare);
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let e = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        use_render_resources_batched(&e, &mut scratch, usage, stages);
+        use_render_resources_batched(&e, &mut scratch[..1], MTLResourceUsage::Read, MTLRenderStages::Vertex);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "{:?}",
+            cb.error()
+        );
     }
 }
 
@@ -8213,6 +8750,8 @@ pub(crate) fn encode_render_draws_slice(
         held: Held::new(dedup),
         ..Default::default()
     };
+    // Hoisted: one `useResources:count:usage:stages:` per draw when len > 1 (no per-draw alloc).
+    let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
     for (k, d) in draws.iter().enumerate() {
         let first = match (d.pipeline.mesh.is_some(), d.call) {
             (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
@@ -8353,23 +8892,16 @@ pub(crate) fn encode_render_draws_slice(
         }
         bind_root_render_into(e, d, &mut sent, metal);
         let producer = producer_stages(d.pipeline.mesh.as_ref());
+        let res_stages = producer | MTLRenderStages::Fragment;
+        let res_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        use_scratch.clear();
         for b in d.resources.iter().filter(|b| names(b)) {
-            let (r, stages) = (
-                ProtocolObject::from_ref(&*b.buf),
-                producer | MTLRenderStages::Fragment,
-            );
-            if sent.held.use_changed(
-                r,
-                (MTLResourceUsage::Read | MTLResourceUsage::Write).0,
-                stages.0,
-            ) {
-                e.useResource_usage_stages(
-                    r,
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                    stages,
-                );
+            let r = ProtocolObject::from_ref(&*b.buf);
+            if sent.held.use_changed(r, res_usage.0, res_stages.0) {
+                use_scratch.push(NonNull::from(r));
             }
         }
+        use_render_resources_batched(e, &mut use_scratch, res_usage, res_stages);
         if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
             let indirect = d.indirect.map(|(ab, title)| {
                 if names(ab) {
@@ -8418,6 +8950,7 @@ pub(crate) fn encode_render_draws_slice(
             });
             continue;
         }
+        use_scratch.clear();
         for &(slot, b, title) in &d.vertex_buffers {
             let off = title as usize - b.base as usize;
             if sent.vertex_changed(slot, (Retained::as_ptr(&b.buf) as *const u8 as usize, off)) {
@@ -8429,10 +8962,16 @@ pub(crate) fn encode_render_draws_slice(
             if names(b) {
                 let r = ProtocolObject::from_ref(&*b.buf);
                 if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
-                    e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
+                    use_scratch.push(NonNull::from(r));
                 }
             }
         }
+        use_render_resources_batched(
+            e,
+            &mut use_scratch,
+            MTLResourceUsage::Read,
+            MTLRenderStages::Vertex,
+        );
         let prim = match d.topology {
             Topology::Triangles | Topology::Rectangles => MTLPrimitiveType::Triangle,
             Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
@@ -9317,6 +9856,42 @@ mod render_target_tests {
                         "mip {mip} slice {slice}: expected {expected:?}, got {:?}", &data[..4]);
             }
         }
+    }
+
+    /// #745 C1.2: two views of one target over the same level and slice are one attachment;
+    /// another level, another slice or another texture is not.
+    #[test]
+    fn views_of_the_same_level_are_the_same_attachment() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            metal
+                .create_texture_view(
+                    t,
+                    &ViewDesc {
+                        format: Format::Rgba8Unorm,
+                        dim: None,
+                        mips: (mip, 1),
+                        slices: (slice, 1),
+                        swizzle: ViewDesc::IDENTITY,
+                    },
+                )
+                .unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(metal.same_attachment(&a, &b), "one level and slice through two views");
+        assert!(metal.same_attachment(&a, &a));
+        assert!(!metal.same_attachment(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!metal.same_attachment(&a, &view(&texture, 0, 0)), "another slice");
+        assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
+        assert!(!metal.same_attachment(&texture, &other));
+        assert!(same_attachment_tex(&a, &b));
     }
 
     #[test]

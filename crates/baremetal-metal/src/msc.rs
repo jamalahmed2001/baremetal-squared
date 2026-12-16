@@ -559,6 +559,7 @@ impl Msc {
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
+            fast_ir_enabled(),
         )
     }
 
@@ -566,7 +567,14 @@ impl Msc {
     /// [`Self::library_cache_key`] is: the only way it is made, with the switch the conversion
     /// itself uses (#476 was a mesh key without it).
     fn mesh_cache_key(&self, dxil: &[u8], layout: &str) -> String {
-        mesh_key(dxil, layout, self.unaligned_typed(dxil), self.applied_target(), &self.id)
+        mesh_key(
+            dxil,
+            layout,
+            self.unaligned_typed(dxil),
+            self.applied_target(),
+            &self.id,
+            fast_ir_enabled(),
+        )
     }
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
@@ -876,7 +884,20 @@ impl Msc {
                 };
                 sym::<SetSignature>(h, "IRCompilerSetGlobalRootSignature")(comp, signature);
             }
-            let bounds = if layout.is_some_and(|l| l.bounds_checked) { BOUNDS_CHECK } else { 0 };
+            // Opt-in: strip MSC bounds checks (`BAREMETAL_FAST_IR=1`); own cache key (`fast-ir`).
+            let bounds = if !fast_ir_enabled() && layout.is_some_and(|l| l.bounds_checked) {
+                BOUNDS_CHECK
+            } else {
+                0
+            };
+            if fast_ir_enabled() {
+                static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                let _ = LOGGED.get_or_init(|| {
+                    tracing::info!(
+                        "BAREMETAL_FAST_IR=1: Metal Shader Converter bounds checks disabled (probe)"
+                    );
+                });
+            }
             sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, bounds | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
             if let Some(e) = entry {
                 let e = CString::new(e).unwrap();
@@ -923,9 +944,20 @@ impl Msc {
     }
 }
 
+/// `BAREMETAL_FAST_IR=1`: skip MSC software bounds checks (opt-in probe). Default off.
+fn fast_ir_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("BAREMETAL_FAST_IR").as_deref() == Ok("1"))
+}
+
 /// The parts of a library's cache key that say how [`Msc::compiled`] set the converter up, which
 /// come before the DXIL, entry, root layout and converter.
-fn setup_parts(dual_source: bool, unaligned_typed: bool, target: Option<&Target>) -> Vec<&[u8]> {
+fn setup_parts(
+    dual_source: bool,
+    unaligned_typed: bool,
+    target: Option<&Target>,
+    fast_ir: bool,
+) -> Vec<&[u8]> {
     // Conversions made before the min-LOD clamp flag and the LOD bias flag
     // ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both: every key changed so none is
     // read back.
@@ -945,6 +977,10 @@ fn setup_parts(dual_source: bool, unaligned_typed: bool, target: Option<&Target>
     if let Some(t) = target {
         parts.push(t.key.as_bytes());
     }
+    // `BAREMETAL_FAST_IR=1` conversions stay off the default disk-cache keys.
+    if fast_ir {
+        parts.push(b"fast-ir");
+    }
     parts
 }
 
@@ -959,8 +995,9 @@ fn library_key(
     unaligned_typed: bool,
     target: Option<&Target>,
     id: &str,
+    fast_ir: bool,
 ) -> String {
-    let mut parts = setup_parts(dual_source, unaligned_typed, target);
+    let mut parts = setup_parts(dual_source, unaligned_typed, target, fast_ir);
     parts.extend([
         dxil,
         entry.unwrap_or("").as_bytes(),
@@ -974,9 +1011,16 @@ fn library_key(
 /// with the same converter setup parts as [`library_key`]. `v1` records had none of them, so a
 /// mesh program with typed buffers kept a conversion made without the unaligned typed-buffer
 /// switch, whatever `BAREMETAL_MSC_UNALIGNED_TYPED` said (#476); `v2` reads none of them back.
-fn mesh_key(dxil: &[u8], layout: &str, unaligned_typed: bool, target: Option<&Target>, id: &str) -> String {
+fn mesh_key(
+    dxil: &[u8],
+    layout: &str,
+    unaligned_typed: bool,
+    target: Option<&Target>,
+    id: &str,
+    fast_ir: bool,
+) -> String {
     let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
-    parts.extend(setup_parts(false, unaligned_typed, target));
+    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir));
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
@@ -1052,7 +1096,7 @@ mod tests {
             crate::disk::key(&parts)
         };
         for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id);
+            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id, false);
             assert_eq!(key, old(dual, unaligned));
         }
     }
@@ -1064,8 +1108,14 @@ mod tests {
     fn a_converter_target_gets_keys_of_its_own() {
         let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
         let targets = [None, Some(Target::new(1009, 26)), Some(Target::new(1010, 26)), Some(Target::new(1009, 27))];
-        let library: Vec<_> = targets.iter().map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id)).collect();
-        let mesh: Vec<_> = targets.iter().map(|t| mesh_key(dxil, layout, true, t.as_ref(), id)).collect();
+        let library: Vec<_> = targets
+            .iter()
+            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id, false))
+            .collect();
+        let mesh: Vec<_> = targets
+            .iter()
+            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id, false))
+            .collect();
         for keys in [&library, &mesh] {
             for (i, a) in keys.iter().enumerate() {
                 assert!(keys[i + 1..].iter().all(|b| a != b), "{keys:?}");
@@ -1083,9 +1133,13 @@ mod tests {
         for (mode, used) in [(TargetMode::Off, None), (TargetMode::On(t.clone()), Some(&t)), (TargetMode::Check(t.clone()), None)] {
             let msc = Msc { h: apple.h, id: apple.id.clone(), target: mode };
             let typed = msc.unaligned_typed(dxil);
-            assert_eq!(msc.mesh_cache_key(dxil, layout), mesh_key(dxil, layout, typed, used, &msc.id));
+            let fast = fast_ir_enabled();
+            assert_eq!(
+                msc.mesh_cache_key(dxil, layout),
+                mesh_key(dxil, layout, typed, used, &msc.id, fast)
+            );
             for dual in [false, true] {
-                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id);
+                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id, fast);
                 assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual), key);
             }
         }
@@ -1178,13 +1232,13 @@ mod tests {
             layout.as_bytes(),
             id.as_bytes(),
         ]);
-        let off = mesh_key(dxil, layout, false, None, id);
-        let on = mesh_key(dxil, layout, true, None, id);
+        let off = mesh_key(dxil, layout, false, None, id, false);
+        let on = mesh_key(dxil, layout, true, None, id, false);
         assert_ne!(off, on);
         assert_ne!(off, v1);
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
-        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id));
+        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id, false));
     }
 
     /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
@@ -1206,19 +1260,53 @@ mod tests {
             id: apple.id.clone(),
             target: TargetMode::Off,
         };
+        let fast = fast_ir_enabled();
         for (msc, on) in [(&apple, wanted), (&without, false)] {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id)
+                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id, fast)
             );
             for dual in [false, true] {
                 assert_eq!(
                     msc.library_cache_key(dxil, Some("main"), layout, dual),
-                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(), &msc.id)
+                    library_key(
+                        dxil,
+                        Some("main"),
+                        layout,
+                        dual,
+                        on,
+                        msc.applied_target(),
+                        &msc.id,
+                        fast
+                    )
                 );
             }
         }
+    }
+
+    /// `BAREMETAL_FAST_IR=1` gets its own library/mesh cache keys; `false` matches the legacy key.
+    #[test]
+    fn fast_ir_gets_keys_of_its_own() {
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let legacy_lib = {
+            let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
+            parts.extend([dxil, b"main", layout.as_bytes(), id.as_bytes()]);
+            crate::disk::key(&parts)
+        };
+        let legacy_mesh = {
+            let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2", b"min-lod-clamp lod-bias"];
+            parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
+            crate::disk::key(&parts)
+        };
+        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false);
+        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, true);
+        let off_mesh = mesh_key(dxil, layout, false, None, id, false);
+        let on_mesh = mesh_key(dxil, layout, false, None, id, true);
+        assert_eq!(off_lib, legacy_lib);
+        assert_eq!(off_mesh, legacy_mesh);
+        assert_ne!(off_lib, on_lib);
+        assert_ne!(off_mesh, on_mesh);
     }
 
     #[test]

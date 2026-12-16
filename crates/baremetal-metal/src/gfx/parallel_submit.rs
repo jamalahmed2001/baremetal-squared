@@ -275,6 +275,23 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.get() != 0) {
             return None;
         }
+        let fence_on_barrier = fence_on_barrier();
+        // `BAREMETAL_QUEUE_FENCE_ORDER`: keep the whole submission as one CB so consecutive
+        // submissions chain on the persistent queue fence instead of a shared-event drain.
+        if self.queue_fence_order
+            && queue.1.get()
+            && !fence_on_barrier
+            && guest.is_empty()
+            && !work.passes.is_empty()
+        {
+            let guest = std::mem::take(guest);
+            return Some(self.submit_passes_parallel_chunks(
+                queue,
+                work,
+                guest,
+                &[0..work.passes.len()],
+            ));
+        }
         let max_workers =
             parallel_max_workers(work.passes.len(), per, self.passes_per_buffer.is_some());
         if max_workers < 2 {
@@ -383,6 +400,17 @@ impl Metal {
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
+        let want_fence_order = self.queue_fence_order
+            && set_on_queue
+            && !fence_on_barrier
+            && num_chunks == 1
+            && guest.is_empty()
+            && !work.passes.is_empty();
+        let qf = want_fence_order.then(|| queue.queue_fence(&self.dev)).flatten();
+        let fence_ordered = qf.is_some();
+        let leave_fence = !fence_ordered && queue.fence_started();
+        let fence_was_started = queue.fence_started();
+        let prior_render_only = queue.last_enc_render();
         let has_hw_rt_compute = work.passes.iter().any(|p| match p {
             Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
             _ => false,
@@ -426,23 +454,52 @@ impl Metal {
         let base_serial = SERIAL.fetch_add(num_chunks as u64, std::sync::atomic::Ordering::AcqRel);
         let mut chunk0_pre_fence: Option<crate::encode_parallel::SendObj<dyn MTLFence>> = None;
         let mut chunk0_waits_encoded = false;
-        if !guest.is_empty() {
-            for (ev, raw) in initial_waits.drain(..) {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+        let mut persistent_fence: Option<(
+            crate::encode_parallel::SendObj<dyn MTLFence>,
+            bool,
+            bool,
+        )> = None;
+        if fence_ordered {
+            if let Some(f) = qf {
+                persistent_fence = Some((
+                    crate::encode_parallel::SendObj(f),
+                    fence_was_started,
+                    prior_render_only,
+                ));
             }
             if base_seq > 0 {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                queue.3.set(0);
             }
-            let guest_order =
-                set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
-            // Carry the guest encoder's fence into the worker in place of the serial
-            // fused compute encoder's buffer barrier.
-            self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
-                .map_err(SubmitFailure::uncommitted)?;
-            chunk0_pre_fence = guest_order
-                .and_then(Order::take_guest_fence)
-                .map(crate::encode_parallel::SendObj);
-            chunk0_waits_encoded = true;
+        } else {
+            let mut leave_pre = None;
+            if leave_fence {
+                leave_pre = queue.queue_fence(&self.dev);
+                queue.set_fence_started(false);
+                queue.clear_last_enc_render();
+            }
+            if !guest.is_empty() {
+                for (ev, raw) in initial_waits.drain(..) {
+                    cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                }
+                if base_seq > 0 {
+                    cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                }
+                let guest_order = set_on_queue.then(|| {
+                    Order::new(&self.dev, false)
+                        .with_fence_pool(&queue.4)
+                        .with_pre_fence(leave_pre.take())
+                });
+                // Carry the guest encoder's fence into the worker in place of the serial
+                // fused compute encoder's buffer barrier.
+                self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
+                    .map_err(SubmitFailure::uncommitted)?;
+                chunk0_pre_fence = guest_order
+                    .and_then(Order::take_guest_fence)
+                    .map(crate::encode_parallel::SendObj);
+                chunk0_waits_encoded = true;
+            } else if let Some(f) = leave_pre {
+                chunk0_pre_fence = Some(crate::encode_parallel::SendObj(f));
+            }
         }
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
@@ -458,7 +515,9 @@ impl Metal {
         for cb in &cbs {
             cb.enqueue();
         }
-        queue.3.set(base_seq + num_chunks as u64);
+        if !fence_ordered {
+            queue.3.set(base_seq + num_chunks as u64);
+        }
 
         let gate_pso = self.gate_pipeline().ok();
         let gates_pso = self.gate_kernel(&self.gates, "gates").ok();
@@ -481,21 +540,30 @@ impl Metal {
         let commit_queue = crate::encode_parallel::ReorderCommitQueue::<PendingChunkCommit>::new();
 
         let mut worker_pool = self.encode_workers.borrow_mut();
-        let mut chunk_outcomes: Vec<(Vec<usize>, Option<String>)> =
-            vec![(Vec::new(), None); num_chunks];
+        let mut chunk_outcomes: Vec<(Vec<usize>, Option<String>, bool, bool, bool)> =
+            vec![(Vec::new(), None, false, false, false); num_chunks];
 
+        let fence_wait_seq = if fence_ordered && base_seq > 0 { base_seq } else { 0 };
         let mut jobs: Vec<_> = cbs
             .into_iter()
             .enumerate()
             .map(|(idx, cb)| {
-                let wait_seq = if idx == 0 {
+                let wait_seq = if fence_ordered {
+                    fence_wait_seq
+                } else if idx == 0 {
                     if chunk0_waits_encoded { 0 } else { base_seq }
                 } else {
                     base_seq + idx as u64
                 };
+                let signal_seq = if fence_ordered {
+                    1
+                } else {
+                    base_seq + idx as u64 + 1
+                };
                 let waits = if idx == 0 { std::mem::take(&mut initial_waits) } else { Vec::new() };
                 let signals = if idx + 1 == num_chunks { std::mem::take(&mut final_signals) } else { Vec::new() };
                 let pre_fence = if idx == 0 { chunk0_pre_fence.take() } else { None };
+                let pers = if idx == 0 { persistent_fence.take() } else { None };
                 let wrap = |v: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
                     v.into_iter().map(|(e, val)| (crate::encode_parallel::SendObj(e), val)).collect::<Vec<_>>()
                 };
@@ -505,11 +573,13 @@ impl Metal {
                     crate::encode_parallel::SendObj(cb),
                     chunks[idx].clone(),
                     wait_seq,
-                    base_seq + idx as u64 + 1,
+                    signal_seq,
                     wrap(waits),
                     wrap(signals),
                     if idx + 1 == num_chunks { work.signals.len() } else { 0 },
                     pre_fence,
+                    pers,
+                    fence_ordered,
                 )
             })
             .collect();
@@ -535,7 +605,7 @@ impl Metal {
                 closures.push(move || {
                     if let Some(job) = job.take() {
                         let _pool = SubmitPool::push();
-                        *outcome = encode_and_commit_chunk(
+                        *outcome = encode_and_commit_chunk_ex(
                             shared,
                             ctx,
                             queue_id,
@@ -550,7 +620,7 @@ impl Metal {
                 });
             }
             pool.dispatch(closures, || {
-                *last_outcome = encode_and_commit_chunk(
+                *last_outcome = encode_and_commit_chunk_ex(
                     &shared,
                     last_ctx,
                     queue_id,
@@ -590,10 +660,26 @@ impl Metal {
 
         let mut refused = Vec::new();
         let mut first_error = None;
-        for (chunk_refused, chunk_err) in chunk_outcomes {
+        let mut ended_started = false;
+        let mut ended_render_only = false;
+        let mut fell_back_event = false;
+        for (chunk_refused, chunk_err, started, render_only, used_event) in chunk_outcomes {
             refused.extend(chunk_refused);
             if first_error.is_none() {
                 first_error = chunk_err;
+            }
+            ended_started = started;
+            ended_render_only = render_only;
+            fell_back_event |= used_event;
+        }
+        if fence_ordered {
+            if fell_back_event {
+                queue.3.set(1);
+                queue.set_fence_started(false);
+                queue.clear_last_enc_render();
+            } else {
+                queue.set_fence_started(ended_started);
+                queue.set_last_enc_render(ended_render_only);
             }
         }
         if first_error.is_none() {
@@ -645,7 +731,9 @@ fn encode_piece_passes<'p>(
         {
             for i in n..target_idx {
                 compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
-                if let Pass::Render(c) = &passes[i] {
+                if let Pass::Render(c) = &passes[i]
+                    && is_clear_only_render(c)
+                {
                     folded_clears.push(c);
                 }
             }
@@ -665,34 +753,63 @@ fn encode_piece_passes<'p>(
             Pass::Render(rp) => {
                 let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                 let fc = std::mem::take(&mut folded_clears);
-                let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
-                if merge_render_passes_enabled() && !rp.draws.is_empty() {
-                    while n + consumed < range.end {
-                        if let Pass::Render(next) = &passes[n + consumed]
-                            && can_merge_render_passes(rp, next)
-                        {
-                            merged_tail.push(next);
-                            consumed += 1;
-                        } else {
-                            break;
+                if fc.is_empty() && is_skippable_noop_render(rp) {
+                    // Already ordered; drop so a noop cannot split fold/merge neighbours.
+                    Ok(())
+                } else {
+                    // Cap before a later multi_clear_fold so fold-into-draw still wins.
+                    let coalesced = if fc.is_empty() && clear_fold_enabled() {
+                        let coalesce_end = match plan_multi_clear_fold(passes, n, range.end) {
+                            Some((fold_start, _)) if fold_start > n => fold_start,
+                            _ => range.end,
+                        };
+                        plan_coalesced_clear_only(passes, n, coalesce_end)
+                    } else {
+                        None
+                    };
+                    if let Some(run_end) = coalesced {
+                        for i in n + 1..run_end {
+                            compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                         }
+                        consumed = run_end - n;
+                        encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
+                    } else {
+                        let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
+                        if merge_render_passes_enabled() && !rp.draws.is_empty() {
+                            while n + consumed < range.end {
+                                match &passes[n + consumed] {
+                                    Pass::Render(next) if is_skippable_noop_render(next) => {
+                                        consumed += 1;
+                                    }
+                                    Pass::Render(next) if can_merge_render_passes(rp, next) => {
+                                        merged_tail.push(next);
+                                        consumed += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            // Tail order_before_pass before the single merged render encoder (blit merge does the same).
+                            for i in n + 1..n + consumed {
+                                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                            }
+                        }
+                        let drop_color_store = opt_cb_stores_enabled()
+                            && adjacent_clear_kills_color_store(
+                                rp,
+                                passes.get(n + consumed).filter(|_| n + consumed < range.end),
+                            );
+                        encode_render_worker(
+                            shared,
+                            ctx,
+                            cb,
+                            rp,
+                            &fc,
+                            &merged_tail,
+                            drop_color_store,
+                            order_ref,
+                        )
                     }
                 }
-                let drop_color_store = opt_cb_stores_enabled()
-                    && adjacent_clear_kills_color_store(
-                        rp,
-                        passes.get(n + consumed).filter(|_| n + consumed < range.end),
-                    );
-                encode_render_worker(
-                    shared,
-                    ctx,
-                    cb,
-                    rp,
-                    &fc,
-                    &merged_tail,
-                    drop_color_store,
-                    order_ref,
-                )
             }
             Pass::Blit(ops) => {
                 if let Some(Some(prep)) = ambient_passes.get(n) {
@@ -761,6 +878,7 @@ fn encode_piece_passes<'p>(
     (refused, first_error, refused_fills)
 }
 
+/// Async encode path keeps the original job shape; wraps [`encode_and_commit_chunk_ex`].
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn encode_and_commit_chunk(
     shared: &WorkerShared<'_>,
@@ -784,7 +902,61 @@ pub(super) fn encode_and_commit_chunk(
     ),
     commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
 ) -> (Vec<usize>, Option<String>) {
-    let (chunk_idx, serial, cb_obj, range, wait_seq, signal_seq, waits, signals, signal_count, pre_fence) = job;
+    let (a, b, c, d, e, f, g, h, i, pre) = job;
+    let (refused, err, _, _, _) = encode_and_commit_chunk_ex(
+        shared,
+        ctx,
+        queue_id,
+        queue_event,
+        passes,
+        plans,
+        ambient_passes,
+        (a, b, c, d, e, f, g, h, i, pre, None, false),
+        commit_queue,
+    );
+    (refused, err)
+}
+
+/// Returns `(refused, error, fence_started, ends_render_only, used_queue_event_signal)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn encode_and_commit_chunk_ex(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    queue_id: usize,
+    queue_event: &ProtocolObject<dyn MTLSharedEvent>,
+    passes: &[Pass<'_, Metal>],
+    plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    job: (
+        usize,
+        u64,
+        crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
+        std::ops::Range<usize>,
+        u64,
+        u64,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        usize,
+        Option<crate::encode_parallel::SendObj<dyn MTLFence>>,
+        Option<(crate::encode_parallel::SendObj<dyn MTLFence>, bool, bool)>,
+        bool,
+    ),
+    commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
+) -> (Vec<usize>, Option<String>, bool, bool, bool) {
+    let (
+        chunk_idx,
+        serial,
+        cb_obj,
+        range,
+        wait_seq,
+        signal_seq,
+        waits,
+        signals,
+        signal_count,
+        pre_fence,
+        persistent_fence,
+        fence_ordered,
+    ) = job;
     let cb = &*cb_obj.0;
     for (ev, raw) in &waits {
         cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
@@ -795,26 +967,48 @@ pub(super) fn encode_and_commit_chunk(
     let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
     let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
     let order = shared.set_on_queue.then(|| {
-        Order::new(shared.dev, shared.fence_on_barrier)
-            .with_fence_pool(&local_fence_pool)
-            .with_pre_fence(pre_fence)
+        if let Some((f, started, prior_render_only)) = persistent_fence {
+            Order::with_persistent_fence(
+                shared.dev,
+                f.into_inner(),
+                started,
+                prior_render_only,
+            )
+        } else {
+            Order::new(shared.dev, shared.fence_on_barrier)
+                .with_fence_pool(&local_fence_pool)
+                .with_pre_fence(pre_fence)
+        }
     });
     let order_ref = order.as_ref();
 
     let (refused, first_error, mut refused_fills) =
         encode_piece_passes(shared, ctx, cb, passes, plans, ambient_passes, &range, order_ref);
 
-    let held = !refused_fills.is_empty()
+    let had_refused_fills = !refused_fills.is_empty();
+    let held = had_refused_fills
         && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
+    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
+    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
     drop(order);
     ctx.fence_pool = local_fence_pool.into_inner();
 
+    // Fence-ordered single CB: skip the queue shared-event signal unless refused fills force a
+    // drain so the next CB can wait on `queue.2`.
+    let use_queue_signal = if fence_ordered {
+        had_refused_fills
+    } else {
+        true
+    };
+
     let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
         Vec::with_capacity(signals.len() + 1);
-    if !held {
-        cb.encodeSignalEvent_value(ProtocolObject::from_ref(queue_event), signal_seq);
+    if use_queue_signal {
+        if !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(queue_event), signal_seq);
+        }
+        events.push((queue_event.retain(), signal_seq));
     }
-    events.push((queue_event.retain(), signal_seq));
     for (ev, raw) in signals {
         if !held {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.0), raw);
@@ -914,7 +1108,13 @@ pub(super) fn encode_and_commit_chunk(
             drop(commit);
         },
     );
-    (refused, first_error)
+    (
+        refused,
+        first_error,
+        ended_started,
+        ended_render_only,
+        fence_ordered && use_queue_signal,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1022,6 +1222,9 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     let mut held = Held::new(dedup);
     let mut last_heaps = None;
     let mut wave_wrote_textures = false;
+    // Hoisted: one `useResources:count:usage:` per dispatch when len > 1 (no per-dispatch alloc).
+    let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
+    let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for (idx, &(d, before)) in active.iter().enumerate() {
         let barrier_before = before.is_set();
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
@@ -1043,7 +1246,20 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 let next_reads = active[idx..end]
                     .iter()
                     .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
-                compute_barriers::wave_narrow_scope(before, wave_wrote_textures, next_reads)
+                let next_buffer_only = active[idx..end].iter().all(|(w, _)| {
+                    w.heap_access.buffer_only
+                        && !w.heap_access.reads_typed_buffers
+                        && !w.heap_access.writes_textures
+                        && !w.heap_access.all_writes
+                });
+                let (scope, still_owed) = compute_barriers::wave_narrow_scope_deferred(
+                    before,
+                    wave_wrote_textures,
+                    next_reads,
+                    next_buffer_only,
+                );
+                wave_wrote_textures = still_owed;
+                scope
             };
             let used_resources = buffer_only_synth
                 && planned
@@ -1142,15 +1358,17 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
             &mut bound_static,
             &mut held,
         );
+        use_scratch.clear();
         for b in d.resources.iter() {
             if !(set_on_queue && b.is_resident()) {
                 on_use_resource();
                 let r = ProtocolObject::from_ref(&*b.buf);
-                if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
-                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                if held.use_changed(r, use_usage.0, 0) {
+                    use_scratch.push(NonNull::from(r));
                 }
             }
         }
+        use_compute_resources_batched(e, &mut use_scratch, use_usage);
         match gated {
             // SAFETY: the gate wrote three words there.
             Some((g, at)) => unsafe {
@@ -1557,9 +1775,29 @@ pub(crate) fn is_noop_empty_render_pass(
         && !has_resolve
 }
 
+/// 0-draw non-clear pass without `barrier_before`; fold/merge/coalesce skip it (still ordered).
+#[inline]
+fn is_skippable_noop_render(rp: &RenderPass<'_, Metal>) -> bool {
+    !rp.barrier_before
+        && is_noop_empty_render_pass(
+            rp.draws.len(),
+            rp.color.iter().any(|c| c.clear.is_some()),
+            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+            rp.depth
+                .as_ref()
+                .is_some_and(|d| d.clear_stencil.is_some()),
+            false, // ColorTarget has no resolve attachment today
+        )
+}
+
 fn merge_render_passes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
+}
+
+fn merge_same_targets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_SAME_TARGETS").as_deref() == Ok("1"))
 }
 
 /// `BAREMETAL_MERGE_BLITS` (default OFF; opt-in `"1"`): consecutive non-ambient `Pass::Blit`s share
@@ -1773,6 +2011,30 @@ fn tex_ptr(t: &Texture) -> *const ProtocolObject<dyn MTLTexture> {
     Retained::as_ptr(&t.tex)
 }
 
+fn same_attachment_view(a: &Texture, b: &Texture) -> bool {
+    if a.target_layers != b.target_layers {
+        return false;
+    }
+    if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+        return true;
+    }
+    let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+        return false;
+    };
+    Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+        && a.tex.pixelFormat() == b.tex.pixelFormat()
+        && a.tex.textureType() == b.tex.textureType()
+        && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+        && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+        && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+        && a.tex.arrayLength() == b.tex.arrayLength()
+}
+
+#[inline]
+fn same_merge_tex(a: &Texture, b: &Texture) -> bool {
+    tex_ptr(a) == tex_ptr(b) || (merge_same_targets_enabled() && same_attachment_view(a, b))
+}
+
 #[inline]
 fn is_clear_only_render(rp: &RenderPass<'_, Metal>) -> bool {
     if !rp.draws.is_empty() {
@@ -1787,10 +2049,8 @@ fn is_clear_only_render(rp: &RenderPass<'_, Metal>) -> bool {
 }
 
 fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
-    if !clear.draws.is_empty()
-        || next.barrier_before
-        || (clear.color.is_empty() && clear.depth.is_none())
-    {
+    // Ignore next.barrier_before / indirect draws: fold site order_before_pass + pre-encoder gates cover both.
+    if !clear.draws.is_empty() || (clear.color.is_empty() && clear.depth.is_none()) {
         return false;
     }
     let mut area = (usize::MAX, usize::MAX);
@@ -1811,13 +2071,14 @@ fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Me
                 .iter()
                 .any(|n| n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture))
     });
+    // Per-plane fold: complementary depth/stencil clears OK; apply_folded_clear writes only present planes.
     let depth_ok = match (&clear.depth, &next.depth) {
         (None, _) => true,
         (Some(c), Some(n)) => {
             tex_ptr(c.texture) == tex_ptr(n.texture)
-                && n.clear.is_none()
-                && n.clear_stencil.is_none()
                 && fits(c.texture)
+                && (c.clear.is_none() || n.clear.is_none())
+                && (c.clear_stencil.is_none() || n.clear_stencil.is_none())
         }
         (Some(_), None) => false,
     };
@@ -1847,17 +2108,25 @@ fn plan_multi_clear_fold_inner(
     if !is_clear_only_render(c0) {
         return None;
     }
+    // barrier_before on clears/target is OK: fold site order_before_pass(start..=m) before one encoder.
     let mut m = n + 1;
     while m < end {
         match &passes[m] {
-            Pass::Render(ck) if is_clear_only_render(ck) && !ck.barrier_before => m += 1,
+            Pass::Render(ck) if is_clear_only_render(ck) => m += 1,
+            Pass::Render(ck)
+                if is_skippable_noop_render(ck)
+                    && (require_target_draws
+                        || (m + 1 < end && matches!(passes.get(m + 1), Some(Pass::Render(_))))) =>
+            {
+                m += 1
+            }
             _ => break,
         }
     }
     let Pass::Render(target) = passes.get(m)? else {
         return None;
     };
-    if m >= end || target.barrier_before {
+    if m >= end {
         return None;
     }
     if require_target_draws {
@@ -1869,6 +2138,7 @@ fn plan_multi_clear_fold_inner(
     }
     for start in n..m {
         let ok = (start..m).all(|i| match &passes[i] {
+            Pass::Render(c) if is_skippable_noop_render(c) => true,
             Pass::Render(c) => clear_fold_compatible(c, target),
             _ => false,
         });
@@ -1879,7 +2149,211 @@ fn plan_multi_clear_fold_inner(
     None
 }
 
+/// Exclusive end (`>= start + 2`) for one multi-attachment clear-only encoder; gated by clear-fold.
+fn plan_coalesced_clear_only(
+    passes: &[Pass<'_, Metal>],
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    if !clear_fold_enabled() {
+        return None;
+    }
+    plan_coalesced_clear_only_inner(passes, start, end).map(|(run_end, _, _)| run_end)
+}
+
+fn clear_only_uniform_geom(rp: &RenderPass<'_, Metal>) -> Option<(usize, usize, usize, usize)> {
+    let mut geom = None;
+    for t in rp
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.iter().map(|d| d.texture))
+    {
+        let g = (
+            t.tex.width(),
+            t.tex.height(),
+            t.tex.sampleCount(),
+            t.target_layers,
+        );
+        match geom {
+            None => geom = Some(g),
+            Some(want) if want != g => return None,
+            _ => {}
+        }
+    }
+    geom
+}
+
+fn clear_only_matches_geom(
+    rp: &RenderPass<'_, Metal>,
+    want: (usize, usize, usize, usize),
+) -> bool {
+    rp.color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.iter().map(|d| d.texture))
+        .all(|t| {
+            (
+                t.tex.width(),
+                t.tex.height(),
+                t.tex.sampleCount(),
+                t.target_layers,
+            ) == want
+        })
+}
+
+/// Returns false if extending would exceed 8 colors or add a second distinct depth texture.
+fn try_extend_coalesced_clears<'a>(
+    colors: &mut Vec<ColorTarget<'a, Metal>>,
+    depth: &mut Option<DepthTarget<'a, Metal>>,
+    rp: &RenderPass<'a, Metal>,
+) -> bool {
+    let mut new_colors = 0usize;
+    for c in &rp.color {
+        if c.clear.is_none() {
+            continue;
+        }
+        if colors
+            .iter()
+            .any(|e| tex_ptr(e.texture) == tex_ptr(c.texture))
+        {
+            continue;
+        }
+        new_colors += 1;
+    }
+    if colors.len() + new_colors > 8 {
+        return false;
+    }
+    if let Some(d) = &rp.depth {
+        if let Some(have) = depth.as_ref() {
+            if tex_ptr(have.texture) != tex_ptr(d.texture) {
+                return false;
+            }
+        }
+    }
+    for c in &rp.color {
+        let Some(v) = c.clear else { continue };
+        if let Some(slot) = colors
+            .iter_mut()
+            .find(|e| tex_ptr(e.texture) == tex_ptr(c.texture))
+        {
+            slot.clear = Some(v);
+        } else {
+            colors.push(ColorTarget {
+                texture: c.texture,
+                clear: Some(v),
+            });
+        }
+    }
+    if let Some(d) = &rp.depth {
+        match depth {
+            Some(have) if tex_ptr(have.texture) == tex_ptr(d.texture) => {
+                if d.clear.is_some() {
+                    have.clear = d.clear;
+                }
+                if d.clear_stencil.is_some() {
+                    have.clear_stencil = d.clear_stencil;
+                }
+            }
+            None => {
+                *depth = Some(DepthTarget {
+                    texture: d.texture,
+                    clear: d.clear,
+                    clear_stencil: d.clear_stencil,
+                });
+            }
+            Some(_) => unreachable!("distinct depth rejected above"),
+        }
+    }
+    true
+}
+
+fn plan_coalesced_clear_only_inner<'a>(
+    passes: &'a [Pass<'a, Metal>],
+    start: usize,
+    end: usize,
+) -> Option<(
+    usize,
+    Vec<ColorTarget<'a, Metal>>,
+    Option<DepthTarget<'a, Metal>>,
+)> {
+    if start >= end {
+        return None;
+    }
+    let Pass::Render(c0) = &passes[start] else {
+        return None;
+    };
+    if !is_clear_only_render(c0) {
+        return None;
+    }
+    let geom = clear_only_uniform_geom(c0)?;
+    let mut colors = Vec::new();
+    let mut depth = None;
+    if !try_extend_coalesced_clears(&mut colors, &mut depth, c0) {
+        return None;
+    }
+    let mut run_end = start + 1;
+    let mut clear_count = 1usize;
+    while run_end < end {
+        let Pass::Render(ck) = &passes[run_end] else {
+            break;
+        };
+        if is_skippable_noop_render(ck) {
+            run_end += 1;
+            continue;
+        }
+        if !is_clear_only_render(ck) || !clear_only_matches_geom(ck, geom) {
+            break;
+        }
+        if !try_extend_coalesced_clears(&mut colors, &mut depth, ck) {
+            break;
+        }
+        clear_count += 1;
+        run_end += 1;
+    }
+    if clear_count < 2 {
+        return None;
+    }
+    Some((run_end, colors, depth))
+}
+
+fn encode_coalesced_clear_only_worker(
+    shared: &WorkerShared<'_>,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    start: usize,
+    run_end: usize,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    let (_, colors, depth) = plan_coalesced_clear_only_inner(passes, start, run_end)
+        .ok_or("coalesced clear-only run vanished")?;
+    let rp = RenderPass {
+        color: colors,
+        depth,
+        draws: Vec::new(),
+        barrier_before: false,
+        discard_color_mask: 0,
+        discard_depth: false,
+    };
+    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
+        return Ok(());
+    };
+    let e = Encoding(
+        cb.renderCommandEncoderWithDescriptor(&desc)
+            .ok_or_else(|| render_encoder_error(&rp))?,
+    );
+    if let Some(o) = order {
+        o.wait_render(&e, render_allows_rr_frag_wait(&rp));
+        o.update_render(&e);
+    }
+    e.end();
+    Ok(())
+}
+
+// Targetless / depth-only (empty color) already merge via vacuous zip; never across barrier/clear.
+// Callers skip `is_skippable_noop_render` next; empty-draw here still stops a non-skippable noop.
 fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
+    // Indirect/count OK: gates for all merged passes hoist into one compute encoder before the shared render encoder.
     if next.barrier_before
         || next.draws.is_empty()
         || first.color.len() != next.color.len()
@@ -1887,26 +2361,41 @@ fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
             .color
             .iter()
             .zip(&next.color)
-            .all(|(a, b)| tex_ptr(a.texture) == tex_ptr(b.texture) && b.clear.is_none())
+            .all(|(a, b)| same_merge_tex(a.texture, b.texture) && b.clear.is_none())
     {
         return false;
     }
-    let depth_ok = match (&first.depth, &next.depth) {
+    match (&first.depth, &next.depth) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            tex_ptr(a.texture) == tex_ptr(b.texture)
+            same_merge_tex(a.texture, b.texture)
                 && b.clear.is_none()
                 && b.clear_stencil.is_none()
         }
         _ => false,
-    };
-    if !depth_ok {
-        return false;
     }
-    // Keep merged passes free of pre-pass gate compute encoders so one render encoder stays open.
-    next.draws
-        .iter()
-        .all(|d| d.count.is_none() && d.indirect.is_none())
+}
+
+/// One `useResources:count:usage:` when N>1; `useResource_usage` when N==1.
+#[inline]
+fn use_compute_resources_batched(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    scratch: &mut [NonNull<ProtocolObject<dyn MTLResource>>],
+    usage: MTLResourceUsage,
+) {
+    match scratch.len() {
+        0 => {}
+        1 => {
+            // SAFETY: scratch[0] is a live MTLResource retained by the dispatch buffers.
+            e.useResource_usage(unsafe { scratch[0].as_ref() }, usage);
+        }
+        n => {
+            if let Some(ptr) = NonNull::new(scratch.as_mut_ptr()) {
+                // SAFETY: scratch holds live MTLResource pointers for this encoder call.
+                unsafe { e.useResources_count_usage(ptr, n, usage) };
+            }
+        }
+    }
 }
 
 fn apply_folded_clear(
@@ -2019,8 +2508,19 @@ fn encode_render_worker(
                 .setStoreAction(MTLStoreAction::DontCare);
         }
     }
-    let (gates, records) = collect_render_gate_records(rp);
-    let (gated, gate_fence) = if records.is_empty() {
+    // One pre-pass gate compute for rp + tails; each pass gets a disjoint gate-buffer slice.
+    let (head_gates, mut records) = collect_render_gate_records(rp);
+    let head_record_count = records.len();
+    let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
+        Vec::with_capacity(merged_tail.len());
+    for tail in merged_tail {
+        let (t_gates, t_records) = collect_render_gate_records(tail);
+        let record_base = records.len();
+        let record_count = t_records.len();
+        records.extend(t_records);
+        tail_gate_slices.push((t_gates, record_base, record_count));
+    }
+    let (gated_buf, gate_fence) = if records.is_empty() {
         (None, None)
     } else {
         let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
@@ -2037,6 +2537,16 @@ fn encode_render_worker(
         c.end();
         (Some((out, base_off)), gf)
     };
+    let gated_slice =
+        |record_base: usize, record_count: usize| -> Option<(&ProtocolObject<dyn MTLBuffer>, usize)> {
+            if record_count == 0 {
+                None
+            } else {
+                gated_buf
+                    .as_ref()
+                    .map(|(g, off)| (&**g, *off + record_base * GATE_STRIDE))
+            }
+        };
     let e = Encoding(
         cb.renderCommandEncoderWithDescriptor(&desc)
             .ok_or_else(|| render_encoder_error(rp))?,
@@ -2055,8 +2565,8 @@ fn encode_render_worker(
     encode_render_draws_slice(
         &e,
         &rp.draws,
-        &gates,
-        gated.as_ref().map(|(g, off)| (&**g, *off)),
+        &head_gates,
+        gated_slice(0, head_record_count),
         shared.default_depth,
         rt_size,
         targetless,
@@ -2066,13 +2576,14 @@ fn encode_render_worker(
         |_| {},
         || ctx.use_resource_count += 1,
     )?;
-    for tail in merged_tail {
-        let (t_gates, _) = collect_render_gate_records(tail);
+    for (tail, (t_gates, record_base, record_count)) in
+        merged_tail.iter().zip(tail_gate_slices.iter())
+    {
         encode_render_draws_slice(
             &e,
             &tail.draws,
-            &t_gates,
-            None,
+            t_gates,
+            gated_slice(*record_base, *record_count),
             shared.default_depth,
             rt_size,
             targetless,
@@ -2183,8 +2694,8 @@ mod tests {
     use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
     use baremetal_backend::resources::{HeapKind, ResourceBackend};
     use objc2_metal::{
-        MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDispatchType,
-        MTLLibrary,
+        MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+        MTLDispatchType, MTLGPUFamily, MTLLibrary, MTLResourceUsage,
     };
 
     #[test]
@@ -2292,6 +2803,39 @@ mod tests {
         e.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
+    }
+
+    #[test]
+    fn batched_use_resources_count_usage_on_apple9_compute() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) {
+            return;
+        }
+        let (b0, _) = metal.host_buffer(64).unwrap();
+        let (b1, _) = metal.host_buffer(64).unwrap();
+        let (b2, _) = metal.host_buffer(64).unwrap();
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        let mut scratch = vec![
+            NonNull::from(ProtocolObject::from_ref(&*b0.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b1.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b2.buf)),
+        ];
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let e = cb.computeCommandEncoder().unwrap();
+        use_compute_resources_batched(&e, &mut scratch, usage);
+        use_compute_resources_batched(&e, &mut scratch[..1], MTLResourceUsage::Read);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "{:?}",
+            cb.error()
+        );
     }
 }
 
@@ -2617,7 +3161,8 @@ mod multi_clear_fold_tests {
     }
 
     #[test]
-    fn barrier_before_blocks_folding() {
+    fn barrier_before_still_folds_into_target() {
+        // order_before_pass on start..=m still fires any barrier_before before the combined encoder.
         let Ok(m) = Metal::new() else { return };
         let rt0 = rt_tex(&m);
         let rt1 = rt_tex(&m);
@@ -2635,8 +3180,20 @@ mod multi_clear_fold_tests {
         ];
         assert_eq!(
             plan_multi_clear_fold_inner(&passes_mid, 0, passes_mid.len(), false),
-            None
+            Some((0, 3)),
+            "barrier_before on a mid-run clear must still fold into the gbuffer draw"
         );
+        let Pass::Render(mid_target) = &passes_mid[3] else {
+            unreachable!()
+        };
+        let Pass::Render(barred_clear) = &passes_mid[1] else {
+            unreachable!()
+        };
+        assert!(
+            clear_fold_compatible(barred_clear, mid_target),
+            "clear_fold_compatible ignores barrier_before on clear and target"
+        );
+
         let c0b = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
         let cdb = clear_depth(&depth, 1.0);
         let mut draw_barred = draw_gbuffer(&rt0, &rt1, &depth);
@@ -2648,7 +3205,654 @@ mod multi_clear_fold_tests {
         ];
         assert_eq!(
             plan_multi_clear_fold_inner(&passes_draw, 0, passes_draw.len(), false),
-            None
+            Some((0, 2)),
+            "barrier_before on the draw target must still accept folded clears"
+        );
+        let Pass::Render(barred_target) = &passes_draw[2] else {
+            unreachable!()
+        };
+        let Pass::Render(c0_rp) = &passes_draw[0] else {
+            unreachable!()
+        };
+        assert!(clear_fold_compatible(c0_rp, barred_target));
+    }
+
+    #[test]
+    fn first_clear_barrier_before_still_folds() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let mut c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        c0.barrier_before = true;
+        let c1 = clear_color(&rt1, [1.0, 0.0, 0.0, 1.0]);
+        let cd = clear_depth(&depth, 1.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        let passes = [
+            Pass::Render(c0),
+            Pass::Render(c1),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 3)),
+            "barrier_before on the first clear of a compatible run must still fold"
+        );
+    }
+
+    #[test]
+    fn complementary_depth_stencil_planes_fold_without_clobber() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let ds = depth_stencil_tex(&m);
+
+        // Depth-only clear into a draw that already clears stencil.
+        let cd = clear_depth(&ds, 1.0);
+        let mut draw_stencil = draw_gbuffer(&rt0, &rt1, &ds);
+        draw_stencil.depth.as_mut().unwrap().clear_stencil = Some(0);
+        assert!(
+            clear_fold_compatible(&cd, &draw_stencil),
+            "depth-only clear must fold into a stencil-clearing draw"
+        );
+        assert_eq!(
+            folded_depth_stencil_values(&[&cd], &draw_stencil),
+            (Some(1.0), None),
+            "folded clear must set depth only; stencil plane on the draw stays untouched"
+        );
+        // Both planes fold cleanly into a gbuffer draw without clobbering.
+        let cs_pair = clear_stencil(&ds, 0);
+        let draw_both = draw_gbuffer(&rt0, &rt1, &ds);
+        assert_eq!(
+            plan_multi_clear_fold_inner(
+                &[Pass::Render(cd), Pass::Render(cs_pair), Pass::Render(draw_both)],
+                0,
+                3,
+                false
+            ),
+            Some((0, 2))
+        );
+
+        // Stencil-only clear into a draw that already clears depth.
+        let cs = clear_stencil(&ds, 0);
+        let mut draw_depth = draw_gbuffer(&rt0, &rt1, &ds);
+        draw_depth.depth.as_mut().unwrap().clear = Some(1.0);
+        assert!(
+            clear_fold_compatible(&cs, &draw_depth),
+            "stencil-only clear must fold into a depth-clearing draw"
+        );
+        assert_eq!(
+            folded_depth_stencil_values(&[&cs], &draw_depth),
+            (None, Some(0)),
+            "folded clear must set stencil only; depth plane on the draw stays untouched"
+        );
+
+        // Same-plane collision still rejected.
+        let cd2 = clear_depth(&ds, 1.0);
+        let mut draw_depth2 = draw_gbuffer(&rt0, &rt1, &ds);
+        draw_depth2.depth.as_mut().unwrap().clear = Some(0.5);
+        assert!(!clear_fold_compatible(&cd2, &draw_depth2));
+    }
+
+    fn noop_pass<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn skippable_noop_does_not_block_clear_fold() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        let noop = noop_pass(&rt0);
+        let cd = clear_depth(&depth, 1.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        assert!(is_skippable_noop_render(&noop));
+        let passes = [
+            Pass::Render(c0),
+            Pass::Render(noop),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 3)),
+            "skippable noop between clears and draw must not block multi-clear fold"
+        );
+
+        let c_only = clear_color(&rt0, [0.0, 0.0, 0.0, 1.0]);
+        let noop2 = noop_pass(&rt0);
+        let draw2 = draw_gbuffer(&rt0, &rt1, &depth);
+        assert_eq!(
+            plan_multi_clear_fold_inner(
+                &[Pass::Render(c_only), Pass::Render(noop2), Pass::Render(draw2)],
+                0,
+                3,
+                false
+            ),
+            Some((0, 2)),
+            "skippable noop between clear and draw must not block fold"
+        );
+    }
+}
+
+#[cfg(test)]
+mod coalesced_clear_only_tests {
+    use super::*;
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, TextureDesc,
+    };
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn rt_tex_size(m: &Metal, w: usize, h: usize) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, w, h);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn clear_color<'a>(tex: &'a Texture, v: [f64; 4]) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: Some(v),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn clear_depth<'a>(tex: &'a Texture, v: f32) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: tex,
+                clear: Some(v),
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn consecutive_clears_coalesce_and_last_color_wins() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let d = depth_tex(&m);
+        let c_a0 = clear_color(&a, [0.0, 0.0, 0.0, 0.0]);
+        let c_b = clear_color(&b, [1.0, 0.0, 0.0, 1.0]);
+        let c_d = clear_depth(&d, 1.0);
+        let passes = [Pass::Render(c_a0), Pass::Render(c_b), Pass::Render(c_d)];
+        let (run_end, colors, depth) =
+            plan_coalesced_clear_only_inner(&passes, 0, passes.len()).expect("coalesce");
+        assert_eq!(run_end, 3);
+        assert_eq!(colors.len(), 2);
+        assert_eq!(tex_ptr(colors[0].texture), tex_ptr(&a));
+        assert_eq!(tex_ptr(colors[1].texture), tex_ptr(&b));
+        assert_eq!(colors[0].clear, Some([0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(colors[1].clear, Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(depth.as_ref().map(|t| tex_ptr(t.texture)), Some(tex_ptr(&d)));
+        assert_eq!(depth.as_ref().and_then(|t| t.clear), Some(1.0));
+
+        let c_a1 = clear_color(&a, [0.25, 0.5, 0.75, 1.0]);
+        let c_b2 = clear_color(&b, [1.0, 0.0, 0.0, 1.0]);
+        let c_a2 = clear_color(&a, [0.1, 0.2, 0.3, 0.4]);
+        let c_d2 = clear_depth(&d, 0.5);
+        let overwrite = [
+            Pass::Render(c_a1),
+            Pass::Render(c_b2),
+            Pass::Render(c_a2),
+            Pass::Render(c_d2),
+        ];
+        let (run_end, colors, depth) =
+            plan_coalesced_clear_only_inner(&overwrite, 0, overwrite.len()).expect("overwrite");
+        assert_eq!(run_end, 4);
+        assert_eq!(colors.len(), 2);
+        let a_clear = colors
+            .iter()
+            .find(|c| tex_ptr(c.texture) == tex_ptr(&a))
+            .and_then(|c| c.clear);
+        assert_eq!(a_clear, Some([0.1, 0.2, 0.3, 0.4]), "later ClearRTV(A) must win");
+        assert_eq!(depth.as_ref().and_then(|t| t.clear), Some(0.5));
+    }
+
+    #[test]
+    fn coalesce_splits_on_size_depth_or_color_cap() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let big = rt_tex_size(&m, 8, 8);
+        let d0 = depth_tex(&m);
+        let d1 = depth_tex(&m);
+
+        let mismatch = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(clear_color(&big, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        assert!(
+            plan_coalesced_clear_only_inner(&mismatch, 0, mismatch.len()).is_none(),
+            "mismatched size must not coalesce"
+        );
+
+        let two_depths = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(clear_depth(&d0, 1.0)),
+            Pass::Render(clear_depth(&d1, 0.0)),
+        ];
+        let (run_end, _, depth) =
+            plan_coalesced_clear_only_inner(&two_depths, 0, two_depths.len()).expect("prefix");
+        assert_eq!(run_end, 2, "second distinct depth must stop the run before it");
+        assert_eq!(depth.as_ref().map(|t| tex_ptr(t.texture)), Some(tex_ptr(&d0)));
+
+        let texs: Vec<Texture> = (0..9).map(|_| rt_tex(&m)).collect();
+        let many: Vec<Pass<'_, Metal>> = texs
+            .iter()
+            .map(|t| Pass::Render(clear_color(t, [0.0, 0.0, 0.0, 1.0])))
+            .collect();
+        let (run_end, colors, _) =
+            plan_coalesced_clear_only_inner(&many, 0, many.len()).expect("cap at 8");
+        assert_eq!(run_end, 8, "9th distinct color must stop before exceeding Metal's 8");
+        assert_eq!(colors.len(), 8);
+    }
+
+    #[test]
+    fn skippable_noop_between_clears_does_not_block_coalesce() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let noop = RenderPass {
+            color: vec![ColorTarget {
+                texture: &a,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(is_skippable_noop_render(&noop));
+        let passes = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(noop),
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        let (run_end, colors, _) =
+            plan_coalesced_clear_only_inner(&passes, 0, passes.len()).expect("coalesce");
+        assert_eq!(run_end, 3);
+        assert_eq!(colors.len(), 2);
+
+        let alone = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &a,
+                    clear: None,
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert!(
+            plan_coalesced_clear_only_inner(&alone, 0, alone.len()).is_none(),
+            "clear + trailing noop alone must not count as a coalesced multi-clear run"
+        );
+    }
+}
+
+#[cfg(test)]
+mod render_pass_merge_tests {
+    use super::{
+        can_merge_render_passes, same_attachment_view, Buffer, Metal, RenderPipeline, Texture,
+    };
+    use baremetal_backend::backend::{ComputeBackend as _, Heaps, RootArgs};
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, RenderPass,
+        ResourceBackend as _, TexDim, TextureDesc, Topology, ViewDesc,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn test_pipe(m: &Metal) -> RenderPipeline {
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint i [[vertex_id]]) {
+                        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }
+                    fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("v"))
+                .unwrap(),
+        ));
+        desc.setFragmentFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("f"))
+                .unwrap(),
+        ));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .unwrap(),
+        )
+    }
+
+    fn arrays_draw<'a>(
+        pipe: &'a RenderPipeline,
+        indirect: Option<(&'a Buffer, *const u8)>,
+        count: Option<(&'a Buffer, *const u8, u32)>,
+    ) -> Draw<'a, Metal> {
+        Draw {
+            pipeline: pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: Default::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect,
+            count,
+        }
+    }
+
+    fn color_pass<'a>(
+        tex: &'a Texture,
+        draws: Vec<Draw<'a, Metal>>,
+        clear: Option<[f64; 4]>,
+        barrier_before: bool,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear,
+            }],
+            depth: None,
+            draws,
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn targetless_pass<'a>(
+        draws: Vec<Draw<'a, Metal>>,
+        barrier_before: bool,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: None,
+            draws,
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn depth_only_pass<'a>(
+        depth: &'a Texture,
+        draws: Vec<Draw<'a, Metal>>,
+        clear: Option<f32>,
+        barrier_before: bool,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: depth,
+                clear,
+                clear_stencil: None,
+            }),
+            draws,
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    #[test]
+    fn same_attachment_view_matches_sibling_views() {
+        let Ok(m) = Metal::new() else { return };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = m.create_texture(&desc).unwrap();
+        let other = m.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            m.create_texture_view(
+                t,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (mip, 1),
+                    slices: (slice, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(same_attachment_view(&a, &b));
+        assert!(same_attachment_view(&a, &a));
+        assert!(!same_attachment_view(&a, &view(&texture, 1, 1)));
+        assert!(!same_attachment_view(&a, &view(&texture, 0, 0)));
+        assert!(!same_attachment_view(&a, &view(&other, 0, 1)));
+        assert!(!same_attachment_view(&texture, &other));
+    }
+
+    #[test]
+    fn same_attachment_indirect_merges_barrier_or_clear_blocks() {
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let (ibuf, iptr) = m.host_buffer(64).unwrap();
+
+        let first = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, None, None)],
+            Some([0.0, 0.0, 0.0, 1.0]),
+            false,
+        );
+        let indirect_next = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, Some((&ibuf, iptr)), None)],
+            None,
+            false,
+        );
+        let count_next = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, Some((&ibuf, iptr)), Some((&ibuf, iptr, 0)))],
+            None,
+            false,
+        );
+        assert!(
+            can_merge_render_passes(&first, &indirect_next),
+            "same-attachment pass with an indirect draw must merge once gates hoist"
+        );
+        assert!(
+            can_merge_render_passes(&first, &count_next),
+            "same-attachment pass with a count draw must merge once gates hoist"
+        );
+
+        let mut barred = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, Some((&ibuf, iptr)), None)],
+            None,
+            true,
+        );
+        assert!(
+            !can_merge_render_passes(&first, &barred),
+            "barrier_before on the next pass must still block merging"
+        );
+        barred.barrier_before = false;
+        barred.color[0].clear = Some([1.0, 0.0, 0.0, 1.0]);
+        assert!(
+            !can_merge_render_passes(&first, &barred),
+            "a clear on the next pass must still block merging"
+        );
+    }
+
+    #[test]
+    fn targetless_and_depth_only_consecutive_passes_merge() {
+        let Ok(m) = Metal::new() else { return };
+        let pipe = test_pipe(&m);
+        let depth = depth_tex(&m);
+
+        let tl0 = targetless_pass(vec![arrays_draw(&pipe, None, None)], false);
+        let tl1 = targetless_pass(vec![arrays_draw(&pipe, None, None)], false);
+        assert!(
+            can_merge_render_passes(&tl0, &tl1),
+            "consecutive targetless passes with draws must merge"
+        );
+        let tl_barred = targetless_pass(vec![arrays_draw(&pipe, None, None)], true);
+        assert!(
+            !can_merge_render_passes(&tl0, &tl_barred),
+            "barrier_before must still block targetless merge"
+        );
+
+        let d0 = depth_only_pass(&depth, vec![arrays_draw(&pipe, None, None)], None, false);
+        let d1 = depth_only_pass(&depth, vec![arrays_draw(&pipe, None, None)], None, false);
+        assert!(
+            can_merge_render_passes(&d0, &d1),
+            "consecutive depth-only (empty color) passes must merge"
+        );
+        let d_clear = depth_only_pass(
+            &depth,
+            vec![arrays_draw(&pipe, None, None)],
+            Some(1.0),
+            false,
+        );
+        assert!(
+            !can_merge_render_passes(&d0, &d_clear),
+            "a depth clear on the next pass must still block merging"
+        );
+    }
+
+    #[test]
+    fn skippable_noop_between_draws_does_not_block_merge() {
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let first = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, None, None)],
+            Some([0.0, 0.0, 0.0, 1.0]),
+            false,
+        );
+        let noop = color_pass(&tex, Vec::new(), None, false);
+        let second = color_pass(&tex, vec![arrays_draw(&pipe, None, None)], None, false);
+        assert!(super::is_skippable_noop_render(&noop));
+        assert!(
+            !can_merge_render_passes(&first, &noop),
+            "can_merge still rejects empty-draw next; callers skip noops explicitly"
+        );
+        assert!(can_merge_render_passes(&first, &second));
+
+        // Mirror encode_piece_passes merge loop: skip noop, then merge second.
+        let tail = [&noop, &second];
+        let mut consumed = 0usize;
+        let mut merged = 0usize;
+        while consumed < tail.len() {
+            let next = tail[consumed];
+            if super::is_skippable_noop_render(next) {
+                consumed += 1;
+            } else if can_merge_render_passes(&first, next) {
+                merged += 1;
+                consumed += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(consumed, 2);
+        assert_eq!(merged, 1);
+
+        let barred_noop = color_pass(&tex, Vec::new(), None, true);
+        assert!(!super::is_skippable_noop_render(&barred_noop));
+        let barred_tail = [&barred_noop, &second];
+        let mut consumed_bar = 0usize;
+        while consumed_bar < barred_tail.len() {
+            let next = barred_tail[consumed_bar];
+            if super::is_skippable_noop_render(next) {
+                consumed_bar += 1;
+            } else if can_merge_render_passes(&first, next) {
+                consumed_bar += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(
+            consumed_bar, 0,
+            "noop with barrier_before must still stop the merge run"
         );
     }
 }

@@ -215,6 +215,7 @@ enum OwnedPass {
 struct OwnedPlan {
     active: Vec<(usize, BarrierBefore)>,
     buffer_only_synthetic: Vec<bool>,
+    resource_barriers: SliceRange,
 }
 
 struct OwnedPassBundle {
@@ -234,6 +235,8 @@ struct OwnedPassBundle {
     passes: Vec<OwnedPass>,
     plans: Vec<Option<OwnedPlan>>,
     ambient_passes: Vec<Option<ambient::PreparedAmbient>>,
+    resource_barrier_slab: Vec<Res>,
+    resource_barrier_spans: Vec<(u32, u32)>,
 }
 
 /// Worker-thread scratch: reuses `RootArgs` / `resources` / `vbs` / pass Vec allocations across jobs.
@@ -569,6 +572,8 @@ struct BundleIntern {
     colors: Vec<OwnedColorTarget>,
     draws: Vec<OwnedDraw>,
     blit_ops: Vec<OwnedBlitOp>,
+    resource_barrier_slab: Vec<Res>,
+    resource_barrier_spans: Vec<(u32, u32)>,
 }
 
 impl BundleIntern {
@@ -591,6 +596,8 @@ impl BundleIntern {
         let mut colors = bundle.colors;
         let mut draws = bundle.draws;
         let mut blit_ops = bundle.blit_ops;
+        let resource_barrier_slab = bundle.resource_barrier_slab;
+        let mut resource_barrier_spans = bundle.resource_barrier_spans;
         if buffers.capacity() < 64 { buffers.reserve(64 - buffers.len()); }
         if textures.capacity() < 64 { textures.reserve(64 - textures.len()); }
         if heaps.capacity() < 4 { heaps.reserve(4 - heaps.len()); }
@@ -605,6 +612,9 @@ impl BundleIntern {
         if draws.capacity() < est_cmds { draws.reserve(est_cmds - draws.len()); }
         if colors.capacity() < 16 { colors.reserve(16 - colors.len()); }
         if blit_ops.capacity() < est_cmds { blit_ops.reserve(est_cmds - blit_ops.len()); }
+        if resource_barrier_spans.capacity() < est_cmds {
+            resource_barrier_spans.reserve(est_cmds - resource_barrier_spans.len());
+        }
         let intern = Self {
             buf_map: maps.buf_map,
             tex_map: maps.tex_map,
@@ -628,6 +638,8 @@ impl BundleIntern {
             colors,
             draws,
             blit_ops,
+            resource_barrier_slab,
+            resource_barrier_spans,
         };
         (intern, bundle.passes, bundle.plans)
     }
@@ -657,6 +669,28 @@ impl BundleIntern {
             passes,
             plans,
             ambient_passes: Vec::new(),
+            resource_barrier_slab: self.resource_barrier_slab,
+            resource_barrier_spans: self.resource_barrier_spans,
+        }
+    }
+
+    fn push_resource_barriers(&mut self, barriers: &[Option<Vec<Res>>]) -> SliceRange {
+        let start = self.resource_barrier_spans.len() as u32;
+        self.resource_barrier_spans.reserve(barriers.len());
+        for opt in barriers {
+            match opt {
+                None => self.resource_barrier_spans.push((u32::MAX, 0)),
+                Some(bufs) => {
+                    let slab_start = self.resource_barrier_slab.len() as u32;
+                    self.resource_barrier_slab.extend(bufs.iter().cloned());
+                    self.resource_barrier_spans
+                        .push((slab_start, bufs.len() as u32));
+                }
+            }
+        }
+        SliceRange {
+            start,
+            len: barriers.len() as u32,
         }
     }
 
@@ -813,6 +847,8 @@ impl OwnedPassBundle {
             passes: Vec::new(),
             plans: Vec::new(),
             ambient_passes: Vec::new(),
+            resource_barrier_slab: Vec::new(),
+            resource_barrier_spans: Vec::new(),
         }
     }
 
@@ -832,6 +868,8 @@ impl OwnedPassBundle {
         self.passes.clear();
         self.plans.clear();
         self.ambient_passes.clear();
+        self.resource_barrier_slab.clear();
+        self.resource_barrier_spans.clear();
     }
 
     fn capture(
@@ -885,9 +923,11 @@ impl OwnedPassBundle {
                                 (idx, b)
                             })
                             .collect();
+                        let resource_barriers = intern.push_resource_barriers(&p.resource_barriers);
                         OwnedPlan {
                             active,
                             buffer_only_synthetic: p.buffer_only_synthetic.clone(),
+                            resource_barriers,
                         }
                     });
                     owned_passes.push(OwnedPass::Compute(SliceRange {
@@ -1304,6 +1344,23 @@ impl OwnedPassBundle {
         out
     }
 
+    fn rebuild_resource_barriers(&self, plan: &OwnedPlan) -> Vec<Option<Vec<Res>>> {
+        let s = plan.resource_barriers.start as usize;
+        let spans = &self.resource_barrier_spans[s..s + plan.resource_barriers.len as usize];
+        let mut out = Vec::with_capacity(spans.len());
+        for &(start, len) in spans {
+            if start == u32::MAX {
+                out.push(None);
+            } else {
+                let lo = start as usize;
+                out.push(Some(
+                    self.resource_barrier_slab[lo..lo + len as usize].to_vec(),
+                ));
+            }
+        }
+        out
+    }
+
     fn build_plans<'a>(
         &'a self,
         compute_storage: &'a [Vec<Dispatch<'a, Metal>>],
@@ -1312,14 +1369,14 @@ impl OwnedPassBundle {
             .iter()
             .enumerate()
             .map(|(idx, opt)| {
-                opt.as_ref().map(|p| {
-                    compute_hazards::PlannedPass::from_owned(
-                        p.active
-                            .iter()
-                            .map(|&(d_idx, b)| (&compute_storage[idx][d_idx], b))
-                            .collect(),
-                        p.buffer_only_synthetic.clone(),
-                    )
+                opt.as_ref().map(|p| compute_hazards::PlannedPass {
+                    active: p
+                        .active
+                        .iter()
+                        .map(|&(d_idx, b)| (&compute_storage[idx][d_idx], b))
+                        .collect(),
+                    buffer_only_synthetic: p.buffer_only_synthetic.clone(),
+                    resource_barriers: self.rebuild_resource_barriers(p),
                 })
             })
             .collect()
@@ -1707,7 +1764,118 @@ impl Metal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::ComputeBackend;
+    use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs};
+    use baremetal_backend::resources::ResourceBackend;
+    use objc2::Message;
+    use objc2::rc::Retained;
+    use objc2_metal::{MTLDevice, MTLLibrary};
+
+    #[test]
+    fn owned_plan_preserves_resource_barriers_round_trip_and_recycle() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let library = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str("kernel void no_work() {}"),
+                None,
+            )
+            .unwrap();
+        let function = library
+            .newFunctionWithName(&objc2_foundation::NSString::from_str("no_work"))
+            .unwrap();
+        let pipe = crate::metal::Pipeline(
+            metal
+                .dev
+                .newComputePipelineStateWithFunction_error(&function)
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+        let (pool0, _) = metal.host_buffer(64).unwrap();
+        let (pool1, _) = metal.host_buffer(64).unwrap();
+        let r0: Res = ProtocolObject::from_ref(&*pool0.buf).retain();
+        let r1: Res = ProtocolObject::from_ref(&*pool1.buf).retain();
+        let r0_ptr = Retained::as_ptr(&r0) as *const _ as usize;
+        let r1_ptr = Retained::as_ptr(&r1) as *const _ as usize;
+
+        let mk = |barrier_before| Dispatch {
+            pipeline: &pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: None,
+                sampler: None,
+            },
+            heap_access: HeapAccess::default(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before,
+        };
+        let d0 = mk(BarrierBefore::None);
+        let d1 = mk(BarrierBefore::Required);
+        let d2 = mk(BarrierBefore::None);
+        let dispatches = [d0, d1, d2];
+        let planned = compute_hazards::PlannedPass {
+            active: vec![
+                (&dispatches[0], BarrierBefore::None),
+                (&dispatches[1], BarrierBefore::Required),
+                (&dispatches[2], BarrierBefore::None),
+            ],
+            buffer_only_synthetic: vec![false, true, false],
+            resource_barriers: vec![None, Some(vec![r0.clone(), r1.clone()]), None],
+        };
+        let passes = [Pass::Compute(&dispatches)];
+        let plans = [Some(planned)];
+
+        let mut bundle = OwnedPassBundle::capture(&passes, &plans);
+        assert_eq!(bundle.resource_barrier_spans.len(), 3);
+        assert_eq!(bundle.resource_barrier_spans[0], (u32::MAX, 0));
+        assert_eq!(bundle.resource_barrier_spans[1], (0, 2));
+        assert_eq!(bundle.resource_barrier_spans[2], (u32::MAX, 0));
+        assert_eq!(bundle.resource_barrier_slab.len(), 2);
+
+        let mut scratch = RebuildScratch::new();
+        let compute_storage = bundle.build_compute_storage(&mut scratch);
+        let rebuilt = bundle.build_plans(&compute_storage);
+        let rb = rebuilt[0]
+            .as_ref()
+            .expect("compute plan")
+            .resource_barriers
+            .as_slice();
+        assert!(rb[0].is_none());
+        let some = rb[1].as_ref().expect("Some(bufs) preserved");
+        assert_eq!(some.len(), 2);
+        assert_eq!(
+            Retained::as_ptr(&some[0]) as *const _ as usize,
+            r0_ptr,
+            "first Res handle retained across rebuild"
+        );
+        assert_eq!(
+            Retained::as_ptr(&some[1]) as *const _ as usize,
+            r1_ptr,
+            "second Res handle retained across rebuild"
+        );
+        assert!(rb[2].is_none());
+        drop(rebuilt);
+        drop(compute_storage);
+
+        let slab_cap = bundle.resource_barrier_slab.capacity();
+        let spans_cap = bundle.resource_barrier_spans.capacity();
+        bundle.clear();
+        assert!(bundle.resource_barrier_slab.is_empty());
+        assert!(bundle.resource_barrier_spans.is_empty());
+        assert!(bundle.plans.is_empty());
+        assert!(bundle.resource_barrier_slab.capacity() >= slab_cap);
+        assert!(bundle.resource_barrier_spans.capacity() >= spans_cap);
+        return_recycled_bundle(bundle);
+    }
 
     #[test]
     fn async_encode_worker_clears_and_copies_texture_on_apple9() {

@@ -1133,6 +1133,12 @@ pub trait GraphicsBackend: ResourceBackend {
     fn render_pipeline_targetless(&self, _p: &Self::RenderPipeline) -> bool {
         false
     }
+    /// Whether attaching `a` and attaching `b` to a render pass write the same texels in the same
+    /// format: one texture object, or two views of one texture over the same levels and slices
+    /// (#745 C1.2). The default compares nothing and says no.
+    fn same_attachment(&self, _a: &Self::Texture, _b: &Self::Texture) -> bool {
+        false
+    }
 }
 
 /// Showing a texture of the title in a window, optionally with an overlay.

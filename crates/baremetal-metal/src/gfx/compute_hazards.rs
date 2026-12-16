@@ -11,6 +11,25 @@ use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLResource};
 use std::ptr::NonNull;
+#[cfg(test)]
+use std::cell::Cell;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override for `BAREMETAL_COMPUTE_WAVE_NARROW` (OnceLock is process-latched).
+    static FORCE_WAVE_NARROW: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn wave_narrow_active() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = FORCE_WAVE_NARROW.with(|c| c.get()) {
+            return v;
+        }
+    }
+    super::compute_barriers::wave_narrow_enabled()
+}
 
 const RAW: u16 = 1 << 0;
 const WAW: u16 = 1 << 1;
@@ -414,12 +433,9 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     false
 }
 
-/// Owed `Textures` invalidation. Decode already sets `range_writes_tex` on unresolved writes.
-fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool, unknown: bool) -> bool {
+/// Owed `Textures` invalidation. Decode sets `range_writes_tex` on unresolved writes; typed/RAW_BINDLESS reads alone must not invent write debt.
+fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> bool {
     if d.heap_access.writes_textures || d.heap_access.all_writes || range_writes_tex {
-        return true;
-    }
-    if unknown && !dispatch_is_image_only(d) {
         return true;
     }
     let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) else {
@@ -804,6 +820,7 @@ pub(super) struct PlannedPass<'d, 'r> {
 
 impl<'d, 'r> PlannedPass<'d, 'r> {
     /// Rebuild from owned async-encode storage (resource barriers re-resolved as empty / fail closed).
+    #[allow(dead_code)]
     pub(super) fn from_owned(
         active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
         buffer_only_synthetic: Vec<bool>,
@@ -1021,7 +1038,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             || (unknown && !dispatch_is_image_only(d));
         dispatch_needs_tex.push(needs_tex);
         dispatch_writes_tex.push(if buffer_barriers {
-            dispatch_has_tex_writes(d, range_writes_tex, unknown)
+            dispatch_has_tex_writes(d, range_writes_tex)
         } else {
             d.heap_access.writes_textures || d.heap_access.all_writes
         });
@@ -1051,15 +1068,15 @@ fn plan_with_mode_scratch<'d, 'r>(
     // by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
     // Under `BAREMETAL_COMPUTE_WAVE_NARROW=1`, `Title` barriers between waves with zero owed
     // texture/typed writes and zero incoming typed/texture cache dependencies also narrow cleanly.
-    // CRITICAL (`srt54558 #211`): Title / TitleBuffers / owed tex writes keep full Textures scope.
-    // Synthetic-only barriers may still narrow when Wave B's `wave_tex` is only unrelated static
-    // textures / non-aliasing typed SRVs: Wave A's written intervals must not overlap Wave B's
-    // typed-buffer read intervals (`texture != 0 && gpu != 0`).
-    let wave_narrow = super::compute_barriers::wave_narrow_enabled();
+    // CRITICAL (`srt54558 #211`): owed tex writes keep full Textures scope. Synthetic / TitleBuffers
+    // / wave-narrow Title barriers may still narrow when Wave B's `wave_tex` is only unrelated static
+    // textures / non-aliasing typed SRVs: every raw write since the last full Textures barrier
+    // (`since_full_start`) must not overlap Wave B's typed-buffer read intervals.
+    let wave_narrow = wave_narrow_active();
     let mut buffer_only_synthetic = vec![false; active.len()];
     if buffer_barriers && !active.is_empty() {
         let mut owed_tex_write = false;
-        let mut prev_start = 0usize;
+        let mut since_full_start = 0usize;
         let mut start = 0usize;
         while start < active.len() {
             let mut end = start + 1;
@@ -1068,20 +1085,28 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             let wave_writes_tex = dispatch_writes_tex[start..end].iter().any(|&t| t);
+            let wave_reads_any_tex = active[start..end]
+                .iter()
+                .any(|(d, _)| !d.heap_access.buffer_only);
             let eligible_kind = is_synthetic[start]
                 || active[start].1 == BarrierBefore::TitleBuffers
                 || (wave_narrow && active[start].1.is_set());
             let mut narrow = false;
-            if start > 0 && eligible_kind && !owed_tex_write {
-                if !wave_tex {
+            if start > 0 && eligible_kind {
+                // Defer owed tex debt only across truly buffer-only waves; flush on any tex read/write.
+                if !wave_tex && (!owed_tex_write || (!wave_writes_tex && !wave_reads_any_tex)) {
                     narrow = true;
-                } else if is_synthetic[start]
+                } else if !owed_tex_write
+                    && wave_tex
+                    && (is_synthetic[start]
+                        || wave_narrow
+                        || active[start].1 == BarrierBefore::TitleBuffers)
                     && synthetic_raw_waw_safe_despite_wave_tex(
-                        &active[prev_start..start],
+                        &active[since_full_start..start],
                         &active[start..end],
                     )
                 {
-                    // Synthetic-only: raw-buffer hazard with non-aliasing typed/texture SRVs.
+                    // Raw-buffer hazard with non-aliasing typed/texture SRVs since last Textures flush.
                     narrow = true;
                 }
             }
@@ -1090,14 +1115,13 @@ fn plan_with_mode_scratch<'d, 'r>(
             } else if start > 0 {
                 // Full Buffers|Textures barrier clears any owed texture/typed write debt.
                 owed_tex_write = false;
+                since_full_start = start;
             }
             owed_tex_write |= wave_writes_tex;
-            prev_start = start;
             start = end;
         }
     }
-    let resource_barriers =
-        resolve_resource_barriers(&active, is_synthetic, &buffer_only_synthetic);
+    let resource_barriers = resolve_resource_barriers(&active, &buffer_only_synthetic);
     PlannedPass {
         active,
         buffer_only_synthetic,
@@ -1352,7 +1376,6 @@ fn collect_dispatch_buffers(
 
 fn resolve_resource_barriers(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
-    is_synthetic: &[bool],
     buffer_only_synthetic: &[bool],
 ) -> Vec<Option<Vec<Res>>> {
     let mut out = vec![None; active.len()];
@@ -1369,12 +1392,17 @@ fn resolve_resource_barriers(
         }
         start = end;
     }
+    // Collect raw writes since the last scope-wide barrier. A narrowed per-resource barrier only
+    // flushes listed buffers, so later waves must still see earlier writes to other buffers.
+    let mut last_scope_barrier_start = 0usize;
     for (wi, &ws) in wave_starts.iter().enumerate() {
-        if wi == 0 || !buffer_only_synthetic[ws] || !is_synthetic[ws] {
+        if wi == 0 {
             continue;
         }
-        let prev_ws = wave_starts[wi - 1];
-        let prev_we = ws;
+        if !buffer_only_synthetic[ws] {
+            last_scope_barrier_start = ws;
+            continue;
+        }
         let mut end = ws + 1;
         while end < active.len() && !active[end].1.is_set() {
             end += 1;
@@ -1382,7 +1410,7 @@ fn resolve_resource_barriers(
         // `buffer_only_synthetic` already encodes #211 soundness (including non-aliasing typed SRVs).
         let mut bufs = Vec::with_capacity(4);
         let mut ok = true;
-        for &(d, _) in &active[prev_ws..prev_we] {
+        for &(d, _) in &active[last_scope_barrier_start..ws] {
             if !collect_dispatch_buffers(d, true, &mut bufs) {
                 ok = false;
                 break;
@@ -1398,6 +1426,9 @@ fn resolve_resource_barriers(
         }
         if ok && !bufs.is_empty() {
             out[ws] = Some(bufs);
+        } else {
+            // Scope-wide Buffers fallback — advance the collection window.
+            last_scope_barrier_start = ws;
         }
     }
     out
@@ -3310,7 +3341,7 @@ mod tests {
         );
         assert!(planned_b.resource_barriers[1].is_none());
 
-        // (c) Title / TitleBuffers keep existing #211 behaviour.
+        // (c) Title without wave_narrow stays full; TitleBuffers may narrow when non-aliasing.
         let title = [
             mk(&p1, &raw_write_b1, None),
             mk(&p2, &typed_b2_and_raw_b1, Title),
@@ -3327,7 +3358,7 @@ mod tests {
         assert_eq!(planned_title.active[1].1, Title);
         assert!(
             !planned_title.buffer_only_synthetic[1],
-            "Title barrier must stay full scope even with non-aliasing typed SRV"
+            "Title without wave_narrow must stay full scope even with non-aliasing typed SRV"
         );
 
         let title_buffers = [
@@ -3345,8 +3376,12 @@ mod tests {
         );
         assert_eq!(planned_tb.active[1].1, BarrierBefore::TitleBuffers);
         assert!(
-            !planned_tb.buffer_only_synthetic[1],
-            "TitleBuffers with wave_tex typed SRV must keep Textures (#211)"
+            planned_tb.buffer_only_synthetic[1],
+            "TitleBuffers with non-aliasing typed SRV narrows via since_full_start interval check"
+        );
+        assert!(
+            planned_tb.resource_barriers[1].is_some(),
+            "narrowed TitleBuffers must emit memoryBarrierWithResources when enabled"
         );
     }
 
@@ -3942,6 +3977,146 @@ mod tests {
     }
 
     #[test]
+    fn owed_tex_write_defers_across_buffer_only_waves_until_tex_read() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut tex_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        tex_desc.unordered_access = true;
+        let tex = metal.create_texture(&tex_desc).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_uav_buf4 = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let buf4_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf4_read_tex_srv = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, buffer_only, writes_textures| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        // tex_write → buf_only → buf_only → tex_read: middle barriers narrow; final stays full.
+        let chain = [
+            mk(&p1, &tex_uav_buf4, false, true),
+            mk(&p2, &buf4_write, true, false),
+            mk(&p1, &buf4_write, true, false),
+            mk(&p2, &buf4_read_tex_srv, false, false),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned.active[1].1, Required);
+        assert_eq!(planned.active[2].1, Required);
+        assert_eq!(planned.active[3].1, Required);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "buf_only after tex_write must narrow while deferring owed_tex_write"
+        );
+        assert!(
+            planned.buffer_only_synthetic[2],
+            "second buf_only must keep narrowing; owed_tex_write still deferred"
+        );
+        assert!(
+            !planned.buffer_only_synthetic[3],
+            "tex_read must flush full Buffers|Textures for deferred owed_tex_write"
+        );
+
+        // tex_write → tex_write: texture WAW must stay full scope.
+        let tex_waw = [
+            mk(&p1, &tex_uav_buf4, false, true),
+            mk(&p2, &tex_uav_buf4, false, true),
+        ];
+        let (planned_waw, _) = plan_with_mode(
+            &metal,
+            &tex_waw,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned_waw.active[1].1, Required);
+        assert!(
+            !planned_waw.buffer_only_synthetic[1],
+            "tex_write → tex_write must flush full for texture WAW"
+        );
+    }
+
+    #[test]
     fn dispatch_needs_tex_barrier_image_only_vs_typed_and_writes() {
         use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
         use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
@@ -4015,14 +4190,117 @@ mod tests {
         ));
         assert!(!dispatch_has_tex_writes(
             &mk(false, false, true, false),
-            false,
-            true
+            false
         ));
-        assert!(dispatch_has_tex_writes(
+        // Typed-buffer reads alone must not invent owed tex writes (DXIL proved none).
+        assert!(!dispatch_has_tex_writes(
             &mk(false, true, true, false),
-            false,
-            true
+            false
         ));
+    }
+
+    #[test]
+    fn raw_bindless_typed_reads_do_not_poison_owed_tex_write_on_buffer_only_barrier() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let resolve = pool_resolver(&[&pool]);
+
+        // Unresolved guest read → decode `unknown` on wave 0 (same path as RAW_BINDLESS incomplete knowledge).
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let addr = 0x1000_0000u64;
+        let entries = [GuestCompactEntry {
+            index: 6,
+            v: buffer_words(addr, 0, 64, buffer_dword3(true)),
+        }];
+        heap.guest
+            .stage_entries_compact(&entries, 2, &empty_table.buf, 8, 16);
+        assert_eq!(
+            heap.guest.lookup_or_resolve(heap.buf(), 6),
+            Some(Option::None)
+        );
+
+        let unresolved_typed_read = [HeapRange {
+            start: 6,
+            end: 7,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, guest, reads_typed, unbounded, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: guest,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: unbounded,
+                va_aliases: true,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        let probe = mk(&p1, &unresolved_typed_read, true, true, true, None);
+        assert!(!dispatch_has_tex_writes(&probe, false));
+
+        // TitleBuffers after unknown typed/RAW_BINDLESS reads: must stay Buffers-only (no owed_tex_write).
+        let chain = [
+            mk(&p1, &unresolved_typed_read, true, true, true, None),
+            mk(
+                &p2,
+                &buf_write,
+                false,
+                false,
+                false,
+                BarrierBefore::TitleBuffers,
+            ),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "writes_textures=false + reads_typed_buffers + RAW_BINDLESS must not poison owed_tex_write on a following buffer-only barrier"
+        );
     }
 
     #[test]
@@ -4074,5 +4352,209 @@ mod tests {
         assert!(lookup.is_non_buffer_texture(4), "replayed standalone texture descriptor must match");
         assert!(!lookup.is_non_buffer_texture(5), "replayed buffer-backed texture descriptor must match");
         assert!(!lookup.is_non_buffer_texture(6), "empty slot must return false");
+    }
+
+    #[test]
+    fn title_wave_narrow_non_aliasing_tex_narrows_and_emits_resource_barrier() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool_b1, base_b1) = metal.host_buffer(4096).unwrap();
+        let (pool_b2, base_b2) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool_b1, base_b1, 64);
+        assert!(metal.write_typed_buffer(&heap, 2, &pool_b2, base_b2, 64, Format::R32Float, false));
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool_b1, &pool_b2]);
+
+        let raw_write_b1 = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_and_typed_b2_and_raw_b1 = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 2,
+                end: 3,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: true,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+        let dispatches = [
+            mk(&p1, &raw_write_b1, None),
+            mk(&p2, &tex_and_typed_b2_and_raw_b1, Title),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &dispatches,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+
+        assert_eq!(planned.active[1].1, Title);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "Title under wave_narrow with static tex + non-aliasing typed SRV must narrow"
+        );
+        let bufs = planned.resource_barriers[1]
+            .as_ref()
+            .expect("narrowed Title must emit memoryBarrierWithResources when enabled");
+        assert_eq!(bufs.len(), 1);
+        assert_eq!(
+            Retained::as_ptr(&bufs[0]) as *const _ as usize,
+            Retained::as_ptr(&pool_b1.buf) as *const _ as usize,
+            "resource barrier list must be exactly raw B1"
+        );
+    }
+
+    #[test]
+    fn title_wave_narrow_alias_two_waves_earlier_stays_full() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool_b1, base_b1) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool_b1, base_b1, 64);
+        // Typed SRV aliases raw B1 bytes — Wave 0 write must keep Textures on a later Title.
+        assert!(metal.write_typed_buffer(&heap, 3, &pool_b1, base_b1, 64, Format::R32Float, false));
+        let resolve = pool_resolver(&[&pool_b1]);
+
+        let raw_write_b1 = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let typed_alias_b1 = [HeapRange {
+            start: 3,
+            end: 4,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, buffer_only, reads_typed, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        // Wave 0 writes B1; Wave 1 WAW on B1 buffer-only (narrows, does not advance
+        // since_full_start); Wave 2 Title reads typed SRV aliasing B1 → must stay full.
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+        let chain = [
+            mk(&p1, &raw_write_b1, true, false, None),
+            mk(&p2, &raw_write_b1, true, false, None),
+            mk(&p1, &typed_alias_b1, false, true, Title),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+
+        assert_eq!(planned.active[1].1, Required);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "middle buffer-only WAW must narrow without advancing since_full_start"
+        );
+        assert_eq!(planned.active[2].1, Title);
+        assert!(
+            !planned.buffer_only_synthetic[2],
+            "Title must stay full when a raw write two waves earlier aliases typed SRV"
+        );
+        assert!(planned.resource_barriers[2].is_none());
     }
 }

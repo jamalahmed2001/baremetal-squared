@@ -1662,6 +1662,46 @@ impl<J: Send + 'static> Fifo<J> {
     }
 }
 
+/// Cap on same-queue Signals absorbed onto one Submit.
+const SUBMIT_SIGNAL_COALESCE: usize = 8;
+
+/// Submit worker with Submit+Signal CB coalescing; keeps [`Fifo::spawn`] for its unit test.
+fn spawn_submit_fifo(name: &str, capacity: usize) -> Option<Fifo<Queued>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+    let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let queued = depth.clone();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            ON_SUBMIT_THREAD.with(|on| on.set(true));
+            let mut pending: Option<Queued> = None;
+            loop {
+                let Queued(job) = match pending.take() {
+                    Some(q) => q,
+                    None => match rx.recv() {
+                        Ok(q) => q,
+                        Err(_) => break,
+                    },
+                };
+                let _busy = Timer::new(Metric::SubmitBusy);
+                let kind = job.kind();
+                // A dead thread would leave its queued fence signals unrun (the title hangs in a
+                // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_submit_job(&rx, &queued, job, &mut pending);
+                }))
+                .is_err()
+                {
+                    tracing::error!("the submit thread panicked in a {kind} job: aborting");
+                    std::process::abort();
+                }
+                queued.fetch_sub(1, Ordering::AcqRel);
+            }
+        })
+        .ok()?;
+    Some(Fifo { tx, depth })
+}
+
 /// About one frame of jobs (a world frame is some 30 submissions with their signals) before a
 /// title thread has to wait for the submit thread. Two frames (96) cost the submit thread more
 /// sync work per submission than the lookahead saves: house 124.4 -> 120.0 ms (#167).
@@ -1678,17 +1718,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             if !cfg!(test) && !baremetal_core::switches::SUBMIT_THREAD.on() {
                 return None;
             }
-            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
-                ON_SUBMIT_THREAD.with(|on| on.set(true));
-                let _busy = Timer::new(Metric::SubmitBusy);
-                let kind = job.kind();
-                // A dead thread would leave its queued fence signals unrun (the title hangs in a
-                // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
-                    tracing::error!("the submit thread panicked in a {kind} job: aborting");
-                    std::process::abort();
-                }
-            })
+            spawn_submit_fifo("baremetal submit", SUBMIT_QUEUE)
         })
         .as_ref()
 }
@@ -1758,6 +1788,54 @@ fn run_job(job: Job) {
         Job::Flush(done) => {
             let _ = done.send(());
         }
+    }
+}
+
+/// Coalesce trailing same-queue Signals onto Submit; other jobs use [`run_job`].
+fn run_submit_job(
+    rx: &std::sync::mpsc::Receiver<Queued>,
+    depth: &std::sync::atomic::AtomicUsize,
+    job: Job,
+    pending: &mut Option<Queued>,
+) {
+    let Job::Submit { queue, lists } = job else {
+        run_job(job);
+        return;
+    };
+    let mut signals = Vec::new();
+    loop {
+        if signals.len() >= SUBMIT_SIGNAL_COALESCE {
+            break;
+        }
+        match rx.try_recv() {
+            Ok(Queued(Job::Signal {
+                queue: sq,
+                fence,
+                initial,
+                value,
+            })) if sq == queue => {
+                signals.push((fence, initial, value));
+            }
+            Ok(other) => {
+                *pending = Some(other);
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty)
+            | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    let absorbed = signals.len();
+    for _ in 0..absorbed {
+        fence_access::prepare_queue(queue);
+    }
+    KEPT.with_borrow_mut(|kept| {
+        let (keys, replaced) = kept.store(lists);
+        replaced.into_iter().for_each(super::list_local::retire_list);
+        let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
+        submit_now_with_signals(queue as This, &Lists::Owned(&recordings), &signals);
+    });
+    for _ in 0..absorbed {
+        depth.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1894,6 +1972,10 @@ pub(crate) fn forget_list(this: This) {
 }
 
 fn submit_now(queue: This, lists: &Lists) {
+    submit_now_with_signals(queue, lists, &[]);
+}
+
+fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u64)]) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -2093,10 +2175,15 @@ fn submit_now(queue: This, lists: &Lists) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        if unlocked {
-            t.submit_synced(queue as usize, segments);
+        if signals.is_empty() {
+            if unlocked {
+                t.submit_synced(queue as usize, segments);
+            } else {
+                t.submit(queue as usize, segments);
+            }
         } else {
-            t.submit(queue as usize, segments);
+            // Coalesced Signals only arrive from the submit worker (unlocked sync already done).
+            t.submit_with_signals(queue as usize, segments, signals);
         }
         t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
@@ -2146,6 +2233,22 @@ pub(crate) fn fence_poll(fence: This) {
     }
     if FAILED.load(Ordering::Relaxed) {
         return;
+    }
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::AtomicU64;
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+        const MIN_POLL_GAP_US: u64 = 250;
+        let now_us = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let prev = LAST_POLL_US.load(Ordering::Relaxed);
+        if now_us.saturating_sub(prev) < MIN_POLL_GAP_US
+            || LAST_POLL_US
+                .compare_exchange(prev, now_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
     }
     let initial = crate::fence::initial(fence);
     if let Some(mut guard) = try_lock_kind(Metric::HoldFence) {
@@ -5443,8 +5546,25 @@ fn make_host_pipe(
             // Use the source mesh identity for the once-per-shader output-limit warning,
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
+                let mesh_name = format!("mesh {}", mesh.hash);
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
+                let made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name);
+                if matches!(
+                    made,
+                    Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
+                        | Pipe::Refused(why::CONVERSION)
+                ) && baremetal_shader::emit::f16_packed_enabled()
+                    && let Ok(fb) = mesh.native_linked_no_f16_packed(pixel)
+                {
+                    let prev_wait = t.compile_wait;
+                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    let more_fb: Vec<&baremetal_shader::emit::HostShader> = fb.passes[1..].iter().map(|p| &**p).collect();
+                    let retried = t.render_pipe_passes(&fb.passes[0], &more_fb, fb.pixel.as_deref(), g, &mesh_name);
+                    t.compile_wait = prev_wait;
+                    retried
+                } else {
+                    made
+                }
             }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
@@ -5509,7 +5629,22 @@ fn make_host_pipe(
     let find = |stage: &str| hosts.iter().find(|h| h.0 == stage).map(|h| &*h.1);
     match graphics {
         None => match find("compute") {
-            Some(cs) => t.compute_pipe(cs, &name),
+            Some(cs) => {
+                let made = t.compute_pipe(cs, &name);
+                if matches!(made, Pipe::Refused(why::CONVERSION))
+                    && baremetal_shader::emit::f16_packed_enabled()
+                    && let Some((_, src)) = stages.iter().find(|s| s.0 == "compute")
+                    && let Ok(cs_fb) = src.native_no_f16_packed()
+                {
+                    let prev_wait = t.compile_wait;
+                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    let retried = t.compute_pipe(&cs_fb, &name);
+                    t.compile_wait = prev_wait;
+                    retried
+                } else {
+                    made
+                }
+            }
             None => Pipe::Refused(why::NO_COMPUTE),
         },
         Some(g) if g.is_guessed() => match hosts.iter().find(|h| h.0 == "vertex") {
@@ -5524,7 +5659,40 @@ fn make_host_pipe(
             None => Pipe::Refused(why::NO_VERTEX),
         },
         Some(g) => match find("vertex") {
-            Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
+            Some(vs) => {
+                let made = t.render_pipe(vs, find("pixel"), &g, &name);
+                if matches!(made, Pipe::Refused(why::CONVERSION))
+                    && baremetal_shader::emit::f16_packed_enabled()
+                {
+                    let vs_fb = stages
+                        .iter()
+                        .find(|s| s.0 == "vertex")
+                        .and_then(|(_, s)| s.native_no_f16_packed().ok());
+                    let ps_fb = stages.iter().find(|s| s.0 == "pixel").and_then(|(_, s)| {
+                        if integer != 0 {
+                            s.translate_targets_no_f16_packed(integer).ok()
+                        } else {
+                            s.native_no_f16_packed().ok()
+                        }
+                    });
+                    if vs_fb.is_some() || ps_fb.is_some() {
+                        let prev_wait = t.compile_wait;
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        let retried = t.render_pipe(
+                            vs_fb.as_deref().unwrap_or(vs),
+                            ps_fb.as_deref().or_else(|| find("pixel")),
+                            &g,
+                            &name,
+                        );
+                        t.compile_wait = prev_wait;
+                        retried
+                    } else {
+                        made
+                    }
+                } else {
+                    made
+                }
+            }
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
                 Pipe::Refused(why::NO_VERTEX)
