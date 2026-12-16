@@ -6422,10 +6422,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
             // Each part of the table not known clean is read on its own.
+            let mut span = Vec::new();
             for &(gap_at, gap_end) in &gaps {
             let (at, end) = (&gap_at, gap_end);
-            let mut span = Vec::new();
             let whole = loads || {
+                span.clear();
                 span.resize(end.saturating_sub(*at) * step, 0u8);
                 #[cfg(target_os = "macos")]
                 let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
@@ -7344,6 +7345,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 legacy
             }
         };
+        // A new generation often leaves the words as they were (a range unmapped and mapped again,
+        // a mapping the heap's views do not reach): the current table is kept, as a new buffer for
+        // each would stay allocated until the work that read the old one finished (#8).
+        if let Some((g, current)) = &mut *heap.table.borrow_mut()
+            && current.holds(&words)
+        {
+            *g = generation;
+            return Ok(current.clone());
+        }
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         // The table it replaces stays with the submissions that read it ([`Pages`]).
@@ -10346,6 +10356,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
         // compute pass ends where the program changes, so the timing ranks programs, not passes.
         let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
+        // `BAREMETAL_MERGE_SAME_TARGETS=1` (#745 C1.2): draws on the same texture levels through
+        // two view objects of the title's (two descriptors of one target) share a pass too.
+        static MERGE_SAME_TARGETS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let merge_views = *MERGE_SAME_TARGETS
+            .get_or_init(|| std::env::var("BAREMETAL_MERGE_SAME_TARGETS").as_deref() == Ok("1"));
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
             (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
@@ -10360,7 +10375,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 | Cmd::CopyBufferToTexture { .. }
                 | Cmd::CopyTextureToBuffer { .. },
             ) => true,
-            (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y),
+            (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => {
+                x.same(y)
+                    || (merge_views
+                        && x.same_by(y, |a, b| {
+                            Rc::ptr_eq(a, b) || self.backend.same_attachment(a, b)
+                        }))
+            }
             _ => false,
         };
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");

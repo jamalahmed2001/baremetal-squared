@@ -2581,15 +2581,19 @@ impl<B: GraphicsBackend> Clone for Targets<B> {
 
 impl<B: GraphicsBackend> Targets<B> {
     pub(super) fn same(&self, o: &Targets<B>) -> bool {
-        (Rc::ptr_eq(&self.color, &o.color)
-            || (self.color.len() == o.color.len()
-                && self
-                    .color
-                    .iter()
-                    .zip(o.color.iter())
-                    .all(|(a, b)| Rc::ptr_eq(a, b))))
+        self.same_by(o, Rc::ptr_eq)
+    }
+
+    /// [`Targets::same`] with `eq` deciding whether two attachments are the same.
+    pub(super) fn same_by(
+        &self,
+        o: &Targets<B>,
+        eq: impl Fn(&Rc<B::Texture>, &Rc<B::Texture>) -> bool,
+    ) -> bool {
+        self.color.len() == o.color.len()
+            && self.color.iter().zip(o.color.iter()).all(|(a, b)| eq(a, b))
             && match (&self.depth, &o.depth) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (Some(a), Some(b)) => eq(a, b),
                 (None, None) => true,
                 _ => false,
             }
@@ -4393,6 +4397,44 @@ mod cap_tests {
         note_capped(Capped::Mesh, &"first");
         assert!(!note_capped(Capped::Mesh, &"second"));
         assert!(!note_capped(Capped::Mesh, &"third"));
+    }
+}
+
+#[cfg(test)]
+mod targets_same_by_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+
+    #[test]
+    fn same_by_compares_color_len_pairs_and_depth_with_eq() {
+        let color_a = Rc::new(1usize);
+        let color_b = Rc::new(1usize);
+        let depth_a = Rc::new(9usize);
+        let depth_b = Rc::new(9usize);
+        let left = Targets::<Recording> {
+            color: Rc::from([color_a.clone()]),
+            depth: Some(depth_a.clone()),
+        };
+        let right = Targets::<Recording> {
+            color: Rc::from([color_b.clone()]),
+            depth: Some(depth_b.clone()),
+        };
+        assert!(!left.same(&right), "distinct Rc objects are not same by pointer");
+        assert!(
+            left.same_by(&right, |a, b| **a == **b),
+            "same_by accepts equal attachment values"
+        );
+        assert!(!left.same_by(&right, |_, _| false));
+        let longer = Targets::<Recording> {
+            color: Rc::from([color_a.clone(), color_a.clone()]),
+            depth: Some(depth_a),
+        };
+        assert!(!left.same_by(&longer, |_, _| true), "color length must match");
+        let no_depth = Targets::<Recording> {
+            color: Rc::from([color_a]),
+            depth: None,
+        };
+        assert!(!left.same_by(&no_depth, |_, _| true), "depth Option pairs must match");
     }
 }
 

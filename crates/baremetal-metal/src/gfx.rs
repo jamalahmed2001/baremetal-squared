@@ -226,6 +226,27 @@ impl<'a> Order<'a> {
         self
     }
 
+    /// `BAREMETAL_CB_CARRY`: reuse an already-updated persistent queue fence (`fence_pool[0]`)
+    /// from the prior command buffer that ended render-only so the first render encoder waits
+    /// before fragment only (never sets `started = true` on a fresh un-updated `MTLFence`).
+    fn carry_from_prior_render(&mut self) {
+        if let Some(pool) = self.fence_pool
+            && let Some(shared_fence) = pool.borrow().first().cloned()
+            && self.single.is_some()
+        {
+            self.single = Some((shared_fence, Cell::new(true)));
+            self.curr_wave_render_only.set(true);
+        }
+    }
+
+    /// Whether this order's single fence was last updated by a render-only wave.
+    fn ends_render_only(&self) -> bool {
+        self.single
+            .as_ref()
+            .is_some_and(|(_, started)| started.get())
+            && self.curr_wave_render_only.get()
+    }
+
     /// Seeds this `Order` with an `MTLFence` already updated by an earlier encoder on the same
     /// command buffer (e.g. coordinator-encoded guest descriptor translation on chunk 0).
     fn with_pre_fence(mut self, pre_fence: Option<MtlFence>) -> Self {
@@ -387,12 +408,37 @@ fn rr_frag_wait_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_RR_FRAG_WAIT").as_deref() == Ok("1"))
 }
 
+fn cb_carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CB_CARRY").as_deref() == Ok("1"))
+}
+
 fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool) -> MTLRenderStages {
     if enabled && signal_render_only && allow_frag {
         MTLRenderStages::Fragment
     } else {
         MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh
     }
+}
+
+/// Whether attaching `a` and attaching `b` write the same texels in the same format (#745 C1.2).
+pub(super) fn same_attachment_tex(a: &Texture, b: &Texture) -> bool {
+    if a.target_layers != b.target_layers {
+        return false;
+    }
+    if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+        return true;
+    }
+    let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+        return false;
+    };
+    Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+        && a.tex.pixelFormat() == b.tex.pixelFormat()
+        && a.tex.textureType() == b.tex.textureType()
+        && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+        && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+        && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+        && a.tex.arrayLength() == b.tex.arrayLength()
 }
 
 fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
@@ -408,6 +454,56 @@ fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
 
 fn render_allows_rr_frag_wait(rp: &RenderPass<'_, Metal>) -> bool {
     rp.draws.iter().all(|d| !draw_blocks_rr_frag_wait(d))
+}
+
+#[cfg(test)]
+mod cb_carry_tests {
+    use super::*;
+
+    /// `BAREMETAL_CB_CARRY` + `BAREMETAL_RR_FRAG_WAIT`: a carried render-only prior CB selects
+    /// fragment-only wait stages on a single-fence `Order`; a non-render mark widens them again.
+    #[test]
+    fn cb_carry_render_only_stage_selection() {
+        let all = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+        assert_eq!(rr_frag_wait_stages(true, true, true), MTLRenderStages::Fragment);
+        assert_eq!(rr_frag_wait_stages(true, false, true), all);
+        assert_eq!(rr_frag_wait_stages(false, true, true), all);
+
+        let metal = Metal::new().expect("Metal device");
+        let queue = metal.create_queue().unwrap();
+        assert!(!queue.last_enc_render());
+        queue.set_last_enc_render(true);
+        assert!(queue.last_enc_render());
+
+        let mut order = Order::new(&metal.dev, false).with_fence_pool(&queue.4);
+        assert!(order.single.is_some(), "single fence when fence_on_barrier is off");
+        // Seed persistent pool[0] as a prior CB would have after updating it.
+        if let Some((f, _)) = &order.single {
+            queue.4.borrow_mut().push(f.clone());
+        }
+        order.carry_from_prior_render();
+        assert!(order.ends_render_only());
+        assert_eq!(
+            rr_frag_wait_stages(true, order.curr_wave_render_only.get(), true),
+            MTLRenderStages::Fragment,
+        );
+        assert_eq!(
+            order.render_wait_stages(true),
+            rr_frag_wait_stages(rr_frag_wait_enabled(), true, true),
+        );
+
+        order.mark_wave_non_render();
+        assert!(!order.ends_render_only());
+        assert_eq!(
+            rr_frag_wait_stages(true, order.curr_wave_render_only.get(), true),
+            all,
+        );
+
+        queue.clear_last_enc_render();
+        assert!(!queue.last_enc_render());
+        queue.set_last_enc_render(order.ends_render_only());
+        assert!(!queue.last_enc_render());
+    }
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
@@ -4413,6 +4509,10 @@ impl GraphicsBackend for Metal {
         p.targetless
     }
 
+    fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
+        same_attachment_tex(a, b)
+    }
+
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
@@ -4442,12 +4542,23 @@ impl GraphicsBackend for Metal {
         if let Some(res) = self.try_submit_passes_mtl4(queue, work, &guest) {
             return res;
         }
-        if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
-            return res;
+        let has_side = !self.side_programs.is_empty()
+            && per == 0
+            && self.samples.borrow().is_none()
+            && work
+                .passes
+                .iter()
+                .any(|p| matches!(p, Pass::Compute(d) if self.side_program(d)));
+        if !has_side {
+            if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
+                return res;
+            }
         }
         async_encode::drain();
-        if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
-            return res;
+        if !has_side {
+            if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
+                return res;
+            }
         }
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
@@ -4486,7 +4597,13 @@ impl GraphicsBackend for Metal {
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
-        let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4));
+        let order = ordered.then(|| {
+            let mut o = Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4);
+            if cb_carry_enabled() && rr_frag_wait_enabled() && queue.last_enc_render() {
+                o.carry_from_prior_render();
+            }
+            o
+        });
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
         if queue.3.get() > 0 {
@@ -4553,13 +4670,61 @@ impl GraphicsBackend for Metal {
         let mut first = 0;
         let mut wave = compute_barriers::WaveState::default();
         let mut inline_encoded_until = 0;
+        // BAREMETAL_SIDE_QUEUE (#745 C5.1): not for a submission in pieces or a timed one.
+        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        let mut side_wait: Option<u64> = None;
+        let mut side_moved = false;
         for (n, pass) in work.passes.iter().enumerate() {
-            compute_barriers::order_before_pass(order, pass, &mut wave);
             let already_inlined = n < inline_encoded_until;
+            let barrier_before_side = match pass {
+                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+                Pass::Render(rp) => rp.barrier_before || wave.has_render,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
+            };
+            if !already_inlined
+                && barrier_before_side
+                && let Some(value) = side_wait.take()
+                && let Some(done) = self.side_done(queue)
+            {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+            }
+            compute_barriers::order_before_pass(order, pass, &mut wave);
+            // A compute pass that the next pass does not wait for may run beside it on a second queue.
+            let next_in_wave = || match work.passes.get(n + 1) {
+                Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before.is_set()),
+                Some(Pass::Render(rp)) => !rp.barrier_before && !wave.has_render,
+                _ => false,
+            };
             let encoded = if already_inlined {
                 Ok(())
             } else {
                 match pass {
+                Pass::Compute(dispatches)
+                    if side_on
+                        && (n > 0 || guest.is_empty())
+                        && next_in_wave()
+                        && self.side_program(dispatches) =>
+                {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                        Some((value, encoded)) => {
+                            side_wait = Some(value);
+                            side_moved = true;
+                            encoded
+                        }
+                        None => {
+                            let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
+                            self.encode_compute(
+                                &cb,
+                                dispatches,
+                                set_on_queue,
+                                order,
+                                &mut attached_heaps,
+                                pass_guest,
+                            )
+                        }
+                    }
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
@@ -4712,6 +4877,12 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
+        // A pass still on the second queue ends with the submission: before its fills and signals.
+        if let Some(value) = side_wait.take()
+            && let Some(done) = self.side_done(queue)
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+        }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before the queue's order event
         // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
@@ -4819,6 +4990,10 @@ impl GraphicsBackend for Metal {
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        // A failed command buffer may not have raised its second queue's `go`: the CPU does.
+        let side_go = side_moved
+            .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
+            .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -4880,6 +5055,9 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+                if let Some((go, value)) = &side_go {
+                    raise_at_least(go, *value);
+                }
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4896,6 +5074,9 @@ impl GraphicsBackend for Metal {
         }
         // The textures this submission reads may still be uploading on the helpers.
         upload_rounds::wait(upload_rounds::started());
+        if cb_carry_enabled() {
+            queue.set_last_enc_render(order.is_some_and(|o| o.ends_render_only()));
+        }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit_gate);
         drop(commit);
@@ -5955,6 +6136,114 @@ pub(crate) fn track_event(
     }
     events.0.push(objc2::rc::Weak::from_retained(&event));
     event
+}
+
+/// The second queue of one title queue (`BAREMETAL_SIDE_QUEUE`, #745 C5.1). The first queue's
+/// command buffer raises `go` where a moved compute pass would have started; the second queue's
+/// command buffer waits for it, runs the pass, and raises `done`, which the first waits for at the
+/// next barrier. One per first queue: a second queue shared by two could hold one queue's pass
+/// behind another's `go` while that queue waits for the first, through the title's fences.
+pub(crate) struct Side {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The last value given to `go` and `done` (they rise together, one per moved pass).
+    raised: Cell<u64>,
+    /// Whether the pool's residency set is on the second queue too.
+    pool: Cell<bool>,
+}
+
+/// Raises `event` to at least `value` from the CPU: the GPU will not, because the command buffer
+/// that should have failed.
+fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    if event.signaledValue() < value {
+        event.setSignaledValue(value);
+    }
+}
+
+impl Metal {
+    /// Whether every dispatch of `dispatches` runs a program `BAREMETAL_SIDE_QUEUE` names.
+    fn side_program(&self, dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+        if self.side_programs.is_empty() || dispatches.is_empty() {
+            return false;
+        }
+        let names = self.pipe_names.borrow();
+        dispatches.iter().all(|d| {
+            let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            names.get(&key).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                self.side_programs.iter().any(|h| name.contains(h.as_str()))
+            })
+        })
+    }
+
+    /// Encodes compute pass `dispatches` on the second queue of `queue` after `cb`'s work so far,
+    /// and returns the `done` value `cb` must wait for before its next barrier; `None` (nothing
+    /// encoded or committed anywhere) when the second queue cannot take it.
+    fn encode_on_side(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+    ) -> Option<(u64, Result<(), String>)> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let mut sides = self.sides.borrow_mut();
+        let side = match sides.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Side {
+                queue: self.dev.newCommandQueue()?,
+                go: track_event(self.dev.newSharedEvent()?),
+                done: track_event(self.dev.newSharedEvent()?),
+                raised: Cell::new(0),
+                pool: Cell::new(false),
+            }),
+        };
+        // The pool's set is on the first queue (the encoders then name no title buffer): the
+        // second needs it too.
+        if set_on_queue && self.pool_sets && !side.pool.get() {
+            let pool = self.pool_set.borrow();
+            let set = pool.as_ref()?;
+            side.queue.addResidencySet(set);
+            side.pool.set(true);
+        }
+        let scb = side.queue.commandBuffer()?;
+        let value = side.raised.get() + 1;
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        let mut heaps = Vec::new();
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps, Vec::new());
+        // Raised even when the pass was refused: `go` is already encoded on the first queue.
+        scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
+        side.raised.set(value);
+        let done = side.done.clone();
+        let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let b = unsafe { b.as_ref() };
+            if let Some(e) = b.error() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!(
+                        "metal: second-queue command buffer failed: {e:?} ({})",
+                        e.localizedDescription()
+                    );
+                }
+                // The first queue waits for `done` at its next barrier.
+                raise_at_least(&done, value);
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        scb.commit();
+        self.side_moves.set(self.side_moves.get() + 1);
+        Some((value, encoded))
+    }
+
+    /// `queue`'s second queue's `done` event (`encode_on_side`).
+    fn side_done(&self, queue: &Queue) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        self.sides.borrow().get(&key).map(|s| s.done.clone())
+    }
 }
 
 /// A residency mutation holds a read guard through its commit. Terminal cleanup holds the
@@ -9485,6 +9774,42 @@ mod render_target_tests {
                         "mip {mip} slice {slice}: expected {expected:?}, got {:?}", &data[..4]);
             }
         }
+    }
+
+    /// #745 C1.2: two views of one target over the same level and slice are one attachment;
+    /// another level, another slice or another texture is not.
+    #[test]
+    fn views_of_the_same_level_are_the_same_attachment() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            metal
+                .create_texture_view(
+                    t,
+                    &ViewDesc {
+                        format: Format::Rgba8Unorm,
+                        dim: None,
+                        mips: (mip, 1),
+                        slices: (slice, 1),
+                        swizzle: ViewDesc::IDENTITY,
+                    },
+                )
+                .unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(metal.same_attachment(&a, &b), "one level and slice through two views");
+        assert!(metal.same_attachment(&a, &a));
+        assert!(!metal.same_attachment(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!metal.same_attachment(&a, &view(&texture, 0, 0)), "another slice");
+        assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
+        assert!(!metal.same_attachment(&texture, &other));
+        assert!(same_attachment_tex(&a, &b));
     }
 
     #[test]

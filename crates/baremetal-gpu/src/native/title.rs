@@ -1172,6 +1172,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        self.submit_with_signals(queue, segments, &[]);
+    }
+
+    /// [`Self::submit_synced`] plus same-queue Signals enqueued before the one [`Self::pump`].
+    pub(crate) fn submit_with_signals(
+        &mut self,
+        queue: usize,
+        segments: Vec<(NativeList<B>, Vec<Wait>)>,
+        signals: &[(usize, u64, u64)],
+    ) {
         (self.handles.pause)();
         let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
@@ -1201,12 +1211,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
             self.held.push(queue, Item::Segment(seg, Vec::new()));
         }
+        for &(fence, initial, value) in signals {
+            self.enqueue_signal_no_pump(queue, fence, initial, value);
+        }
         self.pump();
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
     /// until submission succeeds, including when no earlier work is held.
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
+        self.enqueue_signal_no_pump(queue, fence, initial, value);
+        self.pump();
+    }
+
+    /// [`Self::signal_queue`] without the final [`Self::pump`] (for attach-to-work coalescing).
+    pub(crate) fn enqueue_signal_no_pump(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         (self.handles.pause)();
         let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
         if value > r.0 {
@@ -1231,7 +1250,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.actions.insert(n, action);
         self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
         self.held.push(queue, Item::Signal(n, 0));
-        self.pump();
     }
 
     /// Queues a host-only fence signal behind the work on `queue`, without adding the fence to
@@ -3883,5 +3901,37 @@ mod gpu_wait_lowering_tests {
         assert_eq!(c3.len(), 1);
         assert_eq!(c3[0].queue, q3);
         assert_eq!(c3[0].waits, vec![(vf, seq2)]);
+    }
+
+    /// Work + same-queue signal via `submit_with_signals` is one execute, not two.
+    #[test]
+    fn submit_with_signals_attaches_to_single_execute() {
+        let va: usize = 0x5800_0000;
+        let (_backing, memory) = test_pool(309, va);
+        let mut t = Title::new(EventWaitBackend::new(false), memory);
+        t.set_texture_back(false);
+
+        let q = *t.queue(1).unwrap();
+        let f = t.fence(20, 0).unwrap();
+        let f_id = f.0;
+
+        t.submit_synced(1, vec![(fill_list(va as u64, 0x11), vec![])]);
+        t.signal_queue(1, 20, 0, 7);
+        let separate = t.host.backend.take_submits();
+        assert_eq!(separate.len(), 2, "submit then signal must be two executes without coalescing");
+        assert!(separate[0].passes > 0);
+        assert_eq!(separate[1].signals, vec![(f_id, 7)]);
+        assert_eq!(separate[1].passes, 0, "standalone signal is an empty CB");
+
+        t.submit_with_signals(1, vec![(fill_list((va + 16) as u64, 0x22), vec![])], &[(20, 0, 9)]);
+        let coalesced = t.host.backend.take_submits();
+        assert_eq!(coalesced.len(), 1, "work + same-queue signal must share one execute");
+        assert_eq!(coalesced[0].queue, q);
+        assert!(coalesced[0].passes > 0);
+        assert!(
+            coalesced[0].signals.iter().any(|&(id, v)| id == f_id && v == 9),
+            "fence signal must be attached to the work CB: {:?}",
+            coalesced[0].signals
+        );
     }
 }

@@ -1077,7 +1077,20 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 let next_reads = active[idx..end]
                     .iter()
                     .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
-                compute_barriers::wave_narrow_scope(before, wave_wrote_textures, next_reads)
+                let next_buffer_only = active[idx..end].iter().all(|(w, _)| {
+                    w.heap_access.buffer_only
+                        && !w.heap_access.reads_typed_buffers
+                        && !w.heap_access.writes_textures
+                        && !w.heap_access.all_writes
+                });
+                let (scope, still_owed) = compute_barriers::wave_narrow_scope_deferred(
+                    before,
+                    wave_wrote_textures,
+                    next_reads,
+                    next_buffer_only,
+                );
+                wave_wrote_textures = still_owed;
+                scope
             };
             let used_resources = buffer_only_synth
                 && planned
@@ -1613,6 +1626,11 @@ fn merge_render_passes_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
 }
 
+fn merge_same_targets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_SAME_TARGETS").as_deref() == Ok("1"))
+}
+
 /// `BAREMETAL_MERGE_BLITS` (default OFF; opt-in `"1"`): consecutive non-ambient `Pass::Blit`s share
 /// one `MTLBlitCommandEncoder` instead of opening/closing an encoder per pass.
 /// Kept opt-in because merging blits across consecutive passes caused GPU command-buffer timeouts
@@ -1822,6 +1840,30 @@ fn adjacent_clear_kills_color_store(
 #[inline]
 fn tex_ptr(t: &Texture) -> *const ProtocolObject<dyn MTLTexture> {
     Retained::as_ptr(&t.tex)
+}
+
+fn same_attachment_view(a: &Texture, b: &Texture) -> bool {
+    if a.target_layers != b.target_layers {
+        return false;
+    }
+    if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
+        return true;
+    }
+    let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
+        return false;
+    };
+    Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
+        && a.tex.pixelFormat() == b.tex.pixelFormat()
+        && a.tex.textureType() == b.tex.textureType()
+        && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
+        && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
+        && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
+        && a.tex.arrayLength() == b.tex.arrayLength()
+}
+
+#[inline]
+fn same_merge_tex(a: &Texture, b: &Texture) -> bool {
+    tex_ptr(a) == tex_ptr(b) || (merge_same_targets_enabled() && same_attachment_view(a, b))
 }
 
 #[inline]
@@ -2150,14 +2192,14 @@ fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
             .color
             .iter()
             .zip(&next.color)
-            .all(|(a, b)| tex_ptr(a.texture) == tex_ptr(b.texture) && b.clear.is_none())
+            .all(|(a, b)| same_merge_tex(a.texture, b.texture) && b.clear.is_none())
     {
         return false;
     }
     match (&first.depth, &next.depth) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            tex_ptr(a.texture) == tex_ptr(b.texture)
+            same_merge_tex(a.texture, b.texture)
                 && b.clear.is_none()
                 && b.clear_stencil.is_none()
         }
@@ -3322,11 +3364,13 @@ mod coalesced_clear_only_tests {
 
 #[cfg(test)]
 mod render_pass_merge_tests {
-    use super::{can_merge_render_passes, Buffer, Metal, RenderPipeline, Texture};
+    use super::{
+        can_merge_render_passes, same_attachment_view, Buffer, Metal, RenderPipeline, Texture,
+    };
     use baremetal_backend::backend::{ComputeBackend as _, Heaps, RootArgs};
     use baremetal_backend::resources::{
         ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, RenderPass,
-        ResourceBackend as _, TextureDesc, Topology,
+        ResourceBackend as _, TexDim, TextureDesc, Topology, ViewDesc,
     };
     use objc2_foundation::NSString;
     use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
@@ -3463,6 +3507,38 @@ mod render_pass_merge_tests {
         let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
         d.render_target = true;
         m.create_texture(&d).unwrap()
+    }
+
+    #[test]
+    fn same_attachment_view_matches_sibling_views() {
+        let Ok(m) = Metal::new() else { return };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = m.create_texture(&desc).unwrap();
+        let other = m.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            m.create_texture_view(
+                t,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (mip, 1),
+                    slices: (slice, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(same_attachment_view(&a, &b));
+        assert!(same_attachment_view(&a, &a));
+        assert!(!same_attachment_view(&a, &view(&texture, 1, 1)));
+        assert!(!same_attachment_view(&a, &view(&texture, 0, 0)));
+        assert!(!same_attachment_view(&a, &view(&other, 0, 1)));
+        assert!(!same_attachment_view(&texture, &other));
     }
 
     #[test]

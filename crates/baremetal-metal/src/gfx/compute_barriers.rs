@@ -74,6 +74,26 @@ pub(super) fn wave_narrow_scope(
     }
 }
 
+/// Defer Textures flush across buffer-only waves (`owed_tex_write`); fail closed on tex/typed reads.
+pub(super) fn wave_narrow_scope_deferred(
+    _before: BarrierBefore,
+    wave_wrote_textures: bool,
+    next_wave_reads_textures_or_typed: bool,
+    next_wave_buffer_only: bool,
+) -> (MTLBarrierScope, bool) {
+    let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+    if !wave_wrote_textures && !next_wave_reads_textures_or_typed {
+        (MTLBarrierScope::Buffers, false)
+    } else if wave_wrote_textures
+        && next_wave_buffer_only
+        && !next_wave_reads_textures_or_typed
+    {
+        (MTLBarrierScope::Buffers, true)
+    } else {
+        (full, false)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Off,
@@ -323,6 +343,36 @@ mod tests {
             wave_narrow_scope(BarrierBefore::Required, wave_wrote_textures, false),
             MTLBarrierScope::Buffers
         );
+    }
+
+    #[test]
+    fn wave_narrow_scope_deferred_covers_wrote_reads_buffer_only() {
+        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+        let buf = MTLBarrierScope::Buffers;
+        // (wrote, reads_tex_or_typed, buffer_only) → (scope, still_owed)
+        let cases = [
+            ((false, false, false), (buf, false)),
+            ((false, false, true), (buf, false)),
+            ((false, true, false), (full, false)),
+            ((false, true, true), (full, false)),
+            ((true, false, false), (full, false)), // fail closed: not buffer-only
+            ((true, false, true), (buf, true)),    // defer Textures across buffer-only
+            ((true, true, false), (full, false)),
+            ((true, true, true), (full, false)), // fail closed: next may read tex/typed
+        ];
+        for ((wrote, reads, buffer_only), (want_scope, want_owed)) in cases {
+            let (scope, owed) = wave_narrow_scope_deferred(
+                BarrierBefore::Title,
+                wrote,
+                reads,
+                buffer_only,
+            );
+            assert_eq!(
+                (scope, owed),
+                (want_scope, want_owed),
+                "wrote={wrote} reads={reads} buffer_only={buffer_only}"
+            );
+        }
     }
 
     #[test]

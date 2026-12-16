@@ -156,6 +156,13 @@ pub struct Metal {
     pub(crate) encode_workers: std::cell::RefCell<crate::encode_parallel::EncodeWorkerPool>,
     /// Reusable per-pass scratch for compute buffer-hazard planning (`compute_hazards::plan_pass`).
     pub(crate) hazard_scratch: std::cell::RefCell<crate::gfx::compute_hazards::PlanScratch>,
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): the programs (hex hashes, lower case) whose compute
+    /// passes run on a second queue of the submitting queue until the next barrier.
+    pub(crate) side_programs: Vec<String>,
+    /// The second queue of each queue that moved a pass there, by the first queue's pointer.
+    pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
+    /// Compute passes moved to a second queue so far.
+    pub(crate) side_moves: std::cell::Cell<u64>,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -174,6 +181,24 @@ fn pass_limit(explicit: Option<usize>, overlap: bool, passes: usize) -> usize {
         // One extra commit at most. Keep short submissions batched (#23).
         if overlap && passes >= 16 { passes.div_ceil(2) } else { 0 }
     })
+}
+
+/// `BAREMETAL_SIDE_QUEUE`: the hex hashes listed, lower case; none when unset or empty.
+fn side_programs() -> Vec<String> {
+    let Ok(raw) = std::env::var("BAREMETAL_SIDE_QUEUE") else {
+        return Vec::new();
+    };
+    let list: Vec<String> = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|h| h.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|h| h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    if !list.is_empty() {
+        tracing::info!(programs = ?list, "metal: compute passes of these programs run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE)");
+    } else if !raw.trim().is_empty() {
+        tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
+    }
+    list
 }
 
 #[test]
@@ -324,9 +349,25 @@ pub struct Queue(
     pub(crate) std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLFence>>>>,
     /// Opt-in Metal 4 queue (`BAREMETAL_METAL4=1`); created lazily on first use.
     pub(crate) std::cell::RefCell<Option<crate::mtl4::Mtl4Queue>>,
+    /// Last command buffer on this queue ended with a render-only order-fence update
+    /// (`BAREMETAL_CB_CARRY`): the next buffer may wait for that fence only before fragment.
+    pub(crate) std::cell::Cell<bool>,
 );
 
 impl Queue {
+    /// Clears the cross-CB render-only carry (`BAREMETAL_CB_CARRY`) after a present/copy/non-render submit.
+    pub fn clear_last_enc_render(&self) {
+        self.6.set(false);
+    }
+
+    pub(crate) fn last_enc_render(&self) -> bool {
+        self.6.get()
+    }
+
+    pub(crate) fn set_last_enc_render(&self, render_only: bool) {
+        self.6.set(render_only);
+    }
+
     /// Number of committed command buffers on this queue not yet completed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_cbs(&self) -> u64 {
@@ -891,6 +932,9 @@ impl Metal {
                 gate_ring_opts,
             )),
             hazard_scratch: Default::default(),
+            side_programs: side_programs(),
+            sides: Default::default(),
+            side_moves: Default::default(),
         })
     }
 
@@ -939,6 +983,18 @@ impl Metal {
     pub(crate) fn with_pass_timing(mut self) -> Metal {
         self.pass_timing = crate::pass_timing::PassTiming::on(&self.dev);
         self
+    }
+
+    /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
+    /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
+    pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {
+        self.side_programs = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
+        self
+    }
+
+    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
+    pub fn side_passes(&self) -> u64 {
+        self.side_moves.get()
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
@@ -1322,6 +1378,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             std::cell::Cell::new(0),
             Default::default(),
             Default::default(),
+            std::cell::Cell::new(false),
         );
         if crate::mtl4::mtl4_enabled() {
             // Eager create so residency mirroring and first submit share one fail-closed path.
@@ -1608,7 +1665,12 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        if self.trace_fails
+            || self.gate_stats.is_some()
+            || self.pass_timing.is_some()
+            || crate::gfx::indirect_trace().is_some()
+            || !self.side_programs.is_empty()
+        {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -1924,6 +1986,63 @@ mod tests {
             count: None,
             barrier_before: crate::backend::BarrierBefore::Required,
         }
+    }
+
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for
+    /// runs on a second queue, beside that pass; the pass after the next barrier reads what it
+    /// wrote, and the submission's fence signal follows it too.
+    #[test]
+    fn a_pass_on_the_second_queue_is_done_by_the_next_barrier() {
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+        let Some(m) = backend() else { return };
+        let m = m.with_side_queue(&["00000000C51C51C5"]);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        m.name_pipeline(&p, "compute 00000000c51c51c5 by thread counts");
+        let mem = Mem::new(&m);
+        for round in 0..8u32 {
+            mem.set(0, |i| i as u32 + round);
+            mem.set(1, |_| 0);
+            mem.set(2, |_| 0);
+            // b = 2a + 1, moved: the next pass is in its wave.
+            let moved = [step(&m, &p, &mem, (0, 1), (2, 1))];
+            // c = 5a, beside it on the first queue; stays, a barrier follows it.
+            let beside = [Dispatch {
+                barrier_before: crate::backend::BarrierBefore::None,
+                ..step(&m, &p, &mem, (0, 2), (5, 0))
+            }];
+            // c = 3b, after the barrier.
+            let after = [step(&m, &p, &mem, (1, 2), (3, 0))];
+            // b = b * 1, alone at the end: nothing after it to run beside, so it stays.
+            let last = [step(&m, &p, &mem, (1, 1), (1, 0))];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[
+                        Pass::Compute(&moved),
+                        Pass::Compute(&beside),
+                        Pass::Compute(&after),
+                        Pass::Compute(&last),
+                    ],
+                    signals: &[(&done, u64::from(round) + 1)],
+                },
+            )
+            .unwrap();
+            assert!(m.wait(&done, u64::from(round) + 1, 5000), "round {round} did not complete");
+            for j in 0..N {
+                let a = j as u32 + round;
+                assert_eq!(mem.get(1, j), 2 * a + 1, "round {round}: b[{j}]");
+                assert_eq!(
+                    mem.get(2, j),
+                    3 * (2 * a + 1),
+                    "round {round}: c[{j}] read b before the second queue wrote it"
+                );
+            }
+        }
+        assert_eq!(m.side_passes(), 8, "one pass a round moves");
     }
 
     /// The D3D12 pattern of the title: queue A dispatches and signals fence N; queue B waits for N
