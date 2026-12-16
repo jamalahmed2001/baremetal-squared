@@ -1289,11 +1289,7 @@ fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bo
 /// tex-cache slot cannot be proven non-aliasing (buffer-backed `gpu == 0` textures, incomplete ranges).
 fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
     let access = d.heap_access;
-    if access.all_writes || !access.ranges_complete {
-        return false;
-    }
-    // RAW_BINDLESS + no typed/texture writes: walk slots (image-only can prove empty typed_reads).
-    if access.unbounded_buffers && (access.reads_typed_buffers || access.writes_textures) {
+    if access.all_writes || !access.ranges_complete || access.unbounded_buffers {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -1334,24 +1330,20 @@ fn synthetic_raw_waw_safe_despite_wave_tex(
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
 ) -> bool {
-    // Wave B first: empty typed_reads ⇒ safe even if Wave A is RAW_BINDLESS (raw buf ↛ MTLTexture).
-    let mut typed_reads = IntervalSet::default();
-    for &(d, _) in next_wave {
-        if !collect_typed_read_intervals(d, &mut typed_reads) {
-            return false;
-        }
-    }
-    typed_reads.normalize();
-    if typed_reads.all.is_empty() {
-        return true;
-    }
     let mut prev_writes = IntervalSet::default();
+    let mut typed_reads = IntervalSet::default();
     for &(d, _) in prev_wave {
         if !collect_write_intervals(d, &mut prev_writes) {
             return false;
         }
     }
+    for &(d, _) in next_wave {
+        if !collect_typed_read_intervals(d, &mut typed_reads) {
+            return false;
+        }
+    }
     prev_writes.normalize();
+    typed_reads.normalize();
     !prev_writes.conflicts_with(&typed_reads)
 }
 
@@ -4564,208 +4556,5 @@ mod tests {
             "Title must stay full when a raw write two waves earlier aliases typed SRV"
         );
         assert!(planned.resource_barriers[2].is_none());
-    }
-
-    #[test]
-    fn raw_bindless_writer_image_only_reader_narrows_buffers_only() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
-        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
-
-        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
-            return;
-        };
-        let (p1, p2) = make_test_pipelines(&metal);
-        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
-        let (pool, base) = metal.host_buffer(65536).unwrap();
-        metal.write_buffer(&heap, 4, &pool, base, 64);
-        let tex = metal
-            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
-            .unwrap();
-        metal.write_texture(&heap, 0, &tex, 0.0);
-        let resolve = pool_resolver(&[&pool]);
-
-        let raw_write = [HeapRange {
-            start: 4,
-            end: 5,
-            writes: true,
-            fragment: false,
-            pool_pairs: false,
-        }];
-        let image_and_raw_read = [
-            HeapRange {
-                start: 0,
-                end: 1,
-                writes: false,
-                fragment: false,
-                pool_pairs: false,
-            },
-            HeapRange {
-                start: 4,
-                end: 5,
-                writes: false,
-                fragment: false,
-                pool_pairs: false,
-            },
-        ];
-        let mk = |pipe, ranges, unbounded, barrier_before| Dispatch {
-            pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
-            heaps: Heaps {
-                resource: Some(&heap),
-                sampler: Option::None,
-            },
-            heap_access: HeapAccess {
-                all_stages: 0,
-                all_writes: false,
-                ranges,
-                ranges_complete: true,
-                guest_descriptors: false,
-                buffer_only: false,
-                writes_textures: false,
-                reads_typed_buffers: false,
-                unbounded_buffers: unbounded,
-                va_aliases: false,
-                untracked_resources: false,
-                root_cbv_reads: &[],
-            },
-            root_heap_views: Option::None,
-            groups: [1; 3],
-            threads_per_group: [1; 3],
-            indirect: Option::None,
-            count: Option::None,
-            barrier_before,
-        };
-
-        // (a) RAW_BINDLESS writer → synthetic RAW + image-only non-buffer MTLTexture reader
-        // (reader may also be RAW_BINDLESS) must narrow to Buffers-only.
-        let synthetic = [
-            mk(&p1, &raw_write, true, None),
-            mk(&p2, &image_and_raw_read, true, None),
-        ];
-        let (planned, _) = plan_with_mode(
-            &metal,
-            &synthetic,
-            true,
-            true,
-            DependencyMode::Off,
-            dispatch_unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(planned.active[1].1, Required);
-        assert!(
-            planned.buffer_only_synthetic[1],
-            "RAW_BINDLESS raw writer + image-only non-buffer MTLTexture reader must narrow"
-        );
-
-        // TitleBuffers after RAW_BINDLESS writer + image-only reader also narrows.
-        let title_buffers = [
-            mk(&p1, &raw_write, true, None),
-            mk(&p2, &image_and_raw_read, true, BarrierBefore::TitleBuffers),
-        ];
-        let (planned_tb, _) = plan_with_mode(
-            &metal,
-            &title_buffers,
-            true,
-            true,
-            DependencyMode::Off,
-            dispatch_unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(planned_tb.active[1].1, BarrierBefore::TitleBuffers);
-        assert!(
-            planned_tb.buffer_only_synthetic[1],
-            "TitleBuffers after RAW_BINDLESS writer + image-only reader must narrow"
-        );
-    }
-
-    #[test]
-    fn raw_bindless_writer_typed_srv_reader_keeps_full_scope() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
-        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
-
-        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
-            return;
-        };
-        let (p1, p2) = make_test_pipelines(&metal);
-        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
-        let (pool_raw, base_raw) = metal.host_buffer(4096).unwrap();
-        let (pool_typed, base_typed) = metal.host_buffer(4096).unwrap();
-        metal.write_buffer(&heap, 4, &pool_raw, base_raw, 64);
-        assert!(metal.write_typed_buffer(
-            &heap,
-            2,
-            &pool_typed,
-            base_typed,
-            64,
-            Format::R32Float,
-            false
-        ));
-        let resolve = pool_resolver(&[&pool_raw, &pool_typed]);
-
-        let raw_write = [HeapRange {
-            start: 4,
-            end: 5,
-            writes: true,
-            fragment: false,
-            pool_pairs: false,
-        }];
-        let typed_read = [HeapRange {
-            start: 2,
-            end: 3,
-            writes: false,
-            fragment: false,
-            pool_pairs: false,
-        }];
-        let mk = |pipe, ranges, reads_typed, unbounded, barrier_before| Dispatch {
-            pipeline: pipe,
-            root: RootArgs::default(),
-            resources: Vec::new(),
-            heaps: Heaps {
-                resource: Some(&heap),
-                sampler: Option::None,
-            },
-            heap_access: HeapAccess {
-                all_stages: 0,
-                all_writes: false,
-                ranges,
-                ranges_complete: true,
-                guest_descriptors: false,
-                buffer_only: false,
-                writes_textures: false,
-                reads_typed_buffers: reads_typed,
-                unbounded_buffers: unbounded,
-                va_aliases: false,
-                untracked_resources: false,
-                root_cbv_reads: &[],
-            },
-            root_heap_views: Option::None,
-            groups: [1; 3],
-            threads_per_group: [1; 3],
-            indirect: Option::None,
-            count: Option::None,
-            barrier_before,
-        };
-
-        // (b) RAW_BINDLESS writer → TitleBuffers + typed-buffer SRV reader fails closed
-        // (cannot prove Wave A write intervals under unbounded_buffers).
-        let typed_follow = [
-            mk(&p1, &raw_write, false, true, None),
-            mk(&p2, &typed_read, true, false, BarrierBefore::TitleBuffers),
-        ];
-        let (planned, _) = plan_with_mode(
-            &metal,
-            &typed_follow,
-            true,
-            true,
-            DependencyMode::Off,
-            dispatch_unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(planned.active[1].1, BarrierBefore::TitleBuffers);
-        assert!(
-            !planned.buffer_only_synthetic[1],
-            "RAW_BINDLESS writer + typed-buffer SRV reader must keep full Buffers|Textures"
-        );
     }
 }
