@@ -1350,6 +1350,49 @@ const STAMP_KIND_NONE: u8 = 0 << 4;
 const STAMP_KIND_DIRECT_POOL: u8 = 1 << 4;
 const STAMP_KIND_RESOURCE: u8 = 2 << 4;
 
+/// Atomically updatable stamp epoch so parallel remirror workers can revalidate in place.
+#[repr(transparent)]
+pub(super) struct StampEpoch(std::sync::atomic::AtomicU64);
+
+impl StampEpoch {
+    #[inline(always)]
+    pub(super) const fn new(v: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(v))
+    }
+
+    #[inline(always)]
+    pub(super) fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn set(&self, v: u64) {
+        self.0.store(v, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Clone for StampEpoch {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl PartialEq for StampEpoch {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for StampEpoch {}
+
+impl std::fmt::Debug for StampEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StampEpoch").field(&self.get()).finish()
+    }
+}
+
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1357,7 +1400,7 @@ pub struct MirrorStamp {
     memory: u64,
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
     /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
-    epoch: Cell<u64>,
+    epoch: StampEpoch,
     /// Mutually exclusive payload selected by `flags & STAMP_KIND_MASK`:
     /// - `STAMP_KIND_DIRECT_POOL`: 16-byte direct-pool tail written into coherent slot storage.
     /// - `STAMP_KIND_RESOURCE`: `[key as u64, version]` of the single resource this view names.
@@ -1395,7 +1438,7 @@ impl MirrorStamp {
         };
         Self {
             memory,
-            epoch: Cell::new(epoch),
+            epoch: StampEpoch::new(epoch),
             payload,
             record,
             // SAFETY: `STAMP_PRESENT` is non-zero.
@@ -1421,7 +1464,7 @@ impl MirrorStamp {
         ]);
         Self {
             memory,
-            epoch: Cell::new(epoch),
+            epoch: StampEpoch::new(epoch),
             payload: [lo, hi],
             record,
             // SAFETY: `STAMP_PRESENT` is non-zero.
@@ -5106,10 +5149,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let cleared_zero = heap.cleared_zero.borrow();
                 let cz_skip = cleared_zero_skip_enabled();
                 // Keep these borrows alive through process_slot so workers can return Rc pointers.
+                resource_versions = Some(self.resource_versions.borrow());
                 if self.cache_mirrors {
                     mirror_cache = Some(self.mirror_cache.borrow());
                     spans = Some(self.spans.borrow());
-                    resource_versions = Some(self.resource_versions.borrow());
                 }
                 // Erase `B` so this nested struct does not capture the outer generic (E0401).
                 struct FilterCtx {
@@ -5191,6 +5234,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 unsafe impl<E> Sync for OutPtr<E> {}
                 let out_ptr = OutPtr(&out);
                 let any_guest_flag = std::sync::atomic::AtomicBool::new(false);
+                let revalidated_total = std::sync::atomic::AtomicU64::new(0);
                 let next_part = std::sync::atomic::AtomicUsize::new(0);
                 let hits = {
                 let ctx_ref = &ctx;
@@ -5221,6 +5265,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                     let mut cur = mirrored_ref.cursor();
                     let mut local_any_guest = false;
+                    let mut local_revalidated = 0u64;
                     for range in &part_ranges[p] {
                         let s = range.start;
                         let e = range.end;
@@ -5264,12 +5309,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         let unchanged = match has_stamp {
                             Some(stamp) => {
-                                same_record(&stamp.record, &record)
+                                if same_record(&stamp.record, &record)
                                     && (stamp.fixed_null()
                                         || (stamp.memory >= ctx.mem_dep_floor
                                             && stamp.memory <= ctx.deps.memory
                                             && (stamp.is_direct_pool()
                                                 || stamp.epoch.get() == ctx.deps.resources)))
+                                {
+                                    true
+                                } else if same_record(&stamp.record, &record)
+                                    && stamp.memory >= ctx.mem_dep_floor
+                                    && stamp.memory <= ctx.deps.memory
+                                    && !stamp.is_direct_pool()
+                                    && !ctx.resource_versions.is_null()
+                                {
+                                    // Slot index ownership is exclusive per part; StampEpoch is AtomicU64.
+                                    if let Some((key, version)) = stamp.resources()
+                                        && unsafe { &*ctx.resource_versions }
+                                            .get(&key)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            == version
+                                    {
+                                        stamp.epoch.set(ctx.deps.resources);
+                                        local_revalidated += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
                             }
                             None => {
                                 record_is_zero(&record)
@@ -5353,6 +5423,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         }
                     }
+                    if local_revalidated != 0 {
+                        revalidated_total.fetch_add(local_revalidated, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if local_any_guest {
                         any_guest_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -5361,6 +5434,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::textures::helpers::run(&work) {
                     if any_guest_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    }
+                    if self.trace_mirrors {
+                        let rev = revalidated_total.load(std::sync::atomic::Ordering::Relaxed);
+                        if rev > 0 {
+                            frame_time::count(Metric::StampRevalidated, rev);
+                        }
                     }
                     Some(out.map(std::cell::UnsafeCell::into_inner))
                 } else {
@@ -14162,6 +14241,139 @@ mod tests {
                 "part {i} must reuse (or grow) capacity across classify calls"
             );
         }
+        let _ = slots;
+    }
+
+    /// Epoch-only bumps revalidate resource stamps in place; a real key version change still emits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_classify_revalidates_resource_stamps_on_epoch_bump() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::Off);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 512;
+        let mut slots = vec![0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let tex_key = 0xCACE_00A1usize;
+        h.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            start,
+        );
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&binding));
+        let stamped = heap.mirrored.borrow().get(&0).expect("slot 0 mirrored").clone();
+        let key_version = stamped.resources().expect("resource stamp");
+        assert_eq!(key_version.0, tex_key);
+        let epoch0 = stamped.epoch.get();
+        assert_eq!(epoch0, h.resources_epoch.get());
+        let rec = stamped.record;
+        for i in 1..N {
+            let at = start + (i as u64) * 32;
+            // SAFETY: `slots` owns this heap for the test.
+            unsafe {
+                (at as *mut [u8; 12]).write_unaligned(rec);
+            }
+            heap.mirrored.borrow_mut().insert(i, stamped.clone());
+        }
+
+        let other = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+            .unwrap();
+        h.register_texture(0xCACE_00A2, &Rc::new(other));
+        assert_eq!(h.resource_version(tex_key), key_version.1);
+        let epoch1 = h.resources_epoch.get();
+        assert_ne!(epoch1, epoch0);
+        assert_eq!(heap.mirrored.borrow().get(&0).unwrap().epoch.get(), epoch0);
+
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: epoch1,
+            spans: h.spans_made.get(),
+        };
+        let mut quick = Vec::new();
+        let mut cached = Vec::new();
+        h.classify_spans_guest(
+            &heap,
+            &[0..N],
+            deps,
+            &mut quick,
+            &mut cached,
+            None,
+            PrepMode::Off,
+        );
+        assert!(quick.is_empty(), "epoch-only bump must revalidate with no quick work");
+        for i in 0..N {
+            assert_eq!(
+                heap.mirrored.borrow().get(&i).unwrap().epoch.get(),
+                epoch1,
+                "slot {i} epoch must advance in place"
+            );
+        }
+
+        let replacement = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        h.register_texture(tex_key, &Rc::new(replacement));
+        let epoch2 = h.resources_epoch.get();
+        assert_ne!(h.resource_version(tex_key), key_version.1);
+        let deps2 = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: epoch2,
+            spans: h.spans_made.get(),
+        };
+        quick.clear();
+        cached.clear();
+        h.classify_spans_guest(
+            &heap,
+            &[0..N],
+            deps2,
+            &mut quick,
+            &mut cached,
+            None,
+            PrepMode::Off,
+        );
+        assert!(
+            !quick.is_empty(),
+            "real resource version change must emit classify work"
+        );
         let _ = slots;
     }
 
