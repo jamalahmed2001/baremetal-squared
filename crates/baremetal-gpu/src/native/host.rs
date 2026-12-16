@@ -2668,6 +2668,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .any(|r| matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource))
     }
 
+    /// Single-pass gate: true only when typed pending / guests / heap-explicit work exists.
+    #[inline]
+    fn needs_typed_materialize(
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        heap: Option<&Rc<NativeHeap<B>>>,
+    ) -> bool {
+        if !Self::binding_reads_typed(binding) {
+            return false;
+        }
+        if super::descriptors::tracing_formats() {
+            return Self::typed_materialize_live(root, binding, heap);
+        }
+        if binding.is_some_and(|b| {
+            b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
+        }) && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit())
+        {
+            return true;
+        }
+        for r in root {
+            let Some(Root::Table(h, _)) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            if !h.typed_pending.borrow().is_empty() {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            if h.guest.borrow().has_typed_candidates() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn resolve_span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
         let len = len.max(1);
         crate::native::freed::check(addr, len, "resolve");
@@ -6892,32 +6927,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         heap: Option<&Rc<NativeHeap<B>>>,
     ) {
-        if !Self::typed_materialize_live(root, binding, heap) {
+        if !Self::needs_typed_materialize(root, binding, heap) {
             return;
-        }
-        // Cheap pending probe before mask/scan setup.
-        let heap_pending_empty = heap.map_or(true, |h| h.typed_pending.borrow().is_empty());
-        let root_pending = root.iter().any(|r| {
-            matches!(
-                r,
-                Some(Root::Table(h, _))
-                    if h.kind == HeapKind::Resource && !h.typed_pending.borrow().is_empty()
-            )
-        });
-        if heap_pending_empty && !root_pending {
-            #[cfg(target_os = "macos")]
-            let need_direct = root.iter().any(|r| {
-                matches!(
-                    r,
-                    Some(Root::Table(h, _))
-                        if h.kind == HeapKind::Resource && h.guest.borrow().has_typed_candidates()
-                )
-            });
-            #[cfg(not(target_os = "macos"))]
-            let need_direct = false;
-            if !need_direct && !super::descriptors::tracing_formats() {
-                return;
-            }
         }
         let masks = binding.and_then(|b| match &b.ps {
             Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
@@ -6925,20 +6936,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         #[cfg(target_os = "macos")]
         let direct_typed_candidates = |h: &NativeHeap<B>| h.guest.borrow().has_typed_candidates();
-        #[cfg(not(target_os = "macos"))]
-        let direct_typed_candidates = |_: &NativeHeap<B>| false;
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
         });
-        if !super::descriptors::tracing_formats()
-            && !root.iter().any(|r| {
-                matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource
-                    && (!h.typed_pending.borrow().is_empty() || direct_typed_candidates(h)))
-            })
-            && !(heap_typed && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit()))
-        {
-            return;
-        }
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         type TypedSpec = (u64, u32, Format, bool);
@@ -9880,7 +9880,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _t = Timer::new(Metric::PrepRemirror);
                     check.sync_tables(self, root, pso.binding.as_ref());
                 }
-                if Self::typed_materialize_live(root, pso.binding.as_ref(), heaps.0.as_ref()) {
+                if Self::needs_typed_materialize(root, pso.binding.as_ref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
@@ -9975,7 +9975,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _t = Timer::new(Metric::PrepRemirror);
                     check.sync_tables(self, root, binding.as_deref());
                 }
-                if Self::typed_materialize_live(root, binding.as_deref(), heaps.0.as_ref()) {
+                if Self::needs_typed_materialize(root, binding.as_deref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
@@ -10410,7 +10410,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
-                if Self::typed_materialize_live(root, pso.binding.as_ref(), heaps.0.as_ref()) {
+                if Self::needs_typed_materialize(root, pso.binding.as_ref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
@@ -10488,7 +10488,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
-                if Self::typed_materialize_live(root, binding.as_deref(), heaps.0.as_ref()) {
+                if Self::needs_typed_materialize(root, binding.as_deref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
@@ -14832,6 +14832,69 @@ mod tests {
         h.materialize_typed_buffers(&root, Some(&binding_typed), None);
         assert!(h.typed_views() > typed_before, "typed_buffers must still promote");
         assert!(!heap.typed_pending.borrow().contains(0));
+    }
+
+    /// `needs_typed_materialize` skips Metric::Typed when typed_buffers is set but nothing is pending.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn needs_typed_materialize_fast_skip_and_pending() {
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let records = [0u32; 32];
+        let start = records.as_ptr() as u64;
+        let table = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let root = [Some(Root::Table(table.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 4)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        assert!(
+            table.typed_pending.borrow().is_empty(),
+            "fresh resource table starts with empty typed_pending"
+        );
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &root,
+                Some(&binding),
+                None
+            ),
+            "typed_buffers with empty pending must skip Metric::Typed"
+        );
+
+        table.typed_pending.borrow_mut().set(0, true, false);
+        assert!(
+            NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &root,
+                Some(&binding),
+                None
+            ),
+            "non-empty typed_pending must enter materialize"
+        );
+        table.typed_pending.borrow_mut().set(0, false, false);
+
+        let heap_binding = Binding {
+            table_entries: vec![(0, 4)],
+            typed_buffers: true,
+            heap_typed_buffers: true,
+            ..Binding::default()
+        };
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &[],
+                Some(&heap_binding),
+                Some(&table)
+            ),
+            "heap_typed_buffers without explicit pending must skip"
+        );
+        table.typed_pending.borrow_mut().set(1, true, true);
+        assert!(
+            NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &[],
+                Some(&heap_binding),
+                Some(&table)
+            ),
+            "heap_typed_buffers with explicit pending must enter materialize"
+        );
     }
 
     /// Empty active twins: no command walk, cut untouched, no twin copies counted.

@@ -97,6 +97,17 @@ fn pool() -> Option<&'static Pool> {
 
 /// A helper: runs each piece of work once, then waits for the next.
 fn help(pool: &'static Pool) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: sets QoS class on this persistent texture helper thread only.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
     let mut seen = 0;
     loop {
         let task = {
@@ -403,6 +414,43 @@ mod tests {
         };
         assert!(run(&count), "the helpers live on");
         assert_eq!(calls.load(Ordering::Relaxed), threads());
+    }
+
+    /// Persistent helpers stay at `QOS_CLASS_USER_INTERACTIVE` (P-cores / full clock).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_threads_are_user_interactive_qos() {
+        unsafe extern "C" {
+            fn pthread_self() -> usize;
+            fn pthread_get_qos_class_np(
+                thread: usize,
+                qos: *mut u32,
+                relative_priority: *mut i32,
+            ) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        let caller = std::thread::current().id();
+        let helper_qos = Mutex::new(Vec::new());
+        let work = || {
+            if std::thread::current().id() == caller {
+                return;
+            }
+            let (mut qos, mut rel) = (0u32, 0i32);
+            // SAFETY: `pthread_self()` names this helper; local out-pointers.
+            unsafe {
+                pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel);
+            }
+            helper_qos.lock().unwrap().push(qos);
+        };
+        assert!(run_always(&work));
+        let helper_qos = helper_qos.into_inner().unwrap();
+        assert_eq!(helper_qos.len(), HELPERS, "one sample per helper");
+        assert!(
+            helper_qos
+                .iter()
+                .all(|&q| q == QOS_CLASS_USER_INTERACTIVE),
+            "helpers should be QOS_CLASS_USER_INTERACTIVE (0x21), got {helper_qos:?}"
+        );
     }
 
     /// Texture reads give the same results on the kept helpers as on the threads made per batch

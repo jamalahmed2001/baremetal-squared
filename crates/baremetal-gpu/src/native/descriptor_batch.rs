@@ -92,6 +92,8 @@ pub(super) struct Check {
     batch_deps: Option<table_clean::Dependencies>,
     batch_inv: u64,
     clean_heaps: Vec<CleanHeap>,
+    /// Every heap from `batch_tables_guest` settled with empty `blocked`/`ordered`.
+    all_clean_fast: bool,
 }
 
 impl Check {
@@ -194,6 +196,96 @@ impl Check {
         let cur_inv = host.clean_tables.invalidations();
         self.sync_mru_inv(cur_inv);
         let inv_ok = self.batch_inv == cur_inv;
+        // Submission-wide clean: every CleanHeap has empty blocked/ordered — skip those searches.
+        if self.all_clean_fast && inv_ok {
+            let single_heap = self.clean_heaps.len() == 1;
+            let single_cov = single_heap && self.clean_heaps[0].merged.len() == 1;
+            // Production single-heap single-span: two compares, no MRU/note_clean overhead.
+            let skip_mru_note = !host.trace_mirrors && single_cov;
+            let mut last_ch_i: Option<usize> = None;
+            let mut last_id: *const () = std::ptr::null();
+            let mut skipped_tables = 0u64;
+            let mut skipped_entries = 0u64;
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else {
+                    continue;
+                };
+                if matches!(h.records.get(), super::super::list::Records::Released) {
+                    return false;
+                }
+                let identity = Rc::as_ptr(h).cast::<()>();
+                let span = NativeHost::table_span(h, slot, *at, binding);
+                if span.is_empty() {
+                    continue;
+                }
+                let table = (h.start, identity, span.start, span.end);
+                if !skip_mru_note
+                    && (self.is_mru_clean(table, batch_deps) || self.is_mru_clean(table, cur_deps))
+                {
+                    skipped_tables += 1;
+                    skipped_entries += (span.end - span.start) as u64;
+                    continue;
+                }
+                let covered = if single_heap {
+                    let ch = &self.clean_heaps[0];
+                    if ch.identity != identity {
+                        false
+                    } else if single_cov {
+                        let cov = &ch.merged[0];
+                        cov.start <= span.start && cov.end >= span.end
+                    } else {
+                        let mi = ch.merged.partition_point(|r| r.end <= span.start);
+                        ch.merged
+                            .get(mi)
+                            .is_some_and(|cov| cov.start <= span.start && cov.end >= span.end)
+                    }
+                } else {
+                    let i = if last_id == identity {
+                        last_ch_i
+                    } else {
+                        last_id = identity;
+                        last_ch_i = self
+                            .clean_heaps
+                            .iter()
+                            .position(|ch| ch.identity == identity);
+                        last_ch_i
+                    };
+                    match i {
+                        Some(i) => {
+                            let ch = &self.clean_heaps[i];
+                            let mi = ch.merged.partition_point(|r| r.end <= span.start);
+                            ch.merged
+                                .get(mi)
+                                .is_some_and(|cov| cov.start <= span.start && cov.end >= span.end)
+                        }
+                        None => false,
+                    }
+                };
+                if covered {
+                    if !skip_mru_note {
+                        self.note_clean(table, batch_deps);
+                    }
+                    skipped_tables += 1;
+                    skipped_entries += (span.end - span.start) as u64;
+                    continue;
+                }
+                // Fail-closed: span outside merged (or unknown heap) → is_clean / remirror.
+                if !host.clean_tables.is_clean(table, cur_deps) {
+                    return false;
+                }
+                if !skip_mru_note {
+                    self.note_clean(table, cur_deps);
+                }
+                skipped_tables += 1;
+                skipped_entries += (span.end - span.start) as u64;
+            }
+            #[cfg(target_os = "macos")]
+            if host.trace_mirrors {
+                frame_time::count(Metric::TableClean, skipped_tables);
+                frame_time::count(Metric::TableEntriesSkipped, skipped_entries);
+            }
+            return true;
+        }
         let mut skipped_tables = 0u64;
         let mut skipped_entries = 0u64;
         for (slot, r) in root.iter().enumerate() {
@@ -374,6 +466,7 @@ impl Check {
         self.batch_deps = None;
         self.batch_inv = 0;
         self.clean_heaps.clear();
+        self.all_clean_fast = false;
     }
 
     /// Drain `clean_heaps` into `pool` (cleared shells) then [`recycle_clear`].
@@ -619,6 +712,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut heap_mru: [(*const (), usize); 4] = [(std::ptr::null(), 0); 4];
         let mut heap_mru_n: u8 = 0;
         let mut heap_mru_i: u8 = 0;
+        let mut batch_all_covered = true;
         for list in lists {
             let synced = list.heap_draw_cmds_synced == list.cmds.len();
             let mut i = 0usize;
@@ -689,6 +783,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         ok
                     };
                     if !quick_ok {
+                        batch_all_covered = false;
                         continue;
                     }
                     let hb_i = if let Some(i) = last_hb.filter(|&i| heaps[i].identity == ptr) {
@@ -755,6 +850,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for mut hb in heaps {
             let (identity, heap) = (hb.identity, hb.heap);
             if !self.records_readable(heap) || !self.guest_heap(heap) {
+                batch_all_covered = false;
                 return_heap_pools(
                     &mut hb.spans,
                     &mut hb.promote_slots,
@@ -868,6 +964,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .drain_batch_srv(heap, &scratch.drain, dependencies)
                             .is_err()
                         {
+                            batch_all_covered = false;
                             cached_hits.clear();
                             self.quick_cached.replace(cached_hits);
                             quick.clear();
@@ -907,6 +1004,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             let Some(mark_deps) = clean_mark_deps(dependencies, self.batch_dependencies()) else {
+                batch_all_covered = false;
                 return_heap_pools(
                     &mut hb.spans,
                     &mut hb.promote_slots,
@@ -917,6 +1015,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             scratch.blocked.sort_unstable_by_key(|r| r.start);
             scratch.blocked.dedup();
+            if !scratch.blocked.is_empty() || !scratch.ordered.is_empty() {
+                batch_all_covered = false;
+            }
             if record_clean {
                 let mut ch = scratch.clean_heap_pool.pop().unwrap_or(CleanHeap {
                     identity: std::ptr::null(),
@@ -987,6 +1088,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let inv = self.clean_tables.invalidations();
                 check.batch_inv = inv;
                 check.mru_inv = inv;
+                check.all_clean_fast = batch_all_covered;
+            } else {
+                check.all_clean_fast = false;
             }
         }
         views.clear();
@@ -2686,6 +2790,140 @@ mod tests {
         assert_eq!(after_restore[0].stride, after_first[0].stride);
         assert!(after_restore[0].pending.is_none());
         let _ = slots;
+    }
+
+    #[test]
+    fn all_clean_fast_skips_covered_and_fails_closed() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 16;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        for i in 0..N as u64 {
+            record(
+                heap.start + i * 32,
+                View::Constant(0x7000_0000 + i * 256, 256),
+            );
+        }
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let mut list = NativeList::default();
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let mut check = host.batch_tables(&[&list]);
+        assert!(
+            check.all_clean_fast,
+            "fully settled guest batch must set all_clean_fast"
+        );
+        assert!(check.batch_deps.is_some());
+        assert_eq!(check.clean_heaps.len(), 1);
+        assert!(check.clean_heaps[0].blocked.is_empty());
+        assert!(check.clean_heaps[0].ordered.is_empty());
+
+        let covered = [Some(Root::Table(heap.clone(), 0))];
+        assert!(
+            check.try_fast_skip_sync_tables(&host, &covered, pso.binding.as_ref()),
+            "covered span must all_clean_fast-skip"
+        );
+
+        // Seeded uncovered span on an unmarked heap: outside merged → fail closed.
+        let mut other_slots = [0u32; 8 * N];
+        let other = host
+            .heap(HeapKind::Resource, other_slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        let mut uncovered = seed_clean_heap_check(
+            &other,
+            host.batch_dependencies(),
+            host.clean_tables.invalidations(),
+            vec![0..8],
+            vec![],
+            vec![],
+        );
+        uncovered.all_clean_fast = true;
+        let outside = [Some(Root::Table(other.clone(), 0))];
+        assert!(
+            !uncovered.try_fast_skip_sync_tables(&host, &outside, pso.binding.as_ref()),
+            "span outside merged must not all_clean_fast-skip"
+        );
+
+        // Invalidation bumps stamp → fail closed (inv_ok false).
+        host.clean_tables.invalidate(heap.start, 0, 1);
+        assert!(
+            !check.try_fast_skip_sync_tables(&host, &covered, pso.binding.as_ref()),
+            "invalidation must disable all_clean_fast path"
+        );
+
+        // Blocked slot: real guest batch must clear all_clean_fast.
+        let mut blocked_slots = [0u32; 8 * N];
+        let blocked_heap = host
+            .heap(
+                HeapKind::Resource,
+                blocked_slots.as_mut_ptr() as u64,
+                N,
+            )
+            .unwrap();
+        for i in 0..N as u64 {
+            let addr = if i == 5 {
+                0x8000_0000
+            } else {
+                0x7000_0000 + i * 256
+            };
+            record(blocked_heap.start + i * 32, View::Constant(addr, 256));
+        }
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+        let mut blocked_list = NativeList::default();
+        blocked_list.set_heaps(Some(&blocked_heap), None);
+        blocked_list.set_compute_pipeline(&pso);
+        blocked_list.set_compute_root_table(0, &blocked_heap, 0);
+        blocked_list.dispatch(1, 1, 1).unwrap();
+        let blocked_check = host.batch_tables(&[&blocked_list]);
+        assert!(
+            !blocked_check.all_clean_fast,
+            "blocked slot must clear all_clean_fast"
+        );
+        let _ = slots;
+        let _ = other_slots;
+        let _ = blocked_slots;
     }
 
     #[test]
