@@ -192,9 +192,12 @@ struct SubArgCache<B: DescriptorBackend> {
     pairs_done: Option<(*const NativeHeap<B>, u64, usize)>,
     view_addr: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
     view_strides: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
-    /// 1-entry MRU for consecutive draws sharing a vertex/index buffer.
-    /// Valid while `(memory.generation, spans_replaced)` match.
-    span_mru: Option<(u64, u64, u64, u32, Rc<B::Buffer>, *const u8)>,
+    /// 4-entry ring for consecutive draws sharing vertex/index heap buffers.
+    /// Each draw often resolves 1–3 VBs + 1 IB; a 1-entry MRU thrashes every resolve.
+    /// Valid while `(memory.generation, spans_replaced)` match: `(g, replaced, addr, size, buf, ptr)`.
+    span_mru: [Option<(u64, u64, u64, u32, Rc<B::Buffer>, *const u8)>; 4],
+    /// Next write slot in [`Self::span_mru`] (mod 4).
+    span_mru_cursor: u8,
 }
 
 impl<B: DescriptorBackend> Default for SubArgCache<B> {
@@ -204,7 +207,8 @@ impl<B: DescriptorBackend> Default for SubArgCache<B> {
             pairs_done: None,
             view_addr: None,
             view_strides: None,
-            span_mru: None,
+            span_mru: [None, None, None, None],
+            span_mru_cursor: 0,
         }
     }
 }
@@ -2429,7 +2433,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok((buf, ptr))
     }
 
-    /// 1-entry SubArgCache MRU over [`Self::resolve_span_fast`] for repeated VB/IB `(addr, size)`.
+    /// 4-entry SubArgCache ring over [`Self::resolve_span_fast`] for repeated VB/IB `(addr, size)`.
     #[inline]
     fn resolve_span_cached(
         &self,
@@ -2439,18 +2443,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
         let mem_gen = self.memory.generation();
         let replaced = self.spans_replaced.get();
-        if let Some(c) = cache.as_mut()
-            && let Some((g, r, a, s, ref buf, ptr)) = c.span_mru
-            && g == mem_gen
-            && r == replaced
-            && a == address
-            && s == size
-        {
-            return Ok((buf.clone(), ptr));
+        if let Some(c) = cache.as_mut() {
+            for e in &c.span_mru {
+                if let Some((g, r, a, s, buf, ptr)) = e
+                    && *g == mem_gen
+                    && *r == replaced
+                    && *a == address
+                    && *s == size
+                {
+                    return Ok((buf.clone(), *ptr));
+                }
+            }
         }
         let (buf, ptr) = self.resolve_span_fast(address, u64::from(size))?;
         if let Some(c) = cache.as_mut() {
-            c.span_mru = Some((mem_gen, replaced, address, size, buf.clone(), ptr));
+            let i = (c.span_mru_cursor as usize) & 3;
+            c.span_mru[i] = Some((mem_gen, replaced, address, size, buf.clone(), ptr));
+            c.span_mru_cursor = c.span_mru_cursor.wrapping_add(1);
         }
         Ok((buf, ptr))
     }

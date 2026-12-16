@@ -1393,15 +1393,84 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
-    pool_gen: u64,
+    /// Pool generation at last scan/revalidation. `Cell` so an unrelated remap can bump it on a
+    /// cache hit without `HashMap::get_mut` (same pattern as [`Self::validated_frame`]).
+    pool_gen: std::cell::Cell<u64>,
     /// Last presented frame (`crate::frame::current()`) at which this held segment was freshly
     /// scanned or revalidated (`BAREMETAL_HELD_REVAL_ONCE_A_FRAME`, default ON).
     validated_frame: std::cell::Cell<u64>,
 }
 
+/// Same 64 KiB page overlap test as `host.rs::refresh_spans`'s `pool_touched`.
+fn pool_range_overlaps_changed(addr: u64, len: u64, changed: &[(usize, usize)]) -> bool {
+    const PAGE: u64 = 1 << 16;
+    let a = (addr & !(PAGE - 1)) as usize;
+    let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+    let i = changed.partition_point(|&(_, end)| end <= a);
+    changed.get(i).is_some_and(|&(start, _)| start < b as usize)
+}
+
+/// Whether any held-segment dependency (buffers, table-record spans, texture-index words) overlaps
+/// pool remap ranges from [`PoolTable::changed_since`].
+fn held_deps_overlap_pool_changes<B: PresentBackend + DescriptorBackend>(
+    bufs: &[BufRec],
+    deps: &HeldDeps<B>,
+    changed: &[(usize, usize)],
+) -> bool {
+    if changed.is_empty() {
+        return false;
+    }
+    for b in bufs {
+        if pool_range_overlaps_changed(b.addr, b.len as u64, changed) {
+            return true;
+        }
+    }
+    for (heap, at, end, _) in &deps.records {
+        let step = u64::from(crate::descriptor::increment(u32::from(heap.kind == HeapKind::Sampler)).unwrap_or(32));
+        let addr = heap.start.saturating_add((*at as u64).saturating_mul(step));
+        let len = ((*end as u64).saturating_sub(*at as u64)).saturating_mul(step);
+        if pool_range_overlaps_changed(addr, len, changed) {
+            return true;
+        }
+    }
+    for &(addr, _) in &deps.words {
+        if pool_range_overlaps_changed(addr, 4, changed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `true` when `deps.pool_gen` still matches `pool_gen`, or when it is older but
+/// [`PoolTable::changed_since`] shows no overlap with this segment's dependencies (fail-closed on
+/// log overflow). `since_cache` dedupes `changed_since` per distinct cached generation.
+fn held_pool_gen_ok<B: PresentBackend + DescriptorBackend>(
+    memory: &PoolTable,
+    bufs: &[BufRec],
+    deps: &HeldDeps<B>,
+    pool_gen: u64,
+    since_cache: &mut HashMap<u64, Option<Vec<(usize, usize)>>>,
+) -> bool {
+    let cached = deps.pool_gen.get();
+    if cached == pool_gen {
+        return true;
+    }
+    if cached > pool_gen {
+        return false;
+    }
+    let changed = since_cache
+        .entry(cached)
+        .or_insert_with(|| memory.changed_since(cached));
+    match changed.as_ref() {
+        Some(ranges) => !held_deps_overlap_pool_changes(bufs, deps, ranges),
+        None => false,
+    }
+}
+
 /// `BAREMETAL_HELD_REVAL_ONCE_A_FRAME` (default ON; `0` off): skip re-hashing unchanged held
 /// command-list segments across the ~17 intra-frame submissions once validated in the current
-/// presented frame (`pool_gen` changes and brand-new held segments still scan immediately).
+/// presented frame (overlapping pool remaps and brand-new held segments still scan immediately;
+/// unrelated remaps keep the cache via [`held_pool_gen_ok`]).
 pub(in crate::native) fn held_reval_once_a_frame() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_HELD_REVAL_ONCE_A_FRAME").as_deref() != Ok("0"))
@@ -1426,7 +1495,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0, validated_frame: std::cell::Cell::new(0) };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0) };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -4036,7 +4105,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// [`Self::scan_held`] in the given modes. `BAREMETAL_BAKE_HELD_ONCE` keeps a segment's
-    /// result across submissions until `pool_gen`, the segment, or its dependencies change.
+    /// result across submissions until an overlapping pool remap, the segment, or its
+    /// dependencies change (unrelated remaps keep the cache via [`held_pool_gen_ok`]).
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
@@ -4079,6 +4149,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
         // Prefill `hashed` / `records_hashed` on the helpers so `held_unchanged` is O(1) per span.
+        let mut pool_since = HashMap::default();
         if !probe && held.len() >= 8 && sub_fast && parallel_held_reval_enabled() {
             self.prehash_held_reval(
                 held,
@@ -4092,6 +4163,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 records_hashed,
                 reval_tlb,
                 readable_heaps,
+                &mut pool_since,
             );
         }
         for (n, list) in held.iter().enumerate() {
@@ -4111,14 +4183,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 twice_missed += d;
             }
             let key = Rc::as_ptr(list) as usize;
-            // Kept only while `pool_gen`, table records, and buffer bytes still match.
+            // Kept while hash_mode/age match and either pool_gen matches or changed_since shows no
+            // overlap with this segment's buffers / table records / texture-index words.
             let hit = match cache.get(&key).filter(|e| {
-                e.6.hash_mode == hash_mode
-                    && e.6.pool_gen == pool_gen
-                    && serial.saturating_sub(e.1) <= age
+                e.6.hash_mode == hash_mode && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if skip_same_frame && e.6.validated_frame.get() == cur_frame {
+                    if !held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since) {
+                        changed += 1;
+                        None
+                    } else if skip_same_frame && e.6.validated_frame.get() == cur_frame {
+                        e.6.pool_gen.set(pool_gen);
                         Some(&e.2)
                     } else if self.held_unchanged(
                         &e.4,
@@ -4130,6 +4205,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         reval_tlb,
                         readable_heaps,
                     ) {
+                        e.6.pool_gen.set(pool_gen);
                         e.6.validated_frame.set(cur_frame);
                         revalidated += 1;
                         Some(&e.2)
@@ -4246,7 +4322,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode,
-            pool_gen: self.host.memory().generation(),
+            pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(crate::frame::current()),
         });
         // The caller's scan opens the mirror scope when it absorbs this.
@@ -4284,6 +4360,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         records_hashed: &mut HashMap<(u64, usize, usize), HeldHash>,
         map_cache: &mut MapCache,
         readable_heaps: &mut HashMap<u64, bool>,
+        pool_since: &mut HashMap<u64, Option<Vec<(usize, usize)>>>,
     ) {
         struct RecJob {
             key: (u64, usize, usize),
@@ -4316,9 +4393,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let key = Rc::as_ptr(list) as usize;
             let Some(e) = cache.get(&key) else { continue };
             if e.6.hash_mode != hash_mode
-                || e.6.pool_gen != pool_gen
                 || serial.saturating_sub(e.1) > age
                 || skip_frame.is_some_and(|f| e.6.validated_frame.get() == f)
+                || !held_pool_gen_ok(&memory, &e.4, &e.6, pool_gen, pool_since)
             {
                 continue;
             }
@@ -4646,7 +4723,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Legacy,
-            pool_gen: self.host.memory().generation(),
+            pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(0),
         });
         sub.visit_native_list(self, list);
@@ -6113,7 +6190,7 @@ mod tests {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
-            pool_gen: 0,
+            pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
         });
         held_scan.visit_draw(
@@ -6131,7 +6208,7 @@ mod tests {
             records: Vec::new(),
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
-            pool_gen: 0,
+            pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
         });
         held_scan.visit_draw(
@@ -6729,5 +6806,91 @@ mod tests {
         assert_eq!(once.found_sorted_by_work(), deduped);
 
         drop((pool_mem, records));
+    }
+
+    /// Unrelated pool remaps must not force a held-segment rescan; overlapping remaps must.
+    #[test]
+    fn held_scan_skips_unrelated_pool_gen_and_rescans_overlapping() {
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Binding, NativeList, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut buf_bytes = [0u32; 1024];
+        buf_bytes[1023] = 3;
+        let data = buf_bytes.as_mut_ptr();
+        let va = 0x10000usize;
+        let pool = PoolInfo {
+            id: 1,
+            base: data as usize,
+            len: std::mem::size_of_val(&buf_bytes),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = [0u32; 8 * 8];
+        let records = views.as_mut_ptr();
+        let heap = t.host.heap(HeapKind::Resource, records as u64, 8).unwrap();
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            heap: true,
+            views: vec![(1, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_view(1, va as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+
+        let scan = |t: &mut Title<Recording>| {
+            t.sync_serial += 1;
+            let mut scan = HeapDrawScan::new(mem.clone());
+            t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+            (
+                scan.found().0,
+                t.held_scanned.values().next().map(|e| e.1),
+                t.held_scanned.values().next().map(|e| e.6.pool_gen.get()),
+            )
+        };
+
+        let (found, serial0, gen0) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        let serial0 = serial0.expect("cached");
+        let gen0 = gen0.expect("cached");
+
+        // (a) Map/unmap an unrelated 64 KiB range far from the held CBV — cache hit.
+        let mut other = vec![0u8; 0x1_0000];
+        let other_pool = PoolInfo {
+            id: 2,
+            base: other.as_mut_ptr() as usize,
+            len: other.len(),
+            memory_entry: None,
+        };
+        mem.mapped(0x8000_0000, 0x1_0000, &other_pool, 0);
+        assert!(mem.generation() > gen0, "unrelated map must bump pool_gen");
+        let (found, serial, pool_g) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        assert_eq!(serial, Some(serial0), "unrelated remap must not rescan held segment");
+        assert_eq!(pool_g, Some(mem.generation()), "hit must refresh cached pool_gen");
+        mem.unmapped(0x8000_0000, 0x1_0000);
+        let (found, serial, _) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        assert_eq!(serial, Some(serial0), "unrelated unmap must not rescan held segment");
+
+        // (b) Remap the held CBV's own range — cache miss / rescan.
+        mem.unmapped(va, pool.len);
+        mem.mapped(va, pool.len, &pool, 0);
+        let (found, serial, _) = scan(&mut t);
+        assert_eq!(found, vec![3]);
+        assert_ne!(serial, Some(serial0), "overlapping pool remap must force a rescan");
+
+        drop((buf_bytes, views, other));
     }
 }

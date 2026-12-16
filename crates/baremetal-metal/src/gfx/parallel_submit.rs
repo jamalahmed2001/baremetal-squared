@@ -677,6 +677,10 @@ fn encode_piece_passes<'p>(
                             break;
                         }
                     }
+                    // Tail order_before_pass before the single merged render encoder (blit merge does the same).
+                    for i in n + 1..n + consumed {
+                        compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                    }
                 }
                 let drop_color_store = opt_cb_stores_enabled()
                     && adjacent_clear_kills_color_store(
@@ -1879,6 +1883,7 @@ fn plan_multi_clear_fold_inner(
 }
 
 fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
+    // Indirect/count OK: gates for all merged passes hoist into one compute encoder before the shared render encoder.
     if next.barrier_before
         || next.draws.is_empty()
         || first.color.len() != next.color.len()
@@ -1890,7 +1895,7 @@ fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
     {
         return false;
     }
-    let depth_ok = match (&first.depth, &next.depth) {
+    match (&first.depth, &next.depth) {
         (None, None) => true,
         (Some(a), Some(b)) => {
             tex_ptr(a.texture) == tex_ptr(b.texture)
@@ -1898,14 +1903,7 @@ fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
                 && b.clear_stencil.is_none()
         }
         _ => false,
-    };
-    if !depth_ok {
-        return false;
     }
-    // Keep merged passes free of pre-pass gate compute encoders so one render encoder stays open.
-    next.draws
-        .iter()
-        .all(|d| d.count.is_none() && d.indirect.is_none())
 }
 
 fn apply_folded_clear(
@@ -2018,8 +2016,19 @@ fn encode_render_worker(
                 .setStoreAction(MTLStoreAction::DontCare);
         }
     }
-    let (gates, records) = collect_render_gate_records(rp);
-    let (gated, gate_fence) = if records.is_empty() {
+    // One pre-pass gate compute for rp + tails; each pass gets a disjoint gate-buffer slice.
+    let (head_gates, mut records) = collect_render_gate_records(rp);
+    let head_record_count = records.len();
+    let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
+        Vec::with_capacity(merged_tail.len());
+    for tail in merged_tail {
+        let (t_gates, t_records) = collect_render_gate_records(tail);
+        let record_base = records.len();
+        let record_count = t_records.len();
+        records.extend(t_records);
+        tail_gate_slices.push((t_gates, record_base, record_count));
+    }
+    let (gated_buf, gate_fence) = if records.is_empty() {
         (None, None)
     } else {
         let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
@@ -2036,6 +2045,16 @@ fn encode_render_worker(
         c.end();
         (Some((out, base_off)), gf)
     };
+    let gated_slice =
+        |record_base: usize, record_count: usize| -> Option<(&ProtocolObject<dyn MTLBuffer>, usize)> {
+            if record_count == 0 {
+                None
+            } else {
+                gated_buf
+                    .as_ref()
+                    .map(|(g, off)| (&**g, *off + record_base * GATE_STRIDE))
+            }
+        };
     let e = Encoding(
         cb.renderCommandEncoderWithDescriptor(&desc)
             .ok_or_else(|| render_encoder_error(rp))?,
@@ -2054,8 +2073,8 @@ fn encode_render_worker(
     encode_render_draws_slice(
         &e,
         &rp.draws,
-        &gates,
-        gated.as_ref().map(|(g, off)| (&**g, *off)),
+        &head_gates,
+        gated_slice(0, head_record_count),
         shared.default_depth,
         rt_size,
         targetless,
@@ -2065,13 +2084,14 @@ fn encode_render_worker(
         |_| {},
         || ctx.use_resource_count += 1,
     )?;
-    for tail in merged_tail {
-        let (t_gates, _) = collect_render_gate_records(tail);
+    for (tail, (t_gates, record_base, record_count)) in
+        merged_tail.iter().zip(tail_gate_slices.iter())
+    {
         encode_render_draws_slice(
             &e,
             &tail.draws,
-            &t_gates,
-            None,
+            t_gates,
+            gated_slice(*record_base, *record_count),
             shared.default_depth,
             rt_size,
             targetless,
@@ -2693,6 +2713,164 @@ mod multi_clear_fold_tests {
             plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
             Some((0, 3)),
             "barrier_before on the first clear of a compatible run must still fold"
+        );
+    }
+}
+
+#[cfg(test)]
+mod render_pass_merge_tests {
+    use super::{can_merge_render_passes, Buffer, Metal, RenderPipeline, Texture};
+    use baremetal_backend::backend::{ComputeBackend as _, Heaps, RootArgs};
+    use baremetal_backend::resources::{
+        ColorTarget, Draw, DrawCall, DrawState, Format, RenderPass, ResourceBackend as _,
+        TextureDesc, Topology,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn test_pipe(m: &Metal) -> RenderPipeline {
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint i [[vertex_id]]) {
+                        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }
+                    fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("v"))
+                .unwrap(),
+        ));
+        desc.setFragmentFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("f"))
+                .unwrap(),
+        ));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .unwrap(),
+        )
+    }
+
+    fn arrays_draw<'a>(
+        pipe: &'a RenderPipeline,
+        indirect: Option<(&'a Buffer, *const u8)>,
+        count: Option<(&'a Buffer, *const u8, u32)>,
+    ) -> Draw<'a, Metal> {
+        Draw {
+            pipeline: pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: Default::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect,
+            count,
+        }
+    }
+
+    fn color_pass<'a>(
+        tex: &'a Texture,
+        draws: Vec<Draw<'a, Metal>>,
+        clear: Option<[f64; 4]>,
+        barrier_before: bool,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear,
+            }],
+            depth: None,
+            draws,
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn same_attachment_indirect_merges_barrier_or_clear_blocks() {
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let (ibuf, iptr) = m.host_buffer(64).unwrap();
+
+        let first = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, None, None)],
+            Some([0.0, 0.0, 0.0, 1.0]),
+            false,
+        );
+        let indirect_next = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, Some((&ibuf, iptr)), None)],
+            None,
+            false,
+        );
+        let count_next = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, Some((&ibuf, iptr)), Some((&ibuf, iptr, 0)))],
+            None,
+            false,
+        );
+        assert!(
+            can_merge_render_passes(&first, &indirect_next),
+            "same-attachment pass with an indirect draw must merge once gates hoist"
+        );
+        assert!(
+            can_merge_render_passes(&first, &count_next),
+            "same-attachment pass with a count draw must merge once gates hoist"
+        );
+
+        let mut barred = color_pass(
+            &tex,
+            vec![arrays_draw(&pipe, Some((&ibuf, iptr)), None)],
+            None,
+            true,
+        );
+        assert!(
+            !can_merge_render_passes(&first, &barred),
+            "barrier_before on the next pass must still block merging"
+        );
+        barred.barrier_before = false;
+        barred.color[0].clear = Some([1.0, 0.0, 0.0, 1.0]);
+        assert!(
+            !can_merge_render_passes(&first, &barred),
+            "a clear on the next pass must still block merging"
         );
     }
 }

@@ -4637,12 +4637,18 @@ fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
     t.sync_serial += 63;
     assert_eq!(scan_once(&mut t), [3]);
     assert_eq!(scanned_at(&t), at_first, "unchanged pool_gen and segment stays cached past 64 submissions");
-    // Changing `pool_gen` invalidates held-segment scans immediately.
+    // An unrelated `pool_created` (empty change log) keeps the held-segment scan cached.
     let extra_info = PoolInfo { id: 9199, base: pool.mem.primary as usize, len: 4096, memory_entry: None };
     t.host.memory().pool_created(&extra_info);
     t.sync_serial += 1;
     assert_eq!(scan_once(&mut t), [3]);
-    assert_ne!(scanned_at(&t), at_first, "pool_gen bump invalidates held segment");
+    assert_eq!(scanned_at(&t), at_first, "unrelated pool_gen bump keeps held segment cached");
+    // Remapping the pool range that backs the held CBV invalidates and rescans it.
+    let cb_info = PoolInfo { id: 9200, base: pool.mem.primary as usize, len: 0x10000, memory_entry: None };
+    t.host.memory().mapped(pool.va(0xc000) as usize, 0x10000, &cb_info, 0xc000);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [3]);
+    assert_ne!(scanned_at(&t), at_first, "overlapping pool remap invalidates held segment");
     // A rewrite of the constant buffer the segment reads is noticed: rescanned, new index found.
     let at_second = scanned_at(&t);
     t.sync_serial += 1;

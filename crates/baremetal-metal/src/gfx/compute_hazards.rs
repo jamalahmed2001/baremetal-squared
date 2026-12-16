@@ -414,12 +414,9 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     false
 }
 
-/// Owed `Textures` invalidation. Decode already sets `range_writes_tex` on unresolved writes.
-fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool, unknown: bool) -> bool {
+/// Owed `Textures` invalidation. Decode sets `range_writes_tex` on unresolved writes; typed/RAW_BINDLESS reads alone must not invent write debt.
+fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> bool {
     if d.heap_access.writes_textures || d.heap_access.all_writes || range_writes_tex {
-        return true;
-    }
-    if unknown && !dispatch_is_image_only(d) {
         return true;
     }
     let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) else {
@@ -1022,7 +1019,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             || (unknown && !dispatch_is_image_only(d));
         dispatch_needs_tex.push(needs_tex);
         dispatch_writes_tex.push(if buffer_barriers {
-            dispatch_has_tex_writes(d, range_writes_tex, unknown)
+            dispatch_has_tex_writes(d, range_writes_tex)
         } else {
             d.heap_access.writes_textures || d.heap_access.all_writes
         });
@@ -4162,14 +4159,117 @@ mod tests {
         ));
         assert!(!dispatch_has_tex_writes(
             &mk(false, false, true, false),
-            false,
-            true
+            false
         ));
-        assert!(dispatch_has_tex_writes(
+        // Typed-buffer reads alone must not invent owed tex writes (DXIL proved none).
+        assert!(!dispatch_has_tex_writes(
             &mk(false, true, true, false),
-            false,
-            true
+            false
         ));
+    }
+
+    #[test]
+    fn raw_bindless_typed_reads_do_not_poison_owed_tex_write_on_buffer_only_barrier() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let resolve = pool_resolver(&[&pool]);
+
+        // Unresolved guest read → decode `unknown` on wave 0 (same path as RAW_BINDLESS incomplete knowledge).
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let addr = 0x1000_0000u64;
+        let entries = [GuestCompactEntry {
+            index: 6,
+            v: buffer_words(addr, 0, 64, buffer_dword3(true)),
+        }];
+        heap.guest
+            .stage_entries_compact(&entries, 2, &empty_table.buf, 8, 16);
+        assert_eq!(
+            heap.guest.lookup_or_resolve(heap.buf(), 6),
+            Some(Option::None)
+        );
+
+        let unresolved_typed_read = [HeapRange {
+            start: 6,
+            end: 7,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, guest, reads_typed, unbounded, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: guest,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: unbounded,
+                va_aliases: true,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        let probe = mk(&p1, &unresolved_typed_read, true, true, true, None);
+        assert!(!dispatch_has_tex_writes(&probe, false));
+
+        // TitleBuffers after unknown typed/RAW_BINDLESS reads: must stay Buffers-only (no owed_tex_write).
+        let chain = [
+            mk(&p1, &unresolved_typed_read, true, true, true, None),
+            mk(
+                &p2,
+                &buf_write,
+                false,
+                false,
+                false,
+                BarrierBefore::TitleBuffers,
+            ),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "writes_textures=false + reads_typed_buffers + RAW_BINDLESS must not poison owed_tex_write on a following buffer-only barrier"
+        );
     }
 
     #[test]
