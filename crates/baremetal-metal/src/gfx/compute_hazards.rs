@@ -804,6 +804,7 @@ pub(super) struct PlannedPass<'d, 'r> {
 
 impl<'d, 'r> PlannedPass<'d, 'r> {
     /// Rebuild from owned async-encode storage (resource barriers re-resolved as empty / fail closed).
+    #[allow(dead_code)]
     pub(super) fn from_owned(
         active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
         buffer_only_synthetic: Vec<bool>,
@@ -1068,14 +1069,20 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             let wave_writes_tex = dispatch_writes_tex[start..end].iter().any(|&t| t);
+            let wave_reads_any_tex = active[start..end]
+                .iter()
+                .any(|(d, _)| !d.heap_access.buffer_only);
             let eligible_kind = is_synthetic[start]
                 || active[start].1 == BarrierBefore::TitleBuffers
                 || (wave_narrow && active[start].1.is_set());
             let mut narrow = false;
-            if start > 0 && eligible_kind && !owed_tex_write {
-                if !wave_tex {
+            if start > 0 && eligible_kind {
+                // Defer owed tex debt only across truly buffer-only waves; flush on any tex read/write.
+                if !wave_tex && (!owed_tex_write || (!wave_writes_tex && !wave_reads_any_tex)) {
                     narrow = true;
-                } else if is_synthetic[start]
+                } else if !owed_tex_write
+                    && wave_tex
+                    && is_synthetic[start]
                     && synthetic_raw_waw_safe_despite_wave_tex(
                         &active[prev_start..start],
                         &active[start..end],
@@ -3938,6 +3945,146 @@ mod tests {
         assert!(
             planned_u.buffer_only_synthetic[2],
             "image-only unknown must not invent owed_tex_write that blocks later narrowing"
+        );
+    }
+
+    #[test]
+    fn owed_tex_write_defers_across_buffer_only_waves_until_tex_read() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut tex_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        tex_desc.unordered_access = true;
+        let tex = metal.create_texture(&tex_desc).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_uav_buf4 = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let buf4_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf4_read_tex_srv = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, buffer_only, writes_textures| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        // tex_write → buf_only → buf_only → tex_read: middle barriers narrow; final stays full.
+        let chain = [
+            mk(&p1, &tex_uav_buf4, false, true),
+            mk(&p2, &buf4_write, true, false),
+            mk(&p1, &buf4_write, true, false),
+            mk(&p2, &buf4_read_tex_srv, false, false),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned.active[1].1, Required);
+        assert_eq!(planned.active[2].1, Required);
+        assert_eq!(planned.active[3].1, Required);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "buf_only after tex_write must narrow while deferring owed_tex_write"
+        );
+        assert!(
+            planned.buffer_only_synthetic[2],
+            "second buf_only must keep narrowing; owed_tex_write still deferred"
+        );
+        assert!(
+            !planned.buffer_only_synthetic[3],
+            "tex_read must flush full Buffers|Textures for deferred owed_tex_write"
+        );
+
+        // tex_write → tex_write: texture WAW must stay full scope.
+        let tex_waw = [
+            mk(&p1, &tex_uav_buf4, false, true),
+            mk(&p2, &tex_uav_buf4, false, true),
+        ];
+        let (planned_waw, _) = plan_with_mode(
+            &metal,
+            &tex_waw,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned_waw.active[1].1, Required);
+        assert!(
+            !planned_waw.buffer_only_synthetic[1],
+            "tex_write → tex_write must flush full for texture WAW"
         );
     }
 

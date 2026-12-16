@@ -1787,10 +1787,8 @@ fn is_clear_only_render(rp: &RenderPass<'_, Metal>) -> bool {
 }
 
 fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
-    if !clear.draws.is_empty()
-        || next.barrier_before
-        || (clear.color.is_empty() && clear.depth.is_none())
-    {
+    // Ignore next.barrier_before / indirect draws: fold site order_before_pass + pre-encoder gates cover both.
+    if !clear.draws.is_empty() || (clear.color.is_empty() && clear.depth.is_none()) {
         return false;
     }
     let mut area = (usize::MAX, usize::MAX);
@@ -1847,17 +1845,18 @@ fn plan_multi_clear_fold_inner(
     if !is_clear_only_render(c0) {
         return None;
     }
+    // barrier_before on clears/target is OK: fold site order_before_pass(start..=m) before one encoder.
     let mut m = n + 1;
     while m < end {
         match &passes[m] {
-            Pass::Render(ck) if is_clear_only_render(ck) && !ck.barrier_before => m += 1,
+            Pass::Render(ck) if is_clear_only_render(ck) => m += 1,
             _ => break,
         }
     }
     let Pass::Render(target) = passes.get(m)? else {
         return None;
     };
-    if m >= end || target.barrier_before {
+    if m >= end {
         return None;
     }
     if require_target_draws {
@@ -2617,7 +2616,8 @@ mod multi_clear_fold_tests {
     }
 
     #[test]
-    fn barrier_before_blocks_folding() {
+    fn barrier_before_still_folds_into_target() {
+        // order_before_pass on start..=m still fires any barrier_before before the combined encoder.
         let Ok(m) = Metal::new() else { return };
         let rt0 = rt_tex(&m);
         let rt1 = rt_tex(&m);
@@ -2635,8 +2635,20 @@ mod multi_clear_fold_tests {
         ];
         assert_eq!(
             plan_multi_clear_fold_inner(&passes_mid, 0, passes_mid.len(), false),
-            None
+            Some((0, 3)),
+            "barrier_before on a mid-run clear must still fold into the gbuffer draw"
         );
+        let Pass::Render(mid_target) = &passes_mid[3] else {
+            unreachable!()
+        };
+        let Pass::Render(barred_clear) = &passes_mid[1] else {
+            unreachable!()
+        };
+        assert!(
+            clear_fold_compatible(barred_clear, mid_target),
+            "clear_fold_compatible ignores barrier_before on clear and target"
+        );
+
         let c0b = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
         let cdb = clear_depth(&depth, 1.0);
         let mut draw_barred = draw_gbuffer(&rt0, &rt1, &depth);
@@ -2648,7 +2660,39 @@ mod multi_clear_fold_tests {
         ];
         assert_eq!(
             plan_multi_clear_fold_inner(&passes_draw, 0, passes_draw.len(), false),
-            None
+            Some((0, 2)),
+            "barrier_before on the draw target must still accept folded clears"
+        );
+        let Pass::Render(barred_target) = &passes_draw[2] else {
+            unreachable!()
+        };
+        let Pass::Render(c0_rp) = &passes_draw[0] else {
+            unreachable!()
+        };
+        assert!(clear_fold_compatible(c0_rp, barred_target));
+    }
+
+    #[test]
+    fn first_clear_barrier_before_still_folds() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let mut c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        c0.barrier_before = true;
+        let c1 = clear_color(&rt1, [1.0, 0.0, 0.0, 1.0]);
+        let cd = clear_depth(&depth, 1.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        let passes = [
+            Pass::Render(c0),
+            Pass::Render(c1),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 3)),
+            "barrier_before on the first clear of a compatible run must still fold"
         );
     }
 }

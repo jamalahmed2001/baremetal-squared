@@ -192,6 +192,9 @@ struct SubArgCache<B: DescriptorBackend> {
     pairs_done: Option<(*const NativeHeap<B>, u64, usize)>,
     view_addr: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
     view_strides: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
+    /// 1-entry MRU for consecutive draws sharing a vertex/index buffer.
+    /// Valid while `(memory.generation, spans_replaced)` match.
+    span_mru: Option<(u64, u64, u64, u32, Rc<B::Buffer>, *const u8)>,
 }
 
 impl<B: DescriptorBackend> Default for SubArgCache<B> {
@@ -201,6 +204,7 @@ impl<B: DescriptorBackend> Default for SubArgCache<B> {
             pairs_done: None,
             view_addr: None,
             view_strides: None,
+            span_mru: None,
         }
     }
 }
@@ -516,6 +520,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     span_generation: std::cell::Cell<u64>,
     /// Span buffers made so far (each gets the next number as its version).
     spans_made: std::cell::Cell<u64>,
+    /// Times an existing `(start, size)` span was replaced (layout remap). Fresh creations do not
+    /// bump this: parallel_prep resolved buffers stay valid for brand-new keys.
+    spans_replaced: std::cell::Cell<u64>,
     /// [`Self::spans_made`] when [`Self::refresh_spans`] last looked through the entries that show
     /// a span.
     spans_looked: std::cell::Cell<u64>,
@@ -1563,6 +1570,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Not a generation the table has: the first submission checks.
             span_generation: std::cell::Cell::new(u64::MAX),
             spans_made: std::cell::Cell::new(0),
+            spans_replaced: std::cell::Cell::new(0),
             // Not a count the host has had: the first look goes through them.
             spans_looked: std::cell::Cell::new(u64::MAX),
             stale_spans_scratch: RefCell::default(),
@@ -2324,6 +2332,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             );
         }
         if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made, used: self.submissions.get() }) {
+            self.spans_replaced.set(self.spans_replaced.get() + 1);
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
@@ -2418,6 +2427,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
             );
         }
         Ok((buf, ptr))
+    }
+
+    /// 1-entry SubArgCache MRU over [`Self::resolve_span_fast`] for repeated VB/IB `(addr, size)`.
+    #[inline]
+    fn resolve_span_cached(
+        &self,
+        address: u64,
+        size: u32,
+        cache: &mut Option<&mut SubArgCache<B>>,
+    ) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
+        let mem_gen = self.memory.generation();
+        let replaced = self.spans_replaced.get();
+        if let Some(c) = cache.as_mut()
+            && let Some((g, r, a, s, ref buf, ptr)) = c.span_mru
+            && g == mem_gen
+            && r == replaced
+            && a == address
+            && s == size
+        {
+            return Ok((buf.clone(), ptr));
+        }
+        let (buf, ptr) = self.resolve_span_fast(address, u64::from(size))?;
+        if let Some(c) = cache.as_mut() {
+            c.span_mru = Some((mem_gen, replaced, address, size, buf.clone(), ptr));
+        }
+        Ok((buf, ptr))
+    }
+
+    /// Parallel-prep fill deps went stale (memory / resources / span *replacement*).
+    /// `fill_deps.spans` holds [`Self::spans_replaced`] (not `spans_made`).
+    #[inline]
+    fn parallel_fill_stale(&self, deps: &table_clean::Dependencies) -> bool {
+        self.memory.generation() != deps.memory
+            || self.resources_epoch.get() != deps.resources
+            || self.spans_replaced.get() != deps.spans
+    }
+
+    #[inline]
+    fn binding_reads_typed(binding: Option<&Binding>) -> bool {
+        binding.is_none_or(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers))
     }
 
     pub fn resolve_span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
@@ -6549,6 +6598,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_typed {
             return;
         }
+        // Cheap pending probe before mask/scan setup.
+        let heap_pending_empty = heap.map_or(true, |h| h.typed_pending.borrow().is_empty());
+        let root_pending = root.iter().any(|r| {
+            matches!(
+                r,
+                Some(Root::Table(h, _))
+                    if h.kind == HeapKind::Resource && !h.typed_pending.borrow().is_empty()
+            )
+        });
+        if heap_pending_empty && !root_pending {
+            #[cfg(target_os = "macos")]
+            let need_direct = root.iter().any(|r| {
+                matches!(
+                    r,
+                    Some(Root::Table(h, _))
+                        if h.kind == HeapKind::Resource && h.guest.borrow().has_typed_candidates()
+                )
+            });
+            #[cfg(not(target_os = "macos"))]
+            let need_direct = false;
+            if !need_direct && !super::descriptors::tracing_formats() {
+                return;
+            }
+        }
         let masks = binding.and_then(|b| match &b.ps {
             Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
             None => b.typed_buf_masks,
@@ -8609,7 +8682,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             scratch.pods.clear();
             return false;
         }
-        scratch.fill_deps = self.batch_dependencies();
+        // `spans` carries spans_replaced (not spans_made): brand-new span keys do not invalidate.
+        scratch.fill_deps = table_clean::Dependencies {
+            memory: self.memory.generation(),
+            resources: self.resources_epoch.get(),
+            spans: self.spans_replaced.get(),
+        };
         self.parallel_prep_fill_inner(scratch, inline_if_busy, force)
     }
 
@@ -9325,7 +9403,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         range_start: usize,
         mut cache: Option<&mut SubArgCache<B>>,
     ) -> Result<bool, PrepError> {
-        if self.batch_dependencies() != scratch.fill_deps {
+        if self.parallel_fill_stale(&scratch.fill_deps) {
             return Ok(false);
         }
         let bufs = &mut prep_arena.prep_bufs;
@@ -9387,12 +9465,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _t = Timer::new(Metric::PrepRemirror);
                     check.sync_tables(self, root, pso.binding.as_ref());
                 }
-                {
+                if Self::binding_reads_typed(pso.binding.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 }
-                if self.batch_dependencies() != scratch.fill_deps {
+                if self.parallel_fill_stale(&scratch.fill_deps) {
                     return Ok(false);
                 }
                 copy_root(&mut p.root, pod.root_span);
@@ -9482,12 +9560,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _t = Timer::new(Metric::PrepRemirror);
                     check.sync_tables(self, root, binding.as_deref());
                 }
-                {
+                if Self::binding_reads_typed(binding.as_deref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 }
-                if self.batch_dependencies() != scratch.fill_deps {
+                if self.parallel_fill_stale(&scratch.fill_deps) {
                     return Ok(false);
                 }
                 copy_root(&mut p.root, pod.root_span);
@@ -9564,13 +9642,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
                     for &(slot, address, size) in vertex {
-                        let (buffer, ptr) = self.resolve_span_fast(address, u64::from(size))?;
+                        let (buffer, ptr) = self.resolve_span_cached(address, size, &mut cache)?;
                         vertex_slab.push((slot, buffer, ptr));
                     }
                     if matches!(call, DrawCall::Indexed { .. })
                         && let Some((a, size, _)) = index
                     {
-                        p.index = Some(self.resolve_span_fast(*a, u64::from(*size))?);
+                        p.index = Some(self.resolve_span_cached(*a, *size, &mut cache)?);
                     }
                 }
                 let (s0, s1) = pod.ranges_span;
@@ -9917,7 +9995,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
-                {
+                if Self::binding_reads_typed(pso.binding.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
@@ -9995,7 +10073,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
-                {
+                if Self::binding_reads_typed(binding.as_deref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
@@ -10053,13 +10131,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !matches!(call, DrawCall::Mesh { .. }) {
                     for &(slot, address, size) in vertex {
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve);
-                        let (buffer, ptr) = self.resolve_span_fast(address, u64::from(size))?;
+                        let (buffer, ptr) = self.resolve_span_cached(address, size, &mut cache)?;
                         vertex_slab.push((slot, buffer, ptr));
                     }
                     if matches!(call, DrawCall::Indexed { .. })
                         && let Some((a, size, _)) = index
                     {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepResolve); p.index = Some(self.resolve_span_fast(*a, u64::from(*size))?); }
+                        #[cfg(target_os = "macos")]
+                        let _t = Timer::new(Metric::PrepResolve);
+                        p.index = Some(self.resolve_span_cached(*a, *size, &mut cache)?);
                     }
                 }
                 match binding {
@@ -13257,8 +13337,7 @@ mod tests {
             "memory/locks/VIEW_STRIDES parallel must match serial bit-for-bit"
         );
 
-        // If dependencies change after parallel_prep_fill (e.g. a mid-submission remap/twin),
-        // prep_commit_parallel must bail out with Ok(false) so prepare_one falls back to serial.
+        // A span *replacement* after parallel_prep_fill must bail; a brand-new spans_made bump must not.
         {
             let mut arena = arena::SubmitArena::default();
             for c in &cmds {
@@ -13269,6 +13348,15 @@ mod tests {
             }
             assert!(h.parallel_prep_fill(&mut arena.parallel_prep, true, true));
             h.spans_made.set(h.spans_made.get() + 1);
+            assert!(
+                !h.parallel_fill_stale(&arena.parallel_prep.fill_deps),
+                "fresh spans_made alone must not invalidate parallel prep"
+            );
+            h.spans_replaced.set(h.spans_replaced.get() + 1);
+            assert!(
+                h.parallel_fill_stale(&arena.parallel_prep.fill_deps),
+                "spans_replaced bump must stale fill_deps"
+            );
             let mut check = descriptor_batch::Check::default();
             let pod = arena.parallel_prep.pods[0];
             assert!(pod.is_parallel());
@@ -13288,7 +13376,7 @@ mod tests {
                 .unwrap();
             assert!(
                 !committed,
-                "stale fill_deps must bail out to serial prepare_one"
+                "stale spans_replaced must bail out to serial prepare_one"
             );
         }
         let _ = mem;
@@ -13559,6 +13647,94 @@ mod tests {
             );
         }
         let _ = slots;
+    }
+
+    /// Fresh span keys bump `spans_made` only; replacing an existing key bumps `spans_replaced`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spans_replaced_tracks_replacements_not_fresh_creates() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        const PAGE: usize = 65536;
+        const VA: usize = 0x23_4560_0000;
+        let pools: Vec<_> = (0..3)
+            .map(|i| PoolInfo {
+                id: i + 11,
+                base: 0x1000_4000 + i * 2 * PAGE,
+                len: 2 * PAGE,
+                memory_entry: None,
+            })
+            .collect();
+        h.memory.mapped(VA, PAGE, &pools[0], PAGE);
+        h.memory.mapped(VA + PAGE, PAGE, &pools[1], 0);
+
+        assert_eq!(h.spans_replaced.get(), 0);
+        assert_eq!(h.spans_made.get(), 0);
+        let (_buf, _ptr, key) = h.span(VA as u64, (2 * PAGE) as u64).unwrap();
+        assert_eq!(key.0, (VA, 2 * PAGE));
+        assert_eq!(h.spans_made.get(), 1);
+        assert_eq!(h.spans_replaced.get(), 0, "fresh create must not bump spans_replaced");
+
+        h.memory.mapped(VA + PAGE, PAGE, &pools[2], 0);
+        let _ = h.span(VA as u64, (2 * PAGE) as u64).unwrap();
+        assert_eq!(h.spans_made.get(), 2);
+        assert_eq!(h.spans_replaced.get(), 1, "same key remap must bump spans_replaced");
+    }
+
+    /// Call-site / internal fast-skip: no typed_buffers → no promotion; typed_buffers still promotes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn materialize_typed_buffers_fast_skip_without_typed_flag() {
+        use crate::descriptor::View;
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let records = [0u32; 32];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000, 0);
+        let typed_view = View::Placed(false, res, desc);
+        crate::descriptor::record(start, typed_view);
+        assert!(h.mirror(start).unwrap());
+        assert!(heap.typed_pending.borrow().contains(0));
+
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding_raw = Binding {
+            table_entries: vec![(0, 4)],
+            typed_buffers: false,
+            ..Binding::default()
+        };
+        let typed_before = h.typed_views();
+        let pending_before = heap.typed_pending.borrow().contains(0);
+        h.materialize_typed_buffers(&root, Some(&binding_raw), None);
+        assert_eq!(h.typed_views(), typed_before);
+        assert_eq!(
+            heap.typed_pending.borrow().contains(0),
+            pending_before,
+            "fast-skip must leave pending untouched without typed_buffers"
+        );
+
+        let binding_typed = Binding {
+            table_entries: vec![(0, 4)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        h.materialize_typed_buffers(&root, Some(&binding_typed), None);
+        assert!(h.typed_views() > typed_before, "typed_buffers must still promote");
+        assert!(!heap.typed_pending.borrow().contains(0));
     }
 }
 
