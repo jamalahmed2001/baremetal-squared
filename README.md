@@ -16,37 +16,38 @@ No Wine, no CrossOver, no Rosetta, no Game Porting Toolkit. Ahead-of-time x86-64
 
 ---
 
-## Current State (`v108.0` on Apple M3 Max, 30-core GPU, 36 GB Unified RAM, macOS 26.5)
+## Current State (`v120.0` on Apple M3 Max, 30-core GPU, 36 GB Unified RAM, macOS 26.5)
 
-This fork extends [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI) with a focused Apple9 (M3 Max) CPU and GPU performance stack targeting smooth 1080p full hardware ray-traced global illumination with temporal upscaling, 2x MetalFX frame interpolation, and console-grade lighting:
+This fork extends [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI) with a focused Apple9 (M3 Max) CPU and GPU performance stack targeting smooth 1080p full hardware ray-traced global illumination with temporal upscaling, 2x MetalFX frame interpolation, and hitch-free frame pacing:
 
 | Metric | Measured State (`1920x1080` @ `0.50` TAAU / `MTLFXTemporalScaler`, Full VRT1 HW RTGI) |
 | --- | --- |
-| **1080p raw native frame time** | ~44-47 ms CPU / ~45-50 ms GPU (`960x540 -> 1920x1080` TAAU, `F16_PACKED + HOST_DAZ`, full VRT1 HW-RT) |
-| **1080p with 2x MetalFX Frame Interpolation** | ~32-40 FPS displayed (`BAREMETAL_PRESENT_INTERPOLATION=on`, Apple `MTLFXFrameInterpolator`) |
-| **Shader corpus translation** | 40,648 containers + 698 linked mesh/pixel pairs translated, **0 refused** |
-| **Parallel prep verification** | **0 mismatches** across ~590,000 verified commands (`BAREMETAL_PARALLEL_PREP=verify`, including indirect/count draws & dispatches) |
-| **Runtime stability** | 0 mid-run GPU errors (`cb_failed=0`), 0 refused shaders across multi-thousand-frame 1080p world runs |
-| **Visual parity** | Full VRT1 hardware RTGI + shadows + reflections (`estimate-warm` with capped RTGI bounce `BAREMETAL_AMBIENT_KEEP_CAP` and `bound_air`), 4-corner conservative raster (`CONSERVATIVE_MAX_DIM=96`) |
+| **1080p lighter scenes (`p10`)** | **26.7-28.3 FPS raw native** (`35.4 ms` wall, `23.9-31.1 ms` GPU, `24.3-33.6 ms` CPU) / **53.5-56.5 FPS displayed** with 2x MetalFX interpolation |
+| **1080p heavy world scenes (`p50` / `p95` / `max`)** | **54.6-60.0 ms median**, **`p95 = 71.9 ms`**, **`p99 = 83.0 ms`**, **`max = 88.9 ms`** (**0 frames >100 ms**, **0 frames >150 ms** across 300 steady-state world frames) |
+| **Command buffers & render passes** | `30` CBs/frame (`p95 = 32`, down from `p95 = 61`), `106` render passes (`p95 = 109`, down from `p95 = 202`), `hold_fence = 0.1 ms` (down from `8.2 ms`) |
+| **Descriptor mirroring & cache** | `1,363-1,724` remirrors/frame (down `-77%` from `5,948`), **0 `MirrorCache` evictions** (`CACHE_LIMIT = 32768`), **0 cold shader translations** on warmed cache |
+| **Runtime stability** | **0 mid-run GPU errors (`cb_failed = 0`)**, 0 parallel-prep mismatches across ~590k verified commands, clean multi-scene 1080p visual verification |
+| **Visual parity** | Full VRT1 hardware RTGI + shadows + reflections (`estimate-warm` with `AMBIENT_KEEP=1`, `AMBIENT_KEEP_CAP=3.0`, `AMBIENT_LEVEL=0.88`, `AMBIENT_FLOOR=0.38`, `DYNAMIC_CAP=128`), 4-corner conservative raster (`CONSERVATIVE_MAX_DIM=96`), synchronous `F16_PACKED=1` fallback for mesh/compute/render pipelines |
 
 ---
 
-## Key Engineering Additions (`v80` -> `v108.0`)
+## Key Engineering Additions (`v80` -> `v120.0`)
 
 ### GPU & Direct Metal (`crates/baremetal-metal`, `crates/baremetal-backend`)
-- **Exact `reads_typed_buffers` & `heap_unknown` compute barrier narrowing (`v104.0`, `v107.0`):** Plumbs `Binding.typed_buffers` into `HeapAccess` and narrows `compute_hazards.rs` so `wave_narrow_scope` and per-resource `memoryBarrierWithResources` only flush the Apple AGX texture L1 cache when a prior wave wrote textures or the next wave reads `MTLTextureTypeTextureBuffer` typed views.
-- **Flat-slab recycled `OwnedPassBundle` (`v107.0`, `v107.1`):** Eliminates per-pass heap allocations in `async_encode.rs` with recycled flat-slab buffers and `RebuildScratch`.
-- **Apple9 TBDR Multi-Clear G-Buffer Folding & Render-Pass Merging (`v84.1`, `v102.0`, `v108.0`):** `BAREMETAL_CLEAR_FOLD=1` folds consecutive `Clear(RT0..RTN, Depth)` sequences directly into the following render pass's `MTLLoadAction::Clear`, paired with `BAREMETAL_MERGE_RENDER_PASSES=1`, `BAREMETAL_PRIVATE_TARGETS=256`, `BAREMETAL_PRIVATE_DEPTH=1`, `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1`, and `BAREMETAL_INLINE_COMPUTE_FILLS=1` (`BAREMETAL_MERGE_BLITS` kept opt-in after verifying GPU timeout safety).
-- **Full VRT1 Hardware Ray Tracing (`v91`-`v94`, `v107.2`):** Player-anchored near-field dynamic BLAS cap (`BAREMETAL_HW_RT_DYNAMIC_CAP`), far-refit culling (`BAREMETAL_HW_RT_CULL_FAR_REFITS=1`), per-job parallel BLAS scratch ranges, `Refit | PreferFastIntersection`, compacted static BLASes, `ev.signaledValue() < serial` wait avoidance, and proper BLAS-to-TLAS AS encoder ordering.
-- **Capped RTGI indirect bounce & air-scattering (`v108.0`):** Wires `BAREMETAL_AMBIENT_KEEP=1` + `BAREMETAL_AMBIENT_KEEP_CAP` into `estimate` / `estimate-warm` ambient modes so real VRT1 diffuse bounce is preserved without fireflies while `bound_air` prevents volumetric foliage glare.
-- **Opt-in Native Metal 4 Backend (`v100.0`, `v100.1`, `v107.0`, `BAREMETAL_METAL4=1`, default off):** Objective-C shim (`mtl4_shim.m`) + `mtl4.rs` targeting macOS 26+ SDK (`MTL4CommandQueue`, 32-slot `MTL4CommandAllocator` ring, 32x512 KiB per-slot TLAB with dedicated residency set, per-slot transient residency set, unified `MTL4ComputeCommandEncoder` for compute+blit, and `MTLSharedEvent` interop with Metal 3).
+- **Batched VRT1 BVH sanitize + BLAS + TLAS encoding & AS size caching (`v111.0`, `v114.0`, `v116.0`):** Consolidates per-frame BVH sanitize, BLAS build/refit, and TLAS build into 3 Metal encoders, caches dynamic BLAS acceleration structure sizes, and resolves chained `BLAS_ALIAS` roots with stale cleanup.
+- **Render-pass coalescing, clear folding, and same-attachment merging (`v84.1`, `v108.0`, `v111.0`, `v114.0`, `v115.0`, `v119.0`):** Folds consecutive color/depth/stencil clears into `MTLLoadAction::Clear`, coalesces standalone same-size clear-only render passes, elides skippable no-op render passes, merges adjacent indirect and same-attachment (`same_attachment` / `BAREMETAL_MERGE_SAME_TARGETS=1`) render passes, and drops `passes_render` p95 from `202` to `109`.
+- **Compute hazard & deferred wave-narrow barrier narrowing (`v104.0`, `v107.0`, `v111.0`, `v113.0`, `v119.0`):** Deferred `owed_tex_write` and `wave_narrow_scope_deferred` buffer-only barrier deferral, `Title`/`TitleBuffers` narrowing, per-buffer `memoryBarrierWithResources`, batched `useResources:count:usage:` for both compute and render encoders, and render RT residency-set `hw_rt_vrt1_bind_headers_only` fast path.
+- **Submit+Signal CB coalescing & optional async compute / queue-fence modes (`v119.0`, `v120.0`):** Coalesces `Job::Submit` with trailing same-queue `Job::Signal` onto a single Metal command buffer (`cbs` p95 `61 -> 32`, `hold_fence` `8.2 -> 0.1 ms`), plus opt-in `BAREMETAL_SIDE_QUEUE` (second Metal queue for compute overlap) and `BAREMETAL_QUEUE_FENCE_ORDER` / `BAREMETAL_CB_CARRY`.
+- **Flat-slab recycled `OwnedPassBundle` & zero-alloc root scratch (`v107.0`, `v118.0`):** Eliminates per-pass heap allocations in `async_encode.rs` and uses `[u8; 256]` stack patching for `StaticSamplers::with_args` and HW-RT root scratch.
+- **Capped RTGI indirect bounce & air-scattering (`v108.0`):** Wires `BAREMETAL_AMBIENT_KEEP=1` + `BAREMETAL_AMBIENT_KEEP_CAP` into `estimate` / `estimate-warm` ambient modes with `bound_air` glare control.
+- **Opt-in Native Metal 4 Backend (`v100.0`, `v107.0`, `BAREMETAL_METAL4=1`, default off):** Objective-C shim (`mtl4_shim.m`) + `mtl4.rs` targeting macOS 26+ SDK.
 
-### CPU & Descriptor Pipeline (`crates/baremetal-gpu`, `apps/baremetal`, `tools/macos`)
-- **Zero-alloc descriptor batching, `spans_made`-safe certification & 8-slot MRU (`v96`, `v101.0`, `v105.0`, `v107.0`, `v108.0`):** Per-heap exact `CleanHeap` `sync_tables` fast-skip, fast `quick_run_prefix`, blocked-span `mark_partial`, `spans_made`-only clean-mark retention in `batch_tables_guest`, 8-slot inline `Check` MRU ring, and recycled `refresh_spans` scratch buffers + non-view `pending_mirror` fast-skip in `host.rs`.
-- **6-way parallel descriptor & bindless scans with exact-claim dedup (`v92`, `v95`, `v98`, `v101`, `v102.1`, `v107.0`, `v108.0`):** 6-way reused-scratch `classify_spans_guest`, 6-slot `bake_scan_workers`, `SharedTableScanDedup`, local-first exact table-span dedup (`claim_table_span_exact`), and off-lock `SubmitArena` drop on the submit thread.
-- **Submission argument caching & mimalloc (`v98.0`):** Per-submission `SubArgCache` (`memory_table`, `write_pairs`, `view_addresses`, `view_strides`) and opt-in per-thread `BAREMETAL_MIMALLOC=1`.
-- **Verified 6-way parallel command prep (`v102.0`, `v104.0`, `v105.0`, `v106.0`, `BAREMETAL_PARALLEL_PREP=1|verify`):** Supports direct and indirect/count Draws & Dispatches (~99% coverage), `memory`, `atomic_locks`, `VIEW_STRIDES`, `span_mru` fast-path in `resolve_or_alias`, commit-time host-table GPU address binding (post-`sync_tables`), `fill_deps` stale-remap bailout guard, and a `verify` diff mode (0 mismatches).
-- **Apple M3 native ahead-of-time lift (`v102.1`):** Opt-in `BAREMETAL_LIFT_MCPU=native` in `tools/macos/lift-all.sh` (with `-DRT_NEON_HELPERS`) so recompiled guest ARM64 units tune directly for the host Apple Silicon microarchitecture.
+### CPU, Shaders & Descriptor Pipeline (`crates/baremetal-gpu`, `crates/baremetal-shader`, `apps/baremetal`, `tools/macos`)
+- **Zero-eviction `MirrorCache` & fast 12-byte hashing (`v114.0`, `v120.0`):** Raises `CACHE_LIMIT` from `8192` to `32768` with hot-preserving `touch_gen` partial eviction (`cache_evictions = 0`) and inline `u64 + u32` 12-byte key hashing.
+- **Spans-safe descriptor batching, 8-way MRU & `root_view_mru` (`v108.0`, `v112.0`, `v113.0`, `v118.0`, `v119.0`, `v120.0`):** Clean-table self-invalidation fix on fresh spans, `mru_inv`-guarded `is_clean` fallback in `try_fast_skip_sync_tables`, 8-slot `[Option<Table>; 8]` clean-table MRU, 4-entry `spans_replaced`-validated `root_view_mru` ring + `root_args` capacity reuse, `Pages::holds` unchanged page-table reuse (`#889`), and hoisted remirror gap-span reuse.
+- **6-way parallel `sync_named` & compact `bake_cmds` scan (`v112.0`, `v114.0`, `v118.0`, `v120.0`):** 6-way parallel `sync_named_list_scan`, compact `bake_cmds` draw+dispatch index scanning with `FastSlice` chunking, `sync_named_ensure` `rv_epoch` scratch reuse, and `changed_since` held-segment caching.
+- **Synchronous `F16_PACKED=1` mesh/compute/render fallback (`v112.0`, `v113.0`, `v115.0`):** Adds `with_f16_packed_disabled`, `BAREMETAL_BITCODE_OPT_PS`, cached `native_no_f16_packed` variants, and a 200 ms synchronous fallback so complex mesh/compute/render shaders compile cleanly without visual holes.
+- **Verified 6-way parallel command prep & M3 native AOT lift (`v102.0`-`v106.0`, `v111.0`, `v116.0`):** Supports direct and indirect/count draws & dispatches (`BAREMETAL_PARALLEL_PREP=1|verify`), VB/IB `span_mru`, direct-index `revalidate_memory_cache`, plain-read `read_title` value waits, 250 us rate-limited `fence_poll`, and `BAREMETAL_LIFT_MCPU=native`.
 
 ---
 
