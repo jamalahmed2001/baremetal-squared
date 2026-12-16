@@ -2460,6 +2460,9 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// With `bufs`: the records and words read besides.
     deps: Option<HeldDeps<B>>,
     since: Option<std::time::Instant>,
+    /// Reused across `ensure_sources_with_fast` Off/Verify calls (avoids per-heap `Vec::new`).
+    ensure_misses: Vec<(usize, bool)>,
+    ensure_miss_records: Vec<[u8; 12]>,
 }
 
 /// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
@@ -2527,6 +2530,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             bufs: None,
             deps: None,
             since: None,
+            ensure_misses: Vec::new(),
+            ensure_miss_records: Vec::new(),
         }
     }
 
@@ -2587,6 +2592,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.bufs = None;
         self.deps = None;
         self.since = None;
+        self.ensure_misses.clear();
+        self.ensure_miss_records.clear();
     }
 
     /// Lightweight reset when taking back a scratch scan that was already cleared on restore.
@@ -2631,6 +2638,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.bufs = None;
         self.deps = None;
         self.since = None;
+        self.ensure_misses.clear();
+        self.ensure_miss_records.clear();
     }
 
     pub(crate) fn visit_draw<'a>(
@@ -4086,19 +4095,39 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         #[cfg(target_os = "macos")]
         let _ensure = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncNamedEnsure);
+        // Park miss scratch on Title so Off/Verify ensure can reuse it while `scan` is borrowed.
+        let mut misses = std::mem::take(&mut scan.ensure_misses);
+        let mut miss_records = std::mem::take(&mut scan.ensure_miss_records);
+        misses.clear();
+        miss_records.clear();
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
         for (part, work) in [(&mut scan.draws, Work::Draws), (&mut scan.dispatches, Work::Dispatches)] {
             for slot in &mut part.heaps {
                 let Some(heap) = slot.heap.take() else { continue };
                 slot.clear_bits();
-                if slot.indices.len() > 1 {
+                if slot.indices.is_empty() {
+                    slot.draws = 0;
+                    continue;
+                }
+                // Bitset/ordered scans often already produce sorted unique indices.
+                if slot.indices.len() > 1 && !slot.indices.is_sorted() {
                     slot.indices.sort_unstable();
                 }
-                self.ensure_heap_draw_sources(&heap, &slot.indices, &slot.pipeline, slot.draws, work);
+                self.ensure_heap_draw_sources_into(
+                    &heap,
+                    &slot.indices,
+                    &slot.pipeline,
+                    slot.draws,
+                    work,
+                    &mut misses,
+                    &mut miss_records,
+                );
                 slot.indices.clear();
                 slot.draws = 0;
             }
         }
+        scan.ensure_misses = misses;
+        scan.ensure_miss_records = miss_records;
         self.restore_bake_scan_scratch(scan);
         BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
     }
@@ -4945,7 +4974,34 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         draws: u64,
         work: Work,
     ) -> Sources {
-        self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, ensure_memo_mode(), ensure_fast_mode())
+        let (mut misses, mut miss_records) = self.take_ensure_miss_scratch();
+        let found = self.ensure_heap_draw_sources_into(heap, indices, pipeline, draws, work, &mut misses, &mut miss_records);
+        self.put_ensure_miss_scratch(misses, miss_records);
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_heap_draw_sources_into(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+        draws: u64,
+        work: Work,
+        misses: &mut Vec<(usize, bool)>,
+        miss_records: &mut Vec<[u8; 12]>,
+    ) -> Sources {
+        self.ensure_sources_with_fast_into(
+            heap,
+            indices,
+            pipeline,
+            draws,
+            work,
+            ensure_memo_mode(),
+            ensure_fast_mode(),
+            misses,
+            miss_records,
+        )
     }
 
     /// [`Self::ensure_heap_draw_sources`] with the memo mode (`BAREMETAL_ENSURE_MEMO`).
@@ -4961,6 +5017,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.ensure_sources_with_fast(heap, indices, pipeline, draws, work, memo, ensure_fast_mode())
     }
 
+    fn take_ensure_miss_scratch(&mut self) -> (Vec<(usize, bool)>, Vec<[u8; 12]>) {
+        if let Some(s) = self.bake_scan_scratch.as_mut() {
+            let mut misses = std::mem::take(&mut s.ensure_misses);
+            let mut miss_records = std::mem::take(&mut s.ensure_miss_records);
+            misses.clear();
+            miss_records.clear();
+            (misses, miss_records)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    fn put_ensure_miss_scratch(&mut self, misses: Vec<(usize, bool)>, miss_records: Vec<[u8; 12]>) {
+        if let Some(s) = self.bake_scan_scratch.as_mut() {
+            s.ensure_misses = misses;
+            s.ensure_miss_records = miss_records;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_sources_with_fast(
         &mut self,
@@ -4971,6 +5046,38 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         work: Work,
         memo: Option<bool>,
         fast: FastMode,
+    ) -> Sources {
+        if fast == FastMode::On {
+            return self.ensure_sources_fast_on(heap, indices, pipeline, draws, work);
+        }
+        let (mut misses, mut miss_records) = self.take_ensure_miss_scratch();
+        let found = self.ensure_sources_with_fast_into(
+            heap,
+            indices,
+            pipeline,
+            draws,
+            work,
+            memo,
+            fast,
+            &mut misses,
+            &mut miss_records,
+        );
+        self.put_ensure_miss_scratch(misses, miss_records);
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_sources_with_fast_into(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+        draws: u64,
+        work: Work,
+        memo: Option<bool>,
+        fast: FastMode,
+        misses: &mut Vec<(usize, bool)>,
+        miss_records: &mut Vec<[u8; 12]>,
     ) -> Sources {
         if fast == FastMode::On {
             return self.ensure_sources_fast_on(heap, indices, pipeline, draws, work);
@@ -5002,23 +5109,35 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     fast_skips.insert(index, (record, None));
                     continue;
                 }
-                match dense.get(index) {
-                    EnsureFastSlot::NonTextureRecord { record: r } if crate::native::host::same_record(&r, &record) => {
+                match dense.get_mut(index) {
+                    Some(EnsureFastSlot::NonTextureRecord { record: r }) if crate::native::host::same_record(r, &record) => {
                         neg_hits += 1;
                         fast_skips.insert(index, (record, None));
                     }
-                    EnsureFastSlot::NonTextureObj { record: r, object_epoch: ep } if crate::native::host::same_record(&r, &record) && ep == object_epoch => {
-                        neg_hits += 1;
-                        fast_skips.insert(index, (record, None));
-                    }
-                    EnsureFastSlot::Texture { record: r, key, version, rv_epoch, .. }
-                        if crate::native::host::same_record(&r, &record)
-                            && images_cur.get(index) == Some(&key)
-                            && (rv_epoch == rv_epoch_now || resource_versions.get(&key).copied().unwrap_or(0) == version)
-                            && mirrored_cur.get(index).is_some_and(|st| st.carries(&record, key, version)) =>
+                    Some(EnsureFastSlot::NonTextureObj { record: r, object_epoch: ep })
+                        if crate::native::host::same_record(r, &record) && *ep == object_epoch =>
                     {
+                        neg_hits += 1;
+                        fast_skips.insert(index, (record, None));
+                    }
+                    Some(EnsureFastSlot::Texture {
+                        record: r,
+                        key,
+                        version,
+                        rv_epoch,
+                        ..
+                    }) if crate::native::host::same_record(r, &record)
+                        && images_cur.get(index) == Some(key)
+                        && (*rv_epoch == rv_epoch_now
+                            || resource_versions.get(key).copied().unwrap_or(0) == *version)
+                        && mirrored_cur
+                            .get(index)
+                            .is_some_and(|st| st.carries(&record, *key, *version)) =>
+                    {
+                        // Refresh so the next On submission can skip resource_versions entirely.
+                        *rv_epoch = rv_epoch_now;
                         tex_hits += 1;
-                        fast_skips.insert(index, (record, Some((key, version))));
+                        fast_skips.insert(index, (record, Some((*key, *version))));
                     }
                     _ => {}
                 }
@@ -5039,8 +5158,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // Read each slot and check the memo outside the view table's lock (#13): memo hits and
         // non-view records take no lock and allocate nothing, and `entry_record` never runs under
         // the view table's lock.
-        let mut misses = Vec::new();
-        let mut miss_records = Vec::new();
+        misses.clear();
+        miss_records.clear();
         for &index in indices {
             let record = self.host.entry_record(heap, index);
             // The full pass below ends with the texture shown and nothing queued, and stamps it
@@ -5075,10 +5194,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // the view table. The make pass below takes no lock of it: nothing there records or
         // forgets a view. The title may rewrite these slots meanwhile (#46): the dense memo below
         // keeps the record that was decoded, never a re-read one (#31).
-        let shown = crate::native::host::NativeHost::<B>::records_shown(&miss_records);
+        let shown = crate::native::host::NativeHost::<B>::records_shown(miss_records);
         #[cfg(test)]
         tests::AFTER_MISS_DECODE.with(|f| f.borrow_mut().as_mut().map(|f| f()));
-        for (((index, memoed), shown), rec) in misses.into_iter().zip(shown).zip(miss_records) {
+        for (((index, memoed), shown), rec) in misses.drain(..).zip(shown).zip(miss_records.drain(..)) {
             // No "no texture" memo: that answer also depends on the object behind the record, which
             // can turn into a texture with the record unchanged.
             let Some((key, placed)) = shown.and_then(crate::native::host::NativeHost::<B>::shown_texture) else {
@@ -5479,10 +5598,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             for (index, record, key, placed) in tex_slow.drain(..) {
                 found.textures += 1;
                 let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
-                let shown = heap.shows_at(index) == Some(key)
-                    && self.host.texture_at(key).is_some()
-                    && mir == "mir=ok";
-                if !shown {
+                let shows_key = heap.shows_at(index) == Some(key);
+                let has_tex = self.host.texture_at(key).is_some();
+                let shown = shows_key && has_tex && mir == "mir=ok";
+                let shows_key = if !shown {
                     found.null += 1;
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
@@ -5518,7 +5637,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             "a heap-indexed draw names a texture its entry did not show: made again before the draw"
                         );
                     }
-                }
+                    now
+                } else {
+                    true
+                };
                 let owner = self.owner_of(key);
                 let owner = self.sharing_object(owner).unwrap_or(owner);
                 let stamp = self.sync_serial.saturating_add(1);
@@ -5550,7 +5672,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
-                    && heap.shows_at(index) == Some(key)
+                    && shows_key
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
                 if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
@@ -6094,6 +6216,98 @@ mod tests {
         let next = t.ensure_sources_with_fast(&heap, &[index], "test", 1, Work::Draws, None, FastMode::On);
         assert_eq!(next.textures, 1, "the next fast lookup skipped the texture");
         drop((memory, slots, scratch));
+    }
+
+    /// Version-matched Texture hits must refresh `rv_epoch` so the next submission skips
+    /// `resource_versions` entirely; a real version bump must still invalidate cleanly and match Off.
+    #[test]
+    fn ensure_sources_fast_on_refreshes_rv_epoch_on_version_matched_hit() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let texture = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = texture as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let index = 2usize;
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, View::Shader(key, None));
+        let record = crate::native::host::record_at(handle);
+
+        t.host.register_texture(key, &Rc::new(11));
+        let version = t.host.resource_version(key);
+        assert!(version > 0);
+        assert!(t.host.mirror(handle).is_ok_and(|done| done));
+        assert_eq!(heap.shows_at(index), Some(key));
+
+        // Prime the dense Texture slot via the slow path, then stale rv_epoch only.
+        let primed = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(primed.textures, 1);
+        // Bump resources_epoch via an unrelated key so this texture's version stays valid.
+        t.host.register_texture(key ^ 0x1000, &Rc::new(22));
+        let rv_epoch_now = t.host.resources_epoch();
+        assert!(rv_epoch_now > version);
+        assert_eq!(t.host.resource_version(key), version);
+        {
+            let dense = t.ensure_dense.get_mut(&heap.start).expect("dense");
+            let Some(EnsureFastSlot::Texture {
+                rv_epoch,
+                images_ver,
+                mirrored_ver,
+                version: slot_ver,
+                ..
+            }) = dense.get_mut(index)
+            else {
+                panic!("expected Texture dense slot after prime");
+            };
+            assert_eq!(*slot_ver, version);
+            *rv_epoch = 0;
+            // Keep map versions current so only the stale rv_epoch forces a HashMap confirm.
+            *images_ver = heap.images.borrow().of.version();
+            *mirrored_ver = heap.mirrored.borrow().version();
+        }
+
+        let on = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on.textures, 1);
+        assert_eq!(on.memo_hits, 1, "version match must still hit");
+        match t.ensure_dense[&heap.start].get(index) {
+            EnsureFastSlot::Texture { rv_epoch, version: v, record: r, .. } => {
+                assert!(crate::native::host::same_record(&r, &record));
+                assert_eq!(v, version);
+                assert_eq!(rv_epoch, t.host.resources_epoch(), "rv_epoch refreshed on version-matched hit");
+            }
+            _ => panic!("expected Texture slot after version-matched hit"),
+        }
+
+        let on_again = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on_again.textures, 1);
+        assert_eq!(on_again.memo_hits, 1, "refreshed rv_epoch enables O(1) hit next time");
+
+        let off = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(
+            (on_again.textures, on_again.null, on_again.made, on_again.still_null, on_again.not_uploaded),
+            (off.textures, off.null, off.made, off.still_null, off.not_uploaded),
+            "On hit output must match Off"
+        );
+
+        t.host.register_texture(key, &Rc::new(33));
+        assert_ne!(t.host.resource_version(key), version);
+        let after_bump = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(after_bump.memo_hits, 0, "version advance must miss the stale dense slot");
+        assert_eq!(after_bump.textures, 1);
+        assert_eq!(after_bump.made, 1, "miss must re-mirror the updated texture version");
+        let steady_after_bump = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(steady_after_bump.memo_hits, 1, "dense slot refreshed to new version");
+        let off_bump = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(
+            (steady_after_bump.textures, steady_after_bump.null, steady_after_bump.made, steady_after_bump.still_null),
+            (off_bump.textures, off_bump.null, off_bump.made, off_bump.still_null),
+        );
+        drop((memory, slots));
     }
 
     /// The CPU fast-path switches of #1 are on with nothing set, off with `0`, and keep `verify`.

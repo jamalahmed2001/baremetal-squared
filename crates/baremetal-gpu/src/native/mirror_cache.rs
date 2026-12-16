@@ -167,7 +167,7 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
 }
 
-pub(super) const CACHE_LIMIT: usize = 8192;
+pub(super) const CACHE_LIMIT: usize = 32768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -293,6 +293,8 @@ pub(super) struct MirrorCacheMap<E> {
     live_direct: Vec<u32>,
     direct_len: usize,
     overflow: CacheMap<[u8; 12], Rc<CachedMirror<E>>>,
+    /// Monotonic stamp for `CachedMirror::observed_frame` (hot-preserving limit eviction).
+    touch_gen: Cell<u64>,
 }
 
 impl<E> Default for MirrorCacheMap<E> {
@@ -302,6 +304,7 @@ impl<E> Default for MirrorCacheMap<E> {
             live_direct: Vec::new(),
             direct_len: 0,
             overflow: CacheMap::default(),
+            touch_gen: Cell::new(0),
         }
     }
 }
@@ -392,6 +395,30 @@ impl<E> MirrorCacheMap<E> {
         self.get(record).is_some()
     }
 
+    #[inline]
+    fn bump_touch(&self) -> u64 {
+        let g = self.touch_gen.get().wrapping_add(1);
+        self.touch_gen.set(g);
+        g
+    }
+
+    fn for_each_live(&self, mut f: impl FnMut([u8; 12], &Rc<CachedMirror<E>>)) {
+        for &idx in &self.live_direct {
+            if let Some(DirectSlot::Live(g, c)) = self.direct.get(idx as usize) {
+                f(Self::make_record(idx, *g), c);
+            }
+        }
+        for (k, v) in &self.overflow {
+            f(*k, v);
+        }
+    }
+
+    fn all_keys(&self) -> Vec<[u8; 12]> {
+        let mut out = Vec::with_capacity(self.len());
+        self.for_each_live(|record, _| out.push(record));
+        out
+    }
+
     pub(super) fn insert(
         &mut self,
         record: [u8; 12],
@@ -455,15 +482,53 @@ impl<E> MirrorCacheMap<E> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn keys_vec(&self) -> Vec<[u8; 12]> {
-        let mut out = Vec::with_capacity(self.len());
-        for &idx in &self.live_direct {
-            if let Some(DirectSlot::Live(g, _)) = self.direct.get(idx as usize) {
-                out.push(Self::make_record(idx, *g));
-            }
-        }
-        out.extend(self.overflow.keys().copied());
-        out
+        self.all_keys()
     }
+}
+
+fn prune_index_records(idx: &mut MirrorCacheIndex, removed: &[[u8; 12]]) {
+    if removed.is_empty() {
+        return;
+    }
+    let gone: baremetal_core::fast_hash::HashSet<[u8; 12]> = removed.iter().copied().collect();
+    idx.by_res.retain(|_, recs| {
+        recs.retain(|r| !gone.contains(r));
+        !recs.is_empty()
+    });
+    idx.multi.retain(|r| !gone.contains(r));
+    idx.spanned.retain(|r| !gone.contains(r));
+    idx.mem_dep.retain(|e| !gone.contains(&e.record));
+}
+
+/// Partial cold eviction at `limit`; full clear only if fewer than `limit/4` leave.
+fn evict_on_limit<E>(
+    cache: &mut MirrorCacheMap<E>,
+    idx: &mut MirrorCacheIndex,
+    limit: usize,
+) -> Vec<[u8; 12]> {
+    let current = cache.touch_gen.get();
+    let cutoff = current.saturating_sub(limit as u64 / 2);
+    let mut victims = Vec::new();
+    cache.for_each_live(|record, c| {
+        if c.observed_frame.get() < cutoff {
+            victims.push(record);
+        }
+    });
+    let mut removed = Vec::with_capacity(victims.len());
+    for record in victims {
+        if cache.remove(&record).is_some() {
+            removed.push(record);
+        }
+    }
+    prune_index_records(idx, &removed);
+    let min_partial = (limit / 4).max(1);
+    if removed.len() < min_partial || cache.len() >= limit {
+        removed.extend(cache.all_keys());
+        cache.clear();
+        idx.clear();
+        return removed;
+    }
+    removed
 }
 
 pub(super) struct CachedMirror<E> {
@@ -471,7 +536,7 @@ pub(super) struct CachedMirror<E> {
     /// Latest pool-table generation this cached entry is known valid for. Updated in place by
     /// `refresh_spans` when an unrelated pool remap leaves this entry's backing range untouched.
     pub(super) memory: Cell<u64>,
-    /// Frame number on which `observe_cache_record` last recorded this entry in `cache_working`.
+    /// Last-touch generation (`MirrorCacheMap::touch_gen`) for hot-preserving limit eviction.
     pub(super) observed_frame: Cell<u64>,
     pub(super) kind: HeapKind,
     pub(super) entry: E,
@@ -823,13 +888,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let twin_uav = heap.twin_uavs.borrow().get(&index).copied();
         let twin_srv = heap.twin_srvs.borrow().get(&index).copied();
         let depth_srv = heap.depth_srvs.borrow().get(&index).copied();
-        #[cfg(target_os = "macos")]
-        let observed_frame = if self.trace_mirrors { crate::frame::current() } else { u64::MAX };
-        #[cfg(not(target_os = "macos"))]
-        let observed_frame = u64::MAX;
         let c = Rc::new(CachedMirror {
             memory: Cell::new(stamp.memory),
-            observed_frame: Cell::new(observed_frame),
+            observed_frame: Cell::new(0),
             stamp: stamp.clone(),
             kind: heap.kind,
             entry: self.backend.capture_descriptor(&heap.heap, index),
@@ -849,19 +910,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let mut cache = self.mirror_cache.borrow_mut();
         let mut idx = self.mirror_cache_index.borrow_mut();
-        // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow
-        // avoids a second hash lookup / LRU mutation on every hit.
-        if cache.len() >= self.mirror_cache_limit {
-            #[cfg(target_os = "macos")]
-            if self.trace_mirrors {
-                frame_time::count(Metric::CacheEvictions, cache.len() as u64);
-                self.mirror_misses.borrow_mut().extend(cache.keys_vec().into_iter().map(|r| (r, Miss::Evicted)));
-            }
-            cache.clear();
-            idx.clear();
-        }
-        self.mirror_misses.borrow_mut().remove(&stamp.record);
         let replacing = cache.contains_key(&stamp.record);
+        if !replacing && cache.len() >= self.mirror_cache_limit {
+            #[cfg(target_os = "macos")]
+            {
+                let removed = evict_on_limit(&mut *cache, &mut *idx, self.mirror_cache_limit);
+                if self.trace_mirrors {
+                    frame_time::count(Metric::CacheEvictions, removed.len() as u64);
+                    self.mirror_misses
+                        .borrow_mut()
+                        .extend(removed.into_iter().map(|r| (r, Miss::Evicted)));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                evict_on_limit(&mut *cache, &mut *idx, self.mirror_cache_limit);
+            }
+        }
+        c.observed_frame.set(cache.bump_touch());
+        self.mirror_misses.borrow_mut().remove(&stamp.record);
         idx.record_entry(stamp.record, &c, replacing);
         cache.insert(stamp.record, c);
         #[cfg(target_os = "macos")]
@@ -870,16 +937,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     pub(super) fn observe_cached_record(&self, c: &CachedMirror<B::Descriptor>, record: [u8; 12]) {
+        let touch = match self.mirror_cache.try_borrow() {
+            Ok(cache) => cache.bump_touch(),
+            Err(_) => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::frame::current()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    c.observed_frame.get().wrapping_add(1)
+                }
+            }
+        };
+        c.observed_frame.set(touch);
         #[cfg(target_os = "macos")]
         if self.trace_mirrors {
-            let frame = crate::frame::current();
-            if c.observed_frame.get() != frame {
-                c.observed_frame.set(frame);
-                self.observe_cache_record(record);
-            }
+            self.observe_cache_record(record);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (c, record);
+        let _ = record;
     }
 
     pub(super) fn observe_cache_record(&self, record: [u8; 12]) {
@@ -1148,5 +1225,95 @@ mod mirror_cache_map_tests {
         assert_eq!(idx.mem_dep.len(), 1);
         assert_eq!(idx.mem_dep[0].record, r_keep);
         assert!(cache.get(&r_drop).is_none());
+    }
+
+    fn insert_with_limit(
+        cache: &mut MirrorCacheMap<u32>,
+        idx: &mut MirrorCacheIndex,
+        record: [u8; 12],
+        value: Rc<CachedMirror<u32>>,
+        limit: usize,
+    ) {
+        let replacing = cache.contains_key(&record);
+        if !replacing && cache.len() >= limit {
+            evict_on_limit(cache, idx, limit);
+        }
+        value.observed_frame.set(cache.bump_touch());
+        idx.record_entry(record, &value, replacing);
+        cache.insert(record, value);
+    }
+
+    fn index_consistent(cache: &MirrorCacheMap<u32>, idx: &MirrorCacheIndex) {
+        for e in &idx.mem_dep {
+            assert!(cache.get(&e.record).is_some(), "stale mem_dep {:?}", e.record);
+        }
+        for r in &idx.multi {
+            assert!(cache.get(r).is_some(), "stale multi {:?}", r);
+        }
+        for r in &idx.spanned {
+            assert!(cache.get(r).is_some(), "stale spanned {:?}", r);
+        }
+        for recs in idx.by_res.values() {
+            for r in recs {
+                assert!(cache.get(r).is_some(), "stale by_res {:?}", r);
+            }
+        }
+    }
+
+    #[test]
+    fn limit_eviction_keeps_hot_drops_cold_and_index_stays_consistent() {
+        let mut cache = MirrorCacheMap::<u32>::default();
+        let mut idx = MirrorCacheIndex::default();
+        const LIMIT: usize = 16;
+
+        for i in 0..LIMIT as u32 {
+            let r = MirrorCacheMap::<u32>::make_record(i, 1);
+            let e = entry_with_span(r, 0x1000 + i as usize * 0x100, 0x100, 1);
+            insert_with_limit(&mut cache, &mut idx, r, e, LIMIT);
+        }
+        assert_eq!(cache.len(), LIMIT);
+        assert_eq!(idx.mem_dep.len(), LIMIT);
+
+        for i in 0..8u32 {
+            cache
+                .get(&MirrorCacheMap::<u32>::make_record(i, 1))
+                .unwrap()
+                .observed_frame
+                .set(1);
+        }
+        for i in 8..16u32 {
+            cache
+                .get(&MirrorCacheMap::<u32>::make_record(i, 1))
+                .unwrap()
+                .observed_frame
+                .set(100);
+        }
+        cache.touch_gen.set(100);
+
+        let extra = MirrorCacheMap::<u32>::make_record(99, 1);
+        let e_extra = entry_with_span(extra, 0x9000, 0x100, 1);
+        insert_with_limit(&mut cache, &mut idx, extra, e_extra, LIMIT);
+
+        for i in 0..8u32 {
+            assert!(
+                cache
+                    .get(&MirrorCacheMap::<u32>::make_record(i, 1))
+                    .is_none(),
+                "cold entry {i} should be evicted"
+            );
+        }
+        for i in 8..16u32 {
+            assert!(
+                cache
+                    .get(&MirrorCacheMap::<u32>::make_record(i, 1))
+                    .is_some(),
+                "hot entry {i} should survive"
+            );
+        }
+        assert!(cache.get(&extra).is_some());
+        assert_eq!(cache.len(), 9);
+        index_consistent(&cache, &idx);
+        assert_eq!(idx.mem_dep.len(), cache.len());
+        assert_eq!(idx.spanned.len(), cache.len());
     }
 }

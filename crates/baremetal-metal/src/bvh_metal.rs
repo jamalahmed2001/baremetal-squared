@@ -203,11 +203,13 @@ enum PendingBlasOp {
     Build {
         structure: AccelerationStructure,
         desc: Retained<MTLAccelerationStructureDescriptor>,
+        scratch_len: usize,
     },
     Refit {
         source: AccelerationStructure,
         dest: AccelerationStructure,
         desc: Retained<MTLAccelerationStructureDescriptor>,
+        scratch_len: usize,
     },
 }
 
@@ -409,6 +411,8 @@ pub struct MetalTlas {
 struct BlasRefitRing {
     structures: [Option<AccelerationStructure>; TLAS_RING],
     i: usize,
+    /// Cached Metal AS sizes for this VA: `(layout_hash, as_size, refit_scratch, build_scratch)`.
+    sizes_cache: Option<(u64, usize, usize, usize)>,
 }
 
 impl BlasRefitRing {
@@ -992,13 +996,8 @@ impl BvhMetalCache {
     ) -> Result<(), Fallback> {
         let dev = queue.device();
         let scratch_len = match &op {
-            PendingBlasOp::Build { desc, .. } => {
-                let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
-                sizes.buildScratchBufferSize.max(1)
-            }
-            PendingBlasOp::Refit { desc, .. } => {
-                let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
-                sizes.refitScratchBufferSize.max(1)
+            PendingBlasOp::Build { scratch_len, .. } | PendingBlasOp::Refit { scratch_len, .. } => {
+                *scratch_len
             }
         };
         if rt_scratch_per_job_enabled() {
@@ -1018,7 +1017,7 @@ impl BvhMetalCache {
         {
             let encoder = self.pending_encoder_for(queue)?;
             match op {
-                PendingBlasOp::Build { structure, desc } => {
+                PendingBlasOp::Build { structure, desc, .. } => {
                     encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
                         &structure, &desc, &scratch, offset,
                     );
@@ -1027,6 +1026,7 @@ impl BvhMetalCache {
                     source,
                     dest,
                     desc,
+                    ..
                 } => {
                     // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize.
                     unsafe {
@@ -1050,6 +1050,7 @@ impl BvhMetalCache {
         structure: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        scratch_len: usize,
     ) {
         if self.pending_drain_queue.is_none() {
             self.pending_drain_queue = Some(queue.retain());
@@ -1057,6 +1058,7 @@ impl BvhMetalCache {
         self.pending_blas_ops.push(PendingBlasOp::Build {
             structure: structure.retain(),
             desc: desc.retain(),
+            scratch_len,
         });
         self.pending_hold.push(hold);
     }
@@ -1068,6 +1070,7 @@ impl BvhMetalCache {
         dest: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        scratch_len: usize,
     ) {
         if self.pending_drain_queue.is_none() {
             self.pending_drain_queue = Some(queue.retain());
@@ -1076,6 +1079,7 @@ impl BvhMetalCache {
             source: source.retain(),
             dest: dest.retain(),
             desc: desc.retain(),
+            scratch_len,
         });
         self.pending_hold.push(hold);
     }
@@ -1271,10 +1275,15 @@ impl BvhMetalCache {
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
         phase: AsEncoderPhase,
+        scratch_len: Option<usize>,
     ) -> Result<(), Fallback> {
+        let scratch_len = scratch_len.unwrap_or_else(|| {
+            let sizes = queue.device().accelerationStructureSizesWithDescriptor(desc);
+            sizes.buildScratchBufferSize.max(1)
+        });
         // Batch with open sanitize compute: defer BLAS into pending_blas_ops (one AS encoder later).
         if phase == AsEncoderPhase::Blas && self.pending_compute_encoder.is_some() {
-            self.queue_pending_blas_build(queue, structure, desc, hold);
+            self.queue_pending_blas_build(queue, structure, desc, hold, scratch_len);
             return Ok(());
         }
         // TLAS (or leftover queued BLAS) must run after Compute → BLAS drain.
@@ -1284,13 +1293,10 @@ impl BvhMetalCache {
         {
             self.drain_pending_blas_ops(queue)?;
         }
-        let dev = queue.device();
-        let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
-        let scratch_len = sizes.buildScratchBufferSize.max(1);
         let (scratch, offset) = if rt_scratch_per_job_enabled() {
             self.allocate_scratch_slice(queue, scratch_len)?
         } else {
-            self.ensure_scratch(&dev, scratch_len)?;
+            self.ensure_scratch(&queue.device(), scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
         self.begin_as_encoder_phase(phase);
@@ -1479,28 +1485,30 @@ impl BvhMetalCache {
         dest: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        scratch_len: Option<usize>,
     ) -> Result<(), Fallback> {
+        let scratch_len = scratch_len.unwrap_or_else(|| {
+            let sizes = queue.device().accelerationStructureSizesWithDescriptor(desc);
+            sizes.refitScratchBufferSize.max(1)
+        });
         if self.pending_compute_encoder.is_some() {
-            self.queue_pending_blas_refit(queue, source, dest, desc, hold);
+            self.queue_pending_blas_refit(queue, source, dest, desc, hold, scratch_len);
             return Ok(());
         }
         if !self.pending_blas_ops.is_empty() {
             self.drain_pending_blas_ops(queue)?;
         }
-        let dev = queue.device();
-        let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
-        let scratch_len = sizes.refitScratchBufferSize.max(1);
         let (scratch, offset) = if rt_scratch_per_job_enabled() {
             self.allocate_scratch_slice(queue, scratch_len)?
         } else {
-            self.ensure_scratch(&dev, scratch_len)?;
+            self.ensure_scratch(&queue.device(), scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
         self.begin_as_encoder_phase(AsEncoderPhase::Blas);
         {
             let encoder = self.pending_encoder_for(queue)?;
             // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize;
-            // scratch sized from Metal query.
+            // scratch sized from Metal query (or caller-supplied cache).
             unsafe {
                 encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
                     source,
@@ -2699,6 +2707,24 @@ fn resolve_alias(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
     va
 }
 
+/// Hash of BLAS layout fields that affect Metal AS sizes (not buffer pointers/data).
+fn blas_geom_layout_hash(geometries: &[LiveTriangleGeom<'_>], usage_bits: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    geometries.len().hash(&mut hasher);
+    usage_bits.hash(&mut hasher);
+    for g in geometries {
+        g.vertex_count.hash(&mut hasher);
+        g.vertex_stride.hash(&mut hasher);
+        g.vertex_format.hash(&mut hasher);
+        g.index_count.hash(&mut hasher);
+        g.index_stride.hash(&mut hasher);
+        g.opaque.hash(&mut hasher);
+        g.transform.is_some().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn live_blas_descriptor(
     geometries: &[LiveTriangleGeom<'_>],
 ) -> Result<
@@ -3068,6 +3094,7 @@ fn build_live_blas(
     }
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
+    let build_scratch = sizes.buildScratchBufferSize.max(1);
     let structure = if let Some(existing) = reuse.filter(|s| s.size() >= need) {
         existing.clone()
     } else {
@@ -3082,7 +3109,14 @@ fn build_live_blas(
     };
     // SAFETY: descriptor is an NSObject subclass; retained until flush commits the CB.
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(queue, &structure, &desc, hold, AsEncoderPhase::Blas)?;
+    cache.encode_build(
+        queue,
+        &structure,
+        &desc,
+        hold,
+        AsEncoderPhase::Blas,
+        Some(build_scratch),
+    )?;
     Ok(MetalBvh {
         structure,
         primitive_nodes: Vec::new(),
@@ -3109,9 +3143,28 @@ fn update_live_blas(
     hold_sanitized(cache, &overrides);
     let sanitized = live_geoms_with_overrides(geometries, &overrides);
     let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
-    desc.setUsage(blas_refit_usage());
-    let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
-    let need = sizes.accelerationStructureSize;
+    let usage = blas_refit_usage();
+    desc.setUsage(usage);
+    let layout_hash = blas_geom_layout_hash(&sanitized, usage.bits() as usize);
+    let cached = cache
+        .blas_refit_pool
+        .get(&guest_va)
+        .and_then(|r| r.sizes_cache)
+        .filter(|(h, _, _, _)| *h == layout_hash);
+    let (need, refit_scratch, build_scratch) = if let Some((_, as_sz, refit_sc, build_sc)) = cached
+    {
+        (as_sz, refit_sc.max(1), build_sc.max(1))
+    } else {
+        let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
+        let entry = (
+            layout_hash,
+            sizes.accelerationStructureSize,
+            sizes.refitScratchBufferSize,
+            sizes.buildScratchBufferSize,
+        );
+        cache.blas_refit_pool.entry(guest_va).or_default().sizes_cache = Some(entry);
+        (entry.1, entry.2.max(1), entry.3.max(1))
+    };
     let (slot, reused) = {
         let ring = cache.blas_refit_pool.entry(guest_va).or_default();
         let slot = ring.next_slot();
@@ -3143,10 +3196,24 @@ fn update_live_blas(
         // Retain source AS until the refit CB commits.
         let hold_src: Retained<AnyObject> =
             unsafe { Retained::cast_unchecked(existing.structure.clone()) };
-        cache.encode_refit(queue, &existing.structure, &dest, &desc, hold)?;
+        cache.encode_refit(
+            queue,
+            &existing.structure,
+            &dest,
+            &desc,
+            hold,
+            Some(refit_scratch),
+        )?;
         cache.pending_hold.push(hold_src);
     } else {
-        cache.encode_build(queue, &dest, &desc, hold, AsEncoderPhase::Blas)?;
+        cache.encode_build(
+            queue,
+            &dest,
+            &desc,
+            hold,
+            AsEncoderPhase::Blas,
+            Some(build_scratch),
+        )?;
     }
     Ok(Rc::new(MetalBvh {
         structure: dest,
@@ -3263,6 +3330,7 @@ fn build_live_tlas<'a>(
     desc.setUsage(tlas_usage());
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need_as = sizes.accelerationStructureSize;
+    let build_scratch = sizes.buildScratchBufferSize.max(1);
     let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {
         existing
     } else {
@@ -3278,7 +3346,14 @@ fn build_live_tlas<'a>(
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(queue, &structure, &desc, hold_desc, AsEncoderPhase::Tlas)?;
+    cache.encode_build(
+        queue,
+        &structure,
+        &desc,
+        hold_desc,
+        AsEncoderPhase::Tlas,
+        Some(build_scratch),
+    )?;
     cache.pending_hold.push(hold_buf);
     Ok(MetalTlas {
         structure,
@@ -3382,6 +3457,107 @@ fn resource_id_public(id: MTLResourceID) -> u64 {
 #[cfg(test)]
 fn resource_id(id: MTLResourceID) -> u64 {
     resource_id_public(id)
+}
+
+#[cfg(test)]
+mod blas_geom_layout_hash_tests {
+    use super::*;
+
+    fn sample_geom<'a>(
+        vertex: &'a ProtocolObject<dyn MTLBuffer>,
+        vertex_offset: usize,
+        index: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+        transform: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+        vertex_count: u32,
+        index_count: u32,
+        vertex_format: u32,
+        opaque: bool,
+    ) -> LiveTriangleGeom<'a> {
+        LiveTriangleGeom {
+            vertex,
+            vertex_offset,
+            vertex_stride: 12,
+            vertex_count,
+            vertex_format,
+            index,
+            index_stride: 4,
+            index_count,
+            transform,
+            opaque,
+        }
+    }
+
+    #[test]
+    fn layout_hash_matches_identical_layouts_differs_on_fields() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let dev = &metal.dev;
+        let verts_a = upload(dev, &[[0f32; 3]; 3]).expect("verts_a");
+        let verts_b = upload(dev, &[[1f32; 3]; 3]).expect("verts_b");
+        let idx_a = upload(dev, &[0u32, 1, 2]).expect("idx_a");
+        let idx_b = upload(dev, &[2u32, 1, 0]).expect("idx_b");
+        let xform = upload(dev, &[0f32; 12]).expect("xform");
+
+        let mk = |vertex_count, index_count, vertex_format, opaque, with_xform| {
+            sample_geom(
+                &verts_a,
+                0,
+                Some((&idx_a, 0)),
+                if with_xform {
+                    Some((&xform, 0))
+                } else {
+                    None
+                },
+                vertex_count,
+                index_count,
+                vertex_format,
+                opaque,
+            )
+        };
+        let base = mk(3, 3, MTL_FLOAT3, true, false);
+        // Different buffers/offsets must not affect the layout hash.
+        let same_layout = sample_geom(
+            &verts_b,
+            64,
+            Some((&idx_b, 16)),
+            None,
+            3,
+            3,
+            MTL_FLOAT3,
+            true,
+        );
+        let usage = 1usize;
+        let base_hash = blas_geom_layout_hash(std::slice::from_ref(&base), usage);
+        assert_eq!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&same_layout), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(6, 3, MTL_FLOAT3, true, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 6, MTL_FLOAT3, true, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 3, 31, true, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 3, MTL_FLOAT3, false, false)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&mk(3, 3, MTL_FLOAT3, true, true)), usage)
+        );
+        assert_ne!(
+            base_hash,
+            blas_geom_layout_hash(std::slice::from_ref(&base), usage + 1)
+        );
+    }
 }
 
 #[cfg(test)]

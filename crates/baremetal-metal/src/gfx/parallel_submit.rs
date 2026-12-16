@@ -665,38 +665,56 @@ fn encode_piece_passes<'p>(
             Pass::Render(rp) => {
                 let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                 let fc = std::mem::take(&mut folded_clears);
-                let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
-                if merge_render_passes_enabled() && !rp.draws.is_empty() {
-                    while n + consumed < range.end {
-                        if let Pass::Render(next) = &passes[n + consumed]
-                            && can_merge_render_passes(rp, next)
-                        {
-                            merged_tail.push(next);
-                            consumed += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    // Tail order_before_pass before the single merged render encoder (blit merge does the same).
-                    for i in n + 1..n + consumed {
+                // Cap before a later multi_clear_fold so fold-into-draw still wins.
+                let coalesced = if fc.is_empty() && clear_fold_enabled() {
+                    let coalesce_end = match plan_multi_clear_fold(passes, n, range.end) {
+                        Some((fold_start, _)) if fold_start > n => fold_start,
+                        _ => range.end,
+                    };
+                    plan_coalesced_clear_only(passes, n, coalesce_end)
+                } else {
+                    None
+                };
+                if let Some(run_end) = coalesced {
+                    for i in n + 1..run_end {
                         compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                     }
-                }
-                let drop_color_store = opt_cb_stores_enabled()
-                    && adjacent_clear_kills_color_store(
+                    consumed = run_end - n;
+                    encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
+                } else {
+                    let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
+                    if merge_render_passes_enabled() && !rp.draws.is_empty() {
+                        while n + consumed < range.end {
+                            if let Pass::Render(next) = &passes[n + consumed]
+                                && can_merge_render_passes(rp, next)
+                            {
+                                merged_tail.push(next);
+                                consumed += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        // Tail order_before_pass before the single merged render encoder (blit merge does the same).
+                        for i in n + 1..n + consumed {
+                            compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                        }
+                    }
+                    let drop_color_store = opt_cb_stores_enabled()
+                        && adjacent_clear_kills_color_store(
+                            rp,
+                            passes.get(n + consumed).filter(|_| n + consumed < range.end),
+                        );
+                    encode_render_worker(
+                        shared,
+                        ctx,
+                        cb,
                         rp,
-                        passes.get(n + consumed).filter(|_| n + consumed < range.end),
-                    );
-                encode_render_worker(
-                    shared,
-                    ctx,
-                    cb,
-                    rp,
-                    &fc,
-                    &merged_tail,
-                    drop_color_store,
-                    order_ref,
-                )
+                        &fc,
+                        &merged_tail,
+                        drop_color_store,
+                        order_ref,
+                    )
+                }
             }
             Pass::Blit(ops) => {
                 if let Some(Some(prep)) = ambient_passes.get(n) {
@@ -1887,6 +1905,201 @@ fn plan_multi_clear_fold_inner(
     None
 }
 
+/// Exclusive end (`>= start + 2`) for one multi-attachment clear-only encoder; gated by clear-fold.
+fn plan_coalesced_clear_only(
+    passes: &[Pass<'_, Metal>],
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    if !clear_fold_enabled() {
+        return None;
+    }
+    plan_coalesced_clear_only_inner(passes, start, end).map(|(run_end, _, _)| run_end)
+}
+
+fn clear_only_uniform_geom(rp: &RenderPass<'_, Metal>) -> Option<(usize, usize, usize, usize)> {
+    let mut geom = None;
+    for t in rp
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.iter().map(|d| d.texture))
+    {
+        let g = (
+            t.tex.width(),
+            t.tex.height(),
+            t.tex.sampleCount(),
+            t.target_layers,
+        );
+        match geom {
+            None => geom = Some(g),
+            Some(want) if want != g => return None,
+            _ => {}
+        }
+    }
+    geom
+}
+
+fn clear_only_matches_geom(
+    rp: &RenderPass<'_, Metal>,
+    want: (usize, usize, usize, usize),
+) -> bool {
+    rp.color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.iter().map(|d| d.texture))
+        .all(|t| {
+            (
+                t.tex.width(),
+                t.tex.height(),
+                t.tex.sampleCount(),
+                t.target_layers,
+            ) == want
+        })
+}
+
+/// Returns false if extending would exceed 8 colors or add a second distinct depth texture.
+fn try_extend_coalesced_clears<'a>(
+    colors: &mut Vec<ColorTarget<'a, Metal>>,
+    depth: &mut Option<DepthTarget<'a, Metal>>,
+    rp: &RenderPass<'a, Metal>,
+) -> bool {
+    let mut new_colors = 0usize;
+    for c in &rp.color {
+        if c.clear.is_none() {
+            continue;
+        }
+        if colors
+            .iter()
+            .any(|e| tex_ptr(e.texture) == tex_ptr(c.texture))
+        {
+            continue;
+        }
+        new_colors += 1;
+    }
+    if colors.len() + new_colors > 8 {
+        return false;
+    }
+    if let Some(d) = &rp.depth {
+        if let Some(have) = depth.as_ref() {
+            if tex_ptr(have.texture) != tex_ptr(d.texture) {
+                return false;
+            }
+        }
+    }
+    for c in &rp.color {
+        let Some(v) = c.clear else { continue };
+        if let Some(slot) = colors
+            .iter_mut()
+            .find(|e| tex_ptr(e.texture) == tex_ptr(c.texture))
+        {
+            slot.clear = Some(v);
+        } else {
+            colors.push(ColorTarget {
+                texture: c.texture,
+                clear: Some(v),
+            });
+        }
+    }
+    if let Some(d) = &rp.depth {
+        match depth {
+            Some(have) if tex_ptr(have.texture) == tex_ptr(d.texture) => {
+                if d.clear.is_some() {
+                    have.clear = d.clear;
+                }
+                if d.clear_stencil.is_some() {
+                    have.clear_stencil = d.clear_stencil;
+                }
+            }
+            None => {
+                *depth = Some(DepthTarget {
+                    texture: d.texture,
+                    clear: d.clear,
+                    clear_stencil: d.clear_stencil,
+                });
+            }
+            Some(_) => unreachable!("distinct depth rejected above"),
+        }
+    }
+    true
+}
+
+fn plan_coalesced_clear_only_inner<'a>(
+    passes: &'a [Pass<'a, Metal>],
+    start: usize,
+    end: usize,
+) -> Option<(
+    usize,
+    Vec<ColorTarget<'a, Metal>>,
+    Option<DepthTarget<'a, Metal>>,
+)> {
+    if start >= end {
+        return None;
+    }
+    let Pass::Render(c0) = &passes[start] else {
+        return None;
+    };
+    if !is_clear_only_render(c0) {
+        return None;
+    }
+    let geom = clear_only_uniform_geom(c0)?;
+    let mut colors = Vec::new();
+    let mut depth = None;
+    if !try_extend_coalesced_clears(&mut colors, &mut depth, c0) {
+        return None;
+    }
+    let mut run_end = start + 1;
+    while run_end < end {
+        let Pass::Render(ck) = &passes[run_end] else {
+            break;
+        };
+        if !is_clear_only_render(ck) || !clear_only_matches_geom(ck, geom) {
+            break;
+        }
+        if !try_extend_coalesced_clears(&mut colors, &mut depth, ck) {
+            break;
+        }
+        run_end += 1;
+    }
+    if run_end < start + 2 {
+        return None;
+    }
+    Some((run_end, colors, depth))
+}
+
+fn encode_coalesced_clear_only_worker(
+    shared: &WorkerShared<'_>,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    start: usize,
+    run_end: usize,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    let (_, colors, depth) = plan_coalesced_clear_only_inner(passes, start, run_end)
+        .ok_or("coalesced clear-only run vanished")?;
+    let rp = RenderPass {
+        color: colors,
+        depth,
+        draws: Vec::new(),
+        barrier_before: false,
+        discard_color_mask: 0,
+        discard_depth: false,
+    };
+    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
+        return Ok(());
+    };
+    let e = Encoding(
+        cb.renderCommandEncoderWithDescriptor(&desc)
+            .ok_or_else(|| render_encoder_error(&rp))?,
+    );
+    if let Some(o) = order {
+        o.wait_render(&e, render_allows_rr_frag_wait(&rp));
+        o.update_render(&e);
+    }
+    e.end();
+    Ok(())
+}
+
 // Targetless / depth-only (empty color) already merge via vacuous zip; never across barrier/clear.
 fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
     // Indirect/count OK: gates for all merged passes hoist into one compute encoder before the shared render encoder.
@@ -2775,6 +2988,142 @@ mod multi_clear_fold_tests {
             Some((0, 3)),
             "barrier_before on the first clear of a compatible run must still fold"
         );
+    }
+}
+
+#[cfg(test)]
+mod coalesced_clear_only_tests {
+    use super::*;
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, TextureDesc,
+    };
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn rt_tex_size(m: &Metal, w: usize, h: usize) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, w, h);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn clear_color<'a>(tex: &'a Texture, v: [f64; 4]) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: Some(v),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn clear_depth<'a>(tex: &'a Texture, v: f32) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: tex,
+                clear: Some(v),
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn consecutive_clears_coalesce_and_last_color_wins() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let d = depth_tex(&m);
+        let c_a0 = clear_color(&a, [0.0, 0.0, 0.0, 0.0]);
+        let c_b = clear_color(&b, [1.0, 0.0, 0.0, 1.0]);
+        let c_d = clear_depth(&d, 1.0);
+        let passes = [Pass::Render(c_a0), Pass::Render(c_b), Pass::Render(c_d)];
+        let (run_end, colors, depth) =
+            plan_coalesced_clear_only_inner(&passes, 0, passes.len()).expect("coalesce");
+        assert_eq!(run_end, 3);
+        assert_eq!(colors.len(), 2);
+        assert_eq!(tex_ptr(colors[0].texture), tex_ptr(&a));
+        assert_eq!(tex_ptr(colors[1].texture), tex_ptr(&b));
+        assert_eq!(colors[0].clear, Some([0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(colors[1].clear, Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(depth.as_ref().map(|t| tex_ptr(t.texture)), Some(tex_ptr(&d)));
+        assert_eq!(depth.as_ref().and_then(|t| t.clear), Some(1.0));
+
+        let c_a1 = clear_color(&a, [0.25, 0.5, 0.75, 1.0]);
+        let c_b2 = clear_color(&b, [1.0, 0.0, 0.0, 1.0]);
+        let c_a2 = clear_color(&a, [0.1, 0.2, 0.3, 0.4]);
+        let c_d2 = clear_depth(&d, 0.5);
+        let overwrite = [
+            Pass::Render(c_a1),
+            Pass::Render(c_b2),
+            Pass::Render(c_a2),
+            Pass::Render(c_d2),
+        ];
+        let (run_end, colors, depth) =
+            plan_coalesced_clear_only_inner(&overwrite, 0, overwrite.len()).expect("overwrite");
+        assert_eq!(run_end, 4);
+        assert_eq!(colors.len(), 2);
+        let a_clear = colors
+            .iter()
+            .find(|c| tex_ptr(c.texture) == tex_ptr(&a))
+            .and_then(|c| c.clear);
+        assert_eq!(a_clear, Some([0.1, 0.2, 0.3, 0.4]), "later ClearRTV(A) must win");
+        assert_eq!(depth.as_ref().and_then(|t| t.clear), Some(0.5));
+    }
+
+    #[test]
+    fn coalesce_splits_on_size_depth_or_color_cap() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let big = rt_tex_size(&m, 8, 8);
+        let d0 = depth_tex(&m);
+        let d1 = depth_tex(&m);
+
+        let mismatch = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(clear_color(&big, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        assert!(
+            plan_coalesced_clear_only_inner(&mismatch, 0, mismatch.len()).is_none(),
+            "mismatched size must not coalesce"
+        );
+
+        let two_depths = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Render(clear_depth(&d0, 1.0)),
+            Pass::Render(clear_depth(&d1, 0.0)),
+        ];
+        let (run_end, _, depth) =
+            plan_coalesced_clear_only_inner(&two_depths, 0, two_depths.len()).expect("prefix");
+        assert_eq!(run_end, 2, "second distinct depth must stop the run before it");
+        assert_eq!(depth.as_ref().map(|t| tex_ptr(t.texture)), Some(tex_ptr(&d0)));
+
+        let texs: Vec<Texture> = (0..9).map(|_| rt_tex(&m)).collect();
+        let many: Vec<Pass<'_, Metal>> = texs
+            .iter()
+            .map(|t| Pass::Render(clear_color(t, [0.0, 0.0, 0.0, 1.0])))
+            .collect();
+        let (run_end, colors, _) =
+            plan_coalesced_clear_only_inner(&many, 0, many.len()).expect("cap at 8");
+        assert_eq!(run_end, 8, "9th distinct color must stop before exceeding Metal's 8");
+        assert_eq!(colors.len(), 8);
     }
 }
 

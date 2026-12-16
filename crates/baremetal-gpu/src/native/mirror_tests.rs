@@ -3216,14 +3216,16 @@ fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
     let records = [0u32; 16];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
-    h.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
     let limit = super::mirror_cache::CACHE_LIMIT;
+    let pool_len = (limit + 2) * 4;
+    h.memory.mapped(0x7000_0000, pool_len, &PoolInfo { id: 1, base: 0x3000_0000, len: pool_len, memory_entry: None }, 0);
     for i in 0..=limit {
         crate::descriptor::record(start, crate::descriptor::View::Constant(0x7000_0000 + (i * 4) as u64, 4));
         assert!(h.mirror(start).unwrap());
         assert!(h.mirror_cache.borrow().len() <= limit);
     }
-    assert_eq!(h.mirror_cache.borrow().len(), 1);
+    let after_len = h.mirror_cache.borrow().len();
+    assert!(after_len > 0 && after_len < limit, "overflow evicts cold entries while retaining hot ones: {after_len}/{limit}");
     let hits = h.backend.replays.get();
     for i in 0..2 {
         crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0x7000_0000, 4));
