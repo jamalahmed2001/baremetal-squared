@@ -492,6 +492,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     any_trace_on: bool,
     /// `(memory.generation, spans_made)` when [`Self::refresh_spans`] last ran.
     last_refresh_spans: Cell<(u64, u64)>,
+    /// [`Self::own_made`] when [`Self::refresh_spans`] last ran (null-view retries).
+    last_refresh_own: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
@@ -1041,13 +1043,49 @@ impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
     }
 }
 
+/// Record as `(lo u64, hi u32)` for two-word compares (not byte-by-byte).
+#[inline(always)]
+pub(crate) fn record_words(r: &[u8; 12]) -> (u64, u32) {
+    (
+        u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")),
+        u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")),
+    )
+}
+
 /// Whether two records are the same bytes: two integer compares, not a call.
 #[inline(always)]
 pub(crate) fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
-    let words = |r: &[u8; 12]| {
-        (u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")), u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")))
-    };
-    words(a) == words(b)
+    record_words(a) == record_words(b)
+}
+
+/// First 12 bytes of a 16-byte heap header as a record (u64 + u32, no byte loop).
+#[inline(always)]
+fn record_from_head16(head: &[u8; 16]) -> [u8; 12] {
+    let lo = u64::from_ne_bytes(head[0..8].try_into().expect("8 bytes"));
+    let hi = u32::from_ne_bytes(head[8..12].try_into().expect("4 bytes"));
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&lo.to_ne_bytes());
+    out[8..].copy_from_slice(&hi.to_ne_bytes());
+    out
+}
+
+/// Zero record via two-word compare.
+#[inline(always)]
+pub(super) fn record_is_zero(record: &[u8; 12]) -> bool {
+    record_words(record) == (0, 0)
+}
+
+/// `VIEW_TAG` dword of a record (LE).
+#[inline(always)]
+pub(super) fn record_tag(record: &[u8; 12]) -> u32 {
+    u32::from_le_bytes(record[0..4].try_into().expect("4 bytes"))
+}
+
+/// Direct-guest header: `VIEW_TAG` + nonzero checksum dword.
+#[inline(always)]
+fn head_is_direct_guest(head: &[u8; 16], view_tag: u32) -> bool {
+    u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) == view_tag
+        && u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) != 0
 }
 
 /// Intrusive freelist slot in a descriptor heap: the title writes the next free index
@@ -1080,8 +1118,7 @@ fn skip_pending_non_view(
     if has_stamp || guest_descriptors::direct_record(record) {
         return false;
     }
-    let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
-    if record[..4] == view_tag {
+    if record_tag(record) == baremetal_backend::guest_descriptor::VIEW_TAG {
         return false;
     }
     pending
@@ -1561,6 +1598,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 || std::env::var_os("BAREMETAL_TRACE_ROOT_SPAN").is_some()
                 || std::env::var_os("BAREMETAL_TRACE_CONTENT").is_some(),
             last_refresh_spans: Cell::new((u64::MAX, u64::MAX)),
+            last_refresh_own: Cell::new(u64::MAX),
             maps: RefCell::default(),
             resources: RefCell::default(),
             own: RefCell::default(),
@@ -2095,7 +2133,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn refresh_spans(&self) {
         let generation = self.memory.generation();
         let made = self.spans_made.get();
+        let own = self.own_made.get();
         if self.last_refresh_spans.get() == (generation, made)
+            && self.last_refresh_own.get() == own
             && self.retired_spans.borrow().is_empty()
             && (!self.span_prune || self.spans.borrow().len() <= IDLE_SPANS)
         {
@@ -2104,6 +2144,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _refresh = Timer::new(Metric::RefreshSpans);
         self.last_refresh_spans.set((generation, made));
+        self.last_refresh_own.set(own);
         let now = self.submissions.get();
         {
             let mut retired = self.retired_spans.borrow_mut();
@@ -2128,8 +2169,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let since = self.span_generation.replace(generation);
-        // Only `spans_made` (or prune) moved: no pool remap to re-cover.
-        if since == generation {
+        // Only `spans_made` (or prune) moved: no pool remap — unless own buffers appeared.
+        if since == generation && self.own_seen.get() == own {
             if self.prune_idle_spans(now) > 0 {
                 self.forget_stale_spans();
             }
@@ -4971,7 +5012,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let push_lazy = |slot: &mut Option<Vec<usize>>, cell: &RefCell<Vec<usize>>, idx: usize| {
             slot.get_or_insert_with(|| { let mut v = std::mem::take(&mut *cell.borrow_mut()); v.clear(); v }).push(idx);
         };
-        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let has_pending = !pending.is_empty();
         let slot_views = heap.slot_has_views.borrow();
         type PreCached<E> = Option<*const Rc<mirror_cache::CachedMirror<E>>>;
@@ -5009,7 +5050,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     keep_placed_srv: bool,
                     heap_kind: HeapKind,
                     deps: table_clean::Dependencies,
-                    view_tag: [u8; 4],
+                    view_tag: u32,
                 }
                 // SAFETY: workers only perform immutable reads on the ctx targets and volatile heap
                 // reads while joined inside `textures::helpers::run`. No `Rc::clone` on workers.
@@ -5103,17 +5144,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let ptr = (ctx.heap_start + index as u64 * 32) as *const u8;
                         // SAFETY: caller verified `records_readable(heap)` and `e <= heap.count`.
                         let head = unsafe { read_volatile_16(ptr) };
-                        let is_guest = head[..4] == ctx.view_tag && head[12..16] != [0; 4];
+                        let is_guest = head_is_direct_guest(&head, ctx.view_tag);
                         if is_guest {
                             local_any_guest = true;
                             dst.push((index, head, true, chunk_has_guest, None));
                             continue;
                         }
-                        let record: [u8; 12] = [
-                            head[0], head[1], head[2], head[3], head[4], head[5],
-                            head[6], head[7], head[8], head[9], head[10], head[11],
-                        ];
-                        if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
+                        let record = record_from_head16(&head);
+                        if u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) == 0
+                            && crate::descriptor::is_direct_guest_record(&record)
+                        {
                             continue;
                         }
                         if chunk_has_guest && guest_ref.has_any_at(index) {
@@ -5121,7 +5161,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         let has_stamp = cur.get(index);
-                        let non_view = record[..4] != ctx.view_tag;
+                        let non_view = record_tag(&record) != ctx.view_tag;
                         if has_stamp.is_none()
                             && non_view
                             && ctx.cz_skip
@@ -5143,7 +5183,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                                 || stamp.epoch.get() == ctx.deps.resources)))
                             }
                             None => {
-                                same_record(&record, &[0; 12])
+                                record_is_zero(&record)
                                     || is_freelist_slot(&record, ctx.heap_count)
                             }
                         };
@@ -5160,7 +5200,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             } else if FAST == 1 {
                                 pending_ref.get(&index).is_some_and(|(prev, _, _)| {
                                     same_record(prev, &record)
-                                        || (prev[..4] != ctx.view_tag
+                                        || (record_tag(prev) != ctx.view_tag
                                             && sv_ref
                                                 .get(index >> 6)
                                                 .is_none_or(|w| w & (1u64 << (index & 63)) == 0))
@@ -5255,12 +5295,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect();
         let mut process_slot =
             |index: usize, head: [u8; 16], is_guest: bool, tile_has_guest: bool, pre_cached: PreCached<B::Descriptor>| {
-            let record: [u8; 12] = [
-                head[0], head[1], head[2], head[3], head[4], head[5],
-                head[6], head[7], head[8], head[9], head[10], head[11],
-            ];
+            let record = record_from_head16(&head);
             #[cfg(target_os = "macos")]
-            if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
+            if u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) == 0
+                && crate::descriptor::is_direct_guest_record(&record)
+            {
                 return;
             }
             let mut cleared_guest = false;
@@ -5317,7 +5356,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
-            let non_view = record[..4] != view_tag;
+            let non_view = record_tag(&record) != view_tag;
             if has_stamp.is_none()
                 && non_view
                 && !direct_guest
@@ -5342,7 +5381,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 dependencies.resources,
                             )
                     }
-                    None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
+                    None => record_is_zero(&record) || is_freelist_slot(&record, heap.count),
                 }
             };
             if current {
@@ -5363,7 +5402,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if same_record(prev, &record) {
                             return true;
                         }
-                        let reuse = prev[..4] != view_tag
+                        let reuse = record_tag(prev) != view_tag
                             && slot_views
                                 .get(index >> 6)
                                 .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
@@ -5378,7 +5417,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !already_pending {
                 let kind = if FAST == 2 && verify_foreign {
                     Quick::VerifyForeign
-                } else if record == [0; 12] {
+                } else if record_is_zero(&record) {
                     Quick::Nothing {
                         kind: Nothing::Empty,
                         words: Some(([0; 8], 0)),
@@ -5499,7 +5538,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let head = unsafe { read_volatile_16(ptr) };
                         // SAFETY: `i < tile_len <= TILE_SLOTS`.
                         unsafe { heads.get_unchecked_mut(i).write(head); }
-                        if head[..4] == view_tag && head[12..16] != [0; 4] {
+                        if head_is_direct_guest(&head, view_tag) {
                             // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
                             unsafe { *guest_bits.get_unchecked_mut(i >> 6) |= 1u64 << (i & 63); }
                             any_guest = true;
@@ -6316,6 +6355,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
+        let heap_trace = heap_set_trace().is_some();
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
@@ -6326,8 +6366,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut views: Option<quick_run::Views> = None;
         let mut mirrored_any = false;
         let mut past = Vec::new();
+        // resources/spans only change when a slot mirrors (UAV twin / fresh span); refresh then.
+        let mut dependencies = table_clean::Dependencies {
+            memory: pool_gen,
+            resources: self.resources_epoch.get(),
+            spans: self.spans_made.get(),
+        };
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
+            if mirrored_any {
+                dependencies.resources = self.resources_epoch.get();
+                dependencies.spans = self.spans_made.get();
+            }
             let slot_promote = if !promote_typed {
                 quick_run::TypedPromote::None
             } else if let Some(m) = typed_masks {
@@ -6356,7 +6406,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let needed_end = reach.map_or(end, |n| at.saturating_add(n).min(h.count));
                 super::descriptor_trace::needed(h.start, (*at, needed_end));
             }
-            if heap_set_trace().is_some() {
+            if heap_trace {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
                 if used.len() < end {
@@ -6366,9 +6416,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
             let start_spans_replaced = self.spans_replaced.get();
-            let dependencies = table_clean::Dependencies {
-                memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            };
             let live = !matches!(h.records.get(), super::list::Records::Released);
             let mru_hit = batch.as_ref().is_some_and(|b| b.is_mru_clean(table, dependencies));
             if live && (mru_hit || self.clean_tables.is_clean(table, dependencies)) {
@@ -6472,7 +6519,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Ok(false) => {
                         if trace { causes.put_off += 1; }
-                        if record == [0; 12] || is_freelist_slot(&record, h.count) {
+                        if record_is_zero(&record) || is_freelist_slot(&record, h.count) {
                             h.pending_mirror.borrow_mut().remove(&index);
                         } else {
                             h.pending_mirror
@@ -6566,14 +6613,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
-                let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+                let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
                 let has_stamp = h.mirrored.borrow().contains_key(&index);
                 let pending = h.pending_mirror.borrow();
                 // Pending foreign/empty: skip before Quick::General / mirror_record_typed.
                 // Direct guest records never take this skip when pool_gen/res_gen moved.
                 let non_view_pending =
                     skip_pending_non_view(&record, has_stamp, &pending, index);
-                let non_view_cleared_zero = record[..4] != view_tag
+                let non_view_cleared_zero = record_tag(&record) != view_tag
                     && !has_stamp
                     && !guest_descriptors::direct_record(&record)
                     && cleared_zero_skip_enabled()
@@ -6581,7 +6628,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && !h.slot_has_views(index);
                 let pending_exact = !guest_descriptors::direct_record(&record)
                     && pending.get(&index) == Some(&(record, pool_gen, res_gen));
-                let skip = ((record == [0; 12] || is_freelist_slot(&record, h.count)) && !has_stamp)
+                let skip = ((record_is_zero(&record) || is_freelist_slot(&record, h.count)) && !has_stamp)
                     || non_view_cleared_zero
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || non_view_pending
@@ -13944,6 +13991,108 @@ mod tests {
                 "spans_replaced bump during scan must refuse clean mark"
             );
         }
+    }
+
+    /// `refresh_spans` returns in O(1) when `(memory.generation, spans_made)` match the last run
+    /// and retired/prune work is idle; a generation bump forces a real refresh.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refresh_spans_epoch_cache_skips_unchanged() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mem_gen = h.memory.generation();
+        h.refresh_spans();
+        let epoch = h.last_refresh_spans.get();
+        assert_eq!(epoch, (mem_gen, h.spans_made.get()));
+        SPAN_REFRESH_TRIED.with(|n| n.set(0));
+        SPANNED_LOOKS.with(|n| n.set(0));
+        h.refresh_spans();
+        assert_eq!(h.last_refresh_spans.get(), epoch, "identical epoch must skip");
+        assert_eq!(SPAN_REFRESH_TRIED.with(|n| n.get()), 0);
+        assert_eq!(SPANNED_LOOKS.with(|n| n.get()), 0);
+
+        h.memory.mapped(
+            0x7001_0000,
+            65536,
+            &PoolInfo {
+                id: 2,
+                base: 0x3001_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let gen2 = h.memory.generation();
+        assert_ne!(gen2, mem_gen);
+        h.refresh_spans();
+        assert_eq!(h.last_refresh_spans.get().0, gen2);
+
+        // own_made alone must not stay cached (null-view retries for host-owned buffers).
+        let epoch2 = h.last_refresh_spans.get();
+        let own_before = h.last_refresh_own.get();
+        h.own_made.set(h.own_made.get() + 1);
+        h.refresh_spans();
+        assert_eq!(h.last_refresh_spans.get(), epoch2);
+        assert_ne!(h.last_refresh_own.get(), own_before);
+        assert_eq!(h.last_refresh_own.get(), h.own_made.get());
+    }
+
+    /// Hoisted `dependencies` must re-read `resources_epoch` after a bump so a later remirror
+    /// does not certify under a stale epoch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_hoisted_deps_refresh_after_resource_epoch_bump() {
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let records = [0u32; 128];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let table = (heap.start, Rc::as_ptr(&heap).cast(), 0usize, 16usize);
+        let _scope = h.clean_tables.begin(true);
+
+        h.remirror_tables_with_batch(&roots, None, None);
+        let deps0 = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+        assert!(
+            h.clean_tables.is_clean(table, deps0),
+            "first remirror must mark clean under current deps"
+        );
+
+        h.resources_epoch.set(h.resources_epoch.get() + 1);
+        let deps1 = table_clean::Dependencies {
+            memory: deps0.memory,
+            resources: h.resources_epoch.get(),
+            spans: deps0.spans,
+        };
+        assert!(
+            !h.clean_tables.is_clean(table, deps1),
+            "epoch bump must stale the prior clean mark"
+        );
+
+        h.remirror_tables_with_batch(&roots, None, None);
+        assert!(
+            h.clean_tables.is_clean(table, deps1),
+            "remirror must re-read resources_epoch and remark under the fresh deps"
+        );
+        assert!(
+            !h.clean_tables.is_clean(table, deps0),
+            "stale pre-bump deps must not hit after refresh"
+        );
     }
 
     /// Call-site / internal fast-skip: no typed_buffers → no promotion; typed_buffers still promotes.

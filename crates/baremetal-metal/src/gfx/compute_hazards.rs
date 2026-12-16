@@ -18,6 +18,8 @@ use std::cell::Cell;
 thread_local! {
     /// Test-only override for `BAREMETAL_COMPUTE_WAVE_NARROW` (OnceLock is process-latched).
     static FORCE_WAVE_NARROW: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only override for `BAREMETAL_COMPUTE_IMAGE_ONLY_NARROW` (OnceLock is process-latched).
+    static FORCE_IMAGE_ONLY_NARROW: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -29,6 +31,67 @@ fn wave_narrow_active() -> bool {
         }
     }
     super::compute_barriers::wave_narrow_enabled()
+}
+
+/// `BAREMETAL_COMPUTE_IMAGE_ONLY_NARROW=1` (default off): image-only Wave B may narrow under `!owed_tex_write`.
+#[inline]
+fn image_only_narrow_enabled() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = FORCE_IMAGE_ONLY_NARROW.with(|c| c.get()) {
+            return v;
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_IMAGE_ONLY_NARROW").as_deref() == Ok("1"))
+}
+
+#[inline]
+fn dispatch_is_image_only_narrow(d: &Dispatch<'_, Metal>) -> bool {
+    !d.heap_access.reads_typed_buffers
+        && !d.heap_access.all_writes
+        && !d.heap_access.writes_textures
+}
+
+/// Fail closed on typed-buffer / buffer-backed-texture roots (#211).
+fn image_only_root_views_safe(d: &Dispatch<'_, Metal>) -> bool {
+    let Some(roots) = d.root_heap_views.as_deref() else {
+        return true;
+    };
+    if roots.is_empty() {
+        return true;
+    }
+    let Some(heap) = d.heaps.resource else {
+        return true;
+    };
+    let mut lookup = None;
+    for &(index, _) in roots {
+        if index >= heap.count {
+            return false;
+        }
+        let Some([gpu, texture, _]) = heap.effective_argument_words(index) else {
+            return false;
+        };
+        let texture = if texture != 0 {
+            texture
+        } else {
+            heap.argument_words(index)[1]
+        };
+        if texture == 0 {
+            continue;
+        }
+        // Typed buffer (`gpu != 0`) or buffer-backed 2D texture → fail closed.
+        if gpu != 0 {
+            return false;
+        }
+        if !lookup
+            .get_or_insert_with(|| HeapTexLookup::borrow(heap))
+            .is_non_buffer_texture(index)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 const RAW: u16 = 1 << 0;
@@ -1289,6 +1352,10 @@ fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bo
 /// tex-cache slot cannot be proven non-aliasing (buffer-backed `gpu == 0` textures, incomplete ranges).
 fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
     let access = d.heap_access;
+    // Opt-in image-only: empty typed_reads; skip unbounded/`!ranges_complete` fail-closed.
+    if image_only_narrow_enabled() && dispatch_is_image_only_narrow(d) {
+        return image_only_root_views_safe(d);
+    }
     if access.all_writes || !access.ranges_complete || access.unbounded_buffers {
         return false;
     }
@@ -1330,6 +1397,14 @@ fn synthetic_raw_waw_safe_despite_wave_tex(
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
 ) -> bool {
+    // Opt-in image-only Wave B → empty typed_reads; skip prev `unbounded_buffers` fail-closed.
+    if image_only_narrow_enabled()
+        && next_wave.iter().all(|&(d, _)| {
+            dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d)
+        })
+    {
+        return true;
+    }
     let mut prev_writes = IntervalSet::default();
     let mut typed_reads = IntervalSet::default();
     for &(d, _) in prev_wave {
@@ -4556,5 +4631,337 @@ mod tests {
             "Title must stay full when a raw write two waves earlier aliases typed SRV"
         );
         assert!(planned.resource_barriers[2].is_none());
+    }
+
+    #[test]
+    fn image_only_narrow_unbounded_next_narrows_when_enabled() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool_b1, base_b1) = metal.host_buffer(65536).unwrap();
+        let (pool_b2, base_b2) = metal.host_buffer(65536).unwrap();
+        metal.write_buffer(&heap, 4, &pool_b1, base_b1, 64);
+        // Non-aliasing buffer-backed tex on B2 forces wave_tex without typed-buffer reads.
+        let buf_tex = metal
+            .create_texture_over_memory(
+                &pool_b2,
+                base_b2,
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+        metal.write_texture(&heap, 1, &buf_tex, 0.0);
+        let resolve = pool_resolver(&[&pool_b1, &pool_b2]);
+
+        let raw_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let image_unbounded = [
+            HeapRange {
+                start: 1,
+                end: 2,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, unbounded, reads_typed, writes_tex, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: unbounded,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        let chain = [
+            mk(&p1, &raw_write, false, false, false, None),
+            mk(&p2, &image_unbounded, true, false, false, None),
+        ];
+
+        // Default OFF: image-only + unbounded + wave_tex stays full.
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(false)));
+        let (planned_off, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+        assert_eq!(planned_off.active[1].1, Required);
+        assert!(
+            !planned_off.buffer_only_synthetic[1],
+            "without IMAGE_ONLY_NARROW, unbounded image-only wave_tex must stay full"
+        );
+
+        // Opt-in ON: same chain narrows under !owed_tex_write.
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+        let (planned_on, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+        assert_eq!(planned_on.active[1].1, Required);
+        assert!(
+            planned_on.buffer_only_synthetic[1],
+            "IMAGE_ONLY_NARROW=1 must narrow image-only next with unbounded_buffers under !owed_tex_write"
+        );
+    }
+
+    #[test]
+    fn image_only_narrow_fails_closed_when_owed_tex_write() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let buf_tex = metal
+            .create_texture_over_memory(
+                &pool,
+                // SAFETY: `base` backs `pool` for 65536 bytes.
+                unsafe { base.add(4096) },
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+        metal.write_texture(&heap, 1, &buf_tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_write = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let image_unbounded = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 1,
+                end: 2,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, writes_tex, unbounded| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: unbounded,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+        let chain = [
+            mk(&p1, &tex_write, true, false),
+            mk(&p2, &image_unbounded, false, true),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+
+        assert_eq!(planned.active[1].1, Required);
+        assert!(
+            !planned.buffer_only_synthetic[1],
+            "owed_tex_write must keep full Textures even with IMAGE_ONLY_NARROW"
+        );
+    }
+
+    #[test]
+    fn image_only_narrow_fails_closed_when_reads_typed_buffers() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool_b1, base_b1) = metal.host_buffer(4096).unwrap();
+        let (pool_b2, base_b2) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool_b1, base_b1, 64);
+        assert!(metal.write_typed_buffer(&heap, 2, &pool_b2, base_b2, 64, Format::R32Float, false));
+        let resolve = pool_resolver(&[&pool_b1, &pool_b2]);
+
+        let raw_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let typed_unbounded = [
+            HeapRange {
+                start: 2,
+                end: 3,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, reads_typed, unbounded| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: unbounded,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+        let chain = [
+            mk(&p1, &raw_write, false, false),
+            mk(&p2, &typed_unbounded, true, true),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+
+        assert_eq!(planned.active[1].1, Required);
+        assert!(
+            !planned.buffer_only_synthetic[1],
+            "reads_typed_buffers must keep full Textures even with IMAGE_ONLY_NARROW"
+        );
     }
 }

@@ -4572,13 +4572,14 @@ impl GraphicsBackend for Metal {
                 .passes
                 .iter()
                 .any(|p| matches!(p, Pass::Compute(d) if self.side_program(d)));
-        // `BAREMETAL_QUEUE_FENCE_ORDER`: never let async_encode bypass fence/event transitions.
-        if !has_side && !self.queue_fence_order {
+        // `BAREMETAL_QUEUE_FENCE_ORDER` is handled inside async_encode (persistent queue fence).
+        if !has_side {
             if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
                 return res;
             }
         }
         async_encode::drain();
+        async_encode::sync_queue_fence_state(queue);
         if !has_side {
             if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
                 return res;

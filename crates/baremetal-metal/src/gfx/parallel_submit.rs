@@ -919,7 +919,7 @@ pub(super) fn encode_and_commit_chunk(
 
 /// Returns `(refused, error, fence_started, ends_render_only, used_queue_event_signal)`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn encode_and_commit_chunk_ex(
+pub(super) fn encode_and_commit_chunk_ex(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
     queue_id: usize,
@@ -1192,8 +1192,57 @@ pub(super) enum ComputeGateOp<'a> {
     ),
 }
 
+/// Skip idx==0 only when `skip_leading` (fresh encoder; serial may fuse guest into `e`).
+#[inline]
+fn emit_barrier_before_dispatch(idx: usize, barrier_before: bool, skip_leading: bool) -> bool {
+    barrier_before && !(skip_leading && idx == 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_compute_dispatches_into<'d, 'r>(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    planned: &compute_hazards::PlannedPass<'d, 'r>,
+    barriers: &compute_barriers::ComputeBarriers,
+    mode: compute_barriers::Mode,
+    barriers_enabled: bool,
+    pass_buffer_only: bool,
+    wave_narrow: bool,
+    batch_gates: bool,
+    set_on_queue: bool,
+    dedup: bool,
+    metal: Option<&Metal>,
+    rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
+    on_heaps: impl FnMut(&Heaps<'_, Metal>),
+    on_use_resource: impl FnMut(),
+    on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
+) -> Result<(), String> {
+    // Serial path may have fused guest dispatches into `e` already — never skip leading barrier.
+    encode_compute_dispatches_into_ex(
+        e,
+        planned,
+        barriers,
+        mode,
+        barriers_enabled,
+        pass_buffer_only,
+        wave_narrow,
+        batch_gates,
+        set_on_queue,
+        dedup,
+        metal,
+        rt_vrt1,
+        gate_out,
+        encode_gate_op,
+        on_heaps,
+        on_use_resource,
+        on_trace,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_compute_dispatches_into_ex<'d, 'r>(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     planned: &compute_hazards::PlannedPass<'d, 'r>,
     barriers: &compute_barriers::ComputeBarriers,
@@ -1211,6 +1260,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
     mut on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
+    skip_leading_barrier: bool,
 ) -> Result<(), String> {
     let active = &planned.active;
     let mut gates = 0usize;
@@ -1227,6 +1277,8 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for (idx, &(d, before)) in active.iter().enumerate() {
         let barrier_before = before.is_set();
+        let emit_barrier =
+            emit_barrier_before_dispatch(idx, barrier_before, skip_leading_barrier);
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
         let mut wave_narrow_scope = None;
         let narrow_override = !wave_narrow
@@ -1261,27 +1313,31 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 wave_wrote_textures = still_owed;
                 scope
             };
-            let used_resources = buffer_only_synth
-                && planned
-                    .resource_barriers
-                    .get(idx)
-                    .and_then(|o| o.as_deref())
-                    .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
-            if !used_resources {
-                e.memoryBarrierWithScope(scope);
+            if emit_barrier {
+                let used_resources = buffer_only_synth
+                    && planned
+                        .resource_barriers
+                        .get(idx)
+                        .and_then(|o| o.as_deref())
+                        .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
+                if !used_resources {
+                    e.memoryBarrierWithScope(scope);
+                }
+                wave_narrow_scope = Some(scope);
             }
             if scope.contains(MTLBarrierScope::Textures) {
                 wave_wrote_textures = false;
             }
-            wave_narrow_scope = Some(scope);
         } else if narrow_override {
-            if let Some((scope, _)) = Metal::compute_barrier_scope(
-                mode,
-                barriers_enabled,
-                pass_buffer_only,
-                barrier_before,
-                buffer_only_synth,
-            ) {
+            if emit_barrier
+                && let Some((scope, _)) = Metal::compute_barrier_scope(
+                    mode,
+                    barriers_enabled,
+                    pass_buffer_only,
+                    barrier_before,
+                    buffer_only_synth,
+                )
+            {
                 let used_resources = buffer_only_synth
                     && planned
                         .resource_barriers
@@ -1293,7 +1349,9 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 }
             }
         } else if !(wave_narrow && barriers_enabled) {
-            barriers.encode(e, barrier_before);
+            if emit_barrier {
+                barriers.encode(e, barrier_before);
+            }
         }
         let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
         let gated = if batch_gates {
@@ -1398,25 +1456,27 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 frame_time::count(metric, 1);
             }
         } else if narrow_override {
-            if frame_time::enabled()
-                && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
-                    mode,
-                    barriers_enabled,
-                    pass_buffer_only,
-                    barrier_before,
-                    buffer_only_synth,
-                )
-            {
+            if frame_time::enabled() {
                 frame_time::count(Metric::Dispatches, 1);
                 frame_time::count(Metric::ComputeDispatches, 1);
-                let metric = if scope.contains(MTLBarrierScope::Textures) {
-                    Metric::ComputeBarriersFull
-                } else {
-                    Metric::ComputeBarriersBuffers
-                };
-                frame_time::count(metric, 1);
-                if verify_diff {
-                    frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                if emit_barrier
+                    && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
+                        mode,
+                        barriers_enabled,
+                        pass_buffer_only,
+                        barrier_before,
+                        buffer_only_synth,
+                    )
+                {
+                    let metric = if scope.contains(MTLBarrierScope::Textures) {
+                        Metric::ComputeBarriersFull
+                    } else {
+                        Metric::ComputeBarriersBuffers
+                    };
+                    frame_time::count(metric, 1);
+                    if verify_diff {
+                        frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                    }
                 }
             }
         } else if wave_narrow && barriers_enabled {
@@ -1425,7 +1485,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 frame_time::count(Metric::ComputeDispatches, 1);
             }
         } else {
-            barriers.record_dispatch(barrier_before);
+            barriers.record_dispatch(emit_barrier);
         }
     }
     Ok(())
@@ -1470,7 +1530,8 @@ fn encode_compute_planned_worker(
         None
     };
     let mut local_uses = 0u64;
-    encode_compute_dispatches_into(
+    // Fresh encoder + wait_compute; guest never fuses here (own encoder on cbs[0]).
+    encode_compute_dispatches_into_ex(
         &e,
         planned,
         &barriers,
@@ -1495,6 +1556,7 @@ fn encode_compute_planned_worker(
         |_| {},
         || local_uses += 1,
         |_, _, _| {},
+        true,
     )?;
     ctx.use_resource_count += local_uses;
     if let Some(o) = order {
@@ -3853,6 +3915,26 @@ mod render_pass_merge_tests {
         assert_eq!(
             consumed_bar, 0,
             "noop with barrier_before must still stop the merge run"
+        );
+    }
+
+    #[test]
+    fn first_dispatch_in_fresh_encoder_skips_redundant_barrier() {
+        assert!(
+            !super::emit_barrier_before_dispatch(0, true, true),
+            "idx==0 + skip_leading must not emit memoryBarrierWithScope"
+        );
+        assert!(
+            super::emit_barrier_before_dispatch(1, true, true),
+            "later dispatches still emit when barrier_before"
+        );
+        assert!(
+            super::emit_barrier_before_dispatch(0, true, false),
+            "serial/fused path must still emit at idx==0 when guest may share the encoder"
+        );
+        assert!(
+            !super::emit_barrier_before_dispatch(0, false, true),
+            "no barrier_before → never emit"
         );
     }
 }

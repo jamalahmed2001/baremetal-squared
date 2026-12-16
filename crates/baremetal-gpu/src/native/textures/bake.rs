@@ -2067,11 +2067,63 @@ impl TableScanDedup {
     }
 }
 
-/// Submit-scoped table-span claims shared by the 6 parallel list-scan workers (draws ≠ dispatches).
+/// Submit-scoped CBV claims: 16-shard exact-key sets (lock only on local `seen_buffers` miss).
+pub(in crate::native) struct SharedCbvScanDedup {
+    shards: [std::sync::Mutex<HashSet<(u64, u64, usize, bool)>>; 16],
+}
+
+impl Default for SharedCbvScanDedup {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::Mutex::new(HashSet::default())),
+        }
+    }
+}
+
+impl SharedCbvScanDedup {
+    #[inline]
+    fn shard(heap_start: u64, addr: u64, max_len: usize, is_dispatch: bool) -> usize {
+        let mut h = heap_start
+            ^ addr.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (max_len as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            ^ (u64::from(is_dispatch) << 17);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        (h as usize) & 15
+    }
+
+    /// Returns `true` if this worker should scan the buffer (first claim across all workers).
+    #[inline]
+    pub(in crate::native) fn claim(
+        &self,
+        work: Work,
+        heap_start: u64,
+        addr: u64,
+        max_len: usize,
+    ) -> bool {
+        let is_dispatch = work == Work::Dispatches;
+        let key = (heap_start, addr, max_len, is_dispatch);
+        let i = Self::shard(heap_start, addr, max_len, is_dispatch);
+        self.shards[i]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+    }
+
+    pub(in crate::native) fn clear_reuse(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// Submit-scoped table-span + CBV claims shared by the 6 parallel list-scan workers
+/// (draws ≠ dispatches).
 #[derive(Default)]
 pub(in crate::native) struct SharedTableScanDedup {
     draws: std::sync::Mutex<TableScanDedup>,
     dispatches: std::sync::Mutex<TableScanDedup>,
+    cbvs: SharedCbvScanDedup,
 }
 
 impl SharedTableScanDedup {
@@ -2087,6 +2139,7 @@ impl SharedTableScanDedup {
         for part in [&self.draws, &self.dispatches] {
             part.lock().unwrap_or_else(|e| e.into_inner()).clear_reuse();
         }
+        self.cbvs.clear_reuse();
     }
 }
 
@@ -2166,6 +2219,22 @@ fn insert_seen_table(
         return guard.seen_tables.insert(key);
     }
     true
+}
+
+/// After a worker-local `seen_buffers` insert: claim the CBV across workers. `true` → scan it.
+#[inline]
+fn claim_shared_cbv(
+    shared: Option<*const SharedTableScanDedup>,
+    work: Work,
+    heap_start: u64,
+    addr: u64,
+    max_len: usize,
+) -> bool {
+    let Some(ptr) = shared else {
+        return true;
+    };
+    // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
+    unsafe { (*ptr).cbvs.claim(work, heap_start, addr, max_len) }
 }
 
 impl ScannedTableSlots {
@@ -2906,6 +2975,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             }
         }
         let hash_mode = deps.as_ref().map_or(HeldHashMode::Legacy, |d| d.hash_mode);
+        let no_deps = deps.is_none();
         let has_bufs = bufs.is_some();
         let mut scan_bytes = |indices: &mut Vec<usize>,
                               seen_indices: &mut HashSet<(u64, usize)>,
@@ -2933,6 +3003,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 if !seen_buffers.insert(key) {
                     return;
                 }
+            }
+            // Local miss: claim across workers so frame/camera CBVs are parsed once per submit.
+            if no_deps && !claim_shared_cbv(shared_table_dedup, work, heap_start, addr, max_len) {
+                return;
             }
             if fast && !probe_only {
                 *fast_bufs += 1;
@@ -3589,17 +3663,46 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             for src_slot in &mut src_part.heaps {
                 let Some(heap) = src_slot.heap.take() else { continue };
                 let heap_start = src_slot.heap_start;
-                let slot_idx = dst_part.slot_index(&heap, &src_slot.pipeline, fast);
+                let count = heap.count;
+                // Match by heap_start and move the Rc — avoid `slot_index`'s clone + pipeline probe.
+                let slot_idx = if let Some(pos) =
+                    dst_part.heaps.iter().position(|s| s.heap_start == heap_start)
+                {
+                    pos
+                } else {
+                    let need = if fast { count.div_ceil(64) } else { 0 };
+                    dst_part.heaps.push(HeapScanSlot {
+                        heap_start,
+                        heap: None,
+                        heap_raw: None,
+                        indices: Vec::new(),
+                        pipeline: std::mem::replace(&mut src_slot.pipeline, Rc::from("")),
+                        pipeline_raw: None,
+                        draws: 0,
+                        seen_bits: if need != 0 { vec![0; need] } else { Vec::new() },
+                    });
+                    dst_part.heaps.len() - 1
+                };
                 let dst_slot = &mut dst_part.heaps[slot_idx];
+                if dst_slot.heap.is_none() {
+                    dst_slot.heap = Some(heap);
+                    if dst_slot.pipeline.as_ref().is_empty() {
+                        dst_slot.pipeline = std::mem::replace(&mut src_slot.pipeline, Rc::from(""));
+                    }
+                } else {
+                    drop(heap);
+                }
+                if fast {
+                    let need = count.div_ceil(64);
+                    if dst_slot.seen_bits.len() < need {
+                        dst_slot.seen_bits.resize(need, 0);
+                    }
+                }
                 dst_slot.draws += std::mem::take(&mut src_slot.draws);
                 if fast {
-                    // First contributor for this heap: take indices/bits (no per-index HashMap work).
+                    // First contributor for this heap: take indices/bits (no per-index work).
                     if dst_slot.indices.is_empty() {
                         dst_slot.indices = std::mem::take(&mut src_slot.indices);
-                        let need = heap.count.div_ceil(64);
-                        if dst_slot.seen_bits.len() < need {
-                            dst_slot.seen_bits.resize(need, 0);
-                        }
                         if src_slot.seen_bits.len() == dst_slot.seen_bits.len() {
                             std::mem::swap(&mut dst_slot.seen_bits, &mut src_slot.seen_bits);
                         } else {
@@ -3612,9 +3715,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             }
                             src_slot.seen_bits.fill(0);
                         }
-                    } else {
+                    } else if !src_slot.indices.is_empty() {
                         for i in src_slot.indices.drain(..) {
-                            push_bit_index(i, &mut dst_slot.indices, &mut dst_slot.seen_bits, heap.count);
+                            push_bit_index(i, &mut dst_slot.indices, &mut dst_slot.seen_bits, count);
                         }
                     }
                 } else {
@@ -4193,9 +4296,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.finish_heap_draw_scan(scan);
     }
 
-    /// Scans `lists` into `scan`; ≥128 cmds → 6-way `bake_scan_workers` + shared table dedup.
+    /// Scans `lists` into `scan`; ≥64 cmds → 6-way `bake_scan_workers` + shared table/CBV dedup.
     fn visit_lists_heap_draws(&mut self, lists: &[&NativeList<B>], scan: &mut HeapDrawScan<B>) {
-        const PARALLEL_MIN_CMDS: usize = 128;
+        const PARALLEL_MIN_CMDS: usize = 64;
         const SLOTS: usize = 6;
 
         let total_cmds: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
@@ -4217,9 +4320,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
 
         self.host.begin_mirror_scope();
-        let mut readable = HashMap::default();
+        // Reuse the main scan's readable map (capacity retained across submits).
+        if scan.readable_cache.capacity() < 8 {
+            scan.readable_cache = HashMap::with_capacity_and_hasher(8, Default::default());
+        } else {
+            scan.readable_cache.clear();
+        }
         for &list in lists {
-            warm_native_list_readable(self, list, &mut readable);
+            warm_native_list_readable(self, list, &mut scan.readable_cache);
         }
 
         let resources_lock = std::sync::Mutex::new(());
@@ -4227,7 +4335,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let fast = scan.fast;
         let memory = self.host.memory();
         let mut workers = self.take_bake_scan_workers(fast);
-        let readable_ptr = &readable as *const _;
+        let readable_ptr = &scan.readable_cache as *const _;
         let lock_ptr = &resources_lock as *const std::sync::Mutex<()>;
         let tables_ptr = &shared_tables as *const SharedTableScanDedup;
         for w in workers.iter_mut() {
@@ -6650,6 +6758,57 @@ mod tests {
         assert_eq!(s.claim_span(56, 72, u64::MAX, 0), (1u64 << 16) - 1);
     }
 
+    /// Cross-worker CBV claims: one winner per key, zero false skips on distinct addresses.
+    #[test]
+    fn shared_cbv_scan_dedup_claims_once_across_threads_no_false_skips() {
+        let shared = SharedCbvScanDedup::default();
+        let same = (0x100u64, 0x7100_0000u64, 4096usize);
+        let claimed = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    if shared.claim(Work::Draws, same.0, same.1, same.2) {
+                        claimed.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(claimed.load(Ordering::Relaxed), 1, "same key claimed once");
+        assert!(!shared.claim(Work::Draws, same.0, same.1, same.2));
+
+        // Distinct addresses / lens / work kinds must never false-skip.
+        let distinct = [
+            (0x100u64, 0x7100_1000u64, 4096usize, Work::Draws),
+            (0x100, 0x7100_2000, 4096, Work::Draws),
+            (0x100, 0x7100_0000, 256, Work::Draws),
+            (0x200, 0x7100_0000, 4096, Work::Draws),
+            (0x100, 0x7100_0000, 4096, Work::Dispatches),
+        ];
+        for &(heap, addr, len, work) in &distinct {
+            assert!(
+                shared.claim(work, heap, addr, len),
+                "distinct key must claim: heap={heap:#x} addr={addr:#x} len={len} work={work:?}"
+            );
+        }
+        // Via SharedTableScanDedup (parallel path wiring).
+        let tables = SharedTableScanDedup::default();
+        assert!(claim_shared_cbv(
+            Some(&tables as *const _),
+            Work::Draws,
+            0x300,
+            0x7200_0000,
+            4096
+        ));
+        assert!(!claim_shared_cbv(
+            Some(&tables as *const _),
+            Work::Draws,
+            0x300,
+            0x7200_0000,
+            4096
+        ));
+        assert!(claim_shared_cbv(None, Work::Draws, 0x300, 0x7200_0000, 4096));
+    }
+
     /// Shared cross-worker table claims must match a serial local `claim_span` sequence bit-for-bit.
     #[test]
     fn shared_table_scan_dedup_matches_serial_local_claims() {
@@ -7144,7 +7303,7 @@ mod tests {
         drop((pool_mem, records));
     }
 
-    /// Parallel `visit_lists_heap_draws` (multi-list and single ≥128) must match serial finds.
+    /// Parallel `visit_lists_heap_draws` (multi-list and single ≥64) must match serial finds.
     #[test]
     fn parallel_keep_heap_draw_sources_matches_serial_multi_and_single_large() {
         use crate::native::host::mirror_tests::Recording;
@@ -7208,8 +7367,8 @@ mod tests {
         let assert_parallel_matches = |title: &mut Title<Recording>, lists: &[&NativeList<Recording>]| {
             let total: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
             assert!(
-                total >= 128,
-                "fixture needs ≥128 scan cmds for parallel path, got {total}"
+                total >= 64,
+                "fixture needs ≥64 scan cmds for parallel path, got {total}"
             );
             let mut serial = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
             for &list in lists {
@@ -7232,19 +7391,19 @@ mod tests {
             }
         };
 
-        // Multi-list: 4×36 synced heap draws (≥128 across lists).
+        // Multi-list: 4×18 synced heap draws (≥64 across lists).
         let multi: [NativeList<Recording>; 4] = [
-            make_list(36, 0),
-            make_list(36, 1),
-            make_list(36, 2),
-            make_list(36, 3),
+            make_list(18, 0),
+            make_list(18, 1),
+            make_list(18, 2),
+            make_list(18, 3),
         ];
         let multi_refs: [&NativeList<Recording>; 4] = [&multi[0], &multi[1], &multi[2], &multi[3]];
         assert_parallel_matches(&mut title, &multi_refs);
 
-        // Single large list ≥128 cmds chunked across workers.
-        let large = make_list(160, 5);
-        assert!(native_list_scan_cmd_count(&large) >= 128);
+        // Single medium list ≥64 cmds chunked across workers.
+        let large = make_list(72, 5);
+        assert!(native_list_scan_cmd_count(&large) >= 64);
         assert_parallel_matches(&mut title, &[&large]);
 
         drop((pool_mem, records));

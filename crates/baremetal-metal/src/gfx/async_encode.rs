@@ -7,10 +7,13 @@
 //! hands encoding + `cb.commit()` to a dedicated `QOS_CLASS_USER_INTERACTIVE` worker thread so
 //! Metal encoding overlaps directly with the next submission's CPU `prep`.
 
-use super::parallel_submit::{PendingChunkCommit, WorkerShared, encode_and_commit_chunk};
+use super::parallel_submit::{
+    PendingChunkCommit, WorkerShared, encode_and_commit_chunk, encode_and_commit_chunk_ex,
+};
 use super::*;
 use crate::backend::{BarrierBefore, Dispatch};
 use crate::encode_parallel::{EncodeContext, ReorderCommitQueue, SendObj};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
@@ -21,6 +24,19 @@ static ASYNC_PENDING: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_COMMITTED_SERIAL: AtomicU64 = AtomicU64::new(0);
 static IDLE_SYNC: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
 static WORKER_TX: OnceLock<mpsc::SyncSender<AsyncJob>> = OnceLock::new();
+/// Per-queue fence carry for the single FIFO async encode worker (`BAREMETAL_QUEUE_FENCE_ORDER`).
+/// Maps `queue_id -> (fence_started, last_enc_render)`.
+static WORKER_FENCE_STATE: OnceLock<Mutex<HashMap<usize, (bool, bool)>>> = OnceLock::new();
+/// Last `queue.2` signal seq from a refuse-fill event fallback on a fence-ordered async CB.
+static WORKER_EVENT_SEQ: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+
+fn worker_fence_state() -> &'static Mutex<HashMap<usize, (bool, bool)>> {
+    WORKER_FENCE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn worker_event_seq() -> &'static Mutex<HashMap<usize, u64>> {
+    WORKER_EVENT_SEQ.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -63,6 +79,39 @@ pub fn drain() {
     while *pending > 0 {
         pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Copies FIFO-worker fence carry back onto `queue` after [`drain`] before non-async submits.
+#[inline]
+pub(super) fn sync_queue_fence_state(queue: &Queue) {
+    let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+    if let Some((started, prior_render)) = worker_fence_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&queue_id)
+    {
+        queue.set_fence_started(started);
+        queue.set_last_enc_render(prior_render);
+    }
+    if let Some(seq) = worker_event_seq()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&queue_id)
+        && seq > 0
+    {
+        queue.3.set(seq);
+    }
+}
+
+fn clear_worker_fence_state(queue_id: usize) {
+    worker_fence_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&queue_id);
+    worker_event_seq()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&queue_id);
 }
 
 struct OwnedShared {
@@ -1403,6 +1452,11 @@ struct AsyncJob {
     bundle: OwnedPassBundle,
     chunk_job: ChunkJobSpec,
     end_serial: u64,
+    use_queue_fence: bool,
+    queue_fence: Option<SendObj<dyn MTLFence>>,
+    /// Seed from coordinator `queue.fence_started()` / `last_enc_render()` on first async use.
+    fence_seed: (bool, bool),
+    has_passes: bool,
 }
 
 fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
@@ -1448,6 +1502,10 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         bundle,
         chunk_job,
         end_serial,
+        use_queue_fence,
+        queue_fence,
+        fence_seed,
+        has_passes,
     } = job;
     WORKER_REBUILD.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -1472,17 +1530,133 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         let commit_queue = ReorderCommitQueue::<PendingChunkCommit>::new();
 
         single_ctx.reset_counters();
-        let _ = encode_and_commit_chunk(
-            &shared,
-            single_ctx,
-            queue_id,
-            queue_event,
-            &passes,
-            &plans,
-            &bundle.ambient_passes,
-            chunk_job,
-            &commit_queue,
-        );
+        if use_queue_fence {
+            let qf = match queue_fence {
+                Some(f) => f,
+                None => {
+                    // Fail closed: fence flag set without a fence object.
+                    let _ = encode_and_commit_chunk(
+                        &shared,
+                        single_ctx,
+                        queue_id,
+                        queue_event,
+                        &passes,
+                        &plans,
+                        &bundle.ambient_passes,
+                        chunk_job,
+                        &commit_queue,
+                    );
+                    worker_fence_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(queue_id, (false, false));
+                    drop(plans);
+                    scratch.reclaim_passes(&mut passes);
+                    scratch.reclaim_compute(&mut compute_storage);
+                    return_recycled_bundle(bundle);
+                    single_ctx.retire_rings(end_serial);
+                    {
+                        let flying = flights();
+                        update_min_in_flight(&flying, true);
+                    }
+                    ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+                    return;
+                }
+            };
+            let (started, prior_render) = {
+                let mut map = worker_fence_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *map.entry(queue_id).or_insert(fence_seed)
+            };
+            // Empty signal-only CB: drain prior fence work before final_signals.
+            if !has_passes && started {
+                let cb = &*chunk_job.2.0;
+                if let Some(blit) = cb.blitCommandEncoder() {
+                    blit.waitForFence(&qf.0);
+                    blit.endEncoding();
+                }
+            }
+            // Race-free vs a prior refuse-fill event fallback on this queue (FIFO worker).
+            let (
+                chunk_idx,
+                serial,
+                cb_obj,
+                range,
+                wait_seq,
+                signal_seq,
+                waits,
+                signals,
+                signal_count,
+                pre_fence,
+            ) = chunk_job;
+            let pending_event = worker_event_seq()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&queue_id)
+                .unwrap_or(0);
+            let wait_seq = wait_seq.max(pending_event);
+            let (refused, _err, ended_started, ended_render_only, used_event) =
+                encode_and_commit_chunk_ex(
+                    &shared,
+                    single_ctx,
+                    queue_id,
+                    queue_event,
+                    &passes,
+                    &plans,
+                    &bundle.ambient_passes,
+                    (
+                        chunk_idx,
+                        serial,
+                        cb_obj,
+                        range,
+                        wait_seq,
+                        signal_seq,
+                        waits,
+                        signals,
+                        signal_count,
+                        pre_fence,
+                        Some((qf, started, prior_render)),
+                        true,
+                    ),
+                    &commit_queue,
+                );
+            let _ = refused;
+            if used_event {
+                worker_fence_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(queue_id, (false, false));
+                if signal_seq > 0 {
+                    worker_event_seq()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(queue_id, signal_seq);
+                }
+            } else if has_passes {
+                worker_fence_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(queue_id, (ended_started, ended_render_only));
+            } else {
+                worker_fence_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(queue_id, (started, prior_render));
+            }
+        } else {
+            let _ = encode_and_commit_chunk(
+                &shared,
+                single_ctx,
+                queue_id,
+                queue_event,
+                &passes,
+                &plans,
+                &bundle.ambient_passes,
+                chunk_job,
+                &commit_queue,
+            );
+        }
         drop(plans);
         scratch.reclaim_passes(&mut passes);
         scratch.reclaim_compute(&mut compute_storage);
@@ -1604,6 +1778,46 @@ impl Metal {
             }
         }
 
+        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let fence_on_barrier = fence_on_barrier();
+        let set_on_queue = queue.1.get();
+
+        // Persistent queue fence (`BAREMETAL_QUEUE_FENCE_ORDER`) on the FIFO async worker.
+        let mut use_queue_fence = false;
+        let mut queue_fence: Option<SendObj<dyn MTLFence>> = None;
+        let mut leave_queue_fence: Option<SendObj<dyn MTLFence>> = None;
+        let want_fence_order = self.queue_fence_order
+            && set_on_queue
+            && !fence_on_barrier
+            && guest.is_empty();
+        if want_fence_order {
+            if let Some(qf) = queue.queue_fence(&self.dev) {
+                use_queue_fence = true;
+                queue_fence = Some(SendObj(qf));
+            } else {
+                // Fail closed: no persistent fence — leave via event path.
+                drain();
+                sync_queue_fence_state(queue);
+                if queue.fence_started() {
+                    leave_queue_fence = queue.queue_fence(&self.dev).map(SendObj);
+                    queue.set_fence_started(false);
+                    queue.clear_last_enc_render();
+                    clear_worker_fence_state(queue_id);
+                }
+            }
+        } else if self.queue_fence_order {
+            // Race-free leave: drain in-flight fence-ordered jobs, sync carry, wait once via pre_fence.
+            drain();
+            sync_queue_fence_state(queue);
+            if queue.fence_started() {
+                leave_queue_fence = queue.queue_fence(&self.dev).map(SendObj);
+                queue.set_fence_started(false);
+                queue.clear_last_enc_render();
+                clear_worker_fence_state(queue_id);
+            }
+        }
+        let fence_seed = (queue.fence_started(), queue.last_enc_render());
+
         // 3. Coordinator: allocate 1 CB, attach residency sets + HW-RT wait, encode guest, enqueue.
         let cb = self
             .new_command_buffer(queue)
@@ -1616,9 +1830,7 @@ impl Metal {
             }
         }
         let base_seq = queue.3.get();
-        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
-        let fence_on_barrier = fence_on_barrier();
-        let set_on_queue = queue.1.get();
+
         if let Some((_, ring_idx, ref header_vas)) = rt_bind {
             let mut patched_heaps: Vec<*const Heap> = Vec::new();
             for pass in work.passes {
@@ -1655,12 +1867,18 @@ impl Metal {
             if base_seq > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
             }
-            let guest_order =
-                set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
+            let leave_pre = leave_queue_fence.take().map(|f| f.0);
+            let guest_order = set_on_queue.then(|| {
+                Order::new(&self.dev, false)
+                    .with_fence_pool(&queue.4)
+                    .with_pre_fence(leave_pre)
+            });
             self.encode_guest(&cb, guest_order.as_ref(), guest)
                 .map_err(SubmitFailure::uncommitted)?;
             pre_fence = guest_order.and_then(Order::take_guest_fence).map(SendObj);
             waits_encoded = true;
+        } else if let Some(f) = leave_queue_fence.take() {
+            pre_fence = Some(f);
         }
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
@@ -1674,7 +1892,22 @@ impl Metal {
             }
         }
         cb.enqueue();
-        queue.3.set(base_seq + 1);
+
+        // Fence-ordered: drain a prior shared-event once, then clear `.3` (no per-CB signal).
+        let (wait_seq, signal_seq) = if use_queue_fence {
+            let wait = if base_seq > 0 {
+                queue.3.set(0);
+                base_seq
+            } else {
+                0
+            };
+            // signal_seq=1 only matters on refuse-fill event fallback inside encode_and_commit_chunk_ex.
+            (wait, 1u64)
+        } else {
+            queue.3.set(base_seq + 1);
+            let wait = if waits_encoded { 0 } else { base_seq };
+            (wait, base_seq + 1)
+        };
 
         // 4. Capture flat-slab owned passes + plans (or empty bundle for 0-pass fence signal CBs).
         let mut bundle = if has_passes {
@@ -1709,14 +1942,13 @@ impl Metal {
         let wrap = |v: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
             v.into_iter().map(|(e, val)| (SendObj(e), val)).collect::<Vec<_>>()
         };
-        let wait_seq = if waits_encoded { 0 } else { base_seq };
         let chunk_job: ChunkJobSpec = (
             0,
             base_serial,
             SendObj(cb),
             0..work.passes.len(),
             wait_seq,
-            base_seq + 1,
+            signal_seq,
             wrap(initial_waits),
             wrap(final_signals),
             work.signals.len(),
@@ -1737,6 +1969,10 @@ impl Metal {
             bundle,
             chunk_job,
             end_serial,
+            use_queue_fence,
+            queue_fence,
+            fence_seed,
+            has_passes,
         });
         if send_res.is_err() {
             let (lock, cv) = idle_sync();
@@ -1920,5 +2156,105 @@ mod tests {
         assert!(m.wait(&f, 2, 5_000), "async encode fence signaled");
         m.read_texture(&tex, 0, 0, &mut out, 16, 0);
         assert_eq!(&out[..4], &[0, 255, 0, 255], "async clear produced green pixels");
+    }
+
+    /// Queue-fence order + encode worker: 4 CBs stay ordered without raising `queue.2`.
+    #[test]
+    fn async_encode_queue_fence_order_preserves_order() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 4096;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        if !q.is_ordered() {
+            return;
+        }
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 3, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        let d1 = [step(0, 1, 2, 1)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d1)], signals: &[] },
+        )
+        .unwrap();
+        let d2 = [step(1, 2, 3, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d2)], signals: &[] },
+        )
+        .unwrap();
+        let d3 = [step(2, 1, 1, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d3)], signals: &[] },
+        )
+        .unwrap();
+        let d4 = [step(1, 2, 1, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d4)], signals: &[(&done, 1)] },
+        )
+        .unwrap();
+        assert!(m.wait(&done, 1, 5000));
+        drain();
+        sync_queue_fence_state(&q);
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
+
+        assert_eq!(
+            q.order_state().1,
+            0,
+            "fence-ordered async CBs must not raise the queue shared event"
+        );
+        for j in 0..N {
+            let a = j as u32;
+            let expect = 3 * (2 * a + 1);
+            assert_eq!(get(2, j), expect, "c[{j}]");
+            assert_eq!(get(1, j), expect, "b[{j}]");
+        }
     }
 }

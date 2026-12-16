@@ -6,7 +6,7 @@ type Classified = (usize, [u8; 12], Quick);
 pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
 type TableWords = ([u32; 8], u32);
 
-#[inline]
+#[inline(always)]
 #[allow(dead_code)] // remirror-fast foreign helper; call sites inline today
 pub(super) fn reusable_foreign<B: GraphicsBackend>(
     heap: &NativeHeap<B>,
@@ -15,7 +15,7 @@ pub(super) fn reusable_foreign<B: GraphicsBackend>(
 ) -> bool {
     // A pending non-view records a prior clear. With no stamp or auxiliary views, only
     // the pending bytes would change, and those bytes cannot match a future view record.
-    previous[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+    super::record_tag(previous) != baremetal_backend::guest_descriptor::VIEW_TAG
         && heap.slot_has_views.borrow().get(index >> 6)
             .is_none_or(|word| word & (1u64 << (index & 63)) == 0)
 }
@@ -400,7 +400,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool_chunks = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
-        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
         #[cfg(target_os = "macos")]
@@ -581,7 +581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
-                    if record[..4] != view_tag
+                    if super::record_tag(&record) != view_tag
                         || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
                     // No Metal clear_entry here (matches mirror_quick_with); skip table stores when already_zeroed.
@@ -596,7 +596,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         None
                     };
                     let previous = mirrored.remove(&index);
-                    let prev_pending = if record == [0; 12]
+                    let prev_pending = if super::record_is_zero(&record)
                         || super::is_freelist_slot(&record, heap.count)
                     {
                         let old = pending.remove(&index);
@@ -616,10 +616,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // tables (and Metal arg words) are already zero — skip redundant stores.
                     let already_zeroed = previous.is_none()
                         && zero_nothing
-                        && (prev_pending.is_some_and(|(old_record, ..)| old_record[..4] != view_tag)
-                            || cleared_zero
-                                .get(index >> 6)
-                                .is_some_and(|word| word & (1u64 << (index & 63)) != 0));
+                        && (prev_pending.is_some_and(|(old_record, ..)| {
+                            super::record_tag(&old_record) != view_tag
+                        }) || cleared_zero
+                            .get(index >> 6)
+                            .is_some_and(|word| word & (1u64 << (index & 63)) != 0));
                     if already_zeroed {
                         // Aux may have been dropped above; keep the cleared_zero bit set.
                         set_slot_view_bit(&mut cleared_zero, index);
