@@ -2168,15 +2168,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if per_seg_waits.is_empty() {
                 return execute_piece(queue, Vec::new(), cur_waits, attached_tokens);
             }
-            // Split at later segs with real GPU waits or HW-RT batches; prune completed/dominated waits first.
+            // Split the piece at any later segment that carries lowered GPU waits or per-list
+            // ordered HW-RT build batches so earlier dispatches (skinning / instance updates)
+            // land before BLAS/TLAS builds and later RTGI dispatches see the fresh structures.
             let mut cur_lists: Vec<Rc<NativeList<B>>> = Vec::new();
-            for (seg, mut seg_waits) in per_seg_waits {
-                normalize_gpu_waits(&host.backend, &mut seg_waits);
-                seg_waits.retain(|(wf, wv)| {
-                    !cur_waits
-                        .iter()
-                        .any(|(cf, cv)| Rc::ptr_eq(cf, wf) && *cv >= *wv)
-                });
+            for (seg, seg_waits) in per_seg_waits {
                 if !cur_lists.is_empty()
                     && (!seg_waits.is_empty() || !seg.hw_rt_before.is_empty())
                 {
@@ -3479,79 +3475,6 @@ mod gpu_wait_lowering_tests {
         assert_eq!(subs.len(), 2, "seg_pre and seg_post must split so seg_pre never waits on seg_post");
         assert_eq!(subs[0].waits, vec![]);
         assert_eq!(subs[1].waits, vec![(vf_id, vf_seq2)]);
-    }
-
-    /// Segment-two seg_waits that are already completed (or dominated by cur_waits) must not
-    /// split two segments into two executes; an unsatisfied wait on segment two still must.
-    #[test]
-    fn completed_seg_waits_do_not_split_while_unsatisfied_still_split() {
-        let va: usize = 0x5900_0000;
-        let (_backing, memory) = test_pool(310, va);
-        let mut t = Title::new(EventWaitBackend::new(true), memory);
-        t.set_texture_back(false);
-        let q1 = *t.queue(1).unwrap();
-        t.host.backend.set_in_flight(q1, 1);
-
-        // Unsatisfied: [seg_pre, seg_post(wait)] → two executes.
-        let flag_u = (va + 64) as u64;
-        let mut prod_u = NativeList::default();
-        prod_u.write_value(flag_u, 1, 4);
-        t.submit_synced(1, vec![(prod_u, vec![])]);
-        let prod_u_subs = t.host.backend.take_submits();
-        assert_eq!(prod_u_subs.len(), 1);
-        let (vf_u, seq_u) = prod_u_subs[0].signals[0];
-        let wait_u = Wait {
-            address: flag_u,
-            bytes: 4,
-            comparison: 3,
-            reference: 1,
-            mask: u32::MAX as u64,
-        };
-        t.submit_synced(
-            2,
-            vec![
-                (fill_list((va + 128) as u64, 0x10), vec![]),
-                (fill_list((va + 192) as u64, 0x20), vec![wait_u]),
-            ],
-        );
-        assert!(!t.held.holds_work(2));
-        let subs_u = t.host.backend.take_submits();
-        assert_eq!(subs_u.len(), 2, "unsatisfied seg_waits on segment two must split");
-        assert_eq!(subs_u[0].waits, vec![]);
-        assert_eq!(subs_u[1].waits, vec![(vf_u, seq_u)]);
-
-        // Already-completed for this piece: both segments lower the same GPU wait; after seg1
-        // extends cur_waits, seg2's entry is dominated (and normalize drops completed duplicates),
-        // so the piece stays one execute instead of splitting.
-        let flag_c = (va + 256) as u64;
-        let mut prod_c = NativeList::default();
-        prod_c.write_value(flag_c, 3, 4);
-        t.submit_synced(1, vec![(prod_c, vec![])]);
-        let prod_c_subs = t.host.backend.take_submits();
-        assert_eq!(prod_c_subs.len(), 1);
-        let (vf_c, seq_c) = prod_c_subs[0].signals[0];
-        let wait_c = Wait {
-            address: flag_c,
-            bytes: 4,
-            comparison: 3,
-            reference: 3,
-            mask: u32::MAX as u64,
-        };
-        t.submit_synced(
-            2,
-            vec![
-                (fill_list((va + 320) as u64, 0x30), vec![wait_c]),
-                (fill_list((va + 384) as u64, 0x40), vec![wait_c]),
-            ],
-        );
-        assert!(!t.held.holds_work(2));
-        let subs_c = t.host.backend.take_submits();
-        assert_eq!(
-            subs_c.len(),
-            1,
-            "already-completed/dominated seg_waits on segment two must not split"
-        );
-        assert_eq!(subs_c[0].waits, vec![(vf_c, seq_c)]);
     }
 
     #[test]

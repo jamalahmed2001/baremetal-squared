@@ -22,6 +22,10 @@ pub(super) struct BatchGuestScratch {
     span_pools: Vec<Vec<Range<usize>>>,
     /// Per-heap `promote_slots` buffers returned after each heap finishes.
     slot_pools: Vec<Vec<usize>>,
+    /// Recycled [`CleanHeap`] shells so `clean_heaps` push does not allocate every submit.
+    clean_heap_pool: Vec<CleanHeap>,
+    /// Prior `heaps` len hint so the guest heap list reserves instead of growing from empty.
+    heaps_cap: usize,
 }
 
 fn return_heap_pools(
@@ -342,7 +346,7 @@ impl Check {
         (self.compared, self.differences)
     }
 
-    pub(super) fn report(self, submission: u64) {
+    pub(super) fn report(&self, submission: u64) {
         if self.dependencies.is_some() {
             tracing::info!(
                 submission,
@@ -353,6 +357,34 @@ impl Check {
                 "descriptor batch check"
             );
         }
+    }
+
+    /// Clears maps/counters while retaining HashMap and `clean_heaps` Vec capacity.
+    pub(super) fn recycle_clear(&mut self) {
+        self.dependencies = None;
+        self.covered.clear();
+        self.ordered.clear();
+        self.writes.clear();
+        self.compared = 0;
+        self.differences = 0;
+        self.invalidated = 0;
+        self.ordered_slots = 0;
+        self.clear_clean_mru();
+        self.mru_inv = 0;
+        self.batch_deps = None;
+        self.batch_inv = 0;
+        self.clean_heaps.clear();
+    }
+
+    /// Drain `clean_heaps` into `pool` (cleared shells) then [`recycle_clear`].
+    fn recycle_into(&mut self, pool: &mut Vec<CleanHeap>) {
+        for mut ch in self.clean_heaps.drain(..) {
+            ch.merged.clear();
+            ch.blocked.clear();
+            ch.ordered.clear();
+            pool.push(ch);
+        }
+        self.recycle_clear();
     }
 }
 
@@ -374,21 +406,26 @@ thread_local! {
     static TEST_BUMP_RESOURCES_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Sort by start so each slot in a heap is visited once, including adjacent spans.
-fn union(spans: &mut Vec<Range<usize>>) -> Vec<Range<usize>> {
-    spans.sort_unstable_by_key(|s| (s.start, s.end));
-    spans.dedup();
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for span in spans {
-        if let Some(last) = merged.last_mut()
-            && span.start <= last.end
-        {
-            last.end = last.end.max(span.end);
-        } else {
-            merged.push(span.clone());
+/// Merge adjacent spans into `merged` (reused); skip sort when fewer than two spans.
+fn union_into(spans: &mut Vec<Range<usize>>, merged: &mut Vec<Range<usize>>) {
+    merged.clear();
+    match spans.len() {
+        0 => {}
+        1 => merged.push(spans[0].clone()),
+        _ => {
+            spans.sort_unstable_by_key(|s| (s.start, s.end));
+            spans.dedup();
+            for span in spans.iter() {
+                if let Some(last) = merged.last_mut()
+                    && span.start <= last.end
+                {
+                    last.end = last.end.max(span.end);
+                } else {
+                    merged.push(span.clone());
+                }
+            }
         }
     }
-    merged
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
@@ -401,7 +438,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
-        let mut check = Check::default();
+        let mut check = self.batch_check_scratch.take();
+        {
+            let mut guest = self.batch_guest_scratch.borrow_mut();
+            check.recycle_into(&mut guest.clean_heap_pool);
+        }
         if self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
@@ -424,6 +465,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let checking = self.descriptor_batch == Mode::Check;
         check.dependencies = checking.then_some(dependencies);
         let mut heaps: Vec<(*const (), &NativeHeap<B>, Vec<Range<usize>>)> = Vec::new();
+        let mut merged = Vec::new();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -470,7 +512,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
             let mut quick = self.quick.take();
-            for span in union(&mut spans) {
+            union_into(&mut spans, &mut merged);
+            for span in merged.iter().cloned() {
                 let first = ordered.len();
                 heap.typed_pending.borrow().batch_ordered_into(span.clone(), &mut ordered);
                 let typed = &ordered[first..];
@@ -569,7 +612,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             promote_slots: Vec<usize>,
         }
         let mut scratch = self.batch_guest_scratch.take();
-        let mut heaps: Vec<HeapBatch<'_, B>> = Vec::with_capacity(4);
+        let mut heaps: Vec<HeapBatch<'_, B>> = Vec::with_capacity(scratch.heaps_cap.max(4));
         let mut last_heap_ptr: *const () = std::ptr::null();
         let mut last_quick_ok = false;
         let mut last_hb: Option<usize> = None;
@@ -708,6 +751,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let record_clean = check.dependencies.is_none()
             && !super::super::descriptor_trace::on()
             && super::heap_set_trace().is_none();
+        let heaps_seen = heaps.len();
         for mut hb in heaps {
             let (identity, heap) = (hb.identity, hb.heap);
             if !self.records_readable(heap) || !self.guest_heap(heap) {
@@ -728,16 +772,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             scratch.blocked.clear();
             scratch.ordered.clear();
             scratch.runnable.clear();
-            scratch.merged.clear();
             scratch.drain.clear();
             let mut quick = self.quick.take();
             let mut cached_hits = self.quick_cached.take();
-            scratch.merged.extend(
-                union(&mut hb.spans).into_iter().filter_map(|s| {
-                    let e = s.end.min(heap.count);
-                    (s.start < e).then_some(s.start..e)
-                }),
-            );
+            union_into(&mut hb.spans, &mut scratch.merged);
+            scratch.merged.retain_mut(|s| {
+                s.end = s.end.min(heap.count);
+                s.start < s.end
+            });
             let mut total_scanned = 0u64;
             for span in scratch.merged.iter() {
                 heap.typed_pending
@@ -876,12 +918,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             scratch.blocked.sort_unstable_by_key(|r| r.start);
             scratch.blocked.dedup();
             if record_clean {
-                check.clean_heaps.push(CleanHeap {
-                    identity,
-                    merged: scratch.merged.clone(),
-                    blocked: scratch.blocked.clone(),
-                    ordered: scratch.ordered.clone(),
+                let mut ch = scratch.clean_heap_pool.pop().unwrap_or(CleanHeap {
+                    identity: std::ptr::null(),
+                    merged: Vec::new(),
+                    blocked: Vec::new(),
+                    ordered: Vec::new(),
                 });
+                ch.identity = identity;
+                // Reuse pooled Vec capacity; scratch still needed for mark_partial below.
+                ch.merged.clear();
+                ch.merged.extend_from_slice(&scratch.merged);
+                ch.blocked.clear();
+                ch.blocked.extend_from_slice(&scratch.blocked);
+                ch.ordered.clear();
+                ch.ordered.extend_from_slice(&scratch.ordered);
+                check.clean_heaps.push(ch);
             }
             // Merge blocked (ordered-only) slots into `scratch.ordered` so spans containing a few
             // `Quick::General`/stalled slots still use `mark_partial` instead of re-scanning every
@@ -940,6 +991,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         views.clear();
         self.quick_views.replace(views);
+        scratch.heaps_cap = scratch.heaps_cap.max(heaps_seen);
         self.batch_guest_scratch.replace(scratch);
     }
 
@@ -2373,6 +2425,9 @@ mod tests {
         );
 
         // Scratch capacity is retained across consecutive submissions.
+        let recycle = |host: &NativeHost<Recording>, check: Check| {
+            host.batch_check_scratch.replace(check);
+        };
         let caps_after_first = {
             let s = host.batch_guest_scratch.borrow();
             assert!(
@@ -2390,7 +2445,18 @@ mod tests {
         reset(&host, &heap);
         {
             let _scope = host.clean_tables.begin(true);
-            let _ = host.batch_tables(&[&list_all]);
+            // Recycle Check so the next submit can return clean_heaps to the pool (as execute does).
+            recycle(&host, host.batch_tables(&[&list_all]));
+        }
+        assert!(
+            !host.batch_check_scratch.borrow().clean_heaps.is_empty(),
+            "recycled Check must keep clean_heaps until the next batch_tables"
+        );
+        reset(&host, &heap);
+        {
+            let _scope = host.clean_tables.begin(true);
+            // Start of batch_tables drains prior clean_heaps into the pool, then pops them back.
+            recycle(&host, host.batch_tables(&[&list_all]));
         }
         let caps_after_second = {
             let s = host.batch_guest_scratch.borrow();
@@ -2400,6 +2466,7 @@ mod tests {
                 s.runnable.capacity(),
                 s.span_pools.iter().map(Vec::capacity).sum::<usize>(),
                 s.slot_pools.iter().map(Vec::capacity).sum::<usize>(),
+                s.heaps_cap,
             )
         };
         assert!(
@@ -2410,7 +2477,41 @@ mod tests {
                 && caps_after_second.4 >= caps_after_first.4,
             "scratch capacities must not shrink across submissions: {caps_after_first:?} → {caps_after_second:?}"
         );
+        assert!(
+            caps_after_second.5 >= 1,
+            "heaps_cap must remember prior heap count, got {}",
+            caps_after_second.5
+        );
+        // Drain recycled Check into the pool explicitly and confirm shells are reusable.
+        {
+            let mut check = host.batch_check_scratch.take();
+            let mut guest = host.batch_guest_scratch.borrow_mut();
+            let before = guest.clean_heap_pool.len();
+            check.recycle_into(&mut guest.clean_heap_pool);
+            assert!(
+                guest.clean_heap_pool.len() > before,
+                "recycle_into must return CleanHeap shells to the pool"
+            );
+            host.batch_check_scratch.replace(check);
+        }
         let _ = slots;
+    }
+
+    #[test]
+    fn union_into_skips_sort_for_few_spans_and_reuses_merged() {
+        let mut spans = vec![3..5];
+        let mut merged = Vec::with_capacity(4);
+        union_into(&mut spans, &mut merged);
+        assert_eq!(merged, vec![3..5]);
+        let cap = merged.capacity();
+        spans = vec![0..2, 2..4, 10..12];
+        union_into(&mut spans, &mut merged);
+        assert_eq!(merged, vec![0..4, 10..12]);
+        assert!(merged.capacity() >= cap, "merged capacity must be reused");
+        spans.clear();
+        union_into(&mut spans, &mut merged);
+        assert!(merged.is_empty());
+        assert!(merged.capacity() >= cap);
     }
 
     #[test]

@@ -1765,10 +1765,6 @@ impl Metal {
                 .passes
                 .iter()
                 .all(|p| matches!(p, Pass::Compute(_) | Pass::Render(_) | Pass::Blit(_) | Pass::Ambient(_)))
-            || work.passes.iter().any(|p| match p {
-                Pass::Render(rp) => rp.draws.iter().any(|x| x.pipeline.uses_hw_rt),
-                _ => false,
-            })
         {
             return None;
         }
@@ -1792,7 +1788,11 @@ impl Metal {
             Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
             _ => false,
         });
-        let rt_bind = if has_hw_rt_compute {
+        let has_hw_rt_render = work.passes.iter().any(|p| match p {
+            Pass::Render(rp) => rp.draws.iter().any(|x| x.pipeline.uses_hw_rt),
+            _ => false,
+        });
+        let rt_bind = if has_hw_rt_compute || has_hw_rt_render {
             Some(self.hw_rt_vrt1_bind_headers_only()?)
         } else {
             None
@@ -1904,18 +1904,34 @@ impl Metal {
         if let Some((_, ring_idx, ref header_vas)) = rt_bind {
             let mut patched_heaps: Vec<*const Heap> = Vec::new();
             for pass in work.passes {
-                if let Pass::Compute(dispatches) = pass {
-                    for d in *dispatches {
-                        if d.pipeline.3
-                            && let Some(h) = d.heaps.resource
-                        {
-                            let key = h as *const Heap;
-                            if !patched_heaps.contains(&key) {
-                                patched_heaps.push(key);
-                                self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        for d in *dispatches {
+                            if d.pipeline.3
+                                && let Some(h) = d.heaps.resource
+                            {
+                                let key = h as *const Heap;
+                                if !patched_heaps.contains(&key) {
+                                    patched_heaps.push(key);
+                                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                                }
                             }
                         }
                     }
+                    Pass::Render(rp) => {
+                        for d in &rp.draws {
+                            if d.pipeline.uses_hw_rt
+                                && let Some(h) = d.heaps.resource
+                            {
+                                let key = h as *const Heap;
+                                if !patched_heaps.contains(&key) {
+                                    patched_heaps.push(key);
+                                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

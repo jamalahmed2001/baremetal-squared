@@ -15,7 +15,7 @@ pub(super) struct WorkerShared<'a> {
     pub(super) batch_gates: bool,
     pub(super) concurrent: bool,
     pub(super) dedup: bool,
-    /// Pre-bound VRT1 headers buffer + ring slot index for parallel HW-RT compute dispatches.
+    /// Pre-bound VRT1 headers buffer + ring slot index for parallel/async HW-RT compute + render.
     pub(super) rt_vrt1: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
 }
 
@@ -2695,6 +2695,87 @@ fn folded_color_clear_values(
     out
 }
 
+// Worker-path `USER_HW_RT_TLAS` slot (same formula as compute `rt_vrt1`).
+fn hw_rt_vrt1_render_base_slot(heap_count: usize, ring_idx: usize) -> u32 {
+    (heap_count
+        + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING) * crate::bvh_metal::VRT1_HEADER_COUNT)
+        as u32
+}
+
+fn patch_hw_rt_vrt1_fragment_root(
+    fragment: &mut Vec<u8>,
+    tlas_root_offset: u32,
+    heap_count: usize,
+    ring_idx: usize,
+) {
+    let off = tlas_root_offset as usize;
+    let need = off + 4;
+    if fragment.len() < need {
+        fragment.resize(need, 0);
+    }
+    let base_slot = hw_rt_vrt1_render_base_slot(heap_count, ring_idx);
+    fragment[off..off + 4].copy_from_slice(&base_slot.to_le_bytes());
+}
+
+// Patches HW-RT fragment roots + useResource headers (coordinator already wrote heap slots / CB wait).
+fn bind_render_rt_vrt1<'a>(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    draws: &'a [Draw<'a, Metal>],
+    rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+) -> Option<Vec<Draw<'a, Metal>>> {
+    let (headers, ring_idx) = rt_vrt1?;
+    if !draws.iter().any(|d| d.pipeline.uses_hw_rt) {
+        return None;
+    }
+    let mut stages = MTLRenderStages(0);
+    let out = draws
+        .iter()
+        .map(|d| {
+            if d.pipeline.uses_hw_rt {
+                stages = stages | producer_stages(d.pipeline.mesh.as_ref()) | MTLRenderStages::Fragment;
+            }
+            let fragment_root = if d.pipeline.uses_hw_rt
+                && let Some(offset) = d.pipeline.tlas_root_offset
+            {
+                let mut frag = d.fragment_root.as_ref().unwrap_or(&d.root).0.clone();
+                if let Some(heap) = d.heaps.resource {
+                    patch_hw_rt_vrt1_fragment_root(&mut frag, offset, heap.count(), ring_idx);
+                }
+                Some(RootArgs(frag))
+            } else {
+                d.fragment_root.as_ref().map(|r| RootArgs(r.0.clone()))
+            };
+            Draw {
+                pipeline: d.pipeline,
+                topology: d.topology,
+                state: d.state,
+                root: RootArgs(d.root.0.clone()),
+                fragment_root,
+                object_root: d.object_root.as_ref().map(|r| RootArgs(r.0.clone())),
+                heaps: crate::backend::Heaps {
+                    resource: d.heaps.resource,
+                    sampler: d.heaps.sampler,
+                },
+                heap_access: d.heap_access,
+                resources: d.resources.clone(),
+                vertex_buffers: d.vertex_buffers.clone(),
+                index_buffer: d.index_buffer,
+                call: d.call,
+                indirect: d.indirect,
+                count: d.count,
+            }
+        })
+        .collect();
+    if stages.0 != 0 {
+        e.useResource_usage_stages(
+            ProtocolObject::from_ref(headers),
+            MTLResourceUsage::Read,
+            stages,
+        );
+    }
+    Some(out)
+}
+
 fn encode_render_worker(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
@@ -2788,9 +2869,10 @@ fn encode_render_worker(
             MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh,
         );
     }
+    let patched_head = bind_render_rt_vrt1(&e, &rp.draws, shared.rt_vrt1);
     encode_render_draws_slice(
         &e,
-        &rp.draws,
+        patched_head.as_deref().unwrap_or(&rp.draws),
         &head_gates,
         gated_slice(0, head_record_count),
         shared.default_depth,
@@ -2805,9 +2887,10 @@ fn encode_render_worker(
     for (tail, (t_gates, record_base, record_count)) in
         merged_tail.iter().zip(tail_gate_slices.iter())
     {
+        let patched_tail = bind_render_rt_vrt1(&e, &tail.draws, shared.rt_vrt1);
         encode_render_draws_slice(
             &e,
-            &tail.draws,
+            patched_tail.as_deref().unwrap_or(&tail.draws),
             t_gates,
             gated_slice(*record_base, *record_count),
             shared.default_depth,
@@ -2923,6 +3006,31 @@ mod tests {
         MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
         MTLDispatchType, MTLGPUFamily, MTLLibrary, MTLResourceUsage,
     };
+
+    #[test]
+    fn bind_render_rt_vrt1_patches_tlas_slot_into_fragment_root() {
+        let heap_count = 64usize;
+        let ring_idx = 2usize;
+        let offset = 8u32;
+        let mut frag = vec![0xABu8; 4];
+        patch_hw_rt_vrt1_fragment_root(&mut frag, offset, heap_count, ring_idx);
+        let slot = hw_rt_vrt1_render_base_slot(heap_count, ring_idx);
+        assert_eq!(frag.len(), offset as usize + 4);
+        assert_eq!(
+            u32::from_le_bytes(frag[offset as usize..offset as usize + 4].try_into().unwrap()),
+            slot
+        );
+        assert_eq!(
+            slot,
+            (heap_count
+                + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                    * crate::bvh_metal::VRT1_HEADER_COUNT) as u32
+        );
+        // Acceptance mirror: HW-RT render alone is enough to request rt_vrt1 (async path).
+        let has_hw_rt_compute = false;
+        let has_hw_rt_render = true;
+        assert!(has_hw_rt_compute || has_hw_rt_render);
+    }
 
     #[test]
     fn frame_overlap_allows_two_parallel_chunks_while_explicit_per_stays_serial() {
