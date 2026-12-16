@@ -47,6 +47,126 @@ fn image_only_narrow_enabled() -> bool {
 }
 
 #[inline]
+fn trace_compute_barrier_why() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_COMPUTE_BARRIER_WHY").as_deref() == Ok("1"))
+}
+
+struct BarrierWhyCounters {
+    total: std::sync::atomic::AtomicU64,
+    owed_tex: std::sync::atomic::AtomicU64,
+    wave_tex_reads_typed: std::sync::atomic::AtomicU64,
+    wave_tex_writes_tex: std::sync::atomic::AtomicU64,
+    wave_tex_root_unsafe: std::sync::atomic::AtomicU64,
+    wave_tex_prev_unbounded: std::sync::atomic::AtomicU64,
+    wave_tex_typed_conflict: std::sync::atomic::AtomicU64,
+    narrowed_no_wave_tex: std::sync::atomic::AtomicU64,
+    narrowed_raw_waw: std::sync::atomic::AtomicU64,
+}
+
+static BARRIER_WHY: BarrierWhyCounters = BarrierWhyCounters {
+    total: std::sync::atomic::AtomicU64::new(0),
+    owed_tex: std::sync::atomic::AtomicU64::new(0),
+    wave_tex_reads_typed: std::sync::atomic::AtomicU64::new(0),
+    wave_tex_writes_tex: std::sync::atomic::AtomicU64::new(0),
+    wave_tex_root_unsafe: std::sync::atomic::AtomicU64::new(0),
+    wave_tex_prev_unbounded: std::sync::atomic::AtomicU64::new(0),
+    wave_tex_typed_conflict: std::sync::atomic::AtomicU64::new(0),
+    narrowed_no_wave_tex: std::sync::atomic::AtomicU64::new(0),
+    narrowed_raw_waw: std::sync::atomic::AtomicU64::new(0),
+};
+
+fn record_barrier_why_blocked(
+    owed_tex_write: bool,
+    prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if owed_tex_write {
+        BARRIER_WHY.owed_tex.fetch_add(1, Relaxed);
+        return;
+    }
+    if next_wave
+        .iter()
+        .any(|(d, _)| d.heap_access.reads_typed_buffers)
+    {
+        BARRIER_WHY.wave_tex_reads_typed.fetch_add(1, Relaxed);
+        return;
+    }
+    if next_wave
+        .iter()
+        .any(|(d, _)| d.heap_access.writes_textures || d.heap_access.all_writes)
+    {
+        BARRIER_WHY.wave_tex_writes_tex.fetch_add(1, Relaxed);
+        return;
+    }
+    let image_only_all = next_wave
+        .iter()
+        .all(|&(d, _)| dispatch_is_image_only_narrow(d));
+    if image_only_all && next_wave.iter().any(|&(d, _)| !image_only_root_views_safe(d)) {
+        BARRIER_WHY.wave_tex_root_unsafe.fetch_add(1, Relaxed);
+        return;
+    }
+    let mut prev_writes = IntervalSet::default();
+    for &(d, _) in prev_wave {
+        if !collect_write_intervals(d, &mut prev_writes) {
+            BARRIER_WHY.wave_tex_prev_unbounded.fetch_add(1, Relaxed);
+            return;
+        }
+    }
+    let mut typed_reads = IntervalSet::default();
+    for &(d, _) in next_wave {
+        if !collect_typed_read_intervals(d, &mut typed_reads) {
+            if image_only_all {
+                BARRIER_WHY.wave_tex_root_unsafe.fetch_add(1, Relaxed);
+            } else {
+                BARRIER_WHY.wave_tex_typed_conflict.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+    }
+    prev_writes.normalize();
+    typed_reads.normalize();
+    if prev_writes.conflicts_with(&typed_reads) {
+        BARRIER_WHY.wave_tex_typed_conflict.fetch_add(1, Relaxed);
+    }
+}
+
+fn record_barrier_why_and_maybe_log(
+    narrow: bool,
+    narrowed_via_raw_waw: bool,
+    owed_tex_write: bool,
+    prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = BARRIER_WHY.total.fetch_add(1, Relaxed) + 1;
+    if narrow {
+        if narrowed_via_raw_waw {
+            BARRIER_WHY.narrowed_raw_waw.fetch_add(1, Relaxed);
+        } else {
+            BARRIER_WHY.narrowed_no_wave_tex.fetch_add(1, Relaxed);
+        }
+    } else {
+        record_barrier_why_blocked(owed_tex_write, prev_wave, next_wave);
+    }
+    if n % 5000 == 0 {
+        tracing::info!(
+            owed_tex = BARRIER_WHY.owed_tex.load(Relaxed),
+            wave_tex_reads_typed = BARRIER_WHY.wave_tex_reads_typed.load(Relaxed),
+            wave_tex_writes_tex = BARRIER_WHY.wave_tex_writes_tex.load(Relaxed),
+            wave_tex_root_unsafe = BARRIER_WHY.wave_tex_root_unsafe.load(Relaxed),
+            wave_tex_prev_unbounded = BARRIER_WHY.wave_tex_prev_unbounded.load(Relaxed),
+            wave_tex_typed_conflict = BARRIER_WHY.wave_tex_typed_conflict.load(Relaxed),
+            narrowed_no_wave_tex = BARRIER_WHY.narrowed_no_wave_tex.load(Relaxed),
+            narrowed_raw_waw = BARRIER_WHY.narrowed_raw_waw.load(Relaxed),
+            total = n,
+            "compute barrier why"
+        );
+    }
+}
+
+#[inline]
 fn dispatch_is_image_only_narrow(d: &Dispatch<'_, Metal>) -> bool {
     !d.heap_access.reads_typed_buffers
         && !d.heap_access.all_writes
@@ -496,9 +616,15 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     false
 }
 
-/// Owed `Textures` invalidation. Decode sets `range_writes_tex` on unresolved writes; typed/RAW_BINDLESS reads alone must not invent write debt.
+/// Owed `Textures` invalidation. `buffer_only` ignores unresolved raw `range_writes_tex` (no tex/typed ops).
 fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> bool {
-    if d.heap_access.writes_textures || d.heap_access.all_writes || range_writes_tex {
+    if d.heap_access.writes_textures || d.heap_access.all_writes {
+        return true;
+    }
+    if d.heap_access.buffer_only {
+        return false;
+    }
+    if range_writes_tex {
         return true;
     }
     let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) else {
@@ -1136,6 +1262,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     // textures / non-aliasing typed SRVs: every raw write since the last full Textures barrier
     // (`since_full_start`) must not overlap Wave B's typed-buffer read intervals.
     let wave_narrow = wave_narrow_active();
+    let why_trace = trace_compute_barrier_why();
     let mut buffer_only_synthetic = vec![false; active.len()];
     if buffer_barriers && !active.is_empty() {
         let mut owed_tex_write = false;
@@ -1155,6 +1282,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                 || active[start].1 == BarrierBefore::TitleBuffers
                 || (wave_narrow && active[start].1.is_set());
             let mut narrow = false;
+            let mut narrowed_via_raw_waw = false;
             if start > 0 && eligible_kind {
                 // Defer owed tex debt only across truly buffer-only waves; flush on any tex read/write.
                 if !wave_tex && (!owed_tex_write || (!wave_writes_tex && !wave_reads_any_tex)) {
@@ -1171,7 +1299,17 @@ fn plan_with_mode_scratch<'d, 'r>(
                 {
                     // Raw-buffer hazard with non-aliasing typed/texture SRVs since last Textures flush.
                     narrow = true;
+                    narrowed_via_raw_waw = true;
                 }
+            }
+            if why_trace && start > 0 && eligible_kind {
+                record_barrier_why_and_maybe_log(
+                    narrow,
+                    narrowed_via_raw_waw,
+                    owed_tex_write,
+                    &active[since_full_start..start],
+                    &active[start..end],
+                );
             }
             if narrow {
                 buffer_only_synthetic[start] = true;
@@ -4962,6 +5100,157 @@ mod tests {
         assert!(
             !planned.buffer_only_synthetic[1],
             "reads_typed_buffers must keep full Textures even with IMAGE_ONLY_NARROW"
+        );
+    }
+
+    #[test]
+    fn buffer_only_unresolved_write_does_not_poison_owed_tex_write() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
+
+        // Unresolved guest write (same path that sets decode `range_writes_tex` on fail-closed writes).
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let addr = 0x1000_0000u64;
+        let entries = [GuestCompactEntry {
+            index: 5,
+            v: buffer_words(addr, 0, 64, buffer_dword3(true)),
+        }];
+        heap.guest
+            .stage_entries_compact(&entries, 2, &empty_table.buf, 8, 16);
+        assert_eq!(
+            heap.guest.lookup_or_resolve(heap.buf(), 5),
+            Some(Option::None)
+        );
+
+        let unresolved_write = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let image_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_uav = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, buffer_only, writes_textures, guest, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: guest,
+                buffer_only,
+                writes_textures,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                va_aliases: true,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        // Direct: buffer_only must ignore poisoned range_writes_tex; writes_textures still owes tex.
+        let buf_only_probe = mk(&p1, &unresolved_write, true, false, true, None);
+        assert!(
+            !dispatch_has_tex_writes(&buf_only_probe, true),
+            "buffer_only + unresolved write must not invent owed tex debt via range_writes_tex"
+        );
+        let tex_probe = mk(&p1, &tex_uav, false, true, false, None);
+        assert!(
+            dispatch_has_tex_writes(&tex_probe, false),
+            "writes_textures must still set owed tex write"
+        );
+
+        // Integration: buffer_only unresolved write must not block IMAGE_ONLY_NARROW on a later image read.
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+        let no_poison = [
+            mk(&p1, &unresolved_write, true, false, true, None),
+            mk(
+                &p2,
+                &image_read,
+                false,
+                false,
+                false,
+                BarrierBefore::TitleBuffers,
+            ),
+        ];
+        let (planned_ok, _) = plan_with_mode(
+            &metal,
+            &no_poison,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned_ok.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(
+            planned_ok.buffer_only_synthetic[1],
+            "buffer_only unresolved write must not poison owed_tex_write for a later image-only wave"
+        );
+
+        // Real texture write still keeps full Textures for the following image read.
+        let real_owed = [
+            mk(&p1, &tex_uav, false, true, false, None),
+            mk(
+                &p2,
+                &image_read,
+                false,
+                false,
+                false,
+                BarrierBefore::TitleBuffers,
+            ),
+        ];
+        let (planned_owed, _) = plan_with_mode(
+            &metal,
+            &real_owed,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+        assert_eq!(planned_owed.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(
+            !planned_owed.buffer_only_synthetic[1],
+            "writes_textures must still set owed_tex_write so the next image read stays full"
         );
     }
 }

@@ -1,5 +1,7 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
 pub(super) struct WorkerShared<'a> {
@@ -15,6 +17,58 @@ pub(super) struct WorkerShared<'a> {
     pub(super) dedup: bool,
     /// Pre-bound VRT1 headers buffer + ring slot index for parallel HW-RT compute dispatches.
     pub(super) rt_vrt1: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+}
+
+/// Second Metal queue for async-encode compute overlap (`BAREMETAL_SIDE_QUEUE_MIN`).
+/// Owned by the FIFO encode worker; `Send` (no `Cell`/`RefCell`).
+pub(super) struct SideQueueWorker {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    raised: u64,
+    pool_attached: bool,
+    pub(super) min_dispatches: usize,
+    moves: Arc<AtomicU64>,
+}
+
+// SAFETY: every field is a thread-safe Metal object, plain integer, or `Arc<AtomicU64>`.
+unsafe impl Send for SideQueueWorker {}
+
+impl SideQueueWorker {
+    pub(super) fn open(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        min_dispatches: usize,
+        moves: Arc<AtomicU64>,
+    ) -> Option<Self> {
+        Some(Self {
+            queue: dev.newCommandQueue()?,
+            go: track_event(dev.newSharedEvent()?),
+            done: track_event(dev.newSharedEvent()?),
+            raised: 0,
+            pool_attached: false,
+            min_dispatches,
+            moves,
+        })
+    }
+
+    /// Attach the pool residency set once so title buffers stay resident on the second queue.
+    fn ensure_pool(&mut self, pool_set: Option<&ProtocolObject<dyn MTLResidencySet>>) {
+        if self.pool_attached {
+            return;
+        }
+        let Some(set) = pool_set else {
+            return;
+        };
+        self.queue.addResidencySet(set);
+        self.pool_attached = true;
+    }
+}
+
+/// Optional side-queue encode context for [`encode_and_commit_chunk_ex`].
+pub(super) struct SideEncode<'a> {
+    pub(super) worker: &'a mut SideQueueWorker,
+    pub(super) sets: &'a [Retained<ProtocolObject<dyn MTLResidencySet>>],
+    pub(super) pool_set: Option<&'a ProtocolObject<dyn MTLResidencySet>>,
 }
 
 // SAFETY: Every reference in `WorkerShared` points to a thread-safe Metal object (`MTLDevice`,
@@ -615,6 +669,7 @@ impl Metal {
                             &[],
                             job,
                             commit_queue,
+                            None,
                         );
                     }
                 });
@@ -630,6 +685,7 @@ impl Metal {
                     &[],
                     last_job,
                     &commit_queue,
+                    None,
                 );
             });
             let mut total_uses = 0u64;
@@ -715,13 +771,16 @@ fn encode_piece_passes<'p>(
     ambient_passes: &[Option<ambient::PreparedAmbient>],
     range: &std::ops::Range<usize>,
     order_ref: Ordering<'_>,
-) -> (Vec<usize>, Option<String>, Vec<BlitOp<'p, Metal>>) {
+    mut side: Option<SideEncode<'_>>,
+) -> (Vec<usize>, Option<String>, Vec<BlitOp<'p, Metal>>, Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>) {
     let mut refused = Vec::new();
     let mut first_error: Option<String> = None;
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
     let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
     let merge_blits = merge_blits_enabled();
+    let mut side_wait: Option<u64> = None;
+    let mut side_moved = false;
     let mut n = range.start;
     while n < range.end {
         if folded_clears.is_empty()
@@ -740,9 +799,44 @@ fn encode_piece_passes<'p>(
             n = target_idx;
         }
         let pass = &passes[n];
+        let barrier_before_side = match pass {
+            Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+            Pass::Render(rp) => rp.barrier_before || wave.has_render,
+            Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
+        };
+        if barrier_before_side
+            && let Some(val) = side_wait.take()
+            && let Some(side) = side.as_ref()
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.worker.done), val);
+        }
         compute_barriers::order_before_pass(order_ref, pass, &mut wave);
+        let next_in_wave = || match passes.get(n + 1).filter(|_| n + 1 < range.end) {
+            Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before.is_set()),
+            Some(Pass::Render(rp)) => !rp.barrier_before && !wave.has_render,
+            _ => false,
+        };
         let mut consumed = 1usize;
         let encoded = match pass {
+            Pass::Compute(dispatches)
+                if side.as_ref().is_some_and(|s| {
+                    s.worker.min_dispatches > 0 && dispatches.len() >= s.worker.min_dispatches
+                }) && next_in_wave() =>
+            {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                let planned = plans[n]
+                    .as_ref()
+                    .expect("compute pass pre-planned on coordinator");
+                let side = side.as_mut().expect("side.is_some_and above");
+                match encode_compute_on_side(shared, ctx, cb, planned, side) {
+                    Some((val, encoded)) => {
+                        side_wait = Some(val);
+                        side_moved = true;
+                        encoded
+                    }
+                    None => encode_compute_planned_worker(shared, ctx, cb, planned, order_ref),
+                }
+            }
             Pass::Compute(_) => {
                 let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                 let planned = plans[n]
@@ -875,7 +969,62 @@ fn encode_piece_passes<'p>(
         }
         n += consumed;
     }
-    (refused, first_error, refused_fills)
+    if let Some(val) = side_wait.take()
+        && let Some(side) = side.as_ref()
+    {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.worker.done), val);
+    }
+    let side_go = side_moved
+        .then(|| {
+            side.as_ref()
+                .map(|s| (s.worker.go.clone(), s.worker.raised))
+        })
+        .flatten();
+    (refused, first_error, refused_fills, side_go)
+}
+
+/// Encode a planned compute pass on the second queue; `None` when the side queue cannot take it.
+fn encode_compute_on_side(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    planned: &compute_hazards::PlannedPass<'_, '_>,
+    side: &mut SideEncode<'_>,
+) -> Option<(u64, Result<(), String>)> {
+    let w = &mut *side.worker;
+    w.ensure_pool(side.pool_set);
+    let scb = w.queue.commandBuffer()?;
+    for set in side.sets {
+        scb.useResidencySet(set);
+    }
+    let value = w.raised + 1;
+    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*w.go), value);
+    scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*w.go), value);
+    let side_order = Order::new(shared.dev, false);
+    let encoded =
+        encode_compute_planned_worker(shared, ctx, &scb, planned, Some(&side_order));
+    scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*w.done), value);
+    w.raised = value;
+    let done = w.done.clone();
+    let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        // SAFETY: Metal passes the command buffer that completed.
+        let b = unsafe { b.as_ref() };
+        if let Some(e) = b.error() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, AtomicOrdering::Relaxed) < 20 {
+                eprintln!(
+                    "metal: second-queue command buffer failed: {e:?} ({})",
+                    e.localizedDescription()
+                );
+            }
+            raise_at_least(&done, value);
+        }
+    });
+    // SAFETY: the block is retained by Metal until it has run.
+    unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+    scb.commit();
+    w.moves.fetch_add(1, AtomicOrdering::Relaxed);
+    Some((value, encoded))
 }
 
 /// Async encode path keeps the original job shape; wraps [`encode_and_commit_chunk_ex`].
@@ -913,6 +1062,7 @@ pub(super) fn encode_and_commit_chunk(
         ambient_passes,
         (a, b, c, d, e, f, g, h, i, pre, None, false),
         commit_queue,
+        None,
     );
     (refused, err)
 }
@@ -942,6 +1092,7 @@ pub(super) fn encode_and_commit_chunk_ex(
         bool,
     ),
     commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
+    side: Option<SideEncode<'_>>,
 ) -> (Vec<usize>, Option<String>, bool, bool, bool) {
     let (
         chunk_idx,
@@ -982,8 +1133,17 @@ pub(super) fn encode_and_commit_chunk_ex(
     });
     let order_ref = order.as_ref();
 
-    let (refused, first_error, mut refused_fills) =
-        encode_piece_passes(shared, ctx, cb, passes, plans, ambient_passes, &range, order_ref);
+    let (refused, first_error, mut refused_fills, side_go) = encode_piece_passes(
+        shared,
+        ctx,
+        cb,
+        passes,
+        plans,
+        ambient_passes,
+        &range,
+        order_ref,
+        side,
+    );
 
     let had_refused_fills = !refused_fills.is_empty();
     let held = had_refused_fills
@@ -1054,6 +1214,10 @@ pub(super) fn encode_and_commit_chunk_ex(
                 );
             }
             owed.recover();
+            // Primary CB may not have raised `go`; wake the side CB so it cannot deadlock.
+            if let Some((go, value)) = &side_go {
+                raise_at_least(go, *value);
+            }
         }
         owed.completed
             .store(true, std::sync::atomic::Ordering::SeqCst);

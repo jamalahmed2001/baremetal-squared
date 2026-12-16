@@ -2561,9 +2561,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
             || self.spans_replaced.get() != deps.spans
     }
 
+    /// VS/main or PS uses TypedBuffer; `None` binding means no typed materialize.
     #[inline]
     fn binding_reads_typed(binding: Option<&Binding>) -> bool {
-        binding.is_none_or(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers))
+        binding.is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers))
+    }
+
+    /// Typed shaders with a Resource table (or `heap_typed_buffers` on the bound heap).
+    #[inline]
+    fn typed_materialize_live(
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        heap: Option<&Rc<NativeHeap<B>>>,
+    ) -> bool {
+        if !Self::binding_reads_typed(binding) {
+            return false;
+        }
+        let heap_typed = binding.is_some_and(|b| {
+            b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
+        });
+        if heap_typed && heap.is_some() {
+            return true;
+        }
+        root.iter()
+            .any(|r| matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource))
     }
 
     pub fn resolve_span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
@@ -6726,9 +6747,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         heap: Option<&Rc<NativeHeap<B>>>,
     ) {
-        let any_typed = binding
-            .is_none_or(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
-        if !any_typed {
+        if !Self::typed_materialize_live(root, binding, heap) {
             return;
         }
         // Cheap pending probe before mask/scan setup.
@@ -7036,6 +7055,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 for &(slot, kind) in &b.views {
                     if slot == baremetal_shader::emit::VIEW_STRIDES {
+                        let heap_ptr = p
+                            .heap
+                            .as_ref()
+                            .or(heap)
+                            .map(Rc::as_ptr)
+                            .unwrap_or(std::ptr::null());
+                        if !heap_ptr.is_null()
+                            && let Some(c) = cache.as_mut()
+                            && let Some((ptr, buf, gpu)) = &c.view_strides
+                            && *ptr == heap_ptr
+                        {
+                            bufs.push(buf.clone());
+                            args = args.address(*gpu);
+                            continue;
+                        }
                         let heap = match (&p.heap, heap) {
                             (Some(h), _) | (None, Some(h)) => h.clone(),
                             (None, None) => {
@@ -7045,14 +7079,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         };
                         let heap_ptr = Rc::as_ptr(&heap);
-                        if let Some(c) = cache.as_mut()
-                            && let Some((ptr, buf, gpu)) = &c.view_strides
-                            && *ptr == heap_ptr
-                        {
-                            bufs.push(buf.clone());
-                            args = args.address(*gpu);
-                            continue;
-                        }
                         let pages = self.view_strides(&heap)?;
                         let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
                         bufs.push(pages.buf.clone());
@@ -7101,6 +7127,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The translator's own table, not a title root parameter: the strides of the views
                     // in the heap the shader indexes.
                     if slot == baremetal_shader::emit::VIEW_STRIDES {
+                        let heap_ptr = p
+                            .heap
+                            .as_ref()
+                            .or(heap)
+                            .map(Rc::as_ptr)
+                            .unwrap_or(std::ptr::null());
+                        if !heap_ptr.is_null()
+                            && let Some(c) = cache.as_mut()
+                            && let Some((ptr, buf, gpu)) = &c.view_strides
+                            && *ptr == heap_ptr
+                        {
+                            bufs.push(buf.clone());
+                            args = args.address(*gpu);
+                            continue;
+                        }
                         let heap = match (&p.heap, heap) {
                             (Some(h), _) | (None, Some(h)) => h.clone(),
                             (None, None) => {
@@ -7110,14 +7151,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         };
                         let heap_ptr = Rc::as_ptr(&heap);
-                        if let Some(c) = cache.as_mut()
-                            && let Some((ptr, buf, gpu)) = &c.view_strides
-                            && *ptr == heap_ptr
-                        {
-                            bufs.push(buf.clone());
-                            args = args.address(*gpu);
-                            continue;
-                        }
                         let pages = self.view_strides(&heap)?;
                         let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
                         bufs.push(pages.buf.clone());
@@ -7517,16 +7550,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
         bufs: &mut Vec<Rc<B::Buffer>>,
         mut cache: Option<&mut SubArgCache<B>>,
     ) -> Result<(), String> {
-        let heap = match heap {
-            Some(h) => h.clone(),
-            None => self.host_heap()?,
-        };
-        let heap_ptr = Rc::as_ptr(&heap);
         let table_gen = self.pool_chunks.table_generation(self.memory.generation());
         let (pair_epoch, want) = {
             let c = self.contract.borrow();
             (c.pairs.epoch, c.pairs.keys.len() + 1)
         };
+        let bind_heap = |p: &mut Prep<B>, h: &Rc<NativeHeap<B>>| {
+            if !p.heap.as_ref().is_some_and(|ph| Rc::ptr_eq(ph, h)) {
+                p.heap = Some(h.clone());
+            }
+        };
+        if let Some(h) = heap {
+            let heap_ptr = Rc::as_ptr(h);
+            if let Some(c) = cache.as_mut()
+                && let Some((ptr, cached_gen, epoch, buf, gpu)) = &c.mem
+                && *ptr == heap_ptr
+                && *cached_gen == table_gen
+                && *epoch == pair_epoch
+            {
+                let (he, have) = h.pairs.get();
+                if he != pair_epoch || have < want {
+                    self.write_pairs(h)?;
+                }
+                bufs.push(buf.clone());
+                p.root = std::mem::take(&mut p.root).address(*gpu);
+                bind_heap(p, h);
+                c.pairs_done = Some((heap_ptr, pair_epoch, want));
+                return Ok(());
+            }
+            let table = self.memory_table(h)?;
+            self.write_pairs(h)?;
+            let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+            bufs.push(table.buf.clone());
+            p.root = std::mem::take(&mut p.root).address(gpu);
+            bind_heap(p, h);
+            if let Some(c) = cache {
+                c.mem = Some((heap_ptr, table_gen, pair_epoch, table.buf.clone(), gpu));
+                c.pairs_done = Some((heap_ptr, pair_epoch, want));
+            }
+            return Ok(());
+        }
+        let heap = self.host_heap()?;
+        let heap_ptr = Rc::as_ptr(&heap);
         if let Some(c) = cache.as_mut()
             && let Some((ptr, cached_gen, epoch, buf, gpu)) = &c.mem
             && *ptr == heap_ptr
@@ -7548,11 +7613,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
-        p.heap = Some(heap);
         if let Some(c) = cache {
             c.mem = Some((heap_ptr, table_gen, pair_epoch, table.buf.clone(), gpu));
             c.pairs_done = Some((heap_ptr, pair_epoch, want));
         }
+        p.heap = Some(heap);
         Ok(())
     }
 
@@ -7594,28 +7659,51 @@ impl<B: DescriptorBackend> NativeHost<B> {
         bufs: &mut Vec<Rc<B::Buffer>>,
         mut cache: Option<&mut SubArgCache<B>>,
     ) -> Result<(), String> {
+        // Cache hit against prep's heap: no Rc clone.
+        let prep_hit = p.heap.as_ref().and_then(|h| {
+            let heap_ptr = Rc::as_ptr(h);
+            cache.as_mut().and_then(|c| {
+                c.view_addr.as_ref().and_then(|(ptr, buf, gpu)| {
+                    (*ptr == heap_ptr).then(|| (buf.clone(), *gpu))
+                })
+            })
+        });
+        if let Some((buf, gpu)) = prep_hit {
+            bufs.push(buf);
+            p.root = std::mem::take(&mut p.root).address(gpu);
+            return Ok(());
+        }
+        // Cache hit against the caller's heap (prep heap empty).
+        if p.heap.is_none()
+            && let Some(h) = heap
+        {
+            let heap_ptr = Rc::as_ptr(h);
+            let hit = cache.as_mut().and_then(|c| {
+                c.view_addr.as_ref().and_then(|(ptr, buf, gpu)| {
+                    (*ptr == heap_ptr).then(|| (buf.clone(), *gpu))
+                })
+            });
+            if let Some((buf, gpu)) = hit {
+                bufs.push(buf);
+                p.root = std::mem::take(&mut p.root).address(gpu);
+                p.heap = Some(h.clone());
+                return Ok(());
+            }
+        }
         let heap = match (&p.heap, heap) {
-            (Some(h), _) | (None, Some(h)) => h.clone(),
+            (Some(h), _) => h.clone(),
+            (None, Some(h)) => h.clone(),
             (None, None) => self.host_heap()?,
         };
         let heap_ptr = Rc::as_ptr(&heap);
-        if let Some(c) = cache.as_mut()
-            && let Some((ptr, buf, gpu)) = &c.view_addr
-            && *ptr == heap_ptr
-        {
-            bufs.push(buf.clone());
-            p.root = std::mem::take(&mut p.root).address(*gpu);
-            p.heap = Some(heap);
-            return Ok(());
-        }
         let table = self.view_addresses(&heap)?;
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
-        p.heap = Some(heap);
         if let Some(c) = cache {
             c.view_addr = Some((heap_ptr, table.buf.clone(), gpu));
         }
+        p.heap = Some(heap);
         Ok(())
     }
 
@@ -8309,15 +8397,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// through a shader resource view in a table it binds; the twin side through an unordered
     /// access view in one. The side the commands leave newer is kept for the next submission.
     fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<TwinCopy<B>>> {
+        // Empty active twins: skip Metric::Twin and the command walk entirely.
+        if self.twins.borrow().values().all(Option::is_none) {
+            return Vec::new();
+        }
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
         match self.twin_fast {
             super::command_verify::PrepMode::Off => self.twin_copies_before_legacy(cmds, cut, true),
             super::command_verify::PrepMode::On => self.twin_copies_before_fast(cmds, cut, true),
             super::command_verify::PrepMode::Verify => {
-                if self.twins.borrow().values().all(Option::is_none) {
-                    return Vec::new();
-                }
                 let saved_newer: Vec<(Rc<Twin<B>>, u8)> = self
                     .twins
                     .borrow()
@@ -8424,28 +8513,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
             }
-            for (slot, r) in root.into_iter().flatten().enumerate() {
-                let Some(Root::Table(h, at)) = r else { continue };
-                if h.kind != HeapKind::Resource {
-                    continue;
+            // No Resource table → only texture-side work above can touch twins (Barrier/Fill/…).
+            let scan = root.filter(|r| {
+                r.iter()
+                    .any(|s| matches!(s, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource))
+            });
+            if let Some(root) = scan {
+                for (slot, r) in root.iter().enumerate() {
+                    let Some(Root::Table(h, at)) = r else { continue };
+                    if h.kind != HeapKind::Resource {
+                        continue;
+                    }
+                    let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
+                    let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
+                    h.depth_srvs.borrow().for_each_in(*at..end, |_, key| {
+                        if let Some(t) = of_key(key) {
+                            need(t, twin::DEPTH, false);
+                        }
+                    });
+                    h.twin_srvs.borrow().for_each_in(*at..end, |_, key| {
+                        if let Some(t) = of_key(key) {
+                            need(t, twin::TWIN, false);
+                        }
+                    });
+                    h.twin_uavs.borrow().for_each_in(*at..end, |_, key| {
+                        if let Some(t) = of_key(key) {
+                            need(t, twin::TWIN, true);
+                        }
+                    });
                 }
-                let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
-                let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
-                h.depth_srvs.borrow().for_each_in(*at..end, |_, key| {
-                    if let Some(t) = of_key(key) {
-                        need(t, twin::DEPTH, false);
-                    }
-                });
-                h.twin_srvs.borrow().for_each_in(*at..end, |_, key| {
-                    if let Some(t) = of_key(key) {
-                        need(t, twin::TWIN, false);
-                    }
-                });
-                h.twin_uavs.borrow().for_each_in(*at..end, |_, key| {
-                    if let Some(t) = of_key(key) {
-                        need(t, twin::TWIN, true);
-                    }
-                });
             }
             if !out.is_empty() {
                 if trace {
@@ -8545,69 +8641,75 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
             }
-            for (slot, r) in root.into_iter().flatten().enumerate() {
-                let Some(Root::Table(h, at)) = r else { continue };
-                if h.kind != HeapKind::Resource {
-                    continue;
-                }
-                let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
-                if end <= *at {
-                    continue;
-                }
-                let h_ptr = Rc::as_ptr(h) as usize;
-                let (has_any, min_slot, max_slot) = if h_ptr == last_heap.0 {
-                    (last_heap.1, last_heap.2, last_heap.3)
-                } else if let Some(&(_, any, lo, hi)) = validated_heaps.iter().find(|&&(p, ..)| p == h_ptr) {
-                    last_heap = (h_ptr, any, lo, hi);
-                    (any, lo, hi)
-                } else {
-                    let depth = h.depth_srvs.borrow();
-                    let srv = h.twin_srvs.borrow();
-                    let uav = h.twin_uavs.borrow();
-                    let (any, lo, hi) = if h.twin_index.borrow().is_current(
-                        depth.version(),
-                        srv.version(),
-                        uav.version(),
-                        host_twins_ver,
-                    ) {
-                        let idx = h.twin_index.borrow();
-                        (idx.min_slot != usize::MAX, idx.min_slot, idx.max_slot)
+            let scan = root.filter(|r| {
+                r.iter()
+                    .any(|s| matches!(s, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource))
+            });
+            if let Some(root) = scan {
+                for (slot, r) in root.iter().enumerate() {
+                    let Some(Root::Table(h, at)) = r else { continue };
+                    if h.kind != HeapKind::Resource {
+                        continue;
+                    }
+                    let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
+                    if end <= *at {
+                        continue;
+                    }
+                    let h_ptr = Rc::as_ptr(h) as usize;
+                    let (has_any, min_slot, max_slot) = if h_ptr == last_heap.0 {
+                        (last_heap.1, last_heap.2, last_heap.3)
+                    } else if let Some(&(_, any, lo, hi)) = validated_heaps.iter().find(|&&(p, ..)| p == h_ptr) {
+                        last_heap = (h_ptr, any, lo, hi);
+                        (any, lo, hi)
                     } else {
-                        h.twin_index.borrow_mut().refresh(
-                            &depth,
-                            &srv,
-                            &uav,
+                        let depth = h.depth_srvs.borrow();
+                        let srv = h.twin_srvs.borrow();
+                        let uav = h.twin_uavs.borrow();
+                        let (any, lo, hi) = if h.twin_index.borrow().is_current(
+                            depth.version(),
+                            srv.version(),
+                            uav.version(),
                             host_twins_ver,
-                            |key| twins.get(key).is_some_and(Option::is_some),
-                        )
+                        ) {
+                            let idx = h.twin_index.borrow();
+                            (idx.min_slot != usize::MAX, idx.min_slot, idx.max_slot)
+                        } else {
+                            h.twin_index.borrow_mut().refresh(
+                                &depth,
+                                &srv,
+                                &uav,
+                                host_twins_ver,
+                                |key| twins.get(key).is_some_and(Option::is_some),
+                            )
+                        };
+                        validated_heaps.push((h_ptr, any, lo, hi));
+                        last_heap = (h_ptr, any, lo, hi);
+                        (any, lo, hi)
                     };
-                    validated_heaps.push((h_ptr, any, lo, hi));
-                    last_heap = (h_ptr, any, lo, hi);
-                    (any, lo, hi)
-                };
-                if !has_any || *at >= max_slot || end <= min_slot {
-                    continue;
+                    if !has_any || *at >= max_slot || end <= min_slot {
+                        continue;
+                    }
+                    let idx = h.twin_index.borrow();
+                    let mut scan = |vec: &[(usize, usize)], side: u8, writes: bool| {
+                        if vec.is_empty() || *at > vec[vec.len() - 1].0 || end <= vec[0].0 {
+                            return;
+                        }
+                        let start = vec.partition_point(|&(i, _)| i < *at);
+                        for &(i, key) in &vec[start..] {
+                            if i >= end {
+                                break;
+                            }
+                            if let Some(t) = twins.get(&key).and_then(Option::as_ref)
+                                && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
+                            {
+                                need(t, side, writes);
+                            }
+                        }
+                    };
+                    scan(&idx.depth_srvs, twin::DEPTH, false);
+                    scan(&idx.twin_srvs, twin::TWIN, false);
+                    scan(&idx.twin_uavs, twin::TWIN, true);
                 }
-                let idx = h.twin_index.borrow();
-                let mut scan = |vec: &[(usize, usize)], side: u8, writes: bool| {
-                    if vec.is_empty() || *at > vec[vec.len() - 1].0 || end <= vec[0].0 {
-                        return;
-                    }
-                    let start = vec.partition_point(|&(i, _)| i < *at);
-                    for &(i, key) in &vec[start..] {
-                        if i >= end {
-                            break;
-                        }
-                        if let Some(t) = twins.get(&key).and_then(Option::as_ref)
-                            && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
-                        {
-                            need(t, side, writes);
-                        }
-                    }
-                };
-                scan(&idx.depth_srvs, twin::DEPTH, false);
-                scan(&idx.twin_srvs, twin::TWIN, false);
-                scan(&idx.twin_uavs, twin::TWIN, true);
             }
             if !out.is_empty() {
                 if trace {
@@ -9610,7 +9712,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _t = Timer::new(Metric::PrepRemirror);
                     check.sync_tables(self, root, pso.binding.as_ref());
                 }
-                if Self::binding_reads_typed(pso.binding.as_ref()) {
+                if Self::typed_materialize_live(root, pso.binding.as_ref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
@@ -9705,7 +9807,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _t = Timer::new(Metric::PrepRemirror);
                     check.sync_tables(self, root, binding.as_deref());
                 }
-                if Self::binding_reads_typed(binding.as_deref()) {
+                if Self::typed_materialize_live(root, binding.as_deref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
@@ -9770,9 +9872,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Serial Draw write_pairs runs after VS/PS args when neither stage uses memory.
                     if !b.memory
                         && !b.ps.as_ref().is_some_and(|ps| ps.memory)
-                        && let Some(h) = p.heap.clone()
+                        && let Some(h) = p.heap.as_ref()
                     {
-                        self.write_pairs_cached(&h, cache.as_deref_mut())?;
+                        self.write_pairs_cached(h, cache.as_deref_mut())?;
                     }
                 } else if pod.needs_heap {
                     p.ps_root = None;
@@ -10140,7 +10242,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
-                if Self::binding_reads_typed(pso.binding.as_ref()) {
+                if Self::typed_materialize_live(root, pso.binding.as_ref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
@@ -10218,7 +10320,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
-                if Self::binding_reads_typed(binding.as_deref()) {
+                if Self::typed_materialize_live(root, binding.as_deref(), heaps.0.as_ref()) {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
@@ -10266,9 +10368,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
                         if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
-                            && let Some(h) = p.heap.clone()
+                            && let Some(h) = p.heap.as_ref()
                         {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs_cached(&h, cache.as_deref_mut())?; }
+                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs_cached(h, cache.as_deref_mut())?; }
                         }
                     }
                     None => { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, p, bufs)?; }
@@ -14290,6 +14392,17 @@ mod tests {
             typed_buffers: false,
             ..Binding::default()
         };
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::binding_reads_typed(Some(&binding_raw)),
+            "zero typed_buffers must skip Metric::Typed call site"
+        );
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::typed_materialize_live(
+                &root,
+                Some(&binding_raw),
+                None
+            )
+        );
         let typed_before = h.typed_views();
         let pending_before = heap.typed_pending.borrow().contains(0);
         h.materialize_typed_buffers(&root, Some(&binding_raw), None);
@@ -14305,9 +14418,46 @@ mod tests {
             typed_buffers: true,
             ..Binding::default()
         };
+        assert!(NativeHost::<super::mirror_tests::Recording>::binding_reads_typed(Some(
+            &binding_typed
+        )));
+        // Typed shader but no Resource table and no heap_typed → still skip the timer path.
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::typed_materialize_live(
+                &[],
+                Some(&binding_typed),
+                None
+            ),
+            "no Root::Table must skip typed materialize"
+        );
+        assert!(NativeHost::<super::mirror_tests::Recording>::typed_materialize_live(
+            &root,
+            Some(&binding_typed),
+            None
+        ));
         h.materialize_typed_buffers(&root, Some(&binding_typed), None);
         assert!(h.typed_views() > typed_before, "typed_buffers must still promote");
         assert!(!heap.typed_pending.borrow().contains(0));
+    }
+
+    /// Empty active twins: no command walk, cut untouched, no twin copies counted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn twin_copies_before_empty_twins_skips_commands() {
+        let h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        assert!(h.twins.borrow().values().all(Option::is_none));
+        let barrier = Cmd::Barrier;
+        let fill = Cmd::Fill {
+            dst: 0,
+            len: 0,
+            value: 0,
+        };
+        let cmds = [&barrier, &fill, &barrier];
+        let mut cut = vec![true, true, true];
+        let pre = h.twin_copies_before(&cmds, &mut cut);
+        assert!(pre.is_empty(), "empty twins must return before allocating pre");
+        assert_eq!(cut, [true, true, true], "empty twins must not rewrite cut");
+        assert_eq!(h.twin_copies(), 0);
     }
 }
 

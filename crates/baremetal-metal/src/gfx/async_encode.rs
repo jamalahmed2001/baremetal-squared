@@ -8,7 +8,8 @@
 //! Metal encoding overlaps directly with the next submission's CPU `prep`.
 
 use super::parallel_submit::{
-    PendingChunkCommit, WorkerShared, encode_and_commit_chunk, encode_and_commit_chunk_ex,
+    PendingChunkCommit, SideEncode, SideQueueWorker, WorkerShared, encode_and_commit_chunk,
+    encode_and_commit_chunk_ex,
 };
 use super::*;
 use crate::backend::{BarrierBefore, Dispatch};
@@ -1445,6 +1446,14 @@ type ChunkJobSpec = (
     Option<SendObj<dyn MTLFence>>,
 );
 
+/// Side-queue payload for `BAREMETAL_SIDE_QUEUE_MIN` (omitted entirely when the threshold is off).
+struct AsyncSideJob {
+    sets: Vec<SendObj<dyn MTLResidencySet>>,
+    pool_set: Option<SendObj<dyn MTLResidencySet>>,
+    min_dispatches: usize,
+    moves: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
 struct AsyncJob {
     shared: OwnedShared,
     queue_id: usize,
@@ -1459,6 +1468,8 @@ struct AsyncJob {
     /// After main-thread guest updated `qf`: `Some((true, false))`; else `None` (read carry).
     fence_override: Option<(bool, bool)>,
     has_passes: bool,
+    /// Present only when `side_min_dispatches > 0` (zero overhead when off).
+    side: Option<AsyncSideJob>,
 }
 
 fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
@@ -1479,8 +1490,9 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
                     }
                 }
                 let mut single_ctx = EncodeContext::new(MTLResourceOptions::StorageModePrivate);
+                let mut worker_side_queues: HashMap<usize, SideQueueWorker> = HashMap::new();
                 while let Ok(job) = rx.recv() {
-                    run_async_job(job, &mut single_ctx);
+                    run_async_job(job, &mut single_ctx, &mut worker_side_queues);
                     let (lock, cv) = idle_sync();
                     let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
                     *pending = pending.saturating_sub(1);
@@ -1495,7 +1507,11 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
     })
 }
 
-fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
+fn run_async_job(
+    job: AsyncJob,
+    single_ctx: &mut EncodeContext,
+    worker_side_queues: &mut HashMap<usize, SideQueueWorker>,
+) {
     let _pool = SubmitPool::push();
     let AsyncJob {
         shared: owned_shared,
@@ -1509,6 +1525,7 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         fence_seed,
         fence_override,
         has_passes,
+        side: side_job,
     } = job;
     WORKER_REBUILD.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -1531,6 +1548,36 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         };
         let queue_event = &*queue_event.0;
         let commit_queue = ReorderCommitQueue::<PendingChunkCommit>::new();
+
+        // Lazily open a second Metal queue for this title queue when SIDE_QUEUE_MIN is on.
+        let want_side = side_job.is_some();
+        let (side_sets, side_pool) = if let Some(sj) = side_job {
+            if let std::collections::hash_map::Entry::Vacant(e) = worker_side_queues.entry(queue_id) {
+                if let Some(w) =
+                    SideQueueWorker::open(&owned_shared.dev.0, sj.min_dispatches, sj.moves.clone())
+                {
+                    e.insert(w);
+                }
+            }
+            if let Some(w) = worker_side_queues.get_mut(&queue_id) {
+                w.min_dispatches = sj.min_dispatches;
+            }
+            (
+                sj.sets.into_iter().map(SendObj::into_inner).collect::<Vec<_>>(),
+                sj.pool_set.map(SendObj::into_inner),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        let side_encode = if want_side {
+            worker_side_queues.get_mut(&queue_id).map(|worker| SideEncode {
+                worker,
+                sets: &side_sets,
+                pool_set: side_pool.as_ref().map(|s| &**s),
+            })
+        } else {
+            None
+        };
 
         single_ctx.reset_counters();
         if use_queue_fence {
@@ -1629,6 +1676,7 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
                         true,
                     ),
                     &commit_queue,
+                    side_encode,
                 );
             let _ = refused;
             if used_event {
@@ -1653,6 +1701,20 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(queue_id, (started, prior_render));
             }
+        } else if let Some(side) = side_encode {
+            let (a, b, c, d, e, f, g, h, i, pre) = chunk_job;
+            let _ = encode_and_commit_chunk_ex(
+                &shared,
+                single_ctx,
+                queue_id,
+                queue_event,
+                &passes,
+                &plans,
+                &bundle.ambient_passes,
+                (a, b, c, d, e, f, g, h, i, pre, None, false),
+                &commit_queue,
+                Some(side),
+            );
         } else {
             let _ = encode_and_commit_chunk(
                 &shared,
@@ -1860,6 +1922,20 @@ impl Metal {
         for set in &sets {
             cb.useResidencySet(set);
         }
+        let side = if self.side_min_dispatches > 0 {
+            Some(AsyncSideJob {
+                sets: sets.iter().map(|s| SendObj(s.clone())).collect(),
+                pool_set: if self.pool_sets {
+                    self.pool_set.borrow().as_ref().map(|s| SendObj(s.clone()))
+                } else {
+                    None
+                },
+                min_dispatches: self.side_min_dispatches,
+                moves: std::sync::Arc::clone(&self.side_async_moves),
+            })
+        } else {
+            None
+        };
         if rt_bind.is_some() {
             self.encode_hw_rt_build_wait(&cb);
         }
@@ -2010,6 +2086,7 @@ impl Metal {
             fence_seed,
             fence_override,
             has_passes,
+            side,
         });
         if send_res.is_err() {
             let (lock, cv) = idle_sync();
@@ -2439,5 +2516,106 @@ mod tests {
             assert_eq!(get(2, j), expect, "c[{j}]");
             assert_eq!(get(1, j), expect, "b[{j}]");
         }
+    }
+
+    /// `BAREMETAL_SIDE_QUEUE_MIN` on the async encode worker: a heavy compute pass moves to the
+    /// second queue beside the next-in-wave pass; the pass after the next barrier reads its writes.
+    #[test]
+    fn async_encode_side_queue_overlaps_and_orders_at_next_barrier() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 4096;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_side_min_dispatches(1);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        if !q.is_ordered() {
+            return;
+        }
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 3, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+
+        // b = 2a + 1, moved: the next pass is in its wave.
+        let moved = [step(0, 1, 2, 1)];
+        // c = 5a, beside it on the first queue; a barrier follows it.
+        let beside = [Dispatch {
+            barrier_before: BarrierBefore::None,
+            ..step(0, 2, 5, 0)
+        }];
+        // c = 3b, after the barrier — must see the side-queue write.
+        let after = [step(1, 2, 3, 0)];
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Compute(&moved),
+                    Pass::Compute(&beside),
+                    Pass::Compute(&after),
+                ],
+                signals: &[(&done, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&done, 1, 5000), "side-queue async submit did not complete");
+        drain();
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
+
+        for j in 0..N {
+            let a = j as u32;
+            assert_eq!(get(1, j), 2 * a + 1, "b[{j}]");
+            assert_eq!(
+                get(2, j),
+                3 * (2 * a + 1),
+                "c[{j}] must read b after the side queue wrote it"
+            );
+        }
+        assert!(
+            m.side_passes() >= 1,
+            "at least one compute pass must move to the side queue"
+        );
     }
 }

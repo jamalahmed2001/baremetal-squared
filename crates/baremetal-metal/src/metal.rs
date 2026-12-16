@@ -159,13 +159,18 @@ pub struct Metal {
     /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): the programs (hex hashes, lower case) whose compute
     /// passes run on a second queue of the submitting queue until the next barrier.
     pub(crate) side_programs: Vec<String>,
+    /// `BAREMETAL_SIDE_QUEUE_MIN` (#745 C5.1): when > 0, async-encode compute passes with at least
+    /// this many active dispatches (and a next-in-wave follower) run on a second Metal queue.
+    pub(crate) side_min_dispatches: usize,
     /// The second queue of each queue that moved a pass there, by the first queue's pointer.
     pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
     /// `BAREMETAL_QUEUE_FENCE_ORDER=1`: consecutive command buffers on an ordered queue are chained
     /// with one persistent `MTLFence` instead of a full `MTLSharedEvent` pipeline drain.
     pub(crate) queue_fence_order: bool,
-    /// Compute passes moved to a second queue so far.
+    /// Compute passes moved to a second queue so far (sync `BAREMETAL_SIDE_QUEUE` path).
     pub(crate) side_moves: std::cell::Cell<u64>,
+    /// Compute passes moved by the async encode worker (`BAREMETAL_SIDE_QUEUE_MIN`).
+    pub(crate) side_async_moves: std::sync::Arc<AtomicU64>,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -202,6 +207,31 @@ fn side_programs() -> Vec<String> {
         tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
     }
     list
+}
+
+/// `BAREMETAL_SIDE_QUEUE_MIN`: active-dispatch count threshold; 0 when unset or not a positive integer.
+fn side_min_dispatches() -> usize {
+    let Ok(raw) = std::env::var("BAREMETAL_SIDE_QUEUE_MIN") else {
+        return 0;
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => {
+            tracing::info!(
+                min = n,
+                "metal: compute passes with >= N active dispatches run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE_MIN)"
+            );
+            n
+        }
+        _ => 0,
+    }
+}
+
+/// Send-safe second-queue objects for the async encode worker (`BAREMETAL_SIDE_QUEUE_MIN`).
+#[allow(dead_code)]
+pub(crate) struct SideQueueBundle {
+    pub(crate) queue: crate::encode_parallel::SendObj<dyn MTLCommandQueue>,
+    pub(crate) go: crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
+    pub(crate) done: crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
 }
 
 #[test]
@@ -968,8 +998,10 @@ impl Metal {
             )),
             hazard_scratch: Default::default(),
             side_programs: side_programs(),
+            side_min_dispatches: side_min_dispatches(),
             sides: Default::default(),
             side_moves: Default::default(),
+            side_async_moves: std::sync::Arc::new(AtomicU64::new(0)),
             queue_fence_order: std::env::var("BAREMETAL_QUEUE_FENCE_ORDER").as_deref() == Ok("1"),
         })
     }
@@ -1028,9 +1060,26 @@ impl Metal {
         self
     }
 
-    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
+    /// Async-encode compute passes with at least `min` active dispatches may run on a second queue
+    /// (`BAREMETAL_SIDE_QUEUE_MIN`), whatever the switch says. `0` turns the threshold path off.
+    pub fn with_side_min_dispatches(mut self, min: usize) -> Metal {
+        self.side_min_dispatches = min;
+        self
+    }
+
+    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE` / `_MIN`).
     pub fn side_passes(&self) -> u64 {
-        self.side_moves.get()
+        self.side_moves.get() + self.side_async_moves.load(Ordering::Relaxed)
+    }
+
+    /// Send-safe second Metal queue + go/done events (async encode worker opens these per queue_id).
+    #[allow(dead_code)]
+    pub(crate) fn new_side_queue_bundle(&self) -> Option<SideQueueBundle> {
+        Some(SideQueueBundle {
+            queue: crate::encode_parallel::SendObj(self.dev.newCommandQueue()?),
+            go: crate::encode_parallel::SendObj(crate::gfx::track_event(self.dev.newSharedEvent()?)),
+            done: crate::encode_parallel::SendObj(crate::gfx::track_event(self.dev.newSharedEvent()?)),
+        })
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
