@@ -4806,6 +4806,9 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         super::list_local::publish_direct_pipe(t, key, &made);
         t.pipelines.insert(key, made.clone());
     }
+    if matches!(made, Pipe::Compute(_) | Pipe::Render(..)) {
+        note_pso_manifest_pipeline(key, targets);
+    }
     made
 }
 
@@ -5737,6 +5740,9 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     if t.shaders.put_off == put_off && !baremetal_metal::metal::render_compile_wait_pending() {
         super::list_local::publish_thread_pipe(t, key, &made);
         t.thread_pipes.insert(key, made.clone());
+        if matches!(made, Pipe::Compute(_)) {
+            note_pso_manifest_compute(key);
+        }
     }
     made
 }
@@ -6519,6 +6525,75 @@ impl ComputeDispatch {
     }
 }
 
+/// `BAREMETAL_COMPUTE_DEFER_COLD`: off / `1` = all non-builder / `<kb>` = size floor (KiB, >= 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeDeferCold {
+    Off,
+    All,
+    MinKiB(usize),
+}
+
+fn parse_compute_defer_cold(raw: Option<&str>) -> ComputeDeferCold {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("0") => ComputeDeferCold::Off,
+        Some("1") => ComputeDeferCold::All,
+        Some(s) => match s.parse::<usize>() {
+            Ok(kb) if kb >= 2 => ComputeDeferCold::MinKiB(kb),
+            _ => ComputeDeferCold::Off,
+        },
+    }
+}
+
+fn compute_defer_cold() -> ComputeDeferCold {
+    #[cfg(test)]
+    if let Some(mode) = TEST_COMPUTE_DEFER_COLD.with(|c| c.get()) {
+        return mode;
+    }
+    static MODE: OnceLock<ComputeDeferCold> = OnceLock::new();
+    *MODE.get_or_init(|| parse_compute_defer_cold(std::env::var("BAREMETAL_COMPUTE_DEFER_COLD").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPUTE_DEFER_COLD: std::cell::Cell<Option<ComputeDeferCold>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only override for [`compute_defer_cold`] (OnceLock is process-latched).
+#[cfg(test)]
+fn force_compute_defer_cold(mode: Option<ComputeDeferCold>) {
+    TEST_COMPUTE_DEFER_COLD.with(|c| c.set(mode));
+}
+
+/// Never for builders; else when defer-cold is on and `presents >= 1`.
+fn should_defer_cold_compute(is_builder: bool, size: usize, presents: u64) -> bool {
+    if is_builder || presents == 0 {
+        return false;
+    }
+    match compute_defer_cold() {
+        ComputeDeferCold::Off => false,
+        ComputeDeferCold::All => true,
+        ComputeDeferCold::MinKiB(kb) => size >= kb.saturating_mul(1024),
+    }
+}
+
+/// Background translate via `put_off` (deduplicated per hash; works even with `NO_SHADER_PREWARM=1`).
+fn put_off_cold_compute(kind: ComputeDispatch, shader: &Arc<crate::pipeline::Shader>) {
+    match kind {
+        ComputeDispatch::Groups => {
+            let shader = Arc::clone(shader);
+            put_off(format!("{} cs", shader.hash), move || {
+                let _ = shader.native();
+            });
+        }
+        ComputeDispatch::Threads => {
+            let shader = Arc::clone(shader);
+            put_off(format!("{} threads", shader.hash), move || {
+                let _ = shader.native_threads_shader();
+            });
+        }
+    }
+}
+
 /// Prepares a cold compute shader with neither lock held, then checks the list again before
 /// recording. Both ordinary and indirect dispatches use this path so neither can wait on the
 /// other's in-flight translation under TITLE. Pipeline creation and recording still hold TITLE.
@@ -6552,19 +6627,19 @@ fn with_compute_dispatch(
         } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
             .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
         {
-            // The BVH builder must run each stage, including when the frame is out of budget.
-            if crate::pipeline::is_builder(l.pipeline as This) || !frame_left().is_zero() {
+            // BVH builder stages always translate synchronously (even past the frame budget).
+            let builder = crate::pipeline::is_builder(l.pipeline as This);
+            if builder {
                 return Some(ComputeCold::Translate(shader));
             }
-            match kind {
-                ComputeDispatch::Groups => defer_translations([&shader]),
-                ComputeDispatch::Threads => {
-                    put_off(format!("{} threads", shader.hash), move || {
-                        let _ = shader.native_threads_shader();
-                    });
-                }
+            // Opt-in cold defer, or the usual past-budget put-off: never block the render thread
+            // on a large office/cutscene compute translation while WASAPI keeps playing.
+            if should_defer_cold_compute(false, shader.size, presents()) || frame_left().is_zero() {
+                put_off_cold_compute(kind, &shader);
+                Pipe::Refused(why::PUT_OFF_TRANSLATION)
+            } else {
+                return Some(ComputeCold::Translate(shader));
             }
-            Pipe::Refused(why::PUT_OFF_TRANSLATION)
         } else {
             let look = |t: &mut MetalTitle| match kind {
                 ComputeDispatch::Groups => pipe(t, l.pipeline, &TargetFormats::default(), false, false),
@@ -6603,6 +6678,103 @@ fn with_compute_dispatch(
 enum ComputeCold {
     Translate(Arc<crate::pipeline::Shader>),
     Wait(baremetal_metal::metal::RenderCompileWait),
+}
+
+/// `BAREMETAL_PSO_MANIFEST=<path>`: append runtime-made pipeline shader hashes for the next warm.
+fn pso_manifest_path() -> Option<std::path::PathBuf> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let v = std::env::var("BAREMETAL_PSO_MANIFEST").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v == "0" {
+            return None;
+        }
+        Some(std::path::PathBuf::from(v))
+    })
+    .clone()
+}
+
+fn note_pso_manifest_line(line: String) {
+    let Some(path) = pso_manifest_path() else {
+        return;
+    };
+    static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let set = seen.get_or_insert_with(Default::default);
+    if !set.insert(line.clone()) {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn note_pso_manifest_compute(key: usize) {
+    if pso_manifest_path().is_none() {
+        return;
+    }
+    let Some(shader) = crate::pipeline::compute_shader(key as This) else {
+        return;
+    };
+    note_pso_manifest_line(format!("compute {}", shader.hash));
+}
+
+fn note_pso_manifest_pipeline(key: usize, targets: &TargetFormats) {
+    if pso_manifest_path().is_none() {
+        return;
+    }
+    let Some((stages, _)) = crate::pipeline::native_stages(key as This) else {
+        return;
+    };
+    if stages.is_empty() {
+        return;
+    }
+    let kind = if stages.iter().any(|(s, _)| *s == "mesh") {
+        "mesh"
+    } else if stages.iter().any(|(s, _)| *s == "compute") {
+        "compute"
+    } else {
+        "render"
+    };
+    let hashes = stages
+        .iter()
+        .map(|(_, s)| s.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut line = format!("{kind} {hashes}");
+    if !targets.color.is_empty() || targets.depth.is_some() {
+        line.push_str(&format!(" color={:?} depth={:?}", targets.color, targets.depth));
+    }
+    note_pso_manifest_line(line);
+}
+
+#[test]
+fn parse_compute_defer_cold_reads_off_all_and_kib_threshold() {
+    assert_eq!(parse_compute_defer_cold(None), ComputeDeferCold::Off);
+    assert_eq!(parse_compute_defer_cold(Some("")), ComputeDeferCold::Off);
+    assert_eq!(parse_compute_defer_cold(Some("0")), ComputeDeferCold::Off);
+    assert_eq!(parse_compute_defer_cold(Some("1")), ComputeDeferCold::All);
+    assert_eq!(parse_compute_defer_cold(Some("128")), ComputeDeferCold::MinKiB(128));
+    assert_eq!(parse_compute_defer_cold(Some("2")), ComputeDeferCold::MinKiB(2));
+    assert_eq!(parse_compute_defer_cold(Some("nope")), ComputeDeferCold::Off);
+}
+
+#[test]
+fn defer_cold_policy_keeps_builders_sync_and_defers_non_builders() {
+    force_compute_defer_cold(Some(ComputeDeferCold::All));
+    assert!(!should_defer_cold_compute(true, 200_000, 100), "builders stay synchronous");
+    assert!(!should_defer_cold_compute(false, 200_000, 0), "boot presents stay on the budget path");
+    assert!(should_defer_cold_compute(false, 200_000, 1), "world non-builder defers with =1");
+    force_compute_defer_cold(Some(ComputeDeferCold::MinKiB(100)));
+    assert!(!should_defer_cold_compute(false, 50 * 1024, 10), "tiny shaders under the KiB floor stay sync");
+    assert!(should_defer_cold_compute(false, 130 * 1024, 10), "office-sized CS defers at the KiB floor");
+    force_compute_defer_cold(Some(ComputeDeferCold::Off));
+    assert!(!should_defer_cold_compute(false, 200_000, 10));
+    force_compute_defer_cold(None);
 }
 
 #[test]

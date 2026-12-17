@@ -1618,6 +1618,7 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             emit_barrier_before_dispatch(idx, barrier_before, skip_leading_barrier);
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
         let mut wave_narrow_scope = None;
+        let mut used_resource_barrier = false;
         let narrow_override = !wave_narrow
             && barrier_before
             && barriers_enabled
@@ -1651,18 +1652,24 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                 scope
             };
             if emit_barrier {
-                let used_resources = buffer_only_synth
-                    && planned
-                        .resource_barriers
-                        .get(idx)
-                        .and_then(|o| o.as_deref())
-                        .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
-                if !used_resources {
+                used_resource_barrier = planned
+                    .resource_barriers
+                    .get(idx)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                if !used_resource_barrier {
                     e.memoryBarrierWithScope(scope);
                 }
-                wave_narrow_scope = Some(scope);
+                wave_narrow_scope = Some(if used_resource_barrier {
+                    MTLBarrierScope::Buffers
+                } else {
+                    scope
+                });
             }
-            if scope.contains(MTLBarrierScope::Textures) {
+            // Buffer-only resource lists must not clear deferred texture debt (v149 bug).
+            if (used_resource_barrier && !buffer_only_synth)
+                || (!used_resource_barrier && scope.contains(MTLBarrierScope::Textures))
+            {
                 wave_wrote_textures = false;
             }
         } else if narrow_override {
@@ -1675,19 +1682,25 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     buffer_only_synth,
                 )
             {
-                let used_resources = buffer_only_synth
-                    && planned
-                        .resource_barriers
-                        .get(idx)
-                        .and_then(|o| o.as_deref())
-                        .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
-                if !used_resources {
+                used_resource_barrier = planned
+                    .resource_barriers
+                    .get(idx)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                if !used_resource_barrier {
                     e.memoryBarrierWithScope(scope);
                 }
             }
         } else if !(wave_narrow && barriers_enabled) {
             if emit_barrier {
-                barriers.encode(e, barrier_before);
+                used_resource_barrier = planned
+                    .resource_barriers
+                    .get(idx)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                if !used_resource_barrier {
+                    barriers.encode(e, barrier_before);
+                }
             }
         }
         let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
@@ -1796,23 +1809,25 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             if frame_time::enabled() {
                 frame_time::count(Metric::Dispatches, 1);
                 frame_time::count(Metric::ComputeDispatches, 1);
-                if emit_barrier
-                    && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
+                if emit_barrier {
+                    if used_resource_barrier {
+                        frame_time::count(Metric::ComputeBarriersBuffers, 1);
+                    } else if let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
                         mode,
                         barriers_enabled,
                         pass_buffer_only,
                         barrier_before,
                         buffer_only_synth,
-                    )
-                {
-                    let metric = if scope.contains(MTLBarrierScope::Textures) {
-                        Metric::ComputeBarriersFull
-                    } else {
-                        Metric::ComputeBarriersBuffers
-                    };
-                    frame_time::count(metric, 1);
-                    if verify_diff {
-                        frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                    ) {
+                        let metric = if scope.contains(MTLBarrierScope::Textures) {
+                            Metric::ComputeBarriersFull
+                        } else {
+                            Metric::ComputeBarriersBuffers
+                        };
+                        frame_time::count(metric, 1);
+                        if verify_diff {
+                            frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                        }
                     }
                 }
             }
@@ -1820,6 +1835,12 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             if frame_time::enabled() {
                 frame_time::count(Metric::Dispatches, 1);
                 frame_time::count(Metric::ComputeDispatches, 1);
+            }
+        } else if used_resource_barrier {
+            if frame_time::enabled() {
+                frame_time::count(Metric::Dispatches, 1);
+                frame_time::count(Metric::ComputeDispatches, 1);
+                frame_time::count(Metric::ComputeBarriersBuffers, 1);
             }
         } else {
             barriers.record_dispatch(emit_barrier);

@@ -4422,7 +4422,13 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     list.set_graphics_pipeline(&pso, Topology::Triangles);
     list.set_graphics_binding(Some(Rc::new(Binding {
         name: "table_records_345".into(),
-        ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+        ps_heap_access: Some(StageHeapAccess {
+            unbounded: true,
+            unbounded_writes: false,
+            unbounded_textures: true,
+            unbounded_buffers: true,
+            bounded,
+        }),
         ..Default::default()
     })));
     list.draw_instanced(3, 1, 0, 0).unwrap();
@@ -5187,6 +5193,8 @@ fn submission_sync_prepares_table_textures(exact: bool) {
         ps_heap_access: (!exact).then_some(StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
+            unbounded_textures: true,
+            unbounded_buffers: true,
             bounded: vec![StageHeapElem::Table { slot: 0, offset: 3, writes: false }],
         }),
         ..Default::default()
@@ -5518,6 +5526,8 @@ fn bake_scan_fast_and_ensure_fast_match_legacy() {
         ps_heap_access: Some(StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
+            unbounded_textures: true,
+            unbounded_buffers: true,
             bounded: vec![StageHeapElem::Table { slot: 0, offset: 41, writes: false }],
         }),
         ..Default::default()
@@ -5613,6 +5623,8 @@ fn guest_vsharp_decoded_in_bake_scan_and_skipped_in_ensure() {
         ps_heap_access: Some(StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
+            unbounded_textures: true,
+            unbounded_buffers: true,
             bounded: vec![StageHeapElem::Table { slot: 0, offset: 11, writes: false }],
         }),
         ..Default::default()
@@ -5644,7 +5656,13 @@ fn guest_vsharp_decoded_in_bake_scan_and_skipped_in_ensure() {
             name: name.into(),
             heap: true,
             table_entries: vec![(0, 16)],
-            ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+            ps_heap_access: Some(StageHeapAccess {
+                unbounded: true,
+                unbounded_writes: false,
+                unbounded_textures: true,
+                unbounded_buffers: true,
+                bounded,
+            }),
             ..Default::default()
         })
     };
@@ -6043,6 +6061,8 @@ fn bake_discovers_bindless_indices_through_direct_guest_views() {
         heap: true,
         table_entries: vec![(0, 2)],
         ps_heap_access: Some(StageHeapAccess {
+            unbounded_textures: true,
+            unbounded_buffers: true,
             bounded: vec![StageHeapElem::Table { slot: 0, offset: 1, writes: false }],
             unbounded: false,
             unbounded_writes: false,

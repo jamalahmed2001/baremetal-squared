@@ -11667,8 +11667,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     |b| {
                                         let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
                                             && b.effective_unbounded_buffers();
-                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT) != 0
-                                            && b.ps.as_ref().is_none_or(|ps| ps.effective_unbounded_buffers());
+                                        // Prefer `b.ps` when kept; when the pixel Binding was
+                                        // filtered away, `ps_heap_access` still carries the
+                                        // texture/buffer split from `Binding::of`.
+                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT)
+                                            != 0
+                                            && match b.ps.as_ref() {
+                                                Some(ps) => ps.effective_unbounded_buffers(),
+                                                None => b.ps_heap_access.as_ref().map_or(
+                                                    true,
+                                                    StageHeapAccess::effective_unbounded_buffers,
+                                                ),
+                                            };
                                         vs_unbounded || ps_unbounded
                                     },
                                 ),
@@ -13235,6 +13245,8 @@ mod tests {
             heap_access: StageHeapAccess {
                 unbounded: false,
                 unbounded_writes: false,
+                unbounded_textures: false,
+                unbounded_buffers: false,
                 bounded: vec![],
             },
             ..Binding::default()
@@ -13250,6 +13262,8 @@ mod tests {
             heap_access: StageHeapAccess {
                 unbounded: false,
                 unbounded_writes: false,
+                unbounded_textures: false,
+                unbounded_buffers: false,
                 bounded: vec![StageHeapElem::Table {
                     slot: 0,
                     offset: 0,
@@ -13281,6 +13295,8 @@ mod tests {
             heap_access: StageHeapAccess {
                 unbounded: true,
                 unbounded_writes: false,
+                unbounded_textures: true,
+                unbounded_buffers: true,
                 bounded: vec![],
             },
             ..Binding::default()
@@ -13304,6 +13320,8 @@ mod tests {
                 heap_access: StageHeapAccess {
                     unbounded: true,
                     unbounded_writes: false,
+                    unbounded_textures: true,
+                    unbounded_buffers: true,
                     bounded: vec![],
                 },
                 ..Binding::default()
@@ -13311,11 +13329,15 @@ mod tests {
             ps_heap_access: Some(StageHeapAccess {
                 unbounded: true,
                 unbounded_writes: false,
+                unbounded_textures: true,
+                unbounded_buffers: true,
                 bounded: vec![],
             }),
             heap_access: StageHeapAccess {
                 unbounded: false,
                 unbounded_writes: false,
+                unbounded_textures: false,
+                unbounded_buffers: false,
                 bounded: vec![],
             },
             ..Binding::default()

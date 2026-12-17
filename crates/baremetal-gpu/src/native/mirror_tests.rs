@@ -3949,6 +3949,8 @@ fn reading(reach: u32) -> Binding {
         heap_access: StageHeapAccess {
             unbounded: false,
             unbounded_writes: false,
+            unbounded_textures: false,
+            unbounded_buffers: false,
             bounded: (0..reach).map(|offset| StageHeapElem::Table { slot: 0, offset, writes: false }).collect(),
         },
         ..Binding::default()
@@ -5009,6 +5011,8 @@ fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
         heap_access: StageHeapAccess {
             unbounded: false,
             unbounded_writes: false,
+            unbounded_textures: false,
+            unbounded_buffers: false,
             bounded: vec![
                 StageHeapElem::Table { slot: 0, offset: 0, writes: false },
                 StageHeapElem::Table { slot: 1, offset: 0, writes: false },
@@ -5026,6 +5030,8 @@ fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
         heap_access: StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
+            unbounded_textures: true,
+            unbounded_buffers: true,
             bounded: vec![
                 StageHeapElem::Table { slot: 0, offset: 0, writes: false },
                 StageHeapElem::RootPair { dword: 0, writes: true },
@@ -5045,6 +5051,8 @@ fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
         heap_access: StageHeapAccess {
             unbounded: false,
             unbounded_writes: false,
+            unbounded_textures: false,
+            unbounded_buffers: false,
             bounded: vec![
                 StageHeapElem::Table { slot: 0, offset: 0, writes: false },
                 StageHeapElem::Table { slot: 1, offset: 0, writes: true },
@@ -5064,6 +5072,8 @@ fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
             heap_access: StageHeapAccess {
                 unbounded: true,
                 unbounded_writes: true,
+                unbounded_textures: true,
+                unbounded_buffers: true,
                 bounded: vec![StageHeapElem::Table { slot: 1, offset: 0, writes: true }],
             },
             ..Binding::default()
@@ -5074,6 +5084,8 @@ fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
             heap_access: StageHeapAccess {
                 unbounded: false,
                 unbounded_writes: false,
+                unbounded_textures: false,
+                unbounded_buffers: false,
                 bounded: vec![StageHeapElem::Table { slot: 16, offset: 0, writes: true }],
             },
             ..Binding::default()
@@ -5082,6 +5094,8 @@ fn note_written_skips_read_only_tables_and_only_scans_uav_slots() {
             heap_access: StageHeapAccess {
                 unbounded: false,
                 unbounded_writes: false,
+                unbounded_textures: false,
+                unbounded_buffers: false,
                 bounded: vec![StageHeapElem::Fixed { index: 0, writes: true }],
             },
             ..Binding::default()
@@ -5777,6 +5791,8 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
     let stage = StageHeapAccess {
         unbounded: false,
         unbounded_writes: false,
+        unbounded_textures: false,
+        unbounded_buffers: false,
         bounded: vec![StageHeapElem::RootPair { dword: 2, writes: true }],
     };
     let mut prep = empty_prep();
@@ -5799,6 +5815,8 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
     let ps_stage = StageHeapAccess {
         unbounded: false,
         unbounded_writes: false,
+        unbounded_textures: false,
+        unbounded_buffers: false,
         bounded: vec![StageHeapElem::RootPair { dword: 1, writes: false }],
     };
     prep.ps_root = Some(RootArgs::default().constants(&[0, 14]));
@@ -5838,6 +5856,8 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
     let mixed_fail_stage = StageHeapAccess {
         unbounded: false,
         unbounded_writes: false,
+        unbounded_textures: false,
+        unbounded_buffers: false,
         bounded: vec![
             StageHeapElem::RootPair { dword: 0, writes: false },
             StageHeapElem::RootPair { dword: 1, writes: true },
@@ -5862,6 +5882,8 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
     let ro_fail_plus_pairs_stage = StageHeapAccess {
         unbounded: false,
         unbounded_writes: false,
+        unbounded_textures: false,
+        unbounded_buffers: false,
         bounded: vec![
             StageHeapElem::RootPair { dword: 0, writes: false },
             StageHeapElem::Pairs { writes: true },
@@ -5895,6 +5917,8 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
     let pairs_stage = StageHeapAccess {
         unbounded: false,
         unbounded_writes: false,
+        unbounded_textures: false,
+        unbounded_buffers: false,
         bounded: vec![StageHeapElem::Pairs { writes: true }],
     };
     let mut pairs_prep = empty_prep();
@@ -5939,6 +5963,8 @@ fn heap_access_propagates_unbounded_buffers_and_va_aliases() {
         heap_access: StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
+            unbounded_textures: true,
+            unbounded_buffers: false,
             bounded: Vec::new(),
         },
         unbounded_textures: true,
@@ -5955,6 +5981,8 @@ fn heap_access_propagates_unbounded_buffers_and_va_aliases() {
         heap_access: StageHeapAccess {
             unbounded: true,
             unbounded_writes: true,
+            unbounded_textures: false,
+            unbounded_buffers: true,
             bounded: Vec::new(),
         },
         unbounded_textures: false,
@@ -6006,6 +6034,8 @@ fn heap_access_propagates_unbounded_buffers_and_va_aliases() {
         heap_access: StageHeapAccess {
             unbounded: true,
             unbounded_writes: false,
+            unbounded_textures: false,
+            unbounded_buffers: true,
             bounded: Vec::new(),
         },
         unbounded_textures: false,
@@ -6015,6 +6045,14 @@ fn heap_access_propagates_unbounded_buffers_and_va_aliases() {
     let ha_draw_buf = submit_draw(draw_ps_buf);
     assert_eq!(ha_draw_buf.all_stages, STAGE_FIRST | STAGE_FRAGMENT);
     assert!(ha_draw_buf.unbounded_buffers);
+
+    // (c2) Filtered-away PS (`ps = None`) still carries texture-only split on `ps_heap_access`.
+    let mut draw_filtered_ps = tex_only.clone();
+    draw_filtered_ps.ps = None;
+    draw_filtered_ps.ps_heap_access = Some(tex_only.heap_access.clone());
+    let ha_filtered = submit_draw(draw_filtered_ps);
+    assert_eq!(ha_filtered.all_stages, STAGE_FIRST | STAGE_FRAGMENT);
+    assert!(!ha_filtered.unbounded_buffers);
 
     // (d) VA alias tracking: mapping a second VA to the same pool page flips `va_aliases` to true,
     //     and unmapping the alias restores `va_aliases` to false.
@@ -6050,13 +6088,13 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
         dwords: 4,
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
         views: vec![(1, super::super::list::View::Cbv)],
-        heap_access: StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() },
+        heap_access: StageHeapAccess::none(),
         ..Binding::default()
     };
     let ps_binding = Binding {
         dwords: 4,
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 1 }],
-        heap_access: StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() },
+        heap_access: StageHeapAccess::none(),
         ..Binding::default()
     };
     let vs_binding = Binding {
@@ -6064,7 +6102,7 @@ fn submit_arena_steady_state_execute_reuses_capacity_and_matches_pass_sequences(
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
         views: vec![(1, super::super::list::View::Cbv)],
         ps: Some(Rc::new(ps_binding)),
-        heap_access: StageHeapAccess { unbounded: false, unbounded_writes: false, bounded: Vec::new() },
+        heap_access: StageHeapAccess::none(),
         ..Binding::default()
     };
     let pso = Rc::new(ComputePso {

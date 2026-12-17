@@ -567,7 +567,7 @@ impl Msc {
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
-            fast_ir_enabled(),
+            fast_ir_for_dxil(dxil),
             msc_stage_flags_enabled(),
         )
     }
@@ -582,7 +582,7 @@ impl Msc {
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
-            fast_ir_enabled(),
+            fast_ir_for_dxil(dxil),
             msc_stage_flags_enabled(),
         )
     }
@@ -594,7 +594,7 @@ impl Msc {
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
-            fast_ir_enabled(),
+            fast_ir_for_dxil(dxil),
             msc_stage_flags_enabled(),
         )
     }
@@ -1020,17 +1020,20 @@ impl Msc {
                 };
                 sym::<SetSignature>(h, "IRCompilerSetGlobalRootSignature")(comp, signature);
             }
-            // Opt-in: strip MSC bounds checks (`BAREMETAL_FAST_IR=1`); own cache key (`fast-ir`).
-            let bounds = if !fast_ir_enabled() && layout.is_some_and(|l| l.bounds_checked) {
+            // Opt-in: strip MSC bounds checks (`BAREMETAL_FAST_IR=1` or `nobounds_compute`,
+            // `srt54558 #279`); own cache key (`fast-ir`).
+            let strip_bounds = fast_ir_for_dxil(dxil);
+            let bounds = if !strip_bounds && layout.is_some_and(|l| l.bounds_checked) {
                 BOUNDS_CHECK
             } else {
                 0
             };
-            if fast_ir_enabled() {
+            if strip_bounds {
                 static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                 let _ = LOGGED.get_or_init(|| {
                     tracing::info!(
-                        "BAREMETAL_FAST_IR=1: Metal Shader Converter bounds checks disabled (probe)"
+                        mode = ?fast_ir_mode(),
+                        "BAREMETAL_FAST_IR: Metal Shader Converter bounds checks stripped"
                     );
                 });
             }
@@ -1111,10 +1114,62 @@ impl Msc {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastIrMode {
+    Off,
+    /// `BAREMETAL_FAST_IR=1`: strip MSC bounds checks on all stages.
+    All,
+    /// `BAREMETAL_FAST_IR=nobounds_compute` (`srt54558 #279`): strip MSC bounds checks on compute
+    /// shaders only, keeping graphics bounds and any BLAKE3-allowlisted `BAREMETAL_BOUNDS_SHADERS`.
+    ComputeOnly,
+}
+
+fn fast_ir_mode() -> FastIrMode {
+    static MODE: std::sync::OnceLock<FastIrMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("BAREMETAL_FAST_IR").as_deref() {
+        Ok("1") => FastIrMode::All,
+        Ok("nobounds_compute") => FastIrMode::ComputeOnly,
+        _ => FastIrMode::Off,
+    })
+}
+
+fn bounds_allowlist() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("BAREMETAL_BOUNDS_SHADERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn fast_ir_for_dxil(dxil: &[u8]) -> bool {
+    match fast_ir_mode() {
+        FastIrMode::Off => false,
+        FastIrMode::All => true,
+        FastIrMode::ComputeOnly => {
+            if dxil_program_kind(dxil) != Some(5) {
+                return false;
+            }
+            let allow = bounds_allowlist();
+            if !allow.is_empty() {
+                let hash = blake3::hash(dxil).to_hex();
+                let prefix = &hash.as_str()[..16];
+                if allow.iter().any(|h| h == prefix) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 /// `BAREMETAL_FAST_IR=1`: skip MSC software bounds checks (opt-in probe). Default off.
+#[cfg(test)]
 fn fast_ir_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("BAREMETAL_FAST_IR").as_deref() == Ok("1"))
+    fast_ir_mode() == FastIrMode::All
 }
 
 /// `BAREMETAL_MSC_STAGE_FLAGS=1`: stage-aware MSC flags (opt-in). Default off.
