@@ -110,6 +110,11 @@ impl Bits {
         false
     }
 
+    #[inline]
+    fn has_any_in_range(&self, start: usize, end: usize) -> bool {
+        self.any_in_range(start, end)
+    }
+
     #[cfg(target_os = "macos")]
     fn for_each_in_range(&self, start: usize, end: usize, mut f: impl FnMut(usize)) {
         if start >= end || start / 64 >= self.0.len() { return; }
@@ -435,6 +440,12 @@ impl GuestHeap {
     #[inline]
     pub(super) fn has_typed_candidates(&self) -> bool {
         self.typed_candidates_count != 0
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn has_typed_candidates_in_range(&self, start: usize, end: usize) -> bool {
+        self.typed_candidates_count != 0 && self.typed_candidates.has_any_in_range(start, end)
     }
 
     #[inline]

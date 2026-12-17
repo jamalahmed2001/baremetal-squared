@@ -2295,13 +2295,13 @@ fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Me
             && next
                 .color
                 .iter()
-                .any(|n| n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture))
+                .any(|n| n.clear.is_none() && same_merge_tex(n.texture, c.texture))
     });
     // Per-plane fold: complementary depth/stencil clears OK; apply_folded_clear writes only present planes.
     let depth_ok = match (&clear.depth, &next.depth) {
         (None, _) => true,
         (Some(c), Some(n)) => {
-            tex_ptr(c.texture) == tex_ptr(n.texture)
+            same_merge_tex(c.texture, n.texture)
                 && fits(c.texture)
                 && (c.clear.is_none() || n.clear.is_none())
                 && (c.clear_stencil.is_none() || n.clear_stencil.is_none())
@@ -2441,7 +2441,7 @@ fn try_extend_coalesced_clears<'a>(
         }
         if colors
             .iter()
-            .any(|e| tex_ptr(e.texture) == tex_ptr(c.texture))
+            .any(|e| same_merge_tex(e.texture, c.texture))
         {
             continue;
         }
@@ -2452,7 +2452,7 @@ fn try_extend_coalesced_clears<'a>(
     }
     if let Some(d) = &rp.depth {
         if let Some(have) = depth.as_ref() {
-            if tex_ptr(have.texture) != tex_ptr(d.texture) {
+            if !same_merge_tex(have.texture, d.texture) {
                 return false;
             }
         }
@@ -2461,7 +2461,7 @@ fn try_extend_coalesced_clears<'a>(
         let Some(v) = c.clear else { continue };
         if let Some(slot) = colors
             .iter_mut()
-            .find(|e| tex_ptr(e.texture) == tex_ptr(c.texture))
+            .find(|e| same_merge_tex(e.texture, c.texture))
         {
             slot.clear = Some(v);
         } else {
@@ -2473,7 +2473,7 @@ fn try_extend_coalesced_clears<'a>(
     }
     if let Some(d) = &rp.depth {
         match depth {
-            Some(have) if tex_ptr(have.texture) == tex_ptr(d.texture) => {
+            Some(have) if same_merge_tex(have.texture, d.texture) => {
                 if d.clear.is_some() {
                     have.clear = d.clear;
                 }
@@ -2632,7 +2632,7 @@ fn apply_folded_clear(
     for c in &clear.color {
         let Some(v) = c.clear else { continue };
         for (i, n) in rp.color.iter().enumerate() {
-            if tex_ptr(n.texture) == tex_ptr(c.texture) {
+            if same_merge_tex(n.texture, c.texture) {
                 // SAFETY: colour attachment index below 8.
                 let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
                 a.setLoadAction(MTLLoadAction::Clear);
@@ -2641,7 +2641,7 @@ fn apply_folded_clear(
         }
     }
     if let (Some(cd), Some(nd)) = (&clear.depth, &rp.depth)
-        && tex_ptr(cd.texture) == tex_ptr(nd.texture)
+        && same_merge_tex(cd.texture, nd.texture)
     {
         if let Some(v) = cd.clear {
             let da = desc.depthAttachment();
@@ -2664,7 +2664,7 @@ fn folded_depth_stencil_values(
     let mut stencil = None;
     for clear in clears {
         if let (Some(cd), Some(nd)) = (&clear.depth, &next.depth)
-            && tex_ptr(cd.texture) == tex_ptr(nd.texture)
+            && same_merge_tex(cd.texture, nd.texture)
         {
             if let Some(v) = cd.clear {
                 depth = Some(v);
@@ -2686,7 +2686,7 @@ fn folded_color_clear_values(
         for c in &clear.color {
             let Some(v) = c.clear else { continue };
             for (i, n) in next.color.iter().enumerate() {
-                if tex_ptr(n.texture) == tex_ptr(c.texture) {
+                if same_merge_tex(n.texture, c.texture) {
                     out[i] = Some(v);
                 }
             }
@@ -3292,8 +3292,10 @@ mod clear_color_tests {
 #[cfg(test)]
 mod multi_clear_fold_tests {
     use super::*;
+    use baremetal_backend::backend::ComputeBackend as _;
     use baremetal_backend::resources::{
-        ColorTarget, DepthTarget, Format, Pass, RenderPass, TextureDesc,
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, ResourceBackend as _, TexDim,
+        TextureDesc, ViewDesc,
     };
 
     fn rt_tex(m: &Metal) -> Texture {
@@ -3627,6 +3629,80 @@ mod multi_clear_fold_tests {
         let mut draw_depth2 = draw_gbuffer(&rt0, &rt1, &ds);
         draw_depth2.depth.as_mut().unwrap().clear = Some(0.5);
         assert!(!clear_fold_compatible(&cd2, &draw_depth2));
+    }
+
+    #[test]
+    fn clear_fold_matches_sibling_attachment_views() {
+        // Opt-in before OnceLock init; no-op if another test already read the flag.
+        // SAFETY: test-only env init before reading `merge_same_targets_enabled`.
+        unsafe { std::env::set_var("BAREMETAL_MERGE_SAME_TARGETS", "1") };
+        let Ok(m) = Metal::new() else { return };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = m.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            m.create_texture_view(
+                t,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (mip, 1),
+                    slices: (slice, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap()
+        };
+        let a = view(&texture, 0, 1);
+        // Bypass `Texture::views` cache to build a genuinely distinct sibling MTLTexture wrapper.
+        let mut b = a.shallow_snapshot();
+        // SAFETY: valid mip 0 / slice 1 range matching `a` on the same parent texture.
+        b.tex = unsafe {
+            texture
+                .tex
+                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                    a.tex.pixelFormat(),
+                    a.tex.textureType(),
+                    objc2_foundation::NSRange { location: 0, length: 1 },
+                    objc2_foundation::NSRange { location: 1, length: 1 },
+                )
+        }
+        .unwrap();
+        let bad = view(&texture, 1, 1);
+        assert!(same_attachment_view(&a, &b));
+        assert!(!same_attachment_view(&a, &bad));
+        assert!(tex_ptr(&a) != tex_ptr(&b), "distinct MTLTexture wrappers");
+
+        let clear = clear_color(&a, [0.25, 0.5, 0.75, 1.0]);
+        let draw = RenderPass {
+            color: vec![ColorTarget {
+                texture: &b,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let clear_bad = clear_color(&bad, [1.0, 0.0, 0.0, 1.0]);
+
+        if merge_same_targets_enabled() {
+            assert!(clear_fold_compatible(&clear, &draw));
+            assert_eq!(
+                folded_color_clear_values(&[&clear], &draw),
+                vec![Some([0.25, 0.5, 0.75, 1.0])]
+            );
+            assert!(!clear_fold_compatible(&clear_bad, &draw));
+            assert_eq!(folded_color_clear_values(&[&clear_bad], &draw), vec![None]);
+        } else {
+            // Default-off path: distinct wrappers must not fold via tex_ptr alone.
+            assert!(!clear_fold_compatible(&clear, &draw));
+            assert_eq!(folded_color_clear_values(&[&clear], &draw), vec![None]);
+        }
     }
 
     fn noop_pass<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {

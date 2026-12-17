@@ -2668,7 +2668,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .any(|r| matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource))
     }
 
-    /// Single-pass gate: true only when typed pending / guests / heap-explicit work exists.
+    /// Single-pass gate: true only when typed pending / guests / heap-explicit work exists
+    /// in a bound table span (or heap-explicit when the shader indexes the resource heap).
     #[inline]
     fn needs_typed_materialize(
         root: &[Option<Root<B>>],
@@ -2687,16 +2688,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return true;
         }
-        for r in root {
-            let Some(Root::Table(h, _)) = r else { continue };
+        let masks = binding.and_then(|b| match &b.ps {
+            Some(p) => super::list::combine_typed_buf_masks(b.typed_buf_masks, p.typed_buf_masks),
+            None => b.typed_buf_masks,
+        });
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
                 continue;
             }
-            if !h.typed_pending.borrow().is_empty() {
-                return true;
+            if let Some(m) = masks {
+                if m.get(slot).copied().unwrap_or(0) == 0 {
+                    continue;
+                }
+            }
+            let check = table_check_count(slot, binding, Self::TABLE_CHECK);
+            let end = (*at + check).min(h.count);
+            if *at >= end {
+                continue;
+            }
+            {
+                let p = h.typed_pending.borrow();
+                if !p.is_empty() && p.has_any_in_range(*at..end) {
+                    return true;
+                }
             }
             #[cfg(target_os = "macos")]
-            if h.guest.borrow().has_typed_candidates() {
+            if h.guest.borrow().has_typed_candidates_in_range(*at, end) {
                 return true;
             }
         }
@@ -14965,7 +14983,8 @@ mod tests {
         assert!(!heap.typed_pending.borrow().contains(0));
     }
 
-    /// `needs_typed_materialize` skips Metric::Typed when typed_buffers is set but nothing is pending.
+    /// `needs_typed_materialize` skips Metric::Typed when typed_buffers is set but nothing is pending
+    /// in the bound table span (`*at..end`), and when the slot's `typed_buf_masks` bit is 0.
     #[cfg(target_os = "macos")]
     #[test]
     fn needs_typed_materialize_fast_skip_and_pending() {
@@ -14999,9 +15018,51 @@ mod tests {
                 Some(&binding),
                 None
             ),
-            "non-empty typed_pending must enter materialize"
+            "pending typed bit inside *at..end must enter materialize"
         );
         table.typed_pending.borrow_mut().set(0, false, false);
+
+        // Heap-wide pending outside the bound span must not trip Metric::Typed.
+        let wide = [0u32; 256];
+        let wide_start = wide.as_ptr() as u64;
+        let wide_table = h.heap(HeapKind::Resource, wide_start, 64).unwrap();
+        let wide_root = [Some(Root::Table(wide_table.clone(), 0))];
+        // table_entries (0,4) → check = max(TABLE_CHECK=16, 4) = 16 → span 0..16.
+        wide_table.typed_pending.borrow_mut().set(32, true, false);
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &wide_root,
+                Some(&binding),
+                None
+            ),
+            "pending typed bit outside *at..end must skip Metric::Typed"
+        );
+        wide_table.typed_pending.borrow_mut().set(32, false, false);
+        wide_table.typed_pending.borrow_mut().set(5, true, false);
+        assert!(
+            NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &wide_root,
+                Some(&binding),
+                None
+            ),
+            "pending typed bit inside *at..end must enter materialize"
+        );
+
+        let masked = Binding {
+            table_entries: vec![(0, 4)],
+            typed_buffers: true,
+            typed_buf_masks: Some([0u64; 16]),
+            ..Binding::default()
+        };
+        assert!(
+            !NativeHost::<super::mirror_tests::Recording>::needs_typed_materialize(
+                &wide_root,
+                Some(&masked),
+                None
+            ),
+            "slot with typed_buf_masks bit 0 must skip Metric::Typed"
+        );
+        wide_table.typed_pending.borrow_mut().set(5, false, false);
 
         let heap_binding = Binding {
             table_entries: vec![(0, 4)],
