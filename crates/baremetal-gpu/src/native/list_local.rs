@@ -2729,6 +2729,10 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if glue::skipped_pipeline(l.pipeline) {
+            glue::dropped("a dispatch skipped by BAREMETAL_SKIP_PIPELINES");
+            return true;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -2788,6 +2792,10 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if glue::skipped_pipeline(l.pipeline) {
+            glue::dropped("a dispatch skipped by BAREMETAL_SKIP_PIPELINES");
+            return true;
+        }
         if glue::skip_builder_dispatches(l.pipeline, 1) {
             return true;
         }
@@ -2851,6 +2859,10 @@ pub(super) fn try_dispatch_mesh(
     }
     let records = u64::from(n);
     glue::with_plain_list_inner(this, |l| {
+        if glue::skipped_pipeline(l.pipeline) {
+            glue::dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
+            return true;
+        }
         if !l.targets_ready {
             for _ in 0..n {
                 glue::refuse_mesh(MeshRefusal::NoPipeline, record.is_some());
@@ -2935,6 +2947,10 @@ enum FastGraphics {
 }
 
 fn resolve_fast_graphics(l: &mut MetalList, one: bool, records: u32) -> FastGraphics {
+    if glue::skipped_pipeline(l.pipeline) {
+        glue::dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
+        return FastGraphics::Dropped;
+    }
     if !l.targets_ready {
         glue::dropped("a draw of a pass whose render targets the host cannot make");
         return FastGraphics::Dropped;
@@ -3163,6 +3179,10 @@ pub(super) fn try_indirect_dispatch(
         return false;
     }
     glue::with_plain_list_inner(this, |l| {
+        if glue::skipped_pipeline(l.pipeline) {
+            glue::dropped("a dispatch skipped by BAREMETAL_SKIP_PIPELINES");
+            return true;
+        }
         if glue::skip_builder_dispatches(l.pipeline, max) {
             return true;
         }
