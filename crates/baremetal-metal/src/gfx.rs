@@ -1306,13 +1306,35 @@ fn use_private_target_inner(d: &TextureDesc, min_width: usize, private_depth: bo
     use_private_target_with_uavs(d, min_width, private_depth, false)
 }
 
+/// 2D UAV shapes copied back to title memory every frame by `BackMode::Water`
+/// (`crates/baremetal-gpu/src/native/textures.rs`):
+/// - `(256, 256, DXGI 41 = R32Float)` (height, 256 KiB)
+/// - `(256, 256, DXGI 16 = Rg32Float)` (displacement, 512 KiB)
+/// - `(64, 64, DXGI 16 = Rg32Float)` (reduced displacement, 32 KiB)
+/// - `(128, 128, DXGI 36 = Rg16Uint)` (min/max, 64 KiB)
+///
+/// Kept `MTLStorageMode::Shared` so per-frame CPU copy-back reads via direct
+/// `MTLTexture::getBytes` instead of allocating a staging buffer and blocking on
+/// `cb.waitUntilCompleted()` on a sync blit queue under the global `TITLE` mutex.
+fn is_water_copyback_uav(d: &TextureDesc) -> bool {
+    d.unordered_access
+        && d.dim == TexDim::D2
+        && d.depth_or_layers.max(1) == 1
+        && matches!(
+            (d.width, d.height, d.format),
+            (256, 256, Format::R32Float | Format::Rg32Float)
+                | (64, 64, Format::Rg32Float)
+                | (128, 128, Format::Rg16Uint)
+        )
+}
+
 fn use_private_target_with_uavs(
     d: &TextureDesc,
     min_width: usize,
     private_depth: bool,
     private_uavs: bool,
 ) -> bool {
-    if min_width == 0 {
+    if min_width == 0 || is_water_copyback_uav(d) {
         return false;
     }
     // Private D32/D16 → Apple9 Hi-Z; D32FloatS8 stays Shared (stencil plane / blit options).
@@ -1391,6 +1413,89 @@ mod private_target {
         assert!(!use_private_target_with_uavs(&bc, 256, false, true));
         assert!(!omits_pixel_format_view_with_uavs(&bc, 1, true, true));
     }
+
+    #[test]
+    fn use_private_uavs_keeps_water_copyback_uavs_shared() {
+        for (w, h, format) in [
+            (256, 256, Format::R32Float),
+            (256, 256, Format::Rg32Float),
+            (64, 64, Format::Rg32Float),
+            (128, 128, Format::Rg16Uint),
+        ] {
+            for render_target in [false, true] {
+                let mut d = TextureDesc::d2(format, w, h);
+                d.unordered_access = true;
+                d.render_target = render_target;
+                assert!(
+                    !use_private_target_with_uavs(&d, 64, false, true),
+                    "water UAV {w}x{h} {format:?} rt={render_target} must stay Shared"
+                );
+                assert!(
+                    !omits_pixel_format_view_with_uavs(&d, 1, true, true),
+                    "water UAV {w}x{h} {format:?} rt={render_target} must keep PixelFormatView"
+                );
+            }
+        }
+
+        // Non-UAV render targets of the same shape still use Private (and omit PFV for R32Float).
+        let mut r32_rt = TextureDesc::d2(Format::R32Float, 256, 256);
+        r32_rt.render_target = true;
+        assert!(use_private_target_with_uavs(&r32_rt, 256, false, true));
+        assert!(omits_pixel_format_view_with_uavs(&r32_rt, 1, true, true));
+
+        let mut rg32_rt = TextureDesc::d2(Format::Rg32Float, 256, 256);
+        rg32_rt.render_target = true;
+        assert!(use_private_target_with_uavs(&rg32_rt, 256, false, true));
+
+        // Other 256+ UAVs still use Private when BAREMETAL_PRIVATE_UAVS=1.
+        for (dim, layers, w, h, format) in [
+            (TexDim::D2, 1, 256, 256, Format::Rgba16Float),
+            (TexDim::D2, 1, 512, 512, Format::R32Float),
+            (TexDim::D2, 1, 512, 512, Format::Rg32Float),
+            (TexDim::D2, 1, 256, 256, Format::Rgba8Unorm),
+            (TexDim::D2Array, 2, 256, 256, Format::R32Float),
+        ] {
+            let mut uav = TextureDesc::d2(format, w, h);
+            uav.dim = dim;
+            uav.depth_or_layers = layers;
+            uav.unordered_access = true;
+            assert!(
+                use_private_target_with_uavs(&uav, 256, false, true),
+                "non-water UAV {dim:?}x{layers} {w}x{h} {format:?} should still use Private"
+            );
+        }
+    }
+
+    #[test]
+    fn read_texture_completed_reads_shared_and_rejects_invalid() {
+        let Ok(m) = Metal::new() else { return };
+        let mut d = TextureDesc::d2(Format::R32Float, 4, 4);
+        d.unordered_access = true;
+        let tex = m.create_texture(&d).unwrap();
+        assert_eq!(MTLResource::storageMode(&*tex.tex), MTLStorageMode::Shared);
+
+        // Verify all-0xA5 and all-0x5A payloads read back directly without false refusal.
+        for pattern in [0xA5u8, 0x5Au8, 0x3Cu8] {
+            let src = vec![pattern; 4 * 4 * 4];
+            m.upload_texture(&tex, 0, 0, &src, 4 * 4, 0);
+            let mut out = vec![0u8; src.len()];
+            assert!(m.read_texture_completed(&tex, 0, 0, &mut out, 4 * 4, 0));
+            assert_eq!(out, src);
+        }
+
+        // Refused transfer (buffer too small) returns false without mutating out.
+        let mut tiny = [0xEEu8; 4];
+        assert!(!m.read_texture_completed(&tex, 0, 0, &mut tiny, 4 * 4, 0));
+        assert_eq!(tiny, [0xEEu8; 4]);
+
+        // Combined depth+stencil returns false (Metal getBytes yields no bytes).
+        let mut ds = TextureDesc::d2(Format::D32FloatS8, 4, 4);
+        ds.render_target = true;
+        let ds_tex = m.create_texture(&ds).unwrap();
+        let mut out = vec![0x77u8; 4 * 4 * 4];
+        assert!(!m.read_texture_completed(&ds_tex, 0, 0, &mut out, 4 * 4, 0));
+        assert!(out.iter().all(|&b| b == 0x77));
+    }
 }
 
 enum StageDir<'a> {
@@ -1399,6 +1504,7 @@ enum StageDir<'a> {
 }
 
 /// Blit-stages CPU upload/readback for `MTLStorageMode::Private` textures on a dedicated queue.
+/// Returns `true` if the blit completed (or had 0 bytes to transfer).
 fn stage_texture_raw(
     tex: &ProtocolObject<dyn MTLTexture>,
     (mip, slice): (usize, usize),
@@ -1406,7 +1512,7 @@ fn stage_texture_raw(
     [w, h]: [usize; 2],
     row_pitch: usize,
     dir: StageDir<'_>,
-) {
+) -> bool {
     struct SyncQueue(Retained<ProtocolObject<dyn MTLCommandQueue>>);
     // SAFETY: MTLCommandQueue is thread-safe for commandBuffer() creation across threads.
     unsafe impl Send for SyncQueue {}
@@ -1416,15 +1522,15 @@ fn stage_texture_raw(
     let q_slot = QUEUE.get_or_init(|| dev.newCommandQueue().map(SyncQueue));
     let Some(SyncQueue(queue)) = q_slot else {
         tracing::warn!("private texture stage skipped: no command queue");
-        return;
+        return false;
     };
     let bytes = row_pitch * h;
     if bytes == 0 {
-        return;
+        return true;
     }
     let buf = match &dir {
         StageDir::Upload(data) => {
-            let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+            let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return false };
             // SAFETY: `data` covers at least `bytes.min(data.len())` bytes (`transfer_fits_raw`).
             unsafe {
                 dev.newBufferWithBytes_length_options(
@@ -1438,11 +1544,11 @@ fn stage_texture_raw(
     };
     let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
         tracing::warn!(bytes, "private texture stage skipped: no staging buffer or CB");
-        return;
+        return false;
     };
     let Some(blit) = cb.blitCommandEncoder() else {
         tracing::warn!("private texture stage skipped: no blit encoder");
-        return;
+        return false;
     };
     let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
     let region = MTLSize { width: w, height: h, depth: 1 };
@@ -1462,7 +1568,7 @@ fn stage_texture_raw(
     cb.waitUntilCompleted();
     if cb.status() != MTLCommandBufferStatus::Completed {
         tracing::warn!(status = ?cb.status(), "private texture stage failed");
-        return;
+        return false;
     }
     if let StageDir::Read(out) = dir {
         let n = bytes.min(out.len());
@@ -1470,6 +1576,52 @@ fn stage_texture_raw(
         let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
         out[..n].copy_from_slice(src);
     }
+    true
+}
+
+fn read_texture_raw(
+    t: &Texture,
+    mip: usize,
+    slice: usize,
+    out: &mut [u8],
+    row_pitch: usize,
+    slice_pitch: usize,
+) -> bool {
+    if matches!(t.format, Format::D32FloatS8 | Format::X32Stencil8) {
+        return false;
+    }
+    let (w, h, d) = (
+        (t.tex.width() >> mip).max(1),
+        (t.tex.height() >> mip).max(1),
+        (t.tex.depth() >> mip).max(1),
+    );
+    if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
+        return false;
+    }
+    if MTLResource::storageMode(&*t.tex) == MTLStorageMode::Private {
+        return stage_texture_raw(&t.tex, (mip, slice), [0, 0], [w, h], row_pitch, StageDir::Read(out));
+    }
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: size([w, h, d]),
+    };
+    let is_1d = matches!(
+        t.tex.textureType(),
+        MTLTextureType::Type1D | MTLTextureType::Type1DArray
+    );
+    // SAFETY: `out` covers the region at the given pitches.
+    unsafe {
+        t.tex
+            .getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                NonNull::new(out.as_mut_ptr().cast()).unwrap(),
+                if is_1d { 0 } else { row_pitch },
+                if is_1d { 0 } else { slice_pitch },
+                region,
+                mip,
+                slice,
+            )
+    };
+    true
 }
 
 fn upload_texture_raw(
@@ -3158,6 +3310,7 @@ fn omits_pixel_format_view_with_uavs(
     private_uavs: bool,
 ) -> bool {
     if !no_pfv
+        || is_water_copyback_uav(d)
         || d.dim != TexDim::D2
         || d.depth_or_layers.max(1) != 1
         || d.mips.max(1) != 1
@@ -4043,38 +4196,19 @@ impl ResourceBackend for Metal {
         slice_pitch: usize,
     ) {
         async_encode::drain();
-        let (w, h, d) = (
-            (t.tex.width() >> mip).max(1),
-            (t.tex.height() >> mip).max(1),
-            (t.tex.depth() >> mip).max(1),
-        );
-        if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
-            return;
-        }
-        if MTLResource::storageMode(&*t.tex) == MTLStorageMode::Private {
-            stage_texture_raw(&t.tex, (mip, slice), [0, 0], [w, h], row_pitch, StageDir::Read(out));
-            return;
-        }
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: size([w, h, d]),
-        };
-        let is_1d = matches!(
-            t.tex.textureType(),
-            MTLTextureType::Type1D | MTLTextureType::Type1DArray
-        );
-        // SAFETY: `out` covers the region at the given pitches.
-        unsafe {
-            t.tex
-                .getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
-                    NonNull::new(out.as_mut_ptr().cast()).unwrap(),
-                    if is_1d { 0 } else { row_pitch },
-                    if is_1d { 0 } else { slice_pitch },
-                    region,
-                    mip,
-                    slice,
-                )
-        };
+        let _ = read_texture_raw(t, mip, slice, out, row_pitch, slice_pitch);
+    }
+
+    fn read_texture_completed(
+        &self,
+        t: &Texture,
+        mip: usize,
+        slice: usize,
+        out: &mut [u8],
+        row_pitch: usize,
+        slice_pitch: usize,
+    ) -> bool {
+        read_texture_raw(t, mip, slice, out, row_pitch, slice_pitch)
     }
 
     fn create_sampler(&self, d: &SamplerDesc) -> Result<Sampler, String> {

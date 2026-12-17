@@ -529,6 +529,29 @@ pub trait ResourceBackend: ComputeBackend {
         row_pitch: usize,
         slice_pitch: usize,
     );
+
+    /// Like [`Self::read_texture`], when the caller has already verified via a completed GPU fence
+    /// that the submission writing `tex` finished. Backends with an async encode worker may skip
+    /// draining unrelated later command buffers before reading `tex`. Returns `true` if the host
+    /// read wrote `out`, or `false` if the transfer was refused or failed.
+    fn read_texture_completed(
+        &self,
+        tex: &Self::Texture,
+        mip: usize,
+        slice: usize,
+        out: &mut [u8],
+        row_pitch: usize,
+        slice_pitch: usize,
+    ) -> bool {
+        for fill in [0xA5u8, 0x5A] {
+            out.fill(fill);
+            self.read_texture(tex, mip, slice, out, row_pitch, slice_pitch);
+            if out.iter().any(|&b| b != fill) {
+                return true;
+            }
+        }
+        false
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Self::Sampler, String>;
 }
 
