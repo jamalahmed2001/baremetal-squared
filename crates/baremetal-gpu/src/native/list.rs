@@ -3066,15 +3066,36 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 }
 
 impl<B: GraphicsBackend> NativeList<B> {
-    /// Whether `cmd` is a heap-reading draw/dispatch [`HeapDrawScan::visit_native_list`] would visit.
+    /// True if root has Table, View, or Constants (only bindless sources HeapDrawScan reads).
+    #[inline]
+    fn root_has_bindless_source(root: &[Option<Root<B>>]) -> bool {
+        root.iter()
+            .any(|r| matches!(r, Some(Root::Table(..) | Root::View(_) | Root::Constants(_))))
+    }
+
+    /// Whether `cmd` is a heap-reading draw/dispatch [`HeapDrawScan::visit_native_list`] would visit
+    /// with any chance of discovering indices (resource heap + bindless root source).
     #[inline]
     fn cmd_is_heap_draw_indexed(cmd: &Cmd<B>) -> bool {
         match cmd {
-            Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } => {
-                super::textures::bake::is_heap_draw(b)
+            Cmd::Draw {
+                binding: Some(b),
+                heaps: (Some(_), _),
+                root,
+                ..
+            } => {
+                super::textures::bake::is_heap_draw(b) && Self::root_has_bindless_source(root)
             }
-            Cmd::Dispatch { pso, heaps: (Some(_), _), .. } => {
-                pso.binding.as_ref().is_some_and(super::textures::bake::is_heap_draw)
+            Cmd::Dispatch {
+                pso,
+                heaps: (Some(_), _),
+                root,
+                ..
+            } => {
+                pso.binding
+                    .as_ref()
+                    .is_some_and(super::textures::bake::is_heap_draw)
+                    && Self::root_has_bindless_source(root)
             }
             _ => false,
         }
@@ -4151,14 +4172,21 @@ mod heap_draw_cmds_tests {
         assert!(l.heap_draw_cmds.is_empty());
         assert!(l.table_cmds.is_empty());
 
+        // Empty root: heap-draw scan would no-op — not indexed.
         l.dispatch(1, 1, 1).unwrap();
-        assert_eq!(l.heap_draw_cmds, vec![1]);
+        assert!(l.heap_draw_cmds.is_empty());
         assert!(l.table_cmds.is_empty(), "no Root::Table bound yet");
         assert_eq!(l.heap_draw_cmds_synced, 2);
 
+        l.set_compute_root_constants(0, &[7]);
+        l.dispatch(1, 1, 1).unwrap();
+        assert_eq!(l.heap_draw_cmds, vec![2]);
+        assert!(l.table_cmds.is_empty());
+
         l.copy_buffer_region(0x1000, 0x2000, 16);
+        l.set_graphics_root_constants(0, &[3]);
         l.draw_instanced(3, 1, 0, 0).unwrap();
-        assert_eq!(l.heap_draw_cmds, vec![1, 3]);
+        assert_eq!(l.heap_draw_cmds, vec![2, 4]);
         assert!(l.table_cmds.is_empty());
         assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
 
@@ -4167,7 +4195,7 @@ mod heap_draw_cmds_tests {
         assert!(l.heap_draw_cmds.is_empty());
         assert!(l.table_cmds.is_empty());
         assert_eq!(l.heap_draw_cmds_synced, 0);
-        assert_eq!(cut.heap_draw_cmds, vec![1, 3]);
+        assert_eq!(cut.heap_draw_cmds, vec![2, 4]);
         assert!(cut.table_cmds.is_empty());
         assert_eq!(cut.heap_draw_cmds_synced, cut.cmds.len());
 
@@ -4177,6 +4205,7 @@ mod heap_draw_cmds_tests {
             threads: [64, 1, 1],
             binding: Some(heap_binding()),
         }));
+        l.set_compute_root_constants(0, &[1]);
         l.dispatch(1, 1, 1).unwrap();
         assert_eq!(l.heap_draw_cmds, vec![0]);
         l.reset();

@@ -222,7 +222,8 @@ impl<'a> Order<'a> {
     }
 
     /// Persistent queue-wide fence (`BAREMETAL_QUEUE_FENCE_ORDER`): one `MTLFence` shared across CBs.
-    fn with_persistent_fence(
+    /// Also used for main-thread guest encode before the async worker continues on the same `qf`.
+    pub(super) fn with_persistent_fence(
         dev: &'a ProtocolObject<dyn MTLDevice>,
         fence: MtlFence,
         started: bool,
@@ -1290,11 +1291,27 @@ fn private_depth_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_PRIVATE_DEPTH").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_PRIVATE_UAVS=1`: also allocate concrete 2D/2DArray UAV textures as Private
+/// (and omit `PixelFormatView` when `BAREMETAL_RT_NO_PFV=1`) for Apple9 lossless compression (default OFF).
+fn private_uavs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PRIVATE_UAVS").as_deref() == Ok("1"))
+}
+
 fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
-    use_private_target_inner(d, min_width, private_depth_enabled())
+    use_private_target_with_uavs(d, min_width, private_depth_enabled(), private_uavs_enabled())
 }
 
 fn use_private_target_inner(d: &TextureDesc, min_width: usize, private_depth: bool) -> bool {
+    use_private_target_with_uavs(d, min_width, private_depth, false)
+}
+
+fn use_private_target_with_uavs(
+    d: &TextureDesc,
+    min_width: usize,
+    private_depth: bool,
+    private_uavs: bool,
+) -> bool {
     if min_width == 0 {
         return false;
     }
@@ -1308,7 +1325,8 @@ fn use_private_target_inner(d: &TextureDesc, min_width: usize, private_depth: bo
     {
         return true;
     }
-    d.render_target
+    let colour_ok = d.render_target || (private_uavs && !d.render_target && d.unordered_access);
+    colour_ok
         && d.width >= min_width
         && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
         && !d.format.is_depth()
@@ -1352,6 +1370,26 @@ mod private_target {
         assert!(!use_private_target_inner(&uav, 256, true));
         assert!(!use_private_target_inner(&d32, 0, true));
         assert!(!use_private_target_inner(&depth_rt(Format::D32Float, 128), 256, true));
+    }
+
+    #[test]
+    fn use_private_uavs_opt_in() {
+        let mut uav = TextureDesc::d2(Format::Rgba16Float, 256, 256);
+        uav.unordered_access = true;
+        assert!(!use_private_target_with_uavs(&uav, 256, false, false));
+        assert!(!omits_pixel_format_view_with_uavs(&uav, 1, true, false));
+        assert!(use_private_target_with_uavs(&uav, 256, false, true));
+        assert!(omits_pixel_format_view_with_uavs(&uav, 1, true, true));
+
+        let mut depth_uav = TextureDesc::d2(Format::D32Float, 256, 256);
+        depth_uav.unordered_access = true;
+        assert!(!use_private_target_with_uavs(&depth_uav, 256, true, true));
+        assert!(!omits_pixel_format_view_with_uavs(&depth_uav, 1, true, true));
+
+        let mut bc = TextureDesc::d2(Format::Bc1, 256, 256);
+        bc.unordered_access = true;
+        assert!(!use_private_target_with_uavs(&bc, 256, false, true));
+        assert!(!omits_pixel_format_view_with_uavs(&bc, 1, true, true));
     }
 }
 
@@ -3110,19 +3148,43 @@ fn rt_no_pfv_safe_format(format: Format) -> bool {
 }
 
 fn omits_pixel_format_view(d: &TextureDesc, sample_count: usize, no_pfv: bool) -> bool {
-    no_pfv
-        && d.render_target
-        && !d.unordered_access
-        && d.dim == TexDim::D2
-        && d.depth_or_layers.max(1) == 1
-        && d.mips.max(1) == 1
-        && sample_count.max(1) == 1
-        && rt_no_pfv_safe_format(d.format)
+    omits_pixel_format_view_with_uavs(d, sample_count, no_pfv, false)
+}
+
+fn omits_pixel_format_view_with_uavs(
+    d: &TextureDesc,
+    sample_count: usize,
+    no_pfv: bool,
+    private_uavs: bool,
+) -> bool {
+    if !no_pfv
+        || d.dim != TexDim::D2
+        || d.depth_or_layers.max(1) != 1
+        || d.mips.max(1) != 1
+        || sample_count.max(1) != 1
+        || !rt_no_pfv_safe_format(d.format)
+    {
+        return false;
+    }
+    if d.render_target && !d.unordered_access {
+        return true;
+    }
+    // Opt-in UAV path: concrete non-depth UAVs (RT or not) when PRIVATE_UAVS is on.
+    private_uavs && d.unordered_access && !d.format.is_depth()
 }
 
 fn texture_usage_for(d: &TextureDesc, sample_count: usize, no_pfv: bool) -> MTLTextureUsage {
+    texture_usage_for_with_uavs(d, sample_count, no_pfv, false)
+}
+
+fn texture_usage_for_with_uavs(
+    d: &TextureDesc,
+    sample_count: usize,
+    no_pfv: bool,
+    private_uavs: bool,
+) -> MTLTextureUsage {
     let mut usage = MTLTextureUsage::ShaderRead;
-    if !omits_pixel_format_view(d, sample_count, no_pfv) {
+    if !omits_pixel_format_view_with_uavs(d, sample_count, no_pfv, private_uavs) {
         usage |= MTLTextureUsage::PixelFormatView;
     }
     if d.unordered_access {
@@ -3575,7 +3637,8 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let usage = texture_usage_for(d, 1, rt_no_pfv_enabled());
+        let usage =
+            texture_usage_for_with_uavs(d, 1, rt_no_pfv_enabled(), private_uavs_enabled());
         td.setUsage(usage);
         td.setStorageMode(if use_private_target(d, private_targets_min_width()) {
             MTLStorageMode::Private
@@ -4572,13 +4635,14 @@ impl GraphicsBackend for Metal {
                 .passes
                 .iter()
                 .any(|p| matches!(p, Pass::Compute(d) if self.side_program(d)));
-        // `BAREMETAL_QUEUE_FENCE_ORDER`: never let async_encode bypass fence/event transitions.
-        if !has_side && !self.queue_fence_order {
+        // `BAREMETAL_QUEUE_FENCE_ORDER` is handled inside async_encode (persistent queue fence).
+        if !has_side {
             if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
                 return res;
             }
         }
         async_encode::drain();
+        async_encode::sync_queue_fence_state(queue);
         if !has_side {
             if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
                 return res;
@@ -4661,13 +4725,14 @@ impl GraphicsBackend for Metal {
         }
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        // Fence-ordered CBs drain a prior event once, then clear `.3` so later fence CBs skip it.
+        // Fence-ordered CBs drain a prior event once via `event_drained_seq` (keeping `.3` monotonic).
         if fence_ordered {
-            if queue.3.get() > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
-                queue.3.set(0);
+            let pending = queue.pending_event_seq();
+            if pending > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
+                queue.mark_event_drained(pending);
             }
-        } else if queue.3.get() > 0 {
+        } else if queue.pending_event_seq() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();

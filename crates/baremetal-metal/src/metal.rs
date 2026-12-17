@@ -159,13 +159,18 @@ pub struct Metal {
     /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): the programs (hex hashes, lower case) whose compute
     /// passes run on a second queue of the submitting queue until the next barrier.
     pub(crate) side_programs: Vec<String>,
+    /// `BAREMETAL_SIDE_QUEUE_MIN` (#745 C5.1): when > 0, async-encode compute passes with at least
+    /// this many active dispatches (and a next-in-wave follower) run on a second Metal queue.
+    pub(crate) side_min_dispatches: usize,
     /// The second queue of each queue that moved a pass there, by the first queue's pointer.
     pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
     /// `BAREMETAL_QUEUE_FENCE_ORDER=1`: consecutive command buffers on an ordered queue are chained
     /// with one persistent `MTLFence` instead of a full `MTLSharedEvent` pipeline drain.
     pub(crate) queue_fence_order: bool,
-    /// Compute passes moved to a second queue so far.
+    /// Compute passes moved to a second queue so far (sync `BAREMETAL_SIDE_QUEUE` path).
     pub(crate) side_moves: std::cell::Cell<u64>,
+    /// Compute passes moved by the async encode worker (`BAREMETAL_SIDE_QUEUE_MIN`).
+    pub(crate) side_async_moves: std::sync::Arc<AtomicU64>,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -202,6 +207,31 @@ fn side_programs() -> Vec<String> {
         tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
     }
     list
+}
+
+/// `BAREMETAL_SIDE_QUEUE_MIN`: active-dispatch count threshold; 0 when unset or not a positive integer.
+fn side_min_dispatches() -> usize {
+    let Ok(raw) = std::env::var("BAREMETAL_SIDE_QUEUE_MIN") else {
+        return 0;
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => {
+            tracing::info!(
+                min = n,
+                "metal: compute passes with >= N active dispatches run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE_MIN)"
+            );
+            n
+        }
+        _ => 0,
+    }
+}
+
+/// Send-safe second-queue objects for the async encode worker (`BAREMETAL_SIDE_QUEUE_MIN`).
+#[allow(dead_code)]
+pub(crate) struct SideQueueBundle {
+    pub(crate) queue: crate::encode_parallel::SendObj<dyn MTLCommandQueue>,
+    pub(crate) go: crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
+    pub(crate) done: crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
 }
 
 #[test]
@@ -346,6 +376,7 @@ pub struct Queue(
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
+    /// `.3` is strictly monotonic (`MTLSharedEvent` never rewinds); never reset it to 0.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
     /// Persistent pool of `MTLFence`s reused across command buffers on this ordered queue.
@@ -359,6 +390,8 @@ pub struct Queue(
     pub(crate) std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLFence>>>>,
     /// Whether `.7` was updated by a prior fence-ordered command buffer on this queue.
     pub(crate) std::cell::Cell<bool>,
+    /// Highest `.3` value already waited on by a fence-ordered CB (`event_drained_seq`).
+    pub(crate) std::cell::Cell<u64>,
 );
 
 impl Queue {
@@ -391,6 +424,7 @@ impl Queue {
         self.8.get()
     }
 
+    /// Coordinator may set `true` when enqueueing a fence-ordered async CB (before the worker finishes).
     pub(crate) fn set_fence_started(&self, started: bool) {
         self.8.set(started);
     }
@@ -402,11 +436,37 @@ impl Queue {
         self.6.set(false);
     }
 
+    /// Shared-event sequence still owed before fence-ordered work (0 once drained through `.9`).
+    #[inline]
+    pub(crate) fn pending_event_seq(&self) -> u64 {
+        let s = self.3.get();
+        if s > self.9.get() { s } else { 0 }
+    }
+
+    /// Records that fence-ordered work has waited through `seq` on `.2` (does not rewind `.3`).
+    #[inline]
+    pub(crate) fn mark_event_drained(&self, seq: u64) {
+        self.9.set(self.9.get().max(seq));
+    }
+
+    /// Allocates the next strictly monotonic shared-event sequence value on `.3`.
+    #[inline]
+    pub(crate) fn next_event_seq(&self) -> u64 {
+        let n = self.3.get() + 1;
+        self.3.set(n);
+        n
+    }
+
     /// Number of committed command buffers on this queue not yet completed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_cbs(&self) -> u64 {
         if self.1.get() {
-            self.3.get().saturating_sub(self.2.signaledValue())
+            if self.fence_started() {
+                let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
+                crate::gfx::queue_flights_in_flight(queue_id)
+            } else {
+                self.3.get().saturating_sub(self.2.signaledValue())
+            }
         } else {
             let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
             crate::gfx::queue_flights_in_flight(queue_id)
@@ -416,7 +476,26 @@ impl Queue {
     /// Block until every command buffer already committed to this queue has completed on the GPU.
     pub fn wait_idle(&self) {
         objc2::rc::autoreleasepool(|_| {
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(self);
             if self.1.get() {
+                if self.fence_started()
+                    && let Some(qf) = self.7.borrow().clone()
+                {
+                    if let Some(cb) = self.0.commandBuffer() {
+                        let pending = self.pending_event_seq();
+                        if pending > 0 && self.2.signaledValue() < pending {
+                            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), pending);
+                        }
+                        if let Some(blit) = cb.blitCommandEncoder() {
+                            blit.waitForFence(&qf);
+                            blit.endEncoding();
+                        }
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                    }
+                    return;
+                }
                 let target = self.3.get();
                 if target == 0 || self.2.signaledValue() >= target {
                     return;
@@ -442,7 +521,27 @@ impl Queue {
     ) -> bool {
         let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
         objc2::rc::autoreleasepool(|_| {
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(self);
             if self.1.get() {
+                if self.fence_started()
+                    && let Some(qf) = self.7.borrow().clone()
+                {
+                    let Some(cb) = self.0.commandBuffer() else {
+                        return false;
+                    };
+                    let pending = self.pending_event_seq();
+                    if pending > 0 && self.2.signaledValue() < pending {
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), pending);
+                    }
+                    if let Some(blit) = cb.blitCommandEncoder() {
+                        blit.waitForFence(&qf);
+                        blit.endEncoding();
+                    }
+                    cb.encodeSignalEvent_value(ev, val);
+                    cb.commit();
+                    return true;
+                }
                 let target = self.3.get();
                 if target == 0 || self.2.signaledValue() >= target {
                     return false;
@@ -967,8 +1066,10 @@ impl Metal {
             )),
             hazard_scratch: Default::default(),
             side_programs: side_programs(),
+            side_min_dispatches: side_min_dispatches(),
             sides: Default::default(),
             side_moves: Default::default(),
+            side_async_moves: std::sync::Arc::new(AtomicU64::new(0)),
             queue_fence_order: std::env::var("BAREMETAL_QUEUE_FENCE_ORDER").as_deref() == Ok("1"),
         })
     }
@@ -1027,9 +1128,26 @@ impl Metal {
         self
     }
 
-    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
+    /// Async-encode compute passes with at least `min` active dispatches may run on a second queue
+    /// (`BAREMETAL_SIDE_QUEUE_MIN`), whatever the switch says. `0` turns the threshold path off.
+    pub fn with_side_min_dispatches(mut self, min: usize) -> Metal {
+        self.side_min_dispatches = min;
+        self
+    }
+
+    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE` / `_MIN`).
     pub fn side_passes(&self) -> u64 {
-        self.side_moves.get()
+        self.side_moves.get() + self.side_async_moves.load(Ordering::Relaxed)
+    }
+
+    /// Send-safe second Metal queue + go/done events (async encode worker opens these per queue_id).
+    #[allow(dead_code)]
+    pub(crate) fn new_side_queue_bundle(&self) -> Option<SideQueueBundle> {
+        Some(SideQueueBundle {
+            queue: crate::encode_parallel::SendObj(self.dev.newCommandQueue()?),
+            go: crate::encode_parallel::SendObj(crate::gfx::track_event(self.dev.newSharedEvent()?)),
+            done: crate::encode_parallel::SendObj(crate::gfx::track_event(self.dev.newSharedEvent()?)),
+        })
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
@@ -1422,6 +1540,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             std::cell::Cell::new(false),
             Default::default(),
             std::cell::Cell::new(false),
+            std::cell::Cell::new(0),
         );
         if crate::mtl4::mtl4_enabled() {
             // Eager create so residency mirroring and first submit share one fail-closed path.
@@ -2028,6 +2147,43 @@ mod tests {
             indirect: None,
             count: None,
             barrier_before: crate::backend::BarrierBefore::Required,
+        }
+    }
+
+    /// `event_drained_seq` must keep `.3` monotonic across event → fence → event, and
+    /// `signal_event_gpu` must still commit when `fence_started`.
+    #[test]
+    fn pending_event_seq_monotonic_across_fence_drain() {
+        let Ok(m) = Metal::new() else { return };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+
+        assert_eq!(q.next_event_seq(), 1);
+        assert_eq!(q.pending_event_seq(), 1);
+        q.mark_event_drained(1);
+        assert_eq!(q.3.get(), 1, "must not reset shared-event counter");
+        assert_eq!(q.pending_event_seq(), 0);
+
+        assert_eq!(q.next_event_seq(), 2);
+        assert_eq!(q.pending_event_seq(), 2);
+        q.mark_event_drained(2);
+        assert_eq!(q.3.get(), 2);
+        assert_eq!(q.pending_event_seq(), 0);
+
+        let _ = q.queue_fence(&m.dev).expect("queue fence");
+        q.set_fence_started(true);
+        let ev = crate::gfx::track_event(m.dev.newSharedEvent().expect("shared event"));
+        assert!(
+            q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 1),
+            "fence-started path must commit a signal CB"
+        );
+        let start = std::time::Instant::now();
+        while ev.signaledValue() < 1 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "signal_event_gpu did not raise the event"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 

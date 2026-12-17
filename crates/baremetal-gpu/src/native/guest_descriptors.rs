@@ -94,13 +94,14 @@ impl Bits {
         if first >= self.0.len() {
             return false;
         }
-        let last = ((end - 1) >> 6).min(self.0.len() - 1);
+        let raw_last = (end - 1) >> 6;
+        let last = raw_last.min(self.0.len() - 1);
         for w in first..=last {
             let mut bits = self.0[w];
             if w == first {
                 bits &= !0u64 << (start & 63);
             }
-            if w == last && (end & 63) != 0 {
+            if w == raw_last && (end & 63) != 0 {
                 bits &= (1u64 << (end & 63)) - 1;
             }
             if bits != 0 {
@@ -110,18 +111,43 @@ impl Bits {
         false
     }
 
+    #[inline]
+    fn has_any_in_range(&self, start: usize, end: usize) -> bool {
+        self.any_in_range(start, end)
+    }
+
     #[cfg(target_os = "macos")]
     fn for_each_in_range(&self, start: usize, end: usize, mut f: impl FnMut(usize)) {
         if start >= end || start / 64 >= self.0.len() { return; }
-        let (first, last) = (start / 64, (end - 1) / 64);
-        for w in first..=last.min(self.0.len() - 1) {
+        let (first, raw_last) = (start / 64, (end - 1) / 64);
+        for w in first..=raw_last.min(self.0.len() - 1) {
             let mut bits = self.0[w];
             if w == first { bits &= !0u64 << (start & 63); }
-            if w == last && (end & 63) != 0 { bits &= (1u64 << (end & 63)) - 1; }
+            if w == raw_last && (end & 63) != 0 { bits &= (1u64 << (end & 63)) - 1; }
             while bits != 0 {
                 f(w * 64 + bits.trailing_zeros() as usize);
                 bits &= bits - 1;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bits_range_tests {
+    use super::Bits;
+
+    #[test]
+    fn range_queries_do_not_mask_clamped_final_word() {
+        let mut b = Bits::default();
+        b.set(100); // allocates 2 words (bits 0..128)
+        assert!(b.any_in_range(64, 129));
+        assert!(b.any_in_range(100, 200));
+        assert!(!b.any_in_range(101, 200));
+        #[cfg(target_os = "macos")]
+        {
+            let mut seen = Vec::new();
+            b.for_each_in_range(64, 129, |i| seen.push(i));
+            assert_eq!(seen, vec![100]);
         }
     }
 }
@@ -435,6 +461,12 @@ impl GuestHeap {
     #[inline]
     pub(super) fn has_typed_candidates(&self) -> bool {
         self.typed_candidates_count != 0
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn has_typed_candidates_in_range(&self, start: usize, end: usize) -> bool {
+        self.typed_candidates_count != 0 && self.typed_candidates.has_any_in_range(start, end)
     }
 
     #[inline]

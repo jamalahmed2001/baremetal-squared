@@ -2,7 +2,7 @@
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
 use baremetal_core::fast_hash::{HashMap, HashSet};
-use std::{cell::{Cell, RefCell, RefMut}, collections::BTreeMap, ops::Range};
+use std::{cell::{Cell, RefCell, RefMut}, collections::{hash_map::Entry, BTreeMap}, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -43,6 +43,10 @@ pub(super) struct CleanTables {
     scratch: RefCell<Vec<(usize, usize)>>,
     touching: RefCell<Vec<usize>>,
     invalidations: Cell<u64>,
+    /// Emptied `written` maps recycled across submissions (HashMap capacity retained).
+    written_maps: RefCell<Vec<HashMap<(usize, usize), Written>>>,
+    /// Cleared `Written` values recycled across submissions (Vec capacity retained).
+    written_vals: RefCell<Vec<Written>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -50,7 +54,7 @@ pub(super) struct Preparation<'a>(&'a CleanTables);
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
-        self.0.entries.borrow_mut().clear();
+        self.0.recycle_entries();
         self.0.seen.borrow_mut().clear();
         self.0.seen_deps.set(None);
         self.0.partial.borrow_mut().clear();
@@ -59,12 +63,38 @@ impl Drop for Preparation<'_> {
 
 impl CleanTables {
     pub fn begin(&self, enabled: bool) -> Preparation<'_> {
-        self.entries.borrow_mut().clear();
+        self.recycle_entries();
         self.seen.borrow_mut().clear();
         self.seen_deps.set(None);
         self.partial.borrow_mut().clear();
         self.active.set(enabled);
         Preparation(self)
+    }
+
+    /// Drain heap entries into the written pools so Vec/HashMap capacity survives submissions.
+    fn recycle_entries(&self) {
+        let mut entries = self.entries.borrow_mut();
+        let mut maps = self.written_maps.borrow_mut();
+        let mut vals = self.written_vals.borrow_mut();
+        for (_, mut clean) in entries.drain() {
+            if let Some(mut map) = clean.written.take() {
+                for (_, mut w) in map.drain() {
+                    w.records.clear();
+                    w.keys.clear();
+                    w.written_epoch = 0;
+                    vals.push(w);
+                }
+                maps.push(map);
+            }
+        }
+    }
+
+    fn take_written_map(&self) -> HashMap<(usize, usize), Written> {
+        self.written_maps.borrow_mut().pop().unwrap_or_default()
+    }
+
+    fn take_written_val(&self) -> Written {
+        self.written_vals.borrow_mut().pop().unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -169,7 +199,16 @@ impl CleanTables {
         let clean = entries.entry((addr, id)).or_default();
         if clean.dependencies != Some(dependencies) {
             clean.ranges.clear();
-            clean.written = None;
+            if let Some(mut map) = clean.written.take() {
+                let mut vals = self.written_vals.borrow_mut();
+                for (_, mut w) in map.drain() {
+                    w.records.clear();
+                    w.keys.clear();
+                    w.written_epoch = 0;
+                    vals.push(w);
+                }
+                self.written_maps.borrow_mut().push(map);
+            }
             clean.dependencies = Some(dependencies);
         }
         let (mut a, mut b) = (first, end);
@@ -205,15 +244,29 @@ impl CleanTables {
         if !self.active.get() {
             return None;
         }
+        // Exact `seen` hit: O(1) cover check, skip the BTreeMap walk.
+        let exact = self.seen_deps.get() == Some(dependencies)
+            && self.seen.borrow().contains(&(addr, id as usize, first, end));
         RefMut::filter_map(self.entries.borrow_mut(), |entries| {
             let clean = entries.get_mut(&(addr, id))?;
-            if clean.dependencies != Some(dependencies)
-                || !clean.ranges.range(..=first).next_back().is_some_and(|(_, &e)| e >= end)
+            if clean.dependencies != Some(dependencies) {
+                return None;
+            }
+            if !exact
+                && !clean.ranges.range(..=first).next_back().is_some_and(|(_, &e)| e >= end)
             {
                 return None;
             }
-            Some(clean.written.get_or_insert_with(HashMap::default).entry((first, end)).or_default())
-        }).ok()
+            if clean.written.is_none() {
+                clean.written = Some(self.take_written_map());
+            }
+            let written = clean.written.as_mut()?;
+            Some(match written.entry((first, end)) {
+                Entry::Occupied(o) => o.into_mut(),
+                Entry::Vacant(v) => v.insert(self.take_written_val()),
+            })
+        })
+        .ok()
     }
 
     /// Takes `table` out of the clean ranges and notes the `ordered` slots the batched path settled.
@@ -387,5 +440,61 @@ mod tests {
         assert_eq!(clean.gaps((7, h, 10, 40), deps), [(20, 22)]);
         assert!(clean.is_clean((7, h, 0, 0), deps));
         assert!(clean.gaps((7, h, 0, 0), deps).is_empty());
+    }
+
+    #[test]
+    fn written_reuses_capacity_across_submissions_and_o1_exact_hit() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let h = std::ptr::dangling::<()>();
+        let table = (100, h, 0, 16);
+        let (rec_cap, key_cap) = {
+            let _scope = clean.begin(true);
+            clean.mark(table, deps);
+            assert!(clean.is_clean(table, deps));
+            let caps = {
+                let mut w = clean.written(table, deps).expect("clean table yields written memo");
+                w.records.resize(64, [0; 12]);
+                w.keys.resize(32, 0);
+                w.written_epoch = 9;
+                (w.records.capacity(), w.keys.capacity())
+            };
+            let w = clean.written(table, deps).unwrap();
+            assert_eq!(w.written_epoch, 9);
+            assert!(w.records.len() >= 64);
+            caps
+        };
+        assert!(
+            !clean.written_vals.borrow().is_empty(),
+            "drop must pool Written values"
+        );
+        assert!(
+            !clean.written_maps.borrow().is_empty(),
+            "drop must pool written HashMaps"
+        );
+        let pooled_rec = clean
+            .written_vals
+            .borrow()
+            .iter()
+            .map(|w| w.records.capacity())
+            .max()
+            .unwrap_or(0);
+        let pooled_keys = clean
+            .written_vals
+            .borrow()
+            .iter()
+            .map(|w| w.keys.capacity())
+            .max()
+            .unwrap_or(0);
+        assert!(pooled_rec >= rec_cap, "records Vec capacity must survive recycle");
+        assert!(pooled_keys >= key_cap, "keys Vec capacity must survive recycle");
+
+        let _scope = clean.begin(true);
+        clean.mark(table, deps);
+        let w = clean.written(table, deps).unwrap();
+        assert_eq!(w.written_epoch, 0, "recycled Written must clear epoch");
+        assert!(w.records.is_empty());
+        assert!(w.records.capacity() >= rec_cap);
+        assert!(w.keys.capacity() >= key_cap);
     }
 }

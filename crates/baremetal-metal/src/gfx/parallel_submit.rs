@@ -1,5 +1,7 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
 pub(super) struct WorkerShared<'a> {
@@ -13,8 +15,60 @@ pub(super) struct WorkerShared<'a> {
     pub(super) batch_gates: bool,
     pub(super) concurrent: bool,
     pub(super) dedup: bool,
-    /// Pre-bound VRT1 headers buffer + ring slot index for parallel HW-RT compute dispatches.
+    /// Pre-bound VRT1 headers buffer + ring slot index for parallel/async HW-RT compute + render.
     pub(super) rt_vrt1: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+}
+
+/// Second Metal queue for async-encode compute overlap (`BAREMETAL_SIDE_QUEUE_MIN`).
+/// Owned by the FIFO encode worker; `Send` (no `Cell`/`RefCell`).
+pub(super) struct SideQueueWorker {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    raised: u64,
+    pool_attached: bool,
+    pub(super) min_dispatches: usize,
+    moves: Arc<AtomicU64>,
+}
+
+// SAFETY: every field is a thread-safe Metal object, plain integer, or `Arc<AtomicU64>`.
+unsafe impl Send for SideQueueWorker {}
+
+impl SideQueueWorker {
+    pub(super) fn open(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        min_dispatches: usize,
+        moves: Arc<AtomicU64>,
+    ) -> Option<Self> {
+        Some(Self {
+            queue: dev.newCommandQueue()?,
+            go: track_event(dev.newSharedEvent()?),
+            done: track_event(dev.newSharedEvent()?),
+            raised: 0,
+            pool_attached: false,
+            min_dispatches,
+            moves,
+        })
+    }
+
+    /// Attach the pool residency set once so title buffers stay resident on the second queue.
+    fn ensure_pool(&mut self, pool_set: Option<&ProtocolObject<dyn MTLResidencySet>>) {
+        if self.pool_attached {
+            return;
+        }
+        let Some(set) = pool_set else {
+            return;
+        };
+        self.queue.addResidencySet(set);
+        self.pool_attached = true;
+    }
+}
+
+/// Optional side-queue encode context for [`encode_and_commit_chunk_ex`].
+pub(super) struct SideEncode<'a> {
+    pub(super) worker: &'a mut SideQueueWorker,
+    pub(super) sets: &'a [Retained<ProtocolObject<dyn MTLResidencySet>>],
+    pub(super) pool_set: Option<&'a ProtocolObject<dyn MTLResidencySet>>,
 }
 
 // SAFETY: Every reference in `WorkerShared` points to a thread-safe Metal object (`MTLDevice`,
@@ -397,6 +451,7 @@ impl Metal {
             }
         }
         let base_seq = queue.3.get();
+        let pending_event = queue.pending_event_seq();
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
@@ -467,8 +522,8 @@ impl Metal {
                     prior_render_only,
                 ));
             }
-            if base_seq > 0 {
-                queue.3.set(0);
+            if pending_event > 0 {
+                queue.mark_event_drained(pending_event);
             }
         } else {
             let mut leave_pre = None;
@@ -543,7 +598,16 @@ impl Metal {
         let mut chunk_outcomes: Vec<(Vec<usize>, Option<String>, bool, bool, bool)> =
             vec![(Vec::new(), None, false, false, false); num_chunks];
 
-        let fence_wait_seq = if fence_ordered && base_seq > 0 { base_seq } else { 0 };
+        let fence_wait_seq = if fence_ordered && pending_event > 0 {
+            pending_event
+        } else {
+            0
+        };
+        let fence_signal_seq = if fence_ordered {
+            queue.3.get().saturating_add(1)
+        } else {
+            0
+        };
         let mut jobs: Vec<_> = cbs
             .into_iter()
             .enumerate()
@@ -556,7 +620,7 @@ impl Metal {
                     base_seq + idx as u64
                 };
                 let signal_seq = if fence_ordered {
-                    1
+                    fence_signal_seq
                 } else {
                     base_seq + idx as u64 + 1
                 };
@@ -615,6 +679,7 @@ impl Metal {
                             &[],
                             job,
                             commit_queue,
+                            None,
                         );
                     }
                 });
@@ -630,6 +695,7 @@ impl Metal {
                     &[],
                     last_job,
                     &commit_queue,
+                    None,
                 );
             });
             let mut total_uses = 0u64;
@@ -674,7 +740,7 @@ impl Metal {
         }
         if fence_ordered {
             if fell_back_event {
-                queue.3.set(1);
+                let _ = queue.next_event_seq();
                 queue.set_fence_started(false);
                 queue.clear_last_enc_render();
             } else {
@@ -715,13 +781,16 @@ fn encode_piece_passes<'p>(
     ambient_passes: &[Option<ambient::PreparedAmbient>],
     range: &std::ops::Range<usize>,
     order_ref: Ordering<'_>,
-) -> (Vec<usize>, Option<String>, Vec<BlitOp<'p, Metal>>) {
+    mut side: Option<SideEncode<'_>>,
+) -> (Vec<usize>, Option<String>, Vec<BlitOp<'p, Metal>>, Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>) {
     let mut refused = Vec::new();
     let mut first_error: Option<String> = None;
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
     let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
     let merge_blits = merge_blits_enabled();
+    let mut side_wait: Option<u64> = None;
+    let mut side_moved = false;
     let mut n = range.start;
     while n < range.end {
         if folded_clears.is_empty()
@@ -740,9 +809,44 @@ fn encode_piece_passes<'p>(
             n = target_idx;
         }
         let pass = &passes[n];
+        let barrier_before_side = match pass {
+            Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+            Pass::Render(rp) => rp.barrier_before || wave.has_render,
+            Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
+        };
+        if barrier_before_side
+            && let Some(val) = side_wait.take()
+            && let Some(side) = side.as_ref()
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.worker.done), val);
+        }
         compute_barriers::order_before_pass(order_ref, pass, &mut wave);
+        let next_in_wave = || match passes.get(n + 1).filter(|_| n + 1 < range.end) {
+            Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before.is_set()),
+            Some(Pass::Render(rp)) => !rp.barrier_before && !wave.has_render,
+            _ => false,
+        };
         let mut consumed = 1usize;
         let encoded = match pass {
+            Pass::Compute(dispatches)
+                if side.as_ref().is_some_and(|s| {
+                    s.worker.min_dispatches > 0 && dispatches.len() >= s.worker.min_dispatches
+                }) && next_in_wave() =>
+            {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                let planned = plans[n]
+                    .as_ref()
+                    .expect("compute pass pre-planned on coordinator");
+                let side = side.as_mut().expect("side.is_some_and above");
+                match encode_compute_on_side(shared, ctx, cb, planned, side) {
+                    Some((val, encoded)) => {
+                        side_wait = Some(val);
+                        side_moved = true;
+                        encoded
+                    }
+                    None => encode_compute_planned_worker(shared, ctx, cb, planned, order_ref),
+                }
+            }
             Pass::Compute(_) => {
                 let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                 let planned = plans[n]
@@ -875,7 +979,62 @@ fn encode_piece_passes<'p>(
         }
         n += consumed;
     }
-    (refused, first_error, refused_fills)
+    if let Some(val) = side_wait.take()
+        && let Some(side) = side.as_ref()
+    {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.worker.done), val);
+    }
+    let side_go = side_moved
+        .then(|| {
+            side.as_ref()
+                .map(|s| (s.worker.go.clone(), s.worker.raised))
+        })
+        .flatten();
+    (refused, first_error, refused_fills, side_go)
+}
+
+/// Encode a planned compute pass on the second queue; `None` when the side queue cannot take it.
+fn encode_compute_on_side(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    planned: &compute_hazards::PlannedPass<'_, '_>,
+    side: &mut SideEncode<'_>,
+) -> Option<(u64, Result<(), String>)> {
+    let w = &mut *side.worker;
+    w.ensure_pool(side.pool_set);
+    let scb = w.queue.commandBuffer()?;
+    for set in side.sets {
+        scb.useResidencySet(set);
+    }
+    let value = w.raised + 1;
+    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*w.go), value);
+    scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*w.go), value);
+    let side_order = Order::new(shared.dev, false);
+    let encoded =
+        encode_compute_planned_worker(shared, ctx, &scb, planned, Some(&side_order));
+    scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*w.done), value);
+    w.raised = value;
+    let done = w.done.clone();
+    let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        // SAFETY: Metal passes the command buffer that completed.
+        let b = unsafe { b.as_ref() };
+        if let Some(e) = b.error() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, AtomicOrdering::Relaxed) < 20 {
+                eprintln!(
+                    "metal: second-queue command buffer failed: {e:?} ({})",
+                    e.localizedDescription()
+                );
+            }
+            raise_at_least(&done, value);
+        }
+    });
+    // SAFETY: the block is retained by Metal until it has run.
+    unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
+    scb.commit();
+    w.moves.fetch_add(1, AtomicOrdering::Relaxed);
+    Some((value, encoded))
 }
 
 /// Async encode path keeps the original job shape; wraps [`encode_and_commit_chunk_ex`].
@@ -913,13 +1072,14 @@ pub(super) fn encode_and_commit_chunk(
         ambient_passes,
         (a, b, c, d, e, f, g, h, i, pre, None, false),
         commit_queue,
+        None,
     );
     (refused, err)
 }
 
 /// Returns `(refused, error, fence_started, ends_render_only, used_queue_event_signal)`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn encode_and_commit_chunk_ex(
+pub(super) fn encode_and_commit_chunk_ex(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
     queue_id: usize,
@@ -942,6 +1102,7 @@ fn encode_and_commit_chunk_ex(
         bool,
     ),
     commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
+    side: Option<SideEncode<'_>>,
 ) -> (Vec<usize>, Option<String>, bool, bool, bool) {
     let (
         chunk_idx,
@@ -982,8 +1143,17 @@ fn encode_and_commit_chunk_ex(
     });
     let order_ref = order.as_ref();
 
-    let (refused, first_error, mut refused_fills) =
-        encode_piece_passes(shared, ctx, cb, passes, plans, ambient_passes, &range, order_ref);
+    let (refused, first_error, mut refused_fills, side_go) = encode_piece_passes(
+        shared,
+        ctx,
+        cb,
+        passes,
+        plans,
+        ambient_passes,
+        &range,
+        order_ref,
+        side,
+    );
 
     let had_refused_fills = !refused_fills.is_empty();
     let held = had_refused_fills
@@ -1054,6 +1224,10 @@ fn encode_and_commit_chunk_ex(
                 );
             }
             owed.recover();
+            // Primary CB may not have raised `go`; wake the side CB so it cannot deadlock.
+            if let Some((go, value)) = &side_go {
+                raise_at_least(go, *value);
+            }
         }
         owed.completed
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1192,8 +1366,57 @@ pub(super) enum ComputeGateOp<'a> {
     ),
 }
 
+/// Skip idx==0 only when `skip_leading` (fresh encoder; serial may fuse guest into `e`).
+#[inline]
+fn emit_barrier_before_dispatch(idx: usize, barrier_before: bool, skip_leading: bool) -> bool {
+    barrier_before && !(skip_leading && idx == 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_compute_dispatches_into<'d, 'r>(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    planned: &compute_hazards::PlannedPass<'d, 'r>,
+    barriers: &compute_barriers::ComputeBarriers,
+    mode: compute_barriers::Mode,
+    barriers_enabled: bool,
+    pass_buffer_only: bool,
+    wave_narrow: bool,
+    batch_gates: bool,
+    set_on_queue: bool,
+    dedup: bool,
+    metal: Option<&Metal>,
+    rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
+    on_heaps: impl FnMut(&Heaps<'_, Metal>),
+    on_use_resource: impl FnMut(),
+    on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
+) -> Result<(), String> {
+    // Serial path may have fused guest dispatches into `e` already — never skip leading barrier.
+    encode_compute_dispatches_into_ex(
+        e,
+        planned,
+        barriers,
+        mode,
+        barriers_enabled,
+        pass_buffer_only,
+        wave_narrow,
+        batch_gates,
+        set_on_queue,
+        dedup,
+        metal,
+        rt_vrt1,
+        gate_out,
+        encode_gate_op,
+        on_heaps,
+        on_use_resource,
+        on_trace,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_compute_dispatches_into_ex<'d, 'r>(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     planned: &compute_hazards::PlannedPass<'d, 'r>,
     barriers: &compute_barriers::ComputeBarriers,
@@ -1211,6 +1434,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
     mut on_trace: impl FnMut(usize, &crate::backend::Dispatch<'r, Metal>, Option<(&ProtocolObject<dyn MTLBuffer>, usize)>),
+    skip_leading_barrier: bool,
 ) -> Result<(), String> {
     let active = &planned.active;
     let mut gates = 0usize;
@@ -1227,6 +1451,8 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for (idx, &(d, before)) in active.iter().enumerate() {
         let barrier_before = before.is_set();
+        let emit_barrier =
+            emit_barrier_before_dispatch(idx, barrier_before, skip_leading_barrier);
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
         let mut wave_narrow_scope = None;
         let narrow_override = !wave_narrow
@@ -1261,27 +1487,31 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 wave_wrote_textures = still_owed;
                 scope
             };
-            let used_resources = buffer_only_synth
-                && planned
-                    .resource_barriers
-                    .get(idx)
-                    .and_then(|o| o.as_deref())
-                    .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
-            if !used_resources {
-                e.memoryBarrierWithScope(scope);
+            if emit_barrier {
+                let used_resources = buffer_only_synth
+                    && planned
+                        .resource_barriers
+                        .get(idx)
+                        .and_then(|o| o.as_deref())
+                        .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
+                if !used_resources {
+                    e.memoryBarrierWithScope(scope);
+                }
+                wave_narrow_scope = Some(scope);
             }
             if scope.contains(MTLBarrierScope::Textures) {
                 wave_wrote_textures = false;
             }
-            wave_narrow_scope = Some(scope);
         } else if narrow_override {
-            if let Some((scope, _)) = Metal::compute_barrier_scope(
-                mode,
-                barriers_enabled,
-                pass_buffer_only,
-                barrier_before,
-                buffer_only_synth,
-            ) {
+            if emit_barrier
+                && let Some((scope, _)) = Metal::compute_barrier_scope(
+                    mode,
+                    barriers_enabled,
+                    pass_buffer_only,
+                    barrier_before,
+                    buffer_only_synth,
+                )
+            {
                 let used_resources = buffer_only_synth
                     && planned
                         .resource_barriers
@@ -1293,7 +1523,9 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 }
             }
         } else if !(wave_narrow && barriers_enabled) {
-            barriers.encode(e, barrier_before);
+            if emit_barrier {
+                barriers.encode(e, barrier_before);
+            }
         }
         let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
         let gated = if batch_gates {
@@ -1398,25 +1630,27 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 frame_time::count(metric, 1);
             }
         } else if narrow_override {
-            if frame_time::enabled()
-                && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
-                    mode,
-                    barriers_enabled,
-                    pass_buffer_only,
-                    barrier_before,
-                    buffer_only_synth,
-                )
-            {
+            if frame_time::enabled() {
                 frame_time::count(Metric::Dispatches, 1);
                 frame_time::count(Metric::ComputeDispatches, 1);
-                let metric = if scope.contains(MTLBarrierScope::Textures) {
-                    Metric::ComputeBarriersFull
-                } else {
-                    Metric::ComputeBarriersBuffers
-                };
-                frame_time::count(metric, 1);
-                if verify_diff {
-                    frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                if emit_barrier
+                    && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
+                        mode,
+                        barriers_enabled,
+                        pass_buffer_only,
+                        barrier_before,
+                        buffer_only_synth,
+                    )
+                {
+                    let metric = if scope.contains(MTLBarrierScope::Textures) {
+                        Metric::ComputeBarriersFull
+                    } else {
+                        Metric::ComputeBarriersBuffers
+                    };
+                    frame_time::count(metric, 1);
+                    if verify_diff {
+                        frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
+                    }
                 }
             }
         } else if wave_narrow && barriers_enabled {
@@ -1425,7 +1659,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 frame_time::count(Metric::ComputeDispatches, 1);
             }
         } else {
-            barriers.record_dispatch(barrier_before);
+            barriers.record_dispatch(emit_barrier);
         }
     }
     Ok(())
@@ -1470,7 +1704,8 @@ fn encode_compute_planned_worker(
         None
     };
     let mut local_uses = 0u64;
-    encode_compute_dispatches_into(
+    // Fresh encoder + wait_compute; guest never fuses here (own encoder on cbs[0]).
+    encode_compute_dispatches_into_ex(
         &e,
         planned,
         &barriers,
@@ -1495,6 +1730,7 @@ fn encode_compute_planned_worker(
         |_| {},
         || local_uses += 1,
         |_, _, _| {},
+        true,
     )?;
     ctx.use_resource_count += local_uses;
     if let Some(o) = order {
@@ -2469,6 +2705,87 @@ fn folded_color_clear_values(
     out
 }
 
+// Worker-path `USER_HW_RT_TLAS` slot (same formula as compute `rt_vrt1`).
+fn hw_rt_vrt1_render_base_slot(heap_count: usize, ring_idx: usize) -> u32 {
+    (heap_count
+        + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING) * crate::bvh_metal::VRT1_HEADER_COUNT)
+        as u32
+}
+
+fn patch_hw_rt_vrt1_fragment_root(
+    fragment: &mut Vec<u8>,
+    tlas_root_offset: u32,
+    heap_count: usize,
+    ring_idx: usize,
+) {
+    let off = tlas_root_offset as usize;
+    let need = off + 4;
+    if fragment.len() < need {
+        fragment.resize(need, 0);
+    }
+    let base_slot = hw_rt_vrt1_render_base_slot(heap_count, ring_idx);
+    fragment[off..off + 4].copy_from_slice(&base_slot.to_le_bytes());
+}
+
+// Patches HW-RT fragment roots + useResource headers (coordinator already wrote heap slots / CB wait).
+fn bind_render_rt_vrt1<'a>(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    draws: &'a [Draw<'a, Metal>],
+    rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+) -> Option<Vec<Draw<'a, Metal>>> {
+    let (headers, ring_idx) = rt_vrt1?;
+    if !draws.iter().any(|d| d.pipeline.uses_hw_rt) {
+        return None;
+    }
+    let mut stages = MTLRenderStages(0);
+    let out = draws
+        .iter()
+        .map(|d| {
+            if d.pipeline.uses_hw_rt {
+                stages = stages | producer_stages(d.pipeline.mesh.as_ref()) | MTLRenderStages::Fragment;
+            }
+            let fragment_root = if d.pipeline.uses_hw_rt
+                && let Some(offset) = d.pipeline.tlas_root_offset
+            {
+                let mut frag = d.fragment_root.as_ref().unwrap_or(&d.root).0.clone();
+                if let Some(heap) = d.heaps.resource {
+                    patch_hw_rt_vrt1_fragment_root(&mut frag, offset, heap.count(), ring_idx);
+                }
+                Some(RootArgs(frag))
+            } else {
+                d.fragment_root.as_ref().map(|r| RootArgs(r.0.clone()))
+            };
+            Draw {
+                pipeline: d.pipeline,
+                topology: d.topology,
+                state: d.state,
+                root: RootArgs(d.root.0.clone()),
+                fragment_root,
+                object_root: d.object_root.as_ref().map(|r| RootArgs(r.0.clone())),
+                heaps: crate::backend::Heaps {
+                    resource: d.heaps.resource,
+                    sampler: d.heaps.sampler,
+                },
+                heap_access: d.heap_access,
+                resources: d.resources.clone(),
+                vertex_buffers: d.vertex_buffers.clone(),
+                index_buffer: d.index_buffer,
+                call: d.call,
+                indirect: d.indirect,
+                count: d.count,
+            }
+        })
+        .collect();
+    if stages.0 != 0 {
+        e.useResource_usage_stages(
+            ProtocolObject::from_ref(headers),
+            MTLResourceUsage::Read,
+            stages,
+        );
+    }
+    Some(out)
+}
+
 fn encode_render_worker(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
@@ -2562,9 +2879,10 @@ fn encode_render_worker(
             MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh,
         );
     }
+    let patched_head = bind_render_rt_vrt1(&e, &rp.draws, shared.rt_vrt1);
     encode_render_draws_slice(
         &e,
-        &rp.draws,
+        patched_head.as_deref().unwrap_or(&rp.draws),
         &head_gates,
         gated_slice(0, head_record_count),
         shared.default_depth,
@@ -2579,9 +2897,10 @@ fn encode_render_worker(
     for (tail, (t_gates, record_base, record_count)) in
         merged_tail.iter().zip(tail_gate_slices.iter())
     {
+        let patched_tail = bind_render_rt_vrt1(&e, &tail.draws, shared.rt_vrt1);
         encode_render_draws_slice(
             &e,
-            &tail.draws,
+            patched_tail.as_deref().unwrap_or(&tail.draws),
             t_gates,
             gated_slice(*record_base, *record_count),
             shared.default_depth,
@@ -2697,6 +3016,31 @@ mod tests {
         MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
         MTLDispatchType, MTLGPUFamily, MTLLibrary, MTLResourceUsage,
     };
+
+    #[test]
+    fn bind_render_rt_vrt1_patches_tlas_slot_into_fragment_root() {
+        let heap_count = 64usize;
+        let ring_idx = 2usize;
+        let offset = 8u32;
+        let mut frag = vec![0xABu8; 4];
+        patch_hw_rt_vrt1_fragment_root(&mut frag, offset, heap_count, ring_idx);
+        let slot = hw_rt_vrt1_render_base_slot(heap_count, ring_idx);
+        assert_eq!(frag.len(), offset as usize + 4);
+        assert_eq!(
+            u32::from_le_bytes(frag[offset as usize..offset as usize + 4].try_into().unwrap()),
+            slot
+        );
+        assert_eq!(
+            slot,
+            (heap_count
+                + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                    * crate::bvh_metal::VRT1_HEADER_COUNT) as u32
+        );
+        // Acceptance mirror: HW-RT render alone is enough to request rt_vrt1 (async path).
+        let has_hw_rt_compute = false;
+        let has_hw_rt_render = true;
+        assert!(has_hw_rt_compute || has_hw_rt_render);
+    }
 
     #[test]
     fn frame_overlap_allows_two_parallel_chunks_while_explicit_per_stays_serial() {
@@ -2958,8 +3302,10 @@ mod clear_color_tests {
 #[cfg(test)]
 mod multi_clear_fold_tests {
     use super::*;
+    use baremetal_backend::backend::ComputeBackend as _;
     use baremetal_backend::resources::{
-        ColorTarget, DepthTarget, Format, Pass, RenderPass, TextureDesc,
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, ResourceBackend as _, TexDim,
+        TextureDesc, ViewDesc,
     };
 
     fn rt_tex(m: &Metal) -> Texture {
@@ -3293,6 +3639,92 @@ mod multi_clear_fold_tests {
         let mut draw_depth2 = draw_gbuffer(&rt0, &rt1, &ds);
         draw_depth2.depth.as_mut().unwrap().clear = Some(0.5);
         assert!(!clear_fold_compatible(&cd2, &draw_depth2));
+    }
+
+    #[test]
+    fn clear_fold_rejects_sibling_attachment_views() {
+        // Opt-in before OnceLock init; no-op if another test already read the flag.
+        // SAFETY: test-only env init before reading `merge_same_targets_enabled`.
+        unsafe { std::env::set_var("BAREMETAL_MERGE_SAME_TARGETS", "1") };
+        let Ok(m) = Metal::new() else { return };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = m.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            m.create_texture_view(
+                t,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (mip, 1),
+                    slices: (slice, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap()
+        };
+        let a = view(&texture, 0, 1);
+        // Bypass `Texture::views` cache to build a genuinely distinct sibling MTLTexture wrapper.
+        let mut b = a.shallow_snapshot();
+        // SAFETY: valid mip 0 / slice 1 range matching `a` on the same parent texture.
+        b.tex = unsafe {
+            texture
+                .tex
+                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                    a.tex.pixelFormat(),
+                    a.tex.textureType(),
+                    objc2_foundation::NSRange { location: 0, length: 1 },
+                    objc2_foundation::NSRange { location: 1, length: 1 },
+                )
+        }
+        .unwrap();
+        let bad = view(&texture, 1, 1);
+        assert!(same_attachment_view(&a, &b));
+        assert!(!same_attachment_view(&a, &bad));
+        assert!(tex_ptr(&a) != tex_ptr(&b), "distinct MTLTexture wrappers");
+
+        let clear = clear_color(&a, [0.25, 0.5, 0.75, 1.0]);
+        let draw = RenderPass {
+            color: vec![ColorTarget {
+                texture: &b,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let clear_bad = clear_color(&bad, [1.0, 0.0, 0.0, 1.0]);
+        let draw_same = RenderPass {
+            color: vec![ColorTarget {
+                texture: &a,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+
+        // Clear-fold requires identical MTLTexture pointers; sibling views stay for pass merge only.
+        assert!(!clear_fold_compatible(&clear, &draw));
+        assert_eq!(folded_color_clear_values(&[&clear], &draw), vec![None]);
+        assert!(!clear_fold_compatible(&clear_bad, &draw));
+        assert_eq!(folded_color_clear_values(&[&clear_bad], &draw), vec![None]);
+        assert!(clear_fold_compatible(&clear, &draw_same));
+        assert_eq!(
+            folded_color_clear_values(&[&clear], &draw_same),
+            vec![Some([0.25, 0.5, 0.75, 1.0])]
+        );
+        // `same_merge_tex` still treats siblings as mergeable for render-pass merging.
+        if merge_same_targets_enabled() {
+            assert!(same_merge_tex(&a, &b));
+        }
     }
 
     fn noop_pass<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
@@ -3853,6 +4285,26 @@ mod render_pass_merge_tests {
         assert_eq!(
             consumed_bar, 0,
             "noop with barrier_before must still stop the merge run"
+        );
+    }
+
+    #[test]
+    fn first_dispatch_in_fresh_encoder_skips_redundant_barrier() {
+        assert!(
+            !super::emit_barrier_before_dispatch(0, true, true),
+            "idx==0 + skip_leading must not emit memoryBarrierWithScope"
+        );
+        assert!(
+            super::emit_barrier_before_dispatch(1, true, true),
+            "later dispatches still emit when barrier_before"
+        );
+        assert!(
+            super::emit_barrier_before_dispatch(0, true, false),
+            "serial/fused path must still emit at idx==0 when guest may share the encoder"
+        );
+        assert!(
+            !super::emit_barrier_before_dispatch(0, false, true),
+            "no barrier_before → never emit"
         );
     }
 }

@@ -699,6 +699,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Persistent 4-slot parallel `sync_named` list-scan workers (capacity retained across submits).
     #[cfg(target_os = "macos")]
     pub(super) bake_scan_workers: Option<Box<[super::textures::bake::HeapDrawScan<B>; 6]>>,
+    /// Recycled parallel list-scan table/CBV claim maps (cleared via `clear_reuse` each take).
+    #[cfg(target_os = "macos")]
+    pub(crate) shared_table_dedup: Option<super::textures::bake::SharedTableScanDedup>,
     #[cfg(target_os = "macos")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
@@ -909,6 +912,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             #[cfg(target_os = "macos")]
             bake_scan_workers: None,
             #[cfg(target_os = "macos")]
+            shared_table_dedup: None,
+            #[cfg(target_os = "macos")]
             held_scan_scratch: None,
             held_reval_scratch: Default::default(),
             #[cfg(target_os = "macos")]
@@ -1093,6 +1098,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// [`Self::copy_back`], counted on the frame line: `copy_back` (time), `copy_back_bytes` (#2).
     fn copy_back_counted(&mut self) {
         (self.handles.pause)();
+        // Skip Metric::CopyBack + pending scan when the back queue is empty.
+        if !self.back.has_pending() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         let (_timer, bytes) = (Timer::new(Metric::CopyBack), self.stats.copied_back_bytes);
         self.copy_back();
