@@ -1127,13 +1127,11 @@ pub fn upload_from<B: ResourceBackend>(
     result
 }
 
-/// The reverse of [`upload`]: every mip of every slice of `tex`, retiled into `tiled` (the
-/// texture's whole memory; bytes between subresources stay as they are).
-fn download<B: ResourceBackend>(
-    backend: &B,
-    tex: &B::Texture,
+fn download_with(
     info: &TextureInfo,
     tiled: &mut [u8],
+    linear_scratch: &mut Vec<u8>,
+    mut read_subresource: impl FnMut(usize, usize, &mut [u8], usize, usize) -> bool,
 ) -> Result<(), String> {
     let layout = &info.layout;
     let slices = if info.dimension == Dimension::Tex3d {
@@ -1147,21 +1145,55 @@ fn download<B: ResourceBackend>(
         let row = m.width as usize * n;
         let slice_pitch = row * m.height as usize;
         let depth = layout.subresource_depth(mip).max(1) as usize;
-        let mut linear = vec![0u8; slice_pitch * depth];
+        let need = slice_pitch * depth;
+        if linear_scratch.len() < need {
+            linear_scratch.resize(need, 0);
+        }
+        let linear = &mut linear_scratch[..need];
         for slice in 0..slices {
-            let read = |out: &mut [u8]| {
-                backend.read_texture(tex, mip as usize, slice as usize, out, row, slice_pitch)
-            };
-            if !read_checked(&mut linear, read) {
+            if !read_subresource(mip as usize, slice as usize, linear, row, slice_pitch) {
                 return Err(format!("the host refused to read mip {mip} slice {slice}"));
             }
-            from_host(info.format, &mut linear);
+            from_host(info.format, linear);
             layout
-                .tile(tiled, mip, slice, &linear, row, slice_pitch)
+                .tile(tiled, mip, slice, linear, row, slice_pitch)
                 .map_err(|e| format!("tile mip {mip} slice {slice}: {e:?}"))?;
         }
     }
     Ok(())
+}
+
+/// The reverse of [`upload`]: every mip of every slice of `tex`, retiled into `tiled` (the
+/// texture's whole memory; bytes between subresources stay as they are).
+#[cfg(test)]
+fn download<B: ResourceBackend>(
+    backend: &B,
+    tex: &B::Texture,
+    info: &TextureInfo,
+    tiled: &mut [u8],
+) -> Result<(), String> {
+    let mut linear = Vec::new();
+    download_with(info, tiled, &mut linear, |mip, slice, out, row, slice_pitch| {
+        read_checked(out, |buf| {
+            backend.read_texture(tex, mip, slice, buf, row, slice_pitch)
+        })
+    })
+}
+
+/// Like [`download`], reusing `linear_scratch` and calling
+/// [`ResourceBackend::read_texture_completed`] (skipping `async_encode::drain()` and sentinel
+/// pre-fills on Metal) after a completed GPU fence has already proven the writing submission
+/// finished.
+fn download_completed<B: ResourceBackend>(
+    backend: &B,
+    tex: &B::Texture,
+    info: &TextureInfo,
+    tiled: &mut [u8],
+    linear_scratch: &mut Vec<u8>,
+) -> Result<(), String> {
+    download_with(info, tiled, linear_scratch, |mip, slice, out, row, slice_pitch| {
+        backend.read_texture_completed(tex, mip, slice, out, row, slice_pitch)
+    })
 }
 
 /// Runs `read` into `out` and says whether it wrote there. `read_texture` gives no error: a
@@ -1169,6 +1201,7 @@ fn download<B: ResourceBackend>(
 /// skipped, and `out` keeps what it held, which would then be written into title memory as the
 /// GPU's result. So `out` is filled with one byte first, and with another if the read left only
 /// that byte (a texture can hold it everywhere).
+#[cfg(test)]
 fn read_checked(out: &mut [u8], mut read: impl FnMut(&mut [u8])) -> bool {
     for fill in [0xA5, 0x5A] {
         out.fill(fill);
@@ -1256,6 +1289,11 @@ pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     mode: BackMode,
     /// Textures already logged.
     logged: FastSet<usize>,
+    /// Reusable scratch buffers for [`Title::copy_back`] / [`Title::write_back`] to avoid
+    /// per-frame heap allocations under the global `TITLE` lock.
+    done_scratch: Vec<BackTarget>,
+    tiled_scratch: Vec<u8>,
+    linear_scratch: Vec<u8>,
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Default for Back<B> {
@@ -1265,6 +1303,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Default for Back<B> {
             pending: Vec::new(),
             mode: BackMode::Off,
             logged: Default::default(),
+            done_scratch: Vec::new(),
+            tiled_scratch: Vec::new(),
+            linear_scratch: Vec::new(),
         }
     }
 }
@@ -2510,7 +2551,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Copies back what completed submissions wrote.
     pub(super) fn copy_back(&mut self) {
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut self.back.done_scratch);
+        done.clear();
         let backend = &self.host.backend;
         self.back.pending.retain(|(fence, value, keys)| {
             let reached = backend.completed(fence) >= *value;
@@ -2520,15 +2562,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             !reached
         });
         if done.is_empty() {
+            self.back.done_scratch = done;
             return;
         }
         done.sort_unstable();
         done.dedup();
         let start = std::time::Instant::now();
-        for target in done {
+        for &target in &done {
             self.write_back(target);
         }
         self.stats.copy_back_time += start.elapsed();
+        done.clear();
+        self.back.done_scratch = done;
     }
 
     /// Retiles a completed GPU write into the title mapping that was named at submission.
@@ -2551,25 +2596,35 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         }
         self.stats.copy_back_checks += 1;
-        let mut tiled = subresource::Scratch::new(info.size, 0);
+        let back = &mut self.back;
+        if back.tiled_scratch.len() < info.size {
+            back.tiled_scratch.resize(info.size, 0);
+        }
+        let tiled = &mut back.tiled_scratch[..info.size];
         // Preserve title writes and refuse a partial snapshot (which would fill holes with zero).
-        if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial) {
+        if read_into(Some(&pools), info.memory as usize, tiled, t.partial) {
             return;
         }
         // A map never filled from title memory (a render target the GPU writes whole) has no title
         // write to keep, so the GPU's result goes back as the console's GPU would leave it (#22).
-        if t.last.is_some() && t.last != Some(crate::native::content_hash::hash(&tiled)) {
+        if t.last.is_some() && t.last != Some(crate::native::content_hash::hash(tiled)) {
             return;
         }
         // #14: what title memory holds now, so that only the parts the GPU changed are written.
-        let before = subresource::keep_before(info, &tiled);
-        if let Err(error) = download(&self.host.backend, &t.texture, info, &mut tiled) {
-            if self.back.logged.insert(key) {
+        let before = subresource::keep_before(info, tiled);
+        if let Err(error) = download_completed(
+            &self.host.backend,
+            &t.texture,
+            info,
+            tiled,
+            &mut back.linear_scratch,
+        ) {
+            if back.logged.insert(key) {
                 tracing::warn!(texture = key, ?described, layout = ?info.layout.desc, %error, "a GPU-written texture was not copied back");
             }
             return;
         }
-        let hash = crate::native::content_hash::hash(&tiled);
+        let hash = crate::native::content_hash::hash(tiled);
         if t.last == Some(hash) {
             return;
         }
@@ -2579,7 +2634,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // range that allocator freed is also logged and skipped (#339).
         if crate::native::freed::overlaps(address, info.size as u64) {
             crate::native::freed::check(address, info.size as u64, "texture copy-back");
-            if self.back.logged.insert(key) {
+            if back.logged.insert(key) {
                 tracing::warn!(texture = key, ?described, "a GPU-written texture's copy-back was skipped: its title memory is in a freed range (#339)");
             }
             return;
@@ -2590,7 +2645,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return false;
             }
             // SAFETY: the pool table holds the destination mapping stable for this copy.
-            bytes = unsafe { subresource::write_back(before.as_ref(), &tiled, at.cast_mut()) };
+            bytes = unsafe { subresource::write_back(before.as_ref(), tiled, at.cast_mut()) };
             true
         });
         if written != Some(true) {
@@ -2604,7 +2659,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if cpu == Some(crate::native::cpu_kind::Kind::Cached) {
             self.stats.copied_back_cached_bytes += bytes as u64;
         }
-        if self.back.logged.insert(key) {
+        if back.logged.insert(key) {
             tracing::info!(texture = key, ?described, layout = ?info.layout.desc, ?cpu, "a GPU-written texture is copied back into title memory");
         }
     }

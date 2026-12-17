@@ -1380,3 +1380,80 @@ fn lru_list_maintains_o1_eviction_order_across_inserts_touches_and_removals() {
     assert_eq!(order, vec![(5, 5), (1, 10), (3, 11), (4, 12)]);
     assert_eq!(lru.len(), 4);
 }
+
+#[test]
+fn download_completed_reuses_scratch_and_skips_read_texture() {
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let Ok(metal) = baremetal_metal::metal::Metal::new() else {
+        return;
+    };
+    let mut linear_scratch = Vec::new();
+    let mut cap_after_first = 0usize;
+    let mut ptr_after_first = 0usize;
+
+    for (idx, (w, format, element_bytes)) in [
+        (256u32, 41u32, 4u32), // R32_FLOAT (256 KiB)
+        (64u32, 16u32, 8u32),  // R32G32_FLOAT (32 KiB)
+        (128u32, 36u32, 4u32), // R16G16_UINT (64 KiB)
+        (256u32, 41u32, 4u32), // R32_FLOAT again (reuses allocation)
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: w,
+            depth: 1,
+            mips: 1,
+            element_bytes,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D_X,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let mut want = vec![0u8; layout.size as usize];
+        let row = w as usize * element_bytes as usize;
+        let pitch = row * w as usize;
+        // Include an all-0xA5 pattern on the second 256x256 pass to verify no sentinel false refusal.
+        let linear: Vec<u8> = if idx == 3 {
+            vec![0xA5u8; pitch]
+        } else {
+            (0..pitch).map(|i| ((i * 17 + idx * 31) & 0xFF) as u8).collect()
+        };
+        layout.tile(&mut want, 0, 0, &linear, row, pitch).unwrap();
+        let info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format,
+            width: w,
+            height: w,
+            depth_or_layers: 1,
+            flags: UNORDERED_ACCESS,
+            size: want.len(),
+            layout,
+            memory: std::ptr::null(),
+        };
+        let tex = metal.create_texture(&info.desc().unwrap()).unwrap();
+        upload(&metal, &tex, &info, &want).unwrap();
+        let mut got = vec![0u8; want.len()];
+        download_completed(&metal, &tex, &info, &mut got, &mut linear_scratch).unwrap();
+        assert_eq!(got, want, "round-trip mismatch for case {idx}");
+        if idx == 0 {
+            cap_after_first = linear_scratch.capacity();
+            ptr_after_first = linear_scratch.as_ptr() as usize;
+            assert!(cap_after_first >= 256 * 256 * 4);
+        } else {
+            assert_eq!(
+                linear_scratch.capacity(),
+                cap_after_first,
+                "case {idx} reallocated linear_scratch"
+            );
+            assert_eq!(
+                linear_scratch.as_ptr() as usize,
+                ptr_after_first,
+                "case {idx} moved linear_scratch"
+            );
+        }
+    }
+}
