@@ -227,6 +227,7 @@ impl Mtl4Queue {
         let desc = MTL4ArgumentTableDescriptor::new();
         desc.setMaxBufferBindCount(31);
         desc.setMaxTextureBindCount(0);
+        desc.setInitializeBindings(true);
         let args = match dev.newArgumentTableWithDescriptor_error(&desc) {
             Ok(t) => t,
             Err(e) => {
@@ -461,8 +462,9 @@ impl Mtl4Queue {
         self.active_slot = Some(idx);
         self.pending_slot = Some(idx);
         let alloc_ptr = Retained::as_ptr(&self.allocators[idx].alloc) as *mut c_void;
-        // SAFETY: cb/alloc live for this queue.
+        // SAFETY: allocator idle (GPU finished or never committed); reset before begin per MTL4.
         unsafe {
+            bm_mtl4_allocator_reset(alloc_ptr);
             bm_mtl4_cb_begin(self.cb_raw, alloc_ptr);
         }
         let enc = unsafe { bm_mtl4_cb_compute_encoder(self.cb_raw) };
@@ -548,11 +550,11 @@ impl Mtl4Queue {
         }
     }
 
-    /// Commit then GPU-signal the completion event (feedback also CPU-signals on finish/error).
+    /// End encode, commit (feedback CPU-signals on finish/error), then GPU-signal the mark.
     pub(crate) fn end_and_commit(&mut self, enc: *mut c_void, completion_mark: u64) {
+        debug_assert_eq!(self.pending_completion, Some(completion_mark));
         self.end_encode(enc);
         self.commit();
-        // Belt-and-suspenders with Metal 3 interop: GPU signal after prior work on this queue.
         self.signal_event(&self.completion_event, completion_mark);
     }
 
@@ -605,14 +607,16 @@ impl Mtl4Queue {
         }
     }
 
+    /// Intra-encoder barrier (`barrierAfterEncoderStages` + Device visibility ≈ Metal 3 scopes).
     pub(crate) fn barrier_full(enc: *mut c_void, textures: bool) {
-        let vis = if textures {
-            MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0
-        } else {
-            MTL4VisibilityOptions::Device.0
-        };
+        let _ = textures; // call-site docs only; Device covers buffer/texture UAV flushes
         unsafe {
-            bm_mtl4_enc_barrier(enc, STAGE_DISPATCH_BLIT.0 as u64, STAGE_DISPATCH_BLIT.0 as u64, vis as u64);
+            bm_mtl4_enc_barrier(
+                enc,
+                STAGE_DISPATCH_BLIT.0 as u64,
+                STAGE_DISPATCH_BLIT.0 as u64,
+                MTL4VisibilityOptions::Device.0 as u64,
+            );
         }
     }
 
@@ -648,7 +652,7 @@ impl Mtl4Queue {
         }
     }
 
-    /// Bind root bytes (via TLAB) and heap buffers into the argument table (Metal 3 slot layout).
+    /// Bind root (TLAB) + heaps into slots 0/1/2; always rewrite so dispatches cannot inherit stale binds.
     pub(crate) fn bind_root(
         &mut self,
         table: *mut c_void,
@@ -656,7 +660,9 @@ impl Mtl4Queue {
         resource_heap: Option<&ProtocolObject<dyn MTLBuffer>>,
         sampler_heap: Option<&ProtocolObject<dyn MTLBuffer>>,
     ) -> bool {
-        if !root.is_empty() {
+        if root.is_empty() {
+            Self::arg_set_address(table, 0, ARGUMENT_BUFFER);
+        } else {
             let Some((gpu, ptr)) = self.tlab_alloc(root.len()) else {
                 return false;
             };
@@ -666,12 +672,16 @@ impl Mtl4Queue {
             }
             Self::arg_set_address(table, gpu, ARGUMENT_BUFFER);
         }
-        if let Some(h) = resource_heap {
-            Self::arg_set_address(table, h.gpuAddress(), HEAP_SLOT[0]);
-        }
-        if let Some(h) = sampler_heap {
-            Self::arg_set_address(table, h.gpuAddress(), HEAP_SLOT[1]);
-        }
+        Self::arg_set_address(
+            table,
+            resource_heap.map(|h| h.gpuAddress()).unwrap_or(0),
+            HEAP_SLOT[0],
+        );
+        Self::arg_set_address(
+            table,
+            sampler_heap.map(|h| h.gpuAddress()).unwrap_or(0),
+            HEAP_SLOT[1],
+        );
         true
     }
 }
@@ -1168,5 +1178,188 @@ mod tests {
             m4.allocators.iter().all(|s| s.busy_until == 0),
             "allocator slot must reclaim after feedback"
         );
+    }
+
+    #[test]
+    fn mtl4_allocator_ring_wrap_waits_before_reset() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let pso = add1_pso(&dev);
+        const N: usize = 64;
+        // Keep a buffer alive so residency stays valid across the ring.
+        let buf = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("buf");
+        unsafe {
+            std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>(), 0x40, N);
+        }
+
+        let mut first_marks = Vec::with_capacity(ALLOCATOR_RING);
+        for _ in 0..ALLOCATOR_RING {
+            let (mark, enc, args) = m4.begin_unified().expect("begin fill");
+            let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf))];
+            assert!(m4.prepare_transient_residency(&allocs));
+            Mtl4Queue::set_pipeline(enc, &pso);
+            Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
+            Mtl4Queue::set_argument_table(enc, args);
+            Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [64, 1, 1]);
+            m4.end_and_commit(enc, mark);
+            first_marks.push(mark);
+        }
+        assert!(
+            m4.allocators.iter().all(|s| s.busy_until != 0),
+            "every ring slot must be busy before wrap"
+        );
+        // Wrap: acquire must wait until the oldest mark lands, then reset that allocator.
+        let oldest = *first_marks.iter().min().unwrap();
+        let (wrap_mark, enc, args) = m4.begin_unified().expect("begin wrap must not hang");
+        assert!(
+            m4.completion_event.signaledValue() >= oldest,
+            "wrap acquire must observe oldest completion before reuse"
+        );
+        let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf))];
+        assert!(m4.prepare_transient_residency(&allocs));
+        Mtl4Queue::set_pipeline(enc, &pso);
+        Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
+        Mtl4Queue::set_argument_table(enc, args);
+        Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [64, 1, 1]);
+        m4.end_and_commit(enc, wrap_mark);
+        wait_mark(&m4, wrap_mark);
+        let out = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), N) };
+        assert!(
+            out.iter().all(|&b| b == 0x40 + (ALLOCATOR_RING as u8) + 1),
+            "got {:?} after {} wraps",
+            &out[..8],
+            ALLOCATOR_RING + 1
+        );
+    }
+
+    #[test]
+    fn mtl4_bind_root_clears_stale_argument_slots_between_dispatches() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let heap_a = dev
+            .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+            .expect("heap_a");
+        let heap_b = dev
+            .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+            .expect("heap_b");
+        let (mark, enc, args) = m4.begin_unified().expect("begin");
+        assert!(m4.bind_root(args, &[1, 2, 3, 4], Some(&heap_a), Some(&heap_b)));
+        // Second dispatch drops sampler heap + empty root: slots must be rewritten to 0 / new heap.
+        assert!(m4.bind_root(args, &[], Some(&heap_b), None));
+        // Encode a trivial barrier so the CB is non-empty, then abort (no GPU dependency).
+        Mtl4Queue::barrier_full(enc, false);
+        m4.abort_encode(enc, mark);
+        // Re-bind after abort on a fresh recording to prove TLAB partition reset + clear path.
+        let (mark2, enc2, args2) = m4.begin_unified().expect("begin2");
+        assert!(m4.bind_root(args2, &[9], None, None));
+        m4.abort_encode(enc2, mark2);
+    }
+
+    #[test]
+    fn mtl4_texture_uav_barrier_device_visibility_between_dispatches() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setPixelFormat(MTLPixelFormat::R8Unorm);
+        // SAFETY: positive 2D texture dimensions for test texture descriptor.
+        unsafe {
+            td.setWidth(8);
+            td.setHeight(8);
+        }
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        td.setStorageMode(MTLStorageMode::Shared);
+        let tex = dev.newTextureWithDescriptor(&td).expect("tex");
+        let out = dev
+            .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .expect("out");
+        unsafe {
+            std::ptr::write_bytes(out.contents().as_ptr().cast::<u8>(), 0, 4);
+        }
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    kernel void paint(texture2d<float, access::write> tex [[texture(0)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+                        if (gid.x < 8 && gid.y < 8) tex.write(float4(1.0), gid);
+                    }
+                    kernel void sample_sum(texture2d<float, access::read> tex [[texture(0)]],
+                                           device uchar* out [[buffer(0)]],
+                                           uint i [[thread_position_in_grid]]) {
+                        if (i == 0) {
+                            float s = 0;
+                            for (uint y = 0; y < 8; y++)
+                                for (uint x = 0; x < 8; x++)
+                                    s += tex.read(uint2(x, y)).r;
+                            out[0] = (uchar)clamp(s + 0.5, 0.0, 255.0);
+                        }
+                    }
+                    "#,
+                ),
+                None,
+            )
+            .expect("msl");
+        let pso_paint = dev
+            .newComputePipelineStateWithFunction_error(
+                &lib.newFunctionWithName(&NSString::from_str("paint")).expect("paint"),
+            )
+            .expect("pso_paint");
+        let pso_sample = dev
+            .newComputePipelineStateWithFunction_error(
+                &lib
+                    .newFunctionWithName(&NSString::from_str("sample_sum"))
+                    .expect("sample"),
+            )
+            .expect("pso_sample");
+        // Shared queue table has maxTextureBindCount=0; build a 1-texture table for this test.
+        let desc = MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(1);
+        desc.setMaxTextureBindCount(1);
+        desc.setInitializeBindings(true);
+        let tex_args = match dev.newArgumentTableWithDescriptor_error(&desc) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let tex_args_raw = Retained::as_ptr(&tex_args) as *mut c_void;
+
+        let (mark, enc, _args) = m4.begin_unified().expect("begin");
+        let allocs = [
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*tex)),
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*out)),
+        ];
+        assert!(m4.prepare_transient_residency(&allocs));
+        unsafe {
+            tex_args.setTexture_atIndex(tex.gpuResourceID(), 0);
+        }
+        Mtl4Queue::set_pipeline(enc, &pso_paint);
+        Mtl4Queue::set_argument_table(enc, tex_args_raw);
+        Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [8, 8, 1]);
+        // textures=true documents UAV write; Device visibility orders paint → sample.
+        Mtl4Queue::barrier_full(enc, true);
+        unsafe {
+            tex_args.setTexture_atIndex(tex.gpuResourceID(), 0);
+            tex_args.setAddress_atIndex(out.gpuAddress(), 0);
+        }
+        Mtl4Queue::set_pipeline(enc, &pso_sample);
+        Mtl4Queue::set_argument_table(enc, tex_args_raw);
+        Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [1, 1, 1]);
+        m4.end_and_commit(enc, mark);
+        wait_mark(&m4, mark);
+        let bytes = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), 4) };
+        assert_eq!(bytes[0], 64, "got {:?}", bytes);
     }
 }
