@@ -877,7 +877,15 @@ fn encode_piece_passes<'p>(
                             compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                         }
                         consumed = run_end - n;
-                        encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
+                        encode_coalesced_clear_only_worker(
+                            shared,
+                            cb,
+                            passes,
+                            ambient_passes,
+                            n,
+                            run_end,
+                            order_ref,
+                        )
                     } else {
                         if hoisted.as_ref().is_none_or(|h| n >= h.end) {
                             hoisted = match try_hoist_render_gates(
@@ -922,8 +930,15 @@ fn encode_piece_passes<'p>(
                             && adjacent_clear_kills_color_store(rp, next);
                         let (kill_color_mask, kill_depth, kill_stencil) =
                             if adjacent_clear_dontcare_enabled() {
-                                let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
-                                (adjacent_clear_color_kill_mask(rp, next), kd, ks)
+                                // Ambient reads attachments; skip DontCare across prepared ambient.
+                                let ambient_blocked =
+                                    (n..=pass_end).any(|k| is_prepared_ambient(ambient_passes, k));
+                                if ambient_blocked {
+                                    (0, false, false)
+                                } else {
+                                    let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
+                                    (adjacent_clear_color_kill_mask(rp, next), kd, ks)
+                                }
                             } else {
                                 (0, false, false)
                             };
@@ -2172,7 +2187,6 @@ struct HoistedGates {
     out: Retained<ProtocolObject<dyn MTLBuffer>>,
     base_off: usize,
     fence: Option<MtlFence>,
-    fence_pending: bool,
     /// Parallel to `start..end`; `None` when that pass had no gate records.
     slices: Vec<Option<(Vec<Option<usize>>, usize, usize)>>,
 }
@@ -2244,7 +2258,6 @@ fn try_hoist_render_gates<'p>(
         out,
         base_off,
         fence,
-        fence_pending: true,
         slices,
     }))
 }
@@ -2270,12 +2283,8 @@ fn take_pre_encoded_gates(
                 .unwrap_or_else(|| (Vec::new(), 0, 0))
         })
         .collect();
-    let gate_fence = if h.fence_pending {
-        h.fence_pending = false;
-        h.fence.take()
-    } else {
-        None
-    };
+    // Every consumer waits (clone); first-only take races if an earlier encode elides.
+    let gate_fence = h.fence.clone();
     Some(PreEncodedGates {
         out: h.out.clone(),
         base_off: h.base_off,
@@ -2479,11 +2488,11 @@ pub(super) fn adjacent_clear_color_kill_mask(
     }
     let mut mask = 0u8;
     for (i, c) in rp.color.iter().enumerate().take(8) {
-        if nrp
-            .color
-            .iter()
-            .any(|nc| tex_ptr(nc.texture) == tex_ptr(c.texture) && nc.clear.is_some())
-        {
+        if nrp.color.iter().any(|nc| {
+            tex_ptr(nc.texture) == tex_ptr(c.texture)
+                && c.texture.target_layers == nc.texture.target_layers
+                && nc.clear.is_some()
+        }) {
             mask |= 1 << i;
         }
     }
@@ -2503,7 +2512,10 @@ pub(super) fn adjacent_clear_kills_depth_stencil(
     let Some(nd) = nrp.depth.as_ref() else {
         return (false, false);
     };
-    if tex_ptr(d.texture) != tex_ptr(nd.texture) {
+    if tex_ptr(d.texture) != tex_ptr(nd.texture)
+        || d.texture.target_layers != nd.texture.target_layers
+        || d.texture.tex.arrayLength() != nd.texture.tex.arrayLength()
+    {
         return (false, false);
     }
     (nd.clear.is_some(), nd.clear_stencil.is_some())
@@ -2884,6 +2896,7 @@ fn encode_coalesced_clear_only_worker(
     shared: &WorkerShared<'_>,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
     start: usize,
     run_end: usize,
     order: Ordering<'_>,
@@ -2903,14 +2916,18 @@ fn encode_coalesced_clear_only_worker(
     };
     if adjacent_clear_dontcare_enabled() {
         let next = passes.get(run_end);
-        let (kd, ks) = adjacent_clear_kills_depth_stencil(&rp, next);
-        apply_adjacent_clear_dontcare_stores(
-            &desc,
-            &rp,
-            adjacent_clear_color_kill_mask(&rp, next),
-            kd,
-            ks,
-        );
+        let ambient_blocked =
+            (start..=run_end).any(|k| is_prepared_ambient(ambient_passes, k));
+        if !ambient_blocked {
+            let (kd, ks) = adjacent_clear_kills_depth_stencil(&rp, next);
+            apply_adjacent_clear_dontcare_stores(
+                &desc,
+                &rp,
+                adjacent_clear_color_kill_mask(&rp, next),
+                kd,
+                ks,
+            );
+        }
     }
     let e = Encoding(
         cb.renderCommandEncoderWithDescriptor(&desc)

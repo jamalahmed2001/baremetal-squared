@@ -8,7 +8,7 @@ type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 
 const CELLS: usize = 64 * 36;
-const POINTS: usize = 160 * 90;
+const POINTS: usize = 80 * 45;
 /// Cap on the constant fallback ambient intensity when sky tracking is requested (`sky_gain > 0`)
 /// but no sky texture has been captured yet, preventing a flat `0.6` exposure blowout.
 const SKY_ABSENT_MAX_LEVEL: f32 = 0.25;
@@ -54,7 +54,7 @@ fn compile_ambient_library(
     ));
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
-    options.setFastMathEnabled(false);
+    options.setFastMathEnabled(true);
     dev.newLibraryWithSource_options_error(&source, Some(&options))
         .map_err(|e| e.localizedDescription().to_string())
 }
@@ -360,7 +360,7 @@ impl Metal {
             }
             AmbientStage::Raise if depth.is_some() && pass.gather => &[
                 ("place_cells", [64, 36, 1], [8, 4, 1]),
-                ("gather_light", [160, 96, 1], [8, 8, 1]),
+                ("gather_light", [80, 48, 1], [8, 8, 1]),
                 ("raise_light", grid, [8, 8, 1]),
             ],
             AmbientStage::Raise => &[("raise_light", grid, [8, 8, 1])],
