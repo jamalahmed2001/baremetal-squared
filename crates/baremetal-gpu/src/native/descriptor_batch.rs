@@ -499,24 +499,41 @@ thread_local! {
     static TEST_BUMP_RESOURCES_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Merge adjacent spans into `merged` (reused); skip sort when fewer than two spans.
-fn union_into(spans: &mut Vec<Range<usize>>, merged: &mut Vec<Range<usize>>) {
+/// Sorted unique exact spans only — never merge overlaps (`clean_tables` keys need exact ranges).
+#[inline]
+fn push_exact_span(spans: &mut Vec<Range<usize>>, span: Range<usize>) {
+    if spans.last() == Some(&span) {
+        return;
+    }
+    let i = spans.partition_point(|s| (s.start, s.end) < (span.start, span.end));
+    if spans.get(i) == Some(&span) {
+        return;
+    }
+    spans.insert(i, span);
+}
+
+#[inline]
+fn push_unique_sorted(slots: &mut Vec<usize>, slot: usize) {
+    if slots.last() == Some(&slot) {
+        return;
+    }
+    let i = slots.partition_point(|&s| s < slot);
+    if slots.get(i) == Some(&slot) {
+        return;
+    }
+    slots.insert(i, slot);
+}
+
+/// Merge adjacent/overlapping into `merged`. `spans` is already sorted-unique via [`push_exact_span`].
+fn union_into(spans: &[Range<usize>], merged: &mut Vec<Range<usize>>) {
     merged.clear();
-    match spans.len() {
-        0 => {}
-        1 => merged.push(spans[0].clone()),
-        _ => {
-            spans.sort_unstable_by_key(|s| (s.start, s.end));
-            spans.dedup();
-            for span in spans.iter() {
-                if let Some(last) = merged.last_mut()
-                    && span.start <= last.end
-                {
-                    last.end = last.end.max(span.end);
-                } else {
-                    merged.push(span.clone());
-                }
-            }
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.start <= last.end
+        {
+            last.end = last.end.max(span.end);
+        } else {
+            merged.push(span.clone());
         }
     }
 }
@@ -826,19 +843,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         i
                     };
                     let hb = &mut heaps[hb_i];
-                    // Exact consecutive only — overlapping merge would change clean_tables keys.
-                    if hb.spans.last() != Some(&span) {
-                        hb.spans.push(span);
-                    }
+                    // Exact unique only — overlapping merge would change clean_tables keys.
+                    push_exact_span(&mut hb.spans, span);
                     if promote_typed && !hb.promote_all {
                         if let Some(m) = typed_masks {
                             let mut bits = m.get(slot).copied().unwrap_or(0);
                             while bits != 0 {
                                 let b = bits.trailing_zeros() as usize;
                                 let slot_idx = first.saturating_add(b);
-                                if hb.promote_slots.last() != Some(&slot_idx) {
-                                    hb.promote_slots.push(slot_idx);
-                                }
+                                push_unique_sorted(&mut hb.promote_slots, slot_idx);
                                 bits &= bits - 1;
                             }
                         } else {
@@ -867,9 +880,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if hb.promote_all {
                 hb.promote_slots.clear();
-            } else {
-                hb.promote_slots.sort_unstable();
-                hb.promote_slots.dedup();
             }
             scratch.blocked.clear();
             scratch.ordered.clear();
@@ -877,7 +887,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             scratch.drain.clear();
             let mut quick = self.quick.take();
             let mut cached_hits = self.quick_cached.take();
-            union_into(&mut hb.spans, &mut scratch.merged);
+            union_into(&hb.spans, &mut scratch.merged);
             scratch.merged.retain_mut(|s| {
                 s.end = s.end.min(heap.count);
                 s.start < s.end
@@ -2636,54 +2646,45 @@ mod tests {
 
     #[test]
     fn union_into_skips_sort_for_few_spans_and_reuses_merged() {
-        let mut spans = vec![3..5];
+        let spans = vec![3..5];
         let mut merged = Vec::with_capacity(4);
-        union_into(&mut spans, &mut merged);
+        union_into(&spans, &mut merged);
         assert_eq!(merged, vec![3..5]);
         let cap = merged.capacity();
-        spans = vec![0..2, 2..4, 10..12];
-        union_into(&mut spans, &mut merged);
+        let spans = vec![0..2, 2..4, 10..12];
+        union_into(&spans, &mut merged);
         assert_eq!(merged, vec![0..4, 10..12]);
         assert!(merged.capacity() >= cap, "merged capacity must be reused");
-        spans.clear();
-        union_into(&mut spans, &mut merged);
+        let spans: Vec<Range<usize>> = Vec::new();
+        union_into(&spans, &mut merged);
         assert!(merged.is_empty());
         assert!(merged.capacity() >= cap);
     }
 
     #[test]
-    fn consecutive_span_and_promote_dedup_preserves_distinct_table_keys() {
+    fn push_exact_span_and_promote_preserve_distinct_table_keys() {
         let mut spans = Vec::new();
-        for span in [0..8, 0..8, 0..8, 8..16, 8..16, 0..8] {
-            if spans.last() != Some(&span) {
-                spans.push(span);
-            }
+        for span in [0..8, 0..8, 0..8, 8..16, 8..16, 0..8, 8..16] {
+            push_exact_span(&mut spans, span);
         }
-        assert_eq!(spans, vec![0..8, 8..16, 0..8]);
-        let keys: Vec<_> = spans.iter().map(|s| (s.start, s.end)).collect();
-        assert_eq!(keys, vec![(0, 8), (8, 16), (0, 8)]);
+        assert_eq!(spans, vec![0..8, 8..16], "non-consecutive dupes collapse; order sorted");
 
         let mut promote = Vec::new();
-        for slot_idx in [3usize, 3, 5, 5, 5, 3] {
-            if promote.last() != Some(&slot_idx) {
-                promote.push(slot_idx);
-            }
+        for slot_idx in [3usize, 3, 5, 5, 5, 3, 1, 5, 1] {
+            push_unique_sorted(&mut promote, slot_idx);
         }
-        assert_eq!(promote, vec![3, 5, 3]);
-        let mut sorted = promote.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted, vec![3, 5]);
+        assert_eq!(promote, vec![1, 3, 5]);
 
         // Overlapping merge would collapse 0..8 with 4..12 — must not be used on hb.spans.
-        let overlapping = [0..8, 4..12];
         let mut exact = Vec::new();
-        for span in overlapping {
-            if exact.last() != Some(&span) {
-                exact.push(span);
-            }
+        for span in [0..8, 4..12, 0..8, 4..12] {
+            push_exact_span(&mut exact, span);
         }
         assert_eq!(exact, vec![0..8, 4..12], "distinct ranges stay distinct for clean_tables");
+        let mut merged = Vec::new();
+        union_into(&exact, &mut merged);
+        assert_eq!(merged, vec![0..12], "classify path may union overlaps; exact keys stay");
+        assert_eq!(exact, vec![0..8, 4..12]);
     }
 
     #[test]
@@ -3070,6 +3071,222 @@ mod tests {
             "only the single blocked slot should remain for ordered remirror_tables"
         );
         let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_unique_spans_promote_released_and_gen_parity() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+        use crate::native::list::Records;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 16;
+        let mut slots_a = [0u32; 8 * N];
+        let mut slots_b = [0u32; 8 * N];
+        let heap_a = host
+            .heap(HeapKind::Resource, slots_a.as_mut_ptr() as u64, N)
+            .unwrap();
+        let heap_b = host
+            .heap(HeapKind::Resource, slots_b.as_mut_ptr() as u64, N)
+            .unwrap();
+        for i in 0..N as u64 {
+            record(
+                heap_a.start + i * 32,
+                View::Constant(0x7000_0000 + i * 256, 256),
+            );
+            record(
+                heap_b.start + i * 32,
+                View::Constant(0x7000_0000 + i * 256, 256),
+            );
+        }
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let snap = |host: &NativeHost<Recording>, heap: &NativeHeap<Recording>| {
+            (0..N)
+                .map(|i| {
+                    (
+                        host.backend.argument_words(&heap.heap, i),
+                        heap.mirrored.borrow().get(&i).map(|s| s.record),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let reset = |heap: &Rc<NativeHeap<Recording>>| {
+            heap.heap.borrow_mut().clear();
+            heap.mirrored.borrow_mut().clear();
+            heap.pending_mirror.borrow_mut().clear();
+            *heap.typed_pending.borrow_mut() = Default::default();
+            for i in 0..N as u64 {
+                record(
+                    heap.start + i * 32,
+                    View::Constant(0x7000_0000 + i * 256, 256),
+                );
+            }
+        };
+
+        let mut masks_lo = [0u64; 16];
+        masks_lo[0] = 0b0101; // slots 0,2
+        let mut masks_hi = [0u64; 16];
+        masks_hi[0] = 0b1010; // slots 1,3 — union with lo → {0,1,2,3}
+        let pso_lo = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 8)],
+                typed_buffers: true,
+                typed_buf_masks: Some(masks_lo),
+                ..Binding::default()
+            }),
+        });
+        let pso_hi = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 8)],
+                typed_buffers: true,
+                typed_buf_masks: Some(masks_hi),
+                ..Binding::default()
+            }),
+        });
+        let pso_overlap = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 12)],
+                ..Binding::default()
+            }),
+        });
+
+        let make_list = |heap: &Rc<NativeHeap<Recording>>, dupes: usize| {
+            let mut list = NativeList::default();
+            list.set_heaps(Some(heap), None);
+            for i in 0..dupes {
+                if i % 2 == 0 {
+                    list.set_compute_pipeline(&pso_lo);
+                } else {
+                    list.set_compute_pipeline(&pso_hi);
+                }
+                list.set_compute_root_table(0, heap, 0);
+                list.dispatch(1, 1, 1).unwrap();
+            }
+            list.set_compute_pipeline(&pso_overlap);
+            list.set_compute_root_table(0, heap, 0);
+            list.dispatch(1, 1, 1).unwrap();
+            list
+        };
+
+        let id = Rc::as_ptr(&heap_a).cast();
+        let once_list = make_list(&heap_a, 2);
+        let (baseline, once_merged, deps_once) = {
+            let _scope = host.clean_tables.begin(true);
+            let check = host.batch_tables(&[&once_list]);
+            let deps = check.batch_deps.expect("batch deps");
+            assert!(host.clean_tables.is_clean((heap_a.start, id, 0, 8), deps));
+            assert!(host.clean_tables.is_clean((heap_a.start, id, 0, 12), deps));
+            assert_eq!(host.remirror_fast.differences(), 0);
+            (
+                snap(&host, &heap_a),
+                check.clean_heaps[0].merged.clone(),
+                deps,
+            )
+        };
+
+        reset(&heap_a);
+        let mut many = make_list(&heap_a, 64);
+        heap_b.records.set(Records::Released);
+        many.set_heaps(Some(&heap_b), None);
+        many.set_compute_pipeline(&pso_lo);
+        many.set_compute_root_table(0, &heap_b, 0);
+        many.dispatch(1, 1, 1).unwrap();
+        many.set_heaps(Some(&heap_a), None);
+
+        let deps_many = {
+            let _scope = host.clean_tables.begin(true);
+            let deps = host.batch_dependencies();
+            let check = host.batch_tables(&[&many]);
+            assert!(
+                check
+                    .clean_heaps
+                    .iter()
+                    .all(|ch| ch.identity != Rc::as_ptr(&heap_b).cast()),
+                "released heap must not enter clean_heaps"
+            );
+            assert!(host.clean_tables.is_clean((heap_a.start, id, 0, 8), deps));
+            assert!(
+                host.clean_tables.is_clean((heap_a.start, id, 0, 12), deps),
+                "overlapping exact span 0..12 must remain a clean_tables key"
+            );
+            assert_eq!(
+                check.clean_heaps[0].merged, once_merged,
+                "merged classify spans must match once vs many-dupe collection"
+            );
+            // Generation invalidation while the clean scope is still active.
+            host.resources_epoch
+                .set(host.resources_epoch.get().wrapping_add(1));
+            let now = host.batch_dependencies();
+            assert!(
+                !host.clean_tables.is_clean((heap_a.start, id, 0, 8), now),
+                "resources_epoch bump must invalidate clean marks"
+            );
+            assert_ne!(now.resources, deps.resources);
+            deps
+        };
+        let _ = deps_once;
+        let _ = deps_many;
+        assert_eq!(
+            snap(&host, &heap_a),
+            baseline,
+            "duplicate-span fan-out must match once-each descriptor parity"
+        );
+        assert_eq!(host.remirror_fast.differences(), 0);
+
+        let mut spans = Vec::new();
+        for _ in 0..10_000 {
+            push_exact_span(&mut spans, 0..8);
+            push_exact_span(&mut spans, 4..12);
+            push_exact_span(&mut spans, 0..8);
+        }
+        assert_eq!(spans, vec![0..8, 4..12]);
+        let mut merged = Vec::new();
+        union_into(&spans, &mut merged);
+        assert_eq!(merged, vec![0..12]);
+        assert_eq!(spans, vec![0..8, 4..12], "union must not mutate exact keys");
+
+        let mut promote = Vec::new();
+        for _ in 0..1_000 {
+            push_unique_sorted(&mut promote, 2);
+            push_unique_sorted(&mut promote, 0);
+            push_unique_sorted(&mut promote, 3);
+            push_unique_sorted(&mut promote, 1);
+        }
+        assert_eq!(promote, vec![0, 1, 2, 3]);
+
+        let _ = slots_a;
+        let _ = slots_b;
     }
 
 }
