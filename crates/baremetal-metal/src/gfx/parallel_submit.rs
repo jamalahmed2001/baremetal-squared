@@ -1134,16 +1134,23 @@ pub(super) fn encode_and_commit_chunk_ex(
     if wait_seq > 0 {
         cb.encodeWaitForEvent_value(ProtocolObject::from_ref(queue_event), wait_seq);
     }
+    // Empty signal-only QFO CB: wait+update after event waits so qf is never left consumed.
+    let empty_fence_relay = range.is_empty()
+        && matches!(persistent_fence.as_ref(), Some((_, true, _)));
+    if empty_fence_relay {
+        if let Some((ref qf, _, _)) = persistent_fence
+            && let Some(blit) = cb.blitCommandEncoder()
+        {
+            blit.waitForFence(&qf.0);
+            blit.updateFence(&qf.0);
+            blit.endEncoding();
+        }
+    }
     let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
     let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
     let order = shared.set_on_queue.then(|| {
-        if let Some((f, started, prior_render_only)) = persistent_fence {
-            Order::with_persistent_fence(
-                shared.dev,
-                f.into_inner(),
-                started,
-                prior_render_only,
-            )
+        if let Some((f, started, _prior_render_only)) = persistent_fence {
+            Order::with_persistent_fence(shared.dev, f.into_inner(), started, false)
         } else {
             Order::new(shared.dev, shared.fence_on_barrier)
                 .with_fence_pool(&local_fence_pool)
@@ -1167,8 +1174,16 @@ pub(super) fn encode_and_commit_chunk_ex(
     let had_refused_fills = !refused_fills.is_empty();
     let held = had_refused_fills
         && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
-    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
-    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
+    let ended_started = if empty_fence_relay {
+        true
+    } else {
+        order.as_ref().is_some_and(|o| o.is_started())
+    };
+    let ended_render_only = if empty_fence_relay {
+        false
+    } else {
+        order.as_ref().is_some_and(|o| o.ends_render_only())
+    };
     drop(order);
     ctx.fence_pool = local_fence_pool.into_inner();
 

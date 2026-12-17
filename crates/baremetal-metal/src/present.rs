@@ -464,7 +464,10 @@ impl PresentBackend for Metal {
                 return Ok(true);
             };
             let target = drawable.texture();
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(queue);
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            relay_queue_fence_into_cb(self, queue, &cb);
             self.draw_planes(surface, &cb, &target, &src, &sources[1..])?;
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
@@ -597,7 +600,10 @@ impl Metal {
         let out = match (half, interp.output()) {
             (Some(half), Some(output)) => match next_drawable(surface, hdr)? {
                 Some(real) => {
+                    crate::gfx::async_encode::drain();
+                    crate::gfx::async_encode::sync_queue_fence_state(queue);
                     let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+                    relay_queue_fence_into_cb(self, queue, &cb);
                     match self.draw_planes(surface, &cb, &drawable.texture(), output, rest) {
                         Ok(()) => {
                             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
@@ -663,7 +669,10 @@ impl Metal {
         let back = surface.spares.borrow().back();
         let drawn = (|| {
             let pipeline = pipeline(self, surface, format, false)?;
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(queue);
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            relay_queue_fence_into_cb(self, queue, &cb);
             self.draw_planes(surface, &cb, &spare, src, rest)?;
             self.draw_planes(surface, &cb, &target, output, rest)?;
             cb.presentDrawable(ProtocolObject::from_ref(&**drawable));
@@ -682,6 +691,24 @@ impl Metal {
         let job = Deferred { queue: queue.0.clone(), pipeline, picture: spare, at, back };
         surface.acquisition.send(Request::Present(hdr, job)).map_err(|_| "drawable worker stopped")?;
         Ok(true)
+    }
+}
+
+/// QFO present CB: wait+update the persistent queue fence before draw_planes (fail-closed).
+fn relay_queue_fence_into_cb(
+    m: &Metal,
+    queue: &Queue,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+) {
+    if queue.fence_started()
+        && let Some(qf) = queue.queue_fence(&m.dev)
+    {
+        if let Some(blit) = cb.blitCommandEncoder() {
+            blit.waitForFence(&qf);
+            blit.updateFence(&qf);
+            blit.endEncoding();
+        }
+        queue.clear_last_enc_render();
     }
 }
 

@@ -45,6 +45,8 @@ const FP64_EMULATION: &std::ffi::CStr = c"_Z29IRCompilerEnableFP64EmulationP10IR
 const FLOAT_TO_UNORM: &std::ffi::CStr = c"_Z27IRCompilerPatchFloatToUnormP10IRCompilerb";
 /// `IRCompilerEnableGOSPayloadReadWA(IRCompiler*, bool)` (mangled); optional.
 const PAYLOAD_READ_WA: &std::ffi::CStr = c"_Z32IRCompilerEnableGOSPayloadReadWAP10IRCompilerb";
+/// `IRCompilerUnsafePositionInvariance(IRCompiler*, bool)` (mangled); optional.
+const UNSAFE_POS_INV: &std::ffi::CStr = c"_Z34IRCompilerUnsafePositionInvarianceP10IRCompilerb";
 
 /// `IRShaderStageMesh`.
 pub const STAGE_MESH: i32 = 5;
@@ -914,8 +916,8 @@ impl Msc {
                     tracing::info!("BAREMETAL_MSC_STAGE_FLAGS=1: stage-aware MSC flags active");
                 });
                 let kind = dxil_program_kind(dxil);
-                // Screen-derivative LOD bias only applies to pixel shaders.
-                if matches!(kind, Some(5) | Some(1)) {
+                // LOD bias is for pixel derivatives; drop it on cs/vs/ms/as.
+                if matches!(kind, Some(5) | Some(1) | Some(13) | Some(14)) {
                     compat_flags &= !SAMPLER_LOD_BIAS;
                 }
                 let set = libc::dlsym(h, FP64_EMULATION.as_ptr());
@@ -923,17 +925,28 @@ impl Msc {
                     let set: SetBool = std::mem::transmute_copy(&set);
                     set(comp, dxil_has_fp64(dxil));
                 }
-                // Disable float-to-unorm / payload workarounds on compute and vertex stages.
-                if matches!(kind, Some(5) | Some(1)) {
+                // Float-to-unorm off on compute, vertex, mesh, amplification.
+                if matches!(kind, Some(5) | Some(1) | Some(13) | Some(14)) {
                     let set = libc::dlsym(h, FLOAT_TO_UNORM.as_ptr());
                     if !set.is_null() {
                         let set: SetBool = std::mem::transmute_copy(&set);
                         set(comp, false);
                     }
+                }
+                // Payload WA stays on mesh/amp; only clear on compute and vertex.
+                if matches!(kind, Some(5) | Some(1)) {
                     let set = libc::dlsym(h, PAYLOAD_READ_WA.as_ptr());
                     if !set.is_null() {
                         let set: SetBool = std::mem::transmute_copy(&set);
                         set(comp, false);
+                    }
+                }
+                // Vertex / mesh: allow unsafe position invariance when the symbol exists.
+                if matches!(kind, Some(1) | Some(13)) {
+                    let set = libc::dlsym(h, UNSAFE_POS_INV.as_ptr());
+                    if !set.is_null() {
+                        let set: SetBool = std::mem::transmute_copy(&set);
+                        set(comp, true);
                     }
                 }
             }
@@ -1436,6 +1449,15 @@ mod tests {
         }
         out.extend(body);
         out
+    }
+
+    #[test]
+    fn float_binop_fastmath_dxil_converts_through_msc() {
+        let Some(msc) = converter_for_test() else { return };
+        let dxil = baremetal_shader::emit::dxil_float_binop_smoke(0x1f);
+        assert_eq!(dxil_program_kind(&dxil), Some(0));
+        msc.convert(&dxil, None)
+            .unwrap_or_else(|e| panic!("fastmath float binop DXIL refused: {e:?}"));
     }
 
     #[test]

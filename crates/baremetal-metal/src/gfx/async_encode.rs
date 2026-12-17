@@ -1543,7 +1543,7 @@ fn run_async_job(
         queue_fence,
         fence_seed,
         fence_override,
-        has_passes,
+        has_passes: _,
         side: side_job,
     } = job;
     WORKER_REBUILD.with(|cell| {
@@ -1644,14 +1644,6 @@ fn run_async_job(
                     .unwrap_or_else(|e| e.into_inner());
                 *map.entry(queue_id).or_insert(fence_seed)
             };
-            // Empty signal-only CB: drain prior fence work before final_signals.
-            if !has_passes && started {
-                let cb = &*chunk_job.2.0;
-                if let Some(blit) = cb.blitCommandEncoder() {
-                    blit.waitForFence(&qf.0);
-                    blit.endEncoding();
-                }
-            }
             // Race-free vs a prior refuse-fill event fallback on this queue (FIFO worker).
             let (
                 chunk_idx,
@@ -1709,16 +1701,11 @@ fn run_async_job(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(queue_id, signal_seq);
                 }
-            } else if has_passes {
-                worker_fence_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(queue_id, (ended_started, ended_render_only));
             } else {
                 worker_fence_state()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(queue_id, (started, prior_render));
+                    .insert(queue_id, (ended_started, ended_render_only));
             }
         } else if let Some(side) = side_encode {
             let (a, b, c, d, e, f, g, h, i, pre) = chunk_job;
@@ -2406,6 +2393,105 @@ mod tests {
             let expect = 3 * (2 * a + 1);
             assert_eq!(get(2, j), expect, "c[{j}]");
             assert_eq!(get(1, j), expect, "b[{j}]");
+        }
+    }
+
+    /// Empty signal-only CB between two QFO work CBs must relay the fence (wait+update), not drop writes.
+    #[test]
+    fn async_encode_queue_fence_order_empty_signal_preserves_order() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 4096;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        if !q.is_ordered() {
+            return;
+        }
+        let mid = m.create_fence(0).unwrap();
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 3, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        // CB1: b = 2a + 1
+        let d1 = [step(0, 1, 2, 1)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d1)], signals: &[] },
+        )
+        .unwrap();
+        // CB2: empty signal-only — must wait+update qf, not consume it.
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[], signals: &[(&mid, 1)] },
+        )
+        .unwrap();
+        // CB3: c = 3b (must observe CB1 writes through the relayed fence)
+        let d3 = [step(1, 2, 3, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d3)], signals: &[(&done, 1)] },
+        )
+        .unwrap();
+        assert!(m.wait(&mid, 1, 5000), "empty signal CB must raise mid fence");
+        assert!(m.wait(&done, 1, 5000), "work after empty signal must complete");
+        drain();
+        sync_queue_fence_state(&q);
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
+
+        assert_eq!(
+            q.order_state().1,
+            0,
+            "fence-ordered empty signal CB must not raise the queue shared event"
+        );
+        assert!(q.fence_started(), "empty signal relay must leave the persistent fence started");
+        for j in 0..N {
+            let a = j as u32;
+            let expect = 3 * (2 * a + 1);
+            assert_eq!(get(1, j), 2 * a + 1, "b[{j}] from CB1 must not be dropped");
+            assert_eq!(get(2, j), expect, "c[{j}] must see CB1 through empty signal CB");
         }
     }
 

@@ -1326,6 +1326,7 @@ impl Module {
         let mut inst_id = base;
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
+        let fmf = super::dxil_fastmath_flags();
         for &x in layout {
             let b = &self.blocks[x];
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| live[i as usize]) {
@@ -1336,7 +1337,18 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if fmf != 0
+                            && matches!(
+                                self.types[inst.ty.0 as usize],
+                                TypeDef::Float | TypeDef::Half
+                            )
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, fmf]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -2138,6 +2150,52 @@ mod tests {
         assert!(successors(Some(Term::Ret)).is_empty());
         assert_eq!(&*successors(Some(Term::Br(7))), &[7]);
         assert_eq!(&*successors(Some(Term::CondBr(V::Const(0), 3, 5))), &[3, 5]);
+    }
+
+    /// `fmf == 0` keeps float binop bitcode identical; `0x1f` changes float `Op::Bin` only.
+    #[test]
+    fn float_binop_fastmath_flags_are_opt_in() {
+        fn with_float_and_int() -> Module {
+            let mut m = Module::default();
+            let (f32t, i32t) = (m.float(), m.int(32));
+            let void = m.void();
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            let (fa, fb) = (m.f32(1.0f32.to_bits()), m.f32(2.0f32.to_bits()));
+            let (ia, ib) = (m.i32(1), m.i32(2));
+            let fmul = m.bin(b, Bin::Mul, fa, fb);
+            let iadd = m.bin(b, Bin::Add, ia, ib);
+            let sink_ty = m.func_ty(void, vec![f32t, i32t]);
+            let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+            let _ = m.call(b, sink, vec![fmul, iadd]);
+            m.terminate(b, Term::Ret);
+            m
+        }
+        fn int_only() -> Module {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            let (ia, ib) = (m.i32(1), m.i32(2));
+            let iadd = m.bin(b, Bin::Add, ia, ib);
+            let sink_ty = m.func_ty(void, vec![i32t]);
+            let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+            let _ = m.call(b, sink, vec![iadd]);
+            m.terminate(b, Term::Ret);
+            m
+        }
+        let off = crate::emit::with_dxil_fastmath_flags(Some(0), || with_float_and_int().write());
+        let also_off =
+            crate::emit::with_dxil_fastmath_flags(Some(0), || with_float_and_int().write());
+        assert_eq!(off, also_off);
+        let on = crate::emit::with_dxil_fastmath_flags(Some(0x1f), || with_float_and_int().write());
+        assert_ne!(on, off);
+        let int_off = crate::emit::with_dxil_fastmath_flags(Some(0), || int_only().write());
+        let int_on = crate::emit::with_dxil_fastmath_flags(Some(0x1f), || int_only().write());
+        assert_eq!(int_off, int_on);
     }
 
     /// Types and constants are numbered as they are first made, and asking
