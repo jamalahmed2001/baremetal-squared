@@ -807,6 +807,12 @@ pub(crate) fn ambient_role(this: This) -> Option<crate::native::ambient::Role> {
     pipeline(this).shaders.iter().find_map(|shader| shader.ambient)
 }
 
+/// Zero-alloc check for whether title pipeline `this` contains any shader hash in `hashes`.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_any_hash(this: This, hashes: &[String]) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
+}
+
 /// A title pipeline's stages (name, shader) and graphics state, for the native host.
 #[cfg(target_os = "macos")]
 pub(crate) fn native_stages(
