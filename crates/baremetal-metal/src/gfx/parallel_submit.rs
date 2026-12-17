@@ -1392,6 +1392,68 @@ pub(super) fn encode_and_commit_chunk_ex(
     )
 }
 
+/// Encodes one async job onto an already-open command buffer (`BAREMETAL_ASYNC_CB_BATCH`).
+/// Uses one shared intra-CB `MTLFence`; does **not** signal the queue shared event (caller commits).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn encode_chunk_into_open_cb(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    range: &std::ops::Range<usize>,
+    fence: &ProtocolObject<dyn MTLFence>,
+    started: bool,
+    prior_render_only: bool,
+    signals: Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+    signal_count: usize,
+) -> (bool, bool, std::sync::Arc<Owed>, bool) {
+    let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
+    let order = shared.set_on_queue.then(|| {
+        Order::with_persistent_fence(shared.dev, fence.retain(), started, prior_render_only)
+    });
+    let order_ref = order.as_ref();
+
+    let (refused, _first_error, mut refused_fills, _side_go) = encode_piece_passes(
+        shared,
+        ctx,
+        cb,
+        passes,
+        plans,
+        ambient_passes,
+        range,
+        order_ref,
+        None,
+    );
+    let _ = refused;
+
+    let held = !refused_fills.is_empty()
+        && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {})
+            .is_err();
+    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
+    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
+    drop(order);
+    ctx.fence_pool = local_fence_pool.into_inner();
+
+    let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        Vec::with_capacity(signals.len());
+    for (ev, raw) in signals {
+        if !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.0), raw);
+        }
+        events.push((ev.0, raw));
+    }
+    let owed = if held {
+        let owed = Owed::of(Vec::new(), &passes[range.clone()], 0);
+        owed.attach_refund(std::mem::take(&mut refused_fills), events);
+        owed
+    } else {
+        Owed::of(events, &passes[range.clone()], signal_count)
+    };
+    (ended_started, ended_render_only, std::sync::Arc::new(owed), held)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_gates_into_worker(
     shared: &WorkerShared<'_>,

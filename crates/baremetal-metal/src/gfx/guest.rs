@@ -833,16 +833,29 @@ impl Metal {
         })
     }
 
-    pub(super) fn encode_guest_dispatches(
+    /// Clones the three guest compute pipelines for the async encode worker (`BAREMETAL_ASYNC_CB_BATCH`).
+    pub(super) fn guest_kernels_owned(
         &self,
+    ) -> Result<[crate::encode_parallel::SendObj<dyn MTLComputePipelineState>; 3], String> {
+        let [a, b, c] = self.guest.kernels(self)?;
+        Ok([
+            crate::encode_parallel::SendObj(a.clone()),
+            crate::encode_parallel::SendObj(b.clone()),
+            crate::encode_parallel::SendObj(c.clone()),
+        ])
+    }
+
+    /// Guest descriptor dispatches using pre-fetched kernels (no `&Metal` needed on the worker).
+    pub(super) fn encode_guest_dispatches_with_kernels(
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         mut pending: Vec<Pending>,
+        kernels: &[&ProtocolObject<dyn MTLComputePipelineState>; 3],
     ) -> Result<(), String> {
         if pending.is_empty() {
             return Ok(());
         }
-        let [translate, compare, translate_compact] = self.guest.kernels(self)?;
+        let [translate, compare, translate_compact] = *kernels;
         let mut prev_heap: Option<*const ProtocolObject<dyn MTLBuffer>> = None;
         for job in &mut pending {
             let heap_ptr = ProtocolObject::from_ref(&*job.heap) as *const ProtocolObject<dyn MTLBuffer>;
@@ -861,7 +874,7 @@ impl Metal {
                     7,
                 );
             }
-            let dispatch = |pipe: &Pipeline| {
+            let dispatch = |pipe: &ProtocolObject<dyn MTLComputePipelineState>| {
                 let count = job.params.count as usize;
                 let tg = count.min(pipe.threadExecutionWidth()).max(1);
                 e.setComputePipelineState(pipe);
@@ -910,11 +923,30 @@ impl Metal {
         Ok(())
     }
 
-    pub(super) fn encode_guest(
+    pub(super) fn encode_guest_dispatches(
         &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        pending: Vec<Pending>,
+    ) -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let [translate, compare, translate_compact] = self.guest.kernels(self)?;
+        Self::encode_guest_dispatches_with_kernels(
+            cb,
+            e,
+            pending,
+            &[translate, compare, translate_compact],
+        )
+    }
+
+    /// Guest encode for the async worker: same fence/barrier semantics as [`Self::encode_guest`].
+    pub(super) fn encode_guest_with_kernels(
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         order: Ordering<'_>,
         pending: Vec<Pending>,
+        kernels: &[&ProtocolObject<dyn MTLComputePipelineState>; 3],
     ) -> Result<(), String> {
         if pending.is_empty() {
             return Ok(());
@@ -923,7 +955,7 @@ impl Metal {
             cb.computeCommandEncoder()
                 .ok_or("no guest descriptor encoder")?,
         );
-        self.encode_guest_dispatches(cb, &e, pending)?;
+        Self::encode_guest_dispatches_with_kernels(cb, &e, pending, kernels)?;
         if let Some(order) = order {
             if !order.update_compute(&e) {
                 return Err("no guest descriptor fence".into());
@@ -933,7 +965,28 @@ impl Metal {
         drop(e);
         Ok(())
     }
+
+    pub(super) fn encode_guest(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        order: Ordering<'_>,
+        pending: Vec<Pending>,
+    ) -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let [translate, compare, translate_compact] = self.guest.kernels(self)?;
+        Self::encode_guest_with_kernels(
+            cb,
+            order,
+            pending,
+            &[translate, compare, translate_compact],
+        )
+    }
 }
+
+// SAFETY: guest Pending only retains Metal buffers / Arc pools; completion may run on any thread.
+unsafe impl Send for Pending {}
 
 impl Pending {
     fn buffers(&self) -> [&MtlBuffer; 7] {

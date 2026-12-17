@@ -210,9 +210,6 @@ pub(crate) struct Shader {
     /// Group-shared dwords for exchanges between host waves (`xchg`).
     pub xchg_dwords: u32,
     xchg: Option<V>,
-    /// Set when any exchange indexes a per-lane `xchg` slot (fail-closed for
-    /// [`crate::emit::agx_exchange_slim_enabled`]: keeps the full array).
-    pub(crate) xchg_needs_per_lane: bool,
     main: V,
     pub entry: usize,
 }
@@ -281,7 +278,6 @@ impl Shader {
             lds: None,
             xchg_dwords: 0,
             xchg: None,
-            xchg_needs_per_lane: false,
             main,
             entry,
         }
@@ -299,8 +295,9 @@ impl Shader {
         g
     }
 
-    /// Lazy `xchg` global (full `xchg_dwords` at creation; slim may shrink later).
-    pub(crate) fn ensure_xchg(&mut self) -> V {
+    /// The group-shared array host waves of one console wave exchange
+    /// through (`xchg_dwords` dwords).
+    pub fn xchg(&mut self) -> V {
         if let Some(g) = self.xchg {
             return g;
         }
@@ -310,41 +307,10 @@ impl Shader {
         g
     }
 
-    /// The group-shared array host waves of one console wave exchange
-    /// through (`xchg_dwords` dwords).
-    ///
-    /// Direct callers (outside the halves half/lane helpers) mark
-    /// [`Self::xchg_needs_per_lane`] when slim is on, so banked/raw indexes
-    /// never shrink the array by accident.
-    pub fn xchg(&mut self) -> V {
-        if crate::emit::agx_exchange_slim_enabled() {
-            self.xchg_needs_per_lane = true;
-        }
-        self.ensure_xchg()
-    }
-
     /// Whether [`Self::xchg`] was made.
     #[cfg(test)]
     pub fn xchg_used(&self) -> bool {
         self.xchg.is_some()
-    }
-
-    /// When [`crate::emit::agx_exchange_slim_enabled`] and every halves exchange
-    /// indexed by host half only, shrink `xchg` from one dword per lane to one
-    /// per half (`div_ceil(32)`, at least 2).
-    pub(crate) fn apply_agx_exchange_slim(&mut self) {
-        if !crate::emit::agx_exchange_slim_enabled() || self.xchg_needs_per_lane {
-            return;
-        }
-        let Some(g) = self.xchg else {
-            return;
-        };
-        let slim = self.xchg_dwords.div_ceil(32).max(2);
-        if slim >= self.xchg_dwords {
-            return;
-        }
-        self.m.resize_xchg_array(g, slim);
-        self.xchg_dwords = slim;
     }
 
     /// Bytes of group-shared memory the module declares: [`Self::lds`] and [`Self::xchg`], each
@@ -747,8 +713,6 @@ impl Shader {
                 }
             }
         }
-        // After opts (array-length facts): slim half-only `xchg` when enabled.
-        self.apply_agx_exchange_slim();
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
         // The flags of what lowering made, as the module writes it: what only
@@ -1245,49 +1209,6 @@ impl Shader {
 mod tests {
     use super::super::bitcode::Term;
     use super::*;
-
-    #[test]
-    fn agx_exchange_slim_shrinks_half_only_xchg_keeps_per_lane() {
-        crate::emit::with_agx_exchange_slim(true, || {
-            let half_only = || {
-                let mut s = Shader::new(false);
-                s.threads = Some([64, 1, 1]);
-                s.xchg_dwords = 64;
-                let b = s.entry;
-                let g = s.ensure_xchg();
-                let half = s.m.i32(1);
-                let ptr = s.m.element(b, g, half);
-                s.m.store(b, ptr, half);
-                s.m.terminate(b, Term::Ret);
-                s
-            };
-            let mut ballot = half_only();
-            assert!(ballot.xchg_used());
-            assert!(!ballot.xchg_needs_per_lane);
-            assert_eq!(ballot.group_shared_bytes(), 64 * 4);
-            ballot.apply_agx_exchange_slim();
-            assert_eq!(ballot.xchg_dwords, 2);
-            assert_eq!(ballot.group_shared_bytes(), 2 * 4);
-
-            let mut lane = half_only();
-            lane.xchg_needs_per_lane = true;
-            lane.apply_agx_exchange_slim();
-            assert_eq!(lane.xchg_dwords, 64);
-            assert_eq!(lane.group_shared_bytes(), 64 * 4);
-        });
-        crate::emit::with_agx_exchange_slim(false, || {
-            let mut s = Shader::new(false);
-            s.xchg_dwords = 64;
-            let b = s.entry;
-            let g = s.ensure_xchg();
-            let zero = s.m.i32(0);
-            let ptr = s.m.element(b, g, zero);
-            s.m.store(b, ptr, zero);
-            s.m.terminate(b, Term::Ret);
-            s.apply_agx_exchange_slim();
-            assert_eq!(s.xchg_dwords, 64);
-        });
-    }
 
     /// A program that sets a bit through the write marks' UAV, or (`heap`)
     /// through a UAV indexed from the heap: a vertex (`pixel` false, no
