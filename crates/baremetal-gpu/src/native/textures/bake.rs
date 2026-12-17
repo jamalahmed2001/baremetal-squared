@@ -37,7 +37,7 @@ use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use baremetal_metal::frame_time::{self as ft, Metric};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 #[path = "bake_read.rs"]
@@ -3774,6 +3774,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.resources_lock = None;
     }
 
+    #[inline]
+    fn merge_findings_empty(part: &ScanPart<B>) -> bool {
+        !part.heaps.iter().any(|s| {
+            s.heap.is_some() || s.heap_raw.is_some() || !s.indices.is_empty() || s.draws != 0
+        })
+    }
+
     /// Merges another scan's found draw/dispatch sources (deduplicated sorted union).
     /// Call on the main thread after worker joins; upgrades any deferred raw heap pointers first.
     /// Drains `other` in place so the worker pool can be returned without reallocating maps.
@@ -3783,6 +3790,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             self.since = other.since.take();
         }
         self.fast_bufs += std::mem::take(&mut other.fast_bufs);
+        // Empty main ← first worker: swap parts; leave readable_cache on self.
+        if Self::merge_findings_empty(&self.draws)
+            && Self::merge_findings_empty(&self.dispatches)
+            && (!Self::merge_findings_empty(&other.draws)
+                || !Self::merge_findings_empty(&other.dispatches))
+        {
+            std::mem::swap(&mut self.draws, &mut other.draws);
+            std::mem::swap(&mut self.dispatches, &mut other.dispatches);
+            return;
+        }
         let fast = self.fast;
         for (dst_part, src_part) in [
             (&mut self.draws, &mut other.draws),
@@ -4500,6 +4517,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         let next_item = AtomicUsize::new(0);
         let next_slot = AtomicUsize::new(0);
+        let worked: [AtomicBool; SLOTS] = std::array::from_fn(|_| AtomicBool::new(false));
         let work = || {
             let slot = next_slot.fetch_add(1, Ordering::Relaxed);
             if slot >= SLOTS {
@@ -4517,6 +4535,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             loop {
                 let i = next_item.fetch_add(1, Ordering::Relaxed);
                 let Some(chunk) = items.get(i) else { break };
+                worked[slot].store(true, Ordering::Relaxed);
                 match *chunk {
                     KeepListScanChunk::Slice { list, start, end } => {
                         // SAFETY: list outlives helpers::run (caller holds refs).
@@ -4540,7 +4559,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
         let mut reused = outs.map(|cell| cell.into_inner());
-        for w in reused.iter_mut() {
+        for (i, w) in reused.iter_mut().enumerate() {
+            if !worked[i].load(Ordering::Relaxed) {
+                continue;
+            }
             scan.merge_from(w);
         }
         self.put_bake_scan_workers(Box::new(reused));
@@ -7174,6 +7196,60 @@ mod tests {
         merged.merge_from(&mut w1);
         assert_eq!(merged.found_sorted_by_work(), expected);
         assert_eq!(merged.visit_draw_counts(), (3, 0));
+        drop(slots);
+    }
+
+    #[test]
+    fn merge_from_skips_empty_and_swaps_first_preserving_readable() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_backend::resources::HeapKind;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let slots = vec![0u32; 64 * 8];
+        let heap = title
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 64)
+            .expect("heap");
+        let pipe: Rc<str> = Rc::from("merge_swap");
+
+        let mut expected = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        {
+            let idx = expected.draws.slot_index(&heap, &pipe, true);
+            let slot = &mut expected.draws.heaps[idx];
+            slot.draws = 2;
+            for i in [1usize, 4] {
+                push_bit_index(i, &mut slot.indices, &mut slot.seen_bits, heap.count);
+            }
+        }
+        let want = expected.found_sorted_by_work();
+
+        let mut merged = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        merged.readable_cache.insert(0xDEAD_BEEF, true);
+        let mut idle = HeapDrawScan::<Recording>::new_worker(mem.clone(), true);
+        assert!(
+            HeapDrawScan::merge_findings_empty(&idle.draws)
+                && HeapDrawScan::merge_findings_empty(&idle.dispatches),
+            "fresh worker must be empty for merge skip"
+        );
+        // Mimic visit_lists_heap_draws: skip merge_from on idle workers.
+        let mut w0 = HeapDrawScan::<Recording>::new_worker(mem, true);
+        {
+            let idx = w0.draws.slot_index_in(&heap, &pipe, true, true);
+            let slot = &mut w0.draws.heaps[idx];
+            slot.draws = 2;
+            for i in [1usize, 4] {
+                push_bit_index(i, &mut slot.indices, &mut slot.seen_bits, heap.count);
+            }
+        }
+        merged.merge_from(&mut w0);
+        assert_eq!(
+            merged.readable_cache.get(&0xDEAD_BEEF),
+            Some(&true),
+            "swap fast-path must not touch readable_cache"
+        );
+        assert_eq!(merged.found_sorted_by_work(), want);
+        let _ = idle;
         drop(slots);
     }
 

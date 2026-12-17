@@ -4696,17 +4696,9 @@ impl GraphicsBackend for Metal {
         let leave_fence = queue.fence_started() && !fence_ordered;
         let prior_render_only = queue.last_enc_render();
         let fence_was_started = queue.fence_started();
-        if work.passes.is_empty() && self.queue_fence_order && fence_was_started {
-            if let Some(qf) = queue.queue_fence(&self.dev)
-                && let Some(blit) = cb.blitCommandEncoder()
-            {
-                blit.waitForFence(&qf);
-                blit.endEncoding();
-            }
-        }
         let order = ordered.then(|| {
             if let Some(fence) = qf {
-                Order::with_persistent_fence(&self.dev, fence, fence_was_started, prior_render_only)
+                Order::with_persistent_fence(&self.dev, fence, fence_was_started, false)
             } else {
                 let mut o = Order::new(&self.dev, fence_on_barrier).with_fence_pool(&queue.4);
                 if leave_fence {
@@ -4734,6 +4726,15 @@ impl GraphicsBackend for Metal {
             }
         } else if queue.pending_event_seq() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        }
+        // Empty leave-fence CB: wait qf after encodeWaitForEvent, before encodeSignalEvent.
+        if work.passes.is_empty() && self.queue_fence_order && fence_was_started {
+            if let Some(qf) = queue.queue_fence(&self.dev)
+                && let Some(blit) = cb.blitCommandEncoder()
+            {
+                blit.waitForFence(&qf);
+                blit.endEncoding();
+            }
         }
         let order = order.as_ref();
         let fuse_guest = !guest.is_empty()
@@ -8141,7 +8142,19 @@ impl Metal {
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
-            let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                s.compute(
+                    crate::pass_timing::key("gates", "records", records.len(), &[]),
+                    MTLDispatchType::Serial,
+                )
+            });
+            let c = Encoding(
+                match &timed {
+                    Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                    None => cb.computeCommandEncoder(),
+                }
+                .ok_or("no compute encoder")?,
+            );
             if let Some(o) = order {
                 o.wait_compute(&c);
             }

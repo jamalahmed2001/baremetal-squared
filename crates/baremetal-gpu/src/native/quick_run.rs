@@ -365,26 +365,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
             bits[word_idx] |= 1u64 << (index & 63);
         }
         let has_tables = addresses.is_some() || strides.is_some();
+        let addr_ptr: Option<*mut u32> = addresses.as_deref().map(|p| p.ptr().cast::<u32>());
+        let stride_ptr: Option<*mut u32> = strides.as_deref().map(|p| p.ptr().cast::<u32>());
         // Skip volatile table stores when the destination dwords already match (common on
         // repeated Cached remirrors and already-zeroed Nothing slots).
-        let write_addresses = |pages: &Pages<B>, index: usize, address: &[u32; 8]| {
+        let write_addresses = |pages: &Pages<B>, base: *mut u32, index: usize, address: &[u32; 8]| {
             let at = 8 * index;
-            // SAFETY: address tables allocate 8 dwords per heap slot.
+            // SAFETY: address tables allocate 8 dwords per heap slot; `base` is that table.
+            // Branchless 4×u64 XOR-OR compare (4 registers) instead of slice/`memcmp`.
             let same = unsafe {
-                std::slice::from_raw_parts(pages.ptr().cast::<u32>().add(at), 8) == address.as_slice()
+                let p = base.add(at).cast::<[u64; 4]>();
+                let cur = p.read_unaligned();
+                let want: [u64; 4] = std::mem::transmute(*address);
+                ((cur[0] ^ want[0]) | (cur[1] ^ want[1]) | (cur[2] ^ want[2]) | (cur[3] ^ want[3]))
+                    == 0
             };
             if !same {
                 pages.write_at(at, address);
             }
         };
-        let write_strides = |pages: &Pages<B>, index: usize, stride: u32, image: u32| {
+        let write_strides = |pages: &Pages<B>, base: *mut u32, index: usize, stride: u32, image: u32| {
             let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
             if index >= nviews {
                 return;
             }
             // SAFETY: stride table is `HEAP_VIEWS` stride dwords then `HEAP_VIEWS` image dwords.
             let same = unsafe {
-                let base = pages.ptr().cast::<u32>();
                 base.add(index).read() == stride && base.add(nviews + index).read() == image
             };
             if !same {
@@ -393,11 +399,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let tables = |index, kind| {
             let (address, stride) = self.quick_table_words(index, kind, views);
-            if let Some(pages) = &*addresses {
-                write_addresses(pages, index, &address);
+            if let (Some(pages), Some(base)) = (addresses.as_deref(), addr_ptr) {
+                write_addresses(pages, base, index, &address);
             }
-            if let Some(pages) = &*strides {
-                write_strides(pages, index, stride, 0);
+            if let (Some(pages), Some(base)) = (strides.as_deref(), stride_ptr) {
+                write_strides(pages, base, index, stride, 0);
             }
         };
         let mut pool = None;
@@ -406,6 +412,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
+        let trace_mirrors = self.trace_mirrors;
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
         #[cfg(target_os = "macos")]
@@ -424,7 +431,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Already validated and captured in `classify_changes` under the exact same
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
-                    if self.trace_mirrors {
+                    if trace_mirrors {
                         self.observe_cached_record(c, record);
                     }
                     // Field-wise copy with the current memory generation (avoids clone-then-mutate).
@@ -432,7 +439,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         | if c.image.is_none() { STAMP_NO_IMAGE } else { 0 };
                     let st = MirrorStamp {
                         memory,
-                        epoch: c.stamp.epoch.clone(),
+                        epoch: StampEpoch::new(c.stamp.epoch.get()),
                         payload: c.stamp.payload,
                         record: c.stamp.record,
                         flags: c.stamp.flags,
@@ -455,11 +462,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         false
                     };
                     clear_bit(&mut cleared_zero, index);
-                    if let Some(pages) = &*addresses {
-                        write_addresses(pages, index, &c.address);
+                    if let (Some(pages), Some(base)) = (addresses.as_deref(), addr_ptr) {
+                        write_addresses(pages, base, index, &c.address);
                     }
-                    if let Some(pages) = &*strides {
-                        write_strides(pages, index, c.stride, c.image_word);
+                    if let (Some(pages), Some(base)) = (strides.as_deref(), stride_ptr) {
+                        write_strides(pages, base, index, c.stride, c.image_word);
                     }
                     if c.has_aux {
                         let a = aux.get_or_insert_with(|| AuxViews::borrow(heap));
@@ -597,6 +604,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = !pending.is_empty();
                     }
                     self.count_quick(record, None, constant);
+                    // Cached/Nothing never bump resources_epoch — check only after Buffer.
+                    processed += 1;
+                    if self.resources_epoch.get() != epoch {
+                        break;
+                    }
+                    continue;
                 }
                 Quick::Nothing { kind: reason, .. }
                     if super::record_tag(&record) != view_tag
@@ -613,7 +626,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         None
                     };
-                    let previous = mirrored.remove(&index);
+                    let previous = if !mirrored.is_empty() {
+                        mirrored.remove(&index)
+                    } else {
+                        None
+                    };
                     let prev_flags = previous
                         .as_ref()
                         .map_or(STAMP_NO_TITLE | STAMP_NO_IMAGE, MirrorStamp::flags_u8);
@@ -628,9 +645,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let prev_pending = if super::record_is_zero(&record)
                         || super::is_freelist_slot(&record, heap.count)
                     {
-                        let old = pending.remove(&index);
-                        has_pending = !pending.is_empty();
-                        old
+                        if has_pending {
+                            let old = pending.remove(&index);
+                            has_pending = !pending.is_empty();
+                            old
+                        } else {
+                            None
+                        }
                     } else {
                         has_pending = true;
                         pending.insert(index, (record, memory, epoch))
@@ -682,21 +703,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         self.remirror_foreign_difference(heap, index);
                     }
-                    self.count_quick(record, Some(reason), false);
+                    self.count_quick(record, Some(reason), false); // keeps #[cfg(test)] counter
                 }
                 _ => break,
             }
             processed += 1;
-            if self.resources_epoch.get() != epoch {
-                break;
-            }
         }
         drop(writer);
         if local_entry_hits != 0 {
             self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
         }
         #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
+        if trace_mirrors {
             if processed != 0 {
                 frame_time::count(Metric::Mirrors, processed as u64);
             }
@@ -1337,6 +1355,67 @@ mod tests {
         assert!(
             !heap.mirrored.borrow().contains_key(&1),
             "Nothing removes the stamp"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_run_nothing_on_empty_maps_matches_seeded_pending_insert() {
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        const N: usize = 2;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        assert!(heap.mirrored.borrow().is_empty());
+        assert!(heap.pending_mirror.borrow().is_empty());
+        let foreign = {
+            let mut r = [0u8; 12];
+            r[0..4].copy_from_slice(&0xF00Du32.to_le_bytes());
+            r
+        };
+        let empty = [0u8; 12];
+        let entries = [
+            (
+                0usize,
+                foreign,
+                Quick::Nothing {
+                    kind: Nothing::Foreign,
+                    words: Some(([0; 8], 0)),
+                },
+            ),
+            (
+                1,
+                empty,
+                Quick::Nothing {
+                    kind: Nothing::Empty,
+                    words: Some(([0; 8], 0)),
+                },
+            ),
+        ];
+        let views = Views::new();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &[],
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::None,
+        );
+        assert_eq!(done, entries.len());
+        assert!(heap.mirrored.borrow().is_empty());
+        assert!(
+            heap.pending_mirror.borrow().contains_key(&0),
+            "Foreign on empty maps must still insert pending"
+        );
+        assert!(
+            !heap.pending_mirror.borrow().contains_key(&1),
+            "Empty zero record must not leave pending"
         );
         let _ = slots;
     }

@@ -789,8 +789,11 @@ fn encode_piece_passes<'p>(
     let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
     let merge_blits = merge_blits_enabled();
+    let tbdr_elide = tbdr_load_elide_enabled();
+    let mut cleared_colors = ClearedColorTracker::default();
     let mut side_wait: Option<u64> = None;
     let mut side_moved = false;
+    let mut hoisted: Option<HoistedGates> = None;
     let mut n = range.start;
     while n < range.end {
         if folded_clears.is_empty()
@@ -809,6 +812,9 @@ fn encode_piece_passes<'p>(
             n = target_idx;
         }
         let pass = &passes[n];
+        if tbdr_elide && is_prepared_ambient(ambient_passes, n) {
+            cleared_colors.clear_all();
+        }
         let barrier_before_side = match pass {
             Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
             Pass::Render(rp) => rp.barrier_before || wave.has_render,
@@ -833,6 +839,9 @@ fn encode_piece_passes<'p>(
                     s.worker.min_dispatches > 0 && dispatches.len() >= s.worker.min_dispatches
                 }) && next_in_wave() =>
             {
+                if tbdr_elide && compute_dispatches_may_write_textures(dispatches) {
+                    cleared_colors.clear_all();
+                }
                 let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                 let planned = plans[n]
                     .as_ref()
@@ -847,7 +856,10 @@ fn encode_piece_passes<'p>(
                     None => encode_compute_planned_worker(shared, ctx, cb, planned, order_ref),
                 }
             }
-            Pass::Compute(_) => {
+            Pass::Compute(dispatches) => {
+                if tbdr_elide && compute_dispatches_may_write_textures(dispatches) {
+                    cleared_colors.clear_all();
+                }
                 let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                 let planned = plans[n]
                     .as_ref()
@@ -876,9 +888,46 @@ fn encode_piece_passes<'p>(
                             compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                         }
                         consumed = run_end - n;
-                        encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
+                        let encoded = encode_coalesced_clear_only_worker(
+                            shared,
+                            cb,
+                            passes,
+                            ambient_passes,
+                            n,
+                            run_end,
+                            order_ref,
+                        );
+                        if tbdr_elide && encoded.is_ok() {
+                            for i in n..run_end {
+                                if let Pass::Render(c) = &passes[i] {
+                                    for att in &c.color {
+                                        if let Some(val) = att.clear {
+                                            cleared_colors.record_clear(att.texture, val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        encoded
                     } else {
+                        if hoisted.as_ref().is_none_or(|h| n >= h.end) {
+                            hoisted = match try_hoist_render_gates(
+                                shared,
+                                ctx,
+                                cb,
+                                passes,
+                                ambient_passes,
+                                n,
+                                range.end,
+                                order_ref,
+                            ) {
+                                Ok(batch) => batch,
+                                // Alloc/encode failure: leave hoisted clear so this pass uses per-pass gates.
+                                Err(_) => None,
+                            };
+                        }
                         let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
+                        let mut merged_idxs: Vec<usize> = Vec::new();
                         if merge_render_passes_enabled() && !rp.draws.is_empty() {
                             while n + consumed < range.end {
                                 match &passes[n + consumed] {
@@ -887,6 +936,7 @@ fn encode_piece_passes<'p>(
                                     }
                                     Pass::Render(next) if can_merge_render_passes(rp, next) => {
                                         merged_tail.push(next);
+                                        merged_idxs.push(n + consumed);
                                         consumed += 1;
                                     }
                                     _ => break,
@@ -897,12 +947,31 @@ fn encode_piece_passes<'p>(
                                 compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                             }
                         }
+                        let pass_end = n + consumed;
+                        let next = passes.get(pass_end);
                         let drop_color_store = opt_cb_stores_enabled()
-                            && adjacent_clear_kills_color_store(
-                                rp,
-                                passes.get(n + consumed).filter(|_| n + consumed < range.end),
-                            );
-                        encode_render_worker(
+                            && adjacent_clear_kills_color_store(rp, next);
+                        let (kill_color_mask, kill_depth, kill_stencil) =
+                            if adjacent_clear_dontcare_enabled() {
+                                // Ambient reads attachments; skip DontCare across prepared ambient.
+                                let ambient_blocked =
+                                    (n..=pass_end).any(|k| is_prepared_ambient(ambient_passes, k));
+                                if ambient_blocked {
+                                    (0, false, false)
+                                } else {
+                                    let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
+                                    (adjacent_clear_color_kill_mask(rp, next), kd, ks)
+                                }
+                            } else {
+                                (0, false, false)
+                            };
+                        let pre = take_pre_encoded_gates(&mut hoisted, n, &merged_idxs);
+                        let elide_clears = if tbdr_elide {
+                            tbdr_plan_elide_clears(&cleared_colors, rp, &fc)
+                        } else {
+                            [None; 8]
+                        };
+                        let encoded = encode_render_worker(
                             shared,
                             ctx,
                             cb,
@@ -910,14 +979,31 @@ fn encode_piece_passes<'p>(
                             &fc,
                             &merged_tail,
                             drop_color_store,
+                            kill_color_mask,
+                            kill_depth,
+                            kill_stencil,
                             order_ref,
-                        )
+                            pre,
+                            &elide_clears,
+                        );
+                        if tbdr_elide && encoded.is_ok() {
+                            tbdr_after_render_encoded(
+                                &mut cleared_colors,
+                                rp,
+                                &fc,
+                                &merged_tail,
+                            );
+                        }
+                        encoded
                     }
                 }
             }
             Pass::Blit(ops) => {
+                if tbdr_elide {
+                    cleared_colors.clear_all();
+                }
                 if let Some(Some(prep)) = ambient_passes.get(n) {
-                    prep.encode(cb, order_ref)
+                    prep.encode(cb, order_ref, None)
                 } else {
                     let merge_end =
                         blit_merge_run_end_ambient(passes, ambient_passes, n, range.end, merge_blits);
@@ -1125,16 +1211,23 @@ pub(super) fn encode_and_commit_chunk_ex(
     if wait_seq > 0 {
         cb.encodeWaitForEvent_value(ProtocolObject::from_ref(queue_event), wait_seq);
     }
+    // Empty signal-only QFO CB: wait+update after event waits so qf is never left consumed.
+    let empty_fence_relay = range.is_empty()
+        && matches!(persistent_fence.as_ref(), Some((_, true, _)));
+    if empty_fence_relay {
+        if let Some((ref qf, _, _)) = persistent_fence
+            && let Some(blit) = cb.blitCommandEncoder()
+        {
+            blit.waitForFence(&qf.0);
+            blit.updateFence(&qf.0);
+            blit.endEncoding();
+        }
+    }
     let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
     let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
     let order = shared.set_on_queue.then(|| {
-        if let Some((f, started, prior_render_only)) = persistent_fence {
-            Order::with_persistent_fence(
-                shared.dev,
-                f.into_inner(),
-                started,
-                prior_render_only,
-            )
+        if let Some((f, started, _prior_render_only)) = persistent_fence {
+            Order::with_persistent_fence(shared.dev, f.into_inner(), started, false)
         } else {
             Order::new(shared.dev, shared.fence_on_barrier)
                 .with_fence_pool(&local_fence_pool)
@@ -1158,8 +1251,16 @@ pub(super) fn encode_and_commit_chunk_ex(
     let had_refused_fills = !refused_fills.is_empty();
     let held = had_refused_fills
         && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
-    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
-    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
+    let ended_started = if empty_fence_relay {
+        true
+    } else {
+        order.as_ref().is_some_and(|o| o.is_started())
+    };
+    let ended_render_only = if empty_fence_relay {
+        false
+    } else {
+        order.as_ref().is_some_and(|o| o.ends_render_only())
+    };
     drop(order);
     ctx.fence_pool = local_fence_pool.into_inner();
 
@@ -1289,6 +1390,68 @@ pub(super) fn encode_and_commit_chunk_ex(
         ended_render_only,
         fence_ordered && use_queue_signal,
     )
+}
+
+/// Encodes one async job onto an already-open command buffer (`BAREMETAL_ASYNC_CB_BATCH`).
+/// Uses one shared intra-CB `MTLFence`; does **not** signal the queue shared event (caller commits).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn encode_chunk_into_open_cb(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    range: &std::ops::Range<usize>,
+    fence: &ProtocolObject<dyn MTLFence>,
+    started: bool,
+    prior_render_only: bool,
+    signals: Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+    signal_count: usize,
+) -> (bool, bool, std::sync::Arc<Owed>, bool) {
+    let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
+    let order = shared.set_on_queue.then(|| {
+        Order::with_persistent_fence(shared.dev, fence.retain(), started, prior_render_only)
+    });
+    let order_ref = order.as_ref();
+
+    let (refused, _first_error, mut refused_fills, _side_go) = encode_piece_passes(
+        shared,
+        ctx,
+        cb,
+        passes,
+        plans,
+        ambient_passes,
+        range,
+        order_ref,
+        None,
+    );
+    let _ = refused;
+
+    let held = !refused_fills.is_empty()
+        && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {})
+            .is_err();
+    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
+    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
+    drop(order);
+    ctx.fence_pool = local_fence_pool.into_inner();
+
+    let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        Vec::with_capacity(signals.len());
+    for (ev, raw) in signals {
+        if !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.0), raw);
+        }
+        events.push((ev.0, raw));
+    }
+    let owed = if held {
+        let owed = Owed::of(Vec::new(), &passes[range.clone()], 0);
+        owed.attach_refund(std::mem::take(&mut refused_fills), events);
+        owed
+    } else {
+        Owed::of(events, &passes[range.clone()], signal_count)
+    };
+    (ended_started, ended_render_only, std::sync::Arc::new(owed), held)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2045,6 +2208,351 @@ fn merge_blits_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_HOIST_RENDER_GATES=1` (default off): one gate compute encoder for a run of
+/// consecutive render passes instead of one Compute↔Render switch per pass.
+fn hoist_render_gates_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_HOIST_RENDER_GATES").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = HOIST_RENDER_GATES_TEST.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOIST_RENDER_GATES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_hoist_render_gates_for_test(on: Option<bool>) {
+    HOIST_RENDER_GATES_TEST.with(|c| c.set(on));
+}
+
+/// `BAREMETAL_TBDR_LOAD_ELIDE=1` (default off): replace a color `Load` with a forwarded `Clear`
+/// when an earlier clear in this CB is still known to be the attachment's contents (TBDR tile-load skip).
+fn tbdr_load_elide_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_TBDR_LOAD_ELIDE").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = TEST_TBDR_LOAD_ELIDE.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TBDR_LOAD_ELIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_tbdr_load_elide_for_test(on: Option<bool>) {
+    TEST_TBDR_LOAD_ELIDE.with(|c| c.set(on));
+}
+
+static TBDR_LOADS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+const CLEARED_COLOR_CAP: usize = 16;
+
+/// Exact Metal texture view clear colours still known for this CB (fail-closed TBDR load elision).
+#[derive(Default)]
+struct ClearedColorTracker {
+    /// `(tex_ptr, root_ptr, target_layers, clear_color)`.
+    entries: Vec<(usize, usize, u32, [f64; 4])>,
+}
+
+impl ClearedColorTracker {
+    fn tex_key(tex: &Texture) -> usize {
+        tex_ptr(tex) as usize
+    }
+
+    fn root_key(tex: &Texture) -> usize {
+        tex.tex.parentTexture().map_or_else(
+            || Self::tex_key(tex),
+            |p| Retained::as_ptr(&p) as *const u8 as usize,
+        )
+    }
+
+    fn record_clear(&mut self, tex: &Texture, color: [f64; 4]) {
+        self.invalidate_root(tex);
+        if self.entries.len() >= CLEARED_COLOR_CAP {
+            // Cap exceeded: drop tracking (fail-closed) rather than silently evict an unrelated clear.
+            self.entries.clear();
+        }
+        self.entries.push((
+            Self::tex_key(tex),
+            Self::root_key(tex),
+            tex.target_layers as u32,
+            color,
+        ));
+    }
+
+    fn invalidate_root(&mut self, tex: &Texture) {
+        let root = Self::root_key(tex);
+        self.entries.retain(|(_, r, _, _)| *r != root);
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Exact `MTLTexture` + `target_layers` match only (aliased views do not forward).
+    fn lookup(&self, tex: &Texture) -> Option<[f64; 4]> {
+        let key = Self::tex_key(tex);
+        let layers = tex.target_layers as u32;
+        self.entries
+            .iter()
+            .find(|(t, _, l, _)| *t == key && *l == layers)
+            .map(|(_, _, _, c)| *c)
+    }
+}
+
+/// Fail-closed: any heap access that may write a texture invalidates forwarded clears.
+fn heap_access_may_write_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
+    access.writes_textures
+        || access.all_writes
+        || (!access.buffer_only && !access.ranges_complete)
+}
+
+fn compute_dispatches_may_write_textures(dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+    dispatches
+        .iter()
+        .any(|d| heap_access_may_write_textures(&d.heap_access))
+}
+
+fn folded_clear_covers_tex(folded: &[&RenderPass<'_, Metal>], tex: &Texture) -> bool {
+    let p = tex_ptr(tex);
+    folded.iter().any(|clear| {
+        clear
+            .color
+            .iter()
+            .any(|c| c.clear.is_some() && tex_ptr(c.texture) == p)
+    })
+}
+
+fn tbdr_plan_elide_clears(
+    cleared: &ClearedColorTracker,
+    rp: &RenderPass<'_, Metal>,
+    folded_clears: &[&RenderPass<'_, Metal>],
+) -> [Option<[f64; 4]>; 8] {
+    let mut elide = [None; 8];
+    if rp.draws.is_empty() {
+        return elide;
+    }
+    for (i, c) in rp.color.iter().enumerate().take(8) {
+        if c.clear.is_some() || folded_clear_covers_tex(folded_clears, c.texture) {
+            continue;
+        }
+        if let Some(val) = cleared.lookup(c.texture) {
+            elide[i] = Some(val);
+            let n = TBDR_LOADS_ELIDED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if n % 5000 == 0 {
+                tracing::info!(count = n, "metal: TBDR color loads elided");
+            }
+        }
+    }
+    elide
+}
+
+fn tbdr_after_render_encoded(
+    cleared: &mut ClearedColorTracker,
+    rp: &RenderPass<'_, Metal>,
+    folded_clears: &[&RenderPass<'_, Metal>],
+    merged_tail: &[&RenderPass<'_, Metal>],
+) {
+    if rp.draws.is_empty() && merged_tail.is_empty() {
+        for pass in std::iter::once(rp).chain(folded_clears.iter().copied()) {
+            for c in &pass.color {
+                if let Some(val) = c.clear {
+                    cleared.record_clear(c.texture, val);
+                }
+            }
+        }
+        return;
+    }
+    if render_pass_writes_uav(rp) || merged_tail.iter().any(|t| render_pass_writes_uav(t)) {
+        cleared.clear_all();
+        return;
+    }
+    for pass in std::iter::once(rp)
+        .chain(folded_clears.iter().copied())
+        .chain(merged_tail.iter().copied())
+    {
+        for c in &pass.color {
+            cleared.invalidate_root(c.texture);
+        }
+    }
+}
+
+/// True when any draw may write a buffer UAV (fail-closed: `HeapAccess::default` is all-writes).
+fn render_pass_writes_uav(rp: &RenderPass<'_, Metal>) -> bool {
+    rp.draws.iter().any(|d| {
+        d.heap_access.all_writes || d.heap_access.ranges.iter().any(|r| r.writes)
+    })
+}
+
+/// Exclusive end of a consecutive `Pass::Render` run starting at `start` that may share one
+/// hoisted gate compute encoder. Stops before non-Render / ambient / `barrier_before` (except at
+/// `start`); stops after a UAV-writing render pass.
+fn hoist_render_gate_run_end(
+    passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    range_end: usize,
+) -> usize {
+    if start >= range_end {
+        return start;
+    }
+    let mut end = start + 1;
+    // Start pass may write a UAV: its gates can still hoist into this batch, but nothing after.
+    if matches!(&passes[start], Pass::Render(rp) if render_pass_writes_uav(rp)) {
+        return end;
+    }
+    while end < range_end {
+        if is_prepared_ambient(ambient_passes, end) {
+            break;
+        }
+        match &passes[end] {
+            Pass::Render(rp) => {
+                if rp.barrier_before {
+                    break;
+                }
+                end += 1;
+                if render_pass_writes_uav(rp) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
+/// Pre-encoded gate buffer slice for one render encode (head ± merged tails).
+struct PreEncodedGates {
+    out: Retained<ProtocolObject<dyn MTLBuffer>>,
+    base_off: usize,
+    head: (Vec<Option<usize>>, usize, usize),
+    tails: Vec<(Vec<Option<usize>>, usize, usize)>,
+    gate_fence: Option<MtlFence>,
+}
+
+/// Hoisted gate batch covering `start..end` (exclusive), shared by consecutive render encodes.
+struct HoistedGates {
+    start: usize,
+    end: usize,
+    out: Retained<ProtocolObject<dyn MTLBuffer>>,
+    base_off: usize,
+    fence: Option<MtlFence>,
+    /// Parallel to `start..end`; `None` when that pass had no gate records.
+    slices: Vec<Option<(Vec<Option<usize>>, usize, usize)>>,
+}
+
+static HOISTED_RUNS: AtomicU64 = AtomicU64::new(0);
+static HOISTED_ENCODERS_SAVED: AtomicU64 = AtomicU64::new(0);
+static HOISTED_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+fn try_hoist_render_gates<'p>(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'p, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    range_end: usize,
+    order: Ordering<'_>,
+) -> Result<Option<HoistedGates>, String> {
+    if !hoist_render_gates_enabled() {
+        return Ok(None);
+    }
+    let end = hoist_render_gate_run_end(passes, ambient_passes, start, range_end);
+    let mut slices: Vec<Option<(Vec<Option<usize>>, usize, usize)>> = vec![None; end - start];
+    let mut all_records: Vec<GateRecord<'_>> = Vec::new();
+    let mut passes_with_gates = 0usize;
+    for k in start..end {
+        let Pass::Render(rp) = &passes[k] else {
+            continue;
+        };
+        let (gates, records) = collect_render_gate_records(rp);
+        if records.is_empty() {
+            continue;
+        }
+        passes_with_gates += 1;
+        let record_base = all_records.len();
+        let record_count = records.len();
+        all_records.extend(records);
+        slices[k - start] = Some((gates, record_base, record_count));
+    }
+    if passes_with_gates < 2 {
+        return Ok(None);
+    }
+    let bytes = all_records
+        .len()
+        .checked_mul(GATE_STRIDE)
+        .ok_or("gate buffer overflow")?;
+    let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
+    let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+    if let Some(o) = order {
+        o.wait_compute(&c);
+    }
+    encode_gates_into_worker(shared, ctx, &c, &all_records, (&out, base_off, 0), None, false)?;
+    let fence = finish_gate_compute_fence(&c, order);
+    c.end();
+    let runs = HOISTED_RUNS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    HOISTED_ENCODERS_SAVED.fetch_add((passes_with_gates - 1) as u64, AtomicOrdering::Relaxed);
+    HOISTED_RECORDS.fetch_add(all_records.len() as u64, AtomicOrdering::Relaxed);
+    if runs % 2000 == 0 {
+        tracing::info!(
+            runs,
+            encoders_saved = HOISTED_ENCODERS_SAVED.load(AtomicOrdering::Relaxed),
+            records = HOISTED_RECORDS.load(AtomicOrdering::Relaxed),
+            "hoist render gates"
+        );
+    }
+    Ok(Some(HoistedGates {
+        start,
+        end,
+        out,
+        base_off,
+        fence,
+        slices,
+    }))
+}
+
+fn take_pre_encoded_gates(
+    hoisted: &mut Option<HoistedGates>,
+    pass_idx: usize,
+    merged_idxs: &[usize],
+) -> Option<PreEncodedGates> {
+    let h = hoisted.as_mut()?;
+    if pass_idx < h.start || pass_idx >= h.end {
+        return None;
+    }
+    let head = h.slices[pass_idx - h.start]
+        .take()
+        .unwrap_or_else(|| (Vec::new(), 0, 0));
+    let tails = merged_idxs
+        .iter()
+        .map(|&i| {
+            debug_assert!(i > pass_idx && i < h.end);
+            h.slices[i - h.start]
+                .take()
+                .unwrap_or_else(|| (Vec::new(), 0, 0))
+        })
+        .collect();
+    // Every consumer waits (clone); first-only take races if an earlier encode elides.
+    let gate_fence = h.fence.clone();
+    Some(PreEncodedGates {
+        out: h.out.clone(),
+        base_off: h.base_off,
+        head,
+        tails,
+        gate_fence,
+    })
+}
+
 #[inline]
 fn is_prepared_ambient(ambient_passes: &[Option<ambient::PreparedAmbient>], n: usize) -> bool {
     matches!(ambient_passes.get(n), Some(Some(_)))
@@ -2215,6 +2723,96 @@ fn collect_blit_ops<'a>(
 fn opt_cb_stores_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_OPT_CB_STORES").as_deref() == Ok("1"))
+}
+
+pub(super) fn adjacent_clear_dontcare_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1"))
+}
+
+pub(super) fn adjacent_clear_color_kill_mask(
+    rp: &RenderPass<'_, Metal>,
+    next: Option<&Pass<'_, Metal>>,
+) -> u8 {
+    let Some(Pass::Render(nrp)) = next else {
+        return 0;
+    };
+    for i in 0..rp.color.len() {
+        let pi = tex_ptr(rp.color[i].texture);
+        for c in rp.color.iter().skip(i + 1) {
+            if tex_ptr(c.texture) == pi {
+                return 0;
+            }
+        }
+    }
+    let mut mask = 0u8;
+    for (i, c) in rp.color.iter().enumerate().take(8) {
+        if nrp.color.iter().any(|nc| {
+            tex_ptr(nc.texture) == tex_ptr(c.texture)
+                && c.texture.target_layers == nc.texture.target_layers
+                && nc.clear.is_some()
+        }) {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+pub(super) fn adjacent_clear_kills_depth_stencil(
+    rp: &RenderPass<'_, Metal>,
+    next: Option<&Pass<'_, Metal>>,
+) -> (bool, bool) {
+    let Some(d) = rp.depth.as_ref() else {
+        return (false, false);
+    };
+    let Some(Pass::Render(nrp)) = next else {
+        return (false, false);
+    };
+    let Some(nd) = nrp.depth.as_ref() else {
+        return (false, false);
+    };
+    if tex_ptr(d.texture) != tex_ptr(nd.texture)
+        || d.texture.target_layers != nd.texture.target_layers
+        || d.texture.tex.arrayLength() != nd.texture.tex.arrayLength()
+    {
+        return (false, false);
+    }
+    (nd.clear.is_some(), nd.clear_stencil.is_some())
+}
+
+pub(super) fn apply_adjacent_clear_dontcare_stores(
+    desc: &MTLRenderPassDescriptor,
+    rp: &RenderPass<'_, Metal>,
+    kill_color_mask: u8,
+    kill_depth: bool,
+    kill_stencil: bool,
+) {
+    if !adjacent_clear_dontcare_enabled() {
+        return;
+    }
+    for i in 0..rp.color.len().min(8) {
+        if (kill_color_mask & (1 << i)) != 0 {
+            // SAFETY: colour attachment index below 8 and within `rp.color.len()`.
+            unsafe {
+                desc.colorAttachments()
+                    .objectAtIndexedSubscript(i)
+                    .setStoreAction(MTLStoreAction::DontCare);
+            }
+        }
+    }
+    if kill_depth && rp.depth.is_some() {
+        desc.depthAttachment()
+            .setStoreAction(MTLStoreAction::DontCare);
+    }
+    if kill_stencil
+        && rp
+            .depth
+            .as_ref()
+            .is_some_and(|dp| dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8)
+    {
+        desc.stencilAttachment()
+            .setStoreAction(MTLStoreAction::DontCare);
+    }
 }
 
 /// Drops a sole 2D color attachment's store (`MTLStoreAction::DontCare`) when the immediately
@@ -2557,6 +3155,7 @@ fn encode_coalesced_clear_only_worker(
     shared: &WorkerShared<'_>,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
     start: usize,
     run_end: usize,
     order: Ordering<'_>,
@@ -2574,6 +3173,21 @@ fn encode_coalesced_clear_only_worker(
     let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
         return Ok(());
     };
+    if adjacent_clear_dontcare_enabled() {
+        let next = passes.get(run_end);
+        let ambient_blocked =
+            (start..=run_end).any(|k| is_prepared_ambient(ambient_passes, k));
+        if !ambient_blocked {
+            let (kd, ks) = adjacent_clear_kills_depth_stencil(&rp, next);
+            apply_adjacent_clear_dontcare_stores(
+                &desc,
+                &rp,
+                adjacent_clear_color_kill_mask(&rp, next),
+                kd,
+                ks,
+            );
+        }
+    }
     let e = Encoding(
         cb.renderCommandEncoderWithDescriptor(&desc)
             .ok_or_else(|| render_encoder_error(&rp))?,
@@ -2786,6 +3400,7 @@ fn bind_render_rt_vrt1<'a>(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_render_worker(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
@@ -2794,7 +3409,12 @@ fn encode_render_worker(
     folded_clears: &[&RenderPass<'_, Metal>],
     merged_tail: &[&RenderPass<'_, Metal>],
     drop_color_store: bool,
+    kill_color_mask: u8,
+    kill_depth: bool,
+    kill_stencil: bool,
     order: Ordering<'_>,
+    pre: Option<PreEncodedGates>,
+    elide_clears: &[Option<[f64; 4]>; 8],
 ) -> Result<(), String> {
     if elide_noop_render_pass_enabled()
         && folded_clears.is_empty()
@@ -2817,6 +3437,19 @@ fn encode_render_worker(
     for clear in folded_clears {
         apply_folded_clear(&desc, clear, rp);
     }
+    for (i, elide) in elide_clears.iter().enumerate() {
+        let Some(val) = elide else { continue };
+        if i >= rp.color.len() {
+            break;
+        }
+        // SAFETY: colour attachment index below 8 and within rp.color.
+        let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        a.setLoadAction(MTLLoadAction::Clear);
+        a.setClearColor(clamp_clear_color(
+            rp.color[i].texture.tex.pixelFormat(),
+            *val,
+        ));
+    }
     if drop_color_store && !rp.color.is_empty() {
         // SAFETY: index 0 is valid when `!rp.color.is_empty()`.
         unsafe {
@@ -2825,35 +3458,58 @@ fn encode_render_worker(
                 .setStoreAction(MTLStoreAction::DontCare);
         }
     }
-    // One pre-pass gate compute for rp + tails; each pass gets a disjoint gate-buffer slice.
-    let (head_gates, mut records) = collect_render_gate_records(rp);
-    let head_record_count = records.len();
-    let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
-        Vec::with_capacity(merged_tail.len());
-    for tail in merged_tail {
-        let (t_gates, t_records) = collect_render_gate_records(tail);
-        let record_base = records.len();
-        let record_count = t_records.len();
-        records.extend(t_records);
-        tail_gate_slices.push((t_gates, record_base, record_count));
-    }
-    let (gated_buf, gate_fence) = if records.is_empty() {
-        (None, None)
-    } else {
-        let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
-        if let Some(o) = order {
-            o.wait_compute(&c);
-        }
-        let bytes = records
-            .len()
-            .checked_mul(GATE_STRIDE)
-            .ok_or("gate buffer overflow")?;
-        let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
-        encode_gates_into_worker(shared, ctx, &c, &records, (&out, base_off, 0), None, false)?;
-        let gf = finish_gate_compute_fence(&c, order);
-        c.end();
-        (Some((out, base_off)), gf)
-    };
+    apply_adjacent_clear_dontcare_stores(&desc, rp, kill_color_mask, kill_depth, kill_stencil);
+    // One pre-pass gate compute for rp + tails (or a hoisted batch); each pass gets a disjoint slice.
+    let (head_gates, head_record_base, head_record_count, tail_gate_slices, gated_buf, gate_fence) =
+        if let Some(pre) = pre {
+            let (hg, hb, hc) = pre.head;
+            (
+                hg,
+                hb,
+                hc,
+                pre.tails,
+                Some((pre.out, pre.base_off)),
+                pre.gate_fence,
+            )
+        } else {
+            let (head_gates, mut records) = collect_render_gate_records(rp);
+            let head_record_count = records.len();
+            let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
+                Vec::with_capacity(merged_tail.len());
+            for tail in merged_tail {
+                let (t_gates, t_records) = collect_render_gate_records(tail);
+                let record_base = records.len();
+                let record_count = t_records.len();
+                records.extend(t_records);
+                tail_gate_slices.push((t_gates, record_base, record_count));
+            }
+            let (gated_buf, gate_fence) = if records.is_empty() {
+                (None, None)
+            } else {
+                let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+                if let Some(o) = order {
+                    o.wait_compute(&c);
+                }
+                let bytes = records
+                    .len()
+                    .checked_mul(GATE_STRIDE)
+                    .ok_or("gate buffer overflow")?;
+                let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
+                encode_gates_into_worker(
+                    shared,
+                    ctx,
+                    &c,
+                    &records,
+                    (&out, base_off, 0),
+                    None,
+                    false,
+                )?;
+                let gf = finish_gate_compute_fence(&c, order);
+                c.end();
+                (Some((out, base_off)), gf)
+            };
+            (head_gates, 0, head_record_count, tail_gate_slices, gated_buf, gate_fence)
+        };
     let gated_slice =
         |record_base: usize, record_count: usize| -> Option<(&ProtocolObject<dyn MTLBuffer>, usize)> {
             if record_count == 0 {
@@ -2884,7 +3540,7 @@ fn encode_render_worker(
         &e,
         patched_head.as_deref().unwrap_or(&rp.draws),
         &head_gates,
-        gated_slice(0, head_record_count),
+        gated_slice(head_record_base, head_record_count),
         shared.default_depth,
         rt_size,
         targetless,
@@ -3966,11 +4622,13 @@ mod coalesced_clear_only_tests {
 #[cfg(test)]
 mod render_pass_merge_tests {
     use super::{
-        can_merge_render_passes, same_attachment_view, Buffer, Metal, RenderPipeline, Texture,
+        can_merge_render_passes, hoist_render_gate_run_end, hoist_render_gates_enabled,
+        render_pass_writes_uav, same_attachment_view, set_hoist_render_gates_for_test, Buffer,
+        Metal, RenderPipeline, Texture,
     };
-    use baremetal_backend::backend::{ComputeBackend as _, Heaps, RootArgs};
+    use baremetal_backend::backend::{ComputeBackend as _, HeapAccess, HeapRange, Heaps, RootArgs};
     use baremetal_backend::resources::{
-        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, RenderPass,
+        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, Pass, RenderPass,
         ResourceBackend as _, TexDim, TextureDesc, Topology, ViewDesc,
     };
     use objc2_foundation::NSString;
@@ -4306,6 +4964,577 @@ mod render_pass_merge_tests {
             !super::emit_barrier_before_dispatch(0, false, true),
             "no barrier_before → never emit"
         );
+    }
+
+    fn no_uav_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn arrays_draw_access<'a>(
+        pipe: &'a RenderPipeline,
+        indirect: Option<(&'a Buffer, *const u8)>,
+        heap_access: HeapAccess<'a>,
+    ) -> Draw<'a, Metal> {
+        let mut d = arrays_draw(pipe, indirect, None);
+        d.heap_access = heap_access;
+        d
+    }
+
+    #[test]
+    fn hoist_render_gates_across_uav_free_indirect_passes() {
+        set_hoist_render_gates_for_test(Some(true));
+        assert!(hoist_render_gates_enabled());
+        let Ok(m) = Metal::new() else {
+            set_hoist_render_gates_for_test(None);
+            return;
+        };
+        let tex_a = rt_tex(&m);
+        let tex_b = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let (ibuf, iptr) = m.host_buffer(64).unwrap();
+        let no_uav = no_uav_access();
+
+        let a = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let b = color_pass(
+            &tex_b,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        assert!(!render_pass_writes_uav(&a));
+        assert!(!render_pass_writes_uav(&b));
+        assert!(
+            !can_merge_render_passes(&a, &b),
+            "different color targets must not merge"
+        );
+
+        let passes = [Pass::Render(a), Pass::Render(b)];
+        let end = hoist_render_gate_run_end(&passes, &[], 0, passes.len());
+        assert_eq!(end, 2, "two UAV-free indirect renders share one hoist run");
+        let mut gates = 0usize;
+        for k in 0..end {
+            let Pass::Render(rp) = &passes[k] else { continue };
+            let (_, recs) = super::collect_render_gate_records(rp);
+            if !recs.is_empty() {
+                gates += 1;
+            }
+        }
+        assert!(gates >= 2, "hoist triggers only when ≥2 passes have gate records");
+
+        // UAV-writing pass is included, then the run stops (later passes not hoisted).
+        static UAV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let uav_access = HeapAccess {
+            all_writes: false,
+            ranges: &UAV_RANGE,
+            ..no_uav_access()
+        };
+        let free0 = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let uav = color_pass(
+            &tex_b,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), uav_access)],
+            None,
+            false,
+        );
+        assert!(render_pass_writes_uav(&uav));
+        let after = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let with_uav = [Pass::Render(free0), Pass::Render(uav), Pass::Render(after)];
+        assert_eq!(
+            hoist_render_gate_run_end(&with_uav, &[], 0, with_uav.len()),
+            2,
+            "include UAV-writing pass then stop; later pass starts a new run"
+        );
+        assert_eq!(
+            hoist_render_gate_run_end(&with_uav, &[], 1, with_uav.len()),
+            2,
+            "starting on a UAV pass: run is that pass alone"
+        );
+
+        // barrier_before on a later pass stops the run before it.
+        let first = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let barred = color_pass(
+            &tex_b,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            true,
+        );
+        let with_barrier = [Pass::Render(first), Pass::Render(barred)];
+        assert_eq!(
+            hoist_render_gate_run_end(&with_barrier, &[], 0, with_barrier.len()),
+            1,
+            "barrier_before on the next pass must stop hoist lookahead"
+        );
+
+        set_hoist_render_gates_for_test(None);
+    }
+}
+
+#[cfg(test)]
+mod adjacent_clear_dontcare_tests {
+    use super::*;
+    use baremetal_backend::backend::ComputeBackend as _;
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, ResourceBackend as _, TextureDesc,
+    };
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn draw_color<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn draw_depth<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: tex,
+                clear: None,
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn adjacent_clear_kills_matching_color_and_depth() {
+        let Ok(m) = Metal::new() else { return };
+        let color = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let other = rt_tex(&m);
+
+        let draw_c = draw_color(&color);
+        let clear_c = RenderPass {
+            color: vec![ColorTarget {
+                texture: &color,
+                clear: Some([0.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Render(clear_c))),
+            1,
+            "matching color clear sets bit 0"
+        );
+
+        let draw_d = draw_depth(&depth);
+        let clear_d = RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: &depth,
+                clear: Some(1.0),
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, Some(&Pass::Render(clear_d))),
+            (true, false),
+            "matching depth clear kills depth only"
+        );
+
+        let clear_other = RenderPass {
+            color: vec![ColorTarget {
+                texture: &other,
+                clear: Some([1.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Render(clear_other))),
+            0,
+            "different texture pointer fails closed"
+        );
+
+        let load_same = RenderPass {
+            color: vec![ColorTarget {
+                texture: &color,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Render(load_same))),
+            0,
+            "clear: None fails closed"
+        );
+
+        let empty_compute: &[baremetal_backend::backend::Dispatch<'_, Metal>] = &[];
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Compute(empty_compute))),
+            0,
+            "intervening compute fails closed"
+        );
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, Some(&Pass::Compute(empty_compute))),
+            (false, false),
+            "intervening compute fails closed for depth"
+        );
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Blit(Vec::new()))),
+            0,
+            "intervening blit fails closed"
+        );
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, Some(&Pass::Blit(Vec::new()))),
+            (false, false),
+            "intervening blit fails closed for depth"
+        );
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, None),
+            0,
+            "missing next fails closed"
+        );
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, None),
+            (false, false),
+            "missing next fails closed for depth"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tbdr_load_elide_tests {
+    use super::{
+        compute_dispatches_may_write_textures, heap_access_may_write_textures,
+        render_pass_writes_uav, set_tbdr_load_elide_for_test, tbdr_after_render_encoded,
+        tbdr_load_elide_enabled, tbdr_plan_elide_clears, ClearedColorTracker, Metal,
+        RenderPipeline, Texture,
+    };
+    use baremetal_backend::backend::{
+        BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs,
+    };
+    use baremetal_backend::resources::{
+        ColorTarget, Draw, DrawCall, DrawState, Format, RenderPass, ResourceBackend as _,
+        TextureDesc, Topology,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn test_pipe(m: &Metal) -> RenderPipeline {
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint i [[vertex_id]]) {
+                        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }
+                    fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("v"))
+                .unwrap(),
+        ));
+        desc.setFragmentFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("f"))
+                .unwrap(),
+        ));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .unwrap(),
+        )
+    }
+
+    fn clear_pass<'a>(tex: &'a Texture, color: [f64; 4]) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: Some(color),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn load_pass<'a>(tex: &'a Texture, draws: Vec<Draw<'a, Metal>>) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws,
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn arrays_draw<'a>(
+        pipe: &'a RenderPipeline,
+        heap_access: HeapAccess<'a>,
+    ) -> Draw<'a, Metal> {
+        Draw {
+            pipeline: pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access,
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }
+    }
+
+    fn no_uav_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn buffer_only_access() -> HeapAccess<'static> {
+        no_uav_access()
+    }
+
+    fn tex_write_access() -> HeapAccess<'static> {
+        HeapAccess {
+            writes_textures: true,
+            buffer_only: false,
+            ..no_uav_access()
+        }
+    }
+
+    fn mk_dispatch<'a>(
+        pipe: &'a crate::metal::Pipeline,
+        heap_access: HeapAccess<'a>,
+    ) -> Dispatch<'a, Metal> {
+        Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access,
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        }
+    }
+
+    #[test]
+    fn tbdr_load_elide_forwards_clear_across_buffer_only_compute_and_invalidates_on_tex_write() {
+        set_tbdr_load_elide_for_test(Some(true));
+        assert!(tbdr_load_elide_enabled());
+        let Ok(m) = Metal::new() else {
+            set_tbdr_load_elide_for_test(None);
+            return;
+        };
+        let tex_a = rt_tex(&m);
+        let tex_b = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let color = [0.25, 0.5, 0.75, 1.0];
+
+        let cs_lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    kernel void k(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                        o[i] = i;
+                    }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let cs = crate::metal::Pipeline(
+            m.dev
+                .newComputePipelineStateWithFunction_error(
+                    &cs_lib
+                        .newFunctionWithName(&NSString::from_str("k"))
+                        .unwrap(),
+                )
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+
+        // Clear → buffer-only compute → Load: forward clear.
+        let mut cleared = ClearedColorTracker::default();
+        let clear = clear_pass(&tex_a, color);
+        tbdr_after_render_encoded(&mut cleared, &clear, &[], &[]);
+        let buf_only = [mk_dispatch(&cs, buffer_only_access())];
+        assert!(
+            !compute_dispatches_may_write_textures(&buf_only),
+            "buffer-only compute must preserve forwarded clears"
+        );
+        assert!(!heap_access_may_write_textures(&buffer_only_access()));
+        let load = load_pass(&tex_a, vec![arrays_draw(&pipe, no_uav_access())]);
+        let elide = tbdr_plan_elide_clears(&cleared, &load, &[]);
+        assert_eq!(elide[0], Some(color), "clear forwards across buffer-only compute");
+
+        // Clear → texture-writing compute → Load: invalidated.
+        let mut cleared = ClearedColorTracker::default();
+        tbdr_after_render_encoded(&mut cleared, &clear, &[], &[]);
+        let tex_write = [mk_dispatch(&cs, tex_write_access())];
+        assert!(compute_dispatches_may_write_textures(&tex_write));
+        cleared.clear_all();
+        let elide = tbdr_plan_elide_clears(&cleared, &load, &[]);
+        assert_eq!(elide[0], None, "texture-writing compute must invalidate");
+
+        // Clear → draw into same target → Load: invalidated.
+        let mut cleared = ClearedColorTracker::default();
+        tbdr_after_render_encoded(&mut cleared, &clear, &[], &[]);
+        let draw_same = load_pass(&tex_a, vec![arrays_draw(&pipe, no_uav_access())]);
+        assert!(!render_pass_writes_uav(&draw_same));
+        tbdr_after_render_encoded(&mut cleared, &draw_same, &[], &[]);
+        let elide = tbdr_plan_elide_clears(&cleared, &load, &[]);
+        assert_eq!(elide[0], None, "draw into same target must invalidate root");
+
+        // Clear A → UAV draw on B → Load A: invalidated (fail-closed clear_all).
+        static UAV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let uav_access = HeapAccess {
+            all_writes: false,
+            ranges: &UAV_RANGE,
+            ..no_uav_access()
+        };
+        let mut cleared = ClearedColorTracker::default();
+        tbdr_after_render_encoded(&mut cleared, &clear, &[], &[]);
+        let uav_on_b = load_pass(&tex_b, vec![arrays_draw(&pipe, uav_access)]);
+        assert!(render_pass_writes_uav(&uav_on_b));
+        tbdr_after_render_encoded(&mut cleared, &uav_on_b, &[], &[]);
+        let elide = tbdr_plan_elide_clears(&cleared, &load, &[]);
+        assert_eq!(
+            elide[0], None,
+            "UAV write on another target must clear_all (fail-closed)"
+        );
+
+        set_tbdr_load_elide_for_test(None);
     }
 }
 

@@ -8,23 +8,31 @@
 //! Metal encoding overlaps directly with the next submission's CPU `prep`.
 
 use super::parallel_submit::{
-    PendingChunkCommit, SideEncode, SideQueueWorker, WorkerShared, encode_and_commit_chunk,
-    encode_and_commit_chunk_ex,
+    PendingChunkCommit, SideEncode, SideQueueWorker, WorkerShared,
+    adjacent_clear_color_kill_mask, adjacent_clear_dontcare_enabled,
+    adjacent_clear_kills_depth_stencil, encode_and_commit_chunk, encode_and_commit_chunk_ex,
+    encode_chunk_into_open_cb,
 };
 use super::*;
 use crate::backend::{BarrierBefore, Dispatch};
 use crate::encode_parallel::{EncodeContext, ReorderCommitQueue, SendObj};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 const QUEUE_CAPACITY: usize = 24;
 
 static ASYNC_PENDING: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_COMMITTED_SERIAL: AtomicU64 = AtomicU64::new(0);
+/// Open (uncommitted) batch CBs held by the async encode worker (`BAREMETAL_ASYNC_CB_BATCH`).
+static ASYNC_OPEN_CBS: AtomicUsize = AtomicUsize::new(0);
+static BATCH_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+static BATCH_JOBS_MERGED: AtomicUsize = AtomicUsize::new(0);
 static IDLE_SYNC: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-static WORKER_TX: OnceLock<mpsc::SyncSender<AsyncJob>> = OnceLock::new();
+static WORKER_TX: OnceLock<mpsc::SyncSender<WorkerMsg>> = OnceLock::new();
 /// Per-queue fence carry for the single FIFO async encode worker (`BAREMETAL_QUEUE_FENCE_ORDER`).
 /// Maps `queue_id -> (fence_started, last_enc_render)`.
 static WORKER_FENCE_STATE: OnceLock<Mutex<HashMap<usize, (bool, bool)>>> = OnceLock::new();
@@ -42,6 +50,48 @@ fn worker_event_seq() -> &'static Mutex<HashMap<usize, u64>> {
 #[cfg(test)]
 thread_local! {
     static ASYNC_ENCODE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ASYNC_CB_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn async_cb_batch_enabled() -> bool {
+    static ENV_ON: OnceLock<bool> = OnceLock::new();
+    let env_on = *ENV_ON
+        .get_or_init(|| std::env::var("BAREMETAL_ASYNC_CB_BATCH").ok().as_deref() == Some("1"));
+    #[cfg(test)]
+    if let Some(override_on) = TEST_ASYNC_CB_BATCH.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+fn async_cb_batch_max_passes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("BAREMETAL_ASYNC_CB_BATCH_MAX_PASSES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(48, |n| n.clamp(4, 128))
+    })
+}
+
+fn async_cb_batch_wait_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("BAREMETAL_ASYNC_CB_BATCH_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(2500, |n| n.clamp(0, 10_000))
+    })
+}
+
+fn async_cb_batch_min_inflight() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("BAREMETAL_ASYNC_CB_BATCH_MIN_INFLIGHT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(1, |n| n.clamp(0, 4))
+    })
 }
 
 fn idle_sync() -> &'static (Mutex<usize>, Condvar) {
@@ -63,7 +113,9 @@ pub(crate) fn enabled() -> bool {
 /// has been enqueued onto the async worker but has not yet pushed its `Flight` and called `commit()`.
 #[inline]
 pub(crate) fn committed_past(mark: u64) -> bool {
-    if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0 {
+    if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0
+        && ASYNC_OPEN_CBS.load(AtomicOrdering::Acquire) == 0
+    {
         return true;
     }
     ASYNC_COMMITTED_SERIAL.load(AtomicOrdering::Acquire) >= mark
@@ -72,6 +124,26 @@ pub(crate) fn committed_past(mark: u64) -> bool {
 /// Blocks until all in-flight async encode jobs have pushed their `Flight`s and called `cb.commit()`.
 #[inline]
 pub fn drain() {
+    // Flush open batch CBs so drain never returns while a CB sits on the idle timeout.
+    if async_cb_batch_enabled() || ASYNC_OPEN_CBS.load(AtomicOrdering::Acquire) > 0 {
+        if let Some(tx) = WORKER_TX.get() {
+            {
+                let (lock, _) = idle_sync();
+                let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *pending += 1;
+                ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+            }
+            if tx.send(WorkerMsg::Flush).is_err() {
+                let (lock, cv) = idle_sync();
+                let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *pending = pending.saturating_sub(1);
+                ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+                if *pending == 0 {
+                    cv.notify_all();
+                }
+            }
+        }
+    }
     if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0 {
         return;
     }
@@ -198,6 +270,12 @@ struct OwnedRenderPass {
     barrier_before: bool,
     discard_color_mask: u8,
     discard_depth: bool,
+    #[allow(dead_code)] // encode reapplies via rebuilt Pass adjacency
+    kill_color_mask: u8,
+    #[allow(dead_code)]
+    kill_depth: bool,
+    #[allow(dead_code)]
+    kill_stencil: bool,
 }
 
 enum OwnedBlitOp {
@@ -1021,6 +1099,15 @@ impl OwnedPassBundle {
                         };
                         intern.draws.push(item);
                     }
+                    let pass_end = pass_idx + 1;
+                    let next = passes.get(pass_end);
+                    let (kill_color_mask, kill_depth, kill_stencil) =
+                        if adjacent_clear_dontcare_enabled() {
+                            let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
+                            (adjacent_clear_color_kill_mask(rp, next), kd, ks)
+                        } else {
+                            (0, false, false)
+                        };
                     owned_passes.push(OwnedPass::Render(OwnedRenderPass {
                         color: SliceRange {
                             start: color_start,
@@ -1034,6 +1121,9 @@ impl OwnedPassBundle {
                         barrier_before: rp.barrier_before,
                         discard_color_mask: rp.discard_color_mask,
                         discard_depth: rp.discard_depth,
+                        kill_color_mask,
+                        kill_depth,
+                        kill_stencil,
                     }));
                     owned_plans.push(None);
                 }
@@ -1454,27 +1544,68 @@ struct AsyncSideJob {
     moves: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Coordinator-captured state for worker-owned open-CB coalescing (`BAREMETAL_ASYNC_CB_BATCH`).
+struct AsyncBatchPayload {
+    queue: SendObj<dyn MTLCommandQueue>,
+    sets: Vec<SendObj<dyn MTLResidencySet>>,
+    guest: Vec<guest::Pending>,
+    guest_kernels: Option<[SendObj<dyn MTLComputePipelineState>; 3]>,
+    base_serial: u64,
+    end_serial: u64,
+    wait_seq: u64,
+    signal_seq: u64,
+    initial_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    final_signals: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    signal_count: usize,
+    pass_count: usize,
+}
+
+enum CbTarget {
+    PreAllocated {
+        chunk_job: ChunkJobSpec,
+        use_queue_fence: bool,
+        queue_fence: Option<SendObj<dyn MTLFence>>,
+        fence_seed: (bool, bool),
+        fence_override: Option<(bool, bool)>,
+        side: Option<AsyncSideJob>,
+    },
+    WorkerBatch(AsyncBatchPayload),
+}
+
 struct AsyncJob {
     shared: OwnedShared,
     queue_id: usize,
     queue_event: SendObj<dyn MTLSharedEvent>,
     bundle: OwnedPassBundle,
-    chunk_job: ChunkJobSpec,
     end_serial: u64,
-    use_queue_fence: bool,
-    queue_fence: Option<SendObj<dyn MTLFence>>,
-    /// Seed from coordinator `queue.fence_started()` / `last_enc_render()` on first async use.
-    fence_seed: (bool, bool),
-    /// After main-thread guest updated `qf`: `Some((true, false))`; else `None` (read carry).
-    fence_override: Option<(bool, bool)>,
     has_passes: bool,
-    /// Present only when `side_min_dispatches > 0` (zero overhead when off).
-    side: Option<AsyncSideJob>,
+    target: CbTarget,
 }
 
-fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
+enum WorkerMsg {
+    Job(AsyncJob),
+    Flush,
+}
+
+struct OpenBatchCb {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    fence: Retained<ProtocolObject<dyn MTLFence>>,
+    queue_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    started: bool,
+    last_render_only: bool,
+    last_signal_seq: u64,
+    end_serial: u64,
+    passes_encoded: usize,
+    jobs_merged: usize,
+    attached_sets: Vec<usize>,
+    flights: Vec<(u64, Arc<Owed>)>,
+    held: bool,
+    has_external_signal: bool,
+}
+
+fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
     WORKER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<AsyncJob>(QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(QUEUE_CAPACITY);
         std::thread::Builder::new()
             .name("metal-async-encode".into())
             .spawn(move || {
@@ -1491,8 +1622,80 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
                 }
                 let mut single_ctx = EncodeContext::new(MTLResourceOptions::StorageModePrivate);
                 let mut worker_side_queues: HashMap<usize, SideQueueWorker> = HashMap::new();
-                while let Ok(job) = rx.recv() {
-                    run_async_job(job, &mut single_ctx, &mut worker_side_queues);
+                let mut open_cbs: HashMap<usize, OpenBatchCb> = HashMap::new();
+                let max_passes = async_cb_batch_max_passes();
+                let batch_wait_us = async_cb_batch_wait_us();
+                let min_inflight = async_cb_batch_min_inflight();
+                loop {
+                    let msg = if open_cbs.is_empty() {
+                        match rx.recv() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.try_recv() {
+                            Ok(m) => m,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                if min_inflight > 0 {
+                                    let idle: Vec<usize> = open_cbs
+                                        .keys()
+                                        .copied()
+                                        .filter(|qid| queue_flights_in_flight(*qid) < min_inflight)
+                                        .collect();
+                                    for qid in idle {
+                                        if let Some(open) = open_cbs.remove(&qid) {
+                                            commit_open_cb(qid, open, &mut single_ctx);
+                                        }
+                                    }
+                                }
+                                if open_cbs.is_empty() {
+                                    continue;
+                                }
+                                if batch_wait_us == 0 {
+                                    let qids: Vec<usize> = open_cbs.keys().copied().collect();
+                                    for qid in qids {
+                                        if let Some(open) = open_cbs.remove(&qid) {
+                                            commit_open_cb(qid, open, &mut single_ctx);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                match rx.recv_timeout(Duration::from_micros(batch_wait_us)) {
+                                    Ok(m) => m,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        let qids: Vec<usize> = open_cbs.keys().copied().collect();
+                                        for qid in qids {
+                                            if let Some(open) = open_cbs.remove(&qid) {
+                                                commit_open_cb(qid, open, &mut single_ctx);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    };
+                    match msg {
+                        WorkerMsg::Flush => {
+                            let qids: Vec<usize> = open_cbs.keys().copied().collect();
+                            for qid in qids {
+                                if let Some(open) = open_cbs.remove(&qid) {
+                                    commit_open_cb(qid, open, &mut single_ctx);
+                                }
+                            }
+                        }
+                        WorkerMsg::Job(job) => {
+                            handle_async_job(
+                                job,
+                                &mut single_ctx,
+                                &mut worker_side_queues,
+                                &mut open_cbs,
+                                max_passes,
+                            );
+                        }
+                    }
                     let (lock, cv) = idle_sync();
                     let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
                     *pending = pending.saturating_sub(1);
@@ -1507,6 +1710,382 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
     })
 }
 
+fn handle_async_job(
+    job: AsyncJob,
+    single_ctx: &mut EncodeContext,
+    worker_side_queues: &mut HashMap<usize, SideQueueWorker>,
+    open_cbs: &mut HashMap<usize, OpenBatchCb>,
+    max_passes: usize,
+) {
+    match job.target {
+        CbTarget::PreAllocated {
+            chunk_job,
+            use_queue_fence,
+            queue_fence,
+            fence_seed,
+            fence_override,
+            side,
+        } => {
+            // Flush ALL open batch CBs across all queues before a PreAllocated job so any
+            // cross-queue event it waits on is already committed to Metal.
+            let qids: Vec<usize> = open_cbs.keys().copied().collect();
+            for qid in qids {
+                if let Some(open) = open_cbs.remove(&qid) {
+                    commit_open_cb(qid, open, single_ctx);
+                }
+            }
+            run_async_job(
+                AsyncJob {
+                    shared: job.shared,
+                    queue_id: job.queue_id,
+                    queue_event: job.queue_event,
+                    bundle: job.bundle,
+                    end_serial: job.end_serial,
+                    has_passes: job.has_passes,
+                    target: CbTarget::PreAllocated {
+                        chunk_job,
+                        use_queue_fence,
+                        queue_fence,
+                        fence_seed,
+                        fence_override,
+                        side,
+                    },
+                },
+                single_ctx,
+                worker_side_queues,
+            );
+        }
+        CbTarget::WorkerBatch(batch) => {
+            run_worker_batch_job(job.shared, job.queue_id, job.queue_event, job.bundle, batch, single_ctx, open_cbs, max_passes);
+        }
+    }
+}
+
+fn run_worker_batch_job(
+    owned_shared: OwnedShared,
+    queue_id: usize,
+    queue_event: SendObj<dyn MTLSharedEvent>,
+    bundle: OwnedPassBundle,
+    batch: AsyncBatchPayload,
+    single_ctx: &mut EncodeContext,
+    open_cbs: &mut HashMap<usize, OpenBatchCb>,
+    max_passes: usize,
+) {
+    let _pool = SubmitPool::push();
+    let AsyncBatchPayload {
+        queue,
+        sets,
+        guest,
+        guest_kernels,
+        base_serial,
+        end_serial,
+        wait_seq,
+        signal_seq,
+        initial_waits,
+        final_signals,
+        signal_count,
+        pass_count,
+    } = batch;
+    let passes_len = pass_count;
+
+    WORKER_REBUILD.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut compute_storage = bundle.build_compute_storage(&mut scratch);
+        let mut passes = bundle.build_passes(&compute_storage, &mut scratch);
+        let plans = bundle.build_plans(&compute_storage);
+
+        let shared = WorkerShared {
+            dev: &owned_shared.dev.0,
+            gate_pso: owned_shared.gate_pso.as_ref().map(|p| &*p.0),
+            gates_pso: owned_shared.gates_pso.as_ref().map(|p| &*p.0),
+            default_depth: &owned_shared.default_depth.0,
+            set_on_queue: owned_shared.set_on_queue,
+            fence_on_barrier: owned_shared.fence_on_barrier,
+            narrow_mode: owned_shared.narrow_mode,
+            batch_gates: owned_shared.batch_gates,
+            concurrent: owned_shared.concurrent,
+            dedup: owned_shared.dedup,
+            rt_vrt1: owned_shared.rt_vrt1.as_ref().map(|(h, idx)| (&*h.0, *idx)),
+        };
+
+        // Deadlock prevention: if this job waits on external events, commit every OTHER
+        // queue's open CB first so any cross-queue signal we wait on is already committed,
+        // and commit THIS queue's open CB if it already encoded an external signal so a
+        // single CB never holds `[encodeSignalEvent(E1) ... encodeWaitForEvent(E2)]`.
+        if !initial_waits.is_empty() {
+            let other_qids: Vec<usize> = open_cbs
+                .keys()
+                .copied()
+                .filter(|&qid| qid != queue_id)
+                .collect();
+            for qid in other_qids {
+                if let Some(open) = open_cbs.remove(&qid) {
+                    commit_open_cb(qid, open, single_ctx);
+                }
+            }
+        }
+        let need_commit = open_cbs.get(&queue_id).is_some_and(|open| {
+            open.passes_encoded + passes_len > max_passes
+                || open.last_signal_seq != wait_seq
+                || (!initial_waits.is_empty() && open.has_external_signal)
+        });
+        if need_commit {
+            if let Some(open) = open_cbs.remove(&queue_id) {
+                commit_open_cb(queue_id, open, single_ctx);
+            }
+        }
+
+        if !open_cbs.contains_key(&queue_id) {
+            let Some(cb) = queue.0.commandBuffer() else {
+                drop(plans);
+                scratch.reclaim_passes(&mut passes);
+                scratch.reclaim_compute(&mut compute_storage);
+                return_recycled_bundle(bundle);
+                single_ctx.retire_rings(end_serial);
+                ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+                return;
+            };
+            let Some(fence) = owned_shared.dev.0.newFence() else {
+                drop(plans);
+                scratch.reclaim_passes(&mut passes);
+                scratch.reclaim_compute(&mut compute_storage);
+                return_recycled_bundle(bundle);
+                single_ctx.retire_rings(end_serial);
+                ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+                return;
+            };
+            let mut attached_sets = Vec::with_capacity(sets.len());
+            for set in &sets {
+                cb.useResidencySet(&set.0);
+                attached_sets.push(Retained::as_ptr(&set.0) as *const _ as usize);
+            }
+            if wait_seq > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue_event.0), wait_seq);
+            }
+            open_cbs.insert(
+                queue_id,
+                OpenBatchCb {
+                    cb,
+                    fence,
+                    queue_event: queue_event.0.clone(),
+                    started: false,
+                    last_render_only: true,
+                    last_signal_seq: 0,
+                    end_serial,
+                    passes_encoded: 0,
+                    jobs_merged: 0,
+                    attached_sets,
+                    flights: Vec::new(),
+                    held: false,
+                    has_external_signal: false,
+                },
+            );
+            ASYNC_OPEN_CBS.fetch_add(1, AtomicOrdering::Release);
+        } else if let Some(open) = open_cbs.get_mut(&queue_id) {
+            for set in &sets {
+                let ptr = Retained::as_ptr(&set.0) as *const _ as usize;
+                if !open.attached_sets.contains(&ptr) {
+                    open.cb.useResidencySet(&set.0);
+                    open.attached_sets.push(ptr);
+                }
+            }
+        }
+
+        let open = open_cbs.get_mut(&queue_id).expect("open CB inserted above");
+        for (ev, raw) in &initial_waits {
+            open.cb
+                .encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
+        }
+
+        if !guest.is_empty() {
+            if let Some(ref kernels) = guest_kernels {
+                let krefs = [&*kernels[0].0, &*kernels[1].0, &*kernels[2].0];
+                let guest_order = Order::with_persistent_fence(
+                    &owned_shared.dev.0,
+                    open.fence.clone(),
+                    open.started,
+                    false,
+                );
+                let _ = Metal::encode_guest_with_kernels(
+                    &open.cb,
+                    Some(&guest_order),
+                    guest,
+                    &krefs,
+                );
+                open.started = true;
+                open.last_render_only = false;
+            }
+        }
+
+        let had_external_signal = !final_signals.is_empty();
+        single_ctx.reset_counters();
+        let range = 0..pass_count;
+        let (ended_started, ended_render_only, owed, held) = encode_chunk_into_open_cb(
+            &shared,
+            single_ctx,
+            &open.cb,
+            &passes,
+            &plans,
+            &bundle.ambient_passes,
+            &range,
+            &open.fence,
+            open.started,
+            open.last_render_only,
+            final_signals,
+            signal_count,
+        );
+        open.started = ended_started;
+        open.last_render_only = ended_render_only;
+        open.last_signal_seq = signal_seq;
+        open.end_serial = end_serial;
+        open.passes_encoded += passes_len;
+        open.jobs_merged += 1;
+        if had_external_signal {
+            open.has_external_signal = true;
+        }
+        open.flights.push((base_serial, owed));
+        if held {
+            open.held = true;
+        }
+
+        drop(plans);
+        scratch.reclaim_passes(&mut passes);
+        scratch.reclaim_compute(&mut compute_storage);
+        return_recycled_bundle(bundle);
+
+        let should_commit = open.passes_encoded >= max_passes || open.held;
+        if should_commit {
+            let open = open_cbs.remove(&queue_id).expect("open CB present");
+            commit_open_cb(queue_id, open, single_ctx);
+        }
+    });
+}
+
+fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeContext) {
+    let OpenBatchCb {
+        cb,
+        fence: _,
+        queue_event,
+        started: _,
+        last_render_only: _,
+        last_signal_seq,
+        end_serial,
+        passes_encoded: _,
+        jobs_merged,
+        attached_sets: _,
+        flights: job_flights,
+        held,
+        has_external_signal: _,
+    } = open;
+
+    if !held && last_signal_seq > 0 {
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue_event), last_signal_seq);
+    } else if held {
+        if let Some((_, last_owed)) = job_flights.last() {
+            last_owed.attach_refund(Vec::new(), vec![(queue_event.clone(), last_signal_seq)]);
+        }
+    }
+
+    let owed_list: Vec<Arc<Owed>> = job_flights.iter().map(|(_, o)| Arc::clone(o)).collect();
+    let serials: Vec<u64> = job_flights.iter().map(|(s, _)| *s).collect();
+
+    let committed = frame_time::enabled().then(|| {
+        Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
+    });
+    let completed_commit = committed.clone();
+    let queue_event_for_handler = queue_event.clone();
+    let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // SAFETY: Metal passes the command buffer that completed.
+        let done = unsafe { done.as_ref() };
+        if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
+            frame_time::completed(
+                submission,
+                done.GPUStartTime(),
+                done.GPUEndTime(),
+                done.kernelStartTime(),
+                done.kernelEndTime(),
+            );
+        }
+        let failed_cb = crate::encode_parallel::cb_failed(done);
+        for &serial in &serials {
+            trace_done(serial, done);
+            landed(serial, queue_id, failed_cb);
+        }
+        if failed_cb {
+            if let Some(e) = done.error()
+                && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+            {
+                eprintln!(
+                    "metal: batched command buffer failed: {e:?} ({})",
+                    e.localizedDescription()
+                );
+            }
+            for owed in &owed_list {
+                owed.recover();
+            }
+            raise_at_least(&queue_event_for_handler, last_signal_seq);
+        } else {
+            for owed in &owed_list {
+                owed.completed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                    owed.pay_refund();
+                }
+            }
+        }
+        notify_completion();
+    });
+    // SAFETY: Metal retains the completion handler block until execution finishes.
+    unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+
+    let Some(commit_gate) = RESIDENCY.changes() else {
+        for (_, owed) in &job_flights {
+            owed.recover();
+        }
+        raise_at_least(&queue_event, last_signal_seq);
+        ASYNC_OPEN_CBS.fetch_sub(1, AtomicOrdering::Release);
+        single_ctx.retire_rings(end_serial);
+        ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+        return;
+    };
+
+    {
+        let mut flying = flights();
+        for (serial, owed) in job_flights {
+            flying.push_back(Flight {
+                serial,
+                queue: queue_id,
+                since: std::time::Instant::now(),
+                owed,
+            });
+        }
+        update_min_in_flight(&flying, true);
+    }
+    let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+    if let (Some(stamp), Some(started_at)) = (&committed, commit.started()) {
+        let _ = stamp.set(frame_time::GpuSubmission::begin(started_at));
+    }
+    super::upload_rounds::wait(super::upload_rounds::started());
+    crate::metal::residency_timed("cb_commit", None, || cb.commit());
+    drop(commit_gate);
+    drop(commit);
+
+    single_ctx.retire_rings(end_serial);
+    ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+    ASYNC_OPEN_CBS.fetch_sub(1, AtomicOrdering::Release);
+
+    let n = BATCH_COMMITTED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    BATCH_JOBS_MERGED.fetch_add(jobs_merged, AtomicOrdering::Relaxed);
+    if n % 2000 == 0 {
+        tracing::info!(
+            committed = n,
+            jobs_merged = BATCH_JOBS_MERGED.load(AtomicOrdering::Relaxed),
+            "metal: async CB batch commits"
+        );
+    }
+}
+
 fn run_async_job(
     job: AsyncJob,
     single_ctx: &mut EncodeContext,
@@ -1518,15 +2097,21 @@ fn run_async_job(
         queue_id,
         queue_event,
         bundle,
-        chunk_job,
         end_serial,
+        has_passes: _,
+        target,
+    } = job;
+    let CbTarget::PreAllocated {
+        chunk_job,
         use_queue_fence,
         queue_fence,
         fence_seed,
         fence_override,
-        has_passes,
         side: side_job,
-    } = job;
+    } = target
+    else {
+        return;
+    };
     WORKER_REBUILD.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let mut compute_storage = bundle.build_compute_storage(&mut scratch);
@@ -1625,14 +2210,6 @@ fn run_async_job(
                     .unwrap_or_else(|e| e.into_inner());
                 *map.entry(queue_id).or_insert(fence_seed)
             };
-            // Empty signal-only CB: drain prior fence work before final_signals.
-            if !has_passes && started {
-                let cb = &*chunk_job.2.0;
-                if let Some(blit) = cb.blitCommandEncoder() {
-                    blit.waitForFence(&qf.0);
-                    blit.endEncoding();
-                }
-            }
             // Race-free vs a prior refuse-fill event fallback on this queue (FIFO worker).
             let (
                 chunk_idx,
@@ -1690,16 +2267,11 @@ fn run_async_job(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(queue_id, signal_seq);
                 }
-            } else if has_passes {
-                worker_fence_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(queue_id, (ended_started, ended_render_only));
             } else {
                 worker_fence_state()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(queue_id, (started, prior_render));
+                    .insert(queue_id, (ended_started, ended_render_only));
             }
         } else if let Some(side) = side_encode {
             let (a, b, c, d, e, f, g, h, i, pre) = chunk_job;
@@ -1888,10 +2460,13 @@ impl Metal {
         }
         let fence_seed = (queue.fence_started(), queue.last_enc_render());
 
-        // 3. Coordinator: allocate 1 CB, attach residency sets + HW-RT wait, encode guest, enqueue.
-        let cb = self
-            .new_command_buffer(queue)
-            .map_err(SubmitFailure::uncommitted)?;
+        let want_worker_batch = async_cb_batch_enabled()
+            && set_on_queue
+            && !fence_on_barrier
+            && !self.queue_fence_order
+            && self.side_min_dispatches == 0
+            && rt_bind.is_none();
+
         let mut initial_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.waits.len());
         for (f, v) in work.waits {
@@ -1902,111 +2477,6 @@ impl Metal {
         let pending_event = queue.pending_event_seq();
         let base_seq = queue.3.get();
 
-        if let Some((_, ring_idx, ref header_vas)) = rt_bind {
-            let mut patched_heaps: Vec<*const Heap> = Vec::new();
-            for pass in work.passes {
-                match pass {
-                    Pass::Compute(dispatches) => {
-                        for d in *dispatches {
-                            if d.pipeline.3
-                                && let Some(h) = d.heaps.resource
-                            {
-                                let key = h as *const Heap;
-                                if !patched_heaps.contains(&key) {
-                                    patched_heaps.push(key);
-                                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
-                                }
-                            }
-                        }
-                    }
-                    Pass::Render(rp) => {
-                        for d in &rp.draws {
-                            if d.pipeline.uses_hw_rt
-                                && let Some(h) = d.heaps.resource
-                            {
-                                let key = h as *const Heap;
-                                if !patched_heaps.contains(&key) {
-                                    patched_heaps.push(key);
-                                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for set in &sets {
-            cb.useResidencySet(set);
-        }
-        let side = if self.side_min_dispatches > 0 {
-            Some(AsyncSideJob {
-                sets: sets.iter().map(|s| SendObj(s.clone())).collect(),
-                pool_set: if self.pool_sets {
-                    self.pool_set.borrow().as_ref().map(|s| SendObj(s.clone()))
-                } else {
-                    None
-                },
-                min_dispatches: self.side_min_dispatches,
-                moves: std::sync::Arc::clone(&self.side_async_moves),
-            })
-        } else {
-            None
-        };
-        if rt_bind.is_some() {
-            self.encode_hw_rt_build_wait(&cb);
-        }
-
-        let base_serial = SERIAL.fetch_add(1, AtomicOrdering::AcqRel);
-        let end_serial = base_serial + 1;
-        let mut pre_fence: Option<SendObj<dyn MTLFence>> = None;
-        let mut waits_encoded = false;
-        if !guest.is_empty() {
-            for (ev, raw) in initial_waits.drain(..) {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
-            }
-            if use_queue_fence {
-                if pending_event > 0 {
-                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending_event);
-                    queue.mark_event_drained(pending_event);
-                }
-                let qf = queue_fence
-                    .as_ref()
-                    .map(|f| f.0.clone())
-                    .expect("use_queue_fence sets queue_fence");
-                let guest_order = Order::with_persistent_fence(
-                    &self.dev,
-                    qf,
-                    queue.fence_started(),
-                    false,
-                );
-                self.encode_guest(&cb, Some(&guest_order), guest)
-                    .map_err(SubmitFailure::uncommitted)?;
-                queue.set_fence_started(true);
-                queue.set_last_enc_render(false);
-                fence_override = Some((true, false));
-                waits_encoded = true;
-            } else {
-                if base_seq > 0 {
-                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
-                }
-                let leave_pre = leave_queue_fence.take().map(|f| f.0);
-                let guest_order = set_on_queue.then(|| {
-                    Order::new(&self.dev, false)
-                        .with_fence_pool(&queue.4)
-                        .with_pre_fence(leave_pre)
-                });
-                self.encode_guest(&cb, guest_order.as_ref(), guest)
-                    .map_err(SubmitFailure::uncommitted)?;
-                pre_fence = guest_order.and_then(Order::take_guest_fence).map(SendObj);
-                waits_encoded = true;
-            }
-        } else if let Some(f) = leave_queue_fence.take() {
-            pre_fence = Some(f);
-        }
-        if use_queue_fence && !had_guest && has_passes {
-            queue.set_fence_started(true);
-        }
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
         let mut signal_error: Option<String> = None;
@@ -2018,26 +2488,6 @@ impl Metal {
                 }
             }
         }
-        cb.enqueue();
-
-        // Fence-ordered: drain a prior shared-event once via `.9` (never rewind `.3`).
-        // signal_seq is only emitted on refuse-fill fallback; bump `.3` then via sync.
-        let (wait_seq, signal_seq) = if use_queue_fence {
-            let wait = if waits_encoded {
-                0
-            } else if pending_event > 0 {
-                queue.mark_event_drained(pending_event);
-                pending_event
-            } else {
-                0
-            };
-            (wait, queue.3.get().saturating_add(1))
-        } else {
-            let prev = queue.3.get();
-            let next = queue.next_event_seq();
-            let wait = if waits_encoded { 0 } else { prev };
-            (wait, next)
-        };
 
         // 4. Capture flat-slab owned passes + plans (or empty bundle for 0-pass fence signal CBs).
         let mut bundle = if has_passes {
@@ -2067,23 +2517,212 @@ impl Metal {
             batch_gates,
             concurrent,
             dedup: encode_dedup(),
-            rt_vrt1: rt_bind.map(|(h, idx, _)| (SendObj(h), idx)),
+            rt_vrt1: rt_bind.as_ref().map(|(h, idx, _)| (SendObj(h.clone()), *idx)),
         };
         let wrap = |v: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
             v.into_iter().map(|(e, val)| (SendObj(e), val)).collect::<Vec<_>>()
         };
-        let chunk_job: ChunkJobSpec = (
-            0,
-            base_serial,
-            SendObj(cb),
-            0..work.passes.len(),
-            wait_seq,
-            signal_seq,
-            wrap(initial_waits),
-            wrap(final_signals),
-            work.signals.len(),
-            pre_fence,
-        );
+
+        let target = if want_worker_batch {
+            let guest_kernels = if !guest.is_empty() {
+                Some(
+                    self.guest_kernels_owned()
+                        .map_err(SubmitFailure::uncommitted)?,
+                )
+            } else {
+                None
+            };
+            let base_serial = SERIAL.fetch_add(1, AtomicOrdering::AcqRel);
+            let end_serial = base_serial + 1;
+            let prev = queue.3.get();
+            let next = queue.next_event_seq();
+            let wait_seq = prev;
+            let signal_seq = next;
+            CbTarget::WorkerBatch(AsyncBatchPayload {
+                queue: SendObj(queue.0.clone()),
+                sets: sets.iter().map(|s| SendObj(s.clone())).collect(),
+                guest,
+                guest_kernels,
+                base_serial,
+                end_serial,
+                wait_seq,
+                signal_seq,
+                initial_waits: wrap(initial_waits),
+                final_signals: wrap(final_signals),
+                signal_count: work.signals.len(),
+                pass_count: work.passes.len(),
+            })
+        } else {
+            // PreAllocated: drain open batch CBs first so FIFO enqueue order on queue.0 is preserved.
+            if ASYNC_OPEN_CBS.load(AtomicOrdering::Acquire) > 0
+                || (async_cb_batch_enabled()
+                    && ASYNC_PENDING.load(AtomicOrdering::Acquire) > 0)
+            {
+                drain();
+            }
+
+            // 3. Coordinator: allocate 1 CB, attach residency sets + HW-RT wait, encode guest, enqueue.
+            let cb = self
+                .new_command_buffer(queue)
+                .map_err(SubmitFailure::uncommitted)?;
+
+            if let Some((_, ring_idx, ref header_vas)) = rt_bind {
+                let mut patched_heaps: Vec<*const Heap> = Vec::new();
+                for pass in work.passes {
+                    match pass {
+                        Pass::Compute(dispatches) => {
+                            for d in *dispatches {
+                                if d.pipeline.3
+                                    && let Some(h) = d.heaps.resource
+                                {
+                                    let key = h as *const Heap;
+                                    if !patched_heaps.contains(&key) {
+                                        patched_heaps.push(key);
+                                        self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                                    }
+                                }
+                            }
+                        }
+                        Pass::Render(rp) => {
+                            for d in &rp.draws {
+                                if d.pipeline.uses_hw_rt
+                                    && let Some(h) = d.heaps.resource
+                                {
+                                    let key = h as *const Heap;
+                                    if !patched_heaps.contains(&key) {
+                                        patched_heaps.push(key);
+                                        self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for set in &sets {
+                cb.useResidencySet(set);
+            }
+            let side = if self.side_min_dispatches > 0 {
+                Some(AsyncSideJob {
+                    sets: sets.iter().map(|s| SendObj(s.clone())).collect(),
+                    pool_set: if self.pool_sets {
+                        self.pool_set.borrow().as_ref().map(|s| SendObj(s.clone()))
+                    } else {
+                        None
+                    },
+                    min_dispatches: self.side_min_dispatches,
+                    moves: std::sync::Arc::clone(&self.side_async_moves),
+                })
+            } else {
+                None
+            };
+            if rt_bind.is_some() {
+                self.encode_hw_rt_build_wait(&cb);
+            }
+
+            let base_serial = SERIAL.fetch_add(1, AtomicOrdering::AcqRel);
+            let end_serial = base_serial + 1;
+            let mut pre_fence: Option<SendObj<dyn MTLFence>> = None;
+            let mut waits_encoded = false;
+            if !guest.is_empty() {
+                for (ev, raw) in initial_waits.drain(..) {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                }
+                if use_queue_fence {
+                    if pending_event > 0 {
+                        cb.encodeWaitForEvent_value(
+                            ProtocolObject::from_ref(&*queue.2),
+                            pending_event,
+                        );
+                        queue.mark_event_drained(pending_event);
+                    }
+                    let qf = queue_fence
+                        .as_ref()
+                        .map(|f| f.0.clone())
+                        .expect("use_queue_fence sets queue_fence");
+                    let guest_order = Order::with_persistent_fence(
+                        &self.dev,
+                        qf,
+                        queue.fence_started(),
+                        false,
+                    );
+                    self.encode_guest(&cb, Some(&guest_order), guest)
+                        .map_err(SubmitFailure::uncommitted)?;
+                    queue.set_fence_started(true);
+                    queue.set_last_enc_render(false);
+                    fence_override = Some((true, false));
+                    waits_encoded = true;
+                } else {
+                    if base_seq > 0 {
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                    }
+                    let leave_pre = leave_queue_fence.take().map(|f| f.0);
+                    let guest_order = set_on_queue.then(|| {
+                        Order::new(&self.dev, false)
+                            .with_fence_pool(&queue.4)
+                            .with_pre_fence(leave_pre)
+                    });
+                    self.encode_guest(&cb, guest_order.as_ref(), guest)
+                        .map_err(SubmitFailure::uncommitted)?;
+                    pre_fence = guest_order.and_then(Order::take_guest_fence).map(SendObj);
+                    waits_encoded = true;
+                }
+            } else if let Some(f) = leave_queue_fence.take() {
+                pre_fence = Some(f);
+            }
+            if use_queue_fence && !had_guest && has_passes {
+                queue.set_fence_started(true);
+            }
+            cb.enqueue();
+
+            // Fence-ordered: drain a prior shared-event once via `.9` (never rewind `.3`).
+            // signal_seq is only emitted on refuse-fill fallback; bump `.3` then via sync.
+            let (wait_seq, signal_seq) = if use_queue_fence {
+                let wait = if waits_encoded {
+                    0
+                } else if pending_event > 0 {
+                    queue.mark_event_drained(pending_event);
+                    pending_event
+                } else {
+                    0
+                };
+                (wait, queue.3.get().saturating_add(1))
+            } else {
+                let prev = queue.3.get();
+                let next = queue.next_event_seq();
+                let wait = if waits_encoded { 0 } else { prev };
+                (wait, next)
+            };
+
+            let chunk_job: ChunkJobSpec = (
+                0,
+                base_serial,
+                SendObj(cb),
+                0..work.passes.len(),
+                wait_seq,
+                signal_seq,
+                wrap(initial_waits),
+                wrap(final_signals),
+                work.signals.len(),
+                pre_fence,
+            );
+            // end_serial for PreAllocated is base_serial + 1 (same as WorkerBatch).
+            let _ = end_serial;
+            CbTarget::PreAllocated {
+                chunk_job,
+                use_queue_fence,
+                queue_fence,
+                fence_seed,
+                fence_override,
+                side,
+            }
+        };
+
+        let end_serial = match &target {
+            CbTarget::WorkerBatch(b) => b.end_serial,
+            CbTarget::PreAllocated { chunk_job, .. } => chunk_job.1 + 1,
+        };
 
         {
             let (lock, _) = idle_sync();
@@ -2092,20 +2731,15 @@ impl Metal {
             ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
         }
         let tx = worker_tx();
-        let send_res = tx.send(AsyncJob {
+        let send_res = tx.send(WorkerMsg::Job(AsyncJob {
             shared: owned_shared,
             queue_id,
             queue_event: SendObj(queue.2.clone()),
             bundle,
-            chunk_job,
             end_serial,
-            use_queue_fence,
-            queue_fence,
-            fence_seed,
-            fence_override,
             has_passes,
-            side,
-        });
+            target,
+        }));
         if send_res.is_err() {
             let (lock, cv) = idle_sync();
             let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2387,6 +3021,105 @@ mod tests {
             let expect = 3 * (2 * a + 1);
             assert_eq!(get(2, j), expect, "c[{j}]");
             assert_eq!(get(1, j), expect, "b[{j}]");
+        }
+    }
+
+    /// Empty signal-only CB between two QFO work CBs must relay the fence (wait+update), not drop writes.
+    #[test]
+    fn async_encode_queue_fence_order_empty_signal_preserves_order() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 4096;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        if !q.is_ordered() {
+            return;
+        }
+        let mid = m.create_fence(0).unwrap();
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 3, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        // CB1: b = 2a + 1
+        let d1 = [step(0, 1, 2, 1)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d1)], signals: &[] },
+        )
+        .unwrap();
+        // CB2: empty signal-only — must wait+update qf, not consume it.
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[], signals: &[(&mid, 1)] },
+        )
+        .unwrap();
+        // CB3: c = 3b (must observe CB1 writes through the relayed fence)
+        let d3 = [step(1, 2, 3, 0)];
+        m.submit_passes(
+            &q,
+            &PassSubmission { waits: &[], passes: &[Pass::Compute(&d3)], signals: &[(&done, 1)] },
+        )
+        .unwrap();
+        assert!(m.wait(&mid, 1, 5000), "empty signal CB must raise mid fence");
+        assert!(m.wait(&done, 1, 5000), "work after empty signal must complete");
+        drain();
+        sync_queue_fence_state(&q);
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
+
+        assert_eq!(
+            q.order_state().1,
+            0,
+            "fence-ordered empty signal CB must not raise the queue shared event"
+        );
+        assert!(q.fence_started(), "empty signal relay must leave the persistent fence started");
+        for j in 0..N {
+            let a = j as u32;
+            let expect = 3 * (2 * a + 1);
+            assert_eq!(get(1, j), 2 * a + 1, "b[{j}] from CB1 must not be dropped");
+            assert_eq!(get(2, j), expect, "c[{j}] must see CB1 through empty signal CB");
         }
     }
 

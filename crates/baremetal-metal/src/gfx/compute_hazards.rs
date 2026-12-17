@@ -24,6 +24,8 @@ thread_local! {
     static FORCE_TRUST_NO_TEX_WRITES: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override for `BAREMETAL_COMPUTE_DEFER_SYNTH_TEX` (OnceLock is process-latched).
     static TEST_DEFER_SYNTH_TEX: Cell<Option<u8>> = const { Cell::new(None) };
+    /// Test-only override for `BAREMETAL_COMPUTE_SAME_PIPE_WAVE` (OnceLock is process-latched).
+    static TEST_SAME_PIPE_WAVE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -90,6 +92,72 @@ fn defer_synth_tex_mode() -> u8 {
     *MODE.get_or_init(|| {
         parse_defer_synth_tex(std::env::var("BAREMETAL_COMPUTE_DEFER_SYNTH_TEX").ok().as_deref())
     })
+}
+
+/// `BAREMETAL_COMPUTE_SAME_PIPE_WAVE=1` (default off): elide synth barriers when only same-pipe priors in the wave conflict.
+#[inline]
+fn same_pipe_wave_enabled() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = TEST_SAME_PIPE_WAVE.with(|c| c.get()) {
+            return v;
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPE_WAVE").as_deref() == Ok("1"))
+}
+
+/// `BAREMETAL_TRACE_SYNTH_PAIRS=1` (default off): count/log synthetic barrier pair classifications.
+#[inline]
+fn trace_synth_pairs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_SYNTH_PAIRS").as_deref() == Ok("1"))
+}
+
+struct SynthPairCounters {
+    total: std::sync::atomic::AtomicU64,
+    unknown_barriers: std::sync::atomic::AtomicU64,
+    same_pipe_last_saved: std::sync::atomic::AtomicU64,
+    cross_pipe_barriers: std::sync::atomic::AtomicU64,
+}
+
+static SYNTH_PAIRS: SynthPairCounters = SynthPairCounters {
+    total: std::sync::atomic::AtomicU64::new(0),
+    unknown_barriers: std::sync::atomic::AtomicU64::new(0),
+    same_pipe_last_saved: std::sync::atomic::AtomicU64::new(0),
+    cross_pipe_barriers: std::sync::atomic::AtomicU64::new(0),
+};
+
+static SYNTH_SAME_PIPE_WAVE_SAVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn record_synth_pair_and_maybe_log(kind: u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match kind {
+        0 => {
+            SYNTH_PAIRS.unknown_barriers.fetch_add(1, Relaxed);
+        }
+        1 => {
+            SYNTH_PAIRS.same_pipe_last_saved.fetch_add(1, Relaxed);
+        }
+        2 => {
+            SYNTH_SAME_PIPE_WAVE_SAVED.fetch_add(1, Relaxed);
+        }
+        _ => {
+            SYNTH_PAIRS.cross_pipe_barriers.fetch_add(1, Relaxed);
+        }
+    }
+    let n = SYNTH_PAIRS.total.fetch_add(1, Relaxed) + 1;
+    if n % 5000 == 0 {
+        tracing::info!(
+            unknown = SYNTH_PAIRS.unknown_barriers.load(Relaxed),
+            same_pipe_last_saved = SYNTH_PAIRS.same_pipe_last_saved.load(Relaxed),
+            same_pipe_wave_saved = SYNTH_SAME_PIPE_WAVE_SAVED.load(Relaxed),
+            cross_pipe_conflict = SYNTH_PAIRS.cross_pipe_barriers.load(Relaxed),
+            total = n,
+            "compute synth pairs"
+        );
+    }
 }
 
 #[inline]
@@ -1212,6 +1280,9 @@ fn plan_with_mode_scratch<'d, 'r>(
     static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let same_pipe_free = *SAME_PIPE_FREE
         .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
+    let same_pipe_wave = same_pipe_free && same_pipe_wave_enabled();
+    let trace_pairs = trace_synth_pairs_enabled();
+    let mut wave_by_pipe: Vec<(usize, IntervalSet)> = Vec::new();
     for d in dispatches {
         carry = carry.max(d.barrier_before);
         if d.indirect.is_none() && d.groups.contains(&0) {
@@ -1236,7 +1307,11 @@ fn plan_with_mode_scratch<'d, 'r>(
             unknown = !resolved;
             if unknown {
                 barrier = true;
+                if trace_pairs {
+                    record_synth_pair_and_maybe_log(0);
+                }
             }
+            let d_pipe = &*d.pipeline.0 as *const _ as usize;
             // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
             let same_pipe = same_pipe_free
                 && active
@@ -1245,34 +1320,69 @@ fn plan_with_mode_scratch<'d, 'r>(
             // Cross-pipeline overlapping UAV writes (`p1 != p2`, e.g., histogram clear -> atomic-add
             // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
             // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
-            if !barrier && !same_pipe && wave.conflicts_with(next) {
-                barrier = true;
-                synthetic_conflict = true;
-                if trace || mode != DependencyMode::Off {
-                    let mut flags = 0;
-                    if trace {
-                        for a in wave_raw.iter() {
-                            for b in next_raw.iter() {
-                                flags |= a.classify(*b);
-                            }
+            // `same_pipe_wave`: elide when every conflicting prior in the wave shares `d_pipe`.
+            if !barrier && wave.conflicts_with(next) {
+                if same_pipe {
+                    if trace_pairs {
+                        record_synth_pair_and_maybe_log(1);
+                    }
+                } else {
+                    let cross_conflict = !same_pipe_wave
+                        || wave_by_pipe
+                            .iter()
+                            .any(|(p, set)| *p != d_pipe && set.conflicts_with(next));
+                    if !cross_conflict {
+                        if trace_pairs {
+                            record_synth_pair_and_maybe_log(2);
                         }
-                        if active
-                            .last()
-                            .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0))
-                        {
-                            flags |= SAME_PIPELINE;
+                    } else {
+                        barrier = true;
+                        synthetic_conflict = true;
+                        if trace_pairs {
+                            record_synth_pair_and_maybe_log(3);
+                        }
+                        if trace || mode != DependencyMode::Off {
+                            let mut flags = 0;
+                            if trace {
+                                for a in wave_raw.iter() {
+                                    for b in next_raw.iter() {
+                                        flags |= a.classify(*b);
+                                    }
+                                }
+                                if active
+                                    .last()
+                                    .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0))
+                                {
+                                    flags |= SAME_PIPELINE;
+                                }
+                            }
+                            synthetic.push((active.len(), flags));
                         }
                     }
-                    synthetic.push((active.len(), flags));
                 }
             }
             if barrier {
                 wave.clear();
+                if same_pipe_wave {
+                    for (_, set) in &mut wave_by_pipe {
+                        set.clear();
+                    }
+                    wave_by_pipe.clear();
+                }
                 if trace {
                     wave_raw.clear();
                 }
             }
             wave.extend_from_set(next, merge_scratch);
+            if same_pipe_wave {
+                if let Some((_, set)) = wave_by_pipe.iter_mut().find(|(p, _)| *p == d_pipe) {
+                    set.extend_from_set(next, merge_scratch);
+                } else {
+                    let mut set = IntervalSet::default();
+                    set.extend_from_set(next, merge_scratch);
+                    wave_by_pipe.push((d_pipe, set));
+                }
+            }
             if trace {
                 wave_raw.extend_from_slice(next_raw);
             }
@@ -3406,6 +3516,121 @@ mod tests {
         let (planned_tb, _) = plan_with_mode(&metal, &tb, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
         assert_eq!(planned_tb.active[1].1, BarrierBefore::TitleBuffers);
         assert!(planned_tb.buffer_only_synthetic[1], "TitleBuffers narrows to MTLBarrierScope::Buffers when no texture writes/typed buffers");
+    }
+
+    #[test]
+    fn same_pipe_wave_elides_interleaved_same_pipe_and_keeps_cross_pipe() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `base` backs `pool` for 4096 bytes.
+        let off_b2 = unsafe { base.add(256) };
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        metal.write_buffer(&heap, 5, &pool, off_b2, 64);
+        let resolve = pool_resolver(&[&pool]);
+
+        let r_b1 = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let r_b2 = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: true,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        // [A(writes B1), B(writes B2 disjoint), A(writes B1)]: A2 conflicts only with A1.
+        let interleaved = [mk(&p1, &r_b1), mk(&p2, &r_b2), mk(&p1, &r_b1)];
+
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Some(false)));
+        let (planned_off, _) = plan_with_mode(
+            &metal,
+            &interleaved,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Option::None));
+        assert!(
+            planned_off.active[2].1.is_set(),
+            "same_pipe_wave=0 must keep synthetic barrier before interleaved A2"
+        );
+
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Some(true)));
+        let (planned_on, _) = plan_with_mode(
+            &metal,
+            &interleaved,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Option::None));
+        assert!(
+            !planned_on.active[2].1.is_set(),
+            "same_pipe_wave=1 must elide synthetic barrier when only same-pipe priors conflict"
+        );
+
+        // [A(writes B1), B(writes B1)]: cross-pipeline conflict stays fail-closed.
+        let cross = [mk(&p1, &r_b1), mk(&p2, &r_b1)];
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Some(true)));
+        let (planned_cross, _) = plan_with_mode(
+            &metal,
+            &cross,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Option::None));
+        assert!(
+            planned_cross.active[1].1.is_set(),
+            "same_pipe_wave must keep cross-pipeline synthetic barrier"
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 
 const CELLS: usize = 64 * 36;
-const POINTS: usize = 160 * 90;
+const POINTS: usize = 80 * 45;
 /// Cap on the constant fallback ambient intensity when sky tracking is requested (`sky_gain > 0`)
 /// but no sky texture has been captured yet, preventing a flat `0.6` exposure blowout.
 const SKY_ABSENT_MAX_LEVEL: f32 = 0.25;
@@ -54,7 +54,7 @@ fn compile_ambient_library(
     ));
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
-    options.setFastMathEnabled(false);
+    options.setFastMathEnabled(true);
     dev.newLibraryWithSource_options_error(&source, Some(&options))
         .map_err(|e| e.localizedDescription().to_string())
 }
@@ -275,10 +275,13 @@ impl PreparedAmbient {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         order: Option<&Order<'_>>,
+        timed: Option<&MTLComputePassDescriptor>,
     ) -> Result<(), String> {
-        let encoder = cb
-            .computeCommandEncoder()
-            .ok_or("no ambient compute encoder")?;
+        let encoder = match timed {
+            Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+            None => cb.computeCommandEncoder(),
+        }
+        .ok_or("no ambient compute encoder")?;
         encoder.setLabel(Some(&NSString::from_str(self.label)));
         if let Some(order) = order {
             order.wait_compute(&encoder);
@@ -357,7 +360,7 @@ impl Metal {
             }
             AmbientStage::Raise if depth.is_some() && pass.gather => &[
                 ("place_cells", [64, 36, 1], [8, 4, 1]),
-                ("gather_light", [160, 96, 1], [8, 8, 1]),
+                ("gather_light", [80, 48, 1], [8, 8, 1]),
                 ("raise_light", grid, [8, 8, 1]),
             ],
             AmbientStage::Raise => &[("raise_light", grid, [8, 8, 1])],
@@ -474,7 +477,13 @@ impl Metal {
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {
         if let Some(prepared) = self.prepare_ambient(pass)? {
-            prepared.encode(cb, order)?;
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                s.compute(
+                    crate::pass_timing::key("ambient", prepared.label, prepared.steps.len(), &[]),
+                    MTLDispatchType::Serial,
+                )
+            });
+            prepared.encode(cb, order, timed.as_deref())?;
         }
         Ok(())
     }

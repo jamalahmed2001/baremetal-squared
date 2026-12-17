@@ -489,8 +489,10 @@ impl Queue {
                         }
                         if let Some(blit) = cb.blitCommandEncoder() {
                             blit.waitForFence(&qf);
+                            blit.updateFence(&qf);
                             blit.endEncoding();
                         }
+                        self.clear_last_enc_render();
                         cb.commit();
                         cb.waitUntilCompleted();
                     }
@@ -536,8 +538,10 @@ impl Queue {
                     }
                     if let Some(blit) = cb.blitCommandEncoder() {
                         blit.waitForFence(&qf);
+                        blit.updateFence(&qf);
                         blit.endEncoding();
                     }
+                    self.clear_last_enc_render();
                     cb.encodeSignalEvent_value(ev, val);
                     cb.commit();
                     return true;

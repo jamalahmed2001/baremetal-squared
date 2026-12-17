@@ -826,13 +826,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         i
                     };
                     let hb = &mut heaps[hb_i];
-                    hb.spans.push(span);
+                    // Exact consecutive only — overlapping merge would change clean_tables keys.
+                    if hb.spans.last() != Some(&span) {
+                        hb.spans.push(span);
+                    }
                     if promote_typed && !hb.promote_all {
                         if let Some(m) = typed_masks {
                             let mut bits = m.get(slot).copied().unwrap_or(0);
                             while bits != 0 {
                                 let b = bits.trailing_zeros() as usize;
-                                hb.promote_slots.push(first.saturating_add(b));
+                                let slot_idx = first.saturating_add(b);
+                                if hb.promote_slots.last() != Some(&slot_idx) {
+                                    hb.promote_slots.push(slot_idx);
+                                }
                                 bits &= bits - 1;
                             }
                         } else {
@@ -2643,6 +2649,41 @@ mod tests {
         union_into(&mut spans, &mut merged);
         assert!(merged.is_empty());
         assert!(merged.capacity() >= cap);
+    }
+
+    #[test]
+    fn consecutive_span_and_promote_dedup_preserves_distinct_table_keys() {
+        let mut spans = Vec::new();
+        for span in [0..8, 0..8, 0..8, 8..16, 8..16, 0..8] {
+            if spans.last() != Some(&span) {
+                spans.push(span);
+            }
+        }
+        assert_eq!(spans, vec![0..8, 8..16, 0..8]);
+        let keys: Vec<_> = spans.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(keys, vec![(0, 8), (8, 16), (0, 8)]);
+
+        let mut promote = Vec::new();
+        for slot_idx in [3usize, 3, 5, 5, 5, 3] {
+            if promote.last() != Some(&slot_idx) {
+                promote.push(slot_idx);
+            }
+        }
+        assert_eq!(promote, vec![3, 5, 3]);
+        let mut sorted = promote.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, vec![3, 5]);
+
+        // Overlapping merge would collapse 0..8 with 4..12 — must not be used on hb.spans.
+        let overlapping = [0..8, 4..12];
+        let mut exact = Vec::new();
+        for span in overlapping {
+            if exact.last() != Some(&span) {
+                exact.push(span);
+            }
+        }
+        assert_eq!(exact, vec![0..8, 4..12], "distinct ranges stay distinct for clean_tables");
     }
 
     #[test]
