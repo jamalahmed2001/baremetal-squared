@@ -850,7 +850,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache.remove(&record);
             return Err(Miss::Stale);
         }
-        self.observe_cached_record(c, record);
+        // Hold mut borrow → skip observe_cached_record's always-failing try_borrow.
+        c.observed_frame.set({
+            #[cfg(target_os = "macos")]
+            {
+                crate::frame::current()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                c.observed_frame.get().wrapping_add(1)
+            }
+        });
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            self.observe_cache_record(record);
+        }
         let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
@@ -1347,6 +1361,25 @@ mod mirror_cache_map_tests {
         index_consistent(&cache, &idx);
         assert_eq!(idx.mem_dep.len(), cache.len());
         assert_eq!(idx.spanned.len(), cache.len());
+    }
+
+    #[test]
+    fn purge_mem_dep_respects_generation_and_floor() {
+        let mut cache = MirrorCacheMap::<u32>::default();
+        let mut idx = MirrorCacheIndex::default();
+        let r_old = MirrorCacheMap::<u32>::make_record(1, 1);
+        let r_new = MirrorCacheMap::<u32>::make_record(2, 1);
+        let e_old = entry_with_span(r_old, 0x1000, 0x100, 5);
+        let e_new = entry_with_span(r_new, 0x2000, 0x100, 10);
+        idx.record_entry(r_old, &e_old, false);
+        cache.insert(r_old, e_old);
+        idx.record_entry(r_new, &e_new, false);
+        cache.insert(r_new, e_new);
+        purge_mem_dep(&mut cache, &mut idx.mem_dep, 10, 10, |_| {});
+        assert!(cache.get(&r_old).is_none(), "pre-generation entries must purge");
+        assert!(cache.get(&r_new).is_some(), "current-generation entry must remain");
+        assert_eq!(idx.mem_dep.len(), 1);
+        assert_eq!(idx.mem_dep[0].record, r_new);
     }
 
     #[test]
