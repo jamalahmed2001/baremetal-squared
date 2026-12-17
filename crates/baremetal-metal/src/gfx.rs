@@ -1779,6 +1779,8 @@ pub struct RenderPipeline {
     cull: Option<MTLCullMode>,
     raster: Raster,
     conservative: bool,
+    /// Opt-in 1-pass conservative triangle dilation companion PSO (`BAREMETAL_CONSERVATIVE_RASTER=dilate`).
+    pub(crate) conservative_dilate: Option<crate::conservative_dilate::ConservativeDilate>,
     /// The pipeline's target has a stencil plane (the pass attaches it too).
     stencil: bool,
     /// Made for no colour and no depth target ([`targetless_samples`]): its draws run in a pass
@@ -1803,6 +1805,7 @@ impl RenderPipeline {
             cull: self.cull,
             raster: self.raster,
             conservative: self.conservative,
+            conservative_dilate: self.conservative_dilate.clone(),
             stencil: self.stencil,
             targetless: self.targetless,
             mesh: self.mesh.clone(),
@@ -4706,8 +4709,8 @@ impl GraphicsBackend for Metal {
     type RenderPipeline = RenderPipeline;
 
     fn create_render_pipeline(&self, d: &RenderPipelineDesc<'_>) -> Result<RenderPipeline, String> {
-        let (pso, mesh) = self.compiler()?.render(d)?;
-        self.finish_render(d, pso, mesh)
+        let compiled = self.compiler()?.render(d)?;
+        self.finish_render(d, compiled)
     }
 
     /// As `create_compute_pipeline_within`: converted and compiled on a `pipeline-compile`
@@ -4718,11 +4721,12 @@ impl GraphicsBackend for Metal {
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
         let key = render_key(d);
+        let want_dilate = conservative_dilate_enabled();
         let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some() || crate::metal::render_offlock(), || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
-            Ok(move || compiler.render(&owned.desc()))
+            Ok(move || compiler.render_with_dilate(&owned.desc(), want_dilate))
         })?;
-        made.map(|made| made.and_then(|(pso, mesh)| self.finish_render(d, pso, mesh))).transpose()
+        made.map(|made| made.and_then(|compiled| self.finish_render(d, compiled))).transpose()
     }
 
     fn render_pipeline_targetless(&self, p: &RenderPipeline) -> bool {
@@ -5384,6 +5388,7 @@ impl RenderPipeline {
             cull: Some(MTLCullMode::None),
             raster: Raster::default(),
             conservative: false,
+            conservative_dilate: None,
             stencil: false,
             targetless: false,
             mesh: None,
@@ -5694,8 +5699,9 @@ impl Metal {
         owed
     }
 
-    /// The pipeline of a compiled state `pso`: what the passes set beside it.
-    fn finish_render(&self, d: &RenderPipelineDesc<'_>, pso: RenderState, mesh: Option<MeshDispatch>) -> Result<RenderPipeline, String> {
+    /// The pipeline of a compiled state `compiled`: what the passes set beside it.
+    fn finish_render(&self, d: &RenderPipelineDesc<'_>, compiled: CompiledRender) -> Result<RenderPipeline, String> {
+        let CompiledRender { pso, mesh, conservative_dilate } = compiled;
         let has_stencil = d.depth == Some(Format::D32FloatS8);
         let depth = if d.depth_test.is_some() || (d.stencil.is_some() && has_stencil) {
             let dd = MTLDepthStencilDescriptor::new();
@@ -5732,6 +5738,7 @@ impl Metal {
             cull,
             raster: d.raster,
             conservative: d.raster.conservative,
+            conservative_dilate,
             stencil: has_stencil,
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
             targetless: d.mesh.is_none() && d.color.is_empty() && d.depth.is_none(),
@@ -5753,6 +5760,13 @@ impl Metal {
 }
 
 pub(crate) type RenderState = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+
+/// Compiled output of [`crate::metal::Compiler::render`] (sent back from compile threads).
+pub(crate) struct CompiledRender {
+    pub(crate) pso: RenderState,
+    pub(crate) mesh: Option<MeshDispatch>,
+    pub(crate) conservative_dilate: Option<crate::conservative_dilate::ConservativeDilate>,
+}
 
 /// The mesh and object stages retained until their compile thread finishes.
 struct OwnedMesh {
@@ -5918,9 +5932,17 @@ impl crate::metal::Compiler {
     }
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
-    pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
+    pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<CompiledRender, String> {
+        self.render_with_dilate(d, conservative_dilate_enabled())
+    }
+
+    pub(crate) fn render_with_dilate(
+        &self,
+        d: &RenderPipelineDesc<'_>,
+        want_dilate: bool,
+    ) -> Result<CompiledRender, String> {
         let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
-        let (pso, mesh) = match stages {
+        let (pso, mesh, conservative_dilate) = match stages {
             RenderStages::Mesh(ms) => {
                 let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
                 // The further passes of a split mesh program: the same pipeline of another
@@ -5934,14 +5956,38 @@ impl crate::metal::Compiler {
                     }
                     dispatch.more.push(state);
                 }
-                (pso, Some(dispatch))
+                (pso, Some(dispatch), None)
             }
             RenderStages::Vertex(vf) => {
                 let ff = d.ps.map(|ps| self.stage_function(ps, d.ps_layout, d.needs_dual_source()).map(|f| f.1)).transpose()?;
-                (self.vertex_pipeline(d, &vf, ff.as_deref())?, None)
+                let pso = self.vertex_pipeline(d, &vf, ff.as_deref())?;
+                let targetless = d.color.is_empty() && d.depth.is_none();
+                let want = want_dilate
+                    && (d.raster.conservative || (targetless && conservative_targetless()));
+                let dilate = if want {
+                    crate::conservative_dilate::try_compile_conservative_dilate(
+                        &self.dev,
+                        &self.msc,
+                        d,
+                        ff.as_deref(),
+                        targetless_samples(&self.dev),
+                        |pd| {
+                            color_attachments(&pd.colorAttachments(), d);
+                            if let Some(f) = d.depth {
+                                pd.setDepthAttachmentPixelFormat(pixel_format(f));
+                                if f == Format::D32FloatS8 {
+                                    pd.setStencilAttachmentPixelFormat(pixel_format(f));
+                                }
+                            }
+                        },
+                    )
+                } else {
+                    None
+                };
+                (pso, None, dilate)
             }
         };
-        Ok((pso, mesh))
+        Ok(CompiledRender { pso, mesh, conservative_dilate })
     }
 
     /// The render pipeline state of a vertex and fragment function, with the stage-in layout.
@@ -8344,7 +8390,13 @@ impl Metal {
         let active_draw = |d: &Draw<'_, Metal>| {
             let first_bit = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => STAGE_BIT_MESH,
-                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => STAGE_BIT_VERTEX,
+                (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect) => {
+                    if d.pipeline.conservative_dilate.is_some() {
+                        STAGE_BIT_VERTEX | STAGE_BIT_MESH
+                    } else {
+                        STAGE_BIT_VERTEX
+                    }
+                }
                 _ => return None,
             };
             if d.pipeline.targetless != targetless || (d.indirect.is_none() && empty_draw(&d.call)) {
@@ -8588,6 +8640,7 @@ fn bind_root_render_into(
     d: &Draw<'_, Metal>,
     sent: &mut SentRender,
     metal: Option<&Metal>,
+    dilate: bool,
 ) {
     let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
     let mesh = pipeline.mesh.as_ref();
@@ -8599,11 +8652,18 @@ fn bind_root_render_into(
         pipeline.object_static.as_ref(),
     );
     StaticSamplers::with_args(vs, &root.0, |root| {
-        if !root.is_empty() && sent.held.args_changed(usize::from(mesh.is_some()), root) {
+        let arg_slot = if dilate {
+            2
+        } else {
+            usize::from(mesh.is_some())
+        };
+        if !root.is_empty() && sent.held.args_changed(arg_slot, root) {
             let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
             // SAFETY: setBytes copies the bytes before returning.
             unsafe {
-                if mesh.is_some() {
+                if dilate {
+                    e.setObjectBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
+                } else if mesh.is_some() {
                     e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
                 } else {
                     e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
@@ -8611,7 +8671,7 @@ fn bind_root_render_into(
             }
         }
     });
-    if mesh.is_some_and(|m| m.object) {
+    if !dilate && mesh.is_some_and(|m| m.object) {
         StaticSamplers::with_args(os, &object.0, |object| {
             if !object.is_empty() && sent.held.args_changed(2, object) {
                 // SAFETY: setBytes copies the bytes before returning.
@@ -8633,7 +8693,16 @@ fn bind_root_render_into(
         }
     });
     for (t, stage) in [
-        (vs, if mesh.is_some() { MTLRenderStages::Mesh } else { MTLRenderStages::Vertex }),
+        (
+            vs,
+            if dilate {
+                MTLRenderStages::Object
+            } else if mesh.is_some() {
+                MTLRenderStages::Mesh
+            } else {
+                MTLRenderStages::Vertex
+            },
+        ),
         (os, MTLRenderStages::Object),
         (ps, MTLRenderStages::Fragment),
     ] {
@@ -8643,8 +8712,12 @@ fn bind_root_render_into(
             e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
         }
     }
-    // The stages a heap went to: vertex, mesh, or mesh and object.
-    let stages = mesh.map_or(0, |m| 1 + u8::from(m.object));
+    // The stages a heap went to: vertex (0), mesh (1), mesh+object (2), or dilate object (3).
+    let stages = if dilate {
+        3
+    } else {
+        mesh.map_or(0, |m| 1 + u8::from(m.object))
+    };
     for ((h, slot), bound) in [
         (heaps.resource, HEAP_SLOT[0]),
         (heaps.sampler, HEAP_SLOT[1]),
@@ -8657,7 +8730,9 @@ fn bind_root_render_into(
         {
             // SAFETY: a live buffer at an in-range slot.
             unsafe {
-                if let Some(m) = mesh {
+                if dilate {
+                    e.setObjectBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                } else if let Some(m) = mesh {
                     e.setMeshBuffer_offset_atIndex(Some(h.buf()), 0, slot);
                     if m.object {
                         e.setObjectBuffer_offset_atIndex(Some(h.buf()), 0, slot);
@@ -8673,7 +8748,7 @@ fn bind_root_render_into(
         && let Some(offset) = pipeline.tlas_root_offset
         && let Some(metal) = metal
     {
-        let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
+        let stages = (if dilate { MTLRenderStages::Object } else { producer_stages(mesh) }) | MTLRenderStages::Fragment;
         let patch_min = offset as usize + 4;
         if metal.residency_sets
             && let Some((headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind_headers_only()
@@ -8844,23 +8919,84 @@ mod use_render_resources_batched_tests {
     }
 }
 
-/// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; `diag` = 2 diagonal corners (-0.5,-0.5) & (+0.5,+0.5);
-/// 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre.
-fn conservative_offsets() -> &'static [(f32, f32)] {
-    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
-    OFFSETS.get_or_init(|| {
+/// Parsed `BAREMETAL_CONSERVATIVE_RASTER` setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConservativeMode {
+    Off,
+    /// `BAREMETAL_CONSERVATIVE_RASTER=diag`: 2 diagonal corners.
+    Diag,
+    /// `BAREMETAL_CONSERVATIVE_RASTER=2|3|4+`: multi-draw viewport-shift grid.
+    Grid(u32),
+    /// `BAREMETAL_CONSERVATIVE_RASTER=dilate`: 1-pass mesh triangle dilation, failing closed
+    /// to 4-corner (`Grid(2)`) `conservative_repeat` for any unsupported pipeline or draw shape.
+    Dilate,
+}
+
+fn parse_conservative_mode(raw: &str) -> ConservativeMode {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("dilate") {
+        return ConservativeMode::Dilate;
+    }
+    if s.eq_ignore_ascii_case("diag") {
+        return ConservativeMode::Diag;
+    }
+    match s.parse::<u32>().ok() {
+        Some(2) => ConservativeMode::Grid(2),
+        Some(3) => ConservativeMode::Grid(3),
+        Some(4..) => ConservativeMode::Grid(5),
+        _ => ConservativeMode::Off,
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static CONSERVATIVE_MODE_OVERRIDE: Cell<Option<ConservativeMode>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_conservative_mode_for_test(mode: Option<ConservativeMode>) {
+    CONSERVATIVE_MODE_OVERRIDE.with(|m| m.set(mode));
+}
+
+fn conservative_mode() -> ConservativeMode {
+    #[cfg(test)]
+    if let Some(m) = CONSERVATIVE_MODE_OVERRIDE.with(Cell::get) {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<ConservativeMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
         let raw = std::env::var("BAREMETAL_CONSERVATIVE_RASTER").unwrap_or_default();
-        if raw.trim().eq_ignore_ascii_case("diag") {
-            return vec![(-0.5, -0.5), (0.5, 0.5)];
+        let mode = parse_conservative_mode(&raw);
+        if mode == ConservativeMode::Dilate {
+            tracing::info!(
+                "BAREMETAL_CONSERVATIVE_RASTER=dilate: 1-pass conservative triangle dilation active (4-corner fallback)"
+            );
         }
-        let n = match raw.trim().parse::<u32>().ok() {
-            Some(2) => 2,
-            Some(3) => 3,
-            Some(4..) => 5,
-            _ => 1,
-        };
-        conservative_grid(n)
+        mode
     })
+}
+
+pub(crate) fn conservative_dilate_enabled() -> bool {
+    conservative_mode() == ConservativeMode::Dilate
+}
+
+/// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; `diag` = 2 diagonal corners (-0.5,-0.5) & (+0.5,+0.5);
+/// 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre; `dilate` = 1-pass dilation with
+/// 4-corner fallback for unsupported pipelines/draws.
+fn conservative_offsets() -> &'static [(f32, f32)] {
+    static DIAG: [(f32, f32); 2] = [(-0.5, -0.5), (0.5, 0.5)];
+    static GRID2: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    static GRID3: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    static GRID5: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    match conservative_mode() {
+        ConservativeMode::Off => &[],
+        ConservativeMode::Diag => &DIAG,
+        ConservativeMode::Grid(2) | ConservativeMode::Dilate => {
+            GRID2.get_or_init(|| conservative_grid(2))
+        }
+        ConservativeMode::Grid(3) => GRID3.get_or_init(|| conservative_grid(3)),
+        ConservativeMode::Grid(_) => GRID5.get_or_init(|| conservative_grid(5)),
+    }
 }
 
 /// `n`×`n` samples over [-0.5, 0.5], excluding the origin (the primary draw).
@@ -9003,8 +9139,105 @@ pub(crate) fn encode_render_draws_slice(
         let Some(cull) = d.pipeline.cull else {
             continue;
         };
-        if set_if_changed(&mut sent.pso, Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize) {
-            e.setRenderPipelineState(&d.pipeline.pso);
+        let (tw, th) = rt_size;
+        let viewport = match d.state.viewport {
+            Some(v) if v.width <= 0.0 || v.height <= 0.0 => continue,
+            Some(v) => MTLViewport {
+                originX: v.x as f64,
+                originY: v.y as f64,
+                width: v.width as f64,
+                height: v.height as f64,
+                znear: v.min_depth as f64,
+                zfar: v.max_depth as f64,
+            },
+            None => MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: tw as f64,
+                height: th as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            },
+        };
+        let scissor = match d.state.scissor {
+            Some([l, t, r, b]) => {
+                let [l, t, r, b] = clamped_scissor([l, t, r, b], (tw, th));
+                MTLScissorRect {
+                    x: l,
+                    y: t,
+                    width: r.saturating_sub(l),
+                    height: b.saturating_sub(t),
+                }
+            }
+            None => MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: tw,
+                height: th,
+            },
+        };
+        if scissor.width == 0 || scissor.height == 0 {
+            continue;
+        }
+        let dilate_plan = if let Some(dilate) = d.pipeline.conservative_dilate.as_ref()
+            && conservative_dilate_enabled()
+            && d.indirect.is_none()
+            && conservative_viewport_ok(viewport.width, viewport.height, conservative_max_dim())
+        {
+            match d.call {
+                DrawCall::Arrays {
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                } => crate::conservative_dilate::plan_dispatch(
+                    dilate.vertex_output_size,
+                    dilate.max_prims_per_mesh_tg,
+                    d.topology,
+                    false,
+                    false,
+                    0,
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    0,
+                    first_instance,
+                )
+                .map(|plan| (dilate, plan, None)),
+                DrawCall::Indexed {
+                    index_count,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                    wide,
+                } => d.index_buffer.and_then(|(b, title)| {
+                    let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
+                    crate::conservative_dilate::plan_dispatch(
+                        dilate.vertex_output_size,
+                        dilate.max_prims_per_mesh_tg,
+                        d.topology,
+                        true,
+                        wide,
+                        ib_addr,
+                        index_count,
+                        instance_count,
+                        first_index,
+                        base_vertex,
+                        first_instance,
+                    )
+                    .map(|plan| (dilate, plan, Some(b)))
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let active_pso = dilate_plan
+            .as_ref()
+            .map_or(&d.pipeline.pso, |(dilate, _, _)| &dilate.pso);
+        if set_if_changed(&mut sent.pso, Retained::as_ptr(active_pso) as *const u8 as usize) {
+            e.setRenderPipelineState(active_pso);
         }
         if set_if_changed(&mut sent.cull, cull) {
             e.setCullMode(cull);
@@ -9056,54 +9289,18 @@ pub(crate) fn encode_render_draws_slice(
             let [r, g, b, a] = blend;
             e.setBlendColorRed_green_blue_alpha(r, g, b, a);
         }
-        let (tw, th) = rt_size;
-        let viewport = match d.state.viewport {
-            Some(v) if v.width <= 0.0 || v.height <= 0.0 => continue,
-            Some(v) => MTLViewport {
-                originX: v.x as f64,
-                originY: v.y as f64,
-                width: v.width as f64,
-                height: v.height as f64,
-                znear: v.min_depth as f64,
-                zfar: v.max_depth as f64,
-            },
-            None => MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: tw as f64,
-                height: th as f64,
-                znear: 0.0,
-                zfar: 1.0,
-            },
-        };
         if set_if_changed(&mut sent.viewport, viewport) {
             e.setViewport(viewport);
-        }
-        let scissor = match d.state.scissor {
-            Some([l, t, r, b]) => {
-                let [l, t, r, b] = clamped_scissor([l, t, r, b], (tw, th));
-                MTLScissorRect {
-                    x: l,
-                    y: t,
-                    width: r.saturating_sub(l),
-                    height: b.saturating_sub(t),
-                }
-            }
-            None => MTLScissorRect {
-                x: 0,
-                y: 0,
-                width: tw,
-                height: th,
-            },
-        };
-        if scissor.width == 0 || scissor.height == 0 {
-            continue;
         }
         if set_if_changed(&mut sent.scissor, scissor) {
             e.setScissorRect(scissor);
         }
-        bind_root_render_into(e, d, &mut sent, metal);
-        let producer = producer_stages(d.pipeline.mesh.as_ref());
+        bind_root_render_into(e, d, &mut sent, metal, dilate_plan.is_some());
+        let producer = if dilate_plan.is_some() {
+            MTLRenderStages::Object
+        } else {
+            producer_stages(d.pipeline.mesh.as_ref())
+        };
         let res_stages = producer | MTLRenderStages::Fragment;
         let res_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
         use_scratch.clear();
@@ -9114,6 +9311,50 @@ pub(crate) fn encode_render_draws_slice(
             }
         }
         use_render_resources_batched(e, &mut use_scratch, res_usage, res_stages);
+        if let Some((dilate, plan, ib_buf)) = dilate_plan {
+            if let Some(b) = ib_buf
+                && names(b)
+            {
+                let res = ProtocolObject::from_ref(&*b.buf);
+                if sent.held.use_changed(res, MTLResourceUsage::Read.0, MTLRenderStages::Object.0) {
+                    e.useResource_usage_stages(res, MTLResourceUsage::Read, MTLRenderStages::Object);
+                }
+            }
+            let mesh_u = crate::conservative_dilate::DilateUniforms::new(
+                viewport.width,
+                viewport.height,
+                plan.is_strip,
+                r.depth_clip,
+                cull,
+                r.front_ccw,
+                dilate.max_prims_per_mesh_tg,
+            );
+            // SAFETY: setObjectBytes/setMeshBytes copy the POD structs before returning.
+            unsafe {
+                e.setObjectBytes_length_atIndex(
+                    NonNull::from(&plan.draw_params).cast(),
+                    std::mem::size_of_val(&plan.draw_params),
+                    DRAW_ARGUMENTS,
+                );
+                e.setObjectBytes_length_atIndex(
+                    NonNull::from(&plan.draw_info).cast(),
+                    std::mem::size_of_val(&plan.draw_info),
+                    UNIFORMS,
+                );
+                e.setMeshBytes_length_atIndex(
+                    NonNull::from(&mesh_u).cast(),
+                    std::mem::size_of_val(&mesh_u),
+                    0,
+                );
+            }
+            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                plan.object_threadgroups,
+                plan.object_threads,
+                plan.mesh_threads,
+            );
+            frame_time::count(Metric::Draws, 1);
+            continue;
+        }
         if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
             let indirect = d.indirect.map(|(ab, title)| {
                 if names(ab) {
@@ -9393,6 +9634,15 @@ fn producer_stages(mesh: Option<&MeshDispatch>) -> MTLRenderStages {
     }
 }
 
+fn producer_stages_for_pipeline(pipeline: &RenderPipeline) -> MTLRenderStages {
+    let base = producer_stages(pipeline.mesh.as_ref());
+    if pipeline.conservative_dilate.is_some() {
+        base | MTLRenderStages::Object
+    } else {
+        base
+    }
+}
+
 fn size3(t: [u32; 3]) -> MTLSize {
     MTLSize { width: t[0] as usize, height: t[1] as usize, depth: t[2] as usize }
 }
@@ -9663,7 +9913,7 @@ fn is_depth(f: MTLPixelFormat) -> bool {
 
 #[cfg(test)]
 mod conservative_tests {
-    use super::conservative_grid;
+    use super::{ConservativeMode, conservative_grid, conservative_offsets, parse_conservative_mode, set_conservative_mode_for_test};
 
     #[test]
     fn conservative_grid_covers_the_pixel_square() {
@@ -9687,6 +9937,23 @@ mod conservative_tests {
         let five = conservative_grid(5);
         assert_eq!(five.len(), 24);
         assert!(five.contains(&(-0.25, 0.25)));
+    }
+
+    #[test]
+    fn conservative_mode_parses_dilate_and_keeps_4corner_fallback_offsets() {
+        assert_eq!(parse_conservative_mode(""), ConservativeMode::Off);
+        assert_eq!(parse_conservative_mode("0"), ConservativeMode::Off);
+        assert_eq!(parse_conservative_mode("1"), ConservativeMode::Off);
+        assert_eq!(parse_conservative_mode("diag"), ConservativeMode::Diag);
+        assert_eq!(parse_conservative_mode("2"), ConservativeMode::Grid(2));
+        assert_eq!(parse_conservative_mode("dilate"), ConservativeMode::Dilate);
+        assert_eq!(parse_conservative_mode("DILATE"), ConservativeMode::Dilate);
+
+        set_conservative_mode_for_test(Some(ConservativeMode::Dilate));
+        let fallback = conservative_offsets();
+        set_conservative_mode_for_test(None);
+        assert_eq!(fallback.len(), 4);
+        assert!(fallback.contains(&(-0.5, -0.5)) && fallback.contains(&(0.5, 0.5)));
     }
 }
 
@@ -9979,6 +10246,7 @@ mod render_target_tests {
             cull: Some(MTLCullMode::None),
             raster: Raster::default(),
             conservative: false,
+            conservative_dilate: None,
             stencil: false,
             targetless: false,
             mesh: None,
@@ -10136,10 +10404,19 @@ mod render_target_tests {
         let pso = green_pipeline(&metal, true, None).pso;
         let desc = RenderPipelineDesc { depth: Some(Format::D32Float), depth_test: Some((true, Compare::Less)), ..Default::default() };
         REFUSE_DEPTH_STATE.with(|r| r.set(true));
-        let made = metal.finish_render(&desc, pso.clone(), None);
+        let made = metal.finish_render(
+            &desc,
+            CompiledRender { pso: pso.clone(), mesh: None, conservative_dilate: None },
+        );
         REFUSE_DEPTH_STATE.with(|r| r.set(false));
         assert!(made.is_err(), "a pipeline without its depth state must not be made");
-        assert!(metal.finish_render(&desc, pso, None).unwrap().depth.is_some());
+        assert!(
+            metal
+                .finish_render(&desc, CompiledRender { pso, mesh: None, conservative_dilate: None })
+                .unwrap()
+                .depth
+                .is_some()
+        );
     }
 
     /// The state bound when a draw without depth state follows one with is made with the device,
