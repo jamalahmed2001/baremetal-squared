@@ -4780,7 +4780,11 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
-    t.compile_wait = compile_wait(t);
+    // Opt-in `BAREMETAL_PIPELINE_WAIT_BAKE=1`: wait up to 3s for one-shot 2D skin/outfit/decal
+    // bake draws (`depth.is_none() && color.len() == 1`) and small (`<= 48 KiB`) already-translated
+    // compute compressors (`CS_CompressBC*`, `CS_Decoration*`), while keeping world/camera-turn
+    // 3D draws on the normal 16ms budget so turning the camera never hangs.
+    t.compile_wait = compile_wait_for(t, targets, Some(key));
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect, one);
     if t.shaders.put_off != put_off
@@ -4898,6 +4902,33 @@ fn a_compiler_crash_spends_the_frame_budget() {
 /// frame a crash spent gets nothing: the compiler service is down for the rest of it, and the
 /// 20 ms window let 12 pipelines of one frame fail within 0.22 s, each refused and remembered as
 /// a crash of its own.
+fn pipeline_wait_bake_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_PIPELINE_WAIT_BAKE"))
+}
+
+fn compile_wait_for(
+    t: &MetalTitle,
+    targets: &TargetFormats,
+    key: Option<usize>,
+) -> std::time::Duration {
+    const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+    const SMALL_BAKE_COMPUTE_BYTES: usize = 49_152;
+    if pipeline_wait_bake_enabled() && !frame_spent_by_crash() {
+        let is_2d_bake_render = targets.depth.is_none() && targets.color.len() == 1;
+        let is_small_bake_compute = targets.depth.is_none()
+            && targets.color.is_empty()
+            && key.is_some_and(|k| {
+                crate::pipeline::compute_shader(k as This)
+                    .is_some_and(|s| s.native_ready() && s.size <= SMALL_BAKE_COMPUTE_BYTES)
+            });
+        if is_2d_bake_render || is_small_bake_compute {
+            return BAKE_WAIT;
+        }
+    }
+    compile_wait(t)
+}
+
 fn compile_wait(t: &MetalTitle) -> std::time::Duration {
     const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(20);
     /// The frame last past its budget, and the pipelines put off before that.
@@ -8124,7 +8155,7 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     let vs = widened.as_deref().unwrap_or(base_vs);
     let reads = super::state::vertex_inputs(&vs.dxil).unwrap_or_default();
     let state = g.state.for_draw(l.targets.color.clone(), l.targets.depth, l.strides.clone(), &reads, rect);
-    t.compile_wait = compile_wait(t);
+    t.compile_wait = compile_wait_for(t, &l.targets, None);
     let put_off = t.shaders.put_off;
     let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.

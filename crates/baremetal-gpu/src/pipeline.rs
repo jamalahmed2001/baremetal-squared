@@ -63,7 +63,7 @@ pub(crate) struct Shader {
     #[cfg(target_os = "macos")]
     digest: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
-    size: usize,
+    pub(crate) size: usize,
     /// Classified before prewarming can release the container.
     #[cfg(target_os = "macos")]
     builder: bool,
