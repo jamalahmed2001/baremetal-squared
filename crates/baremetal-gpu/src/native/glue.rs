@@ -4915,7 +4915,10 @@ fn compile_wait_for(
     const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
     const SMALL_BAKE_COMPUTE_BYTES: usize = 49_152;
     if pipeline_wait_bake_enabled() && !frame_spent_by_crash() {
-        let is_2d_bake_render = targets.depth.is_none() && targets.color.len() == 1;
+        // Catch both single-target and MRT (albedo+normal+roughness) 2D texture-bake passes
+        // (`depth.is_none()`), while keeping 3D world/camera-turn passes (`depth.is_some()`)
+        // on the non-blocking 16 ms frame budget.
+        let is_2d_bake_render = targets.depth.is_none() && !targets.color.is_empty();
         let is_small_bake_compute = targets.depth.is_none()
             && targets.color.is_empty()
             && key.is_some_and(|k| {
