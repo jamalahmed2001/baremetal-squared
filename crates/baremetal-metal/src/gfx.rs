@@ -8142,7 +8142,19 @@ impl Metal {
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
-            let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                s.compute(
+                    crate::pass_timing::key("gates", "records", records.len(), &[]),
+                    MTLDispatchType::Serial,
+                )
+            });
+            let c = Encoding(
+                match &timed {
+                    Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                    None => cb.computeCommandEncoder(),
+                }
+                .ok_or("no compute encoder")?,
+            );
             if let Some(o) = order {
                 o.wait_compute(&c);
             }

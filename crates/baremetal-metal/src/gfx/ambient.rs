@@ -275,10 +275,13 @@ impl PreparedAmbient {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         order: Option<&Order<'_>>,
+        timed: Option<&MTLComputePassDescriptor>,
     ) -> Result<(), String> {
-        let encoder = cb
-            .computeCommandEncoder()
-            .ok_or("no ambient compute encoder")?;
+        let encoder = match timed {
+            Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+            None => cb.computeCommandEncoder(),
+        }
+        .ok_or("no ambient compute encoder")?;
         encoder.setLabel(Some(&NSString::from_str(self.label)));
         if let Some(order) = order {
             order.wait_compute(&encoder);
@@ -474,7 +477,13 @@ impl Metal {
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {
         if let Some(prepared) = self.prepare_ambient(pass)? {
-            prepared.encode(cb, order)?;
+            let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+                s.compute(
+                    crate::pass_timing::key("ambient", prepared.label, prepared.steps.len(), &[]),
+                    MTLDispatchType::Serial,
+                )
+            });
+            prepared.encode(cb, order, timed.as_deref())?;
         }
         Ok(())
     }

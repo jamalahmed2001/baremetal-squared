@@ -791,6 +791,7 @@ fn encode_piece_passes<'p>(
     let merge_blits = merge_blits_enabled();
     let mut side_wait: Option<u64> = None;
     let mut side_moved = false;
+    let mut hoisted: Option<HoistedGates> = None;
     let mut n = range.start;
     while n < range.end {
         if folded_clears.is_empty()
@@ -878,7 +879,24 @@ fn encode_piece_passes<'p>(
                         consumed = run_end - n;
                         encode_coalesced_clear_only_worker(shared, cb, passes, n, run_end, order_ref)
                     } else {
+                        if hoisted.as_ref().is_none_or(|h| n >= h.end) {
+                            hoisted = match try_hoist_render_gates(
+                                shared,
+                                ctx,
+                                cb,
+                                passes,
+                                ambient_passes,
+                                n,
+                                range.end,
+                                order_ref,
+                            ) {
+                                Ok(batch) => batch,
+                                // Alloc/encode failure: leave hoisted clear so this pass uses per-pass gates.
+                                Err(_) => None,
+                            };
+                        }
                         let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
+                        let mut merged_idxs: Vec<usize> = Vec::new();
                         if merge_render_passes_enabled() && !rp.draws.is_empty() {
                             while n + consumed < range.end {
                                 match &passes[n + consumed] {
@@ -887,6 +905,7 @@ fn encode_piece_passes<'p>(
                                     }
                                     Pass::Render(next) if can_merge_render_passes(rp, next) => {
                                         merged_tail.push(next);
+                                        merged_idxs.push(n + consumed);
                                         consumed += 1;
                                     }
                                     _ => break,
@@ -908,6 +927,7 @@ fn encode_piece_passes<'p>(
                             } else {
                                 (0, false, false)
                             };
+                        let pre = take_pre_encoded_gates(&mut hoisted, n, &merged_idxs);
                         encode_render_worker(
                             shared,
                             ctx,
@@ -920,13 +940,14 @@ fn encode_piece_passes<'p>(
                             kill_depth,
                             kill_stencil,
                             order_ref,
+                            pre,
                         )
                     }
                 }
             }
             Pass::Blit(ops) => {
                 if let Some(Some(prep)) = ambient_passes.get(n) {
-                    prep.encode(cb, order_ref)
+                    prep.encode(cb, order_ref, None)
                 } else {
                     let merge_end =
                         blit_merge_run_end_ambient(passes, ambient_passes, n, range.end, merge_blits);
@@ -2069,6 +2090,201 @@ fn merge_blits_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_HOIST_RENDER_GATES=1` (default off): one gate compute encoder for a run of
+/// consecutive render passes instead of one Compute↔Render switch per pass.
+fn hoist_render_gates_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_HOIST_RENDER_GATES").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = HOIST_RENDER_GATES_TEST.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOIST_RENDER_GATES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_hoist_render_gates_for_test(on: Option<bool>) {
+    HOIST_RENDER_GATES_TEST.with(|c| c.set(on));
+}
+
+/// True when any draw may write a buffer UAV (fail-closed: `HeapAccess::default` is all-writes).
+fn render_pass_writes_uav(rp: &RenderPass<'_, Metal>) -> bool {
+    rp.draws.iter().any(|d| {
+        d.heap_access.all_writes || d.heap_access.ranges.iter().any(|r| r.writes)
+    })
+}
+
+/// Exclusive end of a consecutive `Pass::Render` run starting at `start` that may share one
+/// hoisted gate compute encoder. Stops before non-Render / ambient / `barrier_before` (except at
+/// `start`); stops after a UAV-writing render pass.
+fn hoist_render_gate_run_end(
+    passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    range_end: usize,
+) -> usize {
+    if start >= range_end {
+        return start;
+    }
+    let mut end = start + 1;
+    // Start pass may write a UAV: its gates can still hoist into this batch, but nothing after.
+    if matches!(&passes[start], Pass::Render(rp) if render_pass_writes_uav(rp)) {
+        return end;
+    }
+    while end < range_end {
+        if is_prepared_ambient(ambient_passes, end) {
+            break;
+        }
+        match &passes[end] {
+            Pass::Render(rp) => {
+                if rp.barrier_before {
+                    break;
+                }
+                end += 1;
+                if render_pass_writes_uav(rp) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
+/// Pre-encoded gate buffer slice for one render encode (head ± merged tails).
+struct PreEncodedGates {
+    out: Retained<ProtocolObject<dyn MTLBuffer>>,
+    base_off: usize,
+    head: (Vec<Option<usize>>, usize, usize),
+    tails: Vec<(Vec<Option<usize>>, usize, usize)>,
+    gate_fence: Option<MtlFence>,
+}
+
+/// Hoisted gate batch covering `start..end` (exclusive), shared by consecutive render encodes.
+struct HoistedGates {
+    start: usize,
+    end: usize,
+    out: Retained<ProtocolObject<dyn MTLBuffer>>,
+    base_off: usize,
+    fence: Option<MtlFence>,
+    fence_pending: bool,
+    /// Parallel to `start..end`; `None` when that pass had no gate records.
+    slices: Vec<Option<(Vec<Option<usize>>, usize, usize)>>,
+}
+
+static HOISTED_RUNS: AtomicU64 = AtomicU64::new(0);
+static HOISTED_ENCODERS_SAVED: AtomicU64 = AtomicU64::new(0);
+static HOISTED_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+fn try_hoist_render_gates<'p>(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'p, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    range_end: usize,
+    order: Ordering<'_>,
+) -> Result<Option<HoistedGates>, String> {
+    if !hoist_render_gates_enabled() {
+        return Ok(None);
+    }
+    let end = hoist_render_gate_run_end(passes, ambient_passes, start, range_end);
+    let mut slices: Vec<Option<(Vec<Option<usize>>, usize, usize)>> = vec![None; end - start];
+    let mut all_records: Vec<GateRecord<'_>> = Vec::new();
+    let mut passes_with_gates = 0usize;
+    for k in start..end {
+        let Pass::Render(rp) = &passes[k] else {
+            continue;
+        };
+        let (gates, records) = collect_render_gate_records(rp);
+        if records.is_empty() {
+            continue;
+        }
+        passes_with_gates += 1;
+        let record_base = all_records.len();
+        let record_count = records.len();
+        all_records.extend(records);
+        slices[k - start] = Some((gates, record_base, record_count));
+    }
+    if passes_with_gates < 2 {
+        return Ok(None);
+    }
+    let bytes = all_records
+        .len()
+        .checked_mul(GATE_STRIDE)
+        .ok_or("gate buffer overflow")?;
+    let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
+    let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+    if let Some(o) = order {
+        o.wait_compute(&c);
+    }
+    encode_gates_into_worker(shared, ctx, &c, &all_records, (&out, base_off, 0), None, false)?;
+    let fence = finish_gate_compute_fence(&c, order);
+    c.end();
+    let runs = HOISTED_RUNS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    HOISTED_ENCODERS_SAVED.fetch_add((passes_with_gates - 1) as u64, AtomicOrdering::Relaxed);
+    HOISTED_RECORDS.fetch_add(all_records.len() as u64, AtomicOrdering::Relaxed);
+    if runs % 2000 == 0 {
+        tracing::info!(
+            runs,
+            encoders_saved = HOISTED_ENCODERS_SAVED.load(AtomicOrdering::Relaxed),
+            records = HOISTED_RECORDS.load(AtomicOrdering::Relaxed),
+            "hoist render gates"
+        );
+    }
+    Ok(Some(HoistedGates {
+        start,
+        end,
+        out,
+        base_off,
+        fence,
+        fence_pending: true,
+        slices,
+    }))
+}
+
+fn take_pre_encoded_gates(
+    hoisted: &mut Option<HoistedGates>,
+    pass_idx: usize,
+    merged_idxs: &[usize],
+) -> Option<PreEncodedGates> {
+    let h = hoisted.as_mut()?;
+    if pass_idx < h.start || pass_idx >= h.end {
+        return None;
+    }
+    let head = h.slices[pass_idx - h.start]
+        .take()
+        .unwrap_or_else(|| (Vec::new(), 0, 0));
+    let tails = merged_idxs
+        .iter()
+        .map(|&i| {
+            debug_assert!(i > pass_idx && i < h.end);
+            h.slices[i - h.start]
+                .take()
+                .unwrap_or_else(|| (Vec::new(), 0, 0))
+        })
+        .collect();
+    let gate_fence = if h.fence_pending {
+        h.fence_pending = false;
+        h.fence.take()
+    } else {
+        None
+    };
+    Some(PreEncodedGates {
+        out: h.out.clone(),
+        base_off: h.base_off,
+        head,
+        tails,
+        gate_fence,
+    })
+}
+
 #[inline]
 fn is_prepared_ambient(ambient_passes: &[Option<ambient::PreparedAmbient>], n: usize) -> bool {
     matches!(ambient_passes.get(n), Some(Some(_)))
@@ -2920,6 +3136,7 @@ fn encode_render_worker(
     kill_depth: bool,
     kill_stencil: bool,
     order: Ordering<'_>,
+    pre: Option<PreEncodedGates>,
 ) -> Result<(), String> {
     if elide_noop_render_pass_enabled()
         && folded_clears.is_empty()
@@ -2951,35 +3168,57 @@ fn encode_render_worker(
         }
     }
     apply_adjacent_clear_dontcare_stores(&desc, rp, kill_color_mask, kill_depth, kill_stencil);
-    // One pre-pass gate compute for rp + tails; each pass gets a disjoint gate-buffer slice.
-    let (head_gates, mut records) = collect_render_gate_records(rp);
-    let head_record_count = records.len();
-    let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
-        Vec::with_capacity(merged_tail.len());
-    for tail in merged_tail {
-        let (t_gates, t_records) = collect_render_gate_records(tail);
-        let record_base = records.len();
-        let record_count = t_records.len();
-        records.extend(t_records);
-        tail_gate_slices.push((t_gates, record_base, record_count));
-    }
-    let (gated_buf, gate_fence) = if records.is_empty() {
-        (None, None)
-    } else {
-        let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
-        if let Some(o) = order {
-            o.wait_compute(&c);
-        }
-        let bytes = records
-            .len()
-            .checked_mul(GATE_STRIDE)
-            .ok_or("gate buffer overflow")?;
-        let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
-        encode_gates_into_worker(shared, ctx, &c, &records, (&out, base_off, 0), None, false)?;
-        let gf = finish_gate_compute_fence(&c, order);
-        c.end();
-        (Some((out, base_off)), gf)
-    };
+    // One pre-pass gate compute for rp + tails (or a hoisted batch); each pass gets a disjoint slice.
+    let (head_gates, head_record_base, head_record_count, tail_gate_slices, gated_buf, gate_fence) =
+        if let Some(pre) = pre {
+            let (hg, hb, hc) = pre.head;
+            (
+                hg,
+                hb,
+                hc,
+                pre.tails,
+                Some((pre.out, pre.base_off)),
+                pre.gate_fence,
+            )
+        } else {
+            let (head_gates, mut records) = collect_render_gate_records(rp);
+            let head_record_count = records.len();
+            let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
+                Vec::with_capacity(merged_tail.len());
+            for tail in merged_tail {
+                let (t_gates, t_records) = collect_render_gate_records(tail);
+                let record_base = records.len();
+                let record_count = t_records.len();
+                records.extend(t_records);
+                tail_gate_slices.push((t_gates, record_base, record_count));
+            }
+            let (gated_buf, gate_fence) = if records.is_empty() {
+                (None, None)
+            } else {
+                let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
+                if let Some(o) = order {
+                    o.wait_compute(&c);
+                }
+                let bytes = records
+                    .len()
+                    .checked_mul(GATE_STRIDE)
+                    .ok_or("gate buffer overflow")?;
+                let (out, base_off) = ctx.gate_ring.alloc(shared.dev, bytes, GATE_RING_ALIGN)?;
+                encode_gates_into_worker(
+                    shared,
+                    ctx,
+                    &c,
+                    &records,
+                    (&out, base_off, 0),
+                    None,
+                    false,
+                )?;
+                let gf = finish_gate_compute_fence(&c, order);
+                c.end();
+                (Some((out, base_off)), gf)
+            };
+            (head_gates, 0, head_record_count, tail_gate_slices, gated_buf, gate_fence)
+        };
     let gated_slice =
         |record_base: usize, record_count: usize| -> Option<(&ProtocolObject<dyn MTLBuffer>, usize)> {
             if record_count == 0 {
@@ -3010,7 +3249,7 @@ fn encode_render_worker(
         &e,
         patched_head.as_deref().unwrap_or(&rp.draws),
         &head_gates,
-        gated_slice(0, head_record_count),
+        gated_slice(head_record_base, head_record_count),
         shared.default_depth,
         rt_size,
         targetless,
@@ -4092,11 +4331,13 @@ mod coalesced_clear_only_tests {
 #[cfg(test)]
 mod render_pass_merge_tests {
     use super::{
-        can_merge_render_passes, same_attachment_view, Buffer, Metal, RenderPipeline, Texture,
+        can_merge_render_passes, hoist_render_gate_run_end, hoist_render_gates_enabled,
+        render_pass_writes_uav, same_attachment_view, set_hoist_render_gates_for_test, Buffer,
+        Metal, RenderPipeline, Texture,
     };
-    use baremetal_backend::backend::{ComputeBackend as _, Heaps, RootArgs};
+    use baremetal_backend::backend::{ComputeBackend as _, HeapAccess, HeapRange, Heaps, RootArgs};
     use baremetal_backend::resources::{
-        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, RenderPass,
+        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, Pass, RenderPass,
         ResourceBackend as _, TexDim, TextureDesc, Topology, ViewDesc,
     };
     use objc2_foundation::NSString;
@@ -4432,6 +4673,146 @@ mod render_pass_merge_tests {
             !super::emit_barrier_before_dispatch(0, false, true),
             "no barrier_before → never emit"
         );
+    }
+
+    fn no_uav_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn arrays_draw_access<'a>(
+        pipe: &'a RenderPipeline,
+        indirect: Option<(&'a Buffer, *const u8)>,
+        heap_access: HeapAccess<'a>,
+    ) -> Draw<'a, Metal> {
+        let mut d = arrays_draw(pipe, indirect, None);
+        d.heap_access = heap_access;
+        d
+    }
+
+    #[test]
+    fn hoist_render_gates_across_uav_free_indirect_passes() {
+        set_hoist_render_gates_for_test(Some(true));
+        assert!(hoist_render_gates_enabled());
+        let Ok(m) = Metal::new() else {
+            set_hoist_render_gates_for_test(None);
+            return;
+        };
+        let tex_a = rt_tex(&m);
+        let tex_b = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let (ibuf, iptr) = m.host_buffer(64).unwrap();
+        let no_uav = no_uav_access();
+
+        let a = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let b = color_pass(
+            &tex_b,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        assert!(!render_pass_writes_uav(&a));
+        assert!(!render_pass_writes_uav(&b));
+        assert!(
+            !can_merge_render_passes(&a, &b),
+            "different color targets must not merge"
+        );
+
+        let passes = [Pass::Render(a), Pass::Render(b)];
+        let end = hoist_render_gate_run_end(&passes, &[], 0, passes.len());
+        assert_eq!(end, 2, "two UAV-free indirect renders share one hoist run");
+        let mut gates = 0usize;
+        for k in 0..end {
+            let Pass::Render(rp) = &passes[k] else { continue };
+            let (_, recs) = super::collect_render_gate_records(rp);
+            if !recs.is_empty() {
+                gates += 1;
+            }
+        }
+        assert!(gates >= 2, "hoist triggers only when ≥2 passes have gate records");
+
+        // UAV-writing pass is included, then the run stops (later passes not hoisted).
+        static UAV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let uav_access = HeapAccess {
+            all_writes: false,
+            ranges: &UAV_RANGE,
+            ..no_uav_access()
+        };
+        let free0 = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let uav = color_pass(
+            &tex_b,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), uav_access)],
+            None,
+            false,
+        );
+        assert!(render_pass_writes_uav(&uav));
+        let after = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let with_uav = [Pass::Render(free0), Pass::Render(uav), Pass::Render(after)];
+        assert_eq!(
+            hoist_render_gate_run_end(&with_uav, &[], 0, with_uav.len()),
+            2,
+            "include UAV-writing pass then stop; later pass starts a new run"
+        );
+        assert_eq!(
+            hoist_render_gate_run_end(&with_uav, &[], 1, with_uav.len()),
+            2,
+            "starting on a UAV pass: run is that pass alone"
+        );
+
+        // barrier_before on a later pass stops the run before it.
+        let first = color_pass(
+            &tex_a,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            false,
+        );
+        let barred = color_pass(
+            &tex_b,
+            vec![arrays_draw_access(&pipe, Some((&ibuf, iptr)), no_uav)],
+            None,
+            true,
+        );
+        let with_barrier = [Pass::Render(first), Pass::Render(barred)];
+        assert_eq!(
+            hoist_render_gate_run_end(&with_barrier, &[], 0, with_barrier.len()),
+            1,
+            "barrier_before on the next pass must stop hoist lookahead"
+        );
+
+        set_hoist_render_gates_for_test(None);
     }
 }
 
