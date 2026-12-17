@@ -80,7 +80,17 @@ fn async_cb_batch_wait_us() -> u64 {
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .map_or(800, |n| n.clamp(0, 4000))
+            .map_or(2500, |n| n.clamp(0, 10_000))
+    })
+}
+
+fn async_cb_batch_min_inflight() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("BAREMETAL_ASYNC_CB_BATCH_MIN_INFLIGHT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(1, |n| n.clamp(0, 4))
     })
 }
 
@@ -1590,6 +1600,7 @@ struct OpenBatchCb {
     attached_sets: Vec<usize>,
     flights: Vec<(u64, Arc<Owed>)>,
     held: bool,
+    has_external_signal: bool,
 }
 
 fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
@@ -1614,6 +1625,7 @@ fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
                 let mut open_cbs: HashMap<usize, OpenBatchCb> = HashMap::new();
                 let max_passes = async_cb_batch_max_passes();
                 let batch_wait_us = async_cb_batch_wait_us();
+                let min_inflight = async_cb_batch_min_inflight();
                 loop {
                     let msg = if open_cbs.is_empty() {
                         match rx.recv() {
@@ -1624,14 +1636,16 @@ fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
                         match rx.try_recv() {
                             Ok(m) => m,
                             Err(mpsc::TryRecvError::Empty) => {
-                                let idle: Vec<usize> = open_cbs
-                                    .keys()
-                                    .copied()
-                                    .filter(|qid| queue_flights_in_flight(*qid) == 0)
-                                    .collect();
-                                for qid in idle {
-                                    if let Some(open) = open_cbs.remove(&qid) {
-                                        commit_open_cb(qid, open, &mut single_ctx);
+                                if min_inflight > 0 {
+                                    let idle: Vec<usize> = open_cbs
+                                        .keys()
+                                        .copied()
+                                        .filter(|qid| queue_flights_in_flight(*qid) < min_inflight)
+                                        .collect();
+                                    for qid in idle {
+                                        if let Some(open) = open_cbs.remove(&qid) {
+                                            commit_open_cb(qid, open, &mut single_ctx);
+                                        }
                                     }
                                 }
                                 if open_cbs.is_empty() {
@@ -1712,8 +1726,13 @@ fn handle_async_job(
             fence_override,
             side,
         } => {
-            if let Some(open) = open_cbs.remove(&job.queue_id) {
-                commit_open_cb(job.queue_id, open, single_ctx);
+            // Flush ALL open batch CBs across all queues before a PreAllocated job so any
+            // cross-queue event it waits on is already committed to Metal.
+            let qids: Vec<usize> = open_cbs.keys().copied().collect();
+            for qid in qids {
+                if let Some(open) = open_cbs.remove(&qid) {
+                    commit_open_cb(qid, open, single_ctx);
+                }
             }
             run_async_job(
                 AsyncJob {
@@ -1789,8 +1808,26 @@ fn run_worker_batch_job(
             rt_vrt1: owned_shared.rt_vrt1.as_ref().map(|(h, idx)| (&*h.0, *idx)),
         };
 
+        // Deadlock prevention: if this job waits on external events, commit every OTHER
+        // queue's open CB first so any cross-queue signal we wait on is already committed,
+        // and commit THIS queue's open CB if it already encoded an external signal so a
+        // single CB never holds `[encodeSignalEvent(E1) ... encodeWaitForEvent(E2)]`.
+        if !initial_waits.is_empty() {
+            let other_qids: Vec<usize> = open_cbs
+                .keys()
+                .copied()
+                .filter(|&qid| qid != queue_id)
+                .collect();
+            for qid in other_qids {
+                if let Some(open) = open_cbs.remove(&qid) {
+                    commit_open_cb(qid, open, single_ctx);
+                }
+            }
+        }
         let need_commit = open_cbs.get(&queue_id).is_some_and(|open| {
-            open.passes_encoded + passes_len > max_passes || open.last_signal_seq != wait_seq
+            open.passes_encoded + passes_len > max_passes
+                || open.last_signal_seq != wait_seq
+                || (!initial_waits.is_empty() && open.has_external_signal)
         });
         if need_commit {
             if let Some(open) = open_cbs.remove(&queue_id) {
@@ -1840,6 +1877,7 @@ fn run_worker_batch_job(
                     attached_sets,
                     flights: Vec::new(),
                     held: false,
+                    has_external_signal: false,
                 },
             );
             ASYNC_OPEN_CBS.fetch_add(1, AtomicOrdering::Release);
@@ -1879,6 +1917,7 @@ fn run_worker_batch_job(
             }
         }
 
+        let had_external_signal = !final_signals.is_empty();
         single_ctx.reset_counters();
         let range = 0..pass_count;
         let (ended_started, ended_render_only, owed, held) = encode_chunk_into_open_cb(
@@ -1901,6 +1940,9 @@ fn run_worker_batch_job(
         open.end_serial = end_serial;
         open.passes_encoded += passes_len;
         open.jobs_merged += 1;
+        if had_external_signal {
+            open.has_external_signal = true;
+        }
         open.flights.push((base_serial, owed));
         if held {
             open.held = true;
@@ -1933,6 +1975,7 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         attached_sets: _,
         flights: job_flights,
         held,
+        has_external_signal: _,
     } = open;
 
     if !held && last_signal_seq > 0 {

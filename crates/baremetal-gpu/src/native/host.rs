@@ -1397,7 +1397,7 @@ impl std::fmt::Debug for StampEpoch {
 
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct MirrorStamp {
     memory: u64,
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
@@ -1409,6 +1409,18 @@ pub struct MirrorStamp {
     payload: [u64; 2],
     record: [u8; 12],
     flags: std::num::NonZeroU8,
+}
+
+impl PartialEq for MirrorStamp {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        const HINT_MASK: u8 = !(STAMP_NO_TITLE | STAMP_NO_IMAGE);
+        self.memory == other.memory
+            && self.epoch == other.epoch
+            && self.payload == other.payload
+            && self.record == other.record
+            && (self.flags.get() & HINT_MASK) == (other.flags.get() & HINT_MASK)
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<Option<MirrorStamp>>() == 48);
