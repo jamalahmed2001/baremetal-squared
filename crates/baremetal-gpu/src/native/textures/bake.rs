@@ -2171,7 +2171,6 @@ impl SharedTableScanDedup {
         }
     }
 
-    #[allow(dead_code)] // list_local can recycle submit-scoped dedup without dropping maps
     pub(in crate::native) fn clear_reuse(&self) {
         for part in [&self.draws, &self.dispatches] {
             part.lock().unwrap_or_else(|e| e.into_inner()).clear_reuse();
@@ -2227,17 +2226,25 @@ fn claim_table_span_exact(
     if !local_exact.insert((heap_start, table_start, at, end, cbv_mask, sbuf_mask)) {
         return 0;
     }
-    claim_table_span(
-        shared,
-        work,
-        local_slots,
-        heap_start,
-        table_start,
-        at,
-        end,
-        cbv_mask,
-        sbuf_mask,
-    )
+    let key = (heap_start, table_start);
+    // Local-first: bits this worker already claimed (and scanned) this submit need no Mutex.
+    let local_need = local_slots
+        .entry(key)
+        .or_default()
+        .claim_span(at, end, cbv_mask, sbuf_mask);
+    if local_need == 0 {
+        return 0;
+    }
+    let Some(ptr) = shared else {
+        return local_need;
+    };
+    // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
+    let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
+    guard
+        .seen_table_slots
+        .entry(key)
+        .or_default()
+        .claim_span(at, end, local_need, sbuf_mask & local_need)
 }
 
 type SeenTableMruKey = (u64, u64, usize, usize, bool);
@@ -4310,6 +4317,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             w.clear_reuse(memory.clone(), w.fast);
         }
         self.bake_scan_workers = Some(workers);
+    }
+
+    /// Recycled submit-scoped table/CBV claim maps (avoids 16 Mutex/HashSet shards per submit).
+    pub(crate) fn take_shared_table_dedup(&mut self) -> SharedTableScanDedup {
+        let dedup = self.shared_table_dedup.take().unwrap_or_default();
+        dedup.clear_reuse();
+        dedup
+    }
+
+    pub(crate) fn put_shared_table_dedup(&mut self, dedup: SharedTableScanDedup) {
+        self.shared_table_dedup = Some(dedup);
     }
 
     pub(crate) fn finish_heap_draw_scan(&mut self, mut scan: HeapDrawScan<B>) {
@@ -7058,6 +7076,53 @@ mod tests {
             &mut mru_cursor,
             (0x100, 0x200, 0, 80, 0)
         ));
+    }
+
+    /// Local-first exact claims skip the shared Mutex on local hits; uncovered bits still share
+    /// across workers; `clear_reuse` resets for the next submit.
+    #[test]
+    fn claim_table_span_exact_local_first_skips_shared_lock() {
+        let shared = SharedTableScanDedup::default();
+        let ptr = Some(&shared as *const _);
+        let mut local_a: HashMap<(u64, u64), ScannedTableSlots> = HashMap::default();
+        let mut exact_a: HashSet<ExactTableClaim> = HashSet::default();
+        let mut local_b: HashMap<(u64, u64), ScannedTableSlots> = HashMap::default();
+        let mut exact_b: HashSet<ExactTableClaim> = HashSet::default();
+
+        let first = claim_table_span_exact(
+            ptr, Work::Draws, &mut local_a, &mut exact_a, 0x100, 0x200, 0, 16, u64::MAX, 0,
+        );
+        assert_eq!(first, (1u64 << 16) - 1);
+
+        // Overlap already in local_a: must return 0 even while the shared Mutex is held.
+        let _hold = shared.draws.lock().unwrap_or_else(|e| e.into_inner());
+        let again = claim_table_span_exact(
+            ptr, Work::Draws, &mut local_a, &mut exact_a, 0x100, 0x200, 4, 12, u64::MAX, 0,
+        );
+        assert_eq!(again, 0, "local hit must not take the shared lock");
+        drop(_hold);
+
+        // Fresh worker local: shared filters bits worker A already claimed.
+        let from_b = claim_table_span_exact(
+            ptr, Work::Draws, &mut local_b, &mut exact_b, 0x100, 0x200, 0, 16, u64::MAX, 0,
+        );
+        assert_eq!(from_b, 0, "shared dedup must hide A's claims from B");
+
+        // Uncovered high half: both local and shared still need those bits.
+        let high = claim_table_span_exact(
+            ptr, Work::Draws, &mut local_a, &mut exact_a, 0x100, 0x200, 16, 32, u64::MAX, 0,
+        );
+        assert_eq!(high, (1u64 << 16) - 1);
+
+        shared.clear_reuse();
+        exact_a.clear();
+        for slots in local_a.values_mut() {
+            slots.clear_reuse();
+        }
+        let after = claim_table_span_exact(
+            ptr, Work::Draws, &mut local_a, &mut exact_a, 0x100, 0x200, 0, 16, u64::MAX, 0,
+        );
+        assert_eq!(after, (1u64 << 16) - 1, "clear_reuse must rescan next submit");
     }
 
     /// `merge_from` first-contributor take must match a push_bit_index merge (sorted finds equal).

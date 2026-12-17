@@ -2276,7 +2276,7 @@ pub(super) fn scan_heap_draw_sources(
 
                 let resources_lock = StdMutex::new(());
                 // One claim map for all workers: duplicate table spans scanned once per submit.
-                let shared_tables = SharedTableScanDedup::default();
+                let shared_tables = t.take_shared_table_dedup();
                 let fast = scan.fast;
                 let memory = t.host.memory();
                 let mut workers = t.take_bake_scan_workers(fast);
@@ -2365,8 +2365,8 @@ pub(super) fn scan_heap_draw_sources(
                     scan.merge_from(w);
                 }
                 t.put_bake_scan_workers(Box::new(reused));
-                // Drop after put_bake_scan_workers cleared worker raw pointers into these.
-                drop(shared_tables);
+                // Return after put_bake_scan_workers cleared worker raw pointers into these.
+                t.put_shared_table_dedup(shared_tables);
                 drop(resources_lock);
                 // Drop chunk table before Live guards; both outlive helpers::run + merge.
                 drop(work_items);

@@ -5506,7 +5506,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .collect()
         });
         let mut process_slot =
-            |index: usize, head: [u8; 16], is_guest: bool, tile_has_guest: bool, pre_cached: PreCached<B::Descriptor>| {
+            |index: usize,
+             head: [u8; 16],
+             is_guest: bool,
+             tile_has_guest: bool,
+             pre_cached: PreCached<B::Descriptor>,
+             quick: &mut Vec<(usize, [u8; 12], Quick)>,
+             cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>| {
             let record = record_from_head16(&head);
             #[cfg(target_os = "macos")]
             if u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) == 0
@@ -5711,9 +5717,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
 
         if let Some(mut chunks) = parallel_hits {
+            let total_hits: usize = chunks.iter().map(Vec::len).sum();
+            quick.reserve(total_hits);
             for chunk in &chunks {
                 for &(index, head, is_guest, chunk_has_guest, pre_cached) in chunk {
-                    process_slot(index, head, is_guest, chunk_has_guest, pre_cached);
+                    // Worker already filtered these; bypass process_slot re-checks.
+                    if !is_guest && !chunk_has_guest {
+                        if let Some(rc_ptr) = pre_cached {
+                            // SAFETY: `rc_ptr` addresses an `Rc` inside `mirror_cache`, still borrowed through join.
+                            let c = unsafe { &*rc_ptr };
+                            if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
+                                c.stamp.epoch.set(dependencies.resources);
+                            }
+                            let hit_idx = cached_hits.len() as u32;
+                            cached_hits.push(Rc::clone(c));
+                            quick.push((index, record_from_head16(&head), Quick::Cached(hit_idx)));
+                            continue;
+                        } else if FAST != 2 {
+                            let record = record_from_head16(&head);
+                            #[cfg(target_os = "macos")]
+                            let direct_guest = crate::descriptor::is_direct_guest_record(&record);
+                            #[cfg(not(target_os = "macos"))]
+                            let direct_guest = false;
+                            if record_tag(&record) != view_tag && !direct_guest {
+                                let kind = if record_is_zero(&record) {
+                                    Quick::Nothing {
+                                        kind: Nothing::Empty,
+                                        words: Some(([0; 8], 0)),
+                                    }
+                                } else {
+                                    Quick::Nothing {
+                                        kind: Nothing::Foreign,
+                                        words: Some(([0; 8], 0)),
+                                    }
+                                };
+                                quick.push((index, record, kind));
+                                continue;
+                            }
+                        }
+                    }
+                    process_slot(
+                        index,
+                        head,
+                        is_guest,
+                        chunk_has_guest,
+                        pre_cached,
+                        quick,
+                        cached_hits,
+                    );
                 }
             }
             #[cfg(target_os = "macos")]
@@ -5770,7 +5821,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let is_guest = any_guest
                             // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
                             && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
-                        process_slot(index, head, is_guest, tile_has_guest, None);
+                        process_slot(index, head, is_guest, tile_has_guest, None, quick, cached_hits);
                     }
                     cursor += tile_len;
                 }
@@ -12754,7 +12805,21 @@ mod tests {
                         );
                         heap.mirrored.borrow_mut().remove(&i);
                     }
-                    _ => {}
+                    _ => {
+                        // Stale stamp over cleared bytes → Nothing::Empty (post-join fast path).
+                        heap.mirrored.borrow_mut().insert(
+                            i,
+                            MirrorStamp::new(
+                                [0x11; 12],
+                                h.memory.generation(),
+                                h.resources_epoch.get(),
+                                false,
+                                false,
+                                false,
+                                None,
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -12791,7 +12856,20 @@ mod tests {
                         heap.mirrored.borrow_mut().remove(&i);
                     }
                     1 => heap.clear_cleared_zero(i),
-                    _ => {}
+                    _ => {
+                        heap.mirrored.borrow_mut().insert(
+                            i,
+                            MirrorStamp::new(
+                                [0x11; 12],
+                                deps.memory,
+                                deps.resources,
+                                false,
+                                false,
+                                false,
+                                None,
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -12812,9 +12890,11 @@ mod tests {
             match q {
                 Quick::Cached(_) => 0,
                 Quick::Buffer { .. } => 1,
-                Quick::Nothing { .. } => 2,
-                Quick::General => 3,
-                Quick::VerifyForeign => 4,
+                Quick::Nothing { kind: Nothing::Empty, .. } => 2,
+                Quick::Nothing { kind: Nothing::Foreign, .. } => 3,
+                Quick::Nothing { .. } => 4,
+                Quick::General => 5,
+                Quick::VerifyForeign => 6,
             }
         }
         assert_eq!(quick_par.len(), quick_ser.len());
@@ -12822,7 +12902,18 @@ mod tests {
             quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))),
             "multi-span path must emit Quick::Cached hits"
         );
-        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { .. })));
+        assert!(
+            quick_par
+                .iter()
+                .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Foreign, .. })),
+            "multi-span path must emit Foreign hits"
+        );
+        assert!(
+            quick_par
+                .iter()
+                .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Empty, .. })),
+            "multi-span path must emit Empty hits"
+        );
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
         for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
@@ -12933,7 +13024,21 @@ mod tests {
                     );
                     heap.mirrored.borrow_mut().remove(&i);
                 }
-                _ => {}
+                _ => {
+                    // Stale stamp over cleared bytes → Nothing::Empty (post-join fast path).
+                    heap.mirrored.borrow_mut().insert(
+                        i,
+                        MirrorStamp::new(
+                            [0x11; 12],
+                            h.memory.generation(),
+                            h.resources_epoch.get(),
+                            false,
+                            false,
+                            false,
+                            None,
+                        ),
+                    );
+                }
             }
         }
 
@@ -12962,7 +13067,20 @@ mod tests {
                     heap.mirrored.borrow_mut().remove(&i);
                 }
                 1 => heap.clear_cleared_zero(i),
-                _ => {}
+                _ => {
+                    heap.mirrored.borrow_mut().insert(
+                        i,
+                        MirrorStamp::new(
+                            [0x11; 12],
+                            deps.memory,
+                            deps.resources,
+                            false,
+                            false,
+                            false,
+                            None,
+                        ),
+                    );
+                }
             }
         }
 
@@ -12982,9 +13100,11 @@ mod tests {
             match q {
                 Quick::Cached(_) => 0,
                 Quick::Buffer { .. } => 1,
-                Quick::Nothing { .. } => 2,
-                Quick::General => 3,
-                Quick::VerifyForeign => 4,
+                Quick::Nothing { kind: Nothing::Empty, .. } => 2,
+                Quick::Nothing { kind: Nothing::Foreign, .. } => 3,
+                Quick::Nothing { .. } => 4,
+                Quick::General => 5,
+                Quick::VerifyForeign => 6,
             }
         }
         assert_eq!(quick_par.len(), quick_ser.len());
@@ -12992,7 +13112,18 @@ mod tests {
             quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))),
             "single-span parallel path must emit Quick::Cached hits"
         );
-        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { .. })));
+        assert!(
+            quick_par
+                .iter()
+                .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Foreign, .. })),
+            "single-span parallel path must emit Foreign hits"
+        );
+        assert!(
+            quick_par
+                .iter()
+                .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Empty, .. })),
+            "single-span parallel path must emit Empty hits"
+        );
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
         for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {

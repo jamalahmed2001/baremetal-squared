@@ -699,6 +699,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Persistent 4-slot parallel `sync_named` list-scan workers (capacity retained across submits).
     #[cfg(target_os = "macos")]
     pub(super) bake_scan_workers: Option<Box<[super::textures::bake::HeapDrawScan<B>; 6]>>,
+    /// Recycled parallel list-scan table/CBV claim maps (cleared via `clear_reuse` each take).
+    #[cfg(target_os = "macos")]
+    pub(crate) shared_table_dedup: Option<super::textures::bake::SharedTableScanDedup>,
     #[cfg(target_os = "macos")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
@@ -908,6 +911,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             bake_scan_scratch: None,
             #[cfg(target_os = "macos")]
             bake_scan_workers: None,
+            #[cfg(target_os = "macos")]
+            shared_table_dedup: None,
             #[cfg(target_os = "macos")]
             held_scan_scratch: None,
             held_reval_scratch: Default::default(),
