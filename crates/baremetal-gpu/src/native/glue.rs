@@ -4756,7 +4756,7 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     if !rect && crate::pipeline::is_builder(key as This) {
         let wait = std::mem::replace(&mut t.compile_wait, BUILDER_WAIT);
         let put_off = t.shaders.put_off;
-        let (made, _) = make_pipe(t, key, targets, false, false);
+        let (made, _) = make_pipe(t, key, targets, false, false, true);
         t.compile_wait = wait;
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
@@ -4791,7 +4791,7 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         compile_wait(t)
     };
     let put_off = t.shaders.put_off;
-    let (made, console) = make_pipe(t, key, targets, rect, one);
+    let (made, console) = make_pipe(t, key, targets, rect, one, is_bake);
     if t.shaders.put_off != put_off
         || baremetal_metal::metal::render_compile_wait_pending()
         || cold_pending()
@@ -5669,7 +5669,7 @@ fn debug_depth_always(stages: &[(&'static str, std::sync::Arc<crate::pipeline::S
 
 /// A title pipeline object's host pipeline: its shaders translated for the host, then converted.
 /// The second result says the pipeline depends on the draw's targets.
-fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> (Pipe<Metal>, bool) {
+fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool, is_bake: bool) -> (Pipe<Metal>, bool) {
     let Some((stages, graphics)) = crate::pipeline::native_stages(key as This) else {
         return (Pipe::Refused(why::NO_SHADERS), false);
     };
@@ -5690,7 +5690,7 @@ fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool
     if let Some(g) = graphics.as_mut().filter(|_| rect && one) {
         g.one_rect();
     }
-    (make_host_pipe(t, stages, graphics, rect), console)
+    (make_host_pipe(t, stages, graphics, rect, is_bake), console)
 }
 
 /// The host pipeline of compute pipeline `key` for dispatches of thread counts, made at first
@@ -5700,7 +5700,9 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         return p.clone();
     }
     let builder = crate::pipeline::is_builder(key as This);
+    let is_bake = is_bake_pipeline(&TargetFormats::default(), Some(key));
     if !builder
+        && !is_bake
         && frame_left().is_zero()
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
@@ -5710,7 +5712,13 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
-    t.compile_wait = if builder { BUILDER_WAIT } else { compile_wait(t) };
+    t.compile_wait = if builder {
+        BUILDER_WAIT
+    } else if is_bake {
+        std::time::Duration::from_secs(3)
+    } else {
+        compile_wait(t)
+    };
     let put_off = t.shaders.put_off;
     let made = match shader {
         Ok(cs) => t.compute_pipe(&cs, &name),
@@ -5740,6 +5748,7 @@ fn make_host_pipe(
     stages: Vec<(&'static str, Arc<crate::pipeline::Shader>)>,
     graphics: Option<Graphics>,
     rect: bool,
+    is_bake: bool,
 ) -> Pipe<Metal> {
     if stages.is_empty() && graphics.as_ref().is_some_and(|g| g.is_guessed()) {
         return Pipe::Skipped;
@@ -5756,7 +5765,7 @@ fn make_host_pipe(
         }
         let pixel_arc = stages.iter().find(|s| s.0 == "pixel").map(|s| Arc::clone(&s.1));
         let pixel = pixel_arc.as_deref();
-        if frame_left().is_zero() && !mesh.linked_ready(pixel) {
+        if !is_bake && frame_left().is_zero() && !mesh.linked_ready(pixel) {
             let mesh = Arc::clone(mesh);
             let label = match &pixel_arc {
                 Some(p) => format!("{} {} linked", mesh.hash, p.hash),
@@ -5805,10 +5814,11 @@ fn make_host_pipe(
     let mut hosts = Vec::new();
     for (stage, shader) in &stages {
         let rectangle = rect && *stage == "vertex" && graphics.as_ref().is_some_and(|g| !g.is_guessed());
-        let spent = frame_left().is_zero();
+        let spent = !is_bake && frame_left().is_zero();
+        let can_defer = !is_bake && offlock_can_defer();
         if rectangle {
             if !shader.rect_ready() {
-                if offlock_can_defer() && !spent {
+                if can_defer && !spent {
                     schedule_cold_work(ColdWork::TranslateRect(shader.clone()));
                     return Pipe::Refused(why::PUT_OFF_TRANSLATION);
                 }
@@ -5819,7 +5829,7 @@ fn make_host_pipe(
                     return Pipe::Refused(why::PUT_OFF_TRANSLATION);
                 }
             }
-        } else if offlock_can_defer() && !spent && !shader.native_in_memory() {
+        } else if can_defer && !spent && !shader.native_in_memory() {
             schedule_cold_work(ColdWork::Translate(vec![shader.clone()]));
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
@@ -5828,7 +5838,7 @@ fn make_host_pipe(
             Ok(_) if *stage == "pixel" && integer != 0 => {
                 if let Some(pre) = take_pretranslated_targets(shader, integer) {
                     pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
-                } else if offlock_can_defer() && !spent {
+                } else if can_defer && !spent {
                     schedule_cold_work(ColdWork::TranslateTargets(shader.clone(), integer));
                     return Pipe::Refused(why::PUT_OFF_TRANSLATION);
                 } else {
@@ -9540,7 +9550,7 @@ pub(crate) fn make_host_pipe_for_test(
     stages: Vec<(&'static str, Arc<crate::pipeline::Shader>)>,
     graphics: Option<Graphics>,
 ) -> Pipe<Metal> {
-    make_host_pipe(t, stages, graphics, false)
+    make_host_pipe(t, stages, graphics, false, false)
 }
 
 #[cfg(test)]
