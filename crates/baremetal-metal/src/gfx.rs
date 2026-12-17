@@ -8711,37 +8711,22 @@ mod use_render_resources_batched_tests {
 }
 
 /// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; `diag` = 2 diagonal corners (-0.5,-0.5) & (+0.5,+0.5);
-/// `tri` = 3 samples (top corners + bottom); `tri2` = 2 samples; 2 = 4 corners; 3 = 3×3 without centre;
-/// 4+ = 5×5 without centre.
+/// 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre.
 fn conservative_offsets() -> &'static [(f32, f32)] {
     static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
     OFFSETS.get_or_init(|| {
         let raw = std::env::var("BAREMETAL_CONSERVATIVE_RASTER").unwrap_or_default();
-        conservative_offsets_for(&raw)
+        if raw.trim().eq_ignore_ascii_case("diag") {
+            return vec![(-0.5, -0.5), (0.5, 0.5)];
+        }
+        let n = match raw.trim().parse::<u32>().ok() {
+            Some(2) => 2,
+            Some(3) => 3,
+            Some(4..) => 5,
+            _ => 1,
+        };
+        conservative_grid(n)
     })
-}
-
-/// Pure parse of `BAREMETAL_CONSERVATIVE_RASTER` (unit-tested; keeps modes stable).
-fn conservative_offsets_for(raw: &str) -> Vec<(f32, f32)> {
-    let raw = raw.trim();
-    if raw.eq_ignore_ascii_case("diag") {
-        return vec![(-0.5, -0.5), (0.5, 0.5)];
-    }
-    if raw.eq_ignore_ascii_case("tri") {
-        // Top-left, top-right, bottom-centre: 3 extras (4 draws total vs 5 for mode 2).
-        return vec![(-0.5, -0.5), (0.5, -0.5), (0.0, 0.5)];
-    }
-    if raw.eq_ignore_ascii_case("tri2") {
-        // Two samples: 2 extras (3 draws total vs 5 for mode 2).
-        return vec![(-0.5, -0.35), (0.5, 0.35)];
-    }
-    let n = match raw.parse::<u32>().ok() {
-        Some(2) => 2,
-        Some(3) => 3,
-        Some(4..) => 5,
-        _ => 1,
-    };
-    conservative_grid(n)
 }
 
 /// `n`×`n` samples over [-0.5, 0.5], excluding the origin (the primary draw).
@@ -9544,7 +9529,7 @@ fn is_depth(f: MTLPixelFormat) -> bool {
 
 #[cfg(test)]
 mod conservative_tests {
-    use super::{conservative_grid, conservative_offsets_for};
+    use super::conservative_grid;
 
     #[test]
     fn conservative_grid_covers_the_pixel_square() {
@@ -9568,26 +9553,6 @@ mod conservative_tests {
         let five = conservative_grid(5);
         assert_eq!(five.len(), 24);
         assert!(five.contains(&(-0.25, 0.25)));
-    }
-
-    #[test]
-    fn conservative_offsets_for_modes() {
-        assert!(conservative_offsets_for("").is_empty());
-        assert!(conservative_offsets_for("0").is_empty());
-        assert_eq!(
-            conservative_offsets_for("diag"),
-            vec![(-0.5, -0.5), (0.5, 0.5)]
-        );
-        assert_eq!(
-            conservative_offsets_for("tri"),
-            vec![(-0.5, -0.5), (0.5, -0.5), (0.0, 0.5)]
-        );
-        assert_eq!(
-            conservative_offsets_for("tri2"),
-            vec![(-0.5, -0.35), (0.5, 0.35)]
-        );
-        assert_eq!(conservative_offsets_for("2").len(), 4);
-        assert_eq!(conservative_offsets_for("3").len(), 8);
     }
 }
 
