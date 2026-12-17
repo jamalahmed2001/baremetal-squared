@@ -1202,12 +1202,17 @@ pub enum StageHeapElem {
 }
 
 /// Resource-heap access summary of a single shader stage (`Binding::of`).
+/// `unbounded_textures` / `unbounded_buffers` split bindless kinds (fail closed by default).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageHeapAccess {
     /// Whether this stage has any unbounded resource-heap read or write.
     pub unbounded: bool,
     /// Whether any unbounded resource-heap handle in this stage is an unordered-access view.
     pub unbounded_writes: bool,
+    /// Unbounded texture/sampler descriptors (`ResourceKind` 1..=9).
+    pub unbounded_textures: bool,
+    /// Unbounded buffer/CBV/typed-buffer/RTAS/unknown descriptors.
+    pub unbounded_buffers: bool,
     /// Deduplicated statically-bounded resource-heap accesses of this stage.
     pub bounded: Vec<StageHeapElem>,
 }
@@ -1217,12 +1222,30 @@ impl Default for StageHeapAccess {
         StageHeapAccess {
             unbounded: true,
             unbounded_writes: true,
+            unbounded_textures: true,
+            unbounded_buffers: true,
             bounded: Vec::new(),
         }
     }
 }
 
 impl StageHeapAccess {
+    /// Proven: no unbounded resource-heap accesses of any kind.
+    pub fn none() -> Self {
+        StageHeapAccess {
+            unbounded: false,
+            unbounded_writes: false,
+            unbounded_textures: false,
+            unbounded_buffers: false,
+            bounded: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn effective_unbounded_buffers(&self) -> bool {
+        self.unbounded && self.unbounded_buffers
+    }
+
     pub(super) fn bound_root_pairs_into(
         &self,
         root: &RootArgs,
@@ -1280,12 +1303,24 @@ impl Binding {
     pub fn of(shader: &baremetal_shader::emit::HostShader) -> Binding {
         let info = analyze_dxil(&shader.dxil, &shader.user_data, shader.stage == baremetal_shader::HwStage::Cs);
         let shader_access = shader.stage_heap_access();
-        let (unbounded_textures, unbounded_buffers) = if !info.heap_access.unbounded {
+        // Prefer a proven texture/buffer split from either classifier. Fail closed to buffers
+        // only when an unbounded access is unannotated/unknown — never treat texture-only
+        // bindless as `unbounded_buffers` just because list/shader index resolvers disagree.
+        let mut heap_access = info.heap_access;
+        if !heap_access.unbounded && shader_access.any_unbounded() {
+            heap_access.unbounded = true;
+            heap_access.unbounded_writes |= shader_access.unbounded_writes;
+            heap_access.unbounded_textures = shader_access.unbounded_textures;
+            heap_access.unbounded_buffers = shader_access.unbounded_buffers;
+        } else if heap_access.unbounded && shader_access.any_unbounded() {
+            heap_access.unbounded_textures |= shader_access.unbounded_textures;
+            heap_access.unbounded_buffers |= shader_access.unbounded_buffers;
+            heap_access.unbounded_writes |= shader_access.unbounded_writes;
+        }
+        let (unbounded_textures, unbounded_buffers) = if !heap_access.unbounded {
             (false, false)
-        } else if shader_access.any_unbounded() {
-            (shader_access.unbounded_textures, shader_access.unbounded_buffers)
         } else {
-            (true, true)
+            (heap_access.unbounded_textures, heap_access.unbounded_buffers)
         };
         let typed_buffers = info.typed_buffers;
         let typed_buf_masks = info.typed_buf_masks;
@@ -1328,7 +1363,7 @@ impl Binding {
             heap_typed_buffers: typed_buffers && shader.heap && typed_buf_masks.is_none(),
             typed_buf_masks,
             heap: shader.heap,
-            heap_access: info.heap_access,
+            heap_access,
             unbounded_textures,
             unbounded_buffers,
             buffer_only: info.buffer_only,
@@ -1448,6 +1483,11 @@ struct DxilInfo {
     bake_buf_masks: Option<[u64; 16]>,
 }
 
+/// DXIL `ResourceKind` 1..=9 are textures/samplers; everything else (incl. unknown) is buffer-like.
+const fn dxil_texture_kind(kind: u32) -> bool {
+    matches!(kind, 1..=9)
+}
+
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
 /// 1. `TypedBuffer` operations (`dx.op.bufferLoad.*`, `dx.op.bufferStore.*`, or `dx.op.getDimensions`
 ///    on `ResourceProperties` kind `10`), and
@@ -1476,6 +1516,26 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             has_buffer_uav: true,
             bake_buf_masks: None,
         })
+}
+
+fn classify_unbounded_handle(
+    annotated: bool,
+    has_texture: bool,
+    has_buffer: bool,
+    unknown: bool,
+    writes: bool,
+    textures: &mut bool,
+    buffers: &mut bool,
+    unbounded_writes: &mut bool,
+) {
+    *unbounded_writes |= writes;
+    if !annotated || unknown || (!has_texture && !has_buffer) {
+        *textures = true;
+        *buffers = true;
+    } else {
+        *textures |= has_texture;
+        *buffers |= has_buffer;
+    }
 }
 
 fn decode_signed(raw: u64) -> i64 {
@@ -1552,6 +1612,9 @@ fn scan_dxil_info(
         typed_buffer: bool,
         texture_or_sampler: bool,
         other_kind: bool,
+        has_texture: bool,
+        has_buffer: bool,
+        unknown_props: bool,
     }
 
     use baremetal_backend::dxil::BitReader;
@@ -1593,6 +1656,8 @@ fn scan_dxil_info(
     let mut texture_reads = Vec::new();
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
+    let mut stage_unbounded_textures = false;
+    let mut stage_unbounded_buffers = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut has_buffer_uav = false;
     let mut typed_buf_masks = [0u64; 16];
@@ -1990,10 +2055,35 @@ fn scan_dxil_info(
                                                     handle.annotated = true;
                                                     handle.writes |= is_uav;
                                                     handle.typed_buffer |= may_be_typed_kind;
-                                                    if !is_uav && matches!(kind, Some(1..=9 | 14)) {
-                                                        handle.texture_or_sampler = true;
-                                                    } else {
-                                                        handle.other_kind = true;
+                                                    // Hazard split uses ResourceKind 1..=9 as textures; bake/sbuf
+                                                    // keeps the prior `1..=9 | 14` grouping for texture_or_sampler.
+                                                    match kind {
+                                                        Some(k) if dxil_texture_kind(k) => {
+                                                            handle.has_texture = true;
+                                                            if !is_uav {
+                                                                handle.texture_or_sampler = true;
+                                                            } else {
+                                                                handle.other_kind = true;
+                                                            }
+                                                        }
+                                                        Some(14) => {
+                                                            handle.has_buffer = true;
+                                                            if !is_uav {
+                                                                handle.texture_or_sampler = true;
+                                                            } else {
+                                                                handle.other_kind = true;
+                                                            }
+                                                        }
+                                                        Some(_) => {
+                                                            handle.has_buffer = true;
+                                                            handle.other_kind = true;
+                                                        }
+                                                        None => {
+                                                            handle.unknown_props = true;
+                                                            handle.has_texture = true;
+                                                            handle.has_buffer = true;
+                                                            handle.other_kind = true;
+                                                        }
                                                     }
                                                     if !is_uav && kind == Some(11) {
                                                         raw = Some(handle.index);
@@ -2044,6 +2134,9 @@ fn scan_dxil_info(
                                                             texture_or_sampler: false,
                                                             other_kind: false,
                                                             typed_buffer: false,
+                                                            has_texture: false,
+                                                            has_buffer: false,
+                                                            unknown_props: false,
                                                         });
                                                     }
                                                     _ => {
@@ -2058,6 +2151,9 @@ fn scan_dxil_info(
                                                             texture_or_sampler: false,
                                                             other_kind: true,
                                                             typed_buffer: true,
+                                                            has_texture: true,
+                                                            has_buffer: true,
+                                                            unknown_props: true,
                                                         });
                                                     }
                                                 }
@@ -2493,7 +2589,16 @@ fn scan_dxil_info(
                                 }
                             } else {
                                 stage_unbounded = true;
-                                stage_unbounded_writes |= writes;
+                                classify_unbounded_handle(
+                                    handle.annotated,
+                                    handle.has_texture,
+                                    handle.has_buffer,
+                                    handle.unknown_props,
+                                    writes,
+                                    &mut stage_unbounded_textures,
+                                    &mut stage_unbounded_buffers,
+                                    &mut stage_unbounded_writes,
+                                );
                                 if may_be_typed {
                                     typed_buf_unbounded = true;
                                 }
@@ -2521,6 +2626,14 @@ fn scan_dxil_info(
     } else {
         None
     };
+    let (unbounded_textures, unbounded_buffers) = if !stage_unbounded {
+        (false, false)
+    } else if !complete {
+        // Incomplete DXIL parse: fail closed on both kinds.
+        (true, true)
+    } else {
+        (stage_unbounded_textures, stage_unbounded_buffers)
+    };
     Some(DxilInfo {
         typed_buffers,
         typed_buf_masks,
@@ -2529,6 +2642,8 @@ fn scan_dxil_info(
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
             unbounded_writes: stage_unbounded_writes,
+            unbounded_textures,
+            unbounded_buffers,
             bounded: stage_bounded,
         },
         texture_indices,
@@ -4682,5 +4797,68 @@ mod title_view_cost {
             let ic = Binding { dwords: 8, name: name.into(), ..Binding::default() };
             assert!(ic.layout().unwrap().bounds_checked, "{name} must stay bounds-checked");
         }
+    }
+
+    #[test]
+    fn unbounded_texture_only_does_not_set_unbounded_buffers() {
+        use super::{Binding, StageHeapAccess};
+        use baremetal_shader::emit::HostShader;
+
+        let tex_only = Binding {
+            heap_access: StageHeapAccess {
+                unbounded: true,
+                unbounded_writes: false,
+                unbounded_textures: true,
+                unbounded_buffers: false,
+                bounded: Vec::new(),
+            },
+            unbounded_textures: true,
+            unbounded_buffers: false,
+            ..Binding::default()
+        };
+        assert!(tex_only.effective_unbounded_textures());
+        assert!(!tex_only.effective_unbounded_buffers());
+        assert!(!tex_only.heap_access.effective_unbounded_buffers());
+
+        let buf_only = Binding {
+            heap_access: StageHeapAccess {
+                unbounded: true,
+                unbounded_writes: false,
+                unbounded_textures: false,
+                unbounded_buffers: true,
+                bounded: Vec::new(),
+            },
+            unbounded_textures: false,
+            unbounded_buffers: true,
+            ..Binding::default()
+        };
+        assert!(!buf_only.effective_unbounded_textures());
+        assert!(buf_only.effective_unbounded_buffers());
+
+        let empty = HostShader {
+            stage: baremetal_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![],
+            samplers: vec![],
+            static_samplers: vec![],
+            root_cbvs: vec![],
+            root_srvs: vec![],
+            root_uavs: vec![],
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            sampler_words: false,
+            heap: true,
+            heap_writes: false,
+            view_marks: false,
+            splits: vec![],
+            table_entries: vec![],
+            uses_hw_rt: false,
+        };
+        let fail_closed = Binding::of(&empty);
+        assert!(fail_closed.heap_access.unbounded);
+        assert!(fail_closed.unbounded_textures);
+        assert!(fail_closed.unbounded_buffers);
+        assert!(fail_closed.effective_unbounded_buffers());
     }
 }

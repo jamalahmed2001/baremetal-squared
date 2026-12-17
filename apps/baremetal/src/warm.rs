@@ -427,6 +427,39 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
     recent.into_iter().map(|(_, p, size)| (p, size)).collect()
 }
 
+fn parse_pso_manifest(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut parts = line.split_whitespace();
+        let Some(kind) = parts.next() else { continue };
+        if !matches!(kind, "compute" | "render" | "mesh") {
+            continue;
+        }
+        for hash in parts {
+            if hash.contains('=') {
+                break;
+            }
+            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && seen.insert(hash.to_ascii_lowercase()) {
+                out.push(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Hashes from `BAREMETAL_PSO_MANIFEST` (`compute`/`render`/`mesh` lines); empty if unset.
+fn pso_manifest_hashes() -> Vec<String> {
+    let Ok(path) = std::env::var("BAREMETAL_PSO_MANIFEST") else {
+        return Vec::new();
+    };
+    let path = path.trim();
+    if path.is_empty() || path == "0" {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path).ok().map(|t| parse_pso_manifest(&t)).unwrap_or_default()
+}
+
 /// Before a run starts the title (`BAREMETAL_PREWARM_FIRST=0` turns it off): the containers the
 /// last runs used are translated on every core, then the compute pipelines of those a run bound
 /// are made into the host's library, while the window shows [`PROGRESS`]. The title's own timers
@@ -441,10 +474,55 @@ pub fn before_title() {
         let metadata = std::fs::metadata(&p).ok()?;
         Some((p, metadata.modified().ok()?, metadata.len()))
     });
-    let first = baremetal_gpu::shader_cache::first_binds_file()
+    let first_file = baremetal_gpu::shader_cache::first_binds_file()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let first: Vec<&str> = first.lines().map(str::trim).collect();
+    let mut first_owned: Vec<String> = first_file
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let manifest = pso_manifest_hashes();
+    if !manifest.is_empty() {
+        let mut known: HashSet<String> = first_owned.iter().cloned().collect();
+        let mut added = 0usize;
+        for hash in &manifest {
+            if known.insert(hash.clone()) {
+                first_owned.push(hash.clone());
+                added += 1;
+            }
+        }
+        tracing::info!(
+            manifest = manifest.len(),
+            added,
+            "PSO manifest hashes merged into first-binds for prewarm"
+        );
+        let want: HashSet<&str> = manifest.iter().map(String::as_str).collect();
+        let pairs: Vec<_> = shaders::linked_pairs()
+            .into_iter()
+            .filter(|(mesh, pixel)| {
+                fn name(p: &PathBuf) -> Option<&str> {
+                    p.file_name().and_then(|n| n.to_str())
+                }
+                name(mesh).is_some_and(|h| want.contains(h))
+                    || pixel.as_ref().and_then(name).is_some_and(|h| want.contains(h))
+            })
+            .collect();
+        if !pairs.is_empty() {
+            let link_workers = cores().min(pairs.len()).max(1);
+            let [cached, linked, refused, damaged] = link(&pairs, link_workers);
+            tracing::info!(
+                pairs = pairs.len(),
+                cached,
+                linked,
+                refused,
+                damaged,
+                "mesh pairs linked before the title from PSO manifest"
+            );
+        }
+    }
+    let first: Vec<&str> = first_owned.iter().map(String::as_str).collect();
     let (files, sizes): (Vec<_>, Vec<_>) = select(dated.collect(), &first).into_iter().unzip();
     if files.is_empty() {
         return;
@@ -455,8 +533,9 @@ pub fn before_title() {
         shaders::read_kept(&files[i]).is_some_and(|container| shaders::cached(&container))
     });
     PROGRESS.start(1, files.len(), Some(eta));
-    // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
-    // shaders it registers, and the others cost about 1 s of Metal's compiler each.
+    // Only those a run bound (first-binds + optional PSO manifest): a run makes a few hundred
+    // compute pipelines of some 2,700 compute shaders it registers, and the others cost about 1 s
+    // of Metal's compiler each.
     let bound: HashSet<&str> = first.iter().copied().collect();
     let ([cached_ok, translated, refused, damaged, cached_refused], compute) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
@@ -586,6 +665,28 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_pso_manifest_keeps_unique_shader_hashes() {
+        let text = "\
+# comment
+compute b4101c1d5cf8a990
+mesh c5687f9ec96848e8 3847458f4cebb0ba color=[Rgba8Unorm] depth=Some(D32Float)
+render 43cfb5b69105e332 0ce887704e52e51d
+compute b4101c1d5cf8a990
+skip-this
+";
+        assert_eq!(
+            parse_pso_manifest(text),
+            [
+                "b4101c1d5cf8a990",
+                "c5687f9ec96848e8",
+                "3847458f4cebb0ba",
+                "43cfb5b69105e332",
+                "0ce887704e52e51d",
+            ]
+        );
+    }
 
     /// A container a run kept is, after the warm-up, where the run looks for
     /// its translation; a second warm-up finds it there, and a damaged file

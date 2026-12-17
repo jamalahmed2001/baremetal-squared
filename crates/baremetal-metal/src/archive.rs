@@ -44,6 +44,20 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// is a file of its own, which every later run opens and searches, so writes are few.
 const WRITE_EVERY: Duration = Duration::from_secs(60);
 
+/// Faster archive flush while `BAREMETAL_PSO_MANIFEST` captures a run (graphics/mesh need the file).
+const WRITE_EVERY_MANIFEST: Duration = Duration::from_secs(15);
+
+fn write_every() -> Duration {
+    use std::sync::OnceLock;
+    static EVERY: OnceLock<Duration> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        match std::env::var("BAREMETAL_PSO_MANIFEST") {
+            Ok(v) if !v.trim().is_empty() && v.trim() != "0" => WRITE_EVERY_MANIFEST,
+            _ => WRITE_EVERY,
+        }
+    })
+}
+
 /// A run's timed writes (those [`WRITE_EVERY`] sets off, not full archives) after which the wait
 /// doubles, again and again up to [`MAX_DOUBLINGS`]: a long run that misses a little all the time
 /// wrote a file a minute, and every later run opens and searches them all. With this a run makes
@@ -385,7 +399,7 @@ impl Archive {
                 // A round that left pipelines queued goes again at once, nearly (#217).
                 std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
-                left = a.round(SAVE_EVERY, WRITE_EVERY);
+                left = a.round(SAVE_EVERY, write_every());
                 let looked = a.looked_counts();
                 if trace_archive() && looked != logged {
                     eprintln!(

@@ -58,6 +58,12 @@ pub(super) fn resource_barriers_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() != Ok("0"))
 }
 
+/// `BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS=1` (default off): exact root MTLTexture + buffer resource barriers.
+pub(super) fn tex_resource_barriers_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() == Ok("1"))
+}
+
 /// Exact typed-buffer flag (`srt54558 #211`); image-only sampling does not need texture L1 flush.
 #[inline]
 pub(super) fn dispatch_reads_textures_or_typed(d: &Dispatch<'_, Metal>) -> bool {
@@ -386,6 +392,13 @@ mod tests {
         // Default ON unless env is exactly "0" (OnceLock; value stable for the process).
         let off = std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() == Ok("0");
         assert_eq!(resource_barriers_enabled(), !off);
+    }
+
+    #[test]
+    fn tex_resource_barriers_gate_defaults_off() {
+        // Default OFF unless env is exactly "1" (OnceLock; value stable for the process).
+        let on = std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() == Ok("1");
+        assert_eq!(tex_resource_barriers_enabled(), on);
     }
 
     #[test]
