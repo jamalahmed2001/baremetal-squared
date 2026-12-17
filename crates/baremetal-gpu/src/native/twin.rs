@@ -23,7 +23,8 @@
 //!   more than it reads) and from its depth target. As on the D3D12 host, shaders that index
 //!   the heap themselves move nothing.
 //!
-//! Models slice 0. Writable views select mip 0, while shader-resource views can read its mip chain.
+//! A depth array gets an array twin with as many slices (the shadow-cube caches' copies write
+//! every slice). Writable views select mip 0, while shader-resource views can read its mip chain.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -47,6 +48,7 @@ pub(super) struct Twin<B: GraphicsBackend> {
     pub planes: Vec<Plane<B>>,
     size: [usize; 2],
     mips: usize,
+    layers: usize,
     /// Which side is newer as of the commands planned so far.
     pub newer: Cell<u8>,
 }
@@ -61,7 +63,8 @@ pub(super) fn plane_view(format: Format, mips: Option<(u32, u32)>, swizzle: [u8;
     } else {
         ((0, 1), ViewDesc::IDENTITY)
     };
-    ViewDesc { format, dim: None, mips, slices: (0, 1), swizzle }
+    // Every slice: the backend cuts the range to the twin's layers (one for a plain 2D twin).
+    ViewDesc { format, dim: None, mips, slices: (0, usize::MAX), swizzle }
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -84,14 +87,15 @@ impl<B: GraphicsBackend> Twin<B> {
         }
         let (w, h) = (desc.width, desc.height);
         let mips = if preserve_view() { desc.mips } else { 1 };
+        let layers = desc.depth_or_layers.max(1);
         let mut planes = Vec::new();
         for &(format, bytes) in formats {
             let texture = backend.create_texture(&TextureDesc {
-                dim: TexDim::D2,
+                dim: if layers > 1 { TexDim::D2Array } else { TexDim::D2 },
                 format,
                 width: w,
                 height: h,
-                depth_or_layers: 1,
+                depth_or_layers: layers,
                 mips,
                 // Attachable: an unordered access clear is a render pass's load action.
                 render_target: true,
@@ -99,7 +103,7 @@ impl<B: GraphicsBackend> Twin<B> {
             })?;
             planes.push(Plane { texture: Rc::new(texture), bytes });
         }
-        Ok(Twin { depth: depth.clone(), planes, size: [w, h], mips, newer: Cell::new(DEPTH) })
+        Ok(Twin { depth: depth.clone(), planes, size: [w, h], mips, layers, newer: Cell::new(DEPTH) })
     }
 
     /// Width and height.
@@ -109,19 +113,22 @@ impl<B: GraphicsBackend> Twin<B> {
 
     /// The blits that bring one side up to date from the other.
     pub(super) fn copy(&self, to_depth: bool) -> Vec<BlitOp<'_, B>> {
-        let mut ops = Vec::with_capacity(self.mips * self.planes.len());
+        let mut ops = Vec::with_capacity(self.mips * self.layers * self.planes.len());
         for mip in 0..self.mips {
             let [w, h] = self.size.map(|n| (n >> mip).max(1));
-            for (i, p) in self.planes.iter().enumerate() {
-                ops.push(BlitOp::CopyDepthPlane {
-                    texture: self.depth.as_ref(),
-                    color: p.texture.as_ref(),
-                    mip,
-                    stencil: i == 1,
-                    to_texture: to_depth,
-                    size: [w, h],
-                    row_pitch: w * p.bytes,
-                });
+            for slice in 0..self.layers {
+                for (i, p) in self.planes.iter().enumerate() {
+                    ops.push(BlitOp::CopyDepthPlane {
+                        texture: self.depth.as_ref(),
+                        color: p.texture.as_ref(),
+                        mip,
+                        slice,
+                        stencil: i == 1,
+                        to_texture: to_depth,
+                        size: [w, h],
+                        row_pitch: w * p.bytes,
+                    });
+                }
             }
         }
         ops
