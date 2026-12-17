@@ -1344,11 +1344,13 @@ fn partition_remirror_spans_into<const PARTS: usize>(
 const STAMP_PRESENT: u8 = 1 << 0;
 const STAMP_FIXED_NULL: u8 = 1 << 1;
 const STAMP_MEMORY_INDEPENDENT: u8 = 1 << 2;
-const STAMP_QUICK_BUFFER: u8 = 1 << 3;
+pub(super) const STAMP_QUICK_BUFFER: u8 = 1 << 3;
 const STAMP_KIND_MASK: u8 = 0b11 << 4;
 const STAMP_KIND_NONE: u8 = 0 << 4;
 const STAMP_KIND_DIRECT_POOL: u8 = 1 << 4;
 const STAMP_KIND_RESOURCE: u8 = 2 << 4;
+pub(super) const STAMP_NO_TITLE: u8 = 1 << 6;
+pub(super) const STAMP_NO_IMAGE: u8 = 1 << 7;
 
 /// Atomically updatable stamp epoch so parallel remirror workers can revalidate in place.
 #[repr(transparent)]
@@ -1498,6 +1500,28 @@ impl MirrorStamp {
     #[inline(always)]
     pub(super) fn quick_buffer(&self) -> bool {
         self.flags.get() & STAMP_QUICK_BUFFER != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn flags_u8(&self) -> u8 {
+        self.flags.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn with_extra_flags(mut self, extra: u8) -> Self {
+        // SAFETY: `STAMP_PRESENT` remains set.
+        self.flags = unsafe { std::num::NonZeroU8::new_unchecked(self.flags.get() | extra) };
+        self
+    }
+
+    #[inline(always)]
+    pub(super) fn no_title(flags: u8) -> bool {
+        flags & STAMP_NO_TITLE != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn no_image(flags: u8) -> bool {
+        flags & STAMP_NO_IMAGE != 0
     }
 
     #[cfg(test)]

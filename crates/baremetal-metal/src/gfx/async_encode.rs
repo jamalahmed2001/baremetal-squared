@@ -84,7 +84,7 @@ pub fn drain() {
 
 /// Copies FIFO-worker fence carry back onto `queue` after [`drain`] before non-async submits.
 #[inline]
-pub(super) fn sync_queue_fence_state(queue: &Queue) {
+pub(crate) fn sync_queue_fence_state(queue: &Queue) {
     let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
     if let Some((started, prior_render)) = worker_fence_state()
         .lock()
@@ -100,7 +100,7 @@ pub(super) fn sync_queue_fence_state(queue: &Queue) {
         .remove(&queue_id)
         && seq > 0
     {
-        queue.3.set(seq);
+        queue.3.set(queue.3.get().max(seq));
     }
 }
 
@@ -1899,6 +1899,7 @@ impl Metal {
                 initial_waits.push(pair);
             }
         }
+        let pending_event = queue.pending_event_seq();
         let base_seq = queue.3.get();
 
         if let Some((_, ring_idx, ref header_vas)) = rt_bind {
@@ -1965,9 +1966,9 @@ impl Metal {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
             }
             if use_queue_fence {
-                if base_seq > 0 {
-                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
-                    queue.3.set(0);
+                if pending_event > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending_event);
+                    queue.mark_event_drained(pending_event);
                 }
                 let qf = queue_fence
                     .as_ref()
@@ -2019,22 +2020,23 @@ impl Metal {
         }
         cb.enqueue();
 
-        // Fence-ordered: drain a prior shared-event once, then clear `.3` (no per-CB signal).
+        // Fence-ordered: drain a prior shared-event once via `.9` (never rewind `.3`).
+        // signal_seq is only emitted on refuse-fill fallback; bump `.3` then via sync.
         let (wait_seq, signal_seq) = if use_queue_fence {
             let wait = if waits_encoded {
                 0
-            } else if base_seq > 0 {
-                queue.3.set(0);
-                base_seq
+            } else if pending_event > 0 {
+                queue.mark_event_drained(pending_event);
+                pending_event
             } else {
                 0
             };
-            // signal_seq=1 only matters on refuse-fill event fallback inside encode_and_commit_chunk_ex.
-            (wait, 1u64)
+            (wait, queue.3.get().saturating_add(1))
         } else {
-            queue.3.set(base_seq + 1);
-            let wait = if waits_encoded { 0 } else { base_seq };
-            (wait, base_seq + 1)
+            let prev = queue.3.get();
+            let next = queue.next_event_seq();
+            let wait = if waits_encoded { 0 } else { prev };
+            (wait, next)
         };
 
         // 4. Capture flat-slab owned passes + plans (or empty bundle for 0-pass fence signal CBs).

@@ -116,21 +116,22 @@ impl<T> Entries<T> {
         old
     }
 
-    /// In-place replace: run `pred` on the old value (if any) before overwriting. Same bookkeeping as [`Self::insert`].
+    /// In-place replace: run `f` on the old value (if any) before overwriting. Same bookkeeping as [`Self::insert`].
     #[inline]
-    pub fn replace_with_prev_pred(
+    pub fn replace_with_prev_map<R>(
         &mut self,
         index: usize,
         value: T,
-        pred: impl FnOnce(&T) -> bool,
-    ) -> bool {
+        f: impl FnOnce(Option<&T>) -> R,
+    ) -> R {
         match self.dense.as_mut().and_then(|d| d.slot(index, true)) {
             Some(slot) => {
-                let pred_result = if let Some(old) = slot.as_mut() {
-                    let r = pred(old);
+                let r = if let Some(old) = slot.as_mut() {
+                    let r = f(Some(old));
                     *old = value;
                     r
                 } else {
+                    let r = f(None);
                     *slot = Some(value);
                     if !self.page_live.is_empty() {
                         let p = index / PAGE;
@@ -145,25 +146,29 @@ impl<T> Entries<T> {
                         *self.slot_bits.get_unchecked_mut(index >> 6) |= 1u64 << (index & 63);
                     }
                     self.occupied += 1;
-                    false
+                    r
                 };
                 self.version = self.version.wrapping_add(1);
-                pred_result
+                r
             }
             None => {
-                if let Some(old) = self.sparse.get(&index) {
-                    let pred_result = pred(old);
-                    self.sparse.insert(index, value);
-                    self.version = self.version.wrapping_add(1);
-                    pred_result
-                } else {
-                    self.sparse.insert(index, value);
-                    self.occupied += 1;
-                    self.version = self.version.wrapping_add(1);
-                    false
-                }
+                let r = f(self.sparse.get(&index));
+                self.occupied += usize::from(self.sparse.insert(index, value).is_none());
+                self.version = self.version.wrapping_add(1);
+                r
             }
         }
+    }
+
+    /// In-place replace: run `pred` on the old value (if any) before overwriting. Same bookkeeping as [`Self::insert`].
+    #[inline]
+    pub fn replace_with_prev_pred(
+        &mut self,
+        index: usize,
+        value: T,
+        pred: impl FnOnce(&T) -> bool,
+    ) -> bool {
+        self.replace_with_prev_map(index, value, |old| old.map_or(false, pred))
     }
 
     #[inline]

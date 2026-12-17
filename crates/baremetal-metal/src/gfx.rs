@@ -4725,13 +4725,14 @@ impl GraphicsBackend for Metal {
         }
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        // Fence-ordered CBs drain a prior event once, then clear `.3` so later fence CBs skip it.
+        // Fence-ordered CBs drain a prior event once via `event_drained_seq` (keeping `.3` monotonic).
         if fence_ordered {
-            if queue.3.get() > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
-                queue.3.set(0);
+            let pending = queue.pending_event_seq();
+            if pending > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
+                queue.mark_event_drained(pending);
             }
-        } else if queue.3.get() > 0 {
+        } else if queue.pending_event_seq() > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();

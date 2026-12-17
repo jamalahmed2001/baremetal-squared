@@ -376,6 +376,7 @@ pub struct Queue(
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
+    /// `.3` is strictly monotonic (`MTLSharedEvent` never rewinds); never reset it to 0.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
     /// Persistent pool of `MTLFence`s reused across command buffers on this ordered queue.
@@ -389,6 +390,8 @@ pub struct Queue(
     pub(crate) std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLFence>>>>,
     /// Whether `.7` was updated by a prior fence-ordered command buffer on this queue.
     pub(crate) std::cell::Cell<bool>,
+    /// Highest `.3` value already waited on by a fence-ordered CB (`event_drained_seq`).
+    pub(crate) std::cell::Cell<u64>,
 );
 
 impl Queue {
@@ -433,11 +436,37 @@ impl Queue {
         self.6.set(false);
     }
 
+    /// Shared-event sequence still owed before fence-ordered work (0 once drained through `.9`).
+    #[inline]
+    pub(crate) fn pending_event_seq(&self) -> u64 {
+        let s = self.3.get();
+        if s > self.9.get() { s } else { 0 }
+    }
+
+    /// Records that fence-ordered work has waited through `seq` on `.2` (does not rewind `.3`).
+    #[inline]
+    pub(crate) fn mark_event_drained(&self, seq: u64) {
+        self.9.set(self.9.get().max(seq));
+    }
+
+    /// Allocates the next strictly monotonic shared-event sequence value on `.3`.
+    #[inline]
+    pub(crate) fn next_event_seq(&self) -> u64 {
+        let n = self.3.get() + 1;
+        self.3.set(n);
+        n
+    }
+
     /// Number of committed command buffers on this queue not yet completed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_cbs(&self) -> u64 {
         if self.1.get() {
-            self.3.get().saturating_sub(self.2.signaledValue())
+            if self.fence_started() {
+                let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
+                crate::gfx::queue_flights_in_flight(queue_id)
+            } else {
+                self.3.get().saturating_sub(self.2.signaledValue())
+            }
         } else {
             let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
             crate::gfx::queue_flights_in_flight(queue_id)
@@ -447,7 +476,26 @@ impl Queue {
     /// Block until every command buffer already committed to this queue has completed on the GPU.
     pub fn wait_idle(&self) {
         objc2::rc::autoreleasepool(|_| {
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(self);
             if self.1.get() {
+                if self.fence_started()
+                    && let Some(qf) = self.7.borrow().clone()
+                {
+                    if let Some(cb) = self.0.commandBuffer() {
+                        let pending = self.pending_event_seq();
+                        if pending > 0 && self.2.signaledValue() < pending {
+                            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), pending);
+                        }
+                        if let Some(blit) = cb.blitCommandEncoder() {
+                            blit.waitForFence(&qf);
+                            blit.endEncoding();
+                        }
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                    }
+                    return;
+                }
                 let target = self.3.get();
                 if target == 0 || self.2.signaledValue() >= target {
                     return;
@@ -473,7 +521,27 @@ impl Queue {
     ) -> bool {
         let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
         objc2::rc::autoreleasepool(|_| {
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(self);
             if self.1.get() {
+                if self.fence_started()
+                    && let Some(qf) = self.7.borrow().clone()
+                {
+                    let Some(cb) = self.0.commandBuffer() else {
+                        return false;
+                    };
+                    let pending = self.pending_event_seq();
+                    if pending > 0 && self.2.signaledValue() < pending {
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), pending);
+                    }
+                    if let Some(blit) = cb.blitCommandEncoder() {
+                        blit.waitForFence(&qf);
+                        blit.endEncoding();
+                    }
+                    cb.encodeSignalEvent_value(ev, val);
+                    cb.commit();
+                    return true;
+                }
                 let target = self.3.get();
                 if target == 0 || self.2.signaledValue() >= target {
                     return false;
@@ -1472,6 +1540,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             std::cell::Cell::new(false),
             Default::default(),
             std::cell::Cell::new(false),
+            std::cell::Cell::new(0),
         );
         if crate::mtl4::mtl4_enabled() {
             // Eager create so residency mirroring and first submit share one fail-closed path.
@@ -2078,6 +2147,43 @@ mod tests {
             indirect: None,
             count: None,
             barrier_before: crate::backend::BarrierBefore::Required,
+        }
+    }
+
+    /// `event_drained_seq` must keep `.3` monotonic across event → fence → event, and
+    /// `signal_event_gpu` must still commit when `fence_started`.
+    #[test]
+    fn pending_event_seq_monotonic_across_fence_drain() {
+        let Ok(m) = Metal::new() else { return };
+        let q = m.create_queue().unwrap();
+        q.1.set(true);
+
+        assert_eq!(q.next_event_seq(), 1);
+        assert_eq!(q.pending_event_seq(), 1);
+        q.mark_event_drained(1);
+        assert_eq!(q.3.get(), 1, "must not reset shared-event counter");
+        assert_eq!(q.pending_event_seq(), 0);
+
+        assert_eq!(q.next_event_seq(), 2);
+        assert_eq!(q.pending_event_seq(), 2);
+        q.mark_event_drained(2);
+        assert_eq!(q.3.get(), 2);
+        assert_eq!(q.pending_event_seq(), 0);
+
+        let _ = q.queue_fence(&m.dev).expect("queue fence");
+        q.set_fence_started(true);
+        let ev = crate::gfx::track_event(m.dev.newSharedEvent().expect("shared event"));
+        assert!(
+            q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 1),
+            "fence-started path must commit a signal CB"
+        );
+        let start = std::time::Instant::now();
+        while ev.signaledValue() < 1 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "signal_event_gpu did not raise the event"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
