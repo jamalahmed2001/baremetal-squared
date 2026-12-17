@@ -46,8 +46,8 @@ kernel void scale_alpha_light(constant float &scale [[buffer(0)]],
 #define CX 64
 #define CY 36
 #define CELLS 2304
-#define PX 160
-#define PY 90
+#define PX 80
+#define PY 45
 #define FLOOR_AT (2 * CELLS + 1)
 #define POINTS_VALID (FLOOR_AT + 1)
 struct Estimate {
@@ -234,7 +234,7 @@ kernel void raise_light(constant Estimate &s [[buffer(0)]],
         float noise = fract(52.9829189f * fract(dot((float2)p, float2(0.06711056f, 0.00583715f))));
         if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {
             float shut = 0.0f;
-            const int N = 12;
+            const int N = 6;
             for (int i = 0; i < N; i++) {
                 float a = i * 2.399963f + noise * 6.2831853f;
                 float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5f) / N) * px);
