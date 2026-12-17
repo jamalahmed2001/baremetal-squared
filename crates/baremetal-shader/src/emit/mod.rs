@@ -373,7 +373,6 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     // Apple Silicon math speedups (off by default; isolate cache buckets).
     "BAREMETAL_LEGACY_MUL",
     "BAREMETAL_FAST_MINMAX",
-    "BAREMETAL_DXIL_FASTMATH",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -621,74 +620,6 @@ pub(crate) fn fast_minmax_enabled() -> bool {
         std::env::var("BAREMETAL_FAST_MINMAX")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
-    })
-}
-
-/// `BAREMETAL_DXIL_FASTMATH`: LLVM 3.7 FastMathFlags on float/half binops (default 0, cache-keyed).
-thread_local! {
-    static FORCE_DXIL_FASTMATH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-pub(crate) fn dxil_fastmath_flags() -> u64 {
-    if let Some(v) = FORCE_DXIL_FASTMATH.get() {
-        return v;
-    }
-    static FLAGS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLAGS.get_or_init(|| parse_dxil_fastmath(std::env::var("BAREMETAL_DXIL_FASTMATH").ok().as_deref()))
-}
-
-fn parse_dxil_fastmath(value: Option<&str>) -> u64 {
-    match value.map(str::trim) {
-        Some("1" | "fast") => 0x1f,
-        Some("arcp") => 0x1e,
-        Some("safe") => 0x0e,
-        _ => 0,
-    }
-}
-
-pub(crate) fn with_dxil_fastmath_flags<R>(flags: Option<u64>, f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<u64>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            FORCE_DXIL_FASTMATH.set(self.0);
-        }
-    }
-    let prev = FORCE_DXIL_FASTMATH.get();
-    FORCE_DXIL_FASTMATH.set(flags);
-    let _guard = Guard(prev);
-    f()
-}
-
-/// Minimal pixel DXIL with one float `fmul` carrying FastMathFlags `fmf` (MSC smoke).
-#[doc(hidden)]
-pub fn dxil_float_binop_smoke(fmf: u64) -> Vec<u8> {
-    with_dxil_fastmath_flags(Some(fmf), || {
-        use bitcode::{Attr, Bin, Term};
-        use container::SigElement;
-        use shader::Shader;
-        let mut s = Shader::new(true);
-        s.outputs.push(SigElement {
-            name: "SV_Target".into(),
-            index: 0,
-            kind: 16,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        });
-        let b = s.entry;
-        let (a, c) = (s.m.f32(1.0f32.to_bits()), s.m.f32(2.0f32.to_bits()));
-        let prod = s.m.bin(b, Bin::Mul, a, c);
-        let zero = s.m.f32(0.0f32.to_bits());
-        for (ch, v) in [(0u8, prod), (1, zero), (2, zero), (3, s.m.f32(1.0f32.to_bits()))] {
-            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(ch), v];
-            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
-        }
-        s.m.terminate(b, Term::Ret);
-        s.finish()
     })
 }
 
@@ -2287,26 +2218,16 @@ mod tests {
         use super::switches_from;
         assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_LEGACY_MUL"));
         assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_FAST_MINMAX"));
-        assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_DXIL_FASTMATH"));
         let unset = switches_from(|_| None);
         assert!(!unset.contains("BAREMETAL_LEGACY_MUL"));
         assert!(!unset.contains("BAREMETAL_FAST_MINMAX"));
-        assert!(!unset.contains("BAREMETAL_DXIL_FASTMATH"));
         let set = switches_from(|n| match n {
             "BAREMETAL_LEGACY_MUL" => Some("plain".into()),
             "BAREMETAL_FAST_MINMAX" => Some("1".into()),
-            "BAREMETAL_DXIL_FASTMATH" => Some("fast".into()),
             _ => None,
         });
         assert!(set.contains("BAREMETAL_LEGACY_MUL=plain\n"));
         assert!(set.contains("BAREMETAL_FAST_MINMAX=1\n"));
-        assert!(set.contains("BAREMETAL_DXIL_FASTMATH=fast\n"));
-        assert_eq!(super::parse_dxil_fastmath(Some("1")), 0x1f);
-        assert_eq!(super::parse_dxil_fastmath(Some("fast")), 0x1f);
-        assert_eq!(super::parse_dxil_fastmath(Some("arcp")), 0x1e);
-        assert_eq!(super::parse_dxil_fastmath(Some("safe")), 0x0e);
-        assert_eq!(super::parse_dxil_fastmath(None), 0);
-        assert_eq!(super::parse_dxil_fastmath(Some("0")), 0);
     }
 
     /// Every switch the translator reads from the environment is a translation
