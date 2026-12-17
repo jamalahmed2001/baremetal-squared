@@ -372,8 +372,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let write_addresses = |pages: &Pages<B>, base: *mut u32, index: usize, address: &[u32; 8]| {
             let at = 8 * index;
             // SAFETY: address tables allocate 8 dwords per heap slot; `base` is that table.
+            // Branchless 4×u64 XOR-OR compare (4 registers) instead of slice/`memcmp`.
             let same = unsafe {
-                std::slice::from_raw_parts(base.add(at), 8) == address.as_slice()
+                let p = base.add(at).cast::<[u64; 4]>();
+                let cur = p.read_unaligned();
+                let want: [u64; 4] = std::mem::transmute(*address);
+                ((cur[0] ^ want[0]) | (cur[1] ^ want[1]) | (cur[2] ^ want[2]) | (cur[3] ^ want[3]))
+                    == 0
             };
             if !same {
                 pages.write_at(at, address);

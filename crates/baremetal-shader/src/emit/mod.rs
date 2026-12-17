@@ -373,6 +373,9 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     // Apple Silicon math speedups (off by default; isolate cache buckets).
     "BAREMETAL_LEGACY_MUL",
     "BAREMETAL_FAST_MINMAX",
+    // Apple AGX occupancy / packing (off by default; isolate cache buckets).
+    "BAREMETAL_AGX_EXCHANGE_SLIM",
+    "BAREMETAL_AGX_FP16_SAT",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -656,21 +659,114 @@ pub(crate) fn parse_typed_buf_v2_pass(value: Option<&str>) -> u32 {
     }
 }
 
-/// Stub for MetalX's AGX FP16 sat opt (off by default for bit-exact parity).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AgxFp16SatOpt {
-    Off,
+/// `BAREMETAL_AGX_EXCHANGE_SLIM=1`: shrink Wave64 `xchg` threadgroup scratch from
+/// one dword per lane to one dword per host half when every exchange indexes by
+/// half (`f >> 5`). Off by default (bit-exact; cache-keyed).
+pub(crate) fn agx_exchange_slim_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AGX_EXCHANGE_SLIM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_AGX_EXCHANGE_SLIM")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "on")
+        )
+    })
 }
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AGX_EXCHANGE_SLIM: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with [`agx_exchange_slim_enabled`] overridden on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn with_agx_exchange_slim<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_AGX_EXCHANGE_SLIM.set(self.0);
+        }
+    }
+    let _guard = Restore(TEST_AGX_EXCHANGE_SLIM.replace(Some(on)));
+    f()
+}
+
+/// `BAREMETAL_AGX_FP16_SAT`: Apple AGX known-bits `mul24` shift elision (`sat`)
+/// and reserved fp16 packing (`fp16`). Off by default (bit-exact; cache-keyed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AgxFp16SatOpt {
+    #[default]
+    Off,
+    /// Part A only (reserved / Direct-MSL packing path).
+    Fp16,
+    /// Part B: known-bits `u24`/`i24` `(x << 8) >> 8` elision under [`bitcode::opt::FOLD`].
+    Sat,
+    /// Both parts (`1` / `on` / `all`).
+    All,
+}
+
 impl AgxFp16SatOpt {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        let Some(raw) = value.map(str::trim) else {
+            return Self::Off;
+        };
+        if raw.eq_ignore_ascii_case("1")
+            || raw.eq_ignore_ascii_case("on")
+            || raw.eq_ignore_ascii_case("all")
+        {
+            Self::All
+        } else if raw.eq_ignore_ascii_case("fp16") {
+            Self::Fp16
+        } else if raw.eq_ignore_ascii_case("sat") {
+            Self::Sat
+        } else {
+            Self::Off
+        }
+    }
+
     pub(crate) fn sat(self) -> bool {
-        false
+        matches!(self, Self::Sat | Self::All)
+    }
+
+    pub(crate) fn fp16(self) -> bool {
+        matches!(self, Self::Fp16 | Self::All)
     }
 }
+
 pub(crate) fn agx_fp16_sat_opt() -> AgxFp16SatOpt {
-    AgxFp16SatOpt::Off
+    #[cfg(test)]
+    if let Some(mode) = TEST_AGX_FP16_SAT_OPT.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<AgxFp16SatOpt> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        AgxFp16SatOpt::parse(std::env::var("BAREMETAL_AGX_FP16_SAT").ok().as_deref())
+    })
 }
+
 #[cfg(test)]
-pub(crate) fn with_agx_fp16_sat_opt<R>(_mode: AgxFp16SatOpt, f: impl FnOnce() -> R) -> R {
+thread_local! {
+    static TEST_AGX_FP16_SAT_OPT: std::cell::Cell<Option<AgxFp16SatOpt>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with [`agx_fp16_sat_opt`] overridden on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn with_agx_fp16_sat_opt<R>(mode: AgxFp16SatOpt, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<AgxFp16SatOpt>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_AGX_FP16_SAT_OPT.set(self.0);
+        }
+    }
+    let _guard = Restore(TEST_AGX_FP16_SAT_OPT.replace(Some(mode)));
     f()
 }
 
@@ -2218,16 +2314,43 @@ mod tests {
         use super::switches_from;
         assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_LEGACY_MUL"));
         assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_FAST_MINMAX"));
+        assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_AGX_EXCHANGE_SLIM"));
+        assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_AGX_FP16_SAT"));
         let unset = switches_from(|_| None);
         assert!(!unset.contains("BAREMETAL_LEGACY_MUL"));
         assert!(!unset.contains("BAREMETAL_FAST_MINMAX"));
+        assert!(!unset.contains("BAREMETAL_AGX_EXCHANGE_SLIM"));
+        assert!(!unset.contains("BAREMETAL_AGX_FP16_SAT"));
         let set = switches_from(|n| match n {
             "BAREMETAL_LEGACY_MUL" => Some("plain".into()),
             "BAREMETAL_FAST_MINMAX" => Some("1".into()),
+            "BAREMETAL_AGX_EXCHANGE_SLIM" => Some("1".into()),
+            "BAREMETAL_AGX_FP16_SAT" => Some("sat".into()),
             _ => None,
         });
         assert!(set.contains("BAREMETAL_LEGACY_MUL=plain\n"));
         assert!(set.contains("BAREMETAL_FAST_MINMAX=1\n"));
+        assert!(set.contains("BAREMETAL_AGX_EXCHANGE_SLIM=1\n"));
+        assert!(set.contains("BAREMETAL_AGX_FP16_SAT=sat\n"));
+    }
+
+    #[test]
+    fn agx_fp16_sat_parses_modes() {
+        use super::AgxFp16SatOpt;
+        for off in [None, Some(""), Some("0"), Some("off"), Some("bogus")] {
+            let m = AgxFp16SatOpt::parse(off);
+            assert_eq!(m, AgxFp16SatOpt::Off, "{off:?}");
+            assert!(!m.sat() && !m.fp16());
+        }
+        for all in ["1", "on", "ON", "all", " ALL "] {
+            let m = AgxFp16SatOpt::parse(Some(all));
+            assert_eq!(m, AgxFp16SatOpt::All, "{all:?}");
+            assert!(m.sat() && m.fp16());
+        }
+        assert_eq!(AgxFp16SatOpt::parse(Some("sat")), AgxFp16SatOpt::Sat);
+        assert!(AgxFp16SatOpt::parse(Some("sat")).sat() && !AgxFp16SatOpt::parse(Some("sat")).fp16());
+        assert_eq!(AgxFp16SatOpt::parse(Some("fp16")), AgxFp16SatOpt::Fp16);
+        assert!(!AgxFp16SatOpt::parse(Some("fp16")).sat() && AgxFp16SatOpt::parse(Some("fp16")).fp16());
     }
 
     /// Every switch the translator reads from the environment is a translation

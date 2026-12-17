@@ -1213,7 +1213,7 @@ struct ParallelPrepVerifySnap {
 
 /// Eligible draw/dispatch floor before waking parallel-prep workers (40–100 cmd executes need this < 48).
 #[cfg(target_os = "macos")]
-const PARALLEL_PREP_MIN_ELIGIBLE: usize = 24;
+const PARALLEL_PREP_MIN_ELIGIBLE: usize = 12;
 
 #[cfg(target_os = "macos")]
 #[inline]
@@ -9439,18 +9439,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memo.revalidate(&self.memory, mem_gen, pair_epoch);
         }
 
-        let mut eligible = 0usize;
-        for &p in &scratch.candidates {
-            // SAFETY: candidates held for this fill.
-            let cmd = unsafe { &*p.cast::<Cmd<B>>() };
-            if Self::parallel_prep_cmd_eligible(cmd) {
-                eligible += 1;
+        // Skip wakeup below the floor; early-out at the floor; force+inline skips the scan.
+        if !(force && inline_if_busy) {
+            let min = parallel_prep_min_eligible();
+            let mut eligible = 0usize;
+            for &p in &scratch.candidates {
+                // SAFETY: candidates held for this fill.
+                let cmd = unsafe { &*p.cast::<Cmd<B>>() };
+                if Self::parallel_prep_cmd_eligible(cmd) {
+                    eligible += 1;
+                    if eligible >= min {
+                        break;
+                    }
+                }
             }
-        }
-        // Skip worker wakeup unless enough eligible work (tests use force+inline to bypass).
-        if !(force && inline_if_busy) && eligible < parallel_prep_min_eligible() {
-            scratch.pods.clear();
-            return false;
+            if eligible < min {
+                scratch.pods.clear();
+                return false;
+            }
         }
 
         let (_empty_sampler_gpu, _fallback_view_gpu, fallback_strides_gpu, _fallback_memory_gpu, _locks_gpu) =
@@ -13731,7 +13737,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn parallel_prep_min_eligible_covers_small_executes() {
-        assert_eq!(parallel_prep_min_eligible(), 24);
+        assert_eq!(parallel_prep_min_eligible(), 12);
         assert!(parallel_prep_min_eligible() < 48);
         assert!(parallel_prep_min_eligible() >= PARALLEL_PREP_PARTS);
     }

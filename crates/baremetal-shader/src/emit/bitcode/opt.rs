@@ -810,6 +810,30 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    /// Resize the `xchg` group-shared array to `n` dwords and retarget its GEPs
+    /// ([`crate::emit::agx_exchange_slim_enabled`]).
+    pub(crate) fn resize_xchg_array(&mut self, g: V, n: u32) {
+        let V::Global(gi) = g else {
+            return;
+        };
+        let old_ty = self.globals[gi as usize].ty;
+        let TypeDef::Array(_, elem) = self.types[old_ty.0 as usize] else {
+            return;
+        };
+        let space = self.globals[gi as usize].space;
+        let new_arr = self.array(n, elem);
+        let new_ptr = self.ptr_in(new_arr, space);
+        self.globals[gi as usize].ty = new_arr;
+        self.globals[gi as usize].ptr = new_ptr;
+        for inst in &mut self.insts {
+            if let Op::Gep(ty, ptr, _) = &mut inst.op
+                && *ptr == g
+            {
+                *ty = new_arr;
+            }
+        }
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         if passes
@@ -4639,6 +4663,51 @@ mod tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    /// `BAREMETAL_AGX_FP16_SAT=sat|all`: FOLD elides `(x & 0xFFFFFF) << 8 >> 8` via known-u24.
+    #[test]
+    fn agx_fp16_sat_elides_known_u24_shift_mask() {
+        let build = || {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let (one, two, k8, mask) = (m.i32(1), m.i32(2), m.i32(8), m.i32(0xFF_FFFF));
+            let x = m.call(b, reads, vec![one, two]);
+            let u24 = m.bin(b, Bin::And, x, mask);
+            let sh = m.bin(b, Bin::Shl, u24, k8);
+            let back = m.bin(b, Bin::LShr, sh, k8);
+            m.call(b, writes, vec![back, one]);
+            m.terminate(b, Term::Ret);
+            m
+        };
+        let shifts = |m: &Module| {
+            m.blocks[0]
+                .body
+                .iter()
+                .filter(|&&i| {
+                    matches!(
+                        m.insts[i as usize].op,
+                        Op::Bin(Bin::Shl | Bin::LShr, ..)
+                    )
+                })
+                .count()
+        };
+        let mut off = build();
+        crate::emit::with_agx_fp16_sat_opt(crate::emit::AgxFp16SatOpt::Off, || {
+            off.optimise(FOLD | DEAD);
+        });
+        assert_eq!(shifts(&off), 2, "off keeps the shift pair");
+
+        let mut sat = build();
+        crate::emit::with_agx_fp16_sat_opt(crate::emit::AgxFp16SatOpt::Sat, || {
+            sat.optimise(FOLD | DEAD);
+        });
+        assert_eq!(shifts(&sat), 0, "sat elides the known-u24 shift pair");
     }
 
     #[test]

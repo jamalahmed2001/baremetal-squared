@@ -67,7 +67,12 @@ impl Lower<'_> {
             let five = self.s.m.i32(5);
             self.s.m.bin(at, Bin::LShr, f, five)
         } else { f };
-        let slot = self.xchg_slot(at, index);
+        // Communicating: one slot per host half (`f >> 5`). Else: per-lane `f`.
+        let slot = if self.communicating {
+            self.xchg_half_slot(at, index)
+        } else {
+            self.xchg_lane_slot(at, index)
+        };
         let mut x = self.s.m.cast(at, super::Cast::ZExt, on, self.s.t.i32);
         if let Some(abort) = abort {
             let bit = self.s.m.cast(at, super::Cast::ZExt, abort, self.s.t.i32);
@@ -81,7 +86,11 @@ impl Lower<'_> {
         let lanes = self.s.threads.unwrap().iter().product::<u32>();
         for lane in (0..lanes).step_by(32) {
             let lane = self.s.m.i32(if self.communicating { lane / 32 } else { lane });
-            let p = self.xchg_slot(at, lane);
+            let p = if self.communicating {
+                self.xchg_half_slot(at, lane)
+            } else {
+                self.xchg_lane_slot(at, lane)
+            };
             let x = self.s.m.load(at, p);
             any = self.s.m.bin(at, Bin::Or, any, x);
         }
@@ -112,10 +121,17 @@ impl Lower<'_> {
         Err(super::DIVERGENT_EXCHANGE)
     }
 
-    /// The group-shared slot `index`.
-    fn xchg_slot(&mut self, at: usize, index: V) -> V {
-        let g = self.s.xchg();
-        self.s.m.element(at, g, index)
+    /// Group-shared `xchg` slot at a host-half index (`0 .. lanes.div_ceil(32)`).
+    fn xchg_half_slot(&mut self, at: usize, half_index: V) -> V {
+        let g = self.s.ensure_xchg();
+        self.s.m.element(at, g, half_index)
+    }
+
+    /// Group-shared `xchg` slot at a per-lane index (`0 .. lanes`); keeps full array under slim.
+    fn xchg_lane_slot(&mut self, at: usize, lane_index: V) -> V {
+        self.s.xchg_needs_per_lane = true;
+        let g = self.s.ensure_xchg();
+        self.s.m.element(at, g, lane_index)
     }
 
     /// Whether exchange slot `index`, which holds lanes `index << shift` on, is a thread's, where
@@ -273,13 +289,13 @@ impl Lower<'_> {
         let f = self.console_flat();
         let (five, six, one) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(1));
         let mine = self.s.m.bin(at, Bin::LShr, f, five);
-        let slot = self.xchg_slot(at, mine);
+        let slot = self.xchg_half_slot(at, mine);
         self.s.m.store(at, slot, x);
         self.xchg_barrier(at);
         let pair = self.s.m.bin(at, Bin::LShr, f, six);
         let lo_at = self.s.m.bin(at, Bin::Shl, pair, one);
         let hi_at = self.s.m.bin(at, Bin::Add, lo_at, one);
-        let (lo_p, hi_p) = (self.xchg_slot(at, lo_at), self.xchg_slot(at, hi_at));
+        let (lo_p, hi_p) = (self.xchg_half_slot(at, lo_at), self.xchg_half_slot(at, hi_at));
         let (lo, hi) = (self.s.m.load(at, lo_p), self.s.m.load(at, hi_p));
         self.xchg_barrier(at);
         // A missing upper half has no lanes on.
@@ -318,7 +334,7 @@ impl Lower<'_> {
         let host_lane = self.s.m.bin(at, Bin::And, f, k31);
         let is_flag = self.s.m.cmp(at, pred::EQ, host_lane, one);
         let mine = self.s.m.select(at, is_flag, any, value);
-        let slot = self.xchg_slot(at, f);
+        let slot = self.xchg_lane_slot(at, f);
         self.s.m.store(at, slot, mine);
         self.xchg_barrier(at);
         let k = self.s.m.i32(!63);
@@ -326,7 +342,11 @@ impl Lower<'_> {
         let k32 = self.s.m.i32(32);
         let upper = self.s.m.bin(at, Bin::Add, base, k32);
         let base1 = self.s.m.bin(at, Bin::Add, base, one);
-        let (lv, lf, uv) = (self.xchg_slot(at, base), self.xchg_slot(at, base1), self.xchg_slot(at, upper));
+        let (lv, lf, uv) = (
+            self.xchg_lane_slot(at, base),
+            self.xchg_lane_slot(at, base1),
+            self.xchg_lane_slot(at, upper),
+        );
         let (lv, lf, uv) = (self.s.m.load(at, lv), self.s.m.load(at, lf), self.s.m.load(at, uv));
         self.xchg_barrier(at);
         self.s.flags |= flags::WAVE_OPS;
@@ -396,7 +416,7 @@ impl Lower<'_> {
         let set32 = self.s.m.cast(at, super::Cast::ZExt, set, i32t);
         let set32 = self.s.m.bin(at, Bin::Shl, set32, one);
         let mine = self.s.m.bin(at, Bin::Or, ran32, set32);
-        let slot = self.xchg_slot(at, f);
+        let slot = self.xchg_lane_slot(at, f);
         self.s.m.store(at, slot, mine);
         self.xchg_barrier(at);
         let k = self.s.m.i32(!63);
@@ -405,7 +425,7 @@ impl Lower<'_> {
         for lane in 0..64 {
             let k = self.s.m.i32(lane);
             let index = self.s.m.bin(at, Bin::Add, base, k);
-            let slot = self.xchg_slot(at, index);
+            let slot = self.xchg_lane_slot(at, index);
             let mut word = self.s.m.load(at, slot);
             // A lane the group lacks wrote no slot.
             if let Some(there) = self.xchg_written(at, index, 0) {
@@ -453,7 +473,11 @@ impl Lower<'_> {
             let value = self.read_lane(x, low);
             (self.s.m.bin(c, Bin::LShr, f, five), value)
         } else { (f, x) };
-        let slot = self.xchg_slot(c, slot_index);
+        let slot = if self.communicating {
+            self.xchg_half_slot(c, slot_index)
+        } else {
+            self.xchg_lane_slot(c, slot_index)
+        };
         self.s.m.store(c, slot, value);
         self.xchg_barrier(c);
         let (k63, not63) = (self.s.m.i32(63), self.s.m.i32(!63));
@@ -464,7 +488,11 @@ impl Lower<'_> {
             let five = self.s.m.i32(5);
             self.s.m.bin(c, Bin::LShr, src, five)
         } else { src };
-        let p = self.xchg_slot(c, index);
+        let p = if self.communicating {
+            self.xchg_half_slot(c, index)
+        } else {
+            self.xchg_lane_slot(c, index)
+        };
         let r = self.s.m.load(c, p);
         self.xchg_barrier(c);
         // Guess: a lane the group lacks reads as 0 (the console reads whatever its VGPR holds).
@@ -719,13 +747,13 @@ impl Lower<'_> {
         let f = self.console_flat();
         let (five, six, one) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(1));
         let half = self.s.m.bin(c, Bin::LShr, f, five);
-        let slot = self.xchg_slot(c, half);
+        let slot = self.xchg_half_slot(c, half);
         self.s.m.store(c, slot, bits);
         self.xchg_barrier(c);
         let pair = self.s.m.bin(c, Bin::LShr, f, six);
         let lo_at = self.s.m.bin(c, Bin::Shl, pair, one);
         let hi_at = self.s.m.bin(c, Bin::Add, lo_at, one);
-        let (lo_p, hi_p) = (self.xchg_slot(c, lo_at), self.xchg_slot(c, hi_at));
+        let (lo_p, hi_p) = (self.xchg_half_slot(c, lo_at), self.xchg_half_slot(c, hi_at));
         let (lo, hi) = (self.s.m.load(c, lo_p), self.s.m.load(c, hi_p));
         self.xchg_barrier(c);
         let (lo, hi) = if float {
@@ -810,13 +838,13 @@ impl Lower<'_> {
         let lead = self.begin_guarded(Some(do_atomic));
         let old = self.atomic_lds_counter(at, op, n);
         let bc = self.cur;
-        let slot = self.xchg_slot(bc, pair);
+        let slot = self.xchg_half_slot(bc, pair);
         self.s.m.store(bc, slot, old);
         self.end_guarded(lead, &[]);
 
         let jc = self.cur;
         self.xchg_barrier(jc);
-        let slot = self.xchg_slot(jc, pair);
+        let slot = self.xchg_half_slot(jc, pair);
         let r = self.s.m.load(jc, slot);
         self.xchg_barrier(jc);
         Ok(match guard {
