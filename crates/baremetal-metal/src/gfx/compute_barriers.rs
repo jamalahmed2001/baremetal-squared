@@ -45,6 +45,12 @@ pub(super) fn wave_narrow_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_WAVE_NARROW").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_COMPUTE_PER_TEX_TRACK=1` (default off): narrow when owed root MTLTextures are disjoint.
+pub(super) fn per_tex_track_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_PER_TEX_TRACK").as_deref() == Ok("1"))
+}
+
 /// `BAREMETAL_COMPUTE_RESOURCE_BARRIERS` (default ON unless `"0"`): per-buffer
 /// `memoryBarrierWithResources` for narrowed synthetic buffer-only barriers (`srt54558 #252`).
 pub(super) fn resource_barriers_enabled() -> bool {
