@@ -4770,9 +4770,10 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
     // makes it), and its shaders go to the front of the prewarm pool.
+    let is_bake = is_bake_pipeline(targets, Some(key));
     let left = frame_left();
     // The first lookup already admitted this pipeline's preparation under the frame's budget.
-    if !resuming_mesh && left.is_zero()
+    if !is_bake && !resuming_mesh && left.is_zero()
         && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
@@ -4781,10 +4782,14 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
     // Opt-in `BAREMETAL_PIPELINE_WAIT_BAKE=1`: wait up to 3s for one-shot 2D skin/outfit/decal
-    // bake draws (`depth.is_none() && color.len() == 1`) and small (`<= 48 KiB`) already-translated
-    // compute compressors (`CS_CompressBC*`, `CS_Decoration*`), while keeping world/camera-turn
-    // 3D draws on the normal 16ms budget so turning the camera never hangs.
-    t.compile_wait = compile_wait_for(t, targets, Some(key));
+    // bake draws (`depth.is_none() && !color.is_empty()`) and small (`<= 48 KiB`) compute
+    // compressors (`CS_CompressBC*`, `CS_Decoration*`), while keeping 3D world/camera-turn
+    // draws on the normal 16 ms budget so turning the camera never hangs.
+    t.compile_wait = if is_bake {
+        std::time::Duration::from_secs(3)
+    } else {
+        compile_wait(t)
+    };
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect, one);
     if t.shaders.put_off != put_off
@@ -4907,27 +4912,31 @@ fn pipeline_wait_bake_enabled() -> bool {
     *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_PIPELINE_WAIT_BAKE"))
 }
 
+fn is_bake_pipeline(targets: &TargetFormats, key: Option<usize>) -> bool {
+    const SMALL_BAKE_COMPUTE_BYTES: usize = 49_152;
+    if !pipeline_wait_bake_enabled() || frame_spent_by_crash() {
+        return false;
+    }
+    // Catch both single-target and MRT (albedo+normal+roughness) 2D texture-bake passes
+    // (`depth.is_none()`), while keeping 3D world/camera-turn passes (`depth.is_some()`)
+    // on the non-blocking 16 ms frame budget.
+    let is_2d_bake_render = targets.depth.is_none() && !targets.color.is_empty();
+    let is_small_bake_compute = targets.depth.is_none()
+        && targets.color.is_empty()
+        && key.is_some_and(|k| {
+            crate::pipeline::compute_shader(k as This)
+                .is_some_and(|s| s.size <= SMALL_BAKE_COMPUTE_BYTES)
+        });
+    is_2d_bake_render || is_small_bake_compute
+}
+
 fn compile_wait_for(
     t: &MetalTitle,
     targets: &TargetFormats,
     key: Option<usize>,
 ) -> std::time::Duration {
-    const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-    const SMALL_BAKE_COMPUTE_BYTES: usize = 49_152;
-    if pipeline_wait_bake_enabled() && !frame_spent_by_crash() {
-        // Catch both single-target and MRT (albedo+normal+roughness) 2D texture-bake passes
-        // (`depth.is_none()`), while keeping 3D world/camera-turn passes (`depth.is_some()`)
-        // on the non-blocking 16 ms frame budget.
-        let is_2d_bake_render = targets.depth.is_none() && !targets.color.is_empty();
-        let is_small_bake_compute = targets.depth.is_none()
-            && targets.color.is_empty()
-            && key.is_some_and(|k| {
-                crate::pipeline::compute_shader(k as This)
-                    .is_some_and(|s| s.native_ready() && s.size <= SMALL_BAKE_COMPUTE_BYTES)
-            });
-        if is_2d_bake_render || is_small_bake_compute {
-            return BAKE_WAIT;
-        }
+    if is_bake_pipeline(targets, key) {
+        return std::time::Duration::from_secs(3);
     }
     compile_wait(t)
 }
