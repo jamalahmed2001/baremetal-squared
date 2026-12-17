@@ -370,6 +370,9 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_F16_PACKED",
     "BAREMETAL_CVT_LEAN",
     "BAREMETAL_VRT1_FLIP_FACING",
+    // Apple Silicon math speedups (off by default; isolate cache buckets).
+    "BAREMETAL_LEGACY_MUL",
+    "BAREMETAL_FAST_MINMAX",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -595,6 +598,28 @@ pub fn cvt_lean_enabled() -> bool {
             std::env::var("BAREMETAL_CVT_LEAN").ok().as_deref().map(str::trim),
             Some("1" | "on")
         )
+    })
+}
+
+/// `BAREMETAL_LEGACY_MUL=plain`: emit one hardware fmul instead of the D3D9
+/// zero-preserving select chain. Off by default (cache-keyed).
+pub(crate) fn plain_legacy_mul_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_LEGACY_MUL")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("plain"))
+    })
+}
+
+/// `BAREMETAL_FAST_MINMAX=1`: emit one hardware FMax/FMin instead of the
+/// signed-zero tie-break chain. Off by default (cache-keyed).
+pub(crate) fn fast_minmax_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_FAST_MINMAX")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
     })
 }
 
@@ -2186,6 +2211,23 @@ mod tests {
             switches_from(set),
             "BAREMETAL_DEBUG_PS_RED=1\nBAREMETAL_NO_ORDERED_ATOMICS=\n"
         );
+    }
+
+    #[test]
+    fn apple_silicon_math_switches_are_translation_switches() {
+        use super::switches_from;
+        assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_LEGACY_MUL"));
+        assert!(TRANSLATION_SWITCHES.contains(&"BAREMETAL_FAST_MINMAX"));
+        let unset = switches_from(|_| None);
+        assert!(!unset.contains("BAREMETAL_LEGACY_MUL"));
+        assert!(!unset.contains("BAREMETAL_FAST_MINMAX"));
+        let set = switches_from(|n| match n {
+            "BAREMETAL_LEGACY_MUL" => Some("plain".into()),
+            "BAREMETAL_FAST_MINMAX" => Some("1".into()),
+            _ => None,
+        });
+        assert!(set.contains("BAREMETAL_LEGACY_MUL=plain\n"));
+        assert!(set.contains("BAREMETAL_FAST_MINMAX=1\n"));
     }
 
     /// Every switch the translator reads from the environment is a translation

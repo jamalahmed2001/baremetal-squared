@@ -39,6 +39,12 @@ const DUAL_SOURCE_ON: u32 = 1;
 /// in the entry's metadata (bits 32-39, `textureViewOffsetInElements`), so a view that starts
 /// inside a 16-byte unit reads and writes the elements before its own. On, the shader adds it.
 const UNALIGNED_TYPED: &std::ffi::CStr = c"_Z38IRCompilerSupportUnAlignedTypedBuffersP10IRCompilerb";
+/// `IRCompilerEnableFP64Emulation(IRCompiler*, bool)` (mangled); optional on older converters.
+const FP64_EMULATION: &std::ffi::CStr = c"_Z29IRCompilerEnableFP64EmulationP10IRCompilerb";
+/// `IRCompilerPatchFloatToUnorm(IRCompiler*, bool)` (mangled); optional.
+const FLOAT_TO_UNORM: &std::ffi::CStr = c"_Z27IRCompilerPatchFloatToUnormP10IRCompilerb";
+/// `IRCompilerEnableGOSPayloadReadWA(IRCompiler*, bool)` (mangled); optional.
+const PAYLOAD_READ_WA: &std::ffi::CStr = c"_Z32IRCompilerEnableGOSPayloadReadWAP10IRCompilerb";
 
 /// `IRShaderStageMesh`.
 pub const STAGE_MESH: i32 = 5;
@@ -560,6 +566,7 @@ impl Msc {
             self.applied_target(),
             &self.id,
             fast_ir_enabled(),
+            msc_stage_flags_enabled(),
         )
     }
 
@@ -574,6 +581,7 @@ impl Msc {
             self.applied_target(),
             &self.id,
             fast_ir_enabled(),
+            msc_stage_flags_enabled(),
         )
     }
 
@@ -898,7 +906,38 @@ impl Msc {
                     );
                 });
             }
-            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, bounds | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+            // Opt-in: stage-aware MSC flags (`BAREMETAL_MSC_STAGE_FLAGS=1`); own cache key (`stage-flags`).
+            let mut compat_flags = bounds | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS;
+            if msc_stage_flags_enabled() {
+                static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                let _ = LOGGED.get_or_init(|| {
+                    tracing::info!("BAREMETAL_MSC_STAGE_FLAGS=1: stage-aware MSC flags active");
+                });
+                let kind = dxil_program_kind(dxil);
+                // Screen-derivative LOD bias only applies to pixel shaders.
+                if matches!(kind, Some(5) | Some(1)) {
+                    compat_flags &= !SAMPLER_LOD_BIAS;
+                }
+                let set = libc::dlsym(h, FP64_EMULATION.as_ptr());
+                if !set.is_null() {
+                    let set: SetBool = std::mem::transmute_copy(&set);
+                    set(comp, dxil_has_fp64(dxil));
+                }
+                // Disable float-to-unorm / payload workarounds on compute and vertex stages.
+                if matches!(kind, Some(5) | Some(1)) {
+                    let set = libc::dlsym(h, FLOAT_TO_UNORM.as_ptr());
+                    if !set.is_null() {
+                        let set: SetBool = std::mem::transmute_copy(&set);
+                        set(comp, false);
+                    }
+                    let set = libc::dlsym(h, PAYLOAD_READ_WA.as_ptr());
+                    if !set.is_null() {
+                        let set: SetBool = std::mem::transmute_copy(&set);
+                        set(comp, false);
+                    }
+                }
+            }
+            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, compat_flags);
             if let Some(e) = entry {
                 let e = CString::new(e).unwrap();
                 sym::<SetEntry>(h, "IRCompilerSetEntryPointName")(comp, e.as_ptr());
@@ -950,6 +989,68 @@ fn fast_ir_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("BAREMETAL_FAST_IR").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_MSC_STAGE_FLAGS=1`: stage-aware MSC flags (opt-in). Default off.
+fn msc_stage_flags_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("BAREMETAL_MSC_STAGE_FLAGS").as_deref() == Ok("1"))
+}
+
+/// Part `name` of a DXBC container, or `None` if unreadable or absent.
+fn dxbc_part<'a>(dxil: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    if dxil.len() < 36 || dxil.get(..4)? != b"DXBC" {
+        return None;
+    }
+    let parts = u32::from_le_bytes(dxil.get(28..32)?.try_into().ok()?) as usize;
+    if parts > 64 || 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
+        return None;
+    }
+    for i in 0..parts {
+        let Some(off_bytes) = dxil.get(32 + i * 4..32 + i * 4 + 4) else {
+            continue;
+        };
+        let off = u32::from_le_bytes(off_bytes.try_into().ok()?) as usize;
+        let Some(end_hdr) = off.checked_add(8) else {
+            continue;
+        };
+        if end_hdr > dxil.len() {
+            continue;
+        }
+        let Some(n_bytes) = dxil.get(off + 4..off + 8) else {
+            continue;
+        };
+        let n = u32::from_le_bytes(n_bytes.try_into().ok()?) as usize;
+        let Some(end) = end_hdr.checked_add(n) else {
+            continue;
+        };
+        if end > dxil.len() {
+            continue;
+        }
+        if dxil.get(off..off + 4) == Some(name.as_slice()) {
+            return dxil.get(off + 8..end);
+        }
+    }
+    None
+}
+
+/// DXIL program kind from the `"DXIL"` part's version word (`version >> 16`): 0=ps, 1=vs, 5=cs, 13=ms, 14=as.
+fn dxil_program_kind(dxil: &[u8]) -> Option<u16> {
+    let p = dxbc_part(dxil, b"DXIL")?;
+    let version = u32::from_le_bytes(p.get(..4)?.try_into().ok()?);
+    Some((version >> 16) as u16)
+}
+
+/// Whether DXIL `"SFI0"` feature bit 0 names doubles. Fail-closed `true` if unreadable.
+fn dxil_has_fp64(dxil: &[u8]) -> bool {
+    let Some(p) = dxbc_part(dxil, b"SFI0") else {
+        return true;
+    };
+    let Some(feat) = p.get(..8) else {
+        return true;
+    };
+    let features = u64::from_le_bytes(feat.try_into().unwrap());
+    (features & 1) != 0
+}
+
 /// The parts of a library's cache key that say how [`Msc::compiled`] set the converter up, which
 /// come before the DXIL, entry, root layout and converter.
 fn setup_parts(
@@ -957,6 +1058,7 @@ fn setup_parts(
     unaligned_typed: bool,
     target: Option<&Target>,
     fast_ir: bool,
+    stage_flags: bool,
 ) -> Vec<&[u8]> {
     // Conversions made before the min-LOD clamp flag and the LOD bias flag
     // ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both: every key changed so none is
@@ -981,6 +1083,10 @@ fn setup_parts(
     if fast_ir {
         parts.push(b"fast-ir");
     }
+    // `BAREMETAL_MSC_STAGE_FLAGS=1` conversions stay off the default disk-cache keys.
+    if stage_flags {
+        parts.push(b"stage-flags");
+    }
     parts
 }
 
@@ -996,8 +1102,9 @@ fn library_key(
     target: Option<&Target>,
     id: &str,
     fast_ir: bool,
+    stage_flags: bool,
 ) -> String {
-    let mut parts = setup_parts(dual_source, unaligned_typed, target, fast_ir);
+    let mut parts = setup_parts(dual_source, unaligned_typed, target, fast_ir, stage_flags);
     parts.extend([
         dxil,
         entry.unwrap_or("").as_bytes(),
@@ -1018,9 +1125,10 @@ fn mesh_key(
     target: Option<&Target>,
     id: &str,
     fast_ir: bool,
+    stage_flags: bool,
 ) -> String {
     let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
-    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir));
+    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir, stage_flags));
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
@@ -1096,7 +1204,7 @@ mod tests {
             crate::disk::key(&parts)
         };
         for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id, false);
+            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id, false, false);
             assert_eq!(key, old(dual, unaligned));
         }
     }
@@ -1110,11 +1218,11 @@ mod tests {
         let targets = [None, Some(Target::new(1009, 26)), Some(Target::new(1010, 26)), Some(Target::new(1009, 27))];
         let library: Vec<_> = targets
             .iter()
-            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id, false))
+            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id, false, false))
             .collect();
         let mesh: Vec<_> = targets
             .iter()
-            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id, false))
+            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id, false, false))
             .collect();
         for keys in [&library, &mesh] {
             for (i, a) in keys.iter().enumerate() {
@@ -1134,12 +1242,13 @@ mod tests {
             let msc = Msc { h: apple.h, id: apple.id.clone(), target: mode };
             let typed = msc.unaligned_typed(dxil);
             let fast = fast_ir_enabled();
+            let stage = msc_stage_flags_enabled();
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, typed, used, &msc.id, fast)
+                mesh_key(dxil, layout, typed, used, &msc.id, fast, stage)
             );
             for dual in [false, true] {
-                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id, fast);
+                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id, fast, stage);
                 assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual), key);
             }
         }
@@ -1232,13 +1341,13 @@ mod tests {
             layout.as_bytes(),
             id.as_bytes(),
         ]);
-        let off = mesh_key(dxil, layout, false, None, id, false);
-        let on = mesh_key(dxil, layout, true, None, id, false);
+        let off = mesh_key(dxil, layout, false, None, id, false, false);
+        let on = mesh_key(dxil, layout, true, None, id, false, false);
         assert_ne!(off, on);
         assert_ne!(off, v1);
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
-        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id, false));
+        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id, false, false));
     }
 
     /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
@@ -1261,11 +1370,12 @@ mod tests {
             target: TargetMode::Off,
         };
         let fast = fast_ir_enabled();
+        let stage = msc_stage_flags_enabled();
         for (msc, on) in [(&apple, wanted), (&without, false)] {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id, fast)
+                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id, fast, stage)
             );
             for dual in [false, true] {
                 assert_eq!(
@@ -1278,7 +1388,8 @@ mod tests {
                         on,
                         msc.applied_target(),
                         &msc.id,
-                        fast
+                        fast,
+                        stage
                     )
                 );
             }
@@ -1299,14 +1410,70 @@ mod tests {
             parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
             crate::disk::key(&parts)
         };
-        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false);
-        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, true);
-        let off_mesh = mesh_key(dxil, layout, false, None, id, false);
-        let on_mesh = mesh_key(dxil, layout, false, None, id, true);
+        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false);
+        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, true, false);
+        let off_mesh = mesh_key(dxil, layout, false, None, id, false, false);
+        let on_mesh = mesh_key(dxil, layout, false, None, id, true, false);
         assert_eq!(off_lib, legacy_lib);
         assert_eq!(off_mesh, legacy_mesh);
         assert_ne!(off_lib, on_lib);
         assert_ne!(off_mesh, on_mesh);
+    }
+
+    /// Minimal DXBC with named parts (bounds-checked parser fixture).
+    fn dxbc_with(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let n = parts.len();
+        let mut out = vec![0u8; 32 + n * 4];
+        out[..4].copy_from_slice(b"DXBC");
+        out[28..32].copy_from_slice(&(n as u32).to_le_bytes());
+        let mut body = Vec::new();
+        for (i, (name, data)) in parts.iter().enumerate() {
+            let off = (32 + n * 4 + body.len()) as u32;
+            out[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&off.to_le_bytes());
+            body.extend_from_slice(*name);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn msc_stage_flags_parses_dxil_and_isolates_cache_keys() {
+        let cs_hdr = (5u32 << 16).to_le_bytes();
+        let vs_hdr = (1u32 << 16).to_le_bytes();
+        let ps_hdr = 0u32.to_le_bytes();
+        let no_fp64 = 0u64.to_le_bytes();
+        let yes_fp64 = 1u64.to_le_bytes();
+        let cs = dxbc_with(&[(b"DXIL", &cs_hdr), (b"SFI0", &no_fp64)]);
+        let vs = dxbc_with(&[(b"DXIL", &vs_hdr), (b"SFI0", &yes_fp64)]);
+        let ps = dxbc_with(&[(b"DXIL", &ps_hdr)]);
+        assert_eq!(dxil_program_kind(&cs), Some(5));
+        assert_eq!(dxil_program_kind(&vs), Some(1));
+        assert_eq!(dxil_program_kind(&ps), Some(0));
+        assert_eq!(dxil_program_kind(b"not a container"), None);
+        assert!(!dxil_has_fp64(&cs));
+        assert!(dxil_has_fp64(&vs));
+        // Fail-closed: missing or truncated SFI0 keeps FP64 emulation on.
+        assert!(dxil_has_fp64(&ps));
+        assert!(dxil_has_fp64(b"DXBC"));
+        let truncated = dxbc_with(&[(b"SFI0", &[1, 2, 3])]);
+        assert!(dxil_has_fp64(&truncated));
+
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false);
+        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, true);
+        let off_mesh = mesh_key(dxil, layout, false, None, id, false, false);
+        let on_mesh = mesh_key(dxil, layout, false, None, id, false, true);
+        assert_ne!(off_lib, on_lib);
+        assert_ne!(off_mesh, on_mesh);
+        // Off keeps the legacy key bit-for-bit.
+        let legacy = {
+            let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
+            parts.extend([dxil, b"main", layout.as_bytes(), id.as_bytes()]);
+            crate::disk::key(&parts)
+        };
+        assert_eq!(off_lib, legacy);
     }
 
     #[test]

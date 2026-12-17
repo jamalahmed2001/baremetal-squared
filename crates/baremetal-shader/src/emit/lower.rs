@@ -5689,6 +5689,9 @@ impl<'a> Lower<'a> {
     /// equal operands take the signed-zero tie from their bits via a host
     /// compare (denormals among them read as zeros).
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
+        if super::fast_minmax_enabled() {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -6200,6 +6203,9 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         if let Some(result) = self.known_legacy_mul(a, b) {
             return result;
+        }
+        if super::plain_legacy_mul_enabled() {
+            return self.s.m.bin(self.cur, Bin::Mul, a, b);
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);

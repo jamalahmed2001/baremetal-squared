@@ -8,8 +8,9 @@
 //! Metal encoding overlaps directly with the next submission's CPU `prep`.
 
 use super::parallel_submit::{
-    PendingChunkCommit, SideEncode, SideQueueWorker, WorkerShared, encode_and_commit_chunk,
-    encode_and_commit_chunk_ex,
+    PendingChunkCommit, SideEncode, SideQueueWorker, WorkerShared,
+    adjacent_clear_color_kill_mask, adjacent_clear_dontcare_enabled,
+    adjacent_clear_kills_depth_stencil, encode_and_commit_chunk, encode_and_commit_chunk_ex,
 };
 use super::*;
 use crate::backend::{BarrierBefore, Dispatch};
@@ -198,6 +199,12 @@ struct OwnedRenderPass {
     barrier_before: bool,
     discard_color_mask: u8,
     discard_depth: bool,
+    #[allow(dead_code)] // encode reapplies via rebuilt Pass adjacency
+    kill_color_mask: u8,
+    #[allow(dead_code)]
+    kill_depth: bool,
+    #[allow(dead_code)]
+    kill_stencil: bool,
 }
 
 enum OwnedBlitOp {
@@ -1021,6 +1028,15 @@ impl OwnedPassBundle {
                         };
                         intern.draws.push(item);
                     }
+                    let pass_end = pass_idx + 1;
+                    let next = passes.get(pass_end);
+                    let (kill_color_mask, kill_depth, kill_stencil) =
+                        if adjacent_clear_dontcare_enabled() {
+                            let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
+                            (adjacent_clear_color_kill_mask(rp, next), kd, ks)
+                        } else {
+                            (0, false, false)
+                        };
                     owned_passes.push(OwnedPass::Render(OwnedRenderPass {
                         color: SliceRange {
                             start: color_start,
@@ -1034,6 +1050,9 @@ impl OwnedPassBundle {
                         barrier_before: rp.barrier_before,
                         discard_color_mask: rp.discard_color_mask,
                         discard_depth: rp.discard_depth,
+                        kill_color_mask,
+                        kill_depth,
+                        kill_stencil,
                     }));
                     owned_plans.push(None);
                 }

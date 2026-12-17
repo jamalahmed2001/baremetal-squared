@@ -897,11 +897,17 @@ fn encode_piece_passes<'p>(
                                 compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                             }
                         }
+                        let pass_end = n + consumed;
+                        let next = passes.get(pass_end);
                         let drop_color_store = opt_cb_stores_enabled()
-                            && adjacent_clear_kills_color_store(
-                                rp,
-                                passes.get(n + consumed).filter(|_| n + consumed < range.end),
-                            );
+                            && adjacent_clear_kills_color_store(rp, next);
+                        let (kill_color_mask, kill_depth, kill_stencil) =
+                            if adjacent_clear_dontcare_enabled() {
+                                let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
+                                (adjacent_clear_color_kill_mask(rp, next), kd, ks)
+                            } else {
+                                (0, false, false)
+                            };
                         encode_render_worker(
                             shared,
                             ctx,
@@ -910,6 +916,9 @@ fn encode_piece_passes<'p>(
                             &fc,
                             &merged_tail,
                             drop_color_store,
+                            kill_color_mask,
+                            kill_depth,
+                            kill_stencil,
                             order_ref,
                         )
                     }
@@ -2217,6 +2226,93 @@ fn opt_cb_stores_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_OPT_CB_STORES").as_deref() == Ok("1"))
 }
 
+pub(super) fn adjacent_clear_dontcare_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1"))
+}
+
+pub(super) fn adjacent_clear_color_kill_mask(
+    rp: &RenderPass<'_, Metal>,
+    next: Option<&Pass<'_, Metal>>,
+) -> u8 {
+    let Some(Pass::Render(nrp)) = next else {
+        return 0;
+    };
+    for i in 0..rp.color.len() {
+        let pi = tex_ptr(rp.color[i].texture);
+        for c in rp.color.iter().skip(i + 1) {
+            if tex_ptr(c.texture) == pi {
+                return 0;
+            }
+        }
+    }
+    let mut mask = 0u8;
+    for (i, c) in rp.color.iter().enumerate().take(8) {
+        if nrp
+            .color
+            .iter()
+            .any(|nc| tex_ptr(nc.texture) == tex_ptr(c.texture) && nc.clear.is_some())
+        {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+pub(super) fn adjacent_clear_kills_depth_stencil(
+    rp: &RenderPass<'_, Metal>,
+    next: Option<&Pass<'_, Metal>>,
+) -> (bool, bool) {
+    let Some(d) = rp.depth.as_ref() else {
+        return (false, false);
+    };
+    let Some(Pass::Render(nrp)) = next else {
+        return (false, false);
+    };
+    let Some(nd) = nrp.depth.as_ref() else {
+        return (false, false);
+    };
+    if tex_ptr(d.texture) != tex_ptr(nd.texture) {
+        return (false, false);
+    }
+    (nd.clear.is_some(), nd.clear_stencil.is_some())
+}
+
+pub(super) fn apply_adjacent_clear_dontcare_stores(
+    desc: &MTLRenderPassDescriptor,
+    rp: &RenderPass<'_, Metal>,
+    kill_color_mask: u8,
+    kill_depth: bool,
+    kill_stencil: bool,
+) {
+    if !adjacent_clear_dontcare_enabled() {
+        return;
+    }
+    for i in 0..rp.color.len().min(8) {
+        if (kill_color_mask & (1 << i)) != 0 {
+            // SAFETY: colour attachment index below 8 and within `rp.color.len()`.
+            unsafe {
+                desc.colorAttachments()
+                    .objectAtIndexedSubscript(i)
+                    .setStoreAction(MTLStoreAction::DontCare);
+            }
+        }
+    }
+    if kill_depth && rp.depth.is_some() {
+        desc.depthAttachment()
+            .setStoreAction(MTLStoreAction::DontCare);
+    }
+    if kill_stencil
+        && rp
+            .depth
+            .as_ref()
+            .is_some_and(|dp| dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8)
+    {
+        desc.stencilAttachment()
+            .setStoreAction(MTLStoreAction::DontCare);
+    }
+}
+
 /// Drops a sole 2D color attachment's store (`MTLStoreAction::DontCare`) when the immediately
 /// following pass is a whole clear of that exact same texture with no depth/stencil or barrier.
 fn adjacent_clear_kills_color_store(
@@ -2574,6 +2670,17 @@ fn encode_coalesced_clear_only_worker(
     let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
         return Ok(());
     };
+    if adjacent_clear_dontcare_enabled() {
+        let next = passes.get(run_end);
+        let (kd, ks) = adjacent_clear_kills_depth_stencil(&rp, next);
+        apply_adjacent_clear_dontcare_stores(
+            &desc,
+            &rp,
+            adjacent_clear_color_kill_mask(&rp, next),
+            kd,
+            ks,
+        );
+    }
     let e = Encoding(
         cb.renderCommandEncoderWithDescriptor(&desc)
             .ok_or_else(|| render_encoder_error(&rp))?,
@@ -2794,6 +2901,9 @@ fn encode_render_worker(
     folded_clears: &[&RenderPass<'_, Metal>],
     merged_tail: &[&RenderPass<'_, Metal>],
     drop_color_store: bool,
+    kill_color_mask: u8,
+    kill_depth: bool,
+    kill_stencil: bool,
     order: Ordering<'_>,
 ) -> Result<(), String> {
     if elide_noop_render_pass_enabled()
@@ -2825,6 +2935,7 @@ fn encode_render_worker(
                 .setStoreAction(MTLStoreAction::DontCare);
         }
     }
+    apply_adjacent_clear_dontcare_stores(&desc, rp, kill_color_mask, kill_depth, kill_stencil);
     // One pre-pass gate compute for rp + tails; each pass gets a disjoint gate-buffer slice.
     let (head_gates, mut records) = collect_render_gate_records(rp);
     let head_record_count = records.len();
@@ -4305,6 +4416,167 @@ mod render_pass_merge_tests {
         assert!(
             !super::emit_barrier_before_dispatch(0, false, true),
             "no barrier_before → never emit"
+        );
+    }
+}
+
+#[cfg(test)]
+mod adjacent_clear_dontcare_tests {
+    use super::*;
+    use baremetal_backend::backend::ComputeBackend as _;
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, ResourceBackend as _, TextureDesc,
+    };
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn draw_color<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn draw_depth<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: tex,
+                clear: None,
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn adjacent_clear_kills_matching_color_and_depth() {
+        let Ok(m) = Metal::new() else { return };
+        let color = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let other = rt_tex(&m);
+
+        let draw_c = draw_color(&color);
+        let clear_c = RenderPass {
+            color: vec![ColorTarget {
+                texture: &color,
+                clear: Some([0.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Render(clear_c))),
+            1,
+            "matching color clear sets bit 0"
+        );
+
+        let draw_d = draw_depth(&depth);
+        let clear_d = RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: &depth,
+                clear: Some(1.0),
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, Some(&Pass::Render(clear_d))),
+            (true, false),
+            "matching depth clear kills depth only"
+        );
+
+        let clear_other = RenderPass {
+            color: vec![ColorTarget {
+                texture: &other,
+                clear: Some([1.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Render(clear_other))),
+            0,
+            "different texture pointer fails closed"
+        );
+
+        let load_same = RenderPass {
+            color: vec![ColorTarget {
+                texture: &color,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Render(load_same))),
+            0,
+            "clear: None fails closed"
+        );
+
+        let empty_compute: &[baremetal_backend::backend::Dispatch<'_, Metal>] = &[];
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Compute(empty_compute))),
+            0,
+            "intervening compute fails closed"
+        );
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, Some(&Pass::Compute(empty_compute))),
+            (false, false),
+            "intervening compute fails closed for depth"
+        );
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, Some(&Pass::Blit(Vec::new()))),
+            0,
+            "intervening blit fails closed"
+        );
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, Some(&Pass::Blit(Vec::new()))),
+            (false, false),
+            "intervening blit fails closed for depth"
+        );
+        assert_eq!(
+            adjacent_clear_color_kill_mask(&draw_c, None),
+            0,
+            "missing next fails closed"
+        );
+        assert_eq!(
+            adjacent_clear_kills_depth_stencil(&draw_d, None),
+            (false, false),
+            "missing next fails closed for depth"
         );
     }
 }
