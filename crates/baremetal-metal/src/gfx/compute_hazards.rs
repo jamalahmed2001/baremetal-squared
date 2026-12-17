@@ -22,6 +22,8 @@ thread_local! {
     static FORCE_IMAGE_ONLY_NARROW: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override for `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES` (OnceLock is process-latched).
     static FORCE_TRUST_NO_TEX_WRITES: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only override for `BAREMETAL_COMPUTE_DEFER_SYNTH_TEX` (OnceLock is process-latched).
+    static TEST_DEFER_SYNTH_TEX: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -60,6 +62,34 @@ fn trust_no_tex_writes_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES").as_deref() == Ok("1"))
+}
+
+/// `BAREMETAL_COMPUTE_DEFER_SYNTH_TEX`:
+/// - `0` / unset (default): off.
+/// - `1`: synthetic barriers (`is_synthetic[start]`) may defer `owed_tex_write` and narrow to
+///   `Buffers` / `memoryBarrierWithResources` when `!wave_tex || synthetic_raw_waw_safe_despite_wave_tex(...)`.
+///   `owed_tex_write` / `owed_tex_from_shader` / `since_full_start` remain intact so the next
+///   real `Title` barrier still flushes `Buffers|Textures`.
+/// - `2`: same as `1`, and when `wave_tex` is true also allows narrowing a synthetic barrier if
+///   every dispatch in `next_wave` has `!d.heap_access.reads_typed_buffers && !d.heap_access.all_writes`
+///   (pure image/raw-buffer Wave B that cannot alias raw buffer writes via typed-buffer SRVs).
+fn parse_defer_synth_tex(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+fn defer_synth_tex_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(v) = TEST_DEFER_SYNTH_TEX.with(|c| c.get()) {
+        return v;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_defer_synth_tex(std::env::var("BAREMETAL_COMPUTE_DEFER_SYNTH_TEX").ok().as_deref())
+    })
 }
 
 #[inline]
@@ -1300,6 +1330,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         let mut owed_tex_from_shader = false;
         let mut since_full_start = 0usize;
         let mut start = 0usize;
+        let defer_synth = defer_synth_tex_mode();
         while start < active.len() {
             let mut end = start + 1;
             while end < active.len() && !active[end].1.is_set() {
@@ -1335,6 +1366,20 @@ fn plan_with_mode_scratch<'d, 'r>(
                     // Raw-buffer hazard with non-aliasing typed/texture SRVs since last Textures flush.
                     narrow = true;
                     narrowed_via_raw_waw = true;
+                } else if defer_synth != 0 && is_synthetic[start] && owed_tex_write {
+                    if !wave_tex
+                        || synthetic_raw_waw_safe_despite_wave_tex(
+                            &active[since_full_start..start],
+                            &active[start..end],
+                        )
+                        || (defer_synth >= 2
+                            && active[start..end].iter().all(|(d, _)| {
+                                !d.heap_access.reads_typed_buffers && !d.heap_access.all_writes
+                            }))
+                    {
+                        narrow = true;
+                        narrowed_via_raw_waw = wave_tex;
+                    }
                 }
             }
             if why_trace && start > 0 && eligible_kind {
@@ -5492,6 +5537,181 @@ mod tests {
         assert!(
             !planned_typed.buffer_only_synthetic[1],
             "reads_typed_buffers must keep full Textures even with both switches ON"
+        );
+    }
+
+    #[test]
+    fn defer_synth_tex_narrows_synthetic_while_preserving_owed_tex_for_title() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut tex_desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        tex_desc.unordered_access = true;
+        let tex = metal.create_texture(&tex_desc).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        assert!(metal.write_typed_buffer(&heap, 2, &pool, base, 64, Format::R32Float, false));
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_write_b1 = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let b1_waw_static_tex = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let b1_waw_typed_alias = [
+            HeapRange {
+                start: 2,
+                end: 3,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let tex_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, writes_textures, reads_typed, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        let chain = [
+            mk(&p1, &tex_write_b1, true, false, None),
+            mk(&p2, &b1_waw_static_tex, false, false, None),
+            mk(&p1, &tex_read, false, false, Title),
+        ];
+
+        // Default off: owed_tex_write blocks synthetic narrowing.
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(0)));
+        let (planned_off, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
+        assert_eq!(planned_off.active[1].1, Required);
+        assert!(
+            !planned_off.buffer_only_synthetic[1],
+            "defer_synth_tex=0 must keep synthetic full when owed_tex_write"
+        );
+
+        // Mode 1: synthetic narrows; Title still flushes full (owed_tex_write preserved).
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(1)));
+        let (planned_on, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
+        assert_eq!(planned_on.active[1].1, Required);
+        assert!(
+            planned_on.buffer_only_synthetic[1],
+            "defer_synth_tex=1 must narrow synthetic raw WAW despite owed_tex_write"
+        );
+        assert_eq!(planned_on.active[2].1, Title);
+        assert!(
+            !planned_on.buffer_only_synthetic[2],
+            "Title must stay full because owed_tex_write was deferred, not cleared"
+        );
+
+        // Fail-closed: typed SRV aliasing B1 keeps synthetic full under mode 1.
+        let typed_chain = [
+            mk(&p1, &tex_write_b1, true, false, None),
+            mk(&p2, &b1_waw_typed_alias, false, true, None),
+            mk(&p1, &tex_read, false, false, Title),
+        ];
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(1)));
+        let (planned_typed, _) = plan_with_mode(
+            &metal,
+            &typed_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
+        assert_eq!(planned_typed.active[1].1, Required);
+        assert!(
+            !planned_typed.buffer_only_synthetic[1],
+            "typed SRV aliasing B1 must fail-closed under defer_synth_tex=1"
         );
     }
 }

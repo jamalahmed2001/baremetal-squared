@@ -2157,7 +2157,7 @@ impl SharedCbvScanDedup {
 /// Submit-scoped table-span + CBV claims shared by the 6 parallel list-scan workers
 /// (draws ≠ dispatches).
 #[derive(Default)]
-pub(in crate::native) struct SharedTableScanDedup {
+pub(crate) struct SharedTableScanDedup {
     draws: std::sync::Mutex<TableScanDedup>,
     dispatches: std::sync::Mutex<TableScanDedup>,
     cbvs: SharedCbvScanDedup,
@@ -4435,9 +4435,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.finish_heap_draw_scan(scan);
     }
 
-    /// Scans `lists` into `scan`; ≥128 cmds → 6-way `bake_scan_workers` + shared table/CBV dedup.
+    /// Scans `lists` into `scan`; ≥24 cmds → 6-way `bake_scan_workers` + shared table/CBV dedup.
     fn visit_lists_heap_draws(&mut self, lists: &[&NativeList<B>], scan: &mut HeapDrawScan<B>) {
-        const PARALLEL_MIN_CMDS: usize = 128;
+        const PARALLEL_MIN_CMDS: usize = 24;
         const SLOTS: usize = 6;
 
         let total_cmds: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
@@ -4470,7 +4470,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
 
         let resources_lock = std::sync::Mutex::new(());
-        let shared_tables = SharedTableScanDedup::default();
+        let shared_tables = self.take_shared_table_dedup();
         let fast = scan.fast;
         let memory = self.host.memory();
         let mut workers = self.take_bake_scan_workers(fast);
@@ -4544,7 +4544,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             scan.merge_from(w);
         }
         self.put_bake_scan_workers(Box::new(reused));
-        drop(shared_tables);
+        self.put_shared_table_dedup(shared_tables);
         drop(resources_lock);
         drop(work_items);
     }
