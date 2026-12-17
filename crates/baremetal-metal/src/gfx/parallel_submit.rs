@@ -3356,7 +3356,7 @@ fn bind_render_rt_vrt1<'a>(
         .iter()
         .map(|d| {
             if d.pipeline.uses_hw_rt {
-                stages = stages | producer_stages(d.pipeline.mesh.as_ref()) | MTLRenderStages::Fragment;
+                stages = stages | producer_stages_for_pipeline(d.pipeline) | MTLRenderStages::Fragment;
             }
             let fragment_root = if d.pipeline.uses_hw_rt
                 && let Some(offset) = d.pipeline.tlas_root_offset

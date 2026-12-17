@@ -60,7 +60,7 @@ pub struct Metal {
     /// by their DXIL and layout.
     compiling: Compiling<Result<ComputeState, String>>,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
-    pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
+    pub(crate) compiling_render: Compiling<Result<crate::gfx::CompiledRender, String>>,
     /// `BAREMETAL_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
     pub(crate) trace_fails: bool,
     /// Whether traced command buffers are also made with encoder execution status: not with
