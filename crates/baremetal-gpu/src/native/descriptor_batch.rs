@@ -917,34 +917,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
                 if !quick.is_empty() {
                     let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
-                    // Sorted merge over typed slots (avoids per-entry binary_search).
-                    let mut typed_i = 0usize;
-                    for &(index, record, kind) in &quick {
-                        while typed_i < typed.len() && typed[typed_i] < index {
-                            typed_i += 1;
-                        }
-                        if typed_i < typed.len() && typed[typed_i] == index {
-                            typed_i += 1;
-                            continue;
-                        }
-                        match kind {
-                            Quick::General if drain_srv => {
-                                let promote = hb.promote_all
-                                    || hb.promote_slots.binary_search(&index).is_ok();
-                                scratch.drain.push((index, record, promote));
-                            }
-                            Quick::General | Quick::VerifyForeign => {
-                                scratch.blocked.push(index..index + 1);
-                            }
-                            _ => scratch.runnable.push((index, record, kind)),
-                        }
-                    }
-                    if !scratch.runnable.is_empty() {
+                    // Zero-copy when every quick slot is runnable: skip scratch.runnable copy.
+                    if typed.is_empty()
+                        && !drain_srv
+                        && !quick
+                            .iter()
+                            .any(|(_, _, k)| matches!(k, Quick::General | Quick::VerifyForeign))
+                    {
                         let mut cursor = 0;
-                        while cursor < scratch.runnable.len() {
+                        while cursor < quick.len() {
                             let done = self.run_quick_batch_promoted(
                                 heap,
-                                &scratch.runnable[cursor..],
+                                &quick[cursor..],
                                 &cached_hits,
                                 &views,
                                 (dependencies.memory, dependencies.resources),
@@ -952,10 +936,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 promote_typed,
                             );
                             cursor += done;
-                            if cursor < scratch.runnable.len() {
-                                let index = scratch.runnable[cursor].0;
+                            if cursor < quick.len() {
+                                let index = quick[cursor].0;
                                 scratch.blocked.push(index..index + 1);
                                 cursor += 1;
+                            }
+                        }
+                    } else {
+                        // Sorted merge over typed slots (avoids per-entry binary_search).
+                        let mut typed_i = 0usize;
+                        for &(index, record, kind) in &quick {
+                            while typed_i < typed.len() && typed[typed_i] < index {
+                                typed_i += 1;
+                            }
+                            if typed_i < typed.len() && typed[typed_i] == index {
+                                typed_i += 1;
+                                continue;
+                            }
+                            match kind {
+                                Quick::General if drain_srv => {
+                                    let promote = hb.promote_all
+                                        || hb.promote_slots.binary_search(&index).is_ok();
+                                    scratch.drain.push((index, record, promote));
+                                }
+                                Quick::General | Quick::VerifyForeign => {
+                                    scratch.blocked.push(index..index + 1);
+                                }
+                                _ => scratch.runnable.push((index, record, kind)),
+                            }
+                        }
+                        if !scratch.runnable.is_empty() {
+                            let mut cursor = 0;
+                            while cursor < scratch.runnable.len() {
+                                let done = self.run_quick_batch_promoted(
+                                    heap,
+                                    &scratch.runnable[cursor..],
+                                    &cached_hits,
+                                    &views,
+                                    (dependencies.memory, dependencies.resources),
+                                    fast,
+                                    promote_typed,
+                                );
+                                cursor += done;
+                                if cursor < scratch.runnable.len() {
+                                    let index = scratch.runnable[cursor].0;
+                                    scratch.blocked.push(index..index + 1);
+                                    cursor += 1;
+                                }
                             }
                         }
                     }

@@ -330,6 +330,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut title = heap.title_views.borrow_mut();
         let mut title_nonempty = !title.is_empty();
         let mut typed = heap.typed_pending.borrow_mut();
+        let mut typed_nonempty = !typed.is_empty();
         let mut images = heap.images.borrow_mut();
         let mut images_nonempty = !images.of.is_empty();
         let mut slot_views = heap.slot_has_views.borrow_mut();
@@ -499,8 +500,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if !direct_typed && (c.pending.0 || c.pending.1) {
                         typed.set(index, c.pending.0, c.pending.1);
-                    } else if typed.has_slot_metadata(index) {
+                        typed_nonempty = true;
+                    } else if typed_nonempty && typed.has_slot_metadata(index) {
                         typed.set(index, false, false);
+                        typed_nonempty = !typed.is_empty();
                     }
                     if has_pending {
                         pending.remove(&index);
@@ -571,8 +574,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     clear_bit(&mut cleared_zero, index);
                     if clean {
-                        if typed.has_slot_metadata(index) {
+                        if typed_nonempty && typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
+                            typed_nonempty = !typed.is_empty();
                         }
                         if images_nonempty {
                             images.of.remove(&index);
@@ -1046,10 +1050,15 @@ mod tests {
             .insert(1, (0x7000_0100, 256, Some(0xDEAD)));
         assert!(heap.title_views.borrow().get(&1).is_some());
 
-        // Clear stamps so the batch actually writes.
+        // Clear stamps so the batch actually writes. Seed stale typed_pending on slot 1
+        // so Cached (no pending bits) must clear it via typed_nonempty.
         heap.mirrored.borrow_mut().clear();
         heap.pending_mirror.borrow_mut().clear();
-        heap.typed_pending.borrow_mut().set(0, false, false);
+        heap.typed_pending.borrow_mut().set(1, true, false);
+        assert!(
+            heap.typed_pending.borrow().has_slot_metadata(1),
+            "seed stale typed_pending metadata on slot 1"
+        );
         heap.heap.borrow_mut().clear();
 
         let foreign = {
@@ -1113,6 +1122,14 @@ mod tests {
             "Cached without title must clear stale title_views"
         );
         assert!(
+            !heap.typed_pending.borrow().has_slot_metadata(1),
+            "Cached without pending must clear stale typed_pending metadata"
+        );
+        assert!(
+            heap.typed_pending.borrow().is_empty(),
+            "typed_pending must be empty after clear"
+        );
+        assert!(
             !heap.mirrored.borrow().contains_key(&2),
             "Foreign must remove stamp"
         );
@@ -1127,6 +1144,26 @@ mod tests {
         assert!(
             !heap.pending_mirror.borrow().contains_key(&3),
             "Empty zero record must not leave pending"
+        );
+
+        // Second pass with empty typed_pending: typed_nonempty stays clean (no spurious sets).
+        heap.mirrored.borrow_mut().clear();
+        heap.pending_mirror.borrow_mut().clear();
+        heap.heap.borrow_mut().clear();
+        assert!(heap.typed_pending.borrow().is_empty());
+        let done2 = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &cached_hits,
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::All,
+        );
+        assert_eq!(done2, entries.len(), "second prefix must also consume the batch");
+        assert!(
+            heap.typed_pending.borrow().is_empty(),
+            "empty typed_pending must stay clean across Cached remirror"
         );
         let _ = slots;
     }
