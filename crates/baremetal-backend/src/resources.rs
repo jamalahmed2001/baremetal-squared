@@ -995,12 +995,13 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// One mip at slice 0 between a depth texture and its writable colour twin.
+    /// One mip of one array slice between a depth texture and its writable colour twin.
     /// The backend supplies scratch storage for the plane's packed rows.
     CopyDepthPlane {
         texture: &'a B::Texture,
         color: &'a B::Texture,
         mip: usize,
+        slice: usize,
         stencil: bool,
         to_texture: bool,
         size: [usize; 2],

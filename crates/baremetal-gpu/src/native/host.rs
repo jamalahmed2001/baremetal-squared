@@ -1981,8 +1981,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             View::Placed(unordered, _, d) => (*unordered, d),
             _ => return None,
         };
-        let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
+        // 2D (4) or 2D array (5) views; an array view's plane comes after its slice range.
+        let (mip, plane) = match (d.get(1), unordered) {
+            (Some(4), true) => (d[2], d[3]),
+            (Some(4), false) => (d[4], d[6]),
+            (Some(5), true) => (*d.get(2)?, *d.get(5)?),
+            (Some(5), false) => (*d.get(4)?, *d.get(8)?),
+            _ => return None,
+        };
+        if mip != 0 && (unordered || !twin::preserve_view()) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth

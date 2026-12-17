@@ -4294,7 +4294,7 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
         let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
         let expected = ViewDesc {
-            format: Format::R32Float, dim: None, mips, slices: (0, 1), swizzle: [4, 5, 0, 1],
+            format: Format::R32Float, dim: None, mips, slices: (0, usize::MAX), swizzle: [4, 5, 0, 1],
         };
         assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
     }
@@ -4308,6 +4308,31 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
                 mip: level, to_texture, stencil: false, ..
             } if *level == mip && *to_texture == to_depth));
         }
+    }
+    crate::descriptor::forget(key);
+}
+
+#[test]
+fn a_depth_array_written_through_an_array_view_gets_an_array_twin() {
+    use crate::descriptor::View;
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let key = start as usize;
+    let desc = TextureDesc { dim: TexDim::D2Array, depth_or_layers: 3, ..TextureDesc::d2(Format::D16Unorm, 8, 8) };
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+    // R16_UNORM (56), 2D array (5): mip 0, slices 0..3, plane 0.
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([56, 5, 0, 0, 3, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+    let twins = h.twins.borrow();
+    let twin = twins[&key].as_ref().expect("an array view gets a twin");
+    let ops = twin.copy(true);
+    assert_eq!(ops.len(), 3);
+    for (n, op) in ops.iter().enumerate() {
+        assert!(matches!(op, BlitOp::CopyDepthPlane { slice, mip: 0, .. } if *slice == n));
     }
     crate::descriptor::forget(key);
 }

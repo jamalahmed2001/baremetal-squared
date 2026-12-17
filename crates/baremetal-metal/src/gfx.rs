@@ -7222,6 +7222,7 @@ fn encode_blit_core(
                 texture,
                 color,
                 mip,
+                slice,
                 stencil,
                 to_texture,
                 size: sz,
@@ -7245,8 +7246,8 @@ fn encode_blit_core(
                 };
                 let region = [sz[0], sz[1], 1];
                 if color.tex.pixelFormat() != color_format
-                    || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
-                    || !fits_region(&color.tex, *mip, 0, [0; 3], region)
+                    || !fits_region(&texture.tex, *mip, *slice, [0; 3], region)
+                    || !fits_region(&color.tex, *mip, *slice, [0; 3], region)
                     || *row_pitch < sz[0] * texel
                     || *row_pitch % texel != 0
                 {
@@ -7265,10 +7266,10 @@ fn encode_blit_core(
                 // SAFETY: validated above.
                 unsafe {
                     e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                        src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                        src, *slice, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
                     );
                     e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                        scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                        scratch, 0, *row_pitch, bytes, whole, dst, *slice, *mip, origin([0; 3]), dst_options,
                     );
                 };
             }
