@@ -36,6 +36,11 @@ static TITLE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 static REFRESH_DEFERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SUBMIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TIMER_PENDING: AtomicBool = AtomicBool::new(true);
+/// Held queues / fills need `pump()` — timer must take `TITLE` on the short poll.
+static TIMER_PUMP_NEEDED: AtomicBool = AtomicBool::new(false);
+/// Guest fence waits or copy-back pending — fence sync must stay timely.
+static TIMER_FENCE_WAIT: AtomicBool = AtomicBool::new(false);
+static TIMER_LAST_FENCE_NS: AtomicU64 = AtomicU64::new(0);
 static REFRESH_DUE: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static POOLS: OnceLock<Arc<PoolTable>> = OnceLock::new();
@@ -210,6 +215,13 @@ impl Drop for TitleGuard {
             }
             let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
             TIMER_PENDING.store(pending, Ordering::Release);
+            if let Some(t) = guard.as_ref() {
+                TIMER_PUMP_NEEDED.store(t.0.timer_pump_needed(), Ordering::Release);
+                TIMER_FENCE_WAIT.store(t.0.timer_fence_wait_needed(), Ordering::Release);
+            } else {
+                TIMER_PUMP_NEEDED.store(false, Ordering::Release);
+                TIMER_FENCE_WAIT.store(false, Ordering::Release);
+            }
             if super::timer_wake::enabled() {
                 wake_timer |= super::timer_wake::publish(
                     pending,
@@ -1179,6 +1191,21 @@ fn start_timer() {
                     frame_time::count(Metric::TimerSkipped, 1);
                     continue;
                 }
+                // Skip TITLE when nothing needs pump and fence sync was recent (avoids
+                // hold_timer from 27× empty fence sweeps/frame). Never suppress a due refresh
+                // or an imminent-submit yield path that still needs pump.
+                if nonblock
+                    && pending
+                    && !REFRESH_DUE.load(Ordering::Acquire)
+                    && !TIMER_FENCE_WAIT.load(Ordering::Acquire)
+                    && !timer_fence_sync_due()
+                    && (!TIMER_PUMP_NEEDED.load(Ordering::Acquire)
+                        || (super::timer_wake::coalesce_pump()
+                            && super::timer_wake::SubmitHandoff::imminent()))
+                {
+                    frame_time::count(Metric::TimerSkipped, 1);
+                    continue;
+                }
                 if nonblock {
                     let Some(mut guard) = try_lock_kind(Metric::HoldTimer) else {
                         if pending && !REFRESH_DUE.load(Ordering::Relaxed) {
@@ -1220,8 +1247,28 @@ fn refresh_should_pump<B: baremetal_backend::resources::PresentBackend + super::
         || t.timer_should_pump(super::timer_wake::SubmitHandoff::imminent())
 }
 
+/// Fence-only timer ticks may skip `TITLE` for a few ms when nothing is waiting on values.
+fn timer_fence_sync_due() -> bool {
+    const MIN_NS: u64 = 2_000_000; // 2 ms
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let last = TIMER_LAST_FENCE_NS.load(Ordering::Relaxed);
+    now.saturating_sub(last) >= MIN_NS
+}
+
+fn note_timer_fence_sync() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    TIMER_LAST_FENCE_NS.store(now, Ordering::Relaxed);
+}
+
 fn refresh(t: &mut MetalTitle) {
-    if refresh_should_pump(t) {
+    let pumped = refresh_should_pump(t);
+    if pumped {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
     }
@@ -1259,9 +1306,14 @@ fn refresh(t: &mut MetalTitle) {
             }
         }
     }
-    let _fences = Timer::new(Metric::TimerFences);
-    for (fence, value) in t.completed() {
-        crate::fence::sync_host(fence as This, value);
+    // After a pump, always publish fence values. Fence-only ticks rate-limit when nothing waits.
+    let fence_due = pumped || t.timer_fence_wait_needed() || timer_fence_sync_due();
+    if fence_due {
+        let _fences = Timer::new(Metric::TimerFences);
+        for (fence, value) in t.completed() {
+            crate::fence::sync_host(fence as This, value);
+        }
+        note_timer_fence_sync();
     }
 }
 

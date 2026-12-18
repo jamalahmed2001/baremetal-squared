@@ -984,6 +984,90 @@ pub(super) fn texture_index_sources(b: &Binding) -> impl Iterator<Item = (&'stat
     first.chain(pixel)
 }
 
+/// `(is_dispatch, heap_start, binding_ptr, indirect, root_fp)` — set-union key for native heap draws.
+type NativeHeapCmdSig = (bool, u64, usize, Option<u64>, u64);
+
+#[inline]
+fn native_root_fp<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> u64 {
+    let mut h = 0u64;
+    for (i, r) in root.iter().enumerate() {
+        h = h
+            .rotate_left(5)
+            .wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        match r {
+            Some(Root::Table(heap, at)) => {
+                h ^= heap.start.rotate_left(17) ^ (*at as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            Some(Root::View(a)) => h ^= a.rotate_left(7),
+            Some(Root::Constants(c)) => {
+                for &w in c.iter() {
+                    h = h.rotate_left(3) ^ u64::from(w);
+                }
+            }
+            None => {}
+        }
+    }
+    h
+}
+
+#[inline]
+fn native_heap_cmd_sig<B: GraphicsBackend>(cmd: &Cmd<B>) -> Option<NativeHeapCmdSig> {
+    match cmd {
+        Cmd::Draw {
+            binding: Some(b),
+            root,
+            heaps: (Some(heap), _),
+            indirect,
+            ..
+        } if is_heap_draw(b) => Some((
+            false,
+            heap.start,
+            Rc::as_ptr(b) as usize,
+            *indirect,
+            native_root_fp(root),
+        )),
+        Cmd::Dispatch {
+            pso,
+            root,
+            heaps: (Some(heap), _),
+            indirect,
+            ..
+        } => {
+            let b = pso.binding.as_ref()?;
+            if !is_heap_draw(b) {
+                return None;
+            }
+            Some((
+                true,
+                heap.start,
+                (b as *const crate::native::list::Binding) as usize,
+                *indirect,
+                native_root_fp(root),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn native_heap_sig_mru_hit(mru: &[Option<NativeHeapCmdSig>; 8], sig: NativeHeapCmdSig) -> bool {
+    mru.iter().any(|e| *e == Some(sig))
+}
+
+#[inline]
+fn native_heap_sig_mru_note(
+    mru: &mut [Option<NativeHeapCmdSig>; 8],
+    cursor: &mut u8,
+    sig: NativeHeapCmdSig,
+) {
+    if native_heap_sig_mru_hit(mru, sig) {
+        return;
+    }
+    let i = (*cursor as usize) & 7;
+    mru[i] = Some(sig);
+    *cursor = cursor.wrapping_add(1);
+}
+
 fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &NativeHeap<B>) -> usize {
     let max_e = if slot < 16 {
         let cached = b.bake_meta().table_max_entries[slot];
@@ -4005,6 +4089,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         list: &NativeList<B>,
         indices: &[u32],
     ) {
+        if indices.len() >= 16 && self.deps.is_none() {
+            self.visit_native_list_cmd_indices_unique(title, list, indices);
+            return;
+        }
         for &ci in indices {
             if let Some(cmd) = list.cmds.get(ci as usize) {
                 self.visit_native_cmd(title, list, cmd);
@@ -4012,13 +4100,61 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
     }
 
+    /// Set-union walk: identical `(dispatch, heap, binding, indirect, roots)` visit once.
+    fn visit_native_list_cmd_indices_unique(
+        &mut self,
+        title: &Title<B>,
+        list: &NativeList<B>,
+        indices: &[u32],
+    ) {
+        let mut mru: [Option<NativeHeapCmdSig>; 8] = [None; 8];
+        let mut mru_cursor: u8 = 0;
+        let mut seen: HashSet<NativeHeapCmdSig> = HashSet::default();
+        for &ci in indices {
+            let Some(cmd) = list.cmds.get(ci as usize) else { continue };
+            if let Some(sig) = native_heap_cmd_sig(cmd) {
+                if native_heap_sig_mru_hit(&mru, sig) {
+                    continue;
+                }
+                if !seen.insert(sig) {
+                    continue;
+                }
+                native_heap_sig_mru_note(&mut mru, &mut mru_cursor, sig);
+            }
+            self.visit_native_cmd(title, list, cmd);
+        }
+    }
+
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         if list.heap_draw_cmds_synced == list.cmds.len() {
             self.visit_native_list_cmd_indices(title, list, &list.heap_draw_cmds);
-        } else {
+            return;
+        }
+        if list.cmds.len() >= 16 && self.deps.is_none() {
+            let mut mru: [Option<NativeHeapCmdSig>; 8] = [None; 8];
+            let mut mru_cursor: u8 = 0;
+            let mut seen: HashSet<NativeHeapCmdSig> = HashSet::default();
             for cmd in &list.cmds {
+                if let Some(sig) = native_heap_cmd_sig(cmd) {
+                    if native_heap_sig_mru_hit(&mru, sig) {
+                        continue;
+                    }
+                    if !seen.insert(sig) {
+                        continue;
+                    }
+                    native_heap_sig_mru_note(&mut mru, &mut mru_cursor, sig);
+                } else if !matches!(
+                    cmd,
+                    Cmd::Draw { .. } | Cmd::Dispatch { .. }
+                ) {
+                    continue;
+                }
                 self.visit_native_cmd(title, list, cmd);
             }
+            return;
+        }
+        for cmd in &list.cmds {
+            self.visit_native_cmd(title, list, cmd);
         }
     }
 
@@ -4604,11 +4740,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
         let mut rs = std::mem::take(&mut self.held_reval_scratch);
-        rs.held.clear();
-        rs.held.extend(self.held.segments().cloned());
         let probe = once.is_none();
         let hash_mode = if probe { HeldHashMode::Legacy } else { hash_mode };
         let Some((age, verify)) = once.map(|verify| (u64::MAX, verify)).or(age) else {
+            rs.held.clear();
+            rs.held.extend(self.held.segments().cloned());
             for list in &rs.held {
                 scan.visit_native_list(self, list);
             }
@@ -4623,11 +4759,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut cache = std::mem::take(&mut self.held_scanned);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut pool_since = HashMap::default();
-        // Same-frame absorb after first validation (HeldSkipFinger still wakes on unrelated remaps).
+        // Same-frame absorb after first validation — borrow segments, no Rc clone.
         if skip_same_frame {
             let mut all_warm = true;
-            let mut warm_keys = Vec::with_capacity(rs.held.len());
-            for list in &rs.held {
+            let mut warm_keys = Vec::with_capacity(8);
+            for list in self.held.segments() {
                 if !list.has_heap_work() {
                     continue;
                 }
@@ -4666,6 +4802,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 return;
             }
         }
+        rs.held.clear();
+        rs.held.extend(self.held.segments().cloned());
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
         let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb } = &mut rs;
@@ -7684,6 +7822,83 @@ mod tests {
         let got = fallback.found_sorted_by_work();
         let has_23 = got[1].iter().any(|(_, ix)| ix.contains(&23));
         assert!(has_23, "desynced direct push must fall back and scan the new dispatch: {got:?}");
+
+        drop((pool_mem, records));
+    }
+
+    /// ≥16 identical heap draws: unique-sig walk must match visiting every indexed cmd.
+    #[test]
+    fn visit_native_list_unique_sigs_match_every_heap_draw() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{ComputePso, NativeList};
+        use crate::native::memory::PoolObserver as _;
+        use baremetal_backend::resources::HeapKind;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        pool_mem[0] = 7;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7100_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 64 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 64).unwrap();
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7100_0000, 256));
+
+        let heap_b = Binding {
+            heap: true,
+            name: "unique_heap".into(),
+            table_entries: vec![(0, 1)],
+            bake_buf_masks: Some({
+                let mut m = [0u64; 16];
+                m[0] = 1;
+                m
+            }),
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_b),
+        });
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        for _ in 0..24 {
+            list.dispatch(1, 1, 1).unwrap();
+        }
+        assert!(list.heap_draw_cmds.len() >= 16);
+
+        let mut unique = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        unique.visit_native_list_cmd_indices(&title, &list, &list.heap_draw_cmds);
+
+        let mut every = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        // deps.is_some() disables unique path — force every visit via a fresh scan with deps.
+        // Prefer: clear watermark length check by visiting indices with deps=None but call
+        // visit_native_cmd in a loop directly for the reference.
+        for &ci in &list.heap_draw_cmds {
+            if let Some(cmd) = list.cmds.get(ci as usize) {
+                every.visit_native_cmd(&title, &list, cmd);
+            }
+        }
+        assert_eq!(
+            unique.found_sorted_by_work(),
+            every.found_sorted_by_work(),
+            "unique-sig native walk must match visiting every heap_draw_cmd"
+        );
+        assert_eq!(
+            unique.visit_draw_counts().1,
+            1,
+            "24 identical dispatches must visit once via unique-sig"
+        );
+        assert_eq!(every.visit_draw_counts().1, 24);
 
         drop((pool_mem, records));
     }

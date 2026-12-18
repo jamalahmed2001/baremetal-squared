@@ -82,6 +82,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // deferring reclamation through queue handoff, even if sync brings us over budget.
         // Bindless discovery and the existing wanted queue still make textures during sync.
         self.budget.frame_names.in_flight = true;
+        // Fast scan path: `in_flight` alone keeps cached keys pinned until handoff (no HashSet clone).
         if super::bake::scan_fast_mode() == super::bake::FastMode::On {
             return HashSet::default();
         }
