@@ -1805,7 +1805,9 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             ),
         }
         if wave_narrow {
-            wave_wrote_textures |= d.heap_access.writes_textures;
+            // Match planner owed-tex (`writes_textures || all_writes`); range poison uses buffer_only_synthetic.
+            wave_wrote_textures |=
+                d.heap_access.writes_textures || d.heap_access.all_writes;
         }
         if let Some(scope) = wave_narrow_scope {
             if frame_time::enabled() {

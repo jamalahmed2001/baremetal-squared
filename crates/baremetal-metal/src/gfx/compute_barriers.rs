@@ -60,7 +60,8 @@ pub(super) fn resource_barriers_enabled() -> bool {
 
 /// `BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS=1` (default off): exact root MTLTexture (+ bound
 /// child view) + buffer `memoryBarrierWithResources`. Heap-placed / buffer-backed textures
-/// fail closed to `MTLBarrierScope::Textures`.
+/// fail closed to `MTLBarrierScope::Textures`. `PER_TEX_TRACK=1` also enables this via
+/// `compute_hazards::tex_resource_barriers_enabled`.
 pub(super) fn tex_resource_barriers_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() == Ok("1"))
@@ -434,8 +435,17 @@ mod tests {
     #[test]
     fn tex_resource_barriers_gate_defaults_off() {
         // Default OFF unless env is exactly "1" (OnceLock; value stable for the process).
+        // Note: `compute_hazards::tex_resource_barriers_enabled` also turns on under PER_TEX_TRACK.
         let on = std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() == Ok("1");
         assert_eq!(tex_resource_barriers_enabled(), on);
+    }
+
+    #[test]
+    fn wave_narrow_scope_deferred_buffers_only_preserves_tex_debt() {
+        let buf = MTLBarrierScope::Buffers;
+        let (scope, owed) = wave_narrow_scope_deferred(BarrierBefore::Title, true, false, true);
+        assert_eq!(scope, buf);
+        assert!(owed, "buffer-only next must keep owed tex debt for a later flush");
     }
 
     #[test]

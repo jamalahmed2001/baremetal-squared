@@ -117,7 +117,8 @@ pub(super) fn tex_resource_barriers_enabled() -> bool {
             return v;
         }
     }
-    super::compute_barriers::tex_resource_barriers_enabled()
+    // PER_TEX_TRACK also enables exact tex+buf resource barriers on non-narrowed slots (v384 Full cut).
+    per_tex_track_active() || super::compute_barriers::tex_resource_barriers_enabled()
 }
 
 /// `BAREMETAL_COMPUTE_SAME_PIPE_WAVE=1` (default off): elide synth barriers when only same-pipe priors in the wave conflict.
@@ -1849,10 +1850,12 @@ fn per_tex_next_wave_disjoint(
         }
     }
     for &(d, _) in next_wave {
+        // buffer_only + all_stages is buffer bindless only — do not block Buffers narrowing.
+        let bindless_tex = d.heap_access.all_stages != 0 && !d.heap_access.buffer_only;
         if d.heap_access.reads_typed_buffers
             || d.heap_access.all_writes
             || !d.heap_access.ranges_complete
-            || d.heap_access.all_stages != 0
+            || bindless_tex
             || d.heap_access.untracked_resources
         {
             if why_trace {
@@ -7016,6 +7019,225 @@ mod tests {
         );
 
         FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+    }
+
+    #[test]
+    fn per_tex_title_buffer_only_all_stages_narrows_and_keeps_debt() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut t1 = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        t1.unordered_access = true;
+        let tex1 = metal.create_texture(&t1).unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_uav_buf = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let buf_only = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, buffer_only, writes_tex, all_stages, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+        // Tex write → Title buffer_only (all_stages set) → Title tex read of owed root.
+        let chain = [
+            mk(&p1, &tex_uav_buf, false, true, 0, None),
+            mk(&p2, &buf_only, true, false, 0xff, Title),
+            mk(&p1, &tex_read, false, false, 0, Title),
+        ];
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(true)));
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+        assert_eq!(planned.active[1].1, Title);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "Title buffer_only+all_stages must narrow under PER_TEX (buffer bindless only)"
+        );
+        assert_eq!(planned.active[2].1, Title);
+        assert!(
+            !planned.buffer_only_synthetic[2],
+            "preserved owed Tex1 debt must force full scope on the later tex read"
+        );
+    }
+
+    #[test]
+    fn per_tex_track_implies_tex_resource_barrier_on_bindless_title() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut t1 = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        t1.unordered_access = true;
+        let tex1 = metal.create_texture(&t1).unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_uav_buf = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: true,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let bindless_buf = [
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, writes_tex, all_stages, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+        // DEFER_SYNTH preserves owed tex into Title; bindless all_stages blocks Buffers narrow, but
+        // PER_TEX must still emit exact root+buffer resource barriers (counted as Buffers at encode).
+        let chain = [
+            mk(&p1, &tex_uav_buf, true, 0, None),
+            mk(&p2, &bindless_buf, false, 0xff, Title),
+        ];
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(true)));
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None)); // rely on PER_TEX imply
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+        assert_eq!(planned.active[1].1, Title);
+        assert!(
+            !planned.buffer_only_synthetic[1],
+            "bindless Title must stay non-narrowed (may sample owed roots)"
+        );
+        let res = planned.resource_barriers[1]
+            .as_ref()
+            .expect("PER_TEX_TRACK must imply tex resource barriers for bindless Title");
+        let root_ptr = match root_texture_identity(&heap, 0) {
+            SlotTexId::KnownRoot(p) => p,
+            other => panic!("expected KnownRoot, got {other:?}"),
+        };
+        assert!(
+            res.iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == root_ptr),
+            "resource list must contain owed root Tex1"
+        );
     }
 
     #[test]
