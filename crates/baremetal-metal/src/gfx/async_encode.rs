@@ -51,6 +51,7 @@ fn worker_event_seq() -> &'static Mutex<HashMap<usize, u64>> {
 thread_local! {
     static ASYNC_ENCODE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ASYNC_CB_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ASYNC_CB_COALESCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn async_cb_batch_enabled() -> bool {
@@ -65,10 +66,33 @@ fn async_cb_batch_enabled() -> bool {
 }
 
 /// `BAREMETAL_ASYNC_CB_COALESCE=1`: hold open batch CBs longer (no min-inflight flush,
-/// 8 ms idle window, 96-pass cap) so consecutive non-waiting submits merge toward ≤10 CBs/frame.
+/// 8 ms idle window, 96-pass cap) and allow same-queue fence signal→wait chains to stay in
+/// one CB so consecutive non-CPU-blocking submits merge toward ≤10 CBs/frame.
 fn async_cb_coalesce_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_on) = TEST_ASYNC_CB_COALESCE.with(|c| c.get()) {
+        return override_on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_ASYNC_CB_COALESCE").ok().as_deref() == Some("1"))
+}
+
+/// Commit-before-append decision for open batch CBs (`COALESCE=1` keeps same-queue signal→wait).
+fn open_batch_must_commit_before_job(
+    passes_encoded: usize,
+    passes_len: usize,
+    max_passes: usize,
+    last_signal_seq: u64,
+    wait_seq: u64,
+    has_external_signal: bool,
+    has_initial_waits: bool,
+    coalesce: bool,
+) -> bool {
+    if passes_encoded + passes_len > max_passes || last_signal_seq != wait_seq {
+        return true;
+    }
+    // COALESCE=1: same-CB signal→wait is valid; CPU wait/drain still Flush. Non-coalesce keeps split.
+    !coalesce && has_initial_waits && has_external_signal
 }
 
 /// `(max_passes, wait_us, min_inflight)` defaults for `BAREMETAL_ASYNC_CB_BATCH` (± coalesce).
@@ -1829,9 +1853,9 @@ fn run_worker_batch_job(
         };
 
         // Deadlock prevention: if this job waits on external events, commit every OTHER
-        // queue's open CB first so any cross-queue signal we wait on is already committed,
-        // and commit THIS queue's open CB if it already encoded an external signal so a
-        // single CB never holds `[encodeSignalEvent(E1) ... encodeWaitForEvent(E2)]`.
+        // queue's open CB first so any cross-queue signal we wait on is already committed.
+        // Same-queue signal→wait may stay in one CB when `BAREMETAL_ASYNC_CB_COALESCE=1`
+        // (Metal signals at the encode point after commit; CPU waits still `drain()`/`Flush`).
         if !initial_waits.is_empty() {
             let other_qids: Vec<usize> = open_cbs
                 .keys()
@@ -1844,10 +1868,18 @@ fn run_worker_batch_job(
                 }
             }
         }
+        let coalesce = async_cb_coalesce_enabled();
         let need_commit = open_cbs.get(&queue_id).is_some_and(|open| {
-            open.passes_encoded + passes_len > max_passes
-                || open.last_signal_seq != wait_seq
-                || (!initial_waits.is_empty() && open.has_external_signal)
+            open_batch_must_commit_before_job(
+                open.passes_encoded,
+                passes_len,
+                max_passes,
+                open.last_signal_seq,
+                wait_seq,
+                open.has_external_signal,
+                !initial_waits.is_empty(),
+                coalesce,
+            )
         });
         if need_commit {
             if let Some(open) = open_cbs.remove(&queue_id) {
@@ -3397,6 +3429,92 @@ mod tests {
             async_cb_batch_defaults(true),
             (96, 8000, 0),
             "COALESCE=1: higher pass cap, 8ms idle window, no min-inflight flush"
+        );
+    }
+
+    #[test]
+    fn coalesce_keeps_same_queue_signal_wait_in_one_cb() {
+        // v374/v375 smoking gun: every submit had final_signals (has_external_signal) and the
+        // next often Wait'd that fence — old rule forced commit → cbs≈submits.
+        assert!(
+            !open_batch_must_commit_before_job(4, 2, 96, 3, 3, true, true, true),
+            "COALESCE: signal then wait must append into the open CB"
+        );
+        assert!(
+            open_batch_must_commit_before_job(4, 2, 96, 3, 3, true, true, false),
+            "without COALESCE, external signal+wait still splits CBs"
+        );
+        // Sequential queue-event timeline coalesces; a seq gap forces commit.
+        assert!(!open_batch_must_commit_before_job(0, 1, 96, 1, 1, false, false, true));
+        assert!(open_batch_must_commit_before_job(0, 1, 96, 1, 2, false, false, true));
+        // Pass cap and explicit flush path: over-cap commits; Flush is separate (drain/wait).
+        assert!(open_batch_must_commit_before_job(90, 10, 96, 5, 5, true, true, true));
+        assert!(!open_batch_must_commit_before_job(90, 6, 96, 5, 5, true, true, true));
+    }
+
+    #[test]
+    fn coalesce_simulates_many_signaled_submits_as_one_cb() {
+        // Model N consecutive WorkerBatch jobs: each signals a fence and the next waits it.
+        let max_passes = 96;
+        let mut passes_encoded = 0usize;
+        let mut last_signal_seq = 0u64;
+        let mut commits = 0u32;
+        let submits = 25u32;
+        for i in 1..=submits {
+            let wait_seq = last_signal_seq;
+            let passes_len = 2usize;
+            let has_ext = true;
+            let has_waits = i > 1;
+            if open_batch_must_commit_before_job(
+                passes_encoded,
+                passes_len,
+                max_passes,
+                last_signal_seq,
+                wait_seq,
+                has_ext && passes_encoded > 0,
+                has_waits,
+                true,
+            ) {
+                commits += 1;
+                passes_encoded = 0;
+            }
+            passes_encoded += passes_len;
+            last_signal_seq = u64::from(i);
+        }
+        // Final Flush (CPU wait / frame end) commits the open CB.
+        commits += 1;
+        assert!(
+            commits <= 2,
+            "25 signal/wait submits under COALESCE must be 1 open CB + Flush, got {commits}"
+        );
+        // Non-coalesce reproduces the ~23 CB telemetry shape.
+        passes_encoded = 0;
+        last_signal_seq = 0;
+        commits = 0;
+        for i in 1..=submits {
+            let wait_seq = last_signal_seq;
+            let has_waits = i > 1;
+            let has_ext = passes_encoded > 0;
+            if open_batch_must_commit_before_job(
+                passes_encoded,
+                2,
+                max_passes,
+                last_signal_seq,
+                wait_seq,
+                has_ext,
+                has_waits,
+                false,
+            ) {
+                commits += 1;
+                passes_encoded = 0;
+            }
+            passes_encoded += 2;
+            last_signal_seq = u64::from(i);
+        }
+        commits += 1; // Flush
+        assert!(
+            commits >= 20,
+            "without COALESCE, signal+wait should still split nearly every submit ({commits})"
         );
     }
 }
