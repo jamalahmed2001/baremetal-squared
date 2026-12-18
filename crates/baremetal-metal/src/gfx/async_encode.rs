@@ -64,33 +64,53 @@ fn async_cb_batch_enabled() -> bool {
     env_on
 }
 
+/// `BAREMETAL_ASYNC_CB_COALESCE=1`: hold open batch CBs longer (no min-inflight flush,
+/// 8 ms idle window, 96-pass cap) so consecutive non-waiting submits merge toward ≤10 CBs/frame.
+fn async_cb_coalesce_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ASYNC_CB_COALESCE").ok().as_deref() == Some("1"))
+}
+
+/// `(max_passes, wait_us, min_inflight)` defaults for `BAREMETAL_ASYNC_CB_BATCH` (± coalesce).
+fn async_cb_batch_defaults(coalesce: bool) -> (usize, u64, u64) {
+    if coalesce {
+        (96, 8000, 0)
+    } else {
+        (48, 2500, 1)
+    }
+}
+
 fn async_cb_batch_max_passes() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
+        let (default, _, _) = async_cb_batch_defaults(async_cb_coalesce_enabled());
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_MAX_PASSES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(48, |n| n.clamp(4, 128))
+            .map_or(default, |n| n.clamp(4, 128))
     })
 }
 
 fn async_cb_batch_wait_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
     *US.get_or_init(|| {
+        let (_, default, _) = async_cb_batch_defaults(async_cb_coalesce_enabled());
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .map_or(2500, |n| n.clamp(0, 10_000))
+            .map_or(default, |n| n.clamp(0, 10_000))
     })
 }
 
 fn async_cb_batch_min_inflight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
+        // Coalesce mode: never flush just because the GPU caught up (that split CBs to ~22/f).
+        let (_, _, default) = async_cb_batch_defaults(async_cb_coalesce_enabled());
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_MIN_INFLIGHT")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .map_or(1, |n| n.clamp(0, 4))
+            .map_or(default, |n| n.clamp(0, 4))
     })
 }
 
@@ -3367,6 +3387,16 @@ mod tests {
         assert!(
             m.side_passes() >= 1,
             "at least one compute pass must move to the side queue"
+        );
+    }
+
+    #[test]
+    fn async_cb_coalesce_defaults_hold_cbs_longer() {
+        assert_eq!(async_cb_batch_defaults(false), (48, 2500, 1));
+        assert_eq!(
+            async_cb_batch_defaults(true),
+            (96, 8000, 0),
+            "COALESCE=1: higher pass cap, 8ms idle window, no min-inflight flush"
         );
     }
 }
