@@ -811,6 +811,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     prepared_held: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, u64)>,
     #[cfg(target_os = "macos")]
     timer_pump_handoff: super::timer_wake::PumpHandoff,
+    /// Set by [`Self::pump`]; glue skips a redundant `refresh` pump on the same TITLE hold.
+    #[cfg(target_os = "macos")]
+    pub(super) pumped_since_lock: std::cell::Cell<bool>,
+    /// Fence fingerprint after a pump that left only blocked `FenceWait` heads (skip remirror).
+    #[cfg(target_os = "macos")]
+    idle_fence_pump_sig: Option<u64>,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
     next_action: usize,
@@ -975,10 +981,52 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             prepared_held: Default::default(),
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
+            #[cfg(target_os = "macos")]
+            pumped_since_lock: std::cell::Cell::new(false),
+            #[cfg(target_os = "macos")]
+            idle_fence_pump_sig: None,
             actions: Default::default(),
             next_action: 0,
             stats: Stats::default(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn note_held_change(&mut self) {
+        self.idle_fence_pump_sig = None;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[inline]
+    fn note_held_change(&mut self) {}
+
+    #[cfg(target_os = "macos")]
+    fn fence_progress_sig(&self) -> u64 {
+        let mut h = self.fences.len() as u64;
+        for (&k, f) in &self.fences {
+            let v = self.host.backend.completed(f);
+            h ^= k.rotate_left((v as u32) & 31);
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+        }
+        h
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fence_wait_heads_still_idle(&mut self) -> bool {
+        if self.hold_limit.is_some()
+            || self.host.holds_fills()
+            || !self.unmade.signals.is_empty()
+            || !self.unmade.waits.is_empty()
+            || !self.ghosts.is_empty()
+            || self.unmade.has_ghost_value()
+            || self.held.has_polling_head()
+            || self.held.is_empty()
+        {
+            self.idle_fence_pump_sig = None;
+            return false;
+        }
+        self.idle_fence_pump_sig == Some(self.fence_progress_sig())
     }
 
     fn queue(&mut self, key: usize) -> Result<Rc<B::Queue>, String> {
@@ -1212,6 +1260,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 lower.held_value_writes.insert(ptr, seg.value_writes.clone());
             }
             lower.queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
+            self.note_held_change();
             self.held.push(queue, Item::Segment(seg, waits));
         }
         drop(lower);
@@ -1221,6 +1270,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let seg = Rc::new(copies);
             let ptr = Rc::as_ptr(&seg) as usize;
             self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
+            self.note_held_change();
             self.held.push(queue, Item::Segment(seg, Vec::new()));
         }
         for &(fence, initial, value) in signals {
@@ -1261,6 +1311,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         self.actions.insert(n, action);
         self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
+        self.note_held_change();
         self.held.push(queue, Item::Signal(n, 0));
     }
 
@@ -1282,6 +1333,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.next_action += 1;
         self.actions.insert(n, QueuedAction::Signal(queue, q, f, value));
         self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
+        self.note_held_change();
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
         Ok(())
@@ -1331,6 +1383,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 lower.wait_meta.insert(token, (queue, value));
                 lower.queue_items.entry(queue).or_default().push_back(QueueItem::FenceWait(token));
             }
+            self.note_held_change();
             self.held.push(queue, Item::FenceWait(token, value));
         }
         self.pump();
@@ -1446,9 +1499,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         }
         #[cfg(target_os = "macos")]
-        self.timer_pump_handoff.pumped();
-        #[cfg(target_os = "macos")]
-        let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
+        {
+            self.timer_pump_handoff.pumped();
+            self.pumped_since_lock.set(true);
+        }
         // Value writes of a submission that never committed, held for a fence value (#484).
         if !self.held.is_empty() || self.host.holds_fills() {
             (self.handles.pause)();
@@ -1458,8 +1512,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !self.prepared_held.is_empty() {
                 self.prepared_held.clear();
             }
+            #[cfg(target_os = "macos")]
+            {
+                self.idle_fence_pump_sig = None;
+            }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.fence_wait_heads_still_idle() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         if !self.unmade.signals.is_empty()
             || !self.unmade.waits.is_empty()
             || !self.ghosts.is_empty()
@@ -2361,8 +2425,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !self.prepared_held.is_empty() {
                 self.prepared_held.clear();
             }
+            #[cfg(target_os = "macos")]
+            {
+                self.idle_fence_pump_sig = None;
+            }
         } else {
             self.prepare_held_segments();
+            #[cfg(target_os = "macos")]
+            {
+                // Remember fence progress so a timer tick with no GPU advance skips remirror.
+                if self.hold_limit.is_none()
+                    && !self.host.holds_fills()
+                    && self.unmade.signals.is_empty()
+                    && self.unmade.waits.is_empty()
+                    && self.ghosts.is_empty()
+                    && !self.unmade.has_ghost_value()
+                    && !self.held.has_polling_head()
+                {
+                    self.idle_fence_pump_sig = Some(self.fence_progress_sig());
+                } else {
+                    self.idle_fence_pump_sig = None;
+                }
+            }
         }
     }
 
@@ -2559,6 +2643,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.next_action += 1;
             self.actions.insert(n, QueuedAction::Present(queue, q, surface.clone(), tex));
             self.lower.borrow_mut().queue_items.entry(queue).or_default().push_back(QueueItem::Action(n));
+            self.note_held_change();
             self.held.push(queue, Item::Signal(n, 0));
         }
         self.pump();
@@ -2793,6 +2878,41 @@ mod timer_cpu_tests {
         assert!(t.timer_should_pump(false), "no reason to defer after the submit");
         t.hold_limit = Some(std::time::Duration::ZERO);
         assert!(t.timer_should_pump(true), "keep the explicit hold timeout");
+    }
+
+    #[test]
+    fn idle_fence_wait_pump_skips_until_fence_or_held_changes() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let fence = t.fence(2, 0).unwrap();
+        t.wait_queue(1, 2, 0, 5);
+        assert!(t.holds());
+        assert!(!t.held.has_polling_head());
+        t.pump();
+        assert!(t.holds(), "unsatisfied fence wait stays held");
+        assert!(t.idle_fence_pump_sig.is_some(), "blocked FenceWait records a fence fingerprint");
+        let sig = t.idle_fence_pump_sig;
+        t.pump();
+        assert_eq!(t.idle_fence_pump_sig, sig, "unchanged fences keep the idle fingerprint");
+        assert!(t.holds());
+        t.host.backend.signal(&fence, 5);
+        t.pump();
+        assert!(!t.holds(), "fence progress must wake the idle skip");
+        assert!(t.idle_fence_pump_sig.is_none());
+
+        t.wait_queue(1, 2, 0, 6);
+        t.pump();
+        assert!(t.holds());
+        assert!(t.idle_fence_pump_sig.is_some());
+        t.wait_queue(1, 2, 0, 7);
+        assert!(t.idle_fence_pump_sig.is_none(), "new held work invalidates the idle fingerprint");
+    }
+
+    #[test]
+    fn pump_marks_pumped_since_lock() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.pumped_since_lock.set(false);
+        t.pump();
+        assert!(t.pumped_since_lock.get(), "pump must mark the current TITLE hold");
     }
 
     /// A queue wait for a fence nothing signals holds its queue until `hold_limit`, then goes

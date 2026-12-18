@@ -4552,6 +4552,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let collected: Vec<&NativeList<B>> = lists.collect();
                 let mut fast_scan = HeapDrawScan::new_fast(self.host.memory(), true);
                 for &list in &collected {
+                    if list.heap_draw_cmds_synced == list.cmds.len() && list.heap_draw_cmds.is_empty()
+                    {
+                        continue;
+                    }
                     scan.visit_native_list(self, list);
                     fast_scan.visit_native_list(self, list);
                 }
@@ -4576,10 +4580,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                 }
             } else if fast_mode == FastMode::On && parallel_sync_named_enabled() {
-                let collected: Vec<&NativeList<B>> = lists.collect();
+                let collected: Vec<&NativeList<B>> = lists
+                    .filter(|l| !(l.heap_draw_cmds_synced == l.cmds.len() && l.heap_draw_cmds.is_empty()))
+                    .collect();
                 self.visit_lists_heap_draws(&collected, &mut scan);
             } else {
                 for list in lists {
+                    if list.heap_draw_cmds_synced == list.cmds.len() && list.heap_draw_cmds.is_empty() {
+                        continue;
+                    }
                     scan.visit_native_list(self, list);
                 }
             }
