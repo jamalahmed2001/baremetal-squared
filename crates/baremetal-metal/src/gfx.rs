@@ -6564,6 +6564,7 @@ impl Metal {
         unsafe { scb.addCompletedHandler(&*handler as *const _ as *mut _) };
         scb.commit();
         self.side_moves.set(self.side_moves.get() + 1);
+        frame_time::count(Metric::SidePasses, 1);
         Some((value, encoded))
     }
 

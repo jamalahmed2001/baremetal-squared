@@ -481,6 +481,44 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// Maximum same-class status batches that may finish ahead of an older waiting
+/// status batch before that batch is promoted to prevent starvation.
+const MAX_BATCH_BYPASS: u64 = 8;
+
+/// Byte weight of a single request for scheduling and batch sizing.
+fn request_size(request: &Request) -> u64 {
+    u64::from(request.destination_size.max(request.source_size)).max(1)
+}
+
+/// Opt-in short-batch / status-free aging (`BAREMETAL_DSTORAGE_BATCH_AGING=1`).
+/// Default off: preserves the byte-fair same-class round robin.
+fn batch_aging() -> bool {
+    #[cfg(test)]
+    if let Some(v) = BATCH_AGING_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BAREMETAL_DSTORAGE_BATCH_AGING").as_deref() == Ok("1");
+        if on {
+            tracing::info!(
+                "dstorage: short status batches age with status-free lanes (BAREMETAL_DSTORAGE_BATCH_AGING=1)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BATCH_AGING_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_batch_aging_for_test(on: Option<bool>) {
+    BATCH_AGING_OVERRIDE.with(|c| c.set(on));
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -497,6 +535,8 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// Completed same-class status batches (aging epoch for `MAX_BATCH_BYPASS`).
+    batch_completions: [u64; 3],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -526,6 +566,11 @@ struct Lane {
     statuses: BTreeMap<u64, Status>,
     running: BTreeMap<u64, Running>,
     failures: BTreeMap<u64, HRESULT>,
+    /// Earliest submitted status ahead of `reads.first_key_value()`, unstarted
+    /// bytes before it, and class completion epoch when it became the head batch.
+    head_batch_status: Option<u64>,
+    head_batch_remaining: u64,
+    head_batch_epoch: u64,
     closed: bool,
 }
 
@@ -570,6 +615,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    batch_completions: [0; 3],
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -693,16 +739,45 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next read of the class with the least virtual time. With
+    /// `BAREMETAL_DSTORAGE_BATCH_AGING=1`, same-class lanes with a pending
+    /// status drain batch-by-batch (shortest remaining first, aging cap) and
+    /// status-free lanes get a turn under the same cap; otherwise byte-fair
+    /// round robin (`l.clock`) as before.
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
-            .min()?;
+        let id = if batch_aging() {
+            let completions = self.batch_completions[class];
+            busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| {
+                    let first_seq = *l.reads.keys().next()?;
+                    let key = match l.head_batch_status {
+                        Some(status_seq) => {
+                            let waited = completions.saturating_sub(l.head_batch_epoch);
+                            if waited >= MAX_BATCH_BYPASS {
+                                (0u8, status_seq, l.head_batch_remaining, first_seq, id)
+                            } else {
+                                (1u8, l.head_batch_remaining, status_seq, first_seq, id)
+                            }
+                        }
+                        None if completions.saturating_sub(l.head_batch_epoch) >= MAX_BATCH_BYPASS => {
+                            (0u8, first_seq, 0, first_seq, id)
+                        }
+                        None => (2u8, l.clock, first_seq, first_seq, id),
+                    };
+                    Some((key, id))
+                })
+                .min_by_key(|&(k, _)| k)?
+                .1
+        } else {
+            busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
+                .min()
+                .map(|(_, _, id)| id)?
+        };
         let lane = self.lanes.get_mut(&id)?;
         let (&seq, &request) = lane.reads.first_key_value()?;
         let staging = staging_bytes(&request);
@@ -723,7 +798,30 @@ impl Lanes {
             },
         );
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let size = request_size(&request);
+        if batch_aging() {
+            let completions = self.batch_completions[class];
+            let mut completed_batch = false;
+            if let Some(status_seq) = lane.head_batch_status
+                && seq < status_seq
+            {
+                lane.head_batch_remaining = lane.head_batch_remaining.saturating_sub(size);
+                if lane
+                    .reads
+                    .first_key_value()
+                    .is_none_or(|(&next_seq, _)| next_seq > status_seq)
+                {
+                    completed_batch = true;
+                    lane.recompute_head_batch(completions + 1);
+                }
+            }
+            if completed_batch {
+                self.batch_completions[class] += 1;
+            }
+            if lane.head_batch_status.is_none() {
+                lane.head_batch_epoch = self.batch_completions[class];
+            }
+        }
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -779,6 +877,7 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let before = lane.reads.len();
         let unsubmitted = std::mem::take(&mut lane.unsubmitted);
         let mut sequenced = if explicit {
             std::mem::take(&mut lane.held)
@@ -816,6 +915,12 @@ impl Lanes {
             }
         }
         lane.flush();
+        if batch_aging() {
+            if before == 0 {
+                lane.head_batch_epoch = self.batch_completions[class];
+            }
+            lane.recompute_head_batch(self.batch_completions[class]);
+        }
     }
 }
 
@@ -831,8 +936,36 @@ impl Lane {
             statuses: BTreeMap::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
+            head_batch_status: None,
+            head_batch_remaining: 0,
+            head_batch_epoch: 0,
             closed: false,
         }
+    }
+
+    /// Recomputes the earliest status that still has unstarted reads ahead of
+    /// it and the bytes of those reads. Keeps the aging epoch when the same
+    /// status stays at the head.
+    fn recompute_head_batch(&mut self, epoch: u64) {
+        let Some((&first_read, _)) = self.reads.first_key_value() else {
+            self.head_batch_status = None;
+            self.head_batch_remaining = 0;
+            return;
+        };
+        let Some((&status_seq, _)) = self.statuses.range((first_read + 1)..).next() else {
+            self.head_batch_status = None;
+            self.head_batch_remaining = 0;
+            return;
+        };
+        if self.head_batch_status != Some(status_seq) {
+            self.head_batch_status = Some(status_seq);
+            self.head_batch_epoch = epoch;
+        }
+        self.head_batch_remaining = self
+            .reads
+            .range(..status_seq)
+            .map(|(_, r)| request_size(r))
+            .sum();
     }
 
     /// Requests and status entries held, submitted or not.
@@ -1839,6 +1972,7 @@ mod tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            batch_completions: [0; 3],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -2646,5 +2780,125 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn same_class_status_batches_drain_to_completion_without_interleaving() {
+        set_batch_aging_for_test(Some(true));
+        let mut l = lanes(STAGING);
+        let mut arrays = Vec::new();
+        for id in 0..8u64 {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..4 {
+                read(&mut l, id, 0, 4096);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(id);
+            arrays.push(array);
+        }
+        for step in 1..=32usize {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+            let completed = arrays
+                .iter()
+                .filter(|&&a| result(a.cast(), 0) == S_OK)
+                .count();
+            assert_eq!(completed, step / 4, "step {step}");
+        }
+        for array in arrays {
+            release(array);
+        }
+        set_batch_aging_for_test(None);
+    }
+
+    #[test]
+    fn smaller_status_batch_preempts_larger_without_starving_it() {
+        set_batch_aging_for_test(Some(true));
+        let mut l = lanes(STAGING);
+        let add_batch = |l: &mut Lanes, id: u64, count: usize, size: u32| {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..count {
+                read(l, id, 0, size);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(id);
+            array
+        };
+        let large = add_batch(&mut l, 0, 16, 4096);
+        let mut smalls = Vec::new();
+        for i in 1..=(MAX_BATCH_BYPASS + 2) {
+            smalls.push(add_batch(&mut l, i, 2, 1024));
+        }
+        let mut completion_order = Vec::new();
+        let mut seen_large = false;
+        let mut seen_small = vec![false; smalls.len()];
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+            if !seen_large && result(large.cast(), 0) == S_OK {
+                seen_large = true;
+                completion_order.push(0u64);
+            }
+            for (idx, &a) in smalls.iter().enumerate() {
+                if !seen_small[idx] && result(a.cast(), 0) == S_OK {
+                    seen_small[idx] = true;
+                    completion_order.push((idx + 1) as u64);
+                }
+            }
+        }
+        assert_eq!(
+            completion_order.iter().position(|&id| id == 0),
+            Some(MAX_BATCH_BYPASS as usize),
+            "completion order: {completion_order:?}"
+        );
+        release(large);
+        for array in smalls {
+            release(array);
+        }
+        set_batch_aging_for_test(None);
+    }
+
+    #[test]
+    fn status_free_lane_gets_a_turn_even_when_batches_keep_arriving() {
+        set_batch_aging_for_test(Some(true));
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, 0, 4096);
+        l.submit(0);
+        for _ in 0..=MAX_BATCH_BYPASS {
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            read(&mut l, 1, 0, 64);
+            l.lanes
+                .get_mut(&1)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(1);
+        }
+        for i in 0..=MAX_BATCH_BYPASS {
+            let job = l.start().unwrap();
+            assert_eq!(job.lane, u64::from(i < MAX_BATCH_BYPASS));
+            l.finish(&job, Ok(()));
+        }
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+        }
+        set_batch_aging_for_test(None);
     }
 }
