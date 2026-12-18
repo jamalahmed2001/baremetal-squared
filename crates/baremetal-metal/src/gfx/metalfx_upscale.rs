@@ -130,13 +130,17 @@ impl Upscale {
     ) -> Result<bool, String> {
         let [color, depth, motion, fsr] = [&pass.color, &pass.depth, &pass.motion, &pass.output];
         let [color, depth, motion, fsr] = [&color.tex, &depth.tex, &motion.tex, &fsr.tex];
+        let output_format = match fsr.pixelFormat() {
+            MTLPixelFormat::R32Uint | MTLPixelFormat::RGB9E5Float => MTLPixelFormat::RGB9E5Float,
+            other => other,
+        };
         let desc = TemporalDesc {
             input: [color.width(), color.height()],
             output: [fsr.width(), fsr.height()],
             color: color.pixelFormat(),
             depth: depth.pixelFormat(),
             motion: motion.pixelFormat(),
-            output_format: MTLPixelFormat::RGB9E5Float,
+            output_format,
             // An exposure texture of 1, not auto exposure (#745, `unit_exposure`).
             auto_exposure: false,
         };
@@ -157,7 +161,7 @@ impl Upscale {
             }
             self.scaler = None;
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
-                let output = output(m, desc.output, scaler.usage()[3])?;
+                let output = output(m, desc.output, scaler.usage()[3], desc.output_format)?;
                 Ok((scaler, output, unit_exposure(m)?))
             });
             self.scaler = Some(made.inspect_err(|_| self.refused_desc = Some(desc))?);
@@ -172,11 +176,10 @@ impl Upscale {
         let key = Retained::as_ptr(fsr) as usize;
         if self.view.as_ref().is_none_or(|v| v.0 != key) {
             let view = match fsr.pixelFormat() {
-                MTLPixelFormat::RGB9E5Float => fsr.clone(),
                 MTLPixelFormat::R32Uint => fsr
                     .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
                     .ok_or("no R9G9B9E5 view of FidelityFX's output")?,
-                other => return Err(format!("FidelityFX's output is {other:?}, not R9G9B9E5")),
+                _ => fsr.clone(),
             };
             self.view = Some((key, view));
         }
@@ -233,12 +236,20 @@ impl Upscale {
                 height: desc.output[1],
                 depth: 1,
             };
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
             // SAFETY: both textures are `desc.output` in size, of one format, one mip, one slice.
             unsafe {
                 blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    output, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size,
-                    target, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                    output, 0, 0, origin, size, target, 0, 0, origin,
                 );
+            }
+            if let Some(out2) = &pass.output2 {
+                // SAFETY: same size/format as `target`; the title's second 1080p UAV (`6-mfx`).
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        output, 0, 0, origin, size, &out2.tex, 0, 0, origin,
+                    );
+                }
             }
         }
         if let ([Some(Ok(c)), Some(Ok(f)), Some(Ok(o))], Some(Ok(a))) = (before, crops(target)) {
@@ -284,9 +295,13 @@ fn report(frame: u64, crops: &[RawBuffer; 4]) {
     );
 }
 
-/// MetalFX's output: private, RGB9E5Float, `usage`.
-fn output(m: &Metal, [w, h]: [usize; 2], usage: MTLTextureUsage) -> Result<RawTexture, String> {
-    let format = MTLPixelFormat::RGB9E5Float;
+/// MetalFX's output: private, `format`, `usage`.
+fn output(
+    m: &Metal,
+    [w, h]: [usize; 2],
+    usage: MTLTextureUsage,
+    format: MTLPixelFormat,
+) -> Result<RawTexture, String> {
     // SAFETY: a plain 2D descriptor; Metal validates it at creation.
     let td = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(

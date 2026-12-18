@@ -57,6 +57,7 @@ fn pass_with(m: &Metal, depth: [usize; 2], infinite: usize) -> UpscalePass<Rc<Te
             OUT,
             &grey9e5(0.125).to_le_bytes().repeat(OUT[0] * OUT[1]),
         ),
+        output2: None,
         jitter: [0.25, -0.25],
         // The scaler's first frame resets its history itself.
         reset: false,
@@ -209,6 +210,7 @@ fn the_titles_jitter_builds_up_the_detail() {
             depth: depth.clone(),
             motion: motion.clone(),
             output: output.clone(),
+            output2: None,
             jitter: j,
             reset: n == 0,
             replace: true,
