@@ -1834,6 +1834,62 @@ fn v_cmp_class_f16_matches_rdna2() {
     });
 }
 
+#[test]
+fn v_cmp_class_f32_neg_abs_matches_rdna2() {
+    // v_cmp_class_f32_e64 s6, -v1, v2 (VOP3 opcode 0x088, neg[0]=1)
+    let [w0, mut w1] = vop3(0x088, 6, vgpr(1), vgpr(2), 0);
+    w1 |= 1 << 29;
+    let cmp_neg = build_valu_cs(&[
+        w0,
+        w1,
+        vop3(0x101, 0, 0x80, 0x81, sgpr(6))[0],
+        vop3(0x101, 0, 0x80, 0x81, sgpr(6))[1],
+    ]);
+    // v_cmp_class_f32_e64 s6, |v1|, v2 (VOP3 opcode 0x088, abs[0]=1)
+    let [mut aw0, aw1] = vop3(0x088, 6, vgpr(1), vgpr(2), 0);
+    aw0 |= 1 << 8;
+    let cmp_abs = build_valu_cs(&[
+        aw0,
+        aw1,
+        vop3(0x101, 0, 0x80, 0x81, sgpr(6))[0],
+        vop3(0x101, 0, 0x80, 0x81, sgpr(6))[1],
+    ]);
+    // Negating +denormal (0x0000_0001) must stay -denormal (class 4, NOT flushed to -0.0 class 5);
+    // negating +0.0 -> -0.0 (class 5); negating +sNaN -> still sNaN (class 0, NOT quieted).
+    let neg_cases: &[([u32; 4], u32)] = &[
+        ([0x0000_0001, 1 << 4, 0, 0], 1),
+        ([0x0000_0001, 1 << 5, 0, 0], 0),
+        ([0x0000_0000, 1 << 5, 0, 0], 1),
+        ([0x0000_0000, 1 << 6, 0, 0], 0),
+        ([0x7F80_0001, 1 << 0, 0, 0], 1),
+        ([0x7F80_0001, 1 << 1, 0, 0], 0),
+    ];
+    let neg_in: Vec<[u32; 4]> = neg_cases.iter().map(|c| c.0).collect();
+    run_cases(&cmp_neg, &neg_in, |backend, i, inp, got| {
+        let want = neg_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cmp_class_f32(-{:#010x}, {:#05x}) = {got}, want {want}",
+            inp[0], inp[1],
+        );
+    });
+    // Abs of -denormal (0x8000_0001) -> +denormal (class 7, NOT flushed to +0.0 class 6).
+    let abs_cases: &[([u32; 4], u32)] = &[
+        ([0x8000_0001, 1 << 7, 0, 0], 1),
+        ([0x8000_0001, 1 << 6, 0, 0], 0),
+        ([0xFF80_0001, 1 << 0, 0, 0], 1),
+    ];
+    let abs_in: Vec<[u32; 4]> = abs_cases.iter().map(|c| c.0).collect();
+    run_cases(&cmp_abs, &abs_in, |backend, i, inp, got| {
+        let want = abs_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cmp_class_f32(|{:#010x}|, {:#05x}) = {got}, want {want}",
+            inp[0], inp[1],
+        );
+    });
+}
+
 /// A compute program in an `ACCC` part, as the AMD upscaler's are: `body`
 /// leaves its result in v0, stored to the raw UAV of the table at user data
 /// 4 (root parameter 1). Translated from the container's bytes.

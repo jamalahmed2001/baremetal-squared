@@ -733,3 +733,55 @@ fn lds_bounds_drop_out_of_range_accesses_in_a_paired_wave() {
         assert!(got.lds_atomics.is_empty());
     }
 }
+
+#[test]
+fn paired_v_cmp_class_f32_neg_abs_preserves_denormal_class_4_without_float_ops() {
+    // RDNA2 compilers test bit 4 (class 4 = -denormal) via `v_cmp_class_f32` with
+    // `src0 = 1` (+denormal 0x0000_0001) and `neg=1` -> 0x8000_0001 (-denormal),
+    // and test bit 12 via SDWA `src1_sel:BYTE_1` with `src0 = 1, neg=1`.
+    // Lowering `neg`/`abs` through float `fsub`/`fabs` flushes denormals on Apple GPU
+    // (turning class 4 into class 5 = -0.0) and also fails the integer DXIL executor.
+    // v1 = 1 << (v0 & 15) (lane k sets bit k&15); bit 4 -> lanes 4,20,36,52, bit 12 -> 12,28,44,60.
+    // v2 = (class4_bit4 ? 1 : 0) | (class4_bit12 ? 2 : 0) | (abs_neg_denorm_bit7 ? 4 : 0).
+    let vop3 = |op: u32, dst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | dst, (s2 << 18) | (s1 << 9) | s0]
+    };
+    let cnd1 = vop3(0x101, 2, 0x80, 0x81, 12); // v_cndmask_b32_e64 v2, 0, 1, s[12:13]
+    let cnd2 = vop3(0x101, 3, 0x80, 0x82, 14); // v_cndmask_b32_e64 v3, 0, 2, s[14:15]
+    let cnd4 = vop3(0x101, 3, 0x80, 0x84, 12); // v_cndmask_b32_e64 v3, 0, 4, s[12:13]
+    let body = [
+        0x3602_008F, // v_and_b32 v1, 15, v0
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x3402_0B01, // v_lshlrev_b32 v1, v1, v5  (v1 = 1 << (v0 & 15))
+        // v_cmp_class_f32_e64 s[12:13], -1 (const 1 = 0x81 with neg=1 -> 0x8000_0001 = class 4), v1
+        0xD488_000C, 0x2002_0281,
+        cnd1[0], cnd1[1],
+        // v_cmp_class_f32_sdwa s[14:15], -1 (const 1 = 0x81 with neg=1), v1 src1_sel:BYTE_1 (tests bit 12)
+        0x7D10_02F9, 0x0196_8E81,
+        cnd2[0], cnd2[1],
+        0x3804_0702, // v_or_b32 v2, v2, v3
+        // v_cmp_class_f32_e64 s[12:13], |-0x8000_0001| (v4 = 0x8000_0001 with abs=1 -> +denormal = class 7), v1
+        0x7E08_02FF, 0x8000_0001, // v_mov_b32 v4, 0x8000_0001
+        0xD488_010C, 0x0002_0304, // v_cmp_class_f32_e64 s[12:13], |v4|, v1 (abs bit 8 of w0)
+        cnd4[0], cnd4[1],
+        0x3804_0702, // v_or_b32 v2, v2, v3
+    ];
+    let options = super::Options {
+        wave32_host: true,
+        paired_waves: true,
+        ..Default::default()
+    };
+    let lowered = lower_body_options(&body, 128, 0, options).unwrap();
+    let expected: Vec<u32> = (0..128u32)
+        .map(|lane| match lane & 15 {
+            4 => 1,
+            12 => 2,
+            7 => 4,
+            _ => 0,
+        })
+        .collect();
+    for reverse in [false, true] {
+        let got = lowered.values.as_ref().unwrap().run_paired(64, reverse);
+        assert_eq!(got.output, expected, "reverse={reverse}");
+    }
+}
