@@ -2,7 +2,8 @@
 //! temporal upscaling runs on the inputs FidelityFX's main pass read. With `9` its output
 //! replaces FidelityFX's (the backend's `metalfx_upscale`); with `9-check` it is compared with
 //! FidelityFX's and the picture does not change (`metalfx_check`). The title runs FidelityFX
-//! (kind 7) either way. Unset, the only cost is one switch read per dispatch.
+//! (kind 7) either way. `6-mfx-probe` keeps the title's own upscaler (kind 6) and logs the first
+//! three dispatches of its TAAU shaders. Unset, the only cost is one switch read per dispatch.
 //!
 //! What the passes bind, from the E1.1 findings (#745): the main pass `a5c970cce63a623f` reads
 //! colour at SRV table 1 entry 3, depth at 1.2 and motion vectors at 1.1; the output pass
@@ -10,16 +11,19 @@
 //! constants as root CBV 3: the jitter in render pixels at +0x18 and the reset flag at +0x48.
 
 use super::glue::MetalList;
-use super::list::{Cmd, Root};
-use baremetal_backend::resources::GraphicsBackend;
-use baremetal_backend::resources::UpscalePass;
+use super::list::{Cmd, NativeHeap, Root};
+use baremetal_backend::resources::{GraphicsBackend, HeapKind, UpscalePass};
 use baremetal_metal::metal::Metal;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 /// FidelityFX's main pass, which reads the inputs, and its output pass (#745).
 const MAIN: &str = "a5c970cce63a623f";
 const OUTPUT: &str = "39ef10815cb825a0";
+/// The title's own TAAU pre-pass and temporal upscale (`BAREMETAL_UPSCALER=6-mfx-probe`).
+const TAAU_PRE: &str = "193dfd6c2b0480dd";
+const TAAU: &str = "c77856cbc8c1e306";
 /// Table entries (root slot, entry) of colour, depth and motion in the main pass, and of the
 /// output in the output pass (#745).
 const COLOR: (usize, usize) = (1, 3);
@@ -48,7 +52,7 @@ fn decode(bytes: &[u8; 0x4c]) -> Constants {
 }
 
 /// What `BAREMETAL_UPSCALER` asks of MetalFX: nothing, the check (`9-check`, false) or the
-/// upscale (`9`, true).
+/// upscale (`9`, true). `6-mfx-probe` is a bind dump only and does not turn this on.
 pub(crate) fn mode(spec: &str) -> Option<bool> {
     match spec.trim() {
         "9-check" => Some(false),
@@ -64,6 +68,23 @@ fn asked() -> Option<bool> {
 
 pub(super) fn on() -> bool {
     asked().is_some()
+}
+
+fn probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        baremetal_core::switches::UPSCALER.var().ok().as_deref().map(str::trim) == Some("6-mfx-probe")
+    })
+}
+
+fn probe_n(hash: &str) -> Option<&'static AtomicUsize> {
+    static PRE: AtomicUsize = AtomicUsize::new(0);
+    static UPS: AtomicUsize = AtomicUsize::new(0);
+    match hash {
+        TAAU_PRE => Some(&PRE),
+        TAAU => Some(&UPS),
+        _ => None,
+    }
 }
 
 /// FidelityFX's chain, from its first pass (the luminance pyramid) through its output pass: the
@@ -132,12 +153,14 @@ pub(super) fn skip(l: &MetalList) -> bool {
     skipped
 }
 
-/// Whether the dispatch about to be recorded in `l` must take the locked path, where [`skip`]
-/// and [`after`] run: only FidelityFX's programs, the only ones they act on (#16). Every other
-/// dispatch stays list-local under `9` and `9-check`.
+/// Locked path for [`skip`]/[`after`]: FidelityFX under `9`/`9-check` (#16), or TAAU under
+/// `6-mfx-probe` (first three of each). Other dispatches stay list-local.
 pub(super) fn takes_lock(l: &MetalList) -> bool {
-    on() && crate::pipeline::compute_shader(l.pipeline as crate::object::This)
-        .is_some_and(|shader| in_chain(&shader.hash))
+    let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
+        return false;
+    };
+    (on() && in_chain(&shader.hash))
+        || (probe() && probe_n(&shader.hash).is_some_and(|n| n.load(Relaxed) < 3))
 }
 
 /// Whether `hash` is one of FidelityFX's programs, the ones [`chain_step`] and [`step`] act on.
@@ -181,9 +204,11 @@ fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> 
 }
 
 /// After a dispatch was recorded in `l` (or left out, [`skip`]): keeps the main pass's root, and
-/// after the output pass records MetalFX beside it, with the constants as they are when the pass
-/// is recorded.
+/// after the output pass records MetalFX beside it. `6-mfx-probe` logs TAAU binds (first 3 each).
 pub(super) fn after(l: &mut MetalList, left_out: bool) {
+    if probe() {
+        probe_after(l);
+    }
     if !on() {
         return;
     }
@@ -207,6 +232,61 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
             }
         }
         Step::Nothing => {}
+    }
+}
+
+fn probe_after(l: &MetalList) {
+    let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else { return };
+    let Some(n) = probe_n(&shader.hash) else { return };
+    if n.fetch_add(1, Relaxed) >= 3 { return; }
+    let (hash, n_ent) = (shader.hash.as_str(), if shader.hash == TAAU_PRE { 16 } else { 28 });
+    for (slot, r) in l.list.compute_args().iter().enumerate() {
+        match r {
+            Some(Root::View(_)) => tracing::info!(hash, slot, kind = "View", "6-mfx-probe root"),
+            Some(Root::Constants(_)) => tracing::info!(hash, slot, kind = "Constants", "6-mfx-probe root"),
+            Some(Root::Table(heap, start)) => {
+                tracing::info!(hash, slot, kind = "Table", heap = format!("{:#x}", heap.start), start, "6-mfx-probe root");
+                probe_table(hash, slot, heap, *start, n_ent);
+            }
+            None => {}
+        }
+    }
+}
+
+fn probe_table(hash: &str, slot: usize, heap: &NativeHeap<Metal>, start: usize, entries: usize) {
+    use crate::descriptor::View;
+    if heap.kind != HeapKind::Resource { return; }
+    for entry in 0..entries {
+        let Some(i) = start.checked_add(entry).filter(|&i| i < heap.count) else { continue };
+        crate::descriptor::with_view(heap.start + i as u64 * heap.meta.step, |view| {
+            let Some(view) = view else { return };
+            let tex = |is_uav, w, h, fmt| {
+                tracing::info!(hash, slot, entry, width = w, height = h, format = fmt, is_uav, "6-mfx-probe texture");
+            };
+            match view {
+                View::Shader(r, _) | View::Unordered(r, _, _) => {
+                    if let Some(info) = crate::resource::is_resource(*r as _)
+                        .then(|| crate::resource::texture_info(*r as _)).flatten()
+                    {
+                        tex(matches!(view, View::Unordered(..)), info.width, info.height, info.format);
+                    }
+                }
+                View::Placed(uav, res, d) if res[0] > 1 => tex(*uav, res[4], res[6], d[0]),
+                View::Constant(addr, _) if hash == TAAU && matches!(entry, 0 | 22) && *addr != 0 => {
+                    let mut b = [0u8; 192];
+                    if !super::safe_read(*addr as *const u8, &mut b) {
+                        tracing::info!(hash, slot, entry, addr = format!("{addr:#x}"), "6-mfx-probe cbv unreadable");
+                        return;
+                    }
+                    let words: String = b.chunks_exact(4).map(|w| {
+                        let u = u32::from_le_bytes(w.try_into().unwrap());
+                        format!("{u:#x}/{} ", f32::from_bits(u))
+                    }).collect();
+                    tracing::info!(hash, slot, entry, addr = format!("{addr:#x}"), %words, "6-mfx-probe cbv");
+                }
+                _ => {}
+            }
+        });
     }
 }
 
@@ -445,9 +525,17 @@ mod tests {
         assert_eq!(mode(" 9-check "), Some(false));
         assert_eq!(mode("9"), Some(true));
         assert_eq!(mode(" 9 "), Some(true));
-        for other in ["7", "6", "8", "9check", "99", ""] {
+        for other in ["7", "6", "6-mfx", "6-mfx-probe", "8", "9check", "99", ""] {
             assert_eq!(mode(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn taau_probe_counts_only_its_shaders() {
+        assert!(probe_n(TAAU_PRE).is_some());
+        assert!(probe_n(TAAU).is_some());
+        assert!(probe_n(MAIN).is_none());
+        assert!(probe_n(OUTPUT).is_none());
     }
 
     /// The pass takes the main pass's colour, depth and motion and the output pass's output.
