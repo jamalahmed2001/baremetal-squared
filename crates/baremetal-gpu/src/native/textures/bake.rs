@@ -4621,6 +4621,51 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let cur_frame = crate::frame::current();
         let skip_same_frame = held_reval_once_a_frame() && !verify && !probe && cur_frame != 0;
         let mut cache = std::mem::take(&mut self.held_scanned);
+        cache.retain(|_, (w, ..)| w.strong_count() > 0);
+        let mut pool_since = HashMap::default();
+        // Same-frame absorb after first validation (HeldSkipFinger still wakes on unrelated remaps).
+        if skip_same_frame {
+            let mut all_warm = true;
+            let mut warm_keys = Vec::with_capacity(rs.held.len());
+            for list in &rs.held {
+                if !list.has_heap_work() {
+                    continue;
+                }
+                let key = Rc::as_ptr(list) as usize;
+                let warm = cache.get(&key).is_some_and(|e| {
+                    e.6.hash_mode == hash_mode
+                        && serial.saturating_sub(e.1) <= age
+                        && e.6.validated_frame.get() == cur_frame
+                        && held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since)
+                });
+                if !warm {
+                    all_warm = false;
+                    break;
+                }
+                warm_keys.push(key);
+            }
+            if all_warm {
+                let mut skipped = 0u64;
+                for key in warm_keys {
+                    if let Some(e) = cache.get(&key) {
+                        e.6.pool_gen.set(pool_gen);
+                        skipped += 1;
+                        scan.absorb(self, &e.2);
+                    }
+                }
+                self.held_scanned = cache;
+                rs.held.clear();
+                self.held_reval_scratch = rs;
+                #[cfg(target_os = "macos")]
+                {
+                    ft::count(Metric::BakeHeldScanned, 0);
+                    ft::count(Metric::BakeHeldSkipped, skipped);
+                    ft::count(Metric::BakeHeldRevalidated, 0);
+                    ft::count(Metric::BakeHeldChanged, 0);
+                }
+                return;
+            }
+        }
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
         let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb } = &mut rs;
@@ -4628,7 +4673,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         records_hashed.clear();
         readable_heaps.clear();
         let (mut revalidated, mut changed) = (0u64, 0u64);
-        cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut missed_segs = 0u64;
         let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
         let (mut races, mut twice_segs, mut twice_missed) = (0u64, 0u64, 0u64);
@@ -4641,8 +4685,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
-        // Prefill `hashed` / `records_hashed` on the helpers so `held_unchanged` is O(1) per span.
-        let mut pool_since = HashMap::default();
         if !probe && held.len() >= 8 && sub_fast && parallel_held_reval_enabled() {
             self.prehash_held_reval(
                 held,
@@ -4938,7 +4980,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
 
         let items = rec_jobs.len() + buf_jobs.len();
-        if items == 0 || (total_bytes < 65536 && items < 32) {
+        if items == 0 || (total_bytes < 4096 && items < 8) {
             return;
         }
 
@@ -7907,6 +7949,106 @@ mod tests {
         let (found, serial, _) = scan(&mut t);
         assert_eq!(found, vec![3]);
         assert_ne!(serial, Some(serial0), "overlapping pool remap must force a rescan");
+
+        drop((buf_bytes, views, other));
+    }
+
+    /// Same-frame held absorb must skip re-hash when every live segment was validated this frame
+    /// (`HELD_REVAL_ONCE_A_FRAME`), even if a pool remap woke the outer list_local skip finger.
+    #[test]
+    fn held_scan_same_frame_absorb_skips_rehash_after_first_validation() {
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Binding, NativeList, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        if !held_reval_once_a_frame() {
+            return;
+        }
+        // Loading (frame 0) intentionally revalidates every submit.
+        if crate::frame::current() == 0 {
+            let mut token = 0u64;
+            let _ = crate::frame::wait(
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                2, // TOKEN_ON_TIMEOUT
+                &mut token,
+            );
+        }
+        let frame = crate::frame::current();
+        assert_ne!(frame, 0, "need a non-zero frame for same-frame held absorb");
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut buf_bytes = [0u32; 1024];
+        buf_bytes[1023] = 7;
+        let data = buf_bytes.as_mut_ptr();
+        let va = 0x20000usize;
+        let pool = PoolInfo {
+            id: 3,
+            base: data as usize,
+            len: std::mem::size_of_val(&buf_bytes),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = [0u32; 8 * 8];
+        let records = views.as_mut_ptr();
+        let heap = t.host.heap(HeapKind::Resource, records as u64, 8).unwrap();
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            heap: true,
+            views: vec![(1, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_view(1, va as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+
+        let run = |t: &mut Title<Recording>| {
+            t.sync_serial += 1;
+            let mut scan = HeapDrawScan::new(mem.clone());
+            t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+            (
+                scan.found().0,
+                t.held_scanned
+                    .values()
+                    .next()
+                    .map(|e| e.6.validated_frame.get()),
+            )
+        };
+
+        let (found, validated) = run(&mut t);
+        assert_eq!(found, vec![7]);
+        assert_eq!(validated, Some(frame));
+
+        // Unrelated pool bump would defeat list_local's HeldSkipFinger but must not rehash here.
+        let mut other = vec![0u8; 0x1_0000];
+        let other_pool = PoolInfo {
+            id: 4,
+            base: other.as_mut_ptr() as usize,
+            len: other.len(),
+            memory_entry: None,
+        };
+        mem.mapped(0x9000_0000, 0x1_0000, &other_pool, 0);
+
+        let serial_before = t.held_scanned.values().next().map(|e| e.1);
+        let (found, validated) = run(&mut t);
+        assert_eq!(found, vec![7]);
+        assert_eq!(validated, Some(frame));
+        assert_eq!(
+            t.held_scanned.values().next().map(|e| e.1),
+            serial_before,
+            "same-frame warm absorb must not rescan / rewrite the held cache entry"
+        );
 
         drop((buf_bytes, views, other));
     }

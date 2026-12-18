@@ -4487,10 +4487,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         (initial, jobs)
     }
 
-    /// Blank-only off-lock probe snapshot for submissions skipped by `BAREMETAL_PROBE_ONCE_A_FRAME`:
-    /// keeps `hot_keys` once per frame while draining newly streamed all-zero DirectStorage
-    /// textures (character faces, movie planes) on every submission (`BAREMETAL_PROBE_BLANK_EVERY_SUBMIT`,
-    /// on unless `"0"`).
+    /// Blank-only drip for submissions skipped by `PROBE_ONCE_A_FRAME` (`PROBE_BLANK_EVERY_SUBMIT`).
+    /// Shares `PROBE_BUDGET_US` via `round_probe_budget` so it cannot dump `PROBE_JOBS` every submit.
     #[cfg(target_os = "macos")]
     pub(super) fn blank_probe_jobs(&mut self) -> (Vec<Job>, Option<ProbeJobs>) {
         static BLANK_EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4509,7 +4507,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let frame = crate::frame::current();
         let serial = self.sync_serial;
-        let cap = PROBE_JOBS;
+        let budget = self.round_probe_budget(frame, probe_budget());
+        let cap = blank_every_submit_cap(budget);
         let len = self.blank_keys.len();
         let blank: Vec<ProbeJob> = self
             .blank_keys
@@ -4540,7 +4539,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             memory: self.host.memory(),
             serial,
             frame,
-            budget: std::time::Duration::from_micros(250),
+            budget,
             glyphs: Vec::new(),
             rounds: [Vec::new(), blank],
         };
@@ -5584,6 +5583,45 @@ pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
 // the existing time budget. Unvisited textures remain watched and retain their place next time.
 #[cfg(target_os = "macos")]
 const PROBE_JOBS: usize = 1024;
+
+/// Cap for `PROBE_BLANK_EVERY_SUBMIT`: always a `MIN_SYNC_HOT` drip (never `PROBE_JOBS`).
+#[cfg(target_os = "macos")]
+fn blank_every_submit_cap(budget: std::time::Duration) -> usize {
+    let _ = budget;
+    MIN_SYNC_HOT
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn blank_every_submit_cap_is_a_min_sync_hot_drip() {
+    assert_eq!(blank_every_submit_cap(std::time::Duration::ZERO), MIN_SYNC_HOT);
+    assert_eq!(blank_every_submit_cap(PROBE_BUDGET), MIN_SYNC_HOT);
+    assert!(blank_every_submit_cap(PROBE_BUDGET) < PROBE_JOBS);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn blank_probe_jobs_caps_snapshot_and_uses_probe_budget() {
+    let blank_mem = [0u8; 256];
+    let count = MIN_SYNC_HOT * 4;
+    let mut t = offlock_probe_tests::fixture(&blank_mem, count);
+    for key in 0..count {
+        let tr = t.textures.get_mut(&key).unwrap();
+        tr.hot_until = 0;
+        tr.blank = true;
+    }
+    t.hot_keys.clear();
+    t.blank_keys = (0..count).collect();
+    let (_jobs, snap) = t.blank_probe_jobs();
+    let snap = snap.expect("PROBE_BLANK_EVERY_SUBMIT defaults on");
+    assert_eq!(snap.rounds[0].len(), 0, "blank-only snapshot keeps hot empty");
+    assert_eq!(
+        snap.rounds[1].len(),
+        MIN_SYNC_HOT,
+        "must not dump PROBE_JOBS blank reads every submit"
+    );
+    assert_eq!(snap.budget, probe_budget(), "must honor PROBE_BUDGET_US");
+}
 #[cfg(target_os = "macos")]
 struct ProbeJob {
     key: usize,
