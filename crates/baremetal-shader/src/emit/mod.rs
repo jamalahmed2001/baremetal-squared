@@ -228,6 +228,8 @@ mod builder_tests;
 mod bvh_no_hit_tests;
 #[cfg(test)]
 mod host_daz_tests;
+#[cfg(test)]
+mod rcp_fast_tests;
 mod bvh_visibility;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
@@ -358,6 +360,8 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
     // Apple GPUs flush FP32 denormals in compares/arithmetic (`lower::host_daz`); off by default.
     "BAREMETAL_HOST_DAZ",
+    // Approximate reciprocals as `arcp` fdiv on Cs/Ps (`Options::rcp_fast`); off by default.
+    "BAREMETAL_RCP_FAST",
     "BAREMETAL_HW_RT",
     "BAREMETAL_RT_FLAGS",
     "BAREMETAL_RT_PROVE_V2",
@@ -956,6 +960,10 @@ pub struct Options {
     /// companion sampler-words table (`t`[`SAMPLER_WORDS_REG`] in [`MEMORY_SPACE`], #11).
     /// On by default; hosts without the table set it `false`.
     pub sampler_words: bool,
+    /// `BAREMETAL_RCP_FAST=1`: `v_rcp_f32` / `v_rcp_iflag_f32` emit `arcp` fdiv (console approx).
+    /// Compute and pixel only — vertex/mesh keep exact divides so depth and colour positions match.
+    /// Part of the shader cache key; off by default.
+    pub rcp_fast: bool,
 }
 
 impl Default for Options {
@@ -992,6 +1000,7 @@ impl Default for Options {
             integer_targets: 0,
             pixel_reads: None,
             sampler_words: true,
+            rcp_fast: false,
         }
     }
 }

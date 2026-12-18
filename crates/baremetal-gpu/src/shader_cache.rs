@@ -371,6 +371,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         pixel_reads: None,
         // Companion sampler-words table (`t3, space 2`) is enabled for #11 sampler-dword reads.
         sampler_words: true,
+        // Fast reciprocals are measured on the Metal host only (`BAREMETAL_RCP_FAST`).
+        rcp_fast: false,
     };
     let translate =
         |c: &[u8]| baremetal_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
