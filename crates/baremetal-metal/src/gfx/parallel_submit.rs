@@ -796,20 +796,17 @@ fn encode_piece_passes<'p>(
     let mut hoisted: Option<HoistedGates> = None;
     let mut n = range.start;
     while n < range.end {
-        if folded_clears.is_empty()
-            && clear_fold_enabled()
-            && let Some((fold_start, target_idx)) = plan_multi_clear_fold(passes, n, range.end)
+        // Defer clear-only folds; encode intervening gap passes (do not jump).
+        if clear_fold_enabled()
+            && let Pass::Render(c) = &passes[n]
+            && is_clear_only_render(c)
+            && let Some((fold_start, _)) = plan_multi_clear_fold(passes, n, range.end)
             && fold_start == n
         {
-            for i in n..target_idx {
-                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
-                if let Pass::Render(c) = &passes[i]
-                    && is_clear_only_render(c)
-                {
-                    folded_clears.push(c);
-                }
-            }
-            n = target_idx;
+            compute_barriers::order_before_pass(order_ref, &passes[n], &mut wave);
+            folded_clears.push(c);
+            n += 1;
+            continue;
         }
         let pass = &passes[n];
         if tbdr_elide && is_prepared_ambient(ambient_passes, n) {
@@ -868,11 +865,19 @@ fn encode_piece_passes<'p>(
             }
             Pass::Render(rp) => {
                 let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                let fc = std::mem::take(&mut folded_clears);
-                if fc.is_empty() && is_skippable_noop_render(rp) {
-                    // Already ordered; drop so a noop cannot split fold/merge neighbours.
+                // Elide empty non-clear renders without consuming pending folded clears.
+                if is_noop_empty_render_pass(
+                    rp.draws.len(),
+                    rp.color.iter().any(|c| c.clear.is_some()),
+                    rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                    rp.depth
+                        .as_ref()
+                        .is_some_and(|d| d.clear_stencil.is_some()),
+                    false,
+                ) {
                     Ok(())
                 } else {
+                    let fc = take_compatible_folded_clears(&mut folded_clears, rp);
                     // Cap before a later multi_clear_fold so fold-into-draw still wins.
                     let coalesced = if fc.is_empty() && clear_fold_enabled() {
                         let coalesce_end = match plan_multi_clear_fold(passes, n, range.end) {
@@ -1064,6 +1069,35 @@ fn encode_piece_passes<'p>(
             }
         }
         n += consumed;
+    }
+    // Flush deferred clears that never met a fold target (already ordered when deferred).
+    for clear in folded_clears.drain(..) {
+        let flush = encode_render_worker(
+            shared,
+            ctx,
+            cb,
+            clear,
+            &[],
+            &[],
+            false,
+            0,
+            false,
+            false,
+            order_ref,
+            None,
+            &[None; 8],
+        );
+        if let Err(e) = flush {
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        } else if tbdr_elide {
+            for att in &clear.color {
+                if let Some(val) = att.clear {
+                    cleared_colors.record_clear(att.texture, val);
+                }
+            }
+        }
     }
     if let Some(val) = side_wait.take()
         && let Some(side) = side.as_ref()
@@ -2184,7 +2218,22 @@ pub(super) fn finish_gate_compute_fence(
 
 fn clear_fold_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"))
+    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = TEST_CLEAR_FOLD.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLEAR_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_clear_fold_for_test(on: Option<bool>) {
+    TEST_CLEAR_FOLD.with(|c| c.set(on));
 }
 
 /// `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1` (default off): skip empty 0-draw passes with no clears/resolve.
@@ -2963,6 +3012,107 @@ fn plan_multi_clear_fold(
     plan_multi_clear_fold_inner(passes, n, end, true)
 }
 
+/// Pull pending folded clears that `clear_fold_compatible` accepts for `target`.
+fn take_compatible_folded_clears<'a>(
+    pending: &mut Vec<&'a RenderPass<'a, Metal>>,
+    target: &RenderPass<'_, Metal>,
+) -> Vec<&'a RenderPass<'a, Metal>> {
+    let mut taken = Vec::new();
+    pending.retain(|c| {
+        if clear_fold_compatible(c, target) {
+            taken.push(*c);
+            false
+        } else {
+            true
+        }
+    });
+    taken
+}
+
+fn cleared_tex_root_key(tex: &Texture) -> usize {
+    tex.tex.parentTexture().map_or_else(
+        || tex_ptr(tex) as usize,
+        |p| Retained::as_ptr(&p) as *const u8 as usize,
+    )
+}
+
+fn push_cleared_tex_keys(clear: &RenderPass<'_, Metal>, keys: &mut Vec<(usize, usize)>) {
+    for c in &clear.color {
+        if c.clear.is_some() {
+            keys.push((tex_ptr(c.texture) as usize, cleared_tex_root_key(c.texture)));
+        }
+    }
+    if let Some(d) = &clear.depth
+        && (d.clear.is_some() || d.clear_stencil.is_some())
+    {
+        keys.push((tex_ptr(d.texture) as usize, cleared_tex_root_key(d.texture)));
+    }
+}
+
+fn keys_touch_tex(keys: &[(usize, usize)], tex: &Texture) -> bool {
+    let p = tex_ptr(tex) as usize;
+    let root = cleared_tex_root_key(tex);
+    keys.iter().any(|(tp, rp)| *tp == p || *rp == root)
+}
+
+/// Fail-closed: any non-buffer-only / texture-capable heap access may sample a cleared RT.
+fn heap_access_may_touch_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
+    access.writes_textures || access.all_writes || !access.buffer_only
+}
+
+fn blit_touches_cleared_keys(op: &BlitOp<'_, Metal>, keys: &[(usize, usize)]) -> bool {
+    match op {
+        BlitOp::Copy { .. } | BlitOp::Fill { .. } => false,
+        BlitOp::CopyTexture { src, dst, .. } => keys_touch_tex(keys, src) || keys_touch_tex(keys, dst),
+        BlitOp::CopyBufferToTexture { dst, .. } => keys_touch_tex(keys, dst),
+        BlitOp::CopyTextureToBuffer { src, .. } => keys_touch_tex(keys, src),
+        BlitOp::CopyDepthPlane {
+            texture, color, ..
+        } => keys_touch_tex(keys, texture) || keys_touch_tex(keys, color),
+    }
+}
+
+fn render_pass_may_touch_cleared(rp: &RenderPass<'_, Metal>, keys: &[(usize, usize)]) -> bool {
+    if rp
+        .color
+        .iter()
+        .any(|c| keys_touch_tex(keys, c.texture))
+    {
+        return true;
+    }
+    if rp
+        .depth
+        .as_ref()
+        .is_some_and(|d| keys_touch_tex(keys, d.texture))
+    {
+        return true;
+    }
+    rp.draws
+        .iter()
+        .any(|d| heap_access_may_touch_textures(&d.heap_access))
+}
+
+fn pass_may_touch_cleared(pass: &Pass<'_, Metal>, keys: &[(usize, usize)]) -> bool {
+    match pass {
+        Pass::Render(rp) => render_pass_may_touch_cleared(rp, keys),
+        Pass::Compute(dispatches) => dispatches
+            .iter()
+            .any(|d| heap_access_may_touch_textures(&d.heap_access)),
+        Pass::Blit(ops) => ops.iter().any(|op| blit_touches_cleared_keys(op, keys)),
+        Pass::ClearColorRects { target, .. } => keys_touch_tex(keys, target),
+        Pass::Ambient(_) | Pass::Upscale(_) => true,
+    }
+}
+
+fn fold_target_ok(target: &RenderPass<'_, Metal>, require_target_draws: bool) -> bool {
+    if require_target_draws {
+        !target.draws.is_empty()
+    } else {
+        !is_clear_only_render(target)
+    }
+}
+
+/// Clear-fold plan: contiguous clears into the next draw, or across a conflict-free gap.
 fn plan_multi_clear_fold_inner(
     passes: &[Pass<'_, Metal>],
     n: usize,
@@ -2978,42 +3128,65 @@ fn plan_multi_clear_fold_inner(
     if !is_clear_only_render(c0) {
         return None;
     }
-    // barrier_before on clears/target is OK: fold site order_before_pass(start..=m) before one encoder.
-    let mut m = n + 1;
-    while m < end {
-        match &passes[m] {
-            Pass::Render(ck) if is_clear_only_render(ck) => m += 1,
-            Pass::Render(ck)
-                if is_skippable_noop_render(ck)
-                    && (require_target_draws
-                        || (m + 1 < end && matches!(passes.get(m + 1), Some(Pass::Render(_))))) =>
-            {
-                m += 1
+    // Nearest fold target wins (contiguous or across a sound gap).
+    for t in (n + 1)..end {
+        let Pass::Render(target) = &passes[t] else {
+            continue;
+        };
+        // Skip skippable noops when a later Render exists (match legacy contiguous walk).
+        if is_skippable_noop_render(target)
+            && (require_target_draws
+                || (t + 1 < end && matches!(passes.get(t + 1), Some(Pass::Render(_)))))
+        {
+            continue;
+        }
+        if !fold_target_ok(target, require_target_draws) {
+            continue;
+        }
+        for start in n..t {
+            let Pass::Render(c_start) = &passes[start] else {
+                continue;
+            };
+            if !is_clear_only_render(c_start) || !clear_fold_compatible(c_start, target) {
+                continue;
             }
-            _ => break,
-        }
-    }
-    let Pass::Render(target) = passes.get(m)? else {
-        return None;
-    };
-    if m >= end {
-        return None;
-    }
-    if require_target_draws {
-        if target.draws.is_empty() {
-            return None;
-        }
-    } else if is_clear_only_render(target) {
-        return None;
-    }
-    for start in n..m {
-        let ok = (start..m).all(|i| match &passes[i] {
-            Pass::Render(c) if is_skippable_noop_render(c) => true,
-            Pass::Render(c) => clear_fold_compatible(c, target),
-            _ => false,
-        });
-        if ok {
-            return Some((start, m));
+            let mut keys = Vec::new();
+            let mut has_clear = false;
+            for i in start..t {
+                if let Pass::Render(c) = &passes[i]
+                    && is_clear_only_render(c)
+                    && clear_fold_compatible(c, target)
+                {
+                    push_cleared_tex_keys(c, &mut keys);
+                    has_clear = true;
+                }
+            }
+            if !has_clear {
+                continue;
+            }
+            let mut sound = true;
+            for i in start..t {
+                match &passes[i] {
+                    Pass::Render(c)
+                        if is_noop_empty_render_pass(
+                            c.draws.len(),
+                            c.color.iter().any(|x| x.clear.is_some()),
+                            c.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                            c.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some()),
+                            false,
+                        ) => {}
+                    Pass::Render(c)
+                        if is_clear_only_render(c) && clear_fold_compatible(c, target) => {}
+                    other if pass_may_touch_cleared(other, &keys) => {
+                        sound = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if sound {
+                return Some((start, t));
+            }
         }
     }
     None
@@ -3996,8 +4169,8 @@ mod multi_clear_fold_tests {
     use super::*;
     use baremetal_backend::backend::ComputeBackend as _;
     use baremetal_backend::resources::{
-        ColorTarget, DepthTarget, Format, Pass, RenderPass, ResourceBackend as _, TexDim,
-        TextureDesc, ViewDesc,
+        BlitOp, ColorTarget, DepthTarget, Format, GraphicsBackend, Pass, PassSubmission,
+        RenderPass, ResourceBackend as _, TexDim, TextureDesc, ViewDesc,
     };
 
     fn rt_tex(m: &Metal) -> Texture {
@@ -4469,6 +4642,316 @@ mod multi_clear_fold_tests {
             Some((0, 2)),
             "skippable noop between clear and draw must not block fold"
         );
+    }
+
+    fn buffer_only_access() -> baremetal_backend::backend::HeapAccess<'static> {
+        baremetal_backend::backend::HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn tex_capable_access() -> baremetal_backend::backend::HeapAccess<'static> {
+        baremetal_backend::backend::HeapAccess {
+            buffer_only: false,
+            writes_textures: false,
+            all_writes: false,
+            ..buffer_only_access()
+        }
+    }
+
+    fn test_pipe(m: &Metal) -> RenderPipeline {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLRenderPipelineDescriptor};
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint i [[vertex_id]]) {
+                        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }
+                    fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("v"))
+                .unwrap(),
+        ));
+        desc.setFragmentFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("f"))
+                .unwrap(),
+        ));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .unwrap(),
+        )
+    }
+
+    fn arrays_draw<'a>(
+        pipe: &'a RenderPipeline,
+        heap_access: baremetal_backend::backend::HeapAccess<'a>,
+    ) -> baremetal_backend::resources::Draw<'a, Metal> {
+        use baremetal_backend::backend::{Heaps, RootArgs};
+        use baremetal_backend::resources::{Draw, DrawCall, DrawState, Topology};
+        Draw {
+            pipeline: pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access,
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }
+    }
+
+    fn draw_color<'a>(
+        tex: &'a Texture,
+        draws: Vec<baremetal_backend::resources::Draw<'a, Metal>>,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws,
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn clear_folds_across_disjoint_draw_into_matching_target() {
+        let Ok(m) = Metal::new() else { return };
+        let t1 = rt_tex(&m);
+        let t2 = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let clear = clear_color(&t1, [1.0, 0.0, 0.0, 1.0]);
+        let draw_t2 = draw_color(&t2, vec![arrays_draw(&pipe, buffer_only_access())]);
+        let draw_t1 = draw_color(&t1, vec![arrays_draw(&pipe, buffer_only_access())]);
+        let passes = [
+            Pass::Render(clear),
+            Pass::Render(draw_t2),
+            Pass::Render(draw_t1),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), true),
+            Some((0, 2)),
+            "Clear(T1) → Draw(T2) → Draw(T1) must fold Clear(T1) into Draw(T1)"
+        );
+        assert!(
+            !pass_may_touch_cleared(
+                &passes[1],
+                &{
+                    let mut keys = Vec::new();
+                    push_cleared_tex_keys(match &passes[0] {
+                        Pass::Render(c) => c,
+                        _ => unreachable!(),
+                    }, &mut keys);
+                    keys
+                }
+            ),
+            "buffer-only Draw(T2) must not conflict with cleared T1"
+        );
+    }
+
+    #[test]
+    fn clear_fold_fails_closed_on_intervening_blit_or_tex_compute() {
+        let Ok(m) = Metal::new() else { return };
+        let t1 = rt_tex(&m);
+        let pipe = test_pipe(&m);
+
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let blit_pass = Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+            src: &t1,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [1, 1, 1],
+            dst: (&buf, ptr),
+            len: 4,
+            row_pitch: 4,
+            slice_pitch: 4,
+        }]);
+        let clear_b = clear_color(&t1, [1.0, 0.0, 0.0, 1.0]);
+        let draw_b = draw_color(&t1, vec![arrays_draw(&pipe, buffer_only_access())]);
+        let passes_blit = [Pass::Render(clear_b), blit_pass, Pass::Render(draw_b)];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes_blit, 0, passes_blit.len(), true),
+            None,
+            "Clear(T1) → Blit(read T1) → Draw(T1) must NOT fold"
+        );
+
+        let cs_lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    kernel void k(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                        o[i] = i;
+                    }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let cs = crate::metal::Pipeline(
+            m.dev
+                .newComputePipelineStateWithFunction_error(
+                    &cs_lib
+                        .newFunctionWithName(&objc2_foundation::NSString::from_str("k"))
+                        .unwrap(),
+                )
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+        let dispatch = baremetal_backend::backend::Dispatch {
+            pipeline: &cs,
+            root: baremetal_backend::backend::RootArgs::default(),
+            resources: Vec::new(),
+            heaps: baremetal_backend::backend::Heaps::default(),
+            heap_access: tex_capable_access(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
+        };
+        let clear_c = clear_color(&t1, [0.0, 0.0, 1.0, 1.0]);
+        let draw_c = draw_color(&t1, vec![arrays_draw(&pipe, buffer_only_access())]);
+        let passes_cs = [
+            Pass::Render(clear_c),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(draw_c),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes_cs, 0, passes_cs.len(), true),
+            None,
+            "Clear(T1) → Compute(may touch textures) → Draw(T1) must NOT fold"
+        );
+    }
+
+    #[test]
+    fn gpu_clear_fold_across_disjoint_draw_matches_pixels() {
+        set_clear_fold_for_test(Some(true));
+        let Ok(m) = Metal::new() else {
+            set_clear_fold_for_test(None);
+            return;
+        };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let t1 = rt_tex(&m);
+        let t2 = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let zero_draw = || {
+            let mut d = arrays_draw(&pipe, buffer_only_access());
+            d.call = baremetal_backend::resources::DrawCall::Arrays {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            d
+        };
+        {
+            let clear = clear_color(&t1, red);
+            let draw_t2 = draw_color(&t2, vec![arrays_draw(&pipe, buffer_only_access())]);
+            let draw_t1 = draw_color(&t1, vec![zero_draw()]);
+            let planned = [
+                Pass::Render(clear),
+                Pass::Render(draw_t2),
+                Pass::Render(draw_t1),
+            ];
+            assert_eq!(
+                plan_multi_clear_fold_inner(&planned, 0, planned.len(), true),
+                Some((0, 2)),
+                "planner must fold Clear(T1) across Draw(T2) into Draw(T1)"
+            );
+        }
+        let clear = clear_color(&t1, red);
+        let draw_t2 = draw_color(&t2, vec![arrays_draw(&pipe, buffer_only_access())]);
+        let draw_t1 = draw_color(&t1, vec![zero_draw()]);
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let copy = BlitOp::CopyTextureToBuffer {
+            src: &t1,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [4, 4, 1],
+            dst: (&buf, ptr),
+            len: 64,
+            row_pitch: 16,
+            slice_pitch: 64,
+        };
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Render(clear),
+                    Pass::Render(draw_t2),
+                    Pass::Render(draw_t1),
+                    Pass::Blit(vec![copy]),
+                ],
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        // SAFETY: shared buffer after GPU fence.
+        let pixels = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), 16) };
+        let expect = u32::from_le_bytes([255, 0, 0, 255]);
+        assert!(
+            pixels.iter().all(|&p| p == expect),
+            "Clear(T1) across Draw(T2) into Draw(T1) must leave T1 solid red on AGX, got {pixels:?}"
+        );
+        set_clear_fold_for_test(None);
     }
 }
 
