@@ -192,12 +192,23 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     }
 }
 
-/// `BAREMETAL_GD_GPU=1`: direct guest buffer slots of bound tables skip the CPU translation and
+/// On unless `BAREMETAL_GD_GPU=0`: direct guest buffer slots of bound tables skip the CPU translation and
 /// go to the GPU kernel (`translate_guest_compact`) each submission, without a stamp or claim. The
 /// kernel walks the page table itself; what it refuses comes back as a CPU fallback.
 pub(super) fn gd_gpu() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_GD_GPU").is_ok_and(|v| v.trim() == "1"))
+    // Unit tests keep the CPU path their assertions describe; `GD_GPU_TEST` turns the GPU path on.
+    #[cfg(test)]
+    return GD_GPU_TEST.get();
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BAREMETAL_GD_GPU").map_or(true, |v| v.trim() != "0"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static GD_GPU_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the GPU kernel can take V# `v`: not null, a nonempty range inside the 40-bit title
@@ -693,6 +704,29 @@ mod tests {
         for mode in [PrepMode::Off, PrepMode::On, PrepMode::Verify] {
             check_direct_vsharp_writes(mode);
         }
+    }
+
+    #[test]
+    fn gd_gpu_sends_bound_direct_slots_to_the_compact_job_without_cpu_stamps() {
+        GD_GPU_TEST.set(true);
+        let mut records = [[0u32; 8]; 16];
+        let (mut host, heap) = setup_direct_host(&mut records);
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        write_guest_slot(&mut records[0], u32::MAX, 11, cbv_vsharp(0x7000_0400, 256));
+        write_guest_slot(&mut records[1], u32::MAX, 22, struct_vsharp(0x7000_1000, 10, 32));
+        write_guest_slot(&mut records[2], u32::MAX, 33, NULL_VSHARP);
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+        host.remirror_tables(&roots, Some(&binding));
+        assert_eq!(heap.gpu_direct.borrow().len(), 2, "both nonnull direct slots queued, the null V# not");
+        host.translate_guests();
+        GD_GPU_TEST.set(false);
+        assert_eq!(host.backend.compact_calls.get(), 1, "one compact GPU job for the heap");
+        assert!(heap.gpu_direct.borrow().is_empty(), "queue flushed");
+        // The mock backend refuses every entry: the CPU fallback must write the same words.
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 256]);
+        assert_eq!(heap.heap.slots[1], [0x3000_1000, 0, 320]);
     }
 
     fn check_direct_vsharp_writes(mode: PrepMode) {
