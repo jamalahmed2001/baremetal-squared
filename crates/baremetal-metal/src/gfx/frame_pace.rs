@@ -16,9 +16,11 @@ use std::time::{Duration, Instant};
 use crate::frame_time::{Metric, Timer};
 
 /// Target in-flight CB ceiling at a frame boundary before starting the next frame's submissions.
-/// Leaves ~40 CBs of headroom for the upcoming frame (~24–32 CBs) to stay strictly below
-/// `MAX_GLOBAL_GPU_WAIT_FLIGHTS` (48) and Apple AGX's ~48–56 CB scheduling cliff.
-pub const FRAME_BOUNDARY_TARGET_FLIGHTS: u64 = 8;
+/// With ~30 CBs a frame, 8 let the GPU run dry while the next frame was prepared (7.5 ms a frame
+/// idle for the CPU with ray tracing); 16 keeps it fed, and the pre-commit ceiling below still
+/// holds the count under AGX's ~48–56 CB scheduling cliff. Above ~20 the presents come in
+/// bursts (long and short frames by turns).
+pub const FRAME_BOUNDARY_TARGET_FLIGHTS: u64 = 16;
 
 /// Pre-commit hysteresis ceiling checked right before committing a Metal command buffer.
 /// Because every already-committed CB only waits on earlier committed events and completion
