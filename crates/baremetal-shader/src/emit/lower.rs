@@ -451,6 +451,9 @@ fn lower_program_with(
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
         lower.native_f16 = options.native_f16;
+        // Exact divides for Vs/Ms so depth and colour passes share positions bit-for-bit.
+        lower.rcp_fast =
+            options.rcp_fast && matches!(parts.native.stage, HwStage::Cs | HwStage::Ps);
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -960,6 +963,8 @@ struct Lower<'a> {
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
+    /// [`Options::rcp_fast`](super::Options) and Cs/Ps only (never Vs/Ms positions).
+    rcp_fast: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1940,6 +1945,7 @@ impl<'a> Lower<'a> {
             uses_hw_rt: false,
             frame_seconds_at: None,
             native_f16: false,
+            rcp_fast: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -12939,9 +12945,11 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // `Options::rcp_fast` (Cs/Ps): `arcp` so the host may use its own reciprocal.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let div = if self.rcp_fast { Bin::DivArcp } else { Bin::SDiv };
+                let r = self.s.m.bin(c, div, one, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"

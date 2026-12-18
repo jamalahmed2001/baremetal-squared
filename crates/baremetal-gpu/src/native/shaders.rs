@@ -141,6 +141,8 @@ pub fn options() -> Options {
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
         // Host companion sampler-words side buffer (`t3, space 2`) for #11 sampler-dword reads.
         sampler_words: true,
+        // `BAREMETAL_RCP_FAST=1`: Cs/Ps reciprocals as `arcp` fdiv; off by default. Cache-keyed.
+        rcp_fast: baremetal_core::env_on("BAREMETAL_RCP_FAST"),
         ..Options::default()
     }
 }

@@ -585,7 +585,7 @@ impl Module {
     /// reads/writes, no wave/quad ops, no integer division/remainder).
     fn is_pure_non_trapping(&self, i: u32, effects: &[Effect]) -> bool {
         match &self.insts[i as usize].op {
-            Op::Bin(Bin::SDiv | Bin::UDiv | Bin::URem, _, _) => false,
+            Op::Bin(Bin::SDiv | Bin::UDiv | Bin::URem | Bin::DivArcp, _, _) => false,
             Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) | Op::Extract(..) | Op::Gep(..) => {
                 true
             }
