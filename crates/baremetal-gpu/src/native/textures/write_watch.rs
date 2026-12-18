@@ -16,6 +16,7 @@ pub(super) const HASH_CHUNK: usize = 4096;
 pub(in crate::native) enum Mode {
     Off,
     Check,
+    Hint,
     On,
 }
 
@@ -48,6 +49,7 @@ pub(in crate::native) fn mode() -> Mode {
             .as_str()
         {
             "1" => Mode::On,
+            "hint" => Mode::Hint,
             "check" => Mode::Check,
             _ => Mode::Off,
         }
@@ -428,6 +430,15 @@ impl Audit {
                     continue;
                 }
                 self.matched += 1;
+                if mode == Mode::Hint {
+                    // Hint mode: trigger immediate GPU detile without storing row hints or CPU baselines.
+                    dirty.insert(key);
+                    if t.blank {
+                        t.hot_until = serial.wrapping_add(u64::from(HOT));
+                        hot.push(key);
+                    }
+                    continue;
+                }
                 t.write_watch.hints.extend_from_slice(&hints);
                 merge(&mut t.write_watch.hints);
                 if t.write_watch.hints.len() > 64 {
@@ -592,7 +603,7 @@ impl TextureState {
             return false;
         }
         match mode() {
-            Mode::Off => false,
+            Mode::Off | Mode::Hint => false,
             Mode::Check => true,
             Mode::On => {
                 !t.write_watch.hints.is_empty()
@@ -798,5 +809,39 @@ mod tests {
         );
         assert!(dirty.contains(&0));
         assert!(!dirty.contains(&1));
+    }
+
+    #[test]
+    fn hint_mode_marks_dirty_for_gpu_detile_without_cpu_baseline() {
+        let memory = [0x42; 256];
+        let mut title = super::super::offlock_probe_tests::fixture(&memory, 1);
+        title.hot_keys.clear();
+        title.textures.get_mut(&0).unwrap().blank = true;
+        title.textures.get_mut(&0).unwrap().hot_until = 0;
+
+        with_test_mode(Mode::Hint, || {
+            let t = &title.textures[&0];
+            assert!(!TextureState::wants_cpu_path(t), "Hint stays on GPU detile");
+            assert!(!TextureState::wants_baseline(t), "Hint skips 4 KiB CPU baseline hashing");
+        });
+
+        let mut writes = Writes::default();
+        writes.push(
+            None,
+            memory.as_ptr() as usize + 16,
+            memory.as_ptr() as usize + 48,
+        );
+        let mut dirty = FastSet::default();
+        title.write_audit.collect(
+            Mode::Hint,
+            writes,
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            7,
+        );
+        assert!(dirty.contains(&0), "overlapping write must schedule immediate dirty upload");
+        assert!(title.textures[&0].write_watch.hints.is_empty(), "Hint skips per-texture row hint vec");
+        assert!(title.hot_keys.contains(&0), "blank texture marked hot on write hint");
     }
 }
