@@ -267,7 +267,7 @@ super::switches! {
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
-    FRAME_PACE_TARGET: Int = "8", Gpu, Experimental, Value,
+    FRAME_PACE_TARGET: Int = "16", Gpu, Experimental, Value,
         "In-flight command buffers a present waits down to before the next frame, 0..=42 (#1023, expires 2026-12-24)";
     GD_DIRECT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: read-only buffer views go through record_with_guest instead of the lock-free direct guest path (#148)";
