@@ -470,6 +470,18 @@ impl GuestHeap {
     }
 
     #[inline]
+    /// Whether direct guest slot `index` may go to the GPU kernel (`BAREMETAL_GD_GPU`): not a CPU
+    /// fallback and not promoted. An active guest slot is deactivated so its old snapshot cannot
+    /// overwrite the new entry; `.1` then tells the caller to clear the backend's active bit.
+    pub(super) fn gpu_direct_ok(&mut self, index: usize) -> (bool, bool) {
+        if (self.fallback_count != 0 && self.fallback_bits.contains(index))
+            || (self.promoted_count != 0 && self.promoted_bits.contains(index))
+        {
+            return (false, false);
+        }
+        (true, self.deactivate(index))
+    }
+
     pub(super) fn has_active_or_fallback(&self) -> bool {
         self.active_count != 0 || self.fallback_count != 0 || self.promoted_count != 0
     }
@@ -1030,8 +1042,52 @@ impl<B: DescriptorBackend> NativeHost<B> {
         *self.guest_stale.borrow_mut() = stale;
     }
 
+    /// Sends the direct guest slots classify queued (`BAREMETAL_GD_GPU`) to the GPU kernel; slots
+    /// the backend refuses are mirrored on the CPU as guest fallbacks.
+    fn flush_gpu_direct(&self, heap: &NativeHeap<B>, readable: bool) {
+        let mut entries = std::mem::take(&mut *heap.gpu_direct.borrow_mut());
+        if !entries.is_empty() {
+            if self.pool_chunks.enabled() {
+                self.note_guest_ranges(entries.iter().map(|e| {
+                    let (va, len, _) = baremetal_backend::guest_descriptor::vsharp_range(e.v);
+                    (va, len)
+                }));
+            }
+            let max_index = entries.iter().map(|e| e.index).max().unwrap_or(0);
+            let table = self.memory_table(heap).and_then(|table| self.write_pairs(heap).map(|()| table)).ok();
+            let pairs_first = addr::pair_index(heap.count as u32, 0);
+            let fallback = match &table {
+                Some(table) => {
+                    let addresses = heap.addresses.borrow();
+                    let strides = heap.strides.borrow();
+                    self.backend
+                        .translate_guest_compact(
+                            &heap.heap,
+                            &GuestCompactJob {
+                                entries: &entries,
+                                max_index,
+                                table: Some(table.buf.as_ref()),
+                                pairs_first,
+                                addresses: addresses.as_ref().map(|p| p.buf.as_ref()),
+                                strides: strides.as_ref().map(|p| p.buf.as_ref()),
+                            },
+                        )
+                        .unwrap_or_else(|| entries.iter().map(|e| e.index).collect())
+                }
+                None => entries.iter().map(|e| e.index).collect(),
+            };
+            if !fallback.is_empty() {
+                let refused: Vec<(u32, [u32; 4])> =
+                    entries.iter().filter(|e| fallback.contains(&e.index)).map(|e| (e.index, e.v)).collect();
+                self.mirror_guest_fallback_compact(heap, refused, readable);
+            }
+            entries.clear();
+        }
+        *heap.gpu_direct.borrow_mut() = entries;
+    }
+
     fn translate_guest_heap(&self, heap: &NativeHeap<B>, generation: u64) {
-        if heap.guest.borrow().last.is_empty() {
+        if heap.guest.borrow().last.is_empty() && heap.gpu_direct.borrow().is_empty() {
             return;
         }
         let readable = std::cell::OnceCell::new();
@@ -1046,6 +1102,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.mirror_guest_fallback_compact(heap, feedback.rejected_compact, readable());
         }
 
+        self.flush_gpu_direct(heap, readable());
         let mut guest = heap.guest.borrow_mut();
         if let Some(seen) = guest.generation.replace(generation)
             && seen != generation

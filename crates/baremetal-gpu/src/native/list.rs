@@ -367,6 +367,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
     pub title_views: std::cell::RefCell<TitleViews>,
+    /// Direct guest buffer slots of bound tables queued for the GPU this submission
+    /// (`BAREMETAL_GD_GPU=1`): translated by `translate_guest_compact`, no CPU stamp.
+    pub gpu_direct: std::cell::RefCell<Vec<baremetal_backend::guest_descriptor::GuestCompactEntry>>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,

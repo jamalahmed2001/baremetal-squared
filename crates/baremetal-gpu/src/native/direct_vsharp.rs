@@ -192,6 +192,28 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     }
 }
 
+/// `BAREMETAL_GD_GPU=1`: direct guest buffer slots of bound tables skip the CPU translation and
+/// go to the GPU kernel (`translate_guest_compact`) each submission, without a stamp or claim. The
+/// kernel walks the page table itself; what it refuses comes back as a CPU fallback.
+pub(super) fn gd_gpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_GD_GPU").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the GPU kernel can take V# `v`: not null, a nonempty range inside the 40-bit title
+/// space that fits the kernel's single-chunk walk (as `try_write_direct_vsharp` requires).
+pub(super) fn gpu_direct_v(v: [u32; 4]) -> bool {
+    if v == NULL_VSHARP {
+        return false;
+    }
+    let (addr, size, _) = vsharp_range(v);
+    if addr == 0 || size == 0 || size > u64::from(u32::MAX) {
+        return false;
+    }
+    addr.checked_add(size)
+        .is_some_and(|end| end <= (1u64 << 40) && ((end - 1) >> 16) - (addr >> 16) < 2048)
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     #[inline]
     pub(super) fn direct_pool_slots(&self, heap: &NativeHeap<B>) -> Option<(*mut [u64; 3], usize)> {

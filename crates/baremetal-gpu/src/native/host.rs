@@ -3653,6 +3653,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
+            gpu_direct: RefCell::default(),
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, false)),
             spanned: RefCell::new(super::list::SpannedEntries::new(count, false)),
@@ -5583,6 +5584,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let mut cleared_guest = false;
             let mut guest_tail: Option<[u8; 16]> = None;
+            #[cfg(target_os = "macos")]
+            if is_guest && direct_vsharp::gd_gpu() && guest_descriptors::direct_record(&record) {
+                let tail_ptr = (heap.start + index as u64 * 32 + 16) as *const u8;
+                // SAFETY: `index < heap.count` and the tile Acquire fence already ran.
+                let tail = unsafe { read_volatile_16(tail_ptr) };
+                if head[12..16] != baremetal_backend::guest_descriptor::slot_check(&head[4..12], &tail).to_le_bytes() {
+                    return;
+                }
+                // A current CPU stamp (the drain or a copy mirror wrote this V#) already holds the entry.
+                if stamps.get(index).is_some_and(|st| {
+                    st.direct_pool == Some(tail)
+                        && st.record == record
+                        && self.stamp_current(st, dependencies.memory, dependencies.resources)
+                }) {
+                    return;
+                }
+                let v: [u32; 4] = std::array::from_fn(|k| u32::from_le_bytes(tail[k * 4..k * 4 + 4].try_into().expect("word")));
+                if !guest_descriptors::is_typed_candidate_v(&tail) && direct_vsharp::gpu_direct_v(v) {
+                    let (ok, deactivated) = if guest_state.has_active_or_fallback() {
+                        guest_state.gpu_direct_ok(index)
+                    } else {
+                        (true, false)
+                    };
+                    if ok {
+                        if deactivated {
+                            self.backend.clear_guest_active(&heap.heap, index);
+                        }
+                        if stamps.get(index).is_some() || (has_pending && pending.contains_key(&index)) {
+                            push_lazy(&mut stale, &self.guest_stale, index);
+                        }
+                        heap.gpu_direct.borrow_mut().push(baremetal_backend::guest_descriptor::GuestCompactEntry { index: index as u32, v });
+                        return;
+                    }
+                }
+            }
             let claim = if is_guest {
                 let tail_ptr = (heap.start + index as u64 * 32 + 16) as *const u8;
                 if FAST == 1 && !batch_ready {
@@ -8033,6 +8069,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
+            gpu_direct: RefCell::default(),
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::list::SpannedEntries::new(0, false)),
