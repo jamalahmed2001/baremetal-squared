@@ -45,6 +45,9 @@ pub struct Ctx<'a> {
     /// Set if the VA lies in an immutable (non-writable, non-IAT) PE section so pure RIP-relative reads
     /// can omit acquire barriers under `-DRT_TSO`.
     pub is_ro_data: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
+    /// BAREMETAL_LIFT_ABI_SPILL (#745 / #916, [`crate::saved_regs`]): when set, a call spills only what the ABI
+    /// lets the callee read, unless this says the callee at that address reads a register the ABI preserves.
+    pub saved_reads: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -211,10 +214,27 @@ impl RegSet {
         x: 0,
         xh: 0xFFC0,
     };
+    /// ABI-visible at a call (rax, rcx, rdx, rsp, rbp, r8-r11 / xmm0-5 / xh0-5); rbp stays for the unwinder.
+    const ABI_CALL: Self = Self {
+        g: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11),
+        x: 0x3f,
+        xh: 0x3f,
+    };
+    /// ABI volatile reload set (ABI_CALL without rbp).
+    const ABI_RELOAD: Self = Self {
+        g: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11),
+        x: 0x3f,
+        xh: 0x3f,
+    };
 
     #[inline]
     fn union(self, o: Self) -> Self {
         Self { g: self.g | o.g, x: self.x | o.x, xh: self.xh | o.xh }
+    }
+
+    #[inline]
+    fn intersect(self, o: Self) -> Self {
+        Self { g: self.g & o.g, x: self.x & o.x, xh: self.xh & o.xh }
     }
 
     #[inline]
@@ -226,6 +246,19 @@ impl RegSet {
     fn is_empty(self) -> bool {
         (self.g | self.x | self.xh) == 0
     }
+}
+
+/// Whether `BAREMETAL_LIFT_ABI_SPILL` may use the ABI-visible spill at this call (not an import /
+/// saved-register reader, and not a frame with landing pads).
+fn abi_spill_call(ctx: &Ctx, f: &FuncIn, i: &Instruction) -> bool {
+    ctx.saved_reads.is_some_and(|reads| {
+        f.landing_pads.is_empty()
+            && match i.op0_kind() {
+                OpKind::NearBranch64 => !reads(i.near_branch_target()),
+                OpKind::Register => true,
+                _ => !i.is_ip_rel_memory_operand() && i.memory_base() != Register::None,
+            }
+    })
 }
 
 fn parse_reg_ident(tok: &str) -> Option<(u8, u8)> {
@@ -1901,6 +1934,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
     }
 
+    // BAREMETAL_LIFT_ABI_SPILL: calls eligible for ABI-narrowed spills/reloads.
+    let abi_call: Vec<bool> = (0..n)
+        .map(|k| is_call[k] && abi_spill_call(ctx, f, &f.ins[k]))
+        .collect();
+
     // Pass 1 (forward): track which registers may have been modified since entry / last call (`dirty`).
     // Any register not in `dirty` already matches `Cpu *c`, so it never needs to be spilled.
     let mut dirty_in = vec![RegSet::EMPTY; n];
@@ -1910,7 +1948,13 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         changed = false;
         for k in 0..n {
             let out = if is_call[k] {
-                RegSet::EMPTY
+                if abi_call[k] {
+                    // Callee-saved registers are not spilled to `Cpu *c` at an ABI call, so they
+                    // remain dirty in locals for any later non-ABI call or function exit.
+                    dirty_in[k].union(writes[k]).diff(RegSet::ABI_CALL)
+                } else {
+                    RegSet::EMPTY
+                }
             } else {
                 dirty_in[k].union(writes[k])
             };
@@ -1929,7 +1973,15 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }
 
     let mut spill_pre: Vec<RegSet> = (0..n)
-        .map(|k| if is_call[k] { dirty_in[k].union(writes[k]) } else { RegSet::EMPTY })
+        .map(|k| {
+            if !is_call[k] {
+                RegSet::EMPTY
+            } else if abi_call[k] {
+                dirty_in[k].union(writes[k]).intersect(RegSet::ABI_CALL)
+            } else {
+                dirty_in[k].union(writes[k])
+            }
+        })
         .collect();
     let spill_exit: Vec<RegSet> = (0..n)
         .map(|k| if has_exit[k] { dirty_out[k] } else { RegSet::EMPTY })
@@ -1970,9 +2022,13 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
                     ch = true;
                 }
                 let lin = if is_call[k] {
-                    // All registers live after the call are reloaded from `c`, so only pre-call reads
-                    // and spilled values are live entering the call.
-                    reads[k].union(spill_pre[k]).union(spill_mark[k])
+                    // Registers live after a non-ABI call are reloaded from `c`; for an ABI call,
+                    // callee-saved registers are kept in locals across the call instead of reloaded.
+                    let mut base = reads[k].union(spill_pre[k]).union(spill_mark[k]);
+                    if abi_call[k] {
+                        base = base.union(out.diff(RegSet::ABI_RELOAD));
+                    }
+                    base
                 } else {
                     reads[k]
                         .union(spill_mark[k])
@@ -2005,6 +2061,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }
     if shrunk {
         (live_in, live_after_call) = run_backward(&spill_pre);
+    }
+    for k in 0..n {
+        if abi_call[k] {
+            live_after_call[k] = live_after_call[k].intersect(RegSet::ABI_RELOAD);
+        }
     }
 
     let mut prologue_load = RegSet::EMPTY;
@@ -2203,7 +2264,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -2226,6 +2287,56 @@ mod tests {
     }
 
     #[test]
+    fn abi_spill_keeps_callee_saved_out_of_abi_call_spills() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let (plain, reader) = (BASE + 0x2000, BASE + 0x3000);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.push(rbx).unwrap();
+        a.mov(rbx, rcx).unwrap();
+        a.call(plain).unwrap();
+        a.call(reader).unwrap();
+        a.call(rax).unwrap();
+        let mut slot = a.create_label();
+        a.call(qword_ptr(slot)).unwrap();
+        a.set_label(&mut slot).unwrap();
+        a.pop(rbx).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == plain || va == reader;
+        let reads = move |va: u64| va == reader;
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, saved_reads: Some(&reads) };
+        let c = lift_function(&ctx, &f).unwrap();
+        // Plain call omits dirty rbx (r3); deferred dirty r3 is then spilled at reader (`f_3000`).
+        let plain_line = c.lines().find(|l| l.contains("f_2000(c);")).unwrap();
+        let reader_line = c.lines().find(|l| l.contains("f_3000(c);")).unwrap();
+        assert!(!plain_line.contains("c->r[3]=r3;"), "ABI plain call must omit dirty rbx:\n{c}");
+        assert!(reader_line.contains("c->r[3]=r3;"), "reader call must still spill deferred dirty rbx:\n{c}");
+        let ctx_off = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, saved_reads: None };
+        let full = lift_function(&ctx_off, &f).unwrap();
+        let full_plain = full.lines().find(|l| l.contains("f_2000(c);")).unwrap();
+        assert!(full_plain.contains("c->r[3]=r3;"), "full dirty spill must keep rbx at f_2000:\n{full}");
+        // Landing pads force the full dirty spill (no ABI intersect).
+        let f_pads = FuncIn { landing_pads: vec![at + bytes.len() as u64 - 1], ..f };
+        let with_pads = lift_function(&ctx, &f_pads).unwrap();
+        let pads_plain = with_pads.lines().find(|l| l.contains("f_2000(c);")).unwrap();
+        assert!(
+            pads_plain.contains("c->r[3]=r3;"),
+            "landing pads must not use the ABI-narrowed spill:\n{with_pads}"
+        );
+    }
+
+    #[test]
     fn falling_off_the_end_tail_calls_a_function_there_and_traps_otherwise() {
         const BASE: u64 = 0x1_4000_0000;
         let at = BASE + 0x1000;
@@ -2237,12 +2348,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with, is_ro_data: None };
+        let ctx = Ctx { image_base: BASE, is_func: &with, is_ro_data: None, saved_reads: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without, is_ro_data: None };
+        let ctx = Ctx { image_base: BASE, is_func: &without, is_ro_data: None, saved_reads: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -2266,7 +2377,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -2290,7 +2401,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -2388,6 +2499,7 @@ mod tests {
             image_base: BASE,
             is_func: &is_func,
             is_ro_data: Some(&is_ro),
+            saved_reads: None,
         };
         let f = FuncIn {
             begin_va: at,
@@ -2464,7 +2576,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,

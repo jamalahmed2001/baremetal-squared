@@ -41,7 +41,15 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
 LIFT_MCPU=${BAREMETAL_LIFT_MCPU:-apple-m1}
-CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink -DRT_TSO -Wno-unused -w)
+# BAREMETAL_LIFT_TSO (#745 / #938): strict = -DRT_TSO_ALL; default|relaxed = -DRT_TSO.
+# This tree already uses plain 128-bit o_ld128/o_st128 (no per-access dmb), so relaxed is an identity
+# synonym that still keys the lift. ABI_SPILL / WRITE_SPILL are recompiler-read (see compiler_key).
+case ${BAREMETAL_LIFT_TSO:-default} in
+  default | relaxed) TSO_DEF=(-DRT_TSO) ;;
+  strict) TSO_DEF=(-DRT_TSO_ALL) ;;
+  *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
+esac
+CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink "${TSO_DEF[@]}" -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi
@@ -69,7 +77,20 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"
+  if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
+  if [[ ${BAREMETAL_LIFT_ABI_SPILL:-0} == 1 ]]; then printf 'abi-spill=1\n'; fi
+  if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
+} | shasum -a 256 | awk '{print $1}')
+case ${BAREMETAL_LIFT_ABI_SPILL:-0} in
+  0 | 1) ;;
+  *) echo "BAREMETAL_LIFT_ABI_SPILL must be 0 or 1" >&2; exit 2 ;;
+esac
+case ${BAREMETAL_LIFT_WRITE_SPILL:-0} in
+  0 | 1 | check) ;;
+  *) echo "BAREMETAL_LIFT_WRITE_SPILL must be 0, 1 or check" >&2; exit 2 ;;
+esac
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
