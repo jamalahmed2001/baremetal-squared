@@ -1891,16 +1891,17 @@ fn fast_heap_cmd_sig(
 }
 
 #[inline]
-fn fast_heap_sig_mru_hit(mru: &[Option<FastHeapCmdSig>; 8], sig: FastHeapCmdSig) -> bool {
+fn fast_heap_sig_mru_hit(mru: &[Option<FastHeapCmdSig>], sig: FastHeapCmdSig) -> bool {
     mru.iter().any(|e| *e == Some(sig))
 }
 
 #[inline]
-fn fast_heap_sig_mru_note(mru: &mut [Option<FastHeapCmdSig>; 8], cursor: &mut u8, sig: FastHeapCmdSig) {
+fn fast_heap_sig_mru_note(mru: &mut [Option<FastHeapCmdSig>], cursor: &mut u8, sig: FastHeapCmdSig) {
     if fast_heap_sig_mru_hit(mru, sig) {
         return;
     }
-    let i = (*cursor as usize) & 7;
+    let n = mru.len().max(1);
+    let i = (*cursor as usize) % n;
     mru[i] = Some(sig);
     *cursor = cursor.wrapping_add(1);
 }
@@ -1976,13 +1977,14 @@ fn scan_fast_list_slice(
 ) {
     use super::textures::bake::RootRef;
     let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::with_capacity(16);
-    // 8-entry MRU (+ HashSet when slice ≥16) when not verifying; verify visits every cmd.
+    // 32-entry MRU (+ HashSet when slice ≥8) when not verifying; verify visits every cmd.
+    const SIG_MRU: usize = 32;
     let dedup_sigs = fast_verify.is_none();
-    let mut sig_mru: [Option<FastHeapCmdSig>; 8] = [None; 8];
+    let mut sig_mru: [Option<FastHeapCmdSig>; SIG_MRU] = [None; SIG_MRU];
     let mut sig_mru_cursor: u8 = 0;
     let slice_len = end.saturating_sub(start);
     let mut seen_sigs: Option<baremetal_core::fast_hash::HashSet<FastHeapCmdSig>> =
-        (dedup_sigs && slice_len >= 16).then(|| baremetal_core::fast_hash::HashSet::default());
+        (dedup_sigs && slice_len >= 8).then(|| baremetal_core::fast_hash::HashSet::default());
     if recorded {
         for &index in fast.bake_cmds.get(start..end).unwrap_or(&[]) {
             if dedup_sigs {
@@ -5125,8 +5127,7 @@ mod tests {
         .expect("title");
     }
 
-    /// 8-entry MRU skips nearby repeats; with slice ≥16 a HashSet skips repeats after >8
-    /// distinct intervening sigs. `fast_verify: Some` visits every cmd (no dedup).
+    /// 32-entry MRU (+ HashSet when slice ≥8) skips repeats; verify visits every cmd.
     #[cfg(target_os = "macos")]
     #[test]
     fn fast_heap_cmd_sig_mru8_and_seen_set_dedup() {

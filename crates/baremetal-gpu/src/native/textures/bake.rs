@@ -2248,11 +2248,12 @@ fn claim_table_span_exact(
 }
 
 type SeenTableMruKey = (u64, u64, usize, usize, bool);
+const SEEN_TABLES_MRU: usize = 32;
 
 #[inline]
 fn seen_tables_mru_hit(
-    mru: &[Option<SeenTableMruKey>; 8],
-    mru_sbuf: &[u64; 8],
+    mru: &[Option<SeenTableMruKey>; SEEN_TABLES_MRU],
+    mru_sbuf: &[u64; SEEN_TABLES_MRU],
     key: (u64, u64, usize, usize, u64),
     is_dispatch: bool,
 ) -> bool {
@@ -2263,8 +2264,8 @@ fn seen_tables_mru_hit(
 
 #[inline]
 fn seen_tables_mru_note(
-    mru: &mut [Option<SeenTableMruKey>; 8],
-    mru_sbuf: &mut [u64; 8],
+    mru: &mut [Option<SeenTableMruKey>; SEEN_TABLES_MRU],
+    mru_sbuf: &mut [u64; SEEN_TABLES_MRU],
     cursor: &mut u8,
     key: (u64, u64, usize, usize, u64),
     is_dispatch: bool,
@@ -2272,7 +2273,7 @@ fn seen_tables_mru_note(
     if seen_tables_mru_hit(mru, mru_sbuf, key, is_dispatch) {
         return;
     }
-    let i = (*cursor as usize) & 7;
+    let i = (*cursor as usize) & (SEEN_TABLES_MRU - 1);
     let (h, t, at, end, sbuf) = key;
     mru[i] = Some((h, t, at, end, is_dispatch));
     mru_sbuf[i] = sbuf;
@@ -2284,8 +2285,8 @@ fn insert_seen_table(
     shared: Option<*const SharedTableScanDedup>,
     work: Work,
     local: &mut HashSet<(u64, u64, usize, usize, u64)>,
-    mru: &mut [Option<SeenTableMruKey>; 8],
-    mru_sbuf: &mut [u64; 8],
+    mru: &mut [Option<SeenTableMruKey>; SEEN_TABLES_MRU],
+    mru_sbuf: &mut [u64; SEEN_TABLES_MRU],
     mru_cursor: &mut u8,
     key: (u64, u64, usize, usize, u64),
 ) -> bool {
@@ -2617,8 +2618,8 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// Reused across `ensure_sources_with_fast` Off/Verify calls (avoids per-heap `Vec::new`).
     ensure_misses: Vec<(usize, bool)>,
     ensure_miss_records: Vec<[u8; 12]>,
-    seen_tables_mru: [Option<SeenTableMruKey>; 8],
-    seen_tables_mru_sbuf: [u64; 8],
+    seen_tables_mru: [Option<SeenTableMruKey>; SEEN_TABLES_MRU],
+    seen_tables_mru_sbuf: [u64; SEEN_TABLES_MRU],
     seen_tables_mru_cursor: u8,
 }
 
@@ -2689,8 +2690,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             since: None,
             ensure_misses: Vec::new(),
             ensure_miss_records: Vec::new(),
-            seen_tables_mru: [None; 8],
-            seen_tables_mru_sbuf: [0; 8],
+            seen_tables_mru: [None; SEEN_TABLES_MRU],
+            seen_tables_mru_sbuf: [0; SEEN_TABLES_MRU],
             seen_tables_mru_cursor: 0,
         }
     }
@@ -2754,8 +2755,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
-        self.seen_tables_mru = [None; 8];
-        self.seen_tables_mru_sbuf = [0; 8];
+        self.seen_tables_mru = [None; SEEN_TABLES_MRU];
+        self.seen_tables_mru_sbuf = [0; SEEN_TABLES_MRU];
         self.seen_tables_mru_cursor = 0;
     }
 
@@ -2803,8 +2804,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
-        self.seen_tables_mru = [None; 8];
-        self.seen_tables_mru_sbuf = [0; 8];
+        self.seen_tables_mru = [None; SEEN_TABLES_MRU];
+        self.seen_tables_mru_sbuf = [0; SEEN_TABLES_MRU];
         self.seen_tables_mru_cursor = 0;
     }
 
@@ -7018,7 +7019,7 @@ mod tests {
         assert!(claim_shared_cbv(None, Work::Draws, 0x300, 0x7200_0000, 4096));
     }
 
-    /// 8-entry `seen_tables` MRU skips exact repeat inserts without HashSet and clears on `clear_reuse`.
+    /// `seen_tables` MRU skips exact repeat inserts without HashSet and clears on `clear_reuse`.
     #[test]
     fn seen_tables_mru_skips_repeats_and_clears_on_reuse() {
         use crate::native::host::mirror_tests::Recording;
@@ -7067,6 +7068,30 @@ mod tests {
             &mut scan.seen_tables_mru_sbuf,
             &mut scan.seen_tables_mru_cursor,
             other,
+        ));
+        // Fill the 32-slot MRU with distinct spans; the original key must remain a hit.
+        for i in 0..SEEN_TABLES_MRU {
+            let k = (0x300u64, 0x400u64, i, i + 1, 0u64);
+            let _ = insert_seen_table(
+                None,
+                Work::Draws,
+                &mut scan.draws.seen_tables,
+                &mut scan.seen_tables_mru,
+                &mut scan.seen_tables_mru_sbuf,
+                &mut scan.seen_tables_mru_cursor,
+                k,
+            );
+        }
+        scan.draws.seen_tables.clear();
+        // After wrapping the ring, `other` may be gone; a fresh insert of `key` must succeed once.
+        assert!(insert_seen_table(
+            None,
+            Work::Draws,
+            &mut scan.draws.seen_tables,
+            &mut scan.seen_tables_mru,
+            &mut scan.seen_tables_mru_sbuf,
+            &mut scan.seen_tables_mru_cursor,
+            key,
         ));
         scan.clear_reuse(mem, true);
         assert!(
@@ -7125,8 +7150,8 @@ mod tests {
             0,
         );
         assert_eq!(dispatch_need, (1u64 << 16) - 1);
-        let mut mru = [None; 8];
-        let mut mru_sbuf = [0u64; 8];
+        let mut mru = [None; SEEN_TABLES_MRU];
+        let mut mru_sbuf = [0u64; SEEN_TABLES_MRU];
         let mut mru_cursor = 0u8;
         assert!(insert_seen_table(
             Some(&shared as *const _),

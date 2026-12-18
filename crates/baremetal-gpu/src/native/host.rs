@@ -363,6 +363,8 @@ mod quick_run;
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[path = "mirror.rs"]
+mod mirror;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
@@ -374,6 +376,7 @@ mod guest_check;
 mod guest_descriptors;
 pub(super) use guest_descriptors::GuestHeap;
 use guest_descriptors::{GuestClaim, Slot as GuestSlot};
+use mirror::{cleared_zero_non_view_skip, skip_pending_non_view};
 use super::command_verify::PrepMode;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -482,6 +485,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
+    foreign_miss: RefCell<mirror::ForeignMissCache>,
     #[cfg(target_os = "macos")]
     cache_working: RefCell<(u64, baremetal_core::fast_hash::HashSet<[u8; 12]>)>,
     mirror_cache: RefCell<mirror_cache::MirrorCacheMap<B::Descriptor>>,
@@ -1126,26 +1130,6 @@ fn cleared_zero_skip_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_CLEARED_ZERO_SKIP").as_deref() != Ok("0"))
 }
 
-/// Foreign/empty non-`VIEW_TAG` already in `pending_mirror` with the same bytes and no stamp:
-/// remirror cannot produce a descriptor. Direct guest records must never take this skip.
-#[inline]
-fn skip_pending_non_view(
-    record: &[u8; 12],
-    has_stamp: bool,
-    pending: &super::entries::Entries<([u8; 12], u64, u64)>,
-    index: usize,
-) -> bool {
-    if has_stamp || guest_descriptors::direct_record(record) {
-        return false;
-    }
-    if record_tag(record) == baremetal_backend::guest_descriptor::VIEW_TAG {
-        return false;
-    }
-    pending
-        .get(&index)
-        .is_some_and(|(prev, _, _)| same_record(prev, record))
-}
-
 #[cfg(target_os = "macos")]
 fn parallel_remirror_config() -> (bool, usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1634,6 +1618,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirror_cache_index: RefCell::default(),
             mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
             mirror_misses: RefCell::default(),
+            foreign_miss: RefCell::default(),
             #[cfg(target_os = "macos")]
             cache_working: RefCell::default(),
             dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
@@ -4918,13 +4903,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let direct_guest = false;
             let has_stamp = stamps.get(index);
             let non_view = record[..4] != view_tag;
-            if has_stamp.is_none()
-                && non_view
+            let slot_has_views = heap.slot_has_views(index);
+            if cleared_zero_skip_enabled()
+                && cleared_zero_non_view_skip(
+                    &record,
+                    has_stamp.is_some(),
+                    direct_guest,
+                    cleared_guest,
+                    heap.is_cleared_zero(index),
+                    slot_has_views,
+                )
+            {
+                continue;
+            }
+            if non_view
+                && has_stamp.is_none()
                 && !direct_guest
                 && !cleared_guest
-                && cleared_zero_skip_enabled()
-                && heap.is_cleared_zero(index)
-                && !heap.slot_has_views(index)
+                && !slot_has_views
+                && self.foreign_miss_hit(&record)
             {
                 continue;
             }
@@ -4945,7 +4942,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Foreign/empty non-view pending: skip without Quick::General. Direct guest: never.
             let already_pending = if !has_pending || direct_guest || cleared_guest {
                 false
-            } else if skip_pending_non_view(&record, has_stamp.is_some(), &pending, index) {
+            } else if skip_pending_non_view(
+                &record,
+                has_stamp.is_some(),
+                &pending,
+                index,
+                slot_has_views,
+            ) {
                 true
             } else {
                 pending.get(&index)
@@ -5384,15 +5387,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         let has_stamp = cur.get(index);
                         let non_view = record_tag(&record) != ctx.view_tag;
-                        if has_stamp.is_none()
-                            && non_view
-                            && ctx.cz_skip
-                            && cz_ref
-                                .get(index >> 6)
-                                .is_some_and(|w| w & (1u64 << (index & 63)) != 0)
-                            && sv_ref
-                                .get(index >> 6)
-                                .is_none_or(|w| w & (1u64 << (index & 63)) == 0)
+                        let slot_has_views = sv_ref
+                            .get(index >> 6)
+                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                        let is_cz = cz_ref
+                            .get(index >> 6)
+                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                        if ctx.cz_skip
+                            && cleared_zero_non_view_skip(
+                                &record,
+                                has_stamp.is_some(),
+                                false,
+                                false,
+                                is_cz,
+                                slot_has_views,
+                            )
                         {
                             continue;
                         }
@@ -5441,21 +5450,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let already_pending = if !ctx.has_pending {
                             false
                         } else if non_view && has_stamp.is_none() {
-                            if FAST == 0 {
-                                pending_ref
-                                    .get(&index)
-                                    .is_some_and(|(prev, _, _)| same_record(prev, &record))
-                            } else if FAST == 1 {
-                                pending_ref.get(&index).is_some_and(|(prev, _, _)| {
-                                    same_record(prev, &record)
-                                        || (record_tag(prev) != ctx.view_tag
-                                            && sv_ref
-                                                .get(index >> 6)
-                                                .is_none_or(|w| w & (1u64 << (index & 63)) == 0))
-                                })
-                            } else {
-                                false
-                            }
+                            pending_ref.get(&index).is_some_and(|(prev, _, _)| {
+                                same_record(prev, &record)
+                                    || (record_tag(prev) != ctx.view_tag && !slot_has_views)
+                            })
                         } else {
                             pending_ref.get(&index)
                                 == Some(&(record, ctx.deps.memory, ctx.deps.resources))
@@ -5629,15 +5627,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let direct_guest = false;
             let has_stamp = stamps.get(index);
             let non_view = record_tag(&record) != view_tag;
-            if has_stamp.is_none()
-                && non_view
+            let slot_has_views = slot_views
+                .get(index >> 6)
+                .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
+            if cleared_zero_skip_enabled()
+                && cleared_zero_non_view_skip(
+                    &record,
+                    has_stamp.is_some(),
+                    direct_guest,
+                    cleared_guest,
+                    heap.is_cleared_zero(index),
+                    slot_has_views,
+                )
+            {
+                return;
+            }
+            if non_view
+                && has_stamp.is_none()
                 && !direct_guest
                 && !cleared_guest
-                && cleared_zero_skip_enabled()
-                && heap.is_cleared_zero(index)
-                && slot_views
-                    .get(index >> 6)
-                    .is_none_or(|word| word & (1u64 << (index & 63)) == 0)
+                && !slot_has_views
+                && self.foreign_miss_hit(&record)
             {
                 return;
             }
@@ -5662,26 +5672,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut verify_foreign = false;
             let already_pending = if !has_pending || direct_guest || cleared_guest {
                 false
-            } else if FAST == 0
-                && skip_pending_non_view(&record, has_stamp.is_some(), &pending, index)
-            {
-                true
-            } else if non_view && has_stamp.is_none() {
-                if FAST == 0 {
+            } else if FAST == 2 && non_view && has_stamp.is_none() {
+                // Verify: exact pending skips; any-other-non-view reuse emits VerifyForeign.
+                pending.get(&index).is_some_and(|(prev, _, _)| {
+                    if same_record(prev, &record) {
+                        return true;
+                    }
+                    let reuse = record_tag(prev) != view_tag && !slot_has_views;
+                    verify_foreign = reuse;
                     false
-                } else {
-                    pending.get(&index).is_some_and(|(prev, _, _)| {
-                        if same_record(prev, &record) {
-                            return true;
-                        }
-                        let reuse = record_tag(prev) != view_tag
-                            && slot_views
-                                .get(index >> 6)
-                                .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
-                        verify_foreign = reuse && FAST == 2;
-                        reuse && FAST == 1
-                    })
-                }
+                })
+            } else if skip_pending_non_view(
+                &record,
+                has_stamp.is_some(),
+                &pending,
+                index,
+                slot_has_views,
+            ) {
+                true
             } else {
                 pending.get(&index)
                     == Some(&(record, dependencies.memory, dependencies.resources))
@@ -5941,10 +5949,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     return None;
                 }
+                let zero_nothing = matches!(kind, Nothing::Empty | Nothing::Foreign);
+                let already_zeroed = zero_nothing
+                    && !heap.slot_has_views(index)
+                    && heap.is_cleared_zero(index)
+                    && !heap.mirrored.borrow().contains_key(&index);
+                if already_zeroed {
+                    // Slot already cleared for this non-view: no table stores / miss counts.
+                    self.foreign_miss
+                        .borrow_mut()
+                        .insert(&record);
+                    return Some(Ok(false));
+                }
                 Self::forget_entry(heap, index);
                 tables(words);
-                if matches!(kind, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
+                if zero_nothing && !heap.slot_has_views(index) {
                     heap.set_cleared_zero(index);
+                    self.foreign_miss.borrow_mut().insert(&record);
                 } else {
                     heap.clear_cleared_zero(index);
                 }
@@ -6045,6 +6066,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // Verify mode writes as the cache-off path does.
         Some((buf, ptr, sig, if mode == EntryMode::On { words } else { None }))
+    }
+
+    #[inline]
+    fn foreign_miss_hit(&self, record: &[u8; 12]) -> bool {
+        let mut cache = self.foreign_miss.borrow_mut();
+        cache.sync_freed_views(crate::descriptor::freed_views());
+        cache.contains(record)
     }
 
     /// The decode-cache miss counters of one quick mirror, as the general path counts them.
@@ -6163,6 +6191,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(view) = view else {
             if matches!(nothing, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
                 heap.set_cleared_zero(index);
+                self.foreign_miss.borrow_mut().insert(&record);
             } else {
                 heap.clear_cleared_zero(index);
             }
@@ -6931,19 +6960,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.
                 let res_gen = self.resources_epoch.get();
-                let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
                 let has_stamp = h.mirrored.borrow().contains_key(&index);
                 let pending = h.pending_mirror.borrow();
                 // Pending foreign/empty: skip before Quick::General / mirror_record_typed.
                 // Direct guest records never take this skip when pool_gen/res_gen moved.
+                let slot_has_views = h.slot_has_views(index);
                 let non_view_pending =
-                    skip_pending_non_view(&record, has_stamp, &pending, index);
-                let non_view_cleared_zero = record_tag(&record) != view_tag
-                    && !has_stamp
-                    && !guest_descriptors::direct_record(&record)
-                    && cleared_zero_skip_enabled()
-                    && h.is_cleared_zero(index)
-                    && !h.slot_has_views(index);
+                    skip_pending_non_view(&record, has_stamp, &pending, index, slot_has_views);
+                let non_view_cleared_zero = cleared_zero_skip_enabled()
+                    && cleared_zero_non_view_skip(
+                        &record,
+                        has_stamp,
+                        guest_descriptors::direct_record(&record),
+                        false,
+                        h.is_cleared_zero(index),
+                        slot_has_views,
+                    );
                 let pending_exact = !guest_descriptors::direct_record(&record)
                     && pending.get(&index) == Some(&(record, pool_gen, res_gen));
                 let skip = ((record_is_zero(&record) || is_freelist_slot(&record, h.count)) && !has_stamp)
