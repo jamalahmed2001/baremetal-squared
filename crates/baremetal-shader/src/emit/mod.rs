@@ -228,6 +228,10 @@ mod builder_tests;
 mod bvh_no_hit_tests;
 #[cfg(test)]
 mod host_daz_tests;
+#[cfg(test)]
+mod f16_rne_tests;
+#[cfg(test)]
+mod flat_uav_fence_tests;
 mod bvh_visibility;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
@@ -368,6 +372,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_BITCODE_OPT",
     "BAREMETAL_BITCODE_OPT_PS",
     "BAREMETAL_F16_PACKED",
+    "BAREMETAL_F16_RNE",
     "BAREMETAL_CVT_LEAN",
     "BAREMETAL_VRT1_FLIP_FACING",
 ];
@@ -568,6 +573,30 @@ pub fn f16_packed_enabled() -> bool {
     *ON.get_or_init(|| {
         matches!(
             std::env::var("BAREMETAL_F16_PACKED").ok().as_deref().map(str::trim),
+            Some("1" | "on")
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override for [`f16_rne_enabled`] (`Some` wins over the env OnceLock).
+    pub(crate) static F16_RNE_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `BAREMETAL_F16_RNE=1`: `v_cvt_f16_f32` under guest RNE uses DXIL `fptrunc` float→half
+/// (Metal → AGX `fcvt.h.s`) instead of the software RNE bit sequence. Off by default.
+/// Does not affect RTZ ops (`v_cvt_pkrtz_f16_f32` / `legacyF32ToF16`).
+pub fn f16_rne_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = F16_RNE_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_F16_RNE").ok().as_deref().map(str::trim),
             Some("1" | "on")
         )
     })

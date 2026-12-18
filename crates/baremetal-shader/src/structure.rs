@@ -1451,17 +1451,35 @@ impl<'a> Lanes<'a> {
     /// ballot at the block gives it.
     fn exec_copies_at_joins(&mut self) {
         let p = self.p;
+        // Follow s_mov copies and restored writelane/readlane parking to the common leaf.
+        let leaf = |mut v: Value| -> Value {
+            for _ in 0..8 {
+                if let Some(&s) = self.restored.get(&v) {
+                    v = s;
+                    continue;
+                }
+                let Some(&(b, i)) = self.defs.get(&v) else {
+                    break;
+                };
+                let inst = &p.blocks[b].insts[i];
+                let def = |x: Value| self.defs.get(&x).map(|&(db, di)| &p.blocks[db].insts[di]);
+                let Some(c) = copied(inst, v, def) else {
+                    break;
+                };
+                v = c;
+            }
+            v
+        };
         let same = |a: Value, e: Value, reg: Reg| -> bool {
-            if a == e {
+            if leaf(a) == leaf(e) {
                 return true;
             }
-            let Some(&(b, i)) = self.defs.get(&a) else { return false };
+            let Some(&(b, i)) = self.defs.get(&a) else {
+                return false;
+            };
             let inst = &p.blocks[b].insts[i];
-            // `s_mov` of EXEC: the copy reads the incoming value itself.
-            let copy = matches!(inst.name(), "s_mov_b64" | "s_mov_b32") && inst.read(reg) == Some(e);
-            // `s_*_wrexec_b64`: the destination and EXEC get the same result.
-            let both = inst.name().contains("_wrexec_") && inst.write(reg) == Some(e);
-            copy || both
+            // `s_*_wrexec_b64`: the destination and EXEC get the same result (distinct SSA values).
+            inst.name().contains("_wrexec_") && inst.write(reg) == Some(e)
         };
         let mut found = Vec::new();
         for b in 0..p.blocks.len() {
@@ -4553,6 +4571,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// EXEC twin at a join: one arm parks EXEC via writelane/readlane then `s_mov`, the other
+    /// copies the saved EXEC with `s_mov` only (WinMac #46 value-equivalence).
+    #[test]
+    fn exec_copy_at_join_follows_writelane_parking_and_s_mov() {
+        let p = build(
+            &[
+                0xBE86_047E, // s_mov_b64 s[6:7], exec
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+                0xBF88_000C, // s_cbranch_execz ELSE
+                // THEN: park saved EXEC (s6/s7), restore to s20/s21, restore EXEC
+                0xD761_0001,
+                0x0001_0006, // v_writelane_b32 v1, s6, 0
+                0xD761_0001,
+                0x0001_0207, // v_writelane_b32 v1, s7, 1
+                0xD760_0014,
+                0x0001_0101, // v_readlane_b32 s20, v1, 0
+                0xD760_0015,
+                0x0001_0301, // v_readlane_b32 s21, v1, 1
+                0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+                0xBF82_0004, // s_branch JOIN
+                // ELSE: s_mov the saved EXEC into s20/s21, restore EXEC
+                0xBE94_0306, // s_mov_b32 s20, s6
+                0xBE95_0307, // s_mov_b32 s21, s7
+                0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+                0xBF80_0000, // JOIN
+                0xBF12_8014, // s_cmp_eq_u64 s[20:21], 0
+                0xBF85_0001, // s_cbranch_scc1 1
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let join = p
+            .blocks
+            .iter()
+            .position(|b| {
+                b.phis.iter().any(|ph| ph.reg == Reg::S(EXEC))
+                    && b.phis.iter().any(|ph| ph.reg == Reg::S(20))
+            })
+            .expect("join of EXEC and s20");
+        let s20 = p.blocks[join]
+            .phis
+            .iter()
+            .find(|ph| ph.reg == Reg::S(20))
+            .unwrap()
+            .value;
+        assert!(
+            s.active.contains(&s20) || s.masks.contains_key(&s20),
+            "s20 must be an EXEC copy through parking+s_mov"
+        );
     }
 
     #[test]

@@ -95,6 +95,40 @@ const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// budget newest first and pushed the warm out (review of #237).
 const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
+// Metal LMDB usage DB: fixed 1 MiB map; never trimmed → permanent MDB_MAP_FULL (#trap-archive-usage-lmdb).
+const ARCHIVE_USAGE_DB: &str = "archiveUsage.db";
+const ARCHIVE_USAGE_MAX: u64 = 768 * 1024;
+
+/// Removes oversized [`ARCHIVE_USAGE_DB`] (+ `-lock`); returns whether the DB was deleted.
+fn scrub_archive_usage(dir: &std::path::Path) -> bool {
+    let path = dir.join(ARCHIVE_USAGE_DB);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if meta.len() <= ARCHIVE_USAGE_MAX {
+        return false;
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            eprintln!(
+                "metal: removed oversized {ARCHIVE_USAGE_DB} ({} KiB > {} KiB) in {}",
+                meta.len() / 1024,
+                ARCHIVE_USAGE_MAX / 1024,
+                dir.display(),
+            );
+            let _ = std::fs::remove_file(dir.join(format!("{ARCHIVE_USAGE_DB}-lock")));
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "metal: could not remove oversized {ARCHIVE_USAGE_DB} in {}: {e}",
+                dir.display()
+            );
+            false
+        }
+    }
+}
+
 /// Why [`keep_runs`] drops a run's files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dropped {
@@ -325,6 +359,7 @@ impl Archive {
     }
 
     fn open_in_most(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize, most: usize) -> Option<Arc<Archive>> {
+        scrub_archive_usage(dir);
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
@@ -490,6 +525,10 @@ impl Archive {
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
+        // MacBox #44: fragment-less PSOs fail archive writes (`expecting 'fragment' stage`).
+        if d.fragmentFunction().is_none() {
+            return compile_render(dev, d, crash_key, None);
+        }
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLRenderPipelineDescriptor| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_render(dev, d, crash_key, Some(kept))?;
@@ -506,6 +545,10 @@ impl Archive {
             return Ok(p);
         }
         d.setBinaryArchives(None);
+        // MacBox #44: same fragment-less archive refusal as render PSOs.
+        if d.fragmentFunction().is_none() {
+            return compile_mesh(dev, d, crash_key, None);
+        }
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLMeshRenderPipelineDescriptor| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
@@ -1161,6 +1204,34 @@ mod tests {
     fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
         let runs: Vec<Run> = files.iter().map(|&bytes| Run { files: 1, bytes, big: bytes >= BIG_ARCHIVE_BYTES }).collect();
         keep_runs(&runs, max_bytes, max_files)
+    }
+
+    #[test]
+    fn archive_usage_db_at_or_below_768_kib_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(ARCHIVE_USAGE_DB);
+        let lock = d.path().join(format!("{ARCHIVE_USAGE_DB}-lock"));
+        std::fs::write(&path, vec![0u8; ARCHIVE_USAGE_MAX as usize]).unwrap();
+        std::fs::write(&lock, b"lock").unwrap();
+        assert!(!scrub_archive_usage(d.path()));
+        assert!(path.exists(), "exactly 768 KiB must be kept");
+        assert!(lock.exists(), "lock stays when the DB is kept");
+        std::fs::write(&path, vec![0u8; (ARCHIVE_USAGE_MAX as usize).saturating_sub(1)]).unwrap();
+        assert!(!scrub_archive_usage(d.path()));
+        assert!(path.exists(), "below 768 KiB must be kept");
+    }
+
+    #[test]
+    fn archive_usage_db_over_768_kib_is_removed_with_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(ARCHIVE_USAGE_DB);
+        let lock = d.path().join(format!("{ARCHIVE_USAGE_DB}-lock"));
+        std::fs::write(&path, vec![0u8; (ARCHIVE_USAGE_MAX as usize) + 1]).unwrap();
+        std::fs::write(&lock, b"lock").unwrap();
+        assert!(scrub_archive_usage(d.path()));
+        assert!(!path.exists(), "over 768 KiB must be removed");
+        assert!(!lock.exists(), "lock sibling must be removed with the DB");
+        assert!(!scrub_archive_usage(d.path()), "missing DB is a no-op");
     }
 
     /// A big warm written first, then 64 small run files after it: the warm stays while the total

@@ -1612,10 +1612,15 @@ impl<'a> Lower<'a> {
         let multi_console = console_cf
             && matches!(x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
         let synchronized = multi_console && predicate::scheduled(p);
+        // Non-LDS Flat global stores/atomics need UAV fences at `s_barrier` (not only Image|Buffer).
         let writes_uavs = insts().any(|i| {
-            (matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                || synchronized && matches!(i.fields, Fields::Flat { .. }))
-                && (i.name().contains("store") || i.name().contains("atomic"))
+            let uav_mem = matches!(
+                i.fields,
+                Fields::Image { .. }
+                    | Fields::Buffer { .. }
+                    | Fields::Flat { lds: false, .. }
+            );
+            uav_mem && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let root_memory = x
             .res
@@ -5962,6 +5967,10 @@ impl<'a> Lower<'a> {
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
         let rtz = self.mode16 == Some(3);
+        // Opt-in native RNE: DXIL `fptrunc` (not RTZ `legacyF32ToF16`).
+        if !rtz && super::f16_rne_enabled() {
+            return self.narrow16_fptrunc(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6030,6 +6039,15 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// RNE FP32→FP16 via DXIL `fptrunc` + bitcast + zext (`BAREMETAL_F16_RNE=1`).
+    fn narrow16_fptrunc(&mut self, f: V) -> V {
+        let c = self.cur;
+        let (f16t, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
