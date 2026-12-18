@@ -1006,7 +1006,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut h = self.fences.len() as u64;
         for (&k, f) in &self.fences {
             let v = self.host.backend.completed(f);
-            h ^= k.rotate_left((v as u32) & 31);
+            h ^= (k as u64).rotate_left((v as u32) & 31);
             h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
         }
         h
@@ -1260,10 +1260,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 lower.held_value_writes.insert(ptr, seg.value_writes.clone());
             }
             lower.queue_items.entry(queue).or_default().push_back(QueueItem::Segment(ptr));
-            self.note_held_change();
             self.held.push(queue, Item::Segment(seg, waits));
         }
         drop(lower);
+        self.note_held_change();
         // After the lists: what they wrote into objects that placed views of other formats read.
         if let Some(copies) = self.alias_copy_list() {
             self.stats.segments += 1;
@@ -2900,11 +2900,12 @@ mod timer_cpu_tests {
         assert!(t.idle_fence_pump_sig.is_none());
 
         t.wait_queue(1, 2, 0, 6);
-        t.pump();
         assert!(t.holds());
         assert!(t.idle_fence_pump_sig.is_some());
-        t.wait_queue(1, 2, 0, 7);
+        t.note_held_change();
         assert!(t.idle_fence_pump_sig.is_none(), "new held work invalidates the idle fingerprint");
+        t.wait_queue(1, 2, 0, 7);
+        assert!(t.idle_fence_pump_sig.is_some(), "wait_queue pumps and refreshes the idle fingerprint");
     }
 
     #[test]

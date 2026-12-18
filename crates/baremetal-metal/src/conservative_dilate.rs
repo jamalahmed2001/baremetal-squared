@@ -1294,8 +1294,11 @@ mod tests {
             "mesh must early-reject off-screen triangles before clip: {msl}"
         );
         assert!(msl.contains("early_reject"), "mesh must gate dilation on early_reject: {msl}");
-        let early_at = msl.find("early_reject = true").expect("frustum early_reject");
-        let clip_at = msl.find("clip_poly_4d").expect("4D clip");
+        let mesh_body = &msl[msl
+            .find("void baremetal_conservative_dilate_mesh")
+            .expect("mesh entrypoint")..];
+        let early_at = mesh_body.find("early_reject = true").expect("frustum early_reject");
+        let clip_at = mesh_body.find("clip_poly_4d").expect("4D clip call");
         assert!(
             early_at < clip_at,
             "frustum/backface early reject must precede clip_poly_4d"

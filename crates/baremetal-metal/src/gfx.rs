@@ -5415,19 +5415,12 @@ impl RenderPipeline {
 /// The raster sample count of a pipeline made for no target, and of the pass without attachments
 /// its draws run in. The title draws such passes with conservative rasterization (light volumes
 /// into a grid of screen tiles, 32 pixels a tile: a tile a volume touches anywhere takes the
-/// light), which Metal does not have.
-///
-/// When `BAREMETAL_CONSERVATIVE_RASTER=dilate` is active, coverage comes from geometric triangle
-/// expansion (or 4-corner viewport-shift fallback), so sample count stays 1 — matching the
-/// companion mesh PSO and `MTLRenderPassDescriptor.defaultRasterSampleCount`. Four sample
-/// positions a pixel remain the substitute only when dilate is off.
-// shortcut (non-dilate): a primitive that crosses a pixel between all four sample positions is
-// missed, where conservative rasterization shades it; expand the primitives in a geometry step
-// if a title's lights are seen to drop out at the edges of their volumes.
+/// light), which Metal does not have. Four sample positions a pixel stand in for it: the pixel
+/// shader runs once for a pixel any of them covers.
+// shortcut: a primitive that crosses a pixel between all four sample positions is missed, where
+// conservative rasterization shades it; expand the primitives in a geometry step if a title's
+// lights are seen to drop out at the edges of their volumes.
 fn targetless_samples(dev: &ProtocolObject<dyn MTLDevice>) -> usize {
-    if conservative_dilate_enabled() {
-        return 1;
-    }
     if dev.supportsTextureSampleCount(4) { 4 } else { 1 }
 }
 
@@ -9047,36 +9040,6 @@ fn conservative_max_dim() -> usize {
 
 fn conservative_viewport_ok(width: f64, height: f64, max_dim: usize) -> bool {
     max_dim == 0 || (width <= max_dim as f64 && height <= max_dim as f64)
-}
-
-#[cfg(test)]
-mod targetless_sample_tests {
-    use super::*;
-
-    #[test]
-    fn dilate_mode_forces_targetless_sample_count_one() {
-        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
-            return;
-        };
-        set_conservative_mode_for_test(Some(ConservativeMode::Dilate));
-        assert_eq!(
-            targetless_samples(&metal.dev),
-            1,
-            "dilate covers conservative raster geometrically; MSAA substitute must stay off"
-        );
-        set_conservative_mode_for_test(Some(ConservativeMode::Grid(2)));
-        let want = if metal.dev.supportsTextureSampleCount(4) {
-            4
-        } else {
-            1
-        };
-        assert_eq!(
-            targetless_samples(&metal.dev),
-            want,
-            "non-dilate targetless still uses 4x MSAA substitute when supported"
-        );
-        set_conservative_mode_for_test(None);
-    }
 }
 
 fn uses_conservative_emulation(pipeline: &RenderPipeline) -> bool {
