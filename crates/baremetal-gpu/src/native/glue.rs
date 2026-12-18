@@ -1216,6 +1216,10 @@ fn start_timer() {
 fn refresh_should_pump<B: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
     t: &mut Title<B>,
 ) -> bool {
+    // Submit releases TITLE between sync phases; keep the timer from stealing it mid-submit.
+    if SUBMIT_IN_PROGRESS.load(Ordering::Acquire) && super::timer_wake::coalesce_pump() {
+        return false;
+    }
     !super::timer_wake::coalesce_pump()
         || t.timer_should_pump(super::timer_wake::SubmitHandoff::imminent())
 }
@@ -2175,6 +2179,7 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
     let _submit_in_progress = SubmitInProgressGuard;
     fence_access::prepare_queue(queue as usize);
     let mut handoff = super::timer_wake::SubmitHandoff::default();
+    handoff.arm();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`), outside [`production_paths`].
@@ -9978,6 +9983,37 @@ fn submit_handoff_suppresses_timer_pump_when_completion_wake_enabled() {
     t.pump();
     drop(handoff);
     assert!(!super::timer_wake::SubmitHandoff::imminent());
+}
+
+#[cfg(test)]
+#[test]
+fn submit_in_progress_suppresses_timer_pump_for_the_whole_submit() {
+    use crate::native::host::mirror_tests::Recording;
+    use baremetal_backend::backend::ComputeBackend;
+
+    let _guard = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(super::timer_wake::coalesce_pump(), "TIMER_COALESCE_PUMP is enabled by default");
+
+    let mut t = Title::new(Recording::default(), Arc::new(super::memory::PoolTable::default()));
+    let fence = t.fence(2, 0).unwrap();
+    t.wait_queue(1, 2, 0, 1);
+    t.host.backend.signal(&fence, 1);
+    assert!(t.holds());
+
+    SUBMIT_IN_PROGRESS.store(true, Ordering::Release);
+    assert!(
+        !refresh_should_pump(&mut t),
+        "timer must not steal TITLE while submit releases it between HoldSync phases"
+    );
+    assert!(
+        !refresh_should_pump(&mut t),
+        "unlike SubmitHandoff yield-once, SUBMIT_IN_PROGRESS suppresses every tick"
+    );
+    SUBMIT_IN_PROGRESS.store(false, Ordering::Release);
+    assert!(
+        refresh_should_pump(&mut t),
+        "timer resumes once the submit clears SUBMIT_IN_PROGRESS"
+    );
 }
 
 #[cfg(test)]
