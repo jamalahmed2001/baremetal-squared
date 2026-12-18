@@ -483,8 +483,42 @@ impl Drop for CpuScope {
 
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
 /// their time and count together on exit, including early returns and errors.
+/// The CPU's virtual counter: a register read, where `Instant::now` (`mach_absolute_time`) took
+/// 10 ms a frame on the submit thread with the dozens of timers each command runs.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn ticks() -> u64 {
+    let t: u64;
+    // SAFETY: reading `cntvct_el0` is allowed at EL0 and has no side effects.
+    unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
+
+#[cfg(target_arch = "aarch64")]
+fn tick_nanos(t: u64) -> u64 {
+    static FREQ: OnceLock<u64> = OnceLock::new();
+    let f = *FREQ.get_or_init(|| {
+        let f: u64;
+        // SAFETY: as for `ticks`.
+        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack, preserves_flags)) };
+        f.max(1)
+    });
+    (u128::from(t) * 1_000_000_000 / u128::from(f)) as u64
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn ticks() -> u64 {
+    nanos(ORIGIN.get_or_init(Instant::now).elapsed())
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn tick_nanos(t: u64) -> u64 {
+    t
+}
+
 pub struct Timer {
-    started: Option<Instant>,
+    started: Option<u64>,
     metric: Metric,
     count: Option<Metric>,
     _cpu: Option<CpuScope>,
@@ -503,14 +537,15 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = start();
+        let started = enabled().then(ticks);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
         Self { started, metric, count, _cpu: cpu }
     }
 
     #[inline]
     pub fn started(&self) -> Option<Instant> {
-        self.started
+        // Callers take it right after making the timer: now is when it started, to the microsecond.
+        self.started.map(|_| Instant::now())
     }
 }
 
@@ -518,7 +553,7 @@ impl Drop for Timer {
     #[inline]
     fn drop(&mut self) {
         if let Some(started) = self.started {
-            TOTAL.add(self.metric, nanos(started.elapsed()));
+            TOTAL.add(self.metric, tick_nanos(ticks().wrapping_sub(started)));
             if let Some(count) = self.count {
                 TOTAL.add(count, 1);
             }
