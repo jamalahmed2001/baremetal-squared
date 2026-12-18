@@ -2060,7 +2060,11 @@ fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) 
     if image_only_narrow_enabled() && dispatch_is_image_only_narrow(d) {
         return image_only_root_views_safe(d);
     }
-    if access.all_writes || !access.ranges_complete || access.unbounded_buffers {
+    // Raw bindless / image SRVs without typed-buffer reads cannot invent #211 aliases via
+    // `unbounded_buffers` alone (still scan any explicit ranges below for typed-buffer views).
+    let unbounded_typed = access.unbounded_buffers
+        && (access.reads_typed_buffers || !image_only_narrow_enabled());
+    if access.all_writes || !access.ranges_complete || unbounded_typed {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -3972,6 +3976,10 @@ mod tests {
         let cross_waw = [mk(&p1, &r_write, 0, None), mk(&p2, &r_write, 0, None)];
         let (planned_cross, _) = plan_with_mode(&metal, &cross_waw, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve);
         assert_eq!(planned_cross.active[1].1, Required, "cross-pipeline UAV WAW keeps synthetic barrier");
+        assert!(
+            planned_cross.buffer_only_synthetic[1],
+            "buffer-only cross-pipe WAW must narrow to MTLBarrierScope::Buffers (not Full)"
+        );
 
         // RAW (write -> read) and WAR (read -> write) keep synthetic barrier.
         let raw = [mk(&p1, &r_write, 0, None), mk(&p2, &r_read, 0, None)];
@@ -7754,6 +7762,41 @@ mod tests {
             planned_buf.active[1].1,
             Required,
             "unbounded buffer bindless must keep the synthetic barrier"
+        );
+        assert!(
+            planned_buf.buffer_only_synthetic[1],
+            "RAW_BINDLESS without typed reads and with no owed tex write must narrow to Buffers"
+        );
+
+        // Unbounded + typed reads: keep barrier and fail closed to full Textures (#211).
+        let mk_typed = |pipe, ranges, roots, all_stages, unbounded_buffers| {
+            let mut d = mk(pipe, ranges, roots, all_stages, unbounded_buffers);
+            d.heap_access.reads_typed_buffers = true;
+            d
+        };
+        let bindless_typed = [
+            mk(&p1, &buf_pair_write, vec![(4, true)], 0, false),
+            mk_typed(
+                &p2,
+                &tex_ro_and_pair,
+                vec![(5, false), (0, false)],
+                0xff,
+                true,
+            ),
+        ];
+        let (planned_typed, _) = plan_with_mode(
+            &metal,
+            &bindless_typed,
+            true,
+            true,
+            DependencyMode::Elide,
+            |d| d.heap_access.unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_typed.active[1].1, Required);
+        assert!(
+            !planned_typed.buffer_only_synthetic[1],
+            "unbounded + typed reads must fail closed to full Buffers|Textures"
         );
     }
 

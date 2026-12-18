@@ -88,6 +88,25 @@ pub(super) fn wave_narrow_scope(
     }
 }
 
+/// Debt-aware scope: Textures-only when only tex debt is consumed; Buffers-only when only buf debt.
+/// Callers must set `owed_textures` for #211 buffer→typed aliases (not only shader tex writes).
+pub(super) fn scoped_barrier_scope(
+    owed_buffers: bool,
+    owed_textures: bool,
+    next_needs_buffers: bool,
+    next_needs_textures: bool,
+) -> MTLBarrierScope {
+    let need_buf = owed_buffers && next_needs_buffers;
+    let need_tex = owed_textures && next_needs_textures;
+    if need_buf && need_tex {
+        MTLBarrierScope::Buffers | MTLBarrierScope::Textures
+    } else if need_tex {
+        MTLBarrierScope::Textures
+    } else {
+        MTLBarrierScope::Buffers
+    }
+}
+
 /// Defer Textures flush across buffer-only waves (`owed_tex_write`); fail closed on tex/typed reads.
 pub(super) fn wave_narrow_scope_deferred(
     _before: BarrierBefore,
@@ -387,6 +406,22 @@ mod tests {
                 "wrote={wrote} reads={reads} buffer_only={buffer_only}"
             );
         }
+    }
+
+    #[test]
+    fn scoped_barrier_scope_buffers_textures_or_full_by_debt() {
+        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+        let buf = MTLBarrierScope::Buffers;
+        let tex = MTLBarrierScope::Textures;
+        // (owed_buf, owed_tex, next_buf, next_tex) → scope
+        assert_eq!(scoped_barrier_scope(true, false, true, false), buf);
+        assert_eq!(scoped_barrier_scope(true, false, true, true), buf);
+        assert_eq!(scoped_barrier_scope(false, true, false, true), tex);
+        assert_eq!(scoped_barrier_scope(true, true, true, true), full);
+        assert_eq!(scoped_barrier_scope(false, false, true, true), buf);
+        // #211: buffer write debt counted as owed_textures when next reads typed.
+        assert_eq!(scoped_barrier_scope(true, true, true, true), full);
+        assert_eq!(scoped_barrier_scope(false, true, true, true), tex);
     }
 
     #[test]
