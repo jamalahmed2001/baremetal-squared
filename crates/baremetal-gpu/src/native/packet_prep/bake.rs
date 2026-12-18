@@ -404,7 +404,8 @@ pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
     if !prepare_enabled() {
         return None;
     }
-    let snapshot = with_title(|title| title.held.is_empty().then(|| snapshot(title)))??;
+    // Held segments are scanned under TITLE after apply; do not skip list capture for them.
+    let snapshot = with_title(|title| snapshot(title))?;
     let started = std::time::Instant::now();
     match lists {
         Lists::Live(live) => {
@@ -484,8 +485,8 @@ fn apply_mode(
 ) -> bool {
     let Some(packet) = packet else { return false };
     let _lock = lock_timer();
-    if !title.held.is_empty()
-        || title.host.bake_buffer_epoch() != Some(packet.snapshot.resource_epoch)
+    // Held is not a reject; caller still scans held after a hit.
+    if title.host.bake_buffer_epoch() != Some(packet.snapshot.resource_epoch)
         || packet.snapshot.memory.generation() != packet.snapshot.memory_epoch
         || !list_shapes_match(lists, &packet.pieces)
     {
@@ -611,4 +612,50 @@ fn combine(
     normalize(&mut draws);
     normalize(&mut dispatches);
     Some((draws, dispatches, heaps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hold::Item;
+    use crate::native::list::NativeList;
+    use crate::native::list_local::KEEP_HELD_SCAN_RUNS;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn offlock_list_bake_applies_with_held_and_still_scans_held() {
+        let Some(()) = with_title(|title| {
+            title
+                .held
+                .push(1, Item::Segment(Rc::new(NativeList::default()), Vec::new()));
+            assert!(!title.held.is_empty());
+
+            let lists = Lists::Owned(&[]);
+            let packet = PreparedBake {
+                snapshot: snapshot(title),
+                pieces: vec![],
+                started: std::time::Instant::now(),
+            };
+            assert!(
+                apply_mode(title, &lists, Some(packet), RecordMode::On),
+                "held nonempty must not discard a validated list bake packet"
+            );
+
+            let packet = PreparedBake {
+                snapshot: snapshot(title),
+                pieces: vec![],
+                started: std::time::Instant::now(),
+            };
+            let before = KEEP_HELD_SCAN_RUNS.load(Ordering::Relaxed);
+            let _ = title.keep_submission_names(&lists, Some(packet), |_| Vec::new());
+            assert_eq!(
+                KEEP_HELD_SCAN_RUNS.load(Ordering::Relaxed).saturating_sub(before),
+                1,
+                "successful offlock list apply must still scan held under TITLE"
+            );
+        }) else {
+            return;
+        };
+    }
 }
