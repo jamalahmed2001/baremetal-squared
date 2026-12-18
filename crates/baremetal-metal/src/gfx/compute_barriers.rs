@@ -58,7 +58,9 @@ pub(super) fn resource_barriers_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() != Ok("0"))
 }
 
-/// `BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS=1` (default off): exact root MTLTexture + buffer resource barriers.
+/// `BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS=1` (default off): exact root MTLTexture (+ bound
+/// child view) + buffer `memoryBarrierWithResources`. Heap-placed / buffer-backed textures
+/// fail closed to `MTLBarrierScope::Textures`.
 pub(super) fn tex_resource_barriers_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() == Ok("1"))
