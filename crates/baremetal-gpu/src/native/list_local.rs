@@ -10,7 +10,7 @@
 //! - Every `TITLE` acquisition drains `RETIRED`, and `with_list` / `submit` materialize pending
 //!   list-local binds and commands under `TITLE` before `segments` snapshots the list.
 
-use baremetal_core::fast_hash::HashMap;
+use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -821,6 +821,9 @@ enum FastCmd {
 
 type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding>>>);
 
+/// `(is_dispatch, heap_slot, indirect, roots)` — record-time + scan-time set-union key for heap draws.
+type FastHeapCmdSig = (bool, u32, Option<u64>, Span);
+
 pub(crate) struct FastState<B: GraphicsBackend> {
     heaps: Vec<Arc<TitleOwned<NativeHeap<B>>>>,
     heaps_gen: u64,
@@ -855,6 +858,10 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     bake_draws: Vec<usize>,
     /// Heap-reading draw+dispatch indices into `cmds` (command order); scan walks only these when recording.
     bake_cmds: Vec<usize>,
+    /// First-seen [`FastHeapCmdSig`] indices into `cmds`, filled at record time (off `TITLE`) so
+    /// submit-time `sync_named_list_scan` walks unique root bindings instead of every duplicate draw.
+    bake_unique: Vec<usize>,
+    bake_unique_seen: HashSet<FastHeapCmdSig>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
     pub(super) taken: bool,
@@ -893,37 +900,57 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             cmds: Vec::new(),
             bake_draws: Vec::new(),
             bake_cmds: Vec::new(),
+            bake_unique: Vec::new(),
+            bake_unique_seen: HashSet::default(),
             taken: false,
         }
     }
 }
 
 impl FastState<Metal> {
+    fn note_bake_unique(&mut self, idx: usize, sig: FastHeapCmdSig) {
+        if self.bake_unique_seen.insert(sig) {
+            self.bake_unique.push(idx);
+        }
+    }
+
     fn push_cmd(&mut self, entry: (usize, usize, FastCmd)) {
         let (seg, pos, cmd) = entry;
         if super::textures::bake::record_sources() {
             let idx = self.cmds.len();
             match &cmd {
-                FastCmd::Draw { pipe, heaps: (Some(_), _), .. }
-                    if self
-                        .render_pipes
-                        .get(*pipe as usize)
-                        .and_then(|e| e.1.as_ref())
-                        .and_then(|b| b.inner.as_deref())
-                        .is_some_and(super::textures::bake::is_heap_draw) =>
+                FastCmd::Draw {
+                    pipe,
+                    roots,
+                    heaps: (Some(h_slot), _),
+                    indirect,
+                    ..
+                } if self
+                    .render_pipes
+                    .get(*pipe as usize)
+                    .and_then(|e| e.1.as_ref())
+                    .and_then(|b| b.inner.as_deref())
+                    .is_some_and(super::textures::bake::is_heap_draw) =>
                 {
                     self.bake_draws.push(idx);
                     self.bake_cmds.push(idx);
+                    self.note_bake_unique(idx, (false, *h_slot, *indirect, *roots));
                 }
-                FastCmd::Dispatch { pso, heaps: (Some(_), _), .. }
-                    if self
-                        .compute_pipes
-                        .get(*pso as usize)
-                        .and_then(|p| p.inner.as_deref())
-                        .and_then(|p| p.binding.as_ref())
-                        .is_some_and(super::textures::bake::is_heap_draw) =>
+                FastCmd::Dispatch {
+                    pso,
+                    roots,
+                    heaps: (Some(h_slot), _),
+                    indirect,
+                    ..
+                } if self
+                    .compute_pipes
+                    .get(*pso as usize)
+                    .and_then(|p| p.inner.as_deref())
+                    .and_then(|p| p.binding.as_ref())
+                    .is_some_and(super::textures::bake::is_heap_draw) =>
                 {
                     self.bake_cmds.push(idx);
+                    self.note_bake_unique(idx, (true, *h_slot, *indirect, *roots));
                 }
                 _ => {}
             }
@@ -1137,6 +1164,8 @@ impl<B: GraphicsBackend> FastState<B> {
         self.last_compute_roots = None;
         self.last_graphics_roots = None;
         self.last_vertex = None;
+        self.bake_unique.clear();
+        self.bake_unique_seen.clear();
     }
 }
 
@@ -1847,9 +1876,6 @@ pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
     t.finish_heap_draw_scan(scan);
 }
 
-/// `(is_dispatch, heap_slot, indirect, roots)` — set-union scan skips identical bindless roots.
-type FastHeapCmdSig = (bool, u32, Option<u64>, Span);
-
 #[inline]
 fn fast_heap_cmd_sig(
     t: &MetalTitle,
@@ -1976,15 +2002,21 @@ fn scan_fast_list_slice(
 ) {
     use super::textures::bake::RootRef;
     let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::with_capacity(16);
-    // 8-entry MRU (+ HashSet when slice ≥16) when not verifying; verify visits every cmd.
-    let dedup_sigs = fast_verify.is_none();
+    // Record-time `bake_unique` is already set-unioned; skip MRU/HashSet when walking it.
+    let pre_unique = recorded && !fast.bake_unique.is_empty() && fast_verify.is_none();
+    let dedup_sigs = fast_verify.is_none() && !pre_unique;
     let mut sig_mru: [Option<FastHeapCmdSig>; 8] = [None; 8];
     let mut sig_mru_cursor: u8 = 0;
     let slice_len = end.saturating_sub(start);
-    let mut seen_sigs: Option<baremetal_core::fast_hash::HashSet<FastHeapCmdSig>> =
-        (dedup_sigs && slice_len >= 16).then(|| baremetal_core::fast_hash::HashSet::default());
+    let mut seen_sigs: Option<HashSet<FastHeapCmdSig>> =
+        (dedup_sigs && slice_len >= 16).then(HashSet::default);
     if recorded {
-        for &index in fast.bake_cmds.get(start..end).unwrap_or(&[]) {
+        let indices = if pre_unique {
+            fast.bake_unique.get(start..end).unwrap_or(&[])
+        } else {
+            fast.bake_cmds.get(start..end).unwrap_or(&[])
+        };
+        for &index in indices {
             if dedup_sigs {
                 if let Some(sig) = fast_heap_cmd_sig(t, fast, index, true) {
                     if fast_heap_sig_mru_hit(&sig_mru, sig) {
@@ -2020,6 +2052,14 @@ fn scan_fast_list_slice(
     }
 }
 
+fn fast_recorded_scan_len(fast: &FastState<Metal>) -> usize {
+    if !fast.bake_unique.is_empty() {
+        fast.bake_unique.len()
+    } else {
+        fast.bake_cmds.len()
+    }
+}
+
 fn scan_one_fast_list(
     t: &MetalTitle,
     fast: &FastState<Metal>,
@@ -2028,7 +2068,7 @@ fn scan_one_fast_list(
 ) {
     let recorded = super::textures::bake::record_sources() && fast_verify.is_none();
     if recorded {
-        scan_fast_list_slice(t, fast, scan, 0, fast.bake_cmds.len(), true, None);
+        scan_fast_list_slice(t, fast, scan, 0, fast_recorded_scan_len(fast), true, None);
     } else {
         scan_fast_list_slice(t, fast, scan, 0, fast.cmds.len(), false, fast_verify);
     }
@@ -2122,7 +2162,7 @@ fn native_list_scan_cmd_count(list: &NativeList<Metal>) -> usize {
 fn metal_list_cmd_count(l: &MetalList) -> usize {
     // Prefer heap-draw indices when synced so tiny bindless submits skip worker wakeup.
     let fast_n = if super::textures::bake::record_sources() {
-        l.fast.bake_cmds.len()
+        fast_recorded_scan_len(&l.fast)
     } else {
         l.fast.cmds.len()
     };
@@ -2164,7 +2204,7 @@ fn push_metal_list_scan_chunks(l: &MetalList, chunk_size: usize, work_items: &mu
     }
     push_native_scan_chunks(&l.list, chunk_size, work_items);
     if super::textures::bake::record_sources() {
-        let n = l.fast.bake_cmds.len();
+        let n = fast_recorded_scan_len(&l.fast);
         if n == 0 {
             return;
         }
@@ -2553,6 +2593,8 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
     }
     l.fast.bake_draws.clear();
     l.fast.bake_cmds.clear();
+    l.fast.bake_unique.clear();
+    l.fast.bake_unique_seen.clear();
     #[derive(Default)]
     struct MaterializeScratch {
         targets_cache: Vec<Option<Option<Targets<Metal>>>>,
@@ -4959,9 +5001,28 @@ mod tests {
                 .collect();
             fast.bake_draws = (0..8).collect();
             fast.bake_cmds = (0..16).collect();
+            // Record-time unique set (what push_cmd would have built): one draw + one dispatch.
+            fast.bake_unique = vec![0, 8];
+            fast.bake_unique_seen.insert((false, 0, None, roots));
+            fast.bake_unique_seen.insert((true, 0, None, roots));
+
+            let mut via_unique = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan_fast_list_slice(t, &fast, &mut via_unique, 0, fast_recorded_scan_len(&fast), true, None);
 
             let mut deduped = HeapDrawScan::new_fast(t.host.memory(), true);
+            // Force bake_cmds path (clear unique) to compare against in-scan HashSet dedup.
+            fast.bake_unique.clear();
+            fast.bake_unique_seen.clear();
             scan_fast_list_slice(t, &fast, &mut deduped, 0, fast.bake_cmds.len(), true, None);
+            assert_eq!(
+                via_unique.found_sorted_by_work(),
+                deduped.found_sorted_by_work(),
+                "record-time bake_unique must match submit-time bake_cmds set-union"
+            );
+            // Restore unique for any later assertions that prefer the fast path.
+            fast.bake_unique = vec![0, 8];
+            fast.bake_unique_seen.insert((false, 0, None, roots));
+            fast.bake_unique_seen.insert((true, 0, None, roots));
 
             // `fast_verify: Some` disables consecutive skip so every duplicate is visited.
             let mut every = HeapDrawScan::new_fast(t.host.memory(), true);

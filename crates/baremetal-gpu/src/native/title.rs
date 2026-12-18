@@ -1079,11 +1079,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// copy of the value (read from memory) is raised to.
     pub fn completed(&mut self) -> Vec<(usize, u64)> {
         (self.handles.pause)();
-        let values: Vec<(usize, u64)> = self
-            .fences
-            .iter()
-            .map(|(k, f)| (*k, self.host.backend.completed(f)))
-            .collect();
+        if self.fences.is_empty() {
+            self.copy_back_counted();
+            return Vec::new();
+        }
+        let mut values = Vec::with_capacity(self.fences.len());
+        for (&k, f) in &self.fences {
+            values.push((k, self.host.backend.completed(f)));
+        }
         for &(key, done) in &values {
             if self.requested.get(&key).is_some_and(|&(want, _)| done >= want) {
                 self.requested.remove(&key);
@@ -1407,6 +1410,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn timer_needed(&self) -> bool {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
+    }
+
+    /// Held queues or unpaid fills — timer may need `pump()` under TITLE.
+    #[cfg(target_os = "macos")]
+    pub(super) fn timer_pump_needed(&self) -> bool {
+        !self.held.is_empty() || self.host.holds_fills()
+    }
+
+    /// Guest-visible fence waits or pending copy-back — fence sync must stay timely.
+    #[cfg(target_os = "macos")]
+    pub(super) fn timer_fence_wait_needed(&self) -> bool {
+        !self.requested.is_empty() || self.back.has_pending()
     }
 
     /// Work that can become ready without a Metal callback keeps the short retry.
@@ -2709,8 +2724,12 @@ mod timer_cpu_tests {
     fn timer_obligations_survive_holds_and_unsignalled_fences() {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         assert!(!t.timer_needed());
+        assert!(!t.timer_pump_needed());
+        assert!(!t.timer_fence_wait_needed());
         t.signal_queue(1, 2, 0, 3);
         assert!(t.timer_needed(), "submission is not completion");
+        assert!(!t.timer_pump_needed(), "unheld signal does not require pump");
+        assert!(t.timer_fence_wait_needed(), "signal records a requested fence value");
         assert!(!t.timer_poll_needed(), "a committed signal can wake on completion");
         t.completed();
         assert!(t.timer_needed());
@@ -2718,8 +2737,10 @@ mod timer_cpu_tests {
         t.host.backend.signal(&f, 3);
         assert_eq!(t.completed(), vec![(2, 3)]);
         assert!(!t.timer_needed());
+        assert!(!t.timer_fence_wait_needed());
         t.wait_queue(1, 2, 0, 4);
         assert!(t.timer_needed(), "a fence wait must keep the timer active");
+        assert!(t.timer_pump_needed(), "unsatisfied wait holds a queue");
         assert!(!t.timer_poll_needed(), "a made fence wait also wakes on completion");
         t.signal_cpu(2, 0, 4);
         t.completed();
@@ -2728,6 +2749,14 @@ mod timer_cpu_tests {
         assert!(t.timer_needed());
         t.forget_fence(3);
         assert!(!t.timer_needed());
+    }
+
+    #[test]
+    fn completed_with_no_fences_is_empty() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        assert!(t.completed().is_empty(), "empty fences short-circuit completed()");
+        assert!(!t.timer_fence_wait_needed());
+        assert!(!t.timer_pump_needed());
     }
 
     #[test]
