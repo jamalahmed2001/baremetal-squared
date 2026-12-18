@@ -410,6 +410,51 @@ fn probes_once_a_frame_take_one_round_per_frame() {
     assert!(!t.take_probe_round(6));
 }
 
+/// Synchronous `probe_frame_named_urgent`: a drawn blank and a drawn hot in `frame_names.keys`
+/// land in `initial` on the same submission (not deferred to async `ProbeJobs` apply).
+#[test]
+fn urgent_frame_named_blank_and_hot_land_in_initial_same_submission() {
+    let mut blank_mem = [0u8; 256];
+    blank_mem[0] = 0x5a;
+    let mut hot_mem = [0x42u8; 256];
+    let mut t = fixture(&hot_mem, 0);
+    t.hot_keys.clear();
+    t.blank_keys.clear();
+
+    let mut blank = tracked(&blank_mem, 10);
+    blank.blank = true;
+    blank.hot_until = 0;
+    blank.probe = None;
+    t.textures.insert(10, blank);
+    t.blank_keys.push(10);
+
+    let hot = tracked(&hot_mem, 11);
+    t.textures.insert(11, hot);
+    t.hot_keys.push(11);
+
+    t.budget.frame_names.keys.insert(10);
+    t.budget.frame_names.keys.insert(11);
+
+    // SAFETY: tracked holds a raw pointer into `hot_mem`; nothing else reads it until probe_jobs.
+    unsafe { std::ptr::write_bytes(hot_mem.as_mut_ptr(), 0x99, hot_mem.len()) };
+
+    let (initial, jobs) = t.probe_jobs();
+    let initial_keys: std::collections::HashSet<_> = initial.iter().map(|j| j.key).collect();
+    assert!(
+        initial_keys.contains(&10),
+        "blank must upload in initial before this submission"
+    );
+    assert!(
+        initial_keys.contains(&11),
+        "hot must upload in initial before this submission"
+    );
+    assert!(!t.textures[&10].blank, "written blank cleared synchronously");
+    assert!(
+        !jobs.rounds[1].iter().any(|j| j.key == 10),
+        "written blank must not be deferred to the async blank ProbeJobs round"
+    );
+}
+
 #[test]
 fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds() {
     let hot_mem = [0x42; 256];

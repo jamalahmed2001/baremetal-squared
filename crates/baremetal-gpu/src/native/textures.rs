@@ -4414,9 +4414,70 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.probe_jobs_for_frame(crate::frame::current())
     }
 
+    /// Sync probe of drawn blank/hot `frame_names` into `initial` (async apply is one submit late).
+    #[cfg(target_os = "macos")]
+    fn probe_frame_named_urgent(&mut self, dirty: &mut FastSet<usize>) {
+        if (self.blank_keys.is_empty() && self.hot_keys.is_empty()) || self.budget.frame_names.keys.is_empty() {
+            return;
+        }
+        const MAX_BLANK: usize = 12;
+        const MAX_BLANK_BYTES: usize = 12 << 20;
+        const MAX_HOT: usize = 12;
+        let (mut blanks, mut hots, mut blank_bytes, mut seen) = (Vec::new(), Vec::new(), 0usize, FastSet::default());
+        for &k in &self.budget.frame_names.keys {
+            if blanks.len() >= MAX_BLANK && hots.len() >= MAX_HOT { break; }
+            let mut owner = self.owner_of(k);
+            owner = self.sharing_object(owner).unwrap_or(owner);
+            if !seen.insert(owner) || dirty.contains(&owner) || self.unloaded.contains(&owner) { continue; }
+            let Some(t) = self.textures.get(&owner) else { continue };
+            if t.kept_from_memory() || t.gpu_written || t.info.render_target()
+                || t.info.desc().is_some_and(|d| d.format.is_depth())
+            {
+                continue;
+            }
+            if t.blank {
+                if blanks.len() < MAX_BLANK && blank_bytes + t.info.size <= MAX_BLANK_BYTES {
+                    blank_bytes += t.info.size;
+                    blanks.push(owner);
+                }
+            } else if t.hot_until != 0 && t.probe.is_some() && hots.len() < MAX_HOT {
+                hots.push(owner);
+            }
+        }
+        let pools = self.host.memory();
+        let blank_until = std::time::Instant::now() + std::time::Duration::from_micros(450);
+        let mut blank_written = Vec::new();
+        for (i, owner) in blanks.into_iter().enumerate() {
+            if i > 0 && std::time::Instant::now() >= blank_until { break; }
+            let Some((at, size, partial)) = self.textures.get(&owner).and_then(|t| {
+                (!t.gpu_written && !t.info.render_target()).then_some((t.info.memory as usize, t.info.size, t.partial))
+            }) else {
+                continue;
+            };
+            if probe_nonzero_whole(Some(&pools), at, size, partial, &mut self.probe_buf) {
+                self.textures.get_mut(&owner).unwrap().blank = false;
+                blank_written.push(owner);
+                dirty.insert(owner);
+            }
+        }
+        let hot_until = std::time::Instant::now() + std::time::Duration::from_micros(200);
+        for (i, owner) in hots.into_iter().enumerate() {
+            if i > 0 && std::time::Instant::now() >= hot_until { break; }
+            let Some(t) = self.textures.get(&owner) else { continue };
+            if t.gpu_written || t.info.render_target() { continue; }
+            let Some(before) = t.probe else { continue };
+            let sample = probe_hash(
+                Some(&pools), t.info.memory as usize, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf,
+            );
+            if sample != before { dirty.insert(owner); }
+        }
+        remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn probe_jobs_for_frame(&mut self, frame: u64) -> (Vec<Job>, ProbeJobs) {
-        let dirty = self.begin_sync();
+        let mut dirty = self.begin_sync();
+        self.probe_frame_named_urgent(&mut dirty);
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
         #[cfg(target_os = "macos")]
@@ -4494,7 +4555,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         static BLANK_EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *BLANK_EVERY
             .get_or_init(|| std::env::var("BAREMETAL_PROBE_BLANK_EVERY_SUBMIT").as_deref() != Ok("0"));
-        let dirty = self.begin_sync();
+        let mut dirty = self.begin_sync();
+        self.probe_frame_named_urgent(&mut dirty);
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
         if !on || self.blank_keys.is_empty() {
