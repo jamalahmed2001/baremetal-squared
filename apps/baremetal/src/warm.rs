@@ -575,9 +575,16 @@ fn pso_manifest_hashes() -> Vec<String> {
     }
 }
 
-/// A warm offline archive is one file of at least 256 MiB (`BIG_ARCHIVE_BYTES` in `archive.rs`).
+/// One shard ≥32 MiB, or ≥256 MiB across `pipelines-*.metalarchive` files, counts as warm.
+fn archive_sizes_are_warm(sizes: &[u64]) -> bool {
+    const SUBSTANTIAL_BYTES: u64 = 32 * 1024 * 1024;
+    const TOTAL_WARM_BYTES: u64 = 256 * 1024 * 1024;
+    let total: u64 = sizes.iter().copied().fold(0, u64::saturating_add);
+    sizes.iter().any(|&n| n >= SUBSTANTIAL_BYTES) || total >= TOTAL_WARM_BYTES
+}
+
+/// Offline prewarm writes ~30–180 MiB parts (below the 256 MiB "big" cap in `archive.rs`).
 fn pipeline_archive_is_warm() -> bool {
-    const WARM_BYTES: u64 = 256 * 1024 * 1024;
     let Some(dir) = baremetal_core::Config::load()
         .ok()
         .and_then(|c| c.cache_subdir("native-shaders").ok())
@@ -588,13 +595,16 @@ fn pipeline_archive_is_warm() -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    entries.flatten().any(|e| {
-        let name = e.file_name();
-        let n = name.to_string_lossy();
-        n.starts_with("pipelines-")
-            && n.ends_with(".metalarchive")
-            && e.metadata().map(|m| m.len() >= WARM_BYTES).unwrap_or(false)
-    })
+    let sizes: Vec<u64> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            (n.starts_with("pipelines-") && n.ends_with(".metalarchive"))
+                .then(|| e.metadata().map(|m| m.len()).unwrap_or(0))
+        })
+        .collect();
+    archive_sizes_are_warm(&sizes)
 }
 
 /// Before a run starts the title (`BAREMETAL_PREWARM_FIRST=0` turns it off): the containers the
@@ -789,72 +799,64 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
         })
         .collect();
 
-    let archived = AtomicUsize::new(0);
-    let next = AtomicUsize::new(0);
-    let workers = jobs.unwrap_or_else(cores).clamp(1, entries.len().max(1));
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                let Ok(mut offline) = baremetal_gpu::native::offline::Offline::new() else {
-                    return;
+    // One Offline → one MTLBinaryArchive run. `--jobs N` used to open N Offlines (each a separate
+    // archive run × timed flushes → 24+ shards), which filled the 64-file cap and evicted 66–178 MiB
+    // warm archives on the next game open (v412). Translation above still uses `threads`.
+    let mut offline = baremetal_gpu::native::offline::Offline::new()
+        .map_err(|e| anyhow::anyhow!("offline Metal host for manifest prewarm: {e}"))?;
+    let mut archived = 0usize;
+    for entry in &entries {
+        let ok = match entry.kind {
+            ManifestKind::Compute => {
+                let Some(path) = containers.get(&entry.hashes[0]) else {
+                    continue;
                 };
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(entry) = entries.get(i) else {
-                        break;
-                    };
-                    let ok = match entry.kind {
-                        ManifestKind::Compute => {
-                            let Some(path) = containers.get(&entry.hashes[0]) else {
-                                continue;
-                            };
-                            let Some(bytes) = shaders::read_kept(path) else {
-                                continue;
-                            };
-                            offline
-                                .compute(&bytes, &format!("compute {}", entry.hashes[0]))
-                                .is_ok()
-                        }
-                        ManifestKind::Render | ManifestKind::Mesh => {
-                            let Some(primary) = containers.get(&entry.hashes[0]).and_then(|p| shaders::read_kept(p))
-                            else {
-                                continue;
-                            };
-                            let pixel = entry
-                                .hashes
-                                .get(1)
-                                .and_then(|h| containers.get(h))
-                                .and_then(|p| shaders::read_kept(p));
-                            let kind = match entry.kind {
-                                ManifestKind::Render => "render",
-                                ManifestKind::Mesh => "mesh",
-                                ManifestKind::Compute => "compute",
-                            };
-                            let mut name = format!("{kind} {}", entry.hashes.join(" "));
-                            if let Some(color) = &entry.color {
-                                name.push_str(&format!(" color={color:?}"));
-                            }
-                            if let Some(depth) = &entry.depth {
-                                name.push_str(&format!(" depth={depth:?}"));
-                            }
-                            offline
-                                .graphics(&primary, pixel.as_deref(), false, &name)
-                                .is_ok()
-                        }
-                    };
-                    if ok {
-                        archived.fetch_add(1, Ordering::Relaxed);
-                    }
+                let Some(bytes) = shaders::read_kept(path) else {
+                    continue;
+                };
+                offline
+                    .compute(&bytes, &format!("compute {}", entry.hashes[0]))
+                    .is_ok()
+            }
+            ManifestKind::Render | ManifestKind::Mesh => {
+                let Some(primary) = containers
+                    .get(&entry.hashes[0])
+                    .and_then(|p| shaders::read_kept(p))
+                else {
+                    continue;
+                };
+                let pixel = entry
+                    .hashes
+                    .get(1)
+                    .and_then(|h| containers.get(h))
+                    .and_then(|p| shaders::read_kept(p));
+                let kind = match entry.kind {
+                    ManifestKind::Render => "render",
+                    ManifestKind::Mesh => "mesh",
+                    ManifestKind::Compute => "compute",
+                };
+                let mut name = format!("{kind} {}", entry.hashes.join(" "));
+                if let Some(color) = &entry.color {
+                    name.push_str(&format!(" color={color:?}"));
                 }
-            });
+                if let Some(depth) = &entry.depth {
+                    name.push_str(&format!(" depth={depth:?}"));
+                }
+                offline
+                    .graphics(&primary, pixel.as_deref(), false, &name)
+                    .is_ok()
+            }
+        };
+        if ok {
+            archived += 1;
         }
-    });
+    }
+    drop(offline);
 
     let left = baremetal_gpu::save_pipeline_archives(Duration::from_secs(120));
     if left > 0 {
         eprintln!("metal: {left} pipelines still queued after manifest prewarm flush");
     }
-    let archived = archived.load(Ordering::Relaxed);
     println!(
         "manifest entries={}, shaders_translated={}, metal_psos_archived={}, elapsed={:.1}s",
         entries.len(),
@@ -1033,6 +1035,38 @@ mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
         // Unset / empty / "0" / missing file all return an empty list (never fatal).
         assert!(parse_pso_manifest("").is_empty());
         assert!(parse_pso_manifest_entries("not-a-kind deadbeefdeadbeef").is_empty());
+    }
+
+    #[test]
+    fn archive_warm_detects_substantial_shards_not_only_256_mib() {
+        const MIB: u64 = 1024 * 1024;
+        assert!(!archive_sizes_are_warm(&[]));
+        assert!(!archive_sizes_are_warm(&[4 * MIB; 10]), "tiny fragments alone are cold");
+        assert!(archive_sizes_are_warm(&[32 * MIB]), "one 32 MiB prewarm shard is warm");
+        assert!(archive_sizes_are_warm(&[100 * MIB, MIB, MIB]));
+        assert!(
+            archive_sizes_are_warm(&[8 * MIB; 32]),
+            "256 MiB total across smaller shards is warm"
+        );
+        assert!(!archive_sizes_are_warm(&[8 * MIB; 31]));
+    }
+
+    #[test]
+    fn manifest_entries_cover_compute_render_and_mesh_descriptors() {
+        let text = "\
+compute aaaaaaaaaaaaaaaa
+render bbbbbbbbbbbbbbbb cccccccccccccccc color=[Rgba8Unorm] depth=None
+mesh dddddddddddddddd eeeeeeeeeeeeeeee color=[] depth=Some(D32Float)
+mesh dddddddddddddddd eeeeeeeeeeeeeeee color=[Rgba8Unorm] depth=None
+";
+        let entries = parse_pso_manifest_entries(text);
+        assert_eq!(entries.len(), 4, "each RT descriptor stays a distinct prewarm job");
+        assert!(entries.iter().any(|e| e.kind == ManifestKind::Compute));
+        assert!(entries.iter().any(|e| e.kind == ManifestKind::Render));
+        assert_eq!(
+            entries.iter().filter(|e| e.kind == ManifestKind::Mesh).count(),
+            2
+        );
     }
 
     /// A container a run kept is, after the warm-up, where the run looks for

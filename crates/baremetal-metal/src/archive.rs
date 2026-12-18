@@ -95,6 +95,15 @@ const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// budget newest first and pushed the warm out (review of #237).
 const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Below this, a small run is a fragment (empty / tiny prewarm flush). Count-cap eviction drops
+/// fragments before any larger small run, so 30–180 MiB warm shards are never deleted to keep
+/// 0–1 MiB files (v412 deleted a 169 MiB archive under the 64-file cap).
+const FRAGMENT_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// After serialize, skip renaming into place when the file is empty or only a tiny header: those
+/// still consume a slot under [`MAX_ARCHIVE_FILES`] and push real warm shards out.
+const MIN_WRITE_ARCHIVE_BYTES: u64 = 4 * 1024;
+
 /// Why [`keep_runs`] drops a run's files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dropped {
@@ -111,9 +120,10 @@ struct Run {
 }
 
 /// Which of `runs` (newest first) the caps keep, each whole: big runs take the byte budget first,
-/// newest first; then small runs, newest first, while bytes are left, until one more would make
-/// the small runs' files more than `max_files` (the newest is kept whatever its number). Returns,
-/// in the input order, `None` for a run kept or why it is dropped. shortcut: the plan comes before
+/// newest first; then substantial small runs (at least [`FRAGMENT_ARCHIVE_BYTES`]), newest first,
+/// then fragments into whatever file/byte room remains. Fragments never force a substantial small
+/// run out under the count cap (the newest substantial is kept whatever its number). Returns, in
+/// the input order, `None` for a run kept or why it is dropped. shortcut: the plan comes before
 /// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
 /// and may have pushed out one that would have fitted; it is deleted, so the next run plans
 /// without it.
@@ -132,17 +142,26 @@ fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropp
             *out = Some(Dropped::Bytes);
         }
     }
-    let (mut small, mut full) = (0usize, false);
-    for (run, out) in runs.iter().zip(&mut out).filter(|(run, _)| !run.big) {
-        full |= small > 0 && small + run.files > max_files;
-        if full {
-            *out = Some(Dropped::Count);
-        } else if fits(run.bytes) {
-            small += run.files;
-        } else {
-            *out = Some(Dropped::Bytes);
+    let mut assign_small = |substantial: bool, small_files: &mut usize, full: &mut bool| {
+        for (run, slot) in runs.iter().zip(&mut out).filter(|(run, _)| !run.big) {
+            let is_fragment = run.bytes < FRAGMENT_ARCHIVE_BYTES;
+            if is_fragment == substantial {
+                continue;
+            }
+            *full |= *small_files > 0 && *small_files + run.files > max_files;
+            if *full {
+                *slot = Some(Dropped::Count);
+            } else if fits(run.bytes) {
+                *small_files += run.files;
+            } else {
+                *slot = Some(Dropped::Bytes);
+            }
         }
-    }
+    };
+    let (mut small_files, mut full) = (0usize, false);
+    // Substantial small runs first so a flood of tiny prewarm shards cannot take the 64 slots.
+    assign_small(true, &mut small_files, &mut full);
+    assign_small(false, &mut small_files, &mut full);
     out
 }
 
@@ -778,7 +797,16 @@ impl Archive {
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let scratch = Scratch::lock();
         let written = match archive.serializeToURL_error(&url(&tmp)) {
-            Ok(()) => std::fs::rename(&tmp, &path).map_err(|e| e.to_string()),
+            Ok(()) => {
+                let len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                // Empty / header-only files still burn a slot under the 64-file cap (v412).
+                if len < MIN_WRITE_ARCHIVE_BYTES {
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(())
+                } else {
+                    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+                }
+            }
             Err(e) => Err(e.localizedDescription().to_string()),
         };
         drop(scratch);
@@ -795,6 +823,8 @@ impl Archive {
 
 impl Drop for Archive {
     fn drop(&mut self) {
+        // Exit / `Offline` teardown only: the live run queues on `pipeline-archive` and never
+        // calls `flush_now` from the submit thread (lookups use `try_read` + `settled`).
         let _ = self.flush_now();
     }
 }
@@ -1289,6 +1319,32 @@ mod tests {
     fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
         let runs: Vec<Run> = files.iter().map(|&bytes| Run { files: 1, bytes, big: bytes >= BIG_ARCHIVE_BYTES }).collect();
         keep_runs(&runs, max_bytes, max_files)
+    }
+
+    /// Count cap: 64 newest 1 MiB fragments must not evict an older 100 MiB warm shard (v412 deleted
+    /// a 169 MiB archive for tiny prewarm flushes under "64 at most").
+    #[test]
+    fn substantial_small_archives_outlive_newer_fragments_under_count_cap() {
+        const MIB: u64 = 1 << 20;
+        // Newest first: 64 tiny fragments, then one 100 MiB warm shard (still "small" vs 256 MiB big).
+        let mut files = vec![MIB; 64];
+        files.push(100 * MIB);
+        let kept = keep_archives(&files, 2048 * MIB, 64);
+        assert_eq!(kept[64], None, "100 MiB warm shard stays");
+        assert_eq!(
+            kept[..64].iter().filter(|k| k.is_none()).count(),
+            63,
+            "fragments fill remaining slots; one fragment goes"
+        );
+        assert_eq!(kept.iter().filter(|k| *k == &Some(Dropped::Count)).count(), 1);
+        // All substantial: newest-first count cap unchanged.
+        let kept = keep_archives(&[10 * MIB; 70], 2048 * MIB, 64);
+        assert!(kept[..64].iter().all(Option::is_none));
+        assert!(kept[64..].iter().all(|k| *k == Some(Dropped::Count)));
+        // Fragments alone still newest-first.
+        let kept = keep_archives(&[MIB; 70], 2048 * MIB, 64);
+        assert!(kept[..64].iter().all(Option::is_none));
+        assert!(kept[64..].iter().all(|k| *k == Some(Dropped::Count)));
     }
 
     /// A big warm written first, then 64 small run files after it: the warm stays while the total
