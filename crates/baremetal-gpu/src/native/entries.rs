@@ -293,22 +293,70 @@ impl<T> Entries<T> {
         if let Some(d) = &self.dense {
             let end = range.end.min(self.slots);
             if skip_empty {
+                let use_bits = !self.slot_bits.is_empty() && !self.page_live.is_empty();
                 let mut first = range.start;
                 while first < end {
                     let offset = first % PAGE;
                     let next = end.min(first.saturating_add(PAGE - offset));
-                    if self.page_live[first / PAGE] != 0
-                        && let Some((_, page)) = d.page_of(first)
+                    let page_idx = first / PAGE;
+                    if self.page_live.get(page_idx).copied().unwrap_or(0) != 0
+                        && let Some((page_first, page)) = d.page_of(first)
                     {
-                        for (i, slot) in page[offset..offset + (next - first)].iter().enumerate() {
-                            if let Some(v) = slot { f(first + i, v); }
+                        if use_bits {
+                            let w_start = first >> 6;
+                            let w_end = next.div_ceil(64).min(self.slot_bits.len());
+                            for wi in w_start..w_end {
+                                let mut smask = self.slot_bits[wi];
+                                if wi == w_start {
+                                    smask &= !((1u64 << (first & 63)) - 1);
+                                }
+                                if wi + 1 == w_end && (next & 63) != 0 {
+                                    smask &= (1u64 << (next & 63)) - 1;
+                                }
+                                while smask != 0 {
+                                    let sbit = smask.trailing_zeros() as usize;
+                                    smask &= smask - 1;
+                                    let idx = (wi << 6) + sbit;
+                                    if let Some(v) = page.get(idx - page_first).and_then(Option::as_ref) {
+                                        f(idx, v);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (i, slot) in page[offset..offset + (next - first)].iter().enumerate() {
+                                if let Some(v) = slot {
+                                    f(first + i, v);
+                                }
+                            }
                         }
                     }
                     first = next;
                 }
+            } else if !self.slot_bits.is_empty() {
+                let w_start = range.start >> 6;
+                let w_end = end.div_ceil(64).min(self.slot_bits.len());
+                for wi in w_start..w_end {
+                    let mut smask = self.slot_bits[wi];
+                    if wi == w_start {
+                        smask &= !((1u64 << (range.start & 63)) - 1);
+                    }
+                    if wi + 1 == w_end && (end & 63) != 0 {
+                        smask &= (1u64 << (end & 63)) - 1;
+                    }
+                    while smask != 0 {
+                        let sbit = smask.trailing_zeros() as usize;
+                        smask &= smask - 1;
+                        let idx = (wi << 6) + sbit;
+                        if let Some(v) = d.get(idx) {
+                            f(idx, v);
+                        }
+                    }
+                }
             } else {
                 (range.start..end).for_each(|i| {
-                    if let Some(v) = d.get(i) { f(i, v); }
+                    if let Some(v) = d.get(i) {
+                        f(i, v);
+                    }
                 });
             }
         }
@@ -567,6 +615,31 @@ mod tests {
     }
 
     #[test]
+    fn walk_slot_bits_matches_page_scan_across_partial_ranges() {
+        const N: usize = PAGE * 3 + 17;
+        let mut dense = Entries::with_mode(N, true, PrepMode::On);
+        let mut sparse = Entries::new(N, false);
+        for i in [0usize, 1, PAGE - 1, PAGE, PAGE + 3, 2 * PAGE + 5, N - 1, N + 2] {
+            dense.insert(i, i as u64);
+            sparse.insert(i, i as u64);
+        }
+        for range in [
+            0..N,
+            0..1,
+            PAGE - 2..PAGE + 2,
+            PAGE..2 * PAGE,
+            2 * PAGE + 1..N + 5,
+            3..3,
+        ] {
+            let (mut bit_on, mut bit_off, mut reference) = (Vec::new(), Vec::new(), Vec::new());
+            dense.walk(range.clone(), true, |i, v| bit_on.push((i, *v)));
+            dense.walk(range.clone(), false, |i, v| bit_off.push((i, *v)));
+            sparse.for_each_in(range, |i, v| reference.push((i, *v)));
+            assert_eq!(bit_on, reference, "skip_empty slot_bits walk");
+            assert_eq!(bit_off, reference, "occupied slot_bits walk");
+        }
+    }
+
     fn page_bits_for_each_matches_iter_across_sparse_mutations() {
         const N: usize = PAGE * 130;
         let mut e = Entries::with_mode(N, true, PrepMode::On);
