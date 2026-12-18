@@ -127,6 +127,20 @@ enum Command {
         /// are stand-ins (see `baremetal_gpu::native::offline`).
         #[arg(long, conflicts_with_all = ["validate", "pipelines", "cache", "mesh_pairs"])]
         sets: Option<PathBuf>,
+        /// With `--cache` on macOS: also replay a `BAREMETAL_PSO_MANIFEST` file into the Metal
+        /// pipeline archive after translating kept containers.
+        #[arg(long, requires = "cache")]
+        manifest: Option<PathBuf>,
+    },
+    /// Offline PSO archive prewarm from a runtime `BAREMETAL_PSO_MANIFEST` file.
+    #[cfg(target_os = "macos")]
+    Prewarm {
+        /// Manifest of `compute` / `render` / `mesh` lines recorded at runtime.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Worker threads (default: available parallelism).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -382,6 +396,7 @@ fn main() -> Result<()> {
             jobs,
             pipelines,
             cache: true,
+            manifest,
             ..
         } => {
             // The native host's warm-up goes from the containers earlier runs
@@ -393,14 +408,20 @@ fn main() -> Result<()> {
                     paths.is_empty(),
                     "on a Mac the warm-up translates the containers earlier runs kept, not files: give no paths"
                 );
+                if let Some(manifest) = manifest {
+                    return warm::manifest(&manifest, jobs);
+                }
                 warm::native(jobs)
             }
             #[cfg(not(target_os = "macos"))]
             {
+                let _ = manifest;
                 anyhow::ensure!(!pipelines, "pipeline warm-up needs a Windows host");
                 translate_native::run(paths, false, jobs, true)
             }
         }
+        #[cfg(target_os = "macos")]
+        Command::Prewarm { manifest, jobs } => warm::manifest(&manifest, jobs),
         Command::Translate {
             paths,
             validate,
@@ -410,6 +431,7 @@ fn main() -> Result<()> {
             cache: false,
             mesh_pairs,
             sets,
+            manifest: _,
         } => {
             {
                 if let Some(pairs) = mesh_pairs {
