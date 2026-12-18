@@ -325,6 +325,8 @@ impl Archive {
     }
 
     fn open_in_most(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize, most: usize) -> Option<Arc<Archive>> {
+        // #trap-archive-usage-lmdb: Metal's archiveUsage.db LMDB map is fixed 1 MiB and never trims.
+        scrub_archive_usage(dir);
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
@@ -473,6 +475,7 @@ impl Archive {
     }
 
     /// The pipeline of `d`: from the archive, else compiled and added.
+    /// Fragment-less render PSOs still compile; archive add is skipped (MacBox #44).
     pub(crate) fn render(
         self: &Arc<Self>,
         dev: &Dev,
@@ -490,15 +493,23 @@ impl Archive {
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
+        let archive_ok = d.fragmentFunction().is_some();
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLRenderPipelineDescriptor| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
-        let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), add);
+        let kept = if archive_ok {
+            self.keep_late("render", objc2_foundation::NSCopying::copy(d), add)
+        } else {
+            Box::new(|| {})
+        };
         let p = compile_render(dev, d, crash_key, Some(kept))?;
-        self.queue("render pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+        if archive_ok {
+            self.queue("render pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+        }
         Ok(p)
     }
 
     /// As [`Self::render`], for a mesh pipeline. Without this each run compiled every mesh pipeline
     /// again on the frame that first draws with it: seconds each at the first frame of the world.
+    /// Fragment-less mesh PSOs still compile; archive add is skipped (MacBox #44).
     pub(crate) fn mesh(self: &Arc<Self>, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         let started = Instant::now();
         if let Some(p) = self.archived_mesh(dev, d) {
@@ -506,10 +517,17 @@ impl Archive {
             return Ok(p);
         }
         d.setBinaryArchives(None);
+        let archive_ok = d.fragmentFunction().is_some();
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLMeshRenderPipelineDescriptor| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
-        let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add);
+        let kept = if archive_ok {
+            self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add)
+        } else {
+            Box::new(|| {})
+        };
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
-        self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+        if archive_ok {
+            self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+        }
         Ok(p)
     }
 
@@ -566,7 +584,12 @@ impl Archive {
 
     /// Adds every queued pipeline and writes every one not yet written.
     fn save(&self) {
-        self.save_within(Duration::MAX);
+        let _ = self.flush_now();
+    }
+
+    /// Commits every queued PSO to disk now (temp `serializeToURL:` + atomic rename).
+    pub fn flush_now(&self) -> usize {
+        self.save_within(Duration::MAX)
     }
 
     /// Adds the queued pipelines for at most about `budget`, and writes every one added and not
@@ -737,8 +760,7 @@ impl Archive {
         }
     }
 
-    /// Writes `archive` to the run's next file (to a temporary name, then renamed), or says which
-    /// file and why not.
+    /// Writes `archive` to a `*.<pid>.tmp` then renames into place ([`Scratch`] serialises writers).
     fn write_file(&self, archive: &ProtocolObject<dyn MTLBinaryArchive>, pipelines: usize) -> Result<(), (std::path::PathBuf, String)> {
         let started = Instant::now();
         let number = self.writes.fetch_add(1, Ordering::Relaxed);
@@ -773,8 +795,28 @@ impl Archive {
 
 impl Drop for Archive {
     fn drop(&mut self) {
-        self.save();
+        let _ = self.flush_now();
     }
+}
+
+/// Delete `archiveUsage.db` (+ `-lock`) when larger than 768 KiB (#trap-archive-usage-lmdb).
+const ARCHIVE_USAGE_SCRUB_BYTES: u64 = 768 * 1024;
+
+fn scrub_archive_usage(dir: &std::path::Path) {
+    let db = dir.join("archiveUsage.db");
+    let Ok(meta) = std::fs::metadata(&db) else {
+        return;
+    };
+    if meta.len() <= ARCHIVE_USAGE_SCRUB_BYTES {
+        return;
+    }
+    let kib = meta.len() >> 10;
+    let _ = std::fs::remove_file(&db);
+    let lock = dir.join("archiveUsage.db-lock");
+    if lock.exists() {
+        let _ = std::fs::remove_file(&lock);
+    }
+    eprintln!("metal: removed archiveUsage.db ({kib} KiB > 768 KiB) before opening pipeline archives");
 }
 
 /// How long a render pipeline may compile before it is refused for this run. Metal's compiler
@@ -1155,6 +1197,92 @@ mod tests {
 
     fn test_device() -> Option<Dev> {
         crate::msc::test_resource(MTLCreateSystemDefaultDevice().ok_or("no Metal device"))
+    }
+
+    #[test]
+    fn scrub_archive_usage_keeps_small_db_and_removes_over_768_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archiveUsage.db");
+        let lock = dir.path().join("archiveUsage.db-lock");
+
+        std::fs::write(&db, vec![0u8; 768 * 1024]).unwrap();
+        scrub_archive_usage(dir.path());
+        assert!(db.exists(), "exactly 768 KiB stays");
+
+        std::fs::write(&db, vec![0u8; 100]).unwrap();
+        scrub_archive_usage(dir.path());
+        assert!(db.exists(), "small db stays");
+
+        std::fs::write(&db, vec![0u8; 768 * 1024 + 1]).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        scrub_archive_usage(dir.path());
+        assert!(!db.exists(), "over-threshold db removed");
+        assert!(!lock.exists(), "lock removed with over-threshold db");
+
+        scrub_archive_usage(dir.path());
+        assert!(!db.exists(), "missing db is a no-op");
+    }
+
+    #[test]
+    fn fragment_less_render_and_mesh_pipelines_skip_archive_queue() {
+        let Some(dev) = test_device() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+
+        let vs = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v_main(uint vid [[vertex_id]]) {
+                return float4(0.0, 0.0, 0.0, 1.0);
+            }
+        "#;
+        let library = dev
+            .newLibraryWithSource_options_error(&NSString::from_str(vs), None)
+            .expect("vertex-only library");
+        let d = MTLRenderPipelineDescriptor::new();
+        // SAFETY: vertex-only depth prepass; rasterization off so Metal accepts a nil fragment.
+        unsafe {
+            d.setVertexFunction(library.newFunctionWithName(&NSString::from_str("v_main")).as_deref());
+            d.setRasterizationEnabled(false);
+        }
+        assert!(d.fragmentFunction().is_none());
+        let before = a.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+        a.render(&dev, &d, "fragment-less-render").expect("compile without fragment");
+        assert_eq!(
+            a.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            before,
+            "MacBox #44: fragment-less render must not queue for MTLBinaryArchive"
+        );
+
+        let mesh_src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Corner { float4 position [[position]]; };
+            using Triangle = metal::mesh<Corner, void, 3, 1, metal::topology::triangle>;
+            [[mesh]] void test_mesh(Triangle out) {
+                out.set_primitive_count(0);
+            }
+        "#;
+        let mesh_lib = dev
+            .newLibraryWithSource_options_error(&NSString::from_str(mesh_src), None)
+            .expect("mesh-only library");
+        let md = MTLMeshRenderPipelineDescriptor::new();
+        // SAFETY: mesh with nil fragment (depth-only / no colour).
+        unsafe {
+            md.setMeshFunction(mesh_lib.newFunctionWithName(&NSString::from_str("test_mesh")).as_deref());
+            md.setRasterizationEnabled(false);
+        }
+        assert!(md.fragmentFunction().is_none());
+        let before = a.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+        a.mesh(&dev, &md, "fragment-less-mesh").expect("compile mesh without fragment");
+        assert_eq!(
+            a.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            before,
+            "MacBox #44: fragment-less mesh must not queue for MTLBinaryArchive"
+        );
+        assert_eq!(a.flush_now(), 0, "nothing queued to flush");
     }
 
     /// [`keep_runs`] for runs of one file each, with these lengths.
