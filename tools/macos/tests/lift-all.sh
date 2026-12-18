@@ -31,6 +31,7 @@ FIXTURE
 cat > "$tmp/target/release/baremetal-recomp" <<'FIXTURE'
 #!/bin/bash
 set -eu
+printf '%s\n' "$*" >> "$fixture/recomp.log"
 header="$3/rt.h"
 cmp -s "$fixture/header" "$header" || cp "$fixture/header" "$header"
 for file in tu_00000.c table.c rt_unit.c; do
@@ -108,5 +109,22 @@ fi
 if BAREMETAL_LIFT_FPCR_AH=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_FPCR_AH was accepted" >&2; exit 1; fi
 BAREMETAL_LIFT_FPCR_AH=off run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
+# L2: BAREMETAL_LIFT_HOST_LIB passes --host-lib to baremetal-recomp and separates cache keys.
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_LIB=1 run_lift
+grep -F -- "--host-lib on" "$tmp/recomp.log" >/dev/null
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+hl_on_compiler=$(cat "$lift/.compiler")
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_LIB=1 run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -f "$tmp/clang.log" ]]
+cmp -s <(printf '%s\n' "$hl_on_compiler") "$lift/.compiler"
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_LIFT_HOST_LIB=check run_lift
+grep -F -- "--host-lib check" "$tmp/recomp.log" >/dev/null
+refute cmp -s <(printf '%s\n' "$hl_on_compiler") "$lift/.compiler"
+refute env BAREMETAL_LIFT_HOST_LIB=bogus "$repo/tools/macos/lift-all.sh" "$dump" "$lift" 1 >/dev/null 2>&1
 
 echo 'lift-all fixture passed'

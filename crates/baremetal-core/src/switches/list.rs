@@ -33,6 +33,8 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
         "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
+    LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
+        "Native host replacements for signature-matched guest library routines in arm64 lifts: 1 or on enables them, check runs both and traps on any mismatch (#745, expires 2026-12-16)";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,

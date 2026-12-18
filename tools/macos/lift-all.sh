@@ -60,6 +60,14 @@ CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disabl
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi
+# L2 opt-in: signature-checked native host library replacements (off | on | check).
+L2_HOST_LIB=off
+case "${BAREMETAL_LIFT_HOST_LIB:-off}" in
+  ""|0|off) L2_HOST_LIB=off ;;
+  1|on) L2_HOST_LIB=on ;;
+  check) L2_HOST_LIB=check ;;
+  *) echo "BAREMETAL_LIFT_HOST_LIB must be off, 1/on, or check: ${BAREMETAL_LIFT_HOST_LIB}" >&2; exit 2 ;;
+esac
 # Re-enable LLVM MI scheduling for normal TUs; fall back to false only on giant TUs (>4 MiB) to bound compile time.
 MISCHED_MAX_BYTES=4194304
 CFLAGS=("${CFLAGS_BASE[@]}" -mllvm -enable-misched=true)
@@ -84,7 +92,10 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"
+  if [[ $L2_HOST_LIB != off ]]; then printf 'host-lib=%s\n' "$L2_HOST_LIB"; fi
+} | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
@@ -118,6 +129,7 @@ for i in "${!inputs[@]}"; do
     args+=("$dir/seeds.txt")
   fi
   if [[ $pe == "$LIFT/input/"* ]]; then args+=(--known "$pe.known"); fi
+  if [[ $L2_HOST_LIB != off ]]; then args+=(--host-lib "$L2_HOST_LIB"); fi
   log "lift $stem"
   "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
   # Only the shared runtime defines rt_host.c.

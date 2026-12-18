@@ -2,6 +2,7 @@
 
 pub mod analyze;
 pub mod discover;
+pub mod host_lib;
 pub mod image;
 pub mod lift;
 
@@ -365,9 +366,19 @@ pub type Stub = (u32, String);
 
 /// Lifts every non-chained `.pdata` function of `img` into one C unit.
 pub fn lift_image(img: &Image) -> Result<lift::Unit> {
+    lift_image_with_host_lib(img, host_lib::HostLibMode::Off)
+}
+
+/// As [`lift_image`], with optional L2 native host replacements (`host_lib`).
+pub fn lift_image_with_host_lib(img: &Image, mode: host_lib::HostLibMode) -> Result<lift::Unit> {
     let funcs = groups(img, &[])?;
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
+    let hl_matches = if mode == host_lib::HostLibMode::Off {
+        HashMap::new()
+    } else {
+        host_lib::scan(img, &funcs, &HashMap::new())
+    };
     let decoded: Vec<_> = funcs
         .iter()
         .map(|(f, parts)| {
@@ -391,13 +402,15 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
     let is_func = |va: u64| starts.contains(&va);
     let ro_ranges = ro_data_ranges(img);
     let is_ro = |va: u64| ro_ranges.iter().any(|&(b, e)| va >= b && va < e);
-    let mut unit = lift::lift_unit(
+    let mut unit = host_lib::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
             is_ro_data: Some(&is_ro),
         },
         &fins,
+        &hl_matches,
+        mode,
     );
     unit.c.push_str(&image_id_of(img)?.c_definition());
     Ok(unit)
@@ -444,6 +457,17 @@ pub fn lift_image_split(
     per_unit: usize,
     extra: &[u32],
 ) -> Result<(usize, usize, Vec<Stub>, usize)> {
+    lift_image_split_with_host_lib(img, dir, per_unit, extra, host_lib::HostLibMode::Off)
+}
+
+/// As [`lift_image_split`], with optional L2 native host replacements (`host_lib`).
+pub fn lift_image_split_with_host_lib(
+    img: &Image,
+    dir: &std::path::Path,
+    per_unit: usize,
+    extra: &[u32],
+    host_lib_mode: host_lib::HostLibMode,
+) -> Result<(usize, usize, Vec<Stub>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let funcs = groups(img, extra)?;
     // Functions only the extra seeds found go into units of their own (`tu_x*.c`), so adding seeds to a built title
@@ -473,8 +497,18 @@ pub fn lift_image_split(
         is_func: &is_func,
         is_ro_data: Some(&is_ro),
     };
+    let hl_matches = if host_lib_mode == host_lib::HostLibMode::Off {
+        HashMap::new()
+    } else {
+        let m = host_lib::scan(img, &funcs, &entries);
+        eprintln!("host_lib ({host_lib_mode:?}): {} signature-matched functions", m.len());
+        m
+    };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
+    if host_lib_mode != host_lib::HostLibMode::Off {
+        write_if_changed(&dir.join("rt_host_lib.h"), host_lib::RT_HOST_LIB_H)?;
+    }
     write_if_changed(&dir.join("rt_host.c"), RT_HOST_C)?;
     write_if_changed(&dir.join("rt_unit.c"), RT_UNIT_C)?;
     let mut all: Vec<u64> = starts.iter().copied().collect();
@@ -536,7 +570,7 @@ pub fn lift_image_split(
                                 entries: entries.get(&f.begin).cloned().unwrap_or_default(),
                             })
                             .collect();
-                        let u = lift::lift_part(&ctx, &fins);
+                        let u = host_lib::lift_part(&ctx, &fins, &hl_matches, host_lib_mode);
                         lifted.fetch_add(u.lifted.len(), Relaxed);
                         stubbed.lock().unwrap().extend(u.failed.iter().map(|(va, e)| ((va - base) as u32, e.clone())));
                         write_if_changed(&dir.join(format!("{name}.c")), u.c)?;
