@@ -31,6 +31,8 @@ super::switches! {
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
+    LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,

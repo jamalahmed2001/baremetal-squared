@@ -371,6 +371,17 @@ tools/macos/run-native.sh <game folder>
 
 When the lift folder has no lift yet, `run-native.sh` first runs `tools/macos/lift-all.sh` (about 40 minutes, once per game build). The default lift folder is the launcher's: `~/Library/Application Support/BareMetalVI Launcher/lift/<checkout path with / replaced by _>`. `--lifted <lift folder>` uses another folder, and `--relift` lifts again (incremental). The lift holds code made from the game, so it stays outside the repository and is never shared.
 
+### Lift options (#745)
+
+`lift-all.sh` reads these switches when it lifts. Each one is off by default and is part of the compiler key, so a lift with an option is a separate lift (in store mode, a separate store folder; with a changed compiler key every unit compiles again, about 40 minutes). The run needs no switch: the lift carries the option.
+
+| Switch | What the lift does | Check |
+| --- | --- | --- |
+| `BAREMETAL_LIFT_HOST_CPU=1` | Compiles for this Mac's CPU (`-mcpu=apple-m4` on an M4 or M5) instead of `apple-m1`. M2 and later get LRCPC2: an ordered access with an offset is one `ldapur`/`stlur`, not an `add` and an `ldapr`/`stlr`. | `otool -tv` on a unit counts `ldapur`. |
+| `BAREMETAL_LIFT_FPCR_AH=1` | Lifted code runs with FPCR.AH set (FEAT_AFP, M2 and later): the hardware gives x86's negative default NaN, and the per-lane `nanfix_*` fix-ups shrink to one check: clang may commute an add or a multiply, so a NaN first operand is still copied to the result (x86 returns the first NaN source). librt sets AH when the host enters lifted code (`rt_call_guest`, `rt_resume`) and clears it for host code that lifted code calls (imports, the fallback, the fault hook). librt traps at the first guest call on a Mac without FEAT_AFP. | `=check` keeps the fix-ups and logs each result they change, which means lifted code ran without AH. `diff_vex` runs the float cases both ways against x86. |
+
+Limits of `FPCR_AH`: AH also selects x86's rules for `FMIN`/`FMAX` with NaN or two zeros and for some estimate instructions. The lifted code does not use those instructions for x86 operations, but C library functions that lifted code calls directly (not through an import) run with AH set. A NaN that clang folds at compile time from two constants keeps ARM's sign.
+
 ### Lifting what the title runs (load-time patches)
 
 The host patches a few sites of the title's code when it maps the image (`native_run.rs`): the hang watchdog, and `resolution::apply_asked` (settings' output size, the back buffer pool's check, the upscaler picker, the render scale). On arm64 those writes land in the mapped image, which nothing executes: the recompiled code was compiled from the file. Lifted from the original executable, the title takes its own Series S path: it loads `amd_fidelityfx_upscaler_xbox.dll` and runs FSR4 (`FFX FSR4 ... falling back to NewBE` in the log, about 29 compute passes a frame) at the full internal size (1280x720 against 853x480 with `BAREMETAL_UPSCALER=6` under Rosetta), so the GPU had about twice a Rosetta run's work (M5 Max, Series S: 86 to 91 ms against 39 to 47 ms a world frame).

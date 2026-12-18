@@ -41,7 +41,22 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
 LIFT_MCPU=${BAREMETAL_LIFT_MCPU:-apple-m1}
-CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink -DRT_TSO -Wno-unused -w)
+defs=(-DRT_TSO)
+# BAREMETAL_LIFT_FPCR_AH (#745): 1 lifts for FPCR.AH (x86 NaN results in hardware, no software fix-ups); check also
+# keeps the fix-ups and logs a result they change. Needs FEAT_AFP (M2 or later); librt checks it again at run time.
+case ${BAREMETAL_LIFT_FPCR_AH:-0} in
+  0 | off) ;;
+  1 | check)
+    if [[ $(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null) == 1 ]]; then
+      defs+=(-DRT_FPCR_AH)
+      if [[ $BAREMETAL_LIFT_FPCR_AH == check ]]; then defs+=(-DRT_FPCR_AH_CHECK); fi
+    else
+      echo "This Mac has no FEAT_AFP: BAREMETAL_LIFT_FPCR_AH is ignored." >&2
+    fi
+    ;;
+  *) echo "BAREMETAL_LIFT_FPCR_AH must be 0, 1 or check" >&2; exit 2 ;;
+esac
+CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink "${defs[@]}" -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi

@@ -88,4 +88,25 @@ grep -F -- "-c $lift/sample/tu_00000.c" "$tmp/clang.log" >/dev/null
 rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
+
+# Fail the fixture when a negative cache assertion does not hold.
+refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
+
+cp "$lift/.inputs" "$tmp/default.inputs"
+cp "$lift/.compiler" "$tmp/default.compiler"
+
+# BAREMETAL_LIFT_FPCR_AH: its defines reach every compile and the compiler key; a bad value is refused.
+rm -f "$tmp/clang.log"
+if [[ $(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null) == 1 ]]; then
+  BAREMETAL_LIFT_FPCR_AH=check run_lift
+  grep -F -- '-DRT_FPCR_AH -DRT_FPCR_AH_CHECK' "$tmp/clang.log" >/dev/null
+  refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+else
+  BAREMETAL_LIFT_FPCR_AH=1 run_lift
+  grep -qF 'no FEAT_AFP' "$tmp/output"
+fi
+if BAREMETAL_LIFT_FPCR_AH=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_FPCR_AH was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_FPCR_AH=off run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+
 echo 'lift-all fixture passed'
