@@ -201,7 +201,16 @@ impl Drop for TitleGuard {
                 } else if REFRESH_DUE.swap(false, Ordering::AcqRel) {
                     REFRESH_DEFERS.store(0, Ordering::Release);
                     frame_time::count(Metric::TimerTicks, 1);
-                    refresh(&mut t.0);
+                    // Submit/sync often pump before unlock; a second pump here stole TITLE (hold_timer).
+                    if t.0.pumped_since_lock.get() {
+                        let _fences = Timer::new(Metric::TimerFences);
+                        for (fence, value) in t.0.completed() {
+                            crate::fence::sync_host(fence as This, value);
+                        }
+                        note_timer_fence_sync();
+                    } else {
+                        refresh(&mut t.0);
+                    }
                 }
             }
             if !std::thread::panicking()
@@ -261,6 +270,9 @@ fn lock(kind: Metric) -> TitleGuard {
     };
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
+    if let Some(t) = guard.as_mut() {
+        t.0.pumped_since_lock.set(false);
+    }
     guard.drain_retired();
     guard.drain_resources();
     guard
@@ -993,6 +1005,9 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
     };
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
+    if let Some(t) = guard.as_mut() {
+        t.0.pumped_since_lock.set(false);
+    }
     guard.drain_retired();
     guard.drain_resources();
     Some(guard)
@@ -3265,6 +3280,47 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
         crate::fence::value(fence),
         7,
         "TitleGuard::drop must run refresh() and sync completed fence values when REFRESH_DUE was set"
+    );
+    assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_due_after_pump_still_publishes_fences_without_second_pump() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    struct ResetRefresh;
+    impl Drop for ResetRefresh {
+        fn drop(&mut self) {
+            REFRESH_DUE.store(false, Ordering::Release);
+        }
+    }
+    let _reset = ResetRefresh;
+    let iid = crate::object::guid(
+        0x0a753dcf,
+        0xc4d8,
+        0x4b91,
+        [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    );
+    let mut fence = std::ptr::null();
+    assert_eq!(
+        crate::fence::create(std::ptr::null(), 0, 0, &iid, &mut fence),
+        crate::object::S_OK
+    );
+    with_title(|t| {
+        t.pump();
+        assert!(t.pumped_since_lock.get());
+        t.signal_cpu(fence as usize, 0, 11);
+        assert_eq!(crate::fence::value(fence), 0);
+        REFRESH_DUE.store(true, Ordering::Release);
+    });
+    assert!(!REFRESH_DUE.load(Ordering::Acquire));
+    assert_eq!(
+        crate::fence::value(fence),
+        11,
+        "already-pumped hold must still sync fences on REFRESH_DUE drop"
     );
     assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }

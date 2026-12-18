@@ -5434,6 +5434,53 @@ fn cleared_zero_skips_repeated_foreign_and_empty() {
 }
 
 #[test]
+fn pending_foreign_reuse_skips_without_cleared_zero_or_remirror_fast() {
+    use mirror_cache::PrepMode;
+
+    // REMIRROR_FAST defaults off: changing foreign bytes with pending still skip (no HashMap).
+    let mut h = NativeHost::new(Recording::default());
+    h.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+    h.quick_run = quick_run::Switch::new(PrepMode::On);
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    heap.records.set(super::super::list::Records::Owned);
+    *heap.addresses.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, 4 * 32).unwrap()));
+    *heap.strides.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8).unwrap()));
+    heap.clear_cleared_zero(1);
+    records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(
+        heap.pending_mirror.borrow().contains_key(&1),
+        "foreign settle must leave pending"
+    );
+    heap.clear_cleared_zero(1);
+    records[1][..3].copy_from_slice(&[0xCAFE_BABE, 3, 4]);
+    let quick_before = h.quick_mirrored.get();
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(
+        h.quick_mirrored.get(),
+        quick_before,
+        "reusable non-view pending must skip remirror without REMIRROR_FAST"
+    );
+    assert!(!heap.mirrored.borrow().contains_key(&1));
+
+    use crate::descriptor::View;
+    let key = start as usize ^ 0x51f;
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+    h.register_texture(key, &texture);
+    crate::descriptor::record(start + 32, View::Shader(key, None));
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(
+        heap.mirrored.borrow().contains_key(&1),
+        "VIEW_TAG overwrite must remirror after foreign pending"
+    );
+    crate::descriptor::forget(key);
+}
+
+#[test]
 fn cleared_zero_real_view_clears_bit_and_foreign_overwrite_sets_it() {
     use crate::descriptor::View;
 
