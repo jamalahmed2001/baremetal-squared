@@ -1240,6 +1240,8 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             ],
             bounds_checked: true,
             static_samplers: vec![],
+            tlas_root_offset: None,
+            uses_hw_rt: false,
         };
         (m.create_compute_pipeline_with(&cs.dxil, &layout).expect("slow_pso"), udata)
     };
