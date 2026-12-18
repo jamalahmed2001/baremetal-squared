@@ -78,22 +78,25 @@ const MAX_WRITE: usize = 128;
 /// Most small archive files (those of runs with none of [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`]
 /// loads, whole runs, newest first (the newest run whatever its number); the rest are deleted. Each run with a miss writes a file, so many short runs left
 /// many small files, and every lookup searches all of them. Big files don't count (#207).
-const MAX_ARCHIVE_FILES: usize = 64;
+/// Raised from 64: open-world runs write ~12–13 MiB shards and were deleted under the old cap,
+/// forcing multi-second cold Metal compute PSO compiles (43 s max wall stall).
+const MAX_ARCHIVE_FILES: usize = 128;
 
 /// Most bytes of pipeline archives [`Archive::open_in`] loads; the rest are deleted. Because
 /// `metal/` outlives translator builds (#19), every translator change whose DXIL differs adds
 /// pipelines while `MTLBinaryArchive` has no entry eviction. A world run adds ~30-80 MiB and a full
 /// offline warm about 800 MiB. Big files take the budget first (newest written first), then small
 /// files fill what is left, so newer run files never push out a warm that fits (#207).
-const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// An archive file at least this big is a warm (an offline `translate --cache`, about 800 MiB),
 /// kept ahead of run files by both caps. Files are never stamped on load (#193), so write age is
 /// all the caps can see: without this, a warm every run hits was the oldest file and went first
-/// (#207). Guess: 256 MiB, well above a world run's own file (~30-80 MiB), so run files always
-/// compete as small ones. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the
+/// (#207). Guess: 128 MiB, above a world run's own file (~30-80 MiB) so run files compete as small
+/// ones, but low enough that multi-scene prewarm shards (~128–256 MiB) stay protected ahead of
+/// small run files. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the
 /// budget newest first and pushed the warm out (review of #237).
-const BIG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const BIG_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Below this, a small run is a fragment (empty / tiny prewarm flush). Count-cap eviction drops
 /// fragments before any larger small run, so 30–180 MiB warm shards are never deleted to keep
@@ -1326,7 +1329,7 @@ mod tests {
     #[test]
     fn substantial_small_archives_outlive_newer_fragments_under_count_cap() {
         const MIB: u64 = 1 << 20;
-        // Newest first: 64 tiny fragments, then one 100 MiB warm shard (still "small" vs 256 MiB big).
+        // Newest first: 64 tiny fragments, then one 100 MiB warm shard (still "small" vs 128 MiB big).
         let mut files = vec![MIB; 64];
         files.push(100 * MIB);
         let kept = keep_archives(&files, 2048 * MIB, 64);
