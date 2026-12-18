@@ -5513,10 +5513,20 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let op = *v.src.get(k).ok_or("a missing operand")?;
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k)
+    }
+
+    /// Source `k` as raw bits (`i32`), applying DPP `src0` or SDWA selection without float
+    /// `abs`/`neg` arithmetic (used where modifiers must flip raw IEEE bits without flushing
+    /// denormals or quieting sNaN, e.g. `v_cmp_class_f32`).
+    fn src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
@@ -15246,25 +15256,27 @@ impl<'a> Lower<'a> {
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
+                // On RDNA2, `v_cmp_class_f32`/`f16` never flushes denormals and
+                // applies `abs`/`neg` directly to the raw IEEE sign bit (so
+                // `-1` = `neg(0x0000_0001)` stays `-denormal` = class 4 instead
+                // of being flushed to `-0.0` = class 5 by float `fsub`).
                 let f16 = ty == "f16";
-                let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
-                    let mut h = self.half_src(inst, 0)?;
-                    if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
-                    }
-                    if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
-                    }
-                    h
-                } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
                 };
+                let (mut x, abs_mask, neg_mask) = if f16 {
+                    (self.half_src(inst, 0)?, 0x7FFF, 0x8000)
+                } else {
+                    (self.src_bits(inst, 0)?, 0x7FFF_FFFF, 0x8000_0000)
+                };
+                if v.abs & 1 != 0 {
+                    let m = self.s.m.i32(abs_mask);
+                    x = self.s.m.bin(c, Bin::And, x, m);
+                }
+                if v.neg & 1 != 0 {
+                    let s = self.s.m.i32(neg_mask);
+                    x = self.s.m.bin(c, Bin::Xor, x, s);
+                }
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
