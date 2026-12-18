@@ -66,7 +66,7 @@ fn async_cb_batch_enabled() -> bool {
 }
 
 /// `BAREMETAL_ASYNC_CB_COALESCE=1`: hold open batch CBs longer (no min-inflight flush,
-/// 8 ms idle window, 96-pass cap) and allow same-queue fence signal→wait chains to stay in
+/// 8 ms idle window, 160-pass cap) and allow same-queue fence signal→wait chains to stay in
 /// one CB so consecutive non-CPU-blocking submits merge toward ≤10 CBs/frame.
 fn async_cb_coalesce_enabled() -> bool {
     #[cfg(test)]
@@ -98,7 +98,8 @@ fn open_batch_must_commit_before_job(
 /// `(max_passes, wait_us, min_inflight)` defaults for `BAREMETAL_ASYNC_CB_BATCH` (± coalesce).
 fn async_cb_batch_defaults(coalesce: bool) -> (usize, u64, u64) {
     if coalesce {
-        (96, 8000, 0)
+        // v384: 96-pass cap split ~211-pass frames into ~18 CBs; 160 fits a typical frame in fewer CBs.
+        (160, 8000, 0)
     } else {
         (48, 2500, 1)
     }
@@ -111,7 +112,7 @@ fn async_cb_batch_max_passes() -> usize {
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_MAX_PASSES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(default, |n| n.clamp(4, 128))
+            .map_or(default, |n| n.clamp(4, 256))
     })
 }
 
@@ -3427,8 +3428,8 @@ mod tests {
         assert_eq!(async_cb_batch_defaults(false), (48, 2500, 1));
         assert_eq!(
             async_cb_batch_defaults(true),
-            (96, 8000, 0),
-            "COALESCE=1: higher pass cap, 8ms idle window, no min-inflight flush"
+            (160, 8000, 0),
+            "COALESCE=1: 160-pass cap, 8ms idle window, no min-inflight flush"
         );
     }
 
@@ -3437,25 +3438,25 @@ mod tests {
         // v374/v375 smoking gun: every submit had final_signals (has_external_signal) and the
         // next often Wait'd that fence — old rule forced commit → cbs≈submits.
         assert!(
-            !open_batch_must_commit_before_job(4, 2, 96, 3, 3, true, true, true),
+            !open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, true),
             "COALESCE: signal then wait must append into the open CB"
         );
         assert!(
-            open_batch_must_commit_before_job(4, 2, 96, 3, 3, true, true, false),
+            open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, false),
             "without COALESCE, external signal+wait still splits CBs"
         );
         // Sequential queue-event timeline coalesces; a seq gap forces commit.
-        assert!(!open_batch_must_commit_before_job(0, 1, 96, 1, 1, false, false, true));
-        assert!(open_batch_must_commit_before_job(0, 1, 96, 1, 2, false, false, true));
+        assert!(!open_batch_must_commit_before_job(0, 1, 160, 1, 1, false, false, true));
+        assert!(open_batch_must_commit_before_job(0, 1, 160, 1, 2, false, false, true));
         // Pass cap and explicit flush path: over-cap commits; Flush is separate (drain/wait).
-        assert!(open_batch_must_commit_before_job(90, 10, 96, 5, 5, true, true, true));
-        assert!(!open_batch_must_commit_before_job(90, 6, 96, 5, 5, true, true, true));
+        assert!(open_batch_must_commit_before_job(155, 10, 160, 5, 5, true, true, true));
+        assert!(!open_batch_must_commit_before_job(150, 6, 160, 5, 5, true, true, true));
     }
 
     #[test]
     fn coalesce_simulates_many_signaled_submits_as_one_cb() {
         // Model N consecutive WorkerBatch jobs: each signals a fence and the next waits it.
-        let max_passes = 96;
+        let max_passes = 160;
         let mut passes_encoded = 0usize;
         let mut last_signal_seq = 0u64;
         let mut commits = 0u32;
@@ -3515,6 +3516,46 @@ mod tests {
         assert!(
             commits >= 20,
             "without COALESCE, signal+wait should still split nearly every submit ({commits})"
+        );
+    }
+
+    #[test]
+    fn coalesce_160_pass_cap_fits_typical_frame_without_mid_cap_split() {
+        // v384: ~211 passes/frame hit the old 96-cap (~3 commits/queue). 160 keeps one open CB
+        // across a 150-pass burst; only an over-cap append forces a split.
+        let max_passes = 160;
+        assert!(!open_batch_must_commit_before_job(
+            150, 10, max_passes, 5, 5, true, true, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            155, 10, max_passes, 5, 5, true, true, true
+        ));
+        // Simulate 211 passes in ~10-pass submits under COALESCE: at most 2 commits + Flush.
+        let mut passes_encoded = 0usize;
+        let mut commits = 0u32;
+        let mut remaining = 211usize;
+        while remaining > 0 {
+            let passes_len = remaining.min(10);
+            if open_batch_must_commit_before_job(
+                passes_encoded,
+                passes_len,
+                max_passes,
+                1,
+                1,
+                true,
+                passes_encoded > 0,
+                true,
+            ) {
+                commits += 1;
+                passes_encoded = 0;
+            }
+            passes_encoded += passes_len;
+            remaining -= passes_len;
+        }
+        commits += 1; // Flush
+        assert!(
+            commits <= 3,
+            "211-pass frame under 160-cap COALESCE must be ≤2 mid commits + Flush, got {commits}"
         );
     }
 }
