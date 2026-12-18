@@ -2,13 +2,13 @@
 //! temporal upscaling runs on the inputs FidelityFX's main pass read. With `9` its output
 //! replaces FidelityFX's (the backend's `metalfx_upscale`); with `9-check` it is compared with
 //! FidelityFX's and the picture does not change (`metalfx_check`). The title runs FidelityFX
-//! (kind 7) either way. `6-mfx-probe` keeps the title's own upscaler (kind 6) and logs the first
-//! three dispatches of its TAAU shaders. Unset, the only cost is one switch read per dispatch.
+//! (kind 7) either way. `6-mfx` replaces the title's own TAAU chain (kind 6) the same way; 
+//! `6-mfx-probe` only logs the first three dispatches of those shaders. Unset, the only cost is
+//! one switch read per dispatch.
 //!
-//! What the passes bind, from the E1.1 findings (#745): the main pass `a5c970cce63a623f` reads
-//! colour at SRV table 1 entry 3, depth at 1.2 and motion vectors at 1.1; the output pass
-//! `39ef10815cb825a0` writes the output at UAV table 0 entry 2, and both take the upscaler's
-//! constants as root CBV 3: the jitter in render pixels at +0x18 and the reset flag at +0x48.
+//! FidelityFX binds (#745): main `a5c970cce63a623f` colour 1.3, depth 1.2, motion 1.1; output
+//! `39ef10815cb825a0` UAV 0.2; constants root CBV 3 (jitter +0x18, reset +0x48). TAAU binds
+//! (`6-mfx`, probe): `c77856cbc8c1e306` colour 1.7, depth 1.4, motion 1.10, UAV 1.17 and 1.20.
 
 use super::glue::MetalList;
 use super::list::{Cmd, NativeHeap, Root};
@@ -30,6 +30,14 @@ const COLOR: (usize, usize) = (1, 3);
 const DEPTH: (usize, usize) = (1, 2);
 const MOTION: (usize, usize) = (1, 1);
 const OUT: (usize, usize) = (0, 2);
+/// TAAU `c77856cbc8c1e306` under `6-mfx` (probe `v440-6-mfx-probe`).
+const TAAU_COLOR: (usize, usize) = (1, 7);
+const TAAU_DEPTH: (usize, usize) = (1, 4);
+const TAAU_MOTION: (usize, usize) = (1, 10);
+const TAAU_OUT1: (usize, usize) = (1, 17);
+const TAAU_OUT2: (usize, usize) = (1, 20);
+/// TAAU constants CBV: table slot 1 entry 22 (`s5+0x2c0`).
+const TAAU_CBV: (usize, usize) = (1, 22);
 /// The root slot of the upscaler's constants (#745).
 const CONSTANTS: usize = 3;
 
@@ -51,23 +59,37 @@ fn decode(bytes: &[u8; 0x4c]) -> Constants {
     }
 }
 
-/// What `BAREMETAL_UPSCALER` asks of MetalFX: nothing, the check (`9-check`, false) or the
-/// upscale (`9`, true). `6-mfx-probe` is a bind dump only and does not turn this on.
-pub(crate) fn mode(spec: &str) -> Option<bool> {
+/// What `BAREMETAL_UPSCALER` asks of MetalFX. `6-mfx-probe` is a bind dump only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `9-check`: compare MetalFX with FidelityFX; picture unchanged.
+    Check,
+    /// `9`: MetalFX replaces FidelityFX's output.
+    Replace,
+    /// `6-mfx`: MetalFX replaces the title's TAAU chain.
+    Taau,
+}
+
+pub(crate) fn mode(spec: &str) -> Option<Mode> {
     match spec.trim() {
-        "9-check" => Some(false),
-        "9" => Some(true),
+        "9-check" => Some(Mode::Check),
+        "9" => Some(Mode::Replace),
+        "6-mfx" => Some(Mode::Taau),
         _ => None,
     }
 }
 
-fn asked() -> Option<bool> {
-    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+fn asked() -> Option<Mode> {
+    static MODE: OnceLock<Option<Mode>> = OnceLock::new();
     *MODE.get_or_init(|| mode(&baremetal_core::switches::UPSCALER.var().ok()?))
 }
 
 pub(super) fn on() -> bool {
     asked().is_some()
+}
+
+fn replaces() -> bool {
+    matches!(asked(), Some(Mode::Replace | Mode::Taau))
 }
 
 fn probe() -> bool {
@@ -133,33 +155,44 @@ fn chain_step(replace: bool, hash: &str, open: Option<usize>, key: usize) -> (bo
     }
 }
 
-/// Whether the compute dispatch about to be recorded in `l` is one of FidelityFX's that `9`
-/// leaves out: MetalFX's output replaces the chain's (#745). Only while MetalFX writes it: until
-/// its scaler is made, while one is remade, and after it could not run, FidelityFX runs.
-pub(super) fn skip(l: &MetalList) -> bool {
-    if asked() != Some(true) {
-        return false;
+/// The title's TAAU pre-pass opens the chain; `TAAU` closes it (`6-mfx`, like FidelityFX under `9`).
+fn taau_step(replace: bool, hash: &str, open: Option<usize>, key: usize) -> (bool, Option<usize>) {
+    match hash {
+        TAAU_PRE => (replace, replace.then_some(key)),
+        TAAU if open == Some(key) => (true, None),
+        _ => (false, open),
     }
+}
+
+/// Whether the compute dispatch about to be recorded in `l` is left out: FidelityFX under `9`, or
+/// TAAU under `6-mfx`. Only while MetalFX writes the output; until then the title's chain runs.
+pub(super) fn skip(l: &MetalList) -> bool {
+    let Some(mode) = asked().filter(|m| matches!(m, Mode::Replace | Mode::Taau)) else {
+        return false;
+    };
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return false;
     };
-    let (skipped, open) = chain_step(
-        baremetal_metal::gfx::metalfx_upscale::running(),
-        &shader.hash,
-        OPEN.get(),
-        std::ptr::from_ref(l) as usize,
-    );
+    let key = std::ptr::from_ref(l) as usize;
+    let running = baremetal_metal::gfx::metalfx_upscale::running();
+    let (skipped, open) = if mode == Mode::Taau {
+        taau_step(running, &shader.hash, OPEN.get(), key)
+    } else {
+        chain_step(running, &shader.hash, OPEN.get(), key)
+    };
     OPEN.set(open);
     skipped
 }
 
-/// Locked path for [`skip`]/[`after`]: FidelityFX under `9`/`9-check` (#16), or TAAU under
-/// `6-mfx-probe` (first three of each). Other dispatches stay list-local.
+/// Locked path for [`skip`]/[`after`]: FidelityFX under `9`/`9-check` (#16), TAAU under
+/// `6-mfx`, or `6-mfx-probe` (first three of each). Other dispatches stay list-local.
 pub(super) fn takes_lock(l: &MetalList) -> bool {
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return false;
     };
+    let taau = matches!(shader.hash.as_str(), TAAU_PRE | TAAU);
     (on() && in_chain(&shader.hash))
+        || (asked() == Some(Mode::Taau) && taau)
         || (probe() && probe_n(&shader.hash).is_some_and(|n| n.load(Relaxed) < 3))
 }
 
@@ -203,8 +236,44 @@ fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> 
     super::safe_read(*address as *const u8, &mut bytes).then(|| decode(&bytes))
 }
 
+/// TAAU constants CBV at table `(1, 22)`: VIEWS record, else raw heap V#; jitter unset until laid out.
+fn taau_jitter<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> [f32; 2] {
+    let Some(Some(Root::Table(heap, start))) = root.get(TAAU_CBV.0) else {
+        return [0.0, 0.0];
+    };
+    if heap.kind != HeapKind::Resource {
+        return [0.0, 0.0];
+    }
+    let Some(i) = start.checked_add(TAAU_CBV.1).filter(|&i| i < heap.count) else {
+        return [0.0, 0.0];
+    };
+    let handle = heap.start + i as u64 * heap.meta.step;
+    let mut addr = 0u64;
+    crate::descriptor::with_view(handle, |view| {
+        if let Some(crate::descriptor::View::Constant(a, _)) = view {
+            addr = *a;
+        }
+    });
+    if addr == 0 {
+        let mut slot = [0u8; 32];
+        if super::safe_read(handle as *const u8, &mut slot) {
+            let v3 = u32::from_le_bytes(slot[28..32].try_into().unwrap());
+            if v3 == baremetal_backend::guest_descriptor::CONSTANT_DWORD3 {
+                let (a, _) = baremetal_backend::guest_descriptor::view_range(&slot);
+                addr = a;
+            }
+        }
+    }
+    let mut probe = [0u8; 8];
+    if addr == 0 || !super::safe_read(addr as *const u8, &mut probe) {
+        return [0.0, 0.0];
+    }
+    // CBV readable; TAAU jitter field offsets not verified yet.
+    [0.0, 0.0]
+}
+
 /// After a dispatch was recorded in `l` (or left out, [`skip`]): keeps the main pass's root, and
-/// after the output pass records MetalFX beside it. `6-mfx-probe` logs TAAU binds (first 3 each).
+/// after the output pass records MetalFX beside it. `6-mfx` records on `TAAU`; `6-mfx-probe` logs.
 pub(super) fn after(l: &mut MetalList, left_out: bool) {
     if probe() {
         probe_after(l);
@@ -215,6 +284,21 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return;
     };
+    if asked() == Some(Mode::Taau) {
+        if shader.hash == TAAU {
+            let root = l.list.compute_args().to_vec();
+            l.list.cmds.push(Cmd::Upscale {
+                constants: Constants {
+                    jitter: taau_jitter(&root),
+                    reset: false,
+                    left_out,
+                },
+                inputs: root.clone(),
+                root,
+            });
+        }
+        return;
+    }
     let key = std::ptr::from_ref(l) as usize;
     let kept = INPUTS.with_borrow(|kept| kept.as_ref().map(|k| k.0));
     match step(&shader.hash, kept, key) {
@@ -340,10 +424,36 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     root: &[Option<Root<B>>],
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
 ) -> Option<UpscalePass<T>> {
-    let [color, depth, motion] = [COLOR, DEPTH, MOTION].map(|at| image(inputs, at, false));
-    let output = image(root, OUT, true);
+    build_pass(
+        asked() == Some(Mode::Taau),
+        replaces(),
+        constants,
+        inputs,
+        root,
+        image,
+    )
+}
+
+fn build_pass<B: GraphicsBackend, T>(
+    taau: bool,
+    replace: bool,
+    constants: Constants,
+    inputs: &[Option<Root<B>>],
+    root: &[Option<Root<B>>],
+    image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
+) -> Option<UpscalePass<T>> {
+    let [color, depth, motion] = if taau {
+        [TAAU_COLOR, TAAU_DEPTH, TAAU_MOTION]
+    } else {
+        [COLOR, DEPTH, MOTION]
+    }
+    .map(|at| image(inputs, at, false));
+    let output = image(root, if taau { TAAU_OUT1 } else { OUT }, true);
+    let output2 = taau.then(|| image(root, TAAU_OUT2, true)).flatten();
+    let need2 = !taau || output2.is_some();
     let bound = [&color, &depth, &motion, &output].map(Option::is_some);
-    let (Some(color), Some(depth), Some(motion), Some(output)) = (color, depth, motion, output)
+    let (Some(color), Some(depth), Some(motion), Some(output), true) =
+        (color, depth, motion, output, need2)
     else {
         static SAID: std::sync::Once = std::sync::Once::new();
         let said = "metalfx check: not every texture is bound (colour, depth, motion, output)";
@@ -355,15 +465,17 @@ pub(super) fn pass<B: GraphicsBackend, T>(
         baremetal_metal::gfx::metalfx_upscale::stop();
         return None;
     };
-    compare_at_submission(constants, self::constants(root));
-    let (jitter, reset, replace) = (constants.jitter, constants.reset, asked() == Some(true));
+    if !taau {
+        compare_at_submission(constants, self::constants(root));
+    }
     Some(UpscalePass {
         color,
         depth,
         motion,
         output,
-        jitter,
-        reset,
+        output2,
+        jitter: constants.jitter,
+        reset: constants.reset,
         replace,
         left_out: constants.left_out,
     })
@@ -520,12 +632,14 @@ mod tests {
     }
 
     #[test]
-    fn only_9_and_9_check_turn_metalfx_on() {
-        assert_eq!(mode("9-check"), Some(false));
-        assert_eq!(mode(" 9-check "), Some(false));
-        assert_eq!(mode("9"), Some(true));
-        assert_eq!(mode(" 9 "), Some(true));
-        for other in ["7", "6", "6-mfx", "6-mfx-probe", "8", "9check", "99", ""] {
+    fn only_9_9_check_and_6_mfx_turn_metalfx_on() {
+        assert_eq!(mode("9-check"), Some(Mode::Check));
+        assert_eq!(mode(" 9-check "), Some(Mode::Check));
+        assert_eq!(mode("9"), Some(Mode::Replace));
+        assert_eq!(mode(" 9 "), Some(Mode::Replace));
+        assert_eq!(mode("6-mfx"), Some(Mode::Taau));
+        assert_eq!(mode(" 6-mfx "), Some(Mode::Taau));
+        for other in ["7", "6", "6-mfx-probe", "8", "9check", "99", ""] {
             assert_eq!(mode(other), None, "{other}");
         }
     }
@@ -536,6 +650,35 @@ mod tests {
         assert!(probe_n(TAAU).is_some());
         assert!(probe_n(MAIN).is_none());
         assert!(probe_n(OUTPUT).is_none());
+    }
+
+    /// Under `6-mfx`, exactly the TAAU pre-pass and upscale are left out when MetalFX is running.
+    #[test]
+    fn six_mfx_leaves_out_exactly_the_taau_chain() {
+        let other = "0123456789abcdef";
+        let list = [(other, 1), (TAAU_PRE, 1), (other, 1), (TAAU, 1), (TAAU_PRE, 2), (TAAU, 2)];
+        for replace in [true, false] {
+            let mut open = None;
+            let skipped: Vec<usize> = list
+                .iter()
+                .enumerate()
+                .filter_map(|(n, &(hash, key))| {
+                    let (skip, now) = taau_step(replace, hash, open, key);
+                    open = now;
+                    skip.then_some(n)
+                })
+                .collect();
+            assert_eq!(
+                skipped,
+                if replace {
+                    vec![1, 3, 4, 5]
+                } else {
+                    Vec::new()
+                },
+                "replace {replace}"
+            );
+            assert_eq!(open, None);
+        }
     }
 
     /// The pass takes the main pass's colour, depth and motion and the output pass's output.
@@ -561,9 +704,34 @@ mod tests {
         assert_eq!(pass.depth, "main 1.2 false");
         assert_eq!(pass.motion, "main 1.1 false");
         assert_eq!(pass.output, "output 0.2 true");
+        assert!(pass.output2.is_none());
         assert_eq!((pass.jitter, pass.reset), ([0.25, -0.5], true));
         let missing =
             |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != DEPTH).then_some(());
         assert!(super::pass(constants, &none, &other, missing).is_none());
+    }
+
+    /// `6-mfx` takes TAAU's colour, depth, motion and both 1080p UAVs from table slot 1.
+    #[test]
+    fn six_mfx_pass_takes_taau_entries() {
+        let constants = Constants {
+            jitter: [0.0, 0.0],
+            reset: false,
+            left_out: true,
+        };
+        let root: Vec<Option<Root<Metal>>> = vec![None; 4];
+        let named = |_: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
+            Some(format!("{}.{} {write}", at.0, at.1))
+        };
+        let pass = build_pass(true, true, constants, &root, &root, named).expect("all bound");
+        assert_eq!(pass.color, "1.7 false");
+        assert_eq!(pass.depth, "1.4 false");
+        assert_eq!(pass.motion, "1.10 false");
+        assert_eq!(pass.output, "1.17 true");
+        assert_eq!(pass.output2.as_deref(), Some("1.20 true"));
+        assert!(pass.replace && pass.left_out && !pass.reset);
+        let miss_out2 =
+            |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != TAAU_OUT2).then_some(());
+        assert!(build_pass(true, true, constants, &root, &root, miss_out2).is_none());
     }
 }

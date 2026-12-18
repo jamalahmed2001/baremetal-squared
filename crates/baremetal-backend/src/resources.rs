@@ -1055,11 +1055,13 @@ pub enum AmbientConstants {
 /// MetalFX temporal upscaling at the title's FidelityFX upscaler (#745): the inputs FidelityFX
 /// read, its output, that frame's jitter (render pixels) and history reset, and whether MetalFX's
 /// output replaces FidelityFX's (`BAREMETAL_UPSCALER=9`) or is compared with it (`9-check`).
+/// `output2` is the title's second 1080p UAV under `6-mfx` (TAAU); `None` for FidelityFX.
 pub struct UpscalePass<T> {
     pub color: T,
     pub depth: T,
     pub motion: T,
     pub output: T,
+    pub output2: Option<T>,
     pub jitter: [f32; 2],
     pub reset: bool,
     pub replace: bool,
