@@ -1642,13 +1642,26 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                         && !w.heap_access.writes_textures
                         && !w.heap_access.all_writes
                 });
-                let (scope, still_owed) = compute_barriers::wave_narrow_scope_deferred(
+                let owed_tex = wave_wrote_textures;
+                let (mut scope, still_owed) = compute_barriers::wave_narrow_scope_deferred(
                     before,
                     wave_wrote_textures,
                     next_reads,
                     next_buffer_only,
                 );
                 wave_wrote_textures = still_owed;
+                // Pure texture WAW/RAW (no buffer ranges/resources): Textures-only skips buffer flush.
+                if scope.contains(MTLBarrierScope::Textures)
+                    && owed_tex
+                    && !next_reads
+                    && active[idx..end].iter().all(|(w, _)| {
+                        w.resources.is_empty()
+                            && !w.heap_access.unbounded_buffers
+                            && w.heap_access.ranges.is_empty()
+                    })
+                {
+                    scope = compute_barriers::scoped_barrier_scope(false, true, false, true);
+                }
                 scope
             };
             if emit_barrier {
