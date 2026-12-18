@@ -97,23 +97,30 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7.
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7;
+/// `6-mfx` and `6-mfx-probe` are 6.
 pub fn asked_upscaler() -> Option<u32> {
     let spec = baremetal_core::switches::UPSCALER.var().ok()?;
     let kind = upscaler_kind(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 9 or 9-check"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 9, 9-check, 6-mfx or 6-mfx-probe"
         );
     }
     kind
 }
 
 /// The kind the title's picker returns for `BAREMETAL_UPSCALER=spec`: FidelityFX for MetalFX's
-/// upscale and check, which run after it (#745).
+/// upscale and check, which run after it (#745); the title's own for `6-mfx` / `6-mfx-probe`.
 fn upscaler_kind(spec: &str) -> Option<u32> {
     let spec = spec.trim();
-    let kind = if matches!(spec, "9" | "9-check") { Some(7) } else { spec.parse().ok() };
+    let kind = if matches!(spec, "9" | "9-check") {
+        Some(7)
+    } else if matches!(spec, "6-mfx" | "6-mfx-probe") {
+        Some(6)
+    } else {
+        spec.parse().ok()
+    };
     kind.filter(|k| matches!(k, 6 | 7))
 }
 
@@ -392,14 +399,16 @@ pub unsafe fn apply_requested(base: usize, size: usize, asked: Requested) {
 mod tests {
     use super::*;
 
-    /// The MetalFX check (#745) runs the title's FidelityFX; other values are refused.
+    /// The MetalFX check (#745) runs the title's FidelityFX; `6-mfx*` keeps the title's own.
     #[test]
     fn the_metalfx_check_picks_fidelityfx() {
         assert_eq!(upscaler_kind("6"), Some(6));
+        assert_eq!(upscaler_kind("6-mfx"), Some(6));
+        assert_eq!(upscaler_kind("6-mfx-probe"), Some(6));
         assert_eq!(upscaler_kind(" 7 "), Some(7));
         assert_eq!(upscaler_kind("9-check"), Some(7));
         assert_eq!(upscaler_kind("9"), Some(7));
-        for other in ["8", "99", "9check", "check", ""] {
+        for other in ["8", "99", "9check", "check", "6-mfx-check", ""] {
             assert_eq!(upscaler_kind(other), None, "{other}");
         }
     }
