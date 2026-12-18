@@ -64,14 +64,17 @@ void *bm_mtl4_new_argument_table(void *device, uint64_t max_buffers, uint64_t ma
         return NULL;
     }
     if (@available(macOS 26.0, *)) {
-        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
-        MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
-        desc.maxBufferBindCount = (NSUInteger)max_buffers;
-        desc.maxTextureBindCount = (NSUInteger)max_textures;
-        NSError *err = nil;
-        id<MTL4ArgumentTable> table = [dev newArgumentTableWithDescriptor:desc error:&err];
-        (void)err;
-        return (__bridge_retained void *)table;
+        @autoreleasepool {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+            MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
+            desc.maxBufferBindCount = (NSUInteger)max_buffers;
+            desc.maxTextureBindCount = (NSUInteger)max_textures;
+            desc.initializeBindings = YES;
+            NSError *err = nil;
+            id<MTL4ArgumentTable> table = [dev newArgumentTableWithDescriptor:desc error:&err];
+            (void)err;
+            return (__bridge_retained void *)table;
+        }
     }
     return NULL;
 }
@@ -206,22 +209,25 @@ void bm_mtl4_commit_with_completion(
         return;
     }
     if (@available(macOS 26.0, *)) {
-        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
-        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
-        id<MTL4CommandBuffer> bufs[1] = { cb };
-        if (shared_event == NULL || value == 0) {
-            [q commit:bufs count:1];
-            return;
-        }
-        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
-        MTL4CommitOptions *opts = [MTL4CommitOptions new];
-        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-            (void)feedback;
-            if (ev.signaledValue < value) {
-                ev.signaledValue = value;
+        @autoreleasepool {
+            id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+            id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+            id<MTL4CommandBuffer> bufs[1] = { cb };
+            if (shared_event == NULL || value == 0) {
+                [q commit:bufs count:1];
+                return;
             }
-        }];
-        [q commit:bufs count:1 options:opts];
+            // Strong capture: feedback may run after this stack frame returns.
+            id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+            MTL4CommitOptions *opts = [MTL4CommitOptions new];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+                (void)feedback;
+                if (ev.signaledValue < value) {
+                    ev.signaledValue = value;
+                }
+            }];
+            [q commit:bufs count:1 options:opts];
+        }
     }
 }
 
