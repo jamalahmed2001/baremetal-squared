@@ -1,10 +1,11 @@
 //! The native host's warm-up: the containers earlier runs kept
 //! (`baremetal_gpu::native::shaders::keep`) are translated into the cache a run reads
 //! (`<cache>/native-shaders`), by the run's own code, with no title running. It is for the first
-//! run after the translator changed, whose cache is empty. Two ways in: `baremetal translate
-//! --cache` on a Mac ([`native`]: every kept container), and a run itself, before it starts the
-//! title ([`before_title`]: the containers the last runs used, then the compute pipelines of
-//! those a run bound).
+//! run after the translator changed, whose cache is empty. Ways in: `baremetal translate
+//! --cache` on a Mac ([`native`]: every kept container), `baremetal prewarm --manifest` /
+//! `translate --cache --manifest` ([`manifest`]: offline PSO archive replay), and a run itself,
+//! before it starts the title ([`before_title`]: the containers the last runs used, then the
+//! compute pipelines of those a run bound).
 //!
 //! It goes from what runs saw, not from the game's files: the title hands the native host pieces
 //! and the container is put together there, so a container found in a file has another cache key.
@@ -427,28 +428,139 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
     recent.into_iter().map(|(_, p, size)| (p, size)).collect()
 }
 
-fn parse_pso_manifest(text: &str) -> Vec<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestKind {
+    Compute,
+    Render,
+    Mesh,
+}
+
+/// One `BAREMETAL_PSO_MANIFEST` line: kind, shader hashes, optional `color=` / `depth=` metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManifestEntry {
+    kind: ManifestKind,
+    hashes: Vec<String>,
+    /// Format names from `color=[...]` when present (empty vec means `color=[]`).
+    color: Option<Vec<String>>,
+    /// `None` = no depth field; `Some(None)` = `depth=None`; `Some(Some(name))` = `depth=Some(Name)`.
+    depth: Option<Option<String>>,
+}
+
+fn is_shader_hash(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_color_list(raw: &str) -> Option<Vec<String>> {
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        inner
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+fn parse_depth_value(raw: &str) -> Option<Option<String>> {
+    if raw == "None" {
+        return Some(None);
+    }
+    let name = raw.strip_prefix("Some(")?.strip_suffix(')')?;
+    Some(Some(name.to_string()))
+}
+
+/// Split a manifest line into tokens, keeping `color=[...]` (with spaces) as one field.
+fn manifest_tokens(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(after) = trimmed.strip_prefix("color=[") {
+            let Some(end) = after.find(']') else {
+                out.push(trimmed);
+                break;
+            };
+            out.push(&trimmed[..("color=[".len() + end + 1)]);
+            rest = &after[end + 1..];
+            continue;
+        }
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        out.push(&trimmed[..end]);
+        rest = &trimmed[end..];
+    }
+    out
+}
+
+/// Full `compute` / `render` / `mesh` entries from a PSO manifest; duplicate lines collapsed.
+fn parse_pso_manifest_entries(text: &str) -> Vec<ManifestEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let mut parts = line.split_whitespace();
-        let Some(kind) = parts.next() else { continue };
-        if !matches!(kind, "compute" | "render" | "mesh") {
+        let parts = manifest_tokens(line);
+        let Some(kind_s) = parts.first().copied() else { continue };
+        let kind = match kind_s {
+            "compute" => ManifestKind::Compute,
+            "render" => ManifestKind::Render,
+            "mesh" => ManifestKind::Mesh,
+            _ => continue,
+        };
+        let mut hashes = Vec::new();
+        let mut color = None;
+        let mut depth = None;
+        for part in parts.into_iter().skip(1) {
+            if let Some(rest) = part.strip_prefix("color=") {
+                color = parse_color_list(rest);
+                continue;
+            }
+            if let Some(rest) = part.strip_prefix("depth=") {
+                depth = parse_depth_value(rest);
+                continue;
+            }
+            if part.contains('=') {
+                continue;
+            }
+            if is_shader_hash(part) {
+                hashes.push(part.to_ascii_lowercase());
+            }
+        }
+        if hashes.is_empty() {
             continue;
         }
-        for hash in parts {
-            if hash.contains('=') {
-                break;
-            }
-            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && seen.insert(hash.to_ascii_lowercase()) {
-                out.push(hash.to_ascii_lowercase());
+        // Same shader pair can appear with different RT formats; keep each descriptor.
+        let key = format!("{kind_s} {} color={color:?} depth={depth:?}", hashes.join(" "));
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(ManifestEntry {
+            kind,
+            hashes,
+            color,
+            depth,
+        });
+    }
+    out
+}
+
+fn parse_pso_manifest(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in parse_pso_manifest_entries(text) {
+        for hash in entry.hashes {
+            if seen.insert(hash.clone()) {
+                out.push(hash);
             }
         }
     }
     out
 }
 
-/// Hashes from `BAREMETAL_PSO_MANIFEST` (`compute`/`render`/`mesh` lines); empty if unset.
+/// Hashes from `BAREMETAL_PSO_MANIFEST` (`compute`/`render`/`mesh` lines); empty if unset/missing.
 fn pso_manifest_hashes() -> Vec<String> {
     let Ok(path) = std::env::var("BAREMETAL_PSO_MANIFEST") else {
         return Vec::new();
@@ -457,7 +569,32 @@ fn pso_manifest_hashes() -> Vec<String> {
     if path.is_empty() || path == "0" {
         return Vec::new();
     }
-    std::fs::read_to_string(path).ok().map(|t| parse_pso_manifest(&t)).unwrap_or_default()
+    match std::fs::read_to_string(path) {
+        Ok(t) => parse_pso_manifest(&t),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A warm offline archive is one file of at least 256 MiB (`BIG_ARCHIVE_BYTES` in `archive.rs`).
+fn pipeline_archive_is_warm() -> bool {
+    const WARM_BYTES: u64 = 256 * 1024 * 1024;
+    let Some(dir) = baremetal_core::Config::load()
+        .ok()
+        .and_then(|c| c.cache_subdir("native-shaders").ok())
+        .map(|d| d.join("metal"))
+    else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        n.starts_with("pipelines-")
+            && n.ends_with(".metalarchive")
+            && e.metadata().map(|m| m.len() >= WARM_BYTES).unwrap_or(false)
+    })
 }
 
 /// Before a run starts the title (`BAREMETAL_PREWARM_FIRST=0` turns it off): the containers the
@@ -549,6 +686,18 @@ pub fn before_title() {
         secs = started.elapsed().as_secs(),
         "shaders translated before the title"
     );
+    // Manifest + already-warm `.metalarchive`: skip the cold compute compile pass so startup
+    // does not block; runtime hits the archive on first bind.
+    if !manifest.is_empty() && pipeline_archive_is_warm() {
+        *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        tracing::info!(
+            manifest = manifest.len(),
+            compute = compute.len(),
+            total_secs = started.elapsed().as_secs(),
+            "pipeline archive already warm; skipping compute prewarm before the title"
+        );
+        return;
+    }
     let compiling = Instant::now();
     let shaders = compute.len();
     PROGRESS.start(2, shaders, None);
@@ -566,6 +715,154 @@ pub fn before_title() {
         total_secs = started.elapsed().as_secs(),
         "compute pipelines made before the title; starting it"
     );
+}
+
+/// Offline replay of a `BAREMETAL_PSO_MANIFEST` file: translate missing kept containers, compile
+/// every recorded compute / render / mesh entry into the Metal pipeline archive, flush to disk.
+pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let dir = baremetal_core::Config::load()?.cache_subdir("native-shaders")?;
+    let Some(_cache) = baremetal_gpu::shader_cache::use_native_cache(dir.clone()) else {
+        anyhow::bail!("no native shader cache in {}", dir.display());
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "manifest entries=0, shaders_translated=0, metal_psos_archived=0, elapsed={:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let entries = parse_pso_manifest_entries(&text);
+    if entries.is_empty() {
+        println!(
+            "manifest entries=0, shaders_translated=0, metal_psos_archived=0, elapsed={:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    let mut want: HashSet<String> = HashSet::new();
+    for e in &entries {
+        want.extend(e.hashes.iter().cloned());
+    }
+    let kept: Vec<PathBuf> = shaders::kept()
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| want.contains(n))
+        })
+        .collect();
+    let threads = jobs.unwrap_or_else(cores).clamp(1, kept.len().max(1));
+    let progress = Progress::new();
+    let (jobs_plan, eta) = TranslationEta::plan(&vec![1024u64; kept.len()], threads, |i| {
+        shaders::read_kept(&kept[i]).is_some_and(|c| shaders::cached(&c))
+    });
+    progress.start(1, kept.len(), Some(eta));
+    let bound: HashSet<&str> = want.iter().map(String::as_str).collect();
+    let ([_cached_ok, translated, _refused, _damaged, _cached_refused], _compute) =
+        translate(&kept, threads, true, &progress, Some(&bound), &jobs_plan);
+
+    let pairs: Vec<_> = shaders::linked_pairs()
+        .into_iter()
+        .filter(|(mesh, pixel)| {
+            fn name(p: &PathBuf) -> Option<&str> {
+                p.file_name().and_then(|n| n.to_str())
+            }
+            name(mesh).is_some_and(|h| want.contains(h))
+                || pixel.as_ref().and_then(name).is_some_and(|h| want.contains(h))
+        })
+        .collect();
+    if !pairs.is_empty() {
+        let _ = link(&pairs, threads.min(pairs.len()).max(1));
+    }
+
+    let containers: std::collections::HashMap<String, PathBuf> = shaders::kept()
+        .into_iter()
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_owned();
+            want.contains(&name).then_some((name, p))
+        })
+        .collect();
+
+    let archived = AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    let workers = jobs.unwrap_or_else(cores).clamp(1, entries.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let Ok(mut offline) = baremetal_gpu::native::offline::Offline::new() else {
+                    return;
+                };
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = entries.get(i) else {
+                        break;
+                    };
+                    let ok = match entry.kind {
+                        ManifestKind::Compute => {
+                            let Some(path) = containers.get(&entry.hashes[0]) else {
+                                continue;
+                            };
+                            let Some(bytes) = shaders::read_kept(path) else {
+                                continue;
+                            };
+                            offline
+                                .compute(&bytes, &format!("compute {}", entry.hashes[0]))
+                                .is_ok()
+                        }
+                        ManifestKind::Render | ManifestKind::Mesh => {
+                            let Some(primary) = containers.get(&entry.hashes[0]).and_then(|p| shaders::read_kept(p))
+                            else {
+                                continue;
+                            };
+                            let pixel = entry
+                                .hashes
+                                .get(1)
+                                .and_then(|h| containers.get(h))
+                                .and_then(|p| shaders::read_kept(p));
+                            let kind = match entry.kind {
+                                ManifestKind::Render => "render",
+                                ManifestKind::Mesh => "mesh",
+                                ManifestKind::Compute => "compute",
+                            };
+                            let mut name = format!("{kind} {}", entry.hashes.join(" "));
+                            if let Some(color) = &entry.color {
+                                name.push_str(&format!(" color={color:?}"));
+                            }
+                            if let Some(depth) = &entry.depth {
+                                name.push_str(&format!(" depth={depth:?}"));
+                            }
+                            offline
+                                .graphics(&primary, pixel.as_deref(), false, &name)
+                                .is_ok()
+                        }
+                    };
+                    if ok {
+                        archived.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let left = baremetal_gpu::save_pipeline_archives(Duration::from_secs(120));
+    if left > 0 {
+        eprintln!("metal: {left} pipelines still queued after manifest prewarm flush");
+    }
+    let archived = archived.load(Ordering::Relaxed);
+    println!(
+        "manifest entries={}, shaders_translated={}, metal_psos_archived={}, elapsed={:.1}s",
+        entries.len(),
+        translated,
+        archived,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 /// Translates the kept containers in `files` on `threads` workers, counting each in `progress`.
@@ -686,6 +983,56 @@ skip-this
                 "0ce887704e52e51d",
             ]
         );
+    }
+
+    #[test]
+    fn parse_pso_manifest_entries_dedupes_and_keeps_descriptor_metadata() {
+        let text = "\
+# comment
+compute B4101C1D5CF8A990
+mesh c5687f9ec96848e8 3847458f4cebb0ba color=[Rgba8UnormSrgb, Rgba8Unorm] depth=Some(D32FloatS8)
+mesh 02df3d73364d5969 color=[] depth=Some(D32FloatS8)
+render 43cfb5b69105e332 0ce887704e52e51d color=[Rgba8Unorm] depth=None
+compute b4101c1d5cf8a990
+render 43cfb5b69105e332 0ce887704e52e51d color=[Rgba8Unorm] depth=None
+";
+        let entries = parse_pso_manifest_entries(text);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0],
+            ManifestEntry {
+                kind: ManifestKind::Compute,
+                hashes: vec!["b4101c1d5cf8a990".into()],
+                color: None,
+                depth: None,
+            }
+        );
+        assert_eq!(entries[1].kind, ManifestKind::Mesh);
+        assert_eq!(
+            entries[1].color,
+            Some(vec!["Rgba8UnormSrgb".into(), "Rgba8Unorm".into()])
+        );
+        assert_eq!(entries[1].depth, Some(Some("D32FloatS8".into())));
+        assert_eq!(entries[2].color, Some(vec![]));
+        assert_eq!(entries[2].depth, Some(Some("D32FloatS8".into())));
+        assert_eq!(entries[3].kind, ManifestKind::Render);
+        assert_eq!(entries[3].depth, Some(None));
+        // Same mesh hashes with different targets stay as two entries.
+        let dual = "\
+mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
+mesh aabbccddeeff0011 color=[Rgba8Unorm] depth=None
+mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
+";
+        assert_eq!(parse_pso_manifest_entries(dual).len(), 2);
+        assert!(parse_pso_manifest_entries("").is_empty());
+        assert!(parse_pso_manifest_entries("# only\n\nskip\n").is_empty());
+    }
+
+    #[test]
+    fn missing_manifest_env_yields_no_hashes() {
+        // Unset / empty / "0" / missing file all return an empty list (never fatal).
+        assert!(parse_pso_manifest("").is_empty());
+        assert!(parse_pso_manifest_entries("not-a-kind deadbeefdeadbeef").is_empty());
     }
 
     /// A container a run kept is, after the warm-up, where the run looks for
