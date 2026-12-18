@@ -4546,6 +4546,126 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         (initial, Some(jobs))
     }
 
+    /// Synchronously probes a `blank` (all-zero on last upload) texture that this submission's
+    /// draws/dispatches are about to sample, queueing it into `self.unloaded` immediately if guest
+    /// memory (e.g. a DirectStorage-streamed character diffuse/head texture read by a 1-shot ped
+    /// skin-bake draw) has since been populated. Returns `(still_blank, queued_upload)`.
+    pub(super) fn probe_referenced_blank(&mut self, owner: usize) -> (bool, bool) {
+        let Some(t) = self.textures.get(&owner) else {
+            return (false, false);
+        };
+        let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
+        if !t.blank || t.info.render_target() || t.gpu_written || is_depth || t.kept_from_memory() {
+            return (false, false);
+        }
+        let (at, size, partial) = (t.info.memory as usize, t.info.size, t.partial);
+        let pools = self.host.memory();
+        let written = probe_nonzero_whole(Some(&pools), at, size, partial, &mut self.probe_buf);
+        if written {
+            if let Some(t) = self.textures.get_mut(&owner) {
+                t.blank = false;
+            }
+            remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &[owner]);
+            self.unloaded.insert(owner);
+            (false, true)
+        } else {
+            (true, false)
+        }
+    }
+
+    /// Synchronously probes a `hot` (`hot_until != 0`) texture this submission is about to sample:
+    /// hashes only the probe sample windows (~50 ns) and queues `self.unloaded` when guest memory
+    /// changed since the last upload. Catches DirectStorage layer-N writes that arrived after
+    /// `t.blank` cleared (layer 0) — `probe_referenced_blank` skips those — before a 1-shot ped
+    /// skin-bake draw under `PROBES_ASYNC=1` (hot round runs one submission late).
+    pub(super) fn probe_referenced_hot(&mut self, owner: usize) -> bool {
+        let Some(t) = self.textures.get(&owner) else {
+            return false;
+        };
+        let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
+        if t.hot_until == 0 || t.blank || t.info.render_target() || t.gpu_written || is_depth || t.kept_from_memory()
+        {
+            return false;
+        }
+        let Some(before) = t.probe else {
+            return false;
+        };
+        let (at, size, partial) = (t.info.memory as usize, t.info.size, t.partial);
+        let layout = t.info.layout.clone();
+        let pools = self.host.memory();
+        let sample = probe_hash(
+            Some(&pools),
+            at,
+            size,
+            Some(&layout),
+            false,
+            partial,
+            &mut self.probe_buf,
+        );
+        if sample != before {
+            self.unloaded.insert(owner);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Synchronously probes any `blank` textures among `keys` (or `frame_names.keys` when `keys`
+    /// is empty under `NAMES_ONCE_A_FRAME`) so direct-table draws never sample stale all-zero
+    /// streamed textures under `PROBES_ASYNC=1` / `PROBE_ONCE_A_FRAME=1`.
+    pub(super) fn probe_named_blanks(&mut self, keys: &FastSet<usize>) {
+        if self.blank_keys.is_empty() {
+            return;
+        }
+        let mut owners = Vec::new();
+        let iter: &FastSet<usize> = if keys.is_empty() {
+            &self.budget.frame_names.keys
+        } else {
+            keys
+        };
+        for &key in iter {
+            let owner = self.owner_of(key);
+            let owner = self.sharing_object(owner).unwrap_or(owner);
+            if self.textures.get(&owner).is_some_and(|t| t.blank) {
+                owners.push(owner);
+            }
+        }
+        if owners.len() > 1 {
+            owners.sort_unstable();
+            owners.dedup();
+        }
+        for owner in owners {
+            self.probe_referenced_blank(owner);
+        }
+    }
+
+    /// Like [`Self::probe_named_blanks`] for hot streamed textures among `keys`.
+    pub(super) fn probe_named_hots(&mut self, keys: &FastSet<usize>) {
+        if self.hot_keys.is_empty() {
+            return;
+        }
+        let mut owners = Vec::new();
+        let iter: &FastSet<usize> = if keys.is_empty() {
+            &self.budget.frame_names.keys
+        } else {
+            keys
+        };
+        for &key in iter {
+            let owner = self.owner_of(key);
+            let owner = self.sharing_object(owner).unwrap_or(owner);
+            if self.textures.get(&owner).is_some_and(|t| t.hot_until != 0 && !t.blank) {
+                owners.push(owner);
+            }
+        }
+        if owners.len() > 1 {
+            owners.sort_unstable();
+            owners.dedup();
+        }
+        for owner in owners {
+            self.probe_referenced_hot(owner);
+        }
+    }
+
     /// Reject results if release/replacement, an upload/copy-back, or GPU ownership intervened.
     #[cfg(target_os = "macos")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {

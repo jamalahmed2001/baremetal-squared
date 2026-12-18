@@ -92,7 +92,7 @@ pub(crate) enum EnsureFastSlot {
     /// `mirrored_ver == mirrored.version()` and `rv_epoch == rv_epoch_now`, neither paged map
     /// nor `resource_versions` has mutated since this slot was verified, enabling a single O(1)
     /// flat check with zero ABA risk.
-    Texture { record: [u8; 12], key: usize, version: u64, rv_epoch: u64, images_ver: u64, mirrored_ver: u64 },
+    Texture { record: [u8; 12], key: usize, owner: usize, version: u64, rv_epoch: u64, images_ver: u64, mirrored_ver: u64 },
     /// Immutable non-texture record (`Constant`, `Unordered`, non-texture `Placed`, `Sampler`).
     NonTextureRecord { record: [u8; 12] },
     /// Live `View::Shader(r, _)` that is a registered non-texture buffer resource at `object_epoch`.
@@ -4051,6 +4051,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     /// One `Draw`/`Dispatch` from a native list walk (shared by indexed + full scans).
+    ///
+    /// Mesh (`DrawCall::Mesh` / `DispatchMesh` / indirect mesh) is recorded as [`Cmd::Draw`], so
+    /// bindless texture indices from mesh pipelines are scanned here the same as VS/PS draws.
     #[inline]
     fn visit_native_cmd(&mut self, title: &Title<B>, list: &NativeList<B>, cmd: &Cmd<B>) {
         // Keep visiting every indexed heap draw: `seen_*` keys skip duplicate (heap, span) work,
@@ -5572,6 +5575,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     Some(EnsureFastSlot::Texture {
                         record: r,
                         key,
+                        owner,
                         version,
                         rv_epoch,
                         ..
@@ -5581,7 +5585,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             || resource_versions.get(key).copied().unwrap_or(0) == *version)
                         && mirrored_cur
                             .get(index)
-                            .is_some_and(|st| st.carries(&record, *key, *version)) =>
+                            .is_some_and(|st| st.carries(&record, *key, *version))
+                        && !self.textures.get(owner).is_some_and(|t| {
+                            (!self.blank_keys.is_empty() && t.blank)
+                                || (!self.hot_keys.is_empty() && t.hot_until != 0)
+                        }) =>
                     {
                         // Refresh so the next On submission can skip resource_versions entirely.
                         *rv_epoch = rv_epoch_now;
@@ -5761,43 +5769,65 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                 }
             }
-            if queue_upload {
-                would_change = true;
-                self.unloaded.insert(owner);
-            }
-            if verify_fast
-                && let Some((p1_rec, Some((fkey, _)))) = fast_skips.get(&index)
-                && crate::native::host::same_record(p1_rec, &record)
-                && (*fkey != key || would_change)
-            {
-                ft::count(Metric::EnsureFastMismatch, 1);
-                tracing::warn!(index, fkey, key, would_change, "BAREMETAL_ENSURE_FAST=verify: cached texture diverged");
-            }
-            if memo.is_some() || verify_fast {
-                let version = self.host.resource_version(key);
-                let stored = !queue_upload
-                    && heap.shows_at(index) == Some(key)
-                    && self.host.texture_at(key).is_some()
-                    && self.host.mirror_carries(heap, index, &record, key, version);
-                if memo.is_some() {
-                    if stored {
-                        self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: Some((key, version)) });
-                    } else {
-                        self.ensure_memo.remove(&(heap.start, index));
+                if queue_upload {
+                    would_change = true;
+                    self.unloaded.insert(owner);
+                }
+                let mut still_blank = false;
+                if !queue_upload && !self.blank_keys.is_empty() {
+                    let (sb, blank_queued) = self.probe_referenced_blank(owner);
+                    still_blank = sb;
+                    if blank_queued {
+                        queue_upload = true;
+                        would_change = true;
+                        found.not_uploaded += 1;
                     }
                 }
-                if verify_fast && let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
-                    dense.set(
-                        index,
+                let mut still_hot = false;
+                if !queue_upload && !self.hot_keys.is_empty() {
+                    still_hot = self.textures.get(&owner).is_some_and(|t| t.hot_until != 0);
+                    if still_hot && self.probe_referenced_hot(owner) {
+                        queue_upload = true;
+                        would_change = true;
+                        found.not_uploaded += 1;
+                    }
+                }
+                if verify_fast
+                    && let Some((p1_rec, Some((fkey, _)))) = fast_skips.get(&index)
+                    && crate::native::host::same_record(p1_rec, &record)
+                    && (*fkey != key || would_change)
+                {
+                    ft::count(Metric::EnsureFastMismatch, 1);
+                    tracing::warn!(index, fkey, key, would_change, "BAREMETAL_ENSURE_FAST=verify: cached texture diverged");
+                }
+                if memo.is_some() || verify_fast {
+                    let version = self.host.resource_version(key);
+                    let stored = !queue_upload
+                        && !still_blank
+                        && !still_hot
+                        && heap.shows_at(index) == Some(key)
+                        && self.host.texture_at(key).is_some()
+                        && self.host.mirror_carries(heap, index, &record, key, version);
+                    if memo.is_some() {
                         if stored {
-                            EnsureFastSlot::Texture {
-                                record,
-                                key,
-                                version,
-                                rv_epoch: self.host.resources_epoch(),
-                                images_ver: heap.images.borrow().of.version(),
-                                mirrored_ver: heap.mirrored.borrow().version(),
-                            }
+                            self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: Some((key, version)) });
+                        } else {
+                            self.ensure_memo.remove(&(heap.start, index));
+                        }
+                    }
+                    if verify_fast && let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
+                        dense.set(
+                            index,
+                            if stored {
+                                EnsureFastSlot::Texture {
+                                    record,
+                                    key,
+                                    owner,
+                                    version,
+                                    rv_epoch: self.host.resources_epoch(),
+                                    images_ver: heap.images.borrow().of.version(),
+                                    mirrored_ver: heap.mirrored.borrow().version(),
+                                }
                         } else {
                             EnsureFastSlot::Empty
                         },
@@ -5872,6 +5902,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let object_epoch = crate::resource::object_epoch();
         let rv_epoch_now = self.host.resources_epoch();
         let has_covered = !self.covered.is_empty();
+        let has_blanks = !self.blank_keys.is_empty();
+        let has_hot = !self.hot_keys.is_empty();
         let cold_heap_evict = self.cold_heap_evict;
         let mut slow = std::mem::take(&mut self.ensure_slow_scratch);
         slow.clear();
@@ -5925,6 +5957,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     Some(EnsureFastSlot::Texture {
                         record: r,
                         key,
+                        owner,
                         version,
                         rv_epoch,
                         images_ver,
@@ -5953,7 +5986,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             }
                             ok
                         };
-                        if still_valid {
+                        let needs_probe = self.textures.get(owner).is_some_and(|t| {
+                            (has_blanks && t.blank) || (has_hot && t.hot_until != 0)
+                        });
+                        if still_valid && !needs_probe {
                             if (has_covered && self.covered.contains_key(key)) || cold_heap_evict {
                                 touch_covered.push(*key);
                             }
@@ -6119,8 +6155,27 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if queue_upload {
                     self.unloaded.insert(owner);
                 }
+                let mut still_blank = false;
+                if !queue_upload && !self.blank_keys.is_empty() {
+                    let (sb, blank_queued) = self.probe_referenced_blank(owner);
+                    still_blank = sb;
+                    if blank_queued {
+                        queue_upload = true;
+                        found.not_uploaded += 1;
+                    }
+                }
+                let mut still_hot = false;
+                if !queue_upload && !self.hot_keys.is_empty() {
+                    still_hot = self.textures.get(&owner).is_some_and(|t| t.hot_until != 0);
+                    if still_hot && self.probe_referenced_hot(owner) {
+                        queue_upload = true;
+                        found.not_uploaded += 1;
+                    }
+                }
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
+                    && !still_blank
+                    && !still_hot
                     && shows_key
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
@@ -6131,6 +6186,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             EnsureFastSlot::Texture {
                                 record,
                                 key,
+                                owner,
                                 version,
                                 rv_epoch: self.host.resources_epoch(),
                                 images_ver: heap.images.borrow().of.version(),
@@ -6756,6 +6812,137 @@ mod tests {
             (steady_after_bump.textures, steady_after_bump.null, steady_after_bump.made, steady_after_bump.still_null),
             (off_bump.textures, off_bump.null, off_bump.made, off_bump.still_null),
         );
+        drop((memory, slots));
+    }
+
+    /// A texture whose first upload saw all zeros (`t.blank = true`, `t.uploads = 1`) must be
+    /// synchronously probed when a subsequent heap-indexed draw references it: while still all
+    /// zeros it stays out of the `EnsureFastSlot::Texture` memo, and once guest memory is written
+    /// (e.g. DirectStorage completing before a 1-shot ped skin-bake draw) it is immediately marked
+    /// non-blank, removed from `blank_keys`, and queued in `unloaded` for upload before the draw.
+    #[test]
+    fn ensure_sources_synchronously_probes_blank_texture_when_populated() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let mut memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let texture = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = texture as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let index = 3usize;
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, View::Shader(key, None));
+
+        // Realize and run an initial sync while guest memory is still all zeros -> `t.blank = true`.
+        let info = crate::resource::texture_info(texture).expect("texture info");
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        assert!(t.host.mirror(handle).is_ok_and(|done| done));
+        let initial_jobs = t.sync_jobs_within(None);
+        assert!(!initial_jobs.is_empty(), "initial sync queues upload for new texture");
+        let prepared = crate::native::textures::prepare(&initial_jobs);
+        t.sync_apply(prepared);
+        assert!(t.textures[&key].blank, "all-zero initial upload must mark texture blank");
+        assert!(t.blank_keys.contains(&key), "blank texture must be in blank_keys");
+        assert!(t.unloaded.is_empty());
+
+        // Referenced while still all zeros: must NOT memoize as a fast Texture hit or queue upload.
+        let still_zero = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(still_zero.textures, 1);
+        assert_eq!(still_zero.not_uploaded, 0);
+        assert!(!t.unloaded.contains(&key));
+        assert!(t.textures[&key].blank);
+        assert!(
+            matches!(t.ensure_dense[&heap.start].get(index), EnsureFastSlot::Empty),
+            "still-blank texture must not be memoed as EnsureFastSlot::Texture"
+        );
+
+        // Guest DirectStorage writes skin pixels right before the 1-shot ped skin-bake draw.
+        memory[0] = 0xFF80_6040;
+        let populated = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(populated.textures, 1);
+        assert_eq!(populated.not_uploaded, 1, "populated blank texture must be queued before the bake draw");
+        assert!(t.unloaded.contains(&key), "populated blank texture must enter self.unloaded");
+        assert!(!t.textures[&key].blank, "populated texture must clear t.blank");
+        assert!(!t.blank_keys.contains(&key), "populated texture must leave blank_keys");
+
+        // Once uploaded, subsequent lookups hit EnsureFastSlot::Texture at O(1).
+        t.unloaded.remove(&key);
+        let after = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(after.not_uploaded, 0);
+        let fast = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(fast.memo_hits, 1, "non-blank texture hits O(1) fast slot");
+
+        drop((memory, slots));
+    }
+
+    /// A streamed texture that left `blank` after layer 0 but stays `hot_until != 0` must be
+    /// sample-probed synchronously: a later layer write that changes probe samples queues
+    /// `unloaded` before the ped skin-bake draw (blank probe alone misses this case).
+    #[test]
+    fn ensure_sources_synchronously_probes_hot_texture_when_sample_changes() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let mut memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let texture = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = texture as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let index = 3usize;
+        let handle = start + index as u64 * 32;
+        crate::descriptor::record(handle, View::Shader(key, None));
+
+        let info = crate::resource::texture_info(texture).expect("texture info");
+        t.texture_created(key, info);
+        assert!(t.realize(key));
+        assert!(t.host.mirror(handle).is_ok_and(|done| done));
+        // Upload #1 (all zeros) marks blank; upload #2 (layer-0 populated) marks hot_until != 0.
+        let j1 = t.sync_jobs_within(None);
+        assert!(!j1.is_empty());
+        t.sync_apply(crate::native::textures::prepare(&j1));
+        assert!(t.textures[&key].blank);
+        memory[0] = 0x1122_3344;
+        let j2 = t.sync_jobs_within(None);
+        assert!(!j2.is_empty());
+        t.sync_apply(crate::native::textures::prepare(&j2));
+        assert!(!t.textures[&key].blank, "layer-0 upload must clear blank");
+        assert!(t.textures[&key].hot_until != 0, "second upload must mark texture hot");
+        assert!(t.textures[&key].probe.is_some(), "upload must stash probe samples");
+        assert!(t.hot_keys.contains(&key));
+        assert!(t.unloaded.is_empty());
+
+        // Unchanged samples while hot: no upload, and must not memoize as EnsureFastSlot::Texture.
+        let steady = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(steady.not_uploaded, 0);
+        assert!(!t.unloaded.contains(&key));
+        assert!(
+            matches!(t.ensure_dense[&heap.start].get(index), EnsureFastSlot::Empty),
+            "still-hot texture must not be memoed as EnsureFastSlot::Texture"
+        );
+
+        // Layer-1 DirectStorage write hits a probe sample window before the 1-shot bake draw.
+        memory[0] = 0xFF80_6040;
+        let changed = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(changed.not_uploaded, 1, "changed hot sample must queue before the bake draw");
+        assert!(t.unloaded.contains(&key), "changed hot texture must enter self.unloaded");
+
+        // Once cool, the fast slot may memoize.
+        t.unloaded.remove(&key);
+        t.textures.get_mut(&key).unwrap().hot_until = 0;
+        t.hot_keys.retain(|&k| k != key);
+        let after = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(after.not_uploaded, 0);
+        let fast = t.ensure_sources_with_fast(&heap, &[index], "ped_bake", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(fast.memo_hits, 1, "cooled texture hits O(1) fast slot");
+
         drop((memory, slots));
     }
 
