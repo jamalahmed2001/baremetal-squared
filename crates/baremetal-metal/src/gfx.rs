@@ -4490,6 +4490,8 @@ impl Metal {
 
         let owed = std::sync::Arc::new(Owed::of(events, work.passes, work.signals.len()));
         let Some(_commit_gate) = RESIDENCY.changes() else {
+            // stop_gpu: encoder still open — free the allocator slot before CPU-recovering owed.
+            mtl4.abort_encode(enc, mark);
             owed.recover();
             owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
             if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4513,9 +4515,7 @@ impl Metal {
 
         let _submitting = SubmittingGuard::enter();
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
-        mtl4.end_encode(enc);
-        mtl4.commit();
-        mtl4.signal_event(&mtl4.completion_event, mark);
+        mtl4.end_and_commit(enc, mark);
         mtl4.signal_event(&queue.2, queue.3.get());
         for (ev, raw) in &signal_pairs {
             mtl4.signal_event(ev, *raw);

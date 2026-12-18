@@ -98,6 +98,117 @@ pub(super) fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: 
     crate::encode_parallel::worker_count(max_chunks)
 }
 
+/// `BAREMETAL_MAX_PASSES_PER_CB` (default 0 = off): opt-in passes-per-CB cap for watchdog splits.
+fn max_passes_per_cb() -> usize {
+    #[cfg(test)]
+    if let Some(over) = MAX_PASSES_PER_CB_TEST.with(|c| c.get()) {
+        return over;
+    }
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("BAREMETAL_MAX_PASSES_PER_CB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static MAX_PASSES_PER_CB_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_max_passes_per_cb_for_test(v: Option<usize>) {
+    MAX_PASSES_PER_CB_TEST.with(|c| c.set(v));
+}
+
+/// Exclusive end of the atomic run at `start` (clear-fold or mergeable render run).
+fn watchdog_atomic_run_end(passes: &[Pass<'_, Metal>], start: usize) -> usize {
+    let len = passes.len();
+    if start >= len {
+        return start;
+    }
+    if let Some((fold_start, target_idx)) = plan_multi_clear_fold(passes, start, len)
+        && fold_start == start
+    {
+        return (target_idx + 1).min(len);
+    }
+    if let Pass::Render(rp) = &passes[start]
+        && !rp.draws.is_empty()
+    {
+        let mut end = start + 1;
+        while end < len {
+            match &passes[end] {
+                Pass::Render(next) if is_skippable_noop_render(next) => end += 1,
+                Pass::Render(next) if can_merge_render_passes(rp, next) => end += 1,
+                _ => break,
+            }
+        }
+        return end;
+    }
+    start + 1
+}
+
+/// Split `passes` into ≤`max_passes` CB chunks at safe boundaries; only the final chunk signals.
+fn split_pass_chunks_for_watchdog(
+    passes: &[Pass<'_, Metal>],
+    max_passes: usize,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let n = passes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if max_passes == 0 || n <= max_passes {
+        return vec![(0..n, true)];
+    }
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let end = watchdog_atomic_run_end(passes, i).max(i + 1).min(n);
+        groups.push(i..end);
+        i = end;
+    }
+    let mut chunks: Vec<(std::ops::Range<usize>, bool)> = Vec::with_capacity(groups.len());
+    let mut g = 0;
+    while g < groups.len() {
+        let start = groups[g].start;
+        let mut end = groups[g].end;
+        let mut count = end - start;
+        let mut g_end = g + 1;
+        while g_end < groups.len() {
+            let next_len = groups[g_end].end - groups[g_end].start;
+            if count + next_len > max_passes {
+                break;
+            }
+            end = groups[g_end].end;
+            count += next_len;
+            g_end += 1;
+        }
+        chunks.push((start..end, false));
+        g = g_end;
+    }
+    if let Some(last) = chunks.last_mut() {
+        last.1 = true;
+    }
+    chunks
+}
+
+/// Full-span range when the cap is off/fits; otherwise watchdog split ranges.
+fn watchdog_submit_chunk_ranges(
+    passes: &[Pass<'_, Metal>],
+    max_passes: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if max_passes == 0 || passes.len() <= max_passes {
+        return vec![0..passes.len()];
+    }
+    split_pass_chunks_for_watchdog(passes, max_passes)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect()
+}
+
 impl Metal {
     /// Encodes a large render pass using `MTLParallelRenderCommandEncoder` with 2–4 subordinate
     /// encoders created in draw order on the coordinator and encoded in parallel across workers.
@@ -330,8 +441,7 @@ impl Metal {
             return None;
         }
         let fence_on_barrier = fence_on_barrier();
-        // `BAREMETAL_QUEUE_FENCE_ORDER`: keep the whole submission as one CB so consecutive
-        // submissions chain on the persistent queue fence instead of a shared-event drain.
+        // `BAREMETAL_QUEUE_FENCE_ORDER`: one CB (or watchdog-split FIFO CBs via MAX_PASSES_PER_CB).
         if self.queue_fence_order
             && queue.1.get()
             && !fence_on_barrier
@@ -339,12 +449,8 @@ impl Metal {
             && !work.passes.is_empty()
         {
             let guest = std::mem::take(guest);
-            return Some(self.submit_passes_parallel_chunks(
-                queue,
-                work,
-                guest,
-                &[0..work.passes.len()],
-            ));
+            let chunks = watchdog_submit_chunk_ranges(work.passes, max_passes_per_cb());
+            return Some(self.submit_passes_parallel_chunks(queue, work, guest, &chunks));
         }
         let max_workers =
             parallel_max_workers(work.passes.len(), per, self.passes_per_buffer.is_some());
@@ -6054,6 +6160,244 @@ mod tbdr_load_elide_tests {
         );
 
         set_tbdr_load_elide_for_test(None);
+    }
+}
+
+#[cfg(test)]
+mod watchdog_cb_chunk_tests {
+    use super::{
+        can_merge_render_passes, max_passes_per_cb, plan_multi_clear_fold,
+        set_max_passes_per_cb_for_test, split_pass_chunks_for_watchdog, watchdog_submit_chunk_ranges,
+        Metal, RenderPipeline, Texture,
+    };
+    use baremetal_backend::backend::{Heaps, RootArgs};
+    use baremetal_backend::resources::{
+        ColorTarget, Draw, DrawCall, DrawState, Format, Pass, RenderPass, ResourceBackend as _,
+        TextureDesc, Topology,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+    fn empty_blit<'a>() -> Pass<'a, Metal> {
+        Pass::Blit(Vec::new())
+    }
+
+    fn assert_chunks_cover_exactly(chunks: &[(std::ops::Range<usize>, bool)], n: usize) {
+        assert!(!chunks.is_empty() || n == 0);
+        if n == 0 {
+            return;
+        }
+        assert_eq!(chunks.first().unwrap().0.start, 0);
+        assert_eq!(chunks.last().unwrap().0.end, n);
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].0.end, w[1].0.start, "chunks must be contiguous");
+            assert!(!w[0].1, "only the final chunk may carry the completion signal");
+        }
+        assert!(chunks.last().unwrap().1, "final chunk must carry completion signal");
+        let covered: usize = chunks.iter().map(|(r, _)| r.len()).sum();
+        assert_eq!(covered, n, "chunks must cover every pass with no drops/duplicates");
+    }
+
+    #[test]
+    fn max_passes_per_cb_test_override_and_zero_off() {
+        set_max_passes_per_cb_for_test(Some(0));
+        assert_eq!(max_passes_per_cb(), 0);
+        set_max_passes_per_cb_for_test(Some(12));
+        assert_eq!(max_passes_per_cb(), 12);
+        set_max_passes_per_cb_for_test(None);
+    }
+
+    #[test]
+    fn zero_or_under_cap_returns_single_signaling_chunk() {
+        let passes = [empty_blit(), empty_blit(), empty_blit(), empty_blit()];
+        let off = split_pass_chunks_for_watchdog(&passes, 0);
+        assert_eq!(off, vec![(0..4, true)]);
+        let fits = split_pass_chunks_for_watchdog(&passes, 4);
+        assert_eq!(fits, vec![(0..4, true)]);
+        let still_fits = split_pass_chunks_for_watchdog(&passes, 8);
+        assert_eq!(still_fits, vec![(0..4, true)]);
+        assert_eq!(watchdog_submit_chunk_ranges(&passes, 0), vec![0..4]);
+        assert_eq!(watchdog_submit_chunk_ranges(&passes, 4), vec![0..4]);
+    }
+
+    #[test]
+    fn oversized_submit_splits_ordered_chunks_covering_all_passes() {
+        let passes: Vec<Pass<'_, Metal>> = (0..10).map(|_| empty_blit()).collect();
+        let chunks = split_pass_chunks_for_watchdog(&passes, 3);
+        assert_chunks_cover_exactly(&chunks, 10);
+        assert_eq!(
+            chunks.iter().map(|(r, s)| (r.clone(), *s)).collect::<Vec<_>>(),
+            vec![
+                (0..3, false),
+                (3..6, false),
+                (6..9, false),
+                (9..10, true),
+            ]
+        );
+        let ranges = watchdog_submit_chunk_ranges(&passes, 3);
+        assert_eq!(ranges, vec![0..3, 3..6, 6..9, 9..10]);
+    }
+
+    #[test]
+    fn only_final_chunk_carries_completion_signal() {
+        let passes: Vec<Pass<'_, Metal>> = (0..7).map(|_| empty_blit()).collect();
+        let chunks = split_pass_chunks_for_watchdog(&passes, 2);
+        assert_chunks_cover_exactly(&chunks, 7);
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().rev().skip(1).all(|(_, sig)| !*sig));
+        assert!(chunks.last().unwrap().1);
+    }
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn test_pipe(m: &Metal) -> RenderPipeline {
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint i [[vertex_id]]) {
+                        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }
+                    fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("v"))
+                .unwrap(),
+        ));
+        desc.setFragmentFunction(Some(
+            &library
+                .newFunctionWithName(&NSString::from_str("f"))
+                .unwrap(),
+        ));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .unwrap(),
+        )
+    }
+
+    fn arrays_draw<'a>(pipe: &'a RenderPipeline) -> Draw<'a, Metal> {
+        Draw {
+            pipeline: pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: Default::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }
+    }
+
+    fn clear_color<'a>(tex: &'a Texture, v: [f64; 4]) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: Some(v),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn draw_pass<'a>(tex: &'a Texture, pipe: &'a RenderPipeline) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: None,
+            }],
+            depth: None,
+            draws: vec![arrays_draw(pipe)],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn does_not_split_clear_fold_pair() {
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let clear = clear_color(&tex, [0.0, 0.0, 0.0, 1.0]);
+        let draw = draw_pass(&tex, &pipe);
+        let pad0 = empty_blit();
+        let pad1 = empty_blit();
+        let passes = [
+            pad0,
+            Pass::Render(clear),
+            Pass::Render(draw),
+            pad1,
+        ];
+        assert_eq!(plan_multi_clear_fold(&passes, 1, passes.len()), Some((1, 2)));
+        let chunks = split_pass_chunks_for_watchdog(&passes, 1);
+        assert_chunks_cover_exactly(&chunks, 4);
+        assert!(
+            chunks.iter().all(|(r, _)| !(r.contains(&1) ^ r.contains(&2))),
+            "clear-fold pair must not straddle a chunk boundary"
+        );
+    }
+
+    #[test]
+    fn does_not_split_mergeable_render_pass_pair() {
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let a = draw_pass(&tex, &pipe);
+        let b = draw_pass(&tex, &pipe);
+        assert!(can_merge_render_passes(&a, &b));
+        let passes = [
+            empty_blit(),
+            Pass::Render(a),
+            Pass::Render(b),
+            empty_blit(),
+        ];
+        let chunks = split_pass_chunks_for_watchdog(&passes, 1);
+        assert_chunks_cover_exactly(&chunks, 4);
+        assert!(
+            chunks.iter().all(|(r, _)| !(r.contains(&1) ^ r.contains(&2))),
+            "mergeable render passes must stay in the same chunk"
+        );
+    }
+
+    #[test]
+    fn empty_passes_yield_no_chunks() {
+        let passes: [Pass<'_, Metal>; 0] = [];
+        assert!(split_pass_chunks_for_watchdog(&passes, 4).is_empty());
+        assert_eq!(watchdog_submit_chunk_ranges(&passes, 4), vec![0..0]);
     }
 }
 
