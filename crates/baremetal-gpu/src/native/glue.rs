@@ -6627,9 +6627,12 @@ fn with_compute_dispatch(
         } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
             .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
         {
-            // BVH builder stages always translate synchronously (even past the frame budget).
+            // BVH builder stages and 2D skin/outfit/decal bake compute compressors
+            // (`BAREMETAL_PIPELINE_WAIT_BAKE=1`, <= 48 KiB) always translate synchronously so
+            // NPC faces/outfits can never bake pitch black.
             let builder = crate::pipeline::is_builder(l.pipeline as This);
-            if builder {
+            let bake_compute = is_bake_pipeline(&TargetFormats::default(), Some(l.pipeline));
+            if builder || bake_compute {
                 return Some(ComputeCold::Translate(shader));
             }
             // Opt-in cold defer, or the usual past-budget put-off: never block the render thread
