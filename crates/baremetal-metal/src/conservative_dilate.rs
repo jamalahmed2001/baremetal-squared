@@ -610,6 +610,34 @@ void baremetal_conservative_dilate_mesh(
         float4 c2 = load_pos(payload.vertex_data, i2);
 
         if (all(isfinite(c0)) && all(isfinite(c1)) && all(isfinite(c2))) {{
+            // Cheap reject before 4D clip/dilation when all verts are in front of w=0:
+            // off-screen frustum (with half-pixel dilate margin) and back/front-face cull.
+            bool early_reject = false;
+            if ((c0.w >= 1e-6f) && (c1.w >= 1e-6f) && (c2.w >= 1e-6f)) {{
+                float2 n0 = c0.xy / c0.w;
+                float2 n1 = c1.xy / c1.w;
+                float2 n2 = c2.xy / c2.w;
+                if (all(isfinite(n0)) && all(isfinite(n1)) && all(isfinite(n2))) {{
+                    float hx_e = uniforms.half_px_ndc.x;
+                    float hy_e = uniforms.half_px_ndc.y;
+                    float x_min_e = min(n0.x, min(n1.x, n2.x)) - hx_e;
+                    float x_max_e = max(n0.x, max(n1.x, n2.x)) + hx_e;
+                    float y_min_e = min(n0.y, min(n1.y, n2.y)) - hy_e;
+                    float y_max_e = max(n0.y, max(n1.y, n2.y)) + hy_e;
+                    if (x_max_e < -1.0f || x_min_e > 1.0f || y_max_e < -1.0f || y_min_e > 1.0f) {{
+                        early_reject = true;
+                    }} else if (cull_mode != 0u) {{
+                        float sa_e = cross2(n1 - n0, n2 - n0);
+                        if (isfinite(sa_e) && sa_e != 0.0f) {{
+                            bool ccw_e = (sa_e > 0.0f);
+                            bool front_e = front_ccw ? ccw_e : !ccw_e;
+                            early_reject = (cull_mode == 1u && front_e) || (cull_mode == 2u && !front_e);
+                        }}
+                    }}
+                }}
+            }}
+
+            if (!early_reject) {{
             hpos[0] = c0; hpos[1] = c1; hpos[2] = c2;
             hbar[0] = float3(1.0f, 0.0f, 0.0f);
             hbar[1] = float3(0.0f, 1.0f, 0.0f);
@@ -720,6 +748,7 @@ void baremetal_conservative_dilate_mesh(
                     }}
                 }}
             }}
+            }} // !early_reject
         }}
     }}
 
@@ -1259,6 +1288,18 @@ mod tests {
         let msl = generate_dilate_mesh_msl(&layout);
         assert!(msl.contains("uint v0 [[user(texcoord3)]] [[flat]];"), "{msl}");
         assert!(msl.contains("float4 sv_position0 [[position]];"), "{msl}");
+        // Early frustum + backface cull must run before 4D clip/dilation.
+        assert!(
+            msl.contains("x_max_e < -1.0f || x_min_e > 1.0f || y_max_e < -1.0f || y_min_e > 1.0f"),
+            "mesh must early-reject off-screen triangles before clip: {msl}"
+        );
+        assert!(msl.contains("early_reject"), "mesh must gate dilation on early_reject: {msl}");
+        let early_at = msl.find("early_reject = true").expect("frustum early_reject");
+        let clip_at = msl.find("clip_poly_4d").expect("4D clip");
+        assert!(
+            early_at < clip_at,
+            "frustum/backface early reject must precede clip_poly_4d"
+        );
 
         // Stage-in inputs present -> fail closed.
         let with_stage_in = r#"{

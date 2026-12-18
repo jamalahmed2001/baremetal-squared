@@ -40,6 +40,8 @@ pub fn track_compute_hazards() -> bool {
 }
 
 /// `BAREMETAL_COMPUTE_WAVE_NARROW=1`: per-wave barrier narrowing (default off).
+/// When on, Buffers-only waves skip Textures flushes and defer Textures debt across buffer-only
+/// waves until a tex/typed reader (see `wave_narrow_scope_deferred`).
 pub(super) fn wave_narrow_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_WAVE_NARROW").as_deref() == Ok("1"))

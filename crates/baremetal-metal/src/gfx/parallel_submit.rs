@@ -789,6 +789,7 @@ fn encode_piece_passes<'p>(
     let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
     let merge_blits = merge_blits_enabled();
+    let merge_buffer_blits = merge_buffer_blits_enabled();
     let tbdr_elide = tbdr_load_elide_enabled();
     let mut cleared_colors = ClearedColorTracker::default();
     let mut side_wait: Option<u64> = None;
@@ -864,8 +865,8 @@ fn encode_piece_passes<'p>(
                 encode_compute_planned_worker(shared, ctx, cb, planned, order_ref)
             }
             Pass::Render(rp) => {
-                let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                 // Elide empty non-clear renders without consuming pending folded clears.
+                // Do not count PassesRender for elided noops (avoids inflating the metric).
                 if is_noop_empty_render_pass(
                     rp.draws.len(),
                     rp.color.iter().any(|c| c.clear.is_some()),
@@ -877,6 +878,7 @@ fn encode_piece_passes<'p>(
                 ) {
                     Ok(())
                 } else {
+                    let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                     let fc = take_compatible_folded_clears(&mut folded_clears, rp);
                     // Cap before a later multi_clear_fold so fold-into-draw still wins.
                     let coalesced = if fc.is_empty() && clear_fold_enabled() {
@@ -1010,8 +1012,14 @@ fn encode_piece_passes<'p>(
                 if let Some(Some(prep)) = ambient_passes.get(n) {
                     prep.encode(cb, order_ref, None)
                 } else {
-                    let merge_end =
-                        blit_merge_run_end_ambient(passes, ambient_passes, n, range.end, merge_blits);
+                    let merge_end = blit_merge_run_end_ambient(
+                        passes,
+                        ambient_passes,
+                        n,
+                        range.end,
+                        merge_blits,
+                        merge_buffer_blits,
+                    );
                     consumed = merge_end - n;
                     for i in n + 1..merge_end {
                         compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
@@ -2216,9 +2224,11 @@ pub(super) fn finish_gate_compute_fence(
     }
 }
 
+/// Clear-fold is on by default (gap-aware fold into later draws / coalesced clear encoders).
+/// Set `BAREMETAL_CLEAR_FOLD=0` to disable.
 fn clear_fold_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"));
+    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() != Ok("0"));
     #[cfg(test)]
     if let Some(override_on) = TEST_CLEAR_FOLD.with(|c| c.get()) {
         return override_on;
@@ -2236,11 +2246,12 @@ fn set_clear_fold_for_test(on: Option<bool>) {
     TEST_CLEAR_FOLD.with(|c| c.set(on));
 }
 
-/// `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1` (default off): skip empty 0-draw passes with no clears/resolve.
+/// Empty 0-draw Load/Store noops are elided by default. Set `BAREMETAL_ELIDE_NOOP_RENDER_PASS=0`
+/// to keep opening empty render encoders (debug only).
 #[inline]
 fn elide_noop_render_pass_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_ELIDE_NOOP_RENDER_PASS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ELIDE_NOOP_RENDER_PASS").as_deref() != Ok("0"))
 }
 
 /// True when a render pass has zero draws, no color/depth/stencil clears, and no MSAA resolve.
@@ -2274,9 +2285,11 @@ fn is_skippable_noop_render(rp: &RenderPass<'_, Metal>) -> bool {
         )
 }
 
+/// Same-attachment consecutive render passes merge by default. Set `BAREMETAL_MERGE_RENDER_PASSES=0`
+/// to encode each pass as its own MTLRenderCommandEncoder.
 fn merge_render_passes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() != Ok("0"))
 }
 
 fn merge_same_targets_enabled() -> bool {
@@ -2284,13 +2297,26 @@ fn merge_same_targets_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_SAME_TARGETS").as_deref() == Ok("1"))
 }
 
-/// `BAREMETAL_MERGE_BLITS` (default OFF; opt-in `"1"`): consecutive non-ambient `Pass::Blit`s share
-/// one `MTLBlitCommandEncoder` instead of opening/closing an encoder per pass.
-/// Kept opt-in because merging blits across consecutive passes caused GPU command-buffer timeouts
-/// (`kIOGPUCommandBufferCallbackErrorTimeout` code 2) in world runs.
+/// `BAREMETAL_MERGE_BLITS=1`: consecutive non-ambient `Pass::Blit`s share one encoder (all op kinds).
+/// Full merge stays opt-in — mixing texture copies across passes timed out on world runs
+/// (`kIOGPUCommandBufferCallbackErrorTimeout` code 2). Buffer-only Fill/Copy runs merge by default
+/// via [`merge_buffer_blits_enabled`].
 fn merge_blits_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() == Ok("1"))
+}
+
+/// Merge consecutive blit passes when every op is buffer Fill or buffer Copy (no texture traffic).
+/// Default on; set `BAREMETAL_MERGE_BUFFER_BLITS=0` to disable.
+fn merge_buffer_blits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BUFFER_BLITS").as_deref() != Ok("0"))
+}
+
+#[inline]
+fn blit_ops_buffer_only(ops: &[BlitOp<'_, Metal>]) -> bool {
+    ops.iter()
+        .all(|op| matches!(op, BlitOp::Fill { .. } | BlitOp::Copy { .. }))
 }
 
 /// `BAREMETAL_HOIST_RENDER_GATES=1` (default off): one gate compute encoder for a run of
@@ -2645,14 +2671,26 @@ fn is_prepared_ambient(ambient_passes: &[Option<ambient::PreparedAmbient>], n: u
 
 /// Exclusive end of a consecutive non-ambient `Pass::Blit` run starting at `start`.
 /// `ambient[i] == true` marks a prepared ambient slot that breaks the run (must not be merged).
+/// `merge_all`: any blit ops; `merge_buffer_only`: only Fill/Copy buffer ops (default-on path).
 fn blit_merge_run_end(
     passes: &[Pass<'_, Metal>],
     ambient: &[bool],
     start: usize,
     range_end: usize,
-    merge_enabled: bool,
+    merge_all: bool,
+    merge_buffer_only: bool,
 ) -> usize {
-    if !merge_enabled || start >= range_end {
+    if start >= range_end {
+        return range_end;
+    }
+    if !merge_all && !merge_buffer_only {
+        return (start + 1).min(range_end);
+    }
+    let Pass::Blit(start_ops) = &passes[start] else {
+        return (start + 1).min(range_end);
+    };
+    let buffer_run = merge_buffer_only && !merge_all && blit_ops_buffer_only(start_ops);
+    if !merge_all && !buffer_run {
         return (start + 1).min(range_end);
     }
     let mut end = start + 1;
@@ -2660,10 +2698,11 @@ fn blit_merge_run_end(
         if ambient.get(end).copied().unwrap_or(false) {
             break;
         }
-        if matches!(&passes[end], Pass::Blit(_)) {
-            end += 1;
-        } else {
-            break;
+        match &passes[end] {
+            Pass::Blit(ops) if merge_all || (buffer_run && blit_ops_buffer_only(ops)) => {
+                end += 1;
+            }
+            _ => break,
         }
     }
     end
@@ -2674,9 +2713,20 @@ fn blit_merge_run_end_ambient(
     ambient_passes: &[Option<ambient::PreparedAmbient>],
     start: usize,
     range_end: usize,
-    merge_enabled: bool,
+    merge_all: bool,
+    merge_buffer_only: bool,
 ) -> usize {
-    if !merge_enabled || start >= range_end {
+    if start >= range_end {
+        return range_end;
+    }
+    if !merge_all && !merge_buffer_only {
+        return (start + 1).min(range_end);
+    }
+    let Pass::Blit(start_ops) = &passes[start] else {
+        return (start + 1).min(range_end);
+    };
+    let buffer_run = merge_buffer_only && !merge_all && blit_ops_buffer_only(start_ops);
+    if !merge_all && !buffer_run {
         return (start + 1).min(range_end);
     }
     let mut end = start + 1;
@@ -2684,10 +2734,11 @@ fn blit_merge_run_end_ambient(
         if is_prepared_ambient(ambient_passes, end) {
             break;
         }
-        if matches!(&passes[end], Pass::Blit(_)) {
-            end += 1;
-        } else {
-            break;
+        match &passes[end] {
+            Pass::Blit(ops) if merge_all || (buffer_run && blit_ops_buffer_only(ops)) => {
+                end += 1;
+            }
+            _ => break,
         }
     }
     end
@@ -3789,7 +3840,7 @@ fn encode_render_worker(
 mod blit_merge_tests {
     use super::{blit_merge_run_end, collect_blit_ops, copy_blit_op, Buffer, Metal};
     use baremetal_backend::backend::ComputeBackend as _;
-    use baremetal_backend::resources::{BlitOp, Pass};
+    use baremetal_backend::resources::{BlitOp, Format, Pass, ResourceBackend as _, TextureDesc};
 
     fn empty_blit<'a>() -> Pass<'a, Metal> {
         Pass::Blit(Vec::new())
@@ -3805,17 +3856,23 @@ mod blit_merge_tests {
         let passes = [empty_blit(), empty_blit(), empty_blit()];
         let ambient = [false, false, false];
         assert_eq!(
-            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true, false),
             3,
-            "merge ON collapses consecutive Blits into one encoder run"
+            "merge_all ON collapses consecutive Blits into one encoder run"
         );
         assert_eq!(
-            blit_merge_run_end(&passes, &ambient, 0, passes.len(), false),
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), false, false),
             1,
-            "merge OFF encodes one Blit pass per encoder"
+            "both merge flags OFF encodes one Blit pass per encoder"
         );
-        assert_eq!(blit_merge_run_end(&passes, &ambient, 1, passes.len(), true), 3);
-        assert_eq!(blit_merge_run_end(&passes, &ambient, 2, passes.len(), true), 3);
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 1, passes.len(), true, false),
+            3
+        );
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 2, passes.len(), true, false),
+            3
+        );
     }
 
     #[test]
@@ -3824,12 +3881,15 @@ mod blit_merge_tests {
         // Index 2 is a prepared ambient slot (breaks merge); indices 0..2 merge, then stop.
         let ambient = [false, false, true, false];
         assert_eq!(
-            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true, false),
             2,
             "prepared ambient at index 2 must break the merge run"
         );
         // Starting after the ambient slot, remaining Blits merge again.
-        assert_eq!(blit_merge_run_end(&passes, &ambient, 3, passes.len(), true), 4);
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 3, passes.len(), true, false),
+            4
+        );
     }
 
     #[test]
@@ -3850,7 +3910,7 @@ mod blit_merge_tests {
         let passes = [blit0, blit1, render, blit2];
         let ambient = [false; 4];
         assert_eq!(
-            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true, false),
             2,
             "Render pass must break consecutive Blit merging"
         );
@@ -3868,6 +3928,67 @@ mod blit_merge_tests {
             _ => panic!("collect_blit_ops must preserve Fill ops across the merged run"),
         }
         let _ = copy_blit_op(&merged[0]);
+    }
+
+    #[test]
+    fn buffer_only_fill_blits_merge_without_full_merge_flag() {
+        let Ok(m) = Metal::new() else { return };
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let passes = [
+            fill_blit((&buf, ptr), 16, 1),
+            fill_blit((&buf, ptr), 8, 2),
+            fill_blit((&buf, ptr), 4, 3),
+        ];
+        let ambient = [false; 3];
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), false, true),
+            3,
+            "default buffer-only merge must collapse consecutive Fill blits"
+        );
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), false, false),
+            1,
+            "buffer-only merge OFF must not collapse"
+        );
+    }
+
+    #[test]
+    fn texture_blit_does_not_auto_merge_under_buffer_only() {
+        let Ok(m) = Metal::new() else { return };
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        desc.render_target = true;
+        let tex = m.create_texture(&desc).unwrap();
+        let fill = fill_blit((&buf, ptr), 16, 1);
+        let tex_blit = Pass::Blit(vec![BlitOp::CopyTexture {
+            src: &tex,
+            dst: &tex,
+            src_origin: [0, 0, 0],
+            dst_origin: [0, 0, 0],
+            size: [1, 1, 1],
+            src_mip: 0,
+            dst_mip: 0,
+            src_slice: 0,
+            dst_slice: 0,
+        }]);
+        let fill2 = fill_blit((&buf, ptr), 8, 2);
+        let passes = [fill, tex_blit, fill2];
+        let ambient = [false; 3];
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), false, true),
+            1,
+            "Fill must not merge across a texture blit under buffer-only mode"
+        );
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 1, passes.len(), false, true),
+            2,
+            "texture blit alone must not start a buffer-only merge run"
+        );
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true, false),
+            3,
+            "merge_all still merges Fill + texture + Fill"
+        );
     }
 }
 
