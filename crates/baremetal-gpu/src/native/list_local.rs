@@ -1844,7 +1844,7 @@ struct HeldSkipFinger {
 }
 
 #[cfg(test)]
-pub(super) static KEEP_HELD_SCAN_RUNS: AtomicU64 = AtomicU64::new(0);
+pub(in crate::native) static KEEP_HELD_SCAN_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// Held-segment bake scan + finish (lists are handled separately by the caller).
 pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
