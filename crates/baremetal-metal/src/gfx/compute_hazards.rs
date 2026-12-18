@@ -2044,7 +2044,8 @@ fn push_slot_interval(heap: &Heap, index: usize, writes: bool, out: &mut Interva
 /// GPU-VA write intervals for a dispatch. `false` = unresolved (fail closed).
 fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
     let access = d.heap_access;
-    if access.all_writes || !access.ranges_complete || access.unbounded_buffers {
+    // Bindless buffer reads (`unbounded_buffers`) are not writes; `all_writes` covers unbound UAVs.
+    if access.all_writes || !access.ranges_complete {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -8019,6 +8020,126 @@ mod tests {
         assert!(
             !planned_typed.buffer_only_synthetic[1],
             "unbounded + typed reads must fail closed to full Buffers|Textures"
+        );
+    }
+
+    #[test]
+    fn prior_bindless_buffer_reads_do_not_block_raw_waw_tex_narrow() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool_b1, base_b1) = metal.host_buffer(4096).unwrap();
+        let (pool_b2, base_b2) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool_b1, base_b1, 64);
+        metal.write_buffer(&heap, 5, &pool_b2, base_b2, 64);
+        assert!(metal.write_typed_buffer(&heap, 3, &pool_b2, base_b2, 64, Format::R32Float, false));
+        let resolve = pool_resolver(&[&pool_b1, &pool_b2]);
+
+        let raw_write_b1 = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let typed_b2_and_raw_b1 = [
+            HeapRange {
+                start: 3,
+                end: 4,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let typed_alias_b1 = [HeapRange {
+            start: 2,
+            end: 3,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        assert!(metal.write_typed_buffer(&heap, 2, &pool_b1, base_b1, 64, Format::R32Float, false));
+
+        let mk = |pipe, ranges, unbounded, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: if unbounded { 0xff } else { 0 },
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: true,
+                unbounded_buffers: unbounded,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        // Writer: bindless buffer reads + exact UAV write B1; reader typed B2 must narrow.
+        let non_alias = [
+            mk(&p1, &raw_write_b1, true, None),
+            mk(&p2, &typed_b2_and_raw_b1, false, None),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &non_alias,
+            true,
+            true,
+            DependencyMode::Off,
+            |d| d.heap_access.unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned.active[1].1, Required);
+        assert!(
+            planned.buffer_only_synthetic[1],
+            "exact writes + bindless buffer reads must not poison raw_waw tex narrowing"
+        );
+
+        // Aliasing typed on B1 stays full (#211).
+        let alias = [
+            mk(&p1, &raw_write_b1, true, None),
+            mk(&p2, &typed_alias_b1, false, None),
+        ];
+        let (planned_alias, _) = plan_with_mode(
+            &metal,
+            &alias,
+            true,
+            true,
+            DependencyMode::Off,
+            |d| d.heap_access.unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_alias.active[1].1, Required);
+        assert!(
+            !planned_alias.buffer_only_synthetic[1],
+            "aliasing typed read must keep full Buffers|Textures"
         );
     }
 
