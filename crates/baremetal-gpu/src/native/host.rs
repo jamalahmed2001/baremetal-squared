@@ -5594,7 +5594,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 // A current CPU stamp (the drain or a copy mirror wrote this V#) already holds the entry.
                 if stamps.get(index).is_some_and(|st| {
-                    st.direct_pool == Some(tail)
+                    st.direct_pool_eq(tail)
                         && st.record == record
                         && self.stamp_current(st, dependencies.memory, dependencies.resources)
                 }) {
