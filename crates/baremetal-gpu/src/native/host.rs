@@ -4895,9 +4895,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         use super::offlock_prep::{StampSnap, select_changed};
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            let split = super::title_split::unlock_enabled();
+            let prep = super::offlock_prep::enabled();
+            let check = super::offlock_prep::checking() || super::title_split::checking();
             tracing::info!(
-                "BAREMETAL_OFFLOCK_PREP={}: remirror stamp-select with TITLE released (s334)",
-                if super::offlock_prep::checking() { "check" } else { "1" }
+                title_split = split,
+                offlock_prep = prep,
+                check,
+                "remirror stamp-select with TITLE released (s334 / W2-02 title_split)"
             );
         });
         let stamps: Vec<Option<StampSnap>> = {
@@ -4946,13 +4951,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 false,
             )
         });
-        if super::offlock_prep::checking() {
+        if super::offlock_prep::checking() || super::title_split::checking() {
             let serial = self.select_changed_indices_serial(heap, indices, records, dependencies);
             if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
                 tracing::warn!(
                     offlock = offlock.len(),
                     serial = serial.len(),
-                    "BAREMETAL_OFFLOCK_PREP=check: remirror select mismatch; using locked select"
+                    "title_split/OFFLOCK_PREP=check: remirror select mismatch; using locked select"
                 );
                 return Some(serial);
             }
@@ -7028,11 +7033,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None
                 };
                 #[cfg(target_os = "macos")]
-                let offlock_prep = super::offlock_prep::enabled();
+                let offlock_prep =
+                    super::offlock_prep::enabled() || super::title_split::unlock_enabled();
                 #[cfg(not(target_os = "macos"))]
                 let offlock_prep = false;
                 if offlock_prep {
-                    // s334: stamp-select on owned snaps with TITLE released; classify only hits.
+                    // s334 / W2-02 title_split: stamp-select with TITLE released; classify only hits.
                     let indices: Vec<usize> = if let Some(batch) = batch.as_ref()
                         && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                     {

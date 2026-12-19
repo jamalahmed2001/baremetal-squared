@@ -180,9 +180,9 @@ impl TitleGuard {
     }
 }
 
-/// Run `f` with TITLE unlocked when OFFLOCK_PREP is on and this thread holds TITLE.
+/// Run `f` with TITLE unlocked when title_split / OFFLOCK_PREP is on and this thread holds TITLE.
 pub(crate) fn with_title_unlocked<R>(f: impl FnOnce() -> R) -> R {
-    if !super::offlock_prep::enabled() {
+    if !super::offlock_prep::enabled() && !super::title_split::unlock_enabled() {
         return f();
     }
     CURRENT_TITLE_GUARD.with(|cell| {
@@ -2358,7 +2358,8 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
         let prepared_bake = super::packet_prep::bake::prepare(lists);
         let mut jobs = with_title_draining_kind(Metric::HoldSync, &mut prepared_sync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
-            if t.holds() {
+            // v514: never skip this pump — held-queue progress must not pile into HoldSubmit.
+            if super::title_split::hold_sync_must_pump(t.holds()) {
                 t.pump();
             }
             drain_pending_drew(t);
