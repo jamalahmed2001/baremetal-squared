@@ -69,6 +69,8 @@ pub struct Metal {
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
     pub(crate) passes_per_buffer: Option<usize>,
+    /// `BAREMETAL_HAZARD_UNTRACKED=1`: Untracked buffers/textures + barrier-only fence waves.
+    pub(crate) hazard_untracked: bool,
     /// `BAREMETAL_INLINE_COMPUTE_FILLS=1`: tiny fill-only blits between compute passes stay inside
     /// the open compute encoder (avoids blit↔compute drains on WriteBufferImmediate breadcrumbs).
     pub(crate) inline_compute_fills: bool,
@@ -997,10 +999,26 @@ impl Metal {
         let _ = gates.set(pre_gates);
         let ambient = crate::gfx::ambient::Ambient::precompile(&dev);
         crate::detile::precompile(&dev);
-        let gate_ring_opts = if trace_fails {
-            MTLResourceOptions::StorageModeShared
-        } else {
-            MTLResourceOptions::StorageModePrivate
+        let hazard_untracked = {
+            let on = baremetal_core::switches::HAZARD_UNTRACKED.on();
+            if on {
+                tracing::info!(
+                    "metal: buffers/textures Untracked; barrier-only fence waves (BAREMETAL_HAZARD_UNTRACKED)"
+                );
+            }
+            on
+        };
+        let gate_ring_opts = {
+            let storage = if trace_fails {
+                MTLResourceOptions::StorageModeShared
+            } else {
+                MTLResourceOptions::StorageModePrivate
+            };
+            if hazard_untracked {
+                storage | MTLResourceOptions::HazardTrackingModeUntracked
+            } else {
+                storage
+            }
         };
         Ok(Metal {
             dev,
@@ -1018,6 +1036,7 @@ impl Metal {
                 .var()
                 .ok()
                 .map(|v| v.parse().unwrap_or(0)),
+            hazard_untracked,
             inline_compute_fills: {
                 let on = baremetal_core::env_on("BAREMETAL_INLINE_COMPUTE_FILLS");
                 if on {
@@ -1061,7 +1080,12 @@ impl Metal {
             gate_used_scratch: Default::default(),
             gate_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(gate_ring_opts, 256 * 1024)),
             gate_table_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(
-                MTLResourceOptions::StorageModeShared,
+                if hazard_untracked {
+                    MTLResourceOptions::StorageModeShared
+                        | MTLResourceOptions::HazardTrackingModeUntracked
+                } else {
+                    MTLResourceOptions::StorageModeShared
+                },
                 256 * 1024,
             )),
             clear_rect_scratch: Default::default(),
@@ -1158,6 +1182,28 @@ impl Metal {
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = Some(n);
         self
+    }
+
+    /// Untracked buffers/textures and barrier-only fence waves (`BAREMETAL_HAZARD_UNTRACKED`).
+    pub fn with_hazard_untracked(mut self, on: bool) -> Metal {
+        self.hazard_untracked = on;
+        self
+    }
+
+    /// Resource options for a new buffer: storage bits, plus Untracked when the switch is on.
+    pub(crate) fn buffer_options(&self, storage: MTLResourceOptions) -> MTLResourceOptions {
+        if self.hazard_untracked {
+            storage | MTLResourceOptions::HazardTrackingModeUntracked
+        } else {
+            storage
+        }
+    }
+
+    /// Hazard mode on a texture descriptor when the switch is on (device default is Tracked).
+    pub(crate) fn apply_texture_hazard(&self, td: &MTLTextureDescriptor) {
+        if self.hazard_untracked {
+            td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        }
     }
 
     pub(crate) fn passes_per_buffer(&self, passes: usize) -> usize {
@@ -1629,7 +1675,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     None,
                 )
         }
@@ -1668,7 +1714,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     Some(&dealloc),
                 )
         }
@@ -1704,7 +1750,7 @@ impl ComputeBackend for Metal {
             self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
                 p,
                 len,
-                MTLResourceOptions::StorageModeShared,
+                self.buffer_options(MTLResourceOptions::StorageModeShared),
                 Some(&free),
             )
         };
@@ -1740,7 +1786,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     None,
                 )
         }
@@ -1764,7 +1810,7 @@ impl ComputeBackend for Metal {
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
         let buf = self
             .dev
-            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(len, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("no host buffer")?;
         let base = buf.contents().as_ptr().cast::<u8>();
         let buffer = Buffer {

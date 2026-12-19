@@ -571,8 +571,12 @@ super::switches! {
         "0 disables synthetic compute boundaries for overlapping buffer accesses (#526)", requires CONCURRENT_COMPUTE;
     COMPUTE_DEP_BARRIERS: Enum = "off", Metal, Experimental, Value,
         "1 elides independent compute barriers. verify counts candidates (#681, expires 14 days after merge)";
+    COMPUTE_DEPGRAPH: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: order concurrent compute only on explicit D3D12 barriers (skip inferred buffer-range hazards); no-op under HAZARD_UNTRACKED while buffer barriers stay on (s301)", requires CONCURRENT_COMPUTE;
     COMPUTE_EXACT_HAZARDS: Enum = "1", Metal, Experimental, Value,
         "1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
+    COMPUTE_FUSION: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: keep consecutive same-pipeline dispatches in one encoder section (skip buffer-range splits between them; title barriers still split); measurable alone when DEPGRAPH is off or suppressed", requires CONCURRENT_COMPUTE;
     COMPUTE_NARROW_BARRIERS: Enum = "1", Metal, Experimental, Value,
         "1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 14 days after merge)";
     LIST_BOUNDARY_FREE: Bool = "off", Metal, Experimental, OnlyOne,
@@ -591,6 +595,12 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
+    HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
+        "Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap";
+    METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
+        "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
+    METAL_STORE_ELIDE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Store DontCare on a render attachment when the next pass clears that same attachment (#290, review by 2026-12-17)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,

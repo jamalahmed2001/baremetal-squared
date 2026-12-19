@@ -2481,6 +2481,9 @@ impl Metal {
 
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
+        if self.hazard_untracked && !queue.1.get() {
+            queue.1.set(true);
+        }
         let set_on_queue = queue.1.get();
 
         // Persistent queue fence (`BAREMETAL_QUEUE_FENCE_ORDER`); guest CBs stay here (enqueue FIFO, no drain).

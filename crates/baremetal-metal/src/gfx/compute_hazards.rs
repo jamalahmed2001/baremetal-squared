@@ -1368,8 +1368,16 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
         });
     static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DEPGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static FUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fusion = *FUSION.get_or_init(|| baremetal_core::switches::COMPUTE_FUSION.on());
     let same_pipe_free = *SAME_PIPE_FREE
-        .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
+        .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on())
+        || fusion;
+    // Title-only DepGraph under Untracked+buffer-barriers over-concurrentizes (s301) and
+    // recreates #329 white-picture risk; suppress it so Fusion/SamePipeFree stay measurable alone.
+    let depgraph = *DEPGRAPH.get_or_init(|| baremetal_core::switches::COMPUTE_DEPGRAPH.on())
+        && !(baremetal_core::switch_on!(baremetal_core::switches::HAZARD_UNTRACKED) && buffer_barriers);
     let same_pipe_wave = same_pipe_free && same_pipe_wave_enabled();
     let trace_pairs = trace_synth_pairs_enabled();
     let mut wave_by_pipe: Vec<(usize, IntervalSet)> = Vec::new();
@@ -1403,15 +1411,17 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let d_pipe = &*d.pipeline.0 as *const _ as usize;
             // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
+            // `BAREMETAL_COMPUTE_FUSION` keeps consecutive same-pipeline runs barrier-free the same way.
             let same_pipe = same_pipe_free
                 && active
                     .last()
                     .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
+            // `BAREMETAL_COMPUTE_DEPGRAPH`: title barriers only (skip inferred buffer-range hazards).
             // Cross-pipeline overlapping UAV writes (`p1 != p2`, e.g., histogram clear -> atomic-add
             // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
             // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
             // `same_pipe_wave`: elide when every conflicting prior in the wave shares `d_pipe`.
-            if !barrier && wave.conflicts_with(next) {
+            if !barrier && !depgraph && wave.conflicts_with(next) {
                 if same_pipe {
                     if trace_pairs {
                         record_synth_pair_and_maybe_log(1);
@@ -8284,5 +8294,60 @@ mod tests {
             ptrs.contains(&view_ptr),
             "resource list must also contain bound child view (AGX view-cache sync)"
         );
+    }
+
+    /// Mirrors `plan_inner` switch selection for COMPUTE_DEPGRAPH / COMPUTE_FUSION (default off).
+    fn select_hazard_opts(
+        buffer_barriers: bool,
+        same_pipe_free: bool,
+        depgraph: bool,
+        fusion: bool,
+        untracked: bool,
+    ) -> (bool, bool) {
+        let same_pipe_free = same_pipe_free || fusion;
+        let depgraph = depgraph && !(untracked && buffer_barriers);
+        (depgraph, same_pipe_free)
+    }
+
+    #[test]
+    fn compute_depgraph_and_fusion_selection_matches_s298_s301() {
+        assert_eq!(
+            select_hazard_opts(true, false, true, true, false),
+            (true, true),
+            "depgraph wins; fusion also raises same_pipe_free"
+        );
+        assert_eq!(
+            select_hazard_opts(true, true, false, true, false),
+            (false, true),
+            "fusion alone keeps same-pipe free"
+        );
+        assert_eq!(
+            select_hazard_opts(true, false, false, false, false),
+            (false, false),
+            "flag-off inferred path"
+        );
+        assert_eq!(
+            select_hazard_opts(true, false, true, false, true),
+            (false, false),
+            "untracked + buffer barriers: title-only depgraph suppressed (s301)"
+        );
+        assert_eq!(
+            select_hazard_opts(true, false, true, true, true),
+            (false, true),
+            "fusion alone still applies when depgraph is suppressed"
+        );
+        assert_eq!(
+            select_hazard_opts(false, false, true, false, true),
+            (true, false),
+            "explicit buffer-barriers off still selects depgraph"
+        );
+    }
+
+    #[test]
+    fn compute_depgraph_fusion_switches_default_off() {
+        assert!(!baremetal_core::switches::COMPUTE_DEPGRAPH.on_for(Option::None));
+        assert!(!baremetal_core::switches::COMPUTE_FUSION.on_for(Option::None));
+        assert!(baremetal_core::switches::COMPUTE_DEPGRAPH.on_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(baremetal_core::switches::COMPUTE_FUSION.on_for(Some(std::ffi::OsStr::new("1"))));
     }
 }

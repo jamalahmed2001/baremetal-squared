@@ -525,14 +525,14 @@ impl BufferPool {
         let buffer = match reused {
             Some(buffer) => buffer,
             None => {
-                let options = if private {
+                let storage = if private {
                     MTLResourceOptions::StorageModePrivate
                 } else {
                     MTLResourceOptions::StorageModeShared
                 };
                 let buffer = metal
                     .dev
-                    .newBufferWithLength_options(class, options)
+                    .newBufferWithLength_options(class, metal.buffer_options(storage))
                     .ok_or("no guest descriptor buffer")?;
                 #[cfg(test)]
                 self.allocated

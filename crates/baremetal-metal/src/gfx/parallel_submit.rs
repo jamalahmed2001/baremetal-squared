@@ -560,6 +560,9 @@ impl Metal {
         let pending_event = queue.pending_event_seq();
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
+        if self.hazard_untracked && !queue.1.get() {
+            queue.1.set(true);
+        }
         let set_on_queue = queue.1.get();
         let want_fence_order = self.queue_fence_order
             && set_on_queue
@@ -1168,6 +1171,7 @@ fn encode_piece_passes<'p>(
                             ops,
                             order_ref,
                             None,
+                            device_buffer_options,
                             |_, _, _, _| {},
                             |_| {},
                         )
@@ -1179,6 +1183,7 @@ fn encode_piece_passes<'p>(
                             &merged,
                             order_ref,
                             None,
+                            device_buffer_options,
                             |_, _, _, _| {},
                             |_| {},
                         )
@@ -1428,7 +1433,17 @@ pub(super) fn encode_and_commit_chunk_ex(
 
     let had_refused_fills = !refused_fills.is_empty();
     let held = had_refused_fills
-        && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
+        && encode_blit_core(
+            shared.dev,
+            cb,
+            &refused_fills,
+            order_ref,
+            None,
+            device_buffer_options,
+            |_, _, _, _| {},
+            |_| {},
+        )
+        .is_err();
     let ended_started = if empty_fence_relay {
         true
     } else {
@@ -1607,8 +1622,17 @@ pub(super) fn encode_chunk_into_open_cb(
     let _ = refused;
 
     let held = !refused_fills.is_empty()
-        && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {})
-            .is_err();
+        && encode_blit_core(
+            shared.dev,
+            cb,
+            &refused_fills,
+            order_ref,
+            None,
+            device_buffer_options,
+            |_, _, _, _| {},
+            |_| {},
+        )
+        .is_err();
     let ended_started = order.as_ref().is_some_and(|o| o.is_started());
     let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
     drop(order);
@@ -2362,7 +2386,10 @@ pub(super) fn finish_gate_compute_fence(
 
 fn clear_fold_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let env_on = *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"));
+    let env_on = *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1")
+            || baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on()
+    });
     #[cfg(test)]
     if let Some(override_on) = TEST_CLEAR_FOLD.with(|c| c.get()) {
         return override_on;
@@ -2958,7 +2985,10 @@ fn opt_cb_stores_enabled() -> bool {
 
 pub(super) fn adjacent_clear_dontcare_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1")
+            || baremetal_core::switches::METAL_STORE_ELIDE.on()
+    })
 }
 
 pub(super) fn adjacent_clear_color_kill_mask(
@@ -2969,9 +2999,10 @@ pub(super) fn adjacent_clear_color_kill_mask(
         return 0;
     };
     for i in 0..rp.color.len() {
-        let pi = tex_ptr(rp.color[i].texture);
+        let ki = attachment_key(rp.color[i].texture);
         for c in rp.color.iter().skip(i + 1) {
-            if tex_ptr(c.texture) == pi {
+            if attachment_key(c.texture) == ki && c.texture.target_layers == rp.color[i].texture.target_layers
+            {
                 return 0;
             }
         }
@@ -2979,9 +3010,7 @@ pub(super) fn adjacent_clear_color_kill_mask(
     let mut mask = 0u8;
     for (i, c) in rp.color.iter().enumerate().take(8) {
         if nrp.color.iter().any(|nc| {
-            tex_ptr(nc.texture) == tex_ptr(c.texture)
-                && c.texture.target_layers == nc.texture.target_layers
-                && nc.clear.is_some()
+            same_attachment_tex(nc.texture, c.texture) && nc.clear.is_some()
         }) {
             mask |= 1 << i;
         }
@@ -3002,10 +3031,7 @@ pub(super) fn adjacent_clear_kills_depth_stencil(
     let Some(nd) = nrp.depth.as_ref() else {
         return (false, false);
     };
-    if tex_ptr(d.texture) != tex_ptr(nd.texture)
-        || d.texture.target_layers != nd.texture.target_layers
-        || d.texture.tex.arrayLength() != nd.texture.tex.arrayLength()
-    {
+    if !same_attachment_tex(d.texture, nd.texture) {
         return (false, false);
     }
     (nd.clear.is_some(), nd.clear_stencil.is_some())
@@ -3065,7 +3091,7 @@ fn adjacent_clear_kills_color_store(
         return false;
     }
     let ct = &rp.color[0].texture.tex;
-    tex_ptr(rp.color[0].texture) == tex_ptr(next.color[0].texture)
+    same_attachment_tex(rp.color[0].texture, next.color[0].texture)
         && ct.textureType() == objc2_metal::MTLTextureType::Type2D
         && ct.sampleCount() == 1
         && next.draws.iter().all(|d| d.count.is_none() && d.indirect.is_none())
@@ -3077,22 +3103,7 @@ fn tex_ptr(t: &Texture) -> *const ProtocolObject<dyn MTLTexture> {
 }
 
 fn same_attachment_view(a: &Texture, b: &Texture) -> bool {
-    if a.target_layers != b.target_layers {
-        return false;
-    }
-    if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
-        return true;
-    }
-    let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
-        return false;
-    };
-    Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
-        && a.tex.pixelFormat() == b.tex.pixelFormat()
-        && a.tex.textureType() == b.tex.textureType()
-        && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
-        && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
-        && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
-        && a.tex.arrayLength() == b.tex.arrayLength()
+    same_attachment_tex(a, b)
 }
 
 #[inline]
