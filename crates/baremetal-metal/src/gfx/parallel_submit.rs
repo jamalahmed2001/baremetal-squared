@@ -228,10 +228,28 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
         // Coordinator commits all dirty heap residency sets and attaches them to `cb` serially
-        // before spawning subordinate render encoder workers.
+        // before spawning subordinate render encoder workers (dedup per draw so `use_heap_cb`
+        // does not re-time and burn `sweep_countdown` once per draw).
+        let mut last_res: *const Heap = std::ptr::null();
+        let mut last_smp: *const Heap = std::ptr::null();
         for d in &rp.draws {
-            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            if let Some(h) = d.heaps.resource {
+                let ptr = std::ptr::from_ref(h);
+                if ptr != last_res {
+                    last_res = ptr;
+                    if !attached_heaps.contains(&ptr) {
+                        self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+                    }
+                }
+            }
+            if let Some(h) = d.heaps.sampler {
+                let ptr = std::ptr::from_ref(h);
+                if ptr != last_smp {
+                    last_smp = ptr;
+                    if !attached_heaps.contains(&ptr) {
+                        self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+                    }
+                }
             }
         }
         let workers = crate::encode_parallel::worker_count(rp.draws.len());

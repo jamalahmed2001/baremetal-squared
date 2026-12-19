@@ -278,6 +278,16 @@ impl<R, V> Dense<R, V> {
         })
     }
 
+    /// Whether `dirty_ids` holds any allocation that still requires `addAllocations`
+    /// (`!committed && count != 0`).
+    pub fn has_pending_adds(&self) -> bool {
+        self.dirty_ids.iter().any(|&id| {
+            self.allocations[id as usize]
+                .as_ref()
+                .is_some_and(|a| !a.committed && a.count != 0)
+        })
+    }
+
     /// The keys the residency set holds as of the last reconciliation.
     #[cfg(test)]
     pub fn membership(&self) -> std::collections::HashSet<usize> {
@@ -1019,6 +1029,40 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!(dense.sticky_retired(), 0);
         assert!(dense.membership().is_empty());
+    }
+
+    #[test]
+    fn deferred_dead_sticky_removal_retires_uncommitted_without_set_commit() {
+        let mut dense: Dense<Rc<usize>, Rc<usize>> = Dense::new(4, true);
+        // Commit key 10, then retire it into sticky_ids.
+        dense.set_entry(0, Some(10), || Rc::new(10), None, false);
+        assert!(dense.has_pending_adds());
+        assert_eq!(dense.reconcile_sticky(|_| {}, |_| unreachable!(), |_, _| false), (1, 0));
+        dense.finish_commit();
+        assert!(!dense.has_pending_adds());
+        dense.set_entry(0, None, || unreachable!(), None, false);
+        assert_eq!(dense.sticky_retired(), 1);
+
+        // Uncommitted transient key 20 goes 0 -> 1 -> 0 while dead key 10 is sticky:
+        // has_pending_adds() is false, so deferring dead removal yields (0, 0) (no set.commit / drain)
+        // while still retiring transient key 20 cleanly.
+        dense.set_entry(1, Some(20), || Rc::new(20), None, false);
+        assert!(dense.has_pending_adds());
+        dense.set_entry(1, None, || unreachable!(), None, false);
+        assert!(!dense.has_pending_adds());
+        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| unreachable!(), |_, _| false), (0, 0));
+        let (gone, _) = dense.finish_commit();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(*gone[0], 20);
+        assert_eq!(dense.sticky_retired(), 1);
+        assert_eq!(dense.membership(), HashSet::from([10]));
+
+        // Once idle, dead sticky key 10 is reclaimed cleanly in one batch.
+        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| {}, |k, _| k == 10), (0, 1));
+        let (gone, _) = dense.finish_commit();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(*gone[0], 10);
+        assert_eq!(dense.sticky_retired(), 0);
     }
 
     #[test]

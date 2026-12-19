@@ -166,6 +166,14 @@ pub(crate) fn committed_past(mark: u64) -> bool {
     ASYNC_COMMITTED_SERIAL.load(AtomicOrdering::Acquire) >= mark
 }
 
+/// Whether async-encode work is queued or an open batched CB is held on the worker thread
+/// (i.e. `drain()` would force-flush an open CB and block waiting for worker completion).
+#[inline]
+pub(crate) fn is_busy() -> bool {
+    ASYNC_PENDING.load(AtomicOrdering::Acquire) > 0
+        || ASYNC_OPEN_CBS.load(AtomicOrdering::Acquire) > 0
+}
+
 /// Blocks until all in-flight async encode jobs have pushed their `Flight`s and called `cb.commit()`.
 #[inline]
 pub fn drain() {

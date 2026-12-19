@@ -605,6 +605,8 @@ pub struct Heap {
     sticky_retired: Cell<usize>,
     /// Last `EVICTED_GEN` observed for sticky-retired dead-allocation reclamation.
     seen_evicted_gen: Cell<u64>,
+    /// Dead sticky allocations were deferred while `async_encode` was busy; reclaim once idle.
+    sticky_dead_deferred: Cell<bool>,
     /// Uses remaining before checking `allocatedSize() > threshold` for periodic sticky sweep.
     sweep_countdown: Cell<u32>,
     /// Override threshold in bytes for periodic sweep (0 = 70% of `recommendedMaxWorkingSetSize`).
@@ -731,7 +733,16 @@ impl Heap {
         }
         if self.set.is_some() {
             let membership_dirty = if self.sticky.get() {
-                change.needs_add || (change.retired && (!change.was_committed || change.retired_dead))
+                if change.retired && change.retired_dead {
+                    if async_encode::is_busy() && metrics.total_retired <= RETIRED_OBJECTS {
+                        self.sticky_dead_deferred.set(true);
+                        change.needs_add || !change.was_committed
+                    } else {
+                        true
+                    }
+                } else {
+                    change.needs_add || (change.retired && !change.was_committed)
+                }
             } else {
                 change.added || change.retired
             };
@@ -827,6 +838,7 @@ impl Heap {
             sticky: Cell::new(false),
             sticky_retired: Cell::new(0),
             seen_evicted_gen: Cell::new(0),
+            sticky_dead_deferred: Cell::new(false),
             sweep_countdown: Cell::new(0),
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
@@ -851,6 +863,12 @@ impl Heap {
             if self.set_commits.get() == 0 {
                 to_add.push(NonNull::from(ProtocolObject::from_ref(&**self.buf())));
             }
+            let defer_dead_removes = !eager
+                && self.sticky.get()
+                && async_encode::is_busy()
+                && self.sticky_retired.get() <= RETIRED_OBJECTS
+                && self.set_commits.get() > 0
+                && dense.as_ref().is_some_and(|d| !d.has_pending_adds());
             {
                 let mut add_res = |allocation: &Res| {
                     to_add.push(NonNull::from(ProtocolObject::from_ref(&**allocation)));
@@ -864,6 +882,12 @@ impl Heap {
                             dense.reconcile(
                                 |a| add_res(&a.res),
                                 |a| remove_res(&a.res),
+                            );
+                        } else if defer_dead_removes {
+                            dense.reconcile_sticky(
+                                |a| add_res(&a.res),
+                                |a| remove_res(&a.res),
+                                |_, _| false,
                             );
                         } else {
                             dense.reconcile_sticky(
@@ -880,14 +904,6 @@ impl Heap {
             }
             let adds = to_add.len() as u64;
             let removes = to_remove.len() as u64;
-            if let Some(ptr) = NonNull::new(to_add.as_mut_ptr()) {
-                // SAFETY: `to_add` holds live `MTLAllocation` pointers retained by `dense`/legacy maps.
-                unsafe { set.addAllocations_count(ptr, to_add.len()) };
-            }
-            if let Some(ptr) = NonNull::new(to_remove.as_mut_ptr()) {
-                // SAFETY: `to_remove` holds live retired `MTLAllocation` pointers still owned until `finish_commit`.
-                unsafe { set.removeAllocations_count(ptr, to_remove.len()) };
-            }
             metal.count(|c| {
                 c.set_adds += adds;
                 c.set_removes += removes;
@@ -896,6 +912,14 @@ impl Heap {
             frame_time::count(Metric::SetRemoves, removes);
             if adds != 0 || removes != 0 {
                 async_encode::drain();
+                if let Some(ptr) = NonNull::new(to_add.as_mut_ptr()) {
+                    // SAFETY: `to_add` holds live `MTLAllocation` pointers retained by `dense`/legacy maps.
+                    unsafe { set.addAllocations_count(ptr, to_add.len()) };
+                }
+                if let Some(ptr) = NonNull::new(to_remove.as_mut_ptr()) {
+                    // SAFETY: `to_remove` holds live retired `MTLAllocation` pointers still owned until `finish_commit`.
+                    unsafe { set.removeAllocations_count(ptr, to_remove.len()) };
+                }
                 self.publish_set(set);
                 published = true;
             }
@@ -917,30 +941,46 @@ impl Heap {
             metal.keep_until_done(gone, views);
             self.dirty.set(false);
             self.views_dirty.set(false);
-            self.seen_evicted_gen.set(crate::metal::evicted_gen());
+            if defer_dead_removes {
+                self.sticky_dead_deferred.set(true);
+            } else {
+                self.sticky_dead_deferred.set(false);
+                self.seen_evicted_gen.set(crate::metal::evicted_gen());
+            }
         }
         published
     }
 
     fn sticky_action(&self, metal: &Metal, set: &ProtocolObject<dyn MTLResidencySet>) -> StickyAction {
         if !self.sticky.get() || self.sticky_retired.get() == 0 {
+            self.sticky_dead_deferred.set(false);
             return StickyAction::None;
         }
+        let busy = async_encode::is_busy();
         let countdown = self.sweep_countdown.get();
         if countdown <= 1 {
-            self.sweep_countdown.set(STICKY_SWEEP_INTERVAL);
-            let threshold = match self.sweep_threshold_bytes.get() {
-                0 => metal.recommended_working_set().saturating_mul(STICKY_SWEEP_PCT) / 100,
-                custom => custom,
-            };
-            if set.allocatedSize() > threshold {
-                return StickyAction::SweepAll;
+            if !busy {
+                self.sweep_countdown.set(STICKY_SWEEP_INTERVAL);
+                let threshold = match self.sweep_threshold_bytes.get() {
+                    0 => metal.recommended_working_set().saturating_mul(STICKY_SWEEP_PCT) / 100,
+                    custom => custom,
+                };
+                if set.allocatedSize() > threshold {
+                    return StickyAction::SweepAll;
+                }
             }
         } else {
             self.sweep_countdown.set(countdown - 1);
         }
         let evicted_epoch = crate::metal::evicted_gen();
-        if self.seen_evicted_gen.get() != evicted_epoch {
+        if self.sticky_dead_deferred.get() || self.seen_evicted_gen.get() != evicted_epoch {
+            if busy && self.sticky_retired.get() <= RETIRED_OBJECTS {
+                // Defer dead-sticky removal until async_encode is idle (or next add commit) so a
+                // single evicted/shared texture mid-frame never stalls on `async_encode::drain()`.
+                self.sticky_dead_deferred.set(true);
+                return StickyAction::None;
+            }
+            self.sticky_dead_deferred.set(false);
             self.seen_evicted_gen.set(evicted_epoch);
             if let Some(dense) = &self.dense
                 && dense.borrow().has_sticky_matching(|_, a| !a.alive.is_alive())
@@ -2722,6 +2762,7 @@ impl Metal {
             sticky: Cell::new(sticky),
             sticky_retired: Cell::new(0),
             seen_evicted_gen: Cell::new(crate::metal::evicted_gen()),
+            sticky_dead_deferred: Cell::new(false),
             sweep_countdown: Cell::new(STICKY_SWEEP_INTERVAL),
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
@@ -2810,12 +2851,17 @@ impl Metal {
                 };
                 if published {
                     self.request(set);
+                    self.count(|c| {
+                        c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
+                        c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
+                        c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
+                    });
+                } else {
+                    self.count(|c| {
+                        c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
+                        c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
+                    });
                 }
-                self.count(|c| {
-                    c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
-                    c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
-                    c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
-                });
             } else if heap.views_dirty.get() {
                 heap.flush_retired_views(self);
             }
