@@ -1587,6 +1587,16 @@ fn enhanced_access_orders(sync_before: u32, access_before: u32, access_after: u3
     !(pure_read(access_before) && pure_read(access_after))
 }
 
+#[cfg(target_os = "macos")]
+const TEXTURE_FLAG_DISCARD: u32 = 0x1;
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn texture_barrier_orders(tb: &TextureBarrier) -> bool {
+    enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
+        || (tb.sync_before != 0 && (tb.flags & TEXTURE_FLAG_DISCARD) != 0)
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -1601,7 +1611,6 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         const TEXTURE_GROUP: u32 = 1;
         const BUFFER_GROUP: u32 = 2;
         const LAYOUT_UNDEFINED: u32 = u32::MAX;
-        const FLAG_DISCARD: u32 = 0x1;
         // The title passes `count` 16-byte barrier groups. Refused: a full barrier instead.
         let Some(groups) = title_items(_groups.cast::<BarrierGroup>(), count, BARRIERS_REFUSED)
         else {
@@ -1611,7 +1620,6 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let ownership = crate::native::textures::barrier_ownership();
         let mut full_orders = false;
         let mut buf_orders = false;
-        let mut has_aliasing = false;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
                 continue;
@@ -1645,15 +1653,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         continue;
                     };
                     for tb in tbs {
-                        if (tb.flags & FLAG_DISCARD) != 0 {
-                            has_aliasing = true;
-                        }
-                        if enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
-                            || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
-                        {
+                        // `FLAG_DISCARD` on a texture transition discards prior contents and
+                        // orders via `full_orders` when `sync_before != 0`; reserve
+                        // `BarrierBefore::Aliasing` for `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`.
+                        if texture_barrier_orders(tb) {
                             full_orders = true;
                         }
-                        if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
+                        if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & TEXTURE_FLAG_DISCARD) != 0) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
                     }
@@ -1664,9 +1670,6 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let orders = full_orders || buf_orders;
         if crate::native::pass_on() {
             crate::native::glue::pass_note_barrier(this, &describe_groups(groups, orders));
-        }
-        if has_aliasing {
-            crate::native::glue::with_list(this, |_, l| l.list.note_aliasing_barrier());
         }
         if full_orders {
             crate::native::glue::barrier(this);
@@ -2641,6 +2644,42 @@ mod tests {
         assert!(
             global_barriers_order(&[gb(0x10, 0x10, NO_ACCESS, SRV)]),
             "NO_ACCESS global barrier must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn texture_barrier_discard_orders_only_when_sync_before_nonzero() {
+        const SRV: u32 = 0x80;
+        const COPY_SRC: u32 = 0x400;
+        const UAV: u32 = 0x10;
+        let tb = |sync_before, access_before, access_after, flags| TextureBarrier {
+            sync_before,
+            sync_after: 0x10,
+            access_before,
+            access_after,
+            layout_before: 0,
+            layout_after: 0,
+            resource: std::ptr::null(),
+            subresources: [0; 6],
+            flags,
+        };
+
+        assert!(
+            !texture_barrier_orders(&tb(0, UAV, SRV, TEXTURE_FLAG_DISCARD)),
+            "sync_before == 0 discard texture barrier must not order"
+        );
+        assert!(
+            texture_barrier_orders(&tb(0x10, SRV, COPY_SRC, TEXTURE_FLAG_DISCARD)),
+            "sync_before != 0 with FLAG_DISCARD must still set full_orders"
+        );
+        assert!(
+            !texture_barrier_orders(&tb(0x10, SRV, COPY_SRC, 0)),
+            "pure read-to-read texture barrier without FLAG_DISCARD must not order"
+        );
+        assert!(
+            texture_barrier_orders(&tb(0x10, UAV, SRV, 0)),
+            "RAW texture barrier must order"
         );
     }
 }
