@@ -60,6 +60,10 @@ mod metal {
             };
             !self.pump_needed && !self.unmade && !blocked
         }
+
+        fn allows_sync_all(&self) -> bool {
+            !self.pump_needed && !self.unmade && !self.copy_back
+        }
     }
 
     struct Access {
@@ -211,25 +215,46 @@ mod metal {
         })
     }
 
+    /// Publishes all known fences' completed Metal event values without taking `TITLE` when
+    /// no pump, unmade fence, or copy-back is pending.
+    pub(in crate::native) fn sync_all_completed() -> bool {
+        if !enabled() || CHANGING.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(access) = ACCESS.get() else {
+            return false;
+        };
+        let fences = lock(&access.fences);
+        if CHANGING.load(Ordering::Relaxed) || !fences.allows_sync_all() {
+            return false;
+        }
+        for (&key, fence) in &fences.handles {
+            let done = access.device.completed(fence);
+            crate::fence::sync_host(key as This, done);
+        }
+        frame_time::count(Metric::FenceOfflockHits, 1);
+        true
+    }
+
     #[cfg(test)]
     #[test]
     fn fence_obligations_gate_reads_and_signals() {
         let mut state = FenceState::default();
-        assert!(state.allows(1, false) && state.allows(1, true));
+        assert!(state.allows(1, false) && state.allows(1, true) && state.allows_sync_all());
 
         state.copy_back = true;
-        assert!(!state.allows(1, false));
+        assert!(!state.allows(1, false) && !state.allows_sync_all());
         assert!(state.allows(1, true));
         state.copy_back = false;
 
         state.lower.insert(1);
         assert!(!state.allows(1, true));
-        assert!(state.allows(1, false) && state.allows(2, true));
+        assert!(state.allows(1, false) && state.allows(2, true) && state.allows_sync_all());
 
         state.pump_needed = true;
-        assert!(!state.allows(2, false) && !state.allows(2, true));
+        assert!(!state.allows(2, false) && !state.allows(2, true) && !state.allows_sync_all());
         state.pump_needed = false;
         state.unmade = true;
-        assert!(!state.allows(2, false) && !state.allows(2, true));
+        assert!(!state.allows(2, false) && !state.allows(2, true) && !state.allows_sync_all());
     }
 }

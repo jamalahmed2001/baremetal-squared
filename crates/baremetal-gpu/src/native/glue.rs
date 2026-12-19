@@ -1263,6 +1263,44 @@ fn with_title_untraced<R>(
     })
 }
 
+const TIMER_SUBMIT_YIELD_MAX: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn submit_queue_depth() -> usize {
+    SUBMIT_WORKER
+        .get()
+        .and_then(|w| w.as_ref())
+        .map_or(0, |w| w.depth.load(Ordering::Acquire))
+}
+
+fn submit_active() -> bool {
+    SUBMIT_IN_PROGRESS.load(Ordering::Acquire) || submit_queue_depth() > 0
+}
+
+/// Yields `TITLE` to the submit worker while a submit is active or queued so `hold_timer`
+/// never steals `TITLE` mid-submit, with a bounded stall fallback (`max_defer`).
+fn timer_should_yield_for_submit(
+    active: bool,
+    defer_since: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    max_defer: std::time::Duration,
+) -> bool {
+    if !active {
+        *defer_since = None;
+        return false;
+    }
+    match *defer_since {
+        Some(since) if now.saturating_duration_since(since) >= max_defer => {
+            *defer_since = Some(now);
+            false
+        }
+        Some(_) => true,
+        None => {
+            *defer_since = Some(now);
+            true
+        }
+    }
+}
+
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
 /// (titles read a fence's value from memory), without a call of the title's to drive it.
 /// Unless `BAREMETAL_TIMER_NONBLOCK=0`, a tick while another thread holds [`TITLE`] marks
@@ -1274,10 +1312,12 @@ fn start_timer() {
         .spawn(|| {
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
             let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
+            let yield_submit = std::env::var("BAREMETAL_TIMER_YIELD_SUBMIT").as_deref() != Ok("0");
             let completion_wake = idle_check && super::timer_wake::enabled();
             if completion_wake {
                 super::timer_wake::install();
             }
+            let mut submit_defer_since: Option<std::time::Instant> = None;
             loop {
                 if completion_wake {
                     super::timer_wake::wait();
@@ -1286,6 +1326,26 @@ fn start_timer() {
                 }
                 let pending = TIMER_PENDING.load(Ordering::Acquire);
                 if idle_check && !pending {
+                    submit_defer_since = None;
+                    frame_time::count(Metric::TimerSkipped, 1);
+                    continue;
+                }
+                // Let the submit worker pump queues while a submit is active or queued instead of
+                // stealing TITLE for hold_timer; keep lock-free fence sync and a 4 ms stall fallback.
+                if yield_submit
+                    && nonblock
+                    && timer_should_yield_for_submit(
+                        submit_active(),
+                        &mut submit_defer_since,
+                        std::time::Instant::now(),
+                        TIMER_SUBMIT_YIELD_MAX,
+                    )
+                {
+                    if (TIMER_FENCE_WAIT.load(Ordering::Acquire) || timer_fence_sync_due())
+                        && fence_access::sync_all_completed()
+                    {
+                        note_timer_fence_sync();
+                    }
                     frame_time::count(Metric::TimerSkipped, 1);
                     continue;
                 }
@@ -10153,6 +10213,35 @@ fn a_list_executed_again_resubmits_its_kept_recording() {
     // Recorded anew after a reset: the old recording is given back to be retired.
     let (_, replaced) = kept.store(vec![(1, Some("again"))]);
     assert_eq!(replaced, vec!["draws"]);
+}
+
+#[cfg(test)]
+#[test]
+fn timer_yields_during_active_submit_with_stall_fallback() {
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let max = Duration::from_millis(4);
+    let mut since = None;
+
+    assert!(!timer_should_yield_for_submit(false, &mut since, t0, max));
+    assert!(since.is_none());
+
+    // Active submit yields for < 4 ms.
+    assert!(timer_should_yield_for_submit(true, &mut since, t0, max));
+    assert_eq!(since, Some(t0));
+    assert!(timer_should_yield_for_submit(true, &mut since, t0 + Duration::from_millis(3), max));
+
+    // Stall >= 4 ms runs one fallback tick and arms the next 4 ms window.
+    let t4 = t0 + Duration::from_millis(4);
+    assert!(!timer_should_yield_for_submit(true, &mut since, t4, max));
+    assert_eq!(since, Some(t4));
+    assert!(timer_should_yield_for_submit(true, &mut since, t4 + Duration::from_millis(2), max));
+    assert!(!timer_should_yield_for_submit(true, &mut since, t4 + Duration::from_millis(4), max));
+
+    // Idle submit clears deferral state immediately.
+    assert!(!timer_should_yield_for_submit(false, &mut since, t4 + Duration::from_millis(5), max));
+    assert!(since.is_none());
 }
 
 #[cfg(test)]
