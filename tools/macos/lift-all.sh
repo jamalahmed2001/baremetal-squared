@@ -31,6 +31,30 @@ if [[ ${BMVI_LIFT_LOCKED:-} != "$LIFT" ]]; then
   exec /usr/bin/lockf -k "$LIFT/.lock" env BMVI_LIFT_LOCKED="$LIFT" "$0" "$GAME" "$LIFT" "$JOBS"
 fi
 
+LIFT_MCPU=${BAREMETAL_LIFT_MCPU:-apple-m1}
+[[ "$LIFT_MCPU" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "BAREMETAL_LIFT_MCPU must be a valid CPU name (e.g. apple-m1, apple-m3, native): $LIFT_MCPU" >&2; exit 2; }
+# Re-enable LLVM MI scheduling for normal TUs; fall back to false only on TUs above this size
+# (default 4 MiB; 0 disables the cap and enables misched on all TUs).
+MISCHED_MAX_BYTES=${BAREMETAL_LIFT_MISCHED_MAX_BYTES:-4194304}
+[[ "$MISCHED_MAX_BYTES" =~ ^[0-9]+$ ]] || { echo "BAREMETAL_LIFT_MISCHED_MAX_BYTES must be a non-negative integer (0 = unbounded): $MISCHED_MAX_BYTES" >&2; exit 2; }
+MISCHED_MAX_BYTES=$((10#$MISCHED_MAX_BYTES))
+# BAREMETAL_LIFT_PGO: 'generate' instruments TUs + dylibs; a readable .profdata path optimizes with it.
+# Keys compiler_key by mode / content hash (never by path).
+LIFT_PGO_MODE=off
+LIFT_PGO_PATH=""
+LIFT_PGO_SHA=""
+pgo=${BAREMETAL_LIFT_PGO:-}
+if [[ -n $pgo && $pgo != 0 && $pgo != off ]]; then
+  if [[ $pgo == generate ]]; then
+    LIFT_PGO_MODE=generate
+  else
+    [[ -f $pgo && -r $pgo && -s $pgo ]] || { echo "BAREMETAL_LIFT_PGO must be 'generate' or an existing readable .profdata file: $pgo" >&2; exit 2; }
+    LIFT_PGO_MODE=use
+    LIFT_PGO_PATH=$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$pgo")
+    LIFT_PGO_SHA=$(shasum -a 256 "$LIFT_PGO_PATH" | awk '{print $1}')
+  fi
+fi
+
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
 export BAREMETAL_LIFT_JOBS="$JOBS"
 export BAREMETAL_UPSCALER=${BAREMETAL_UPSCALER:-6}
@@ -40,13 +64,10 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p baremetal --example lift_input >&2
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
-LIFT_MCPU=${BAREMETAL_LIFT_MCPU:-apple-m1}
 CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink -DRT_TSO -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi
-# Re-enable LLVM MI scheduling for normal TUs; fall back to false only on giant TUs (>4 MiB) to bound compile time.
-MISCHED_MAX_BYTES=4194304
 CFLAGS=("${CFLAGS_BASE[@]}" -mllvm -enable-misched=true)
 log() { echo "$(date +%H:%M:%S) $*"; }
 mkdir -p "$LIFT/rt" "$LIFT/input"
@@ -69,7 +90,12 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version
+  printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"
+  if [[ $LIFT_PGO_MODE == generate ]]; then printf 'pgo=generate\n'; fi
+  if [[ $LIFT_PGO_MODE == use ]]; then printf 'pgo-use=%s\n' "$LIFT_PGO_SHA"; fi
+} | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
@@ -112,11 +138,17 @@ done
 log "runtime"
 cp "$runtime/rt_host.c" "$LIFT/rt/rt_host.c"
 cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
-clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
+rt_pgo_flags=()
+if [[ $LIFT_PGO_MODE == generate ]]; then
+  rt_pgo_flags+=(-fprofile-instr-generate)
+elif [[ $LIFT_PGO_MODE == use ]]; then
+  rt_pgo_flags+=("-fprofile-instr-use=$LIFT_PGO_PATH" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+fi
+clang "${CFLAGS[@]}" ${rt_pgo_flags[@]+"${rt_pgo_flags[@]}"} -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
 log "compile with $JOBS jobs"
 export CF_BASE="${CFLAGS_BASE[*]}"
-export MISCHED_MAX_BYTES
+export MISCHED_MAX_BYTES LIFT_PGO_MODE LIFT_PGO_PATH
 # A changed compiler invalidates the objects, including after an interrupted
 # rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
 reuse=false
@@ -134,22 +166,36 @@ if ! $reuse; then rm -f "$LIFT/.compiler"; fi
   done
 } | xargs -0 -P "$JOBS" -n 1 sh -c '
   [ "$#" -gt 0 ] || exit 0
-  sz=$(wc -c < "$1")
-  if [ "$sz" -gt "$MISCHED_MAX_BYTES" ]; then
-    ms="-mllvm -enable-misched=false"
+  src=$1
+  # shellcheck disable=SC2086
+  set -- $CF_BASE
+  if [ "$MISCHED_MAX_BYTES" -gt 0 ]; then
+    sz=$(wc -c < "$src")
+    if [ "$sz" -gt "$MISCHED_MAX_BYTES" ]; then
+      set -- "$@" -mllvm -enable-misched=false
+    else
+      set -- "$@" -mllvm -enable-misched=true
+    fi
   else
-    ms="-mllvm -enable-misched=true"
+    set -- "$@" -mllvm -enable-misched=true
   fi
-  clang $CF_BASE $ms -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
-    { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
+  if [ "$LIFT_PGO_MODE" = generate ]; then
+    set -- "$@" -fprofile-instr-generate
+  elif [ "$LIFT_PGO_MODE" = use ]; then
+    set -- "$@" "-fprofile-instr-use=$LIFT_PGO_PATH" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+  fi
+  clang "$@" -I "$(dirname "$src")" -c "$src" -o "${src%.c}.o" ||
+    { rm -f "${src%.c}.o"; echo "COMPILE FAILED $src" >&2; exit 255; }
 ' sh
 
+link_flags=()
+if [[ $LIFT_PGO_MODE == generate ]]; then link_flags+=(-fprofile-instr-generate); fi
 for stem in "${stems[@]}"; do
   dir="$LIFT/$stem"
   objects=()
   for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do objects+=("${c%.c}.o"); done
   log "link $stem"
-  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
+  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup ${link_flags[@]+"${link_flags[@]}"} "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
 printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 lift_settings > "$LIFT/.settings"
