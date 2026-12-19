@@ -4104,7 +4104,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// asking every live texture's pool ranges each time took about 11 ms a world frame under the
     /// title lock.
     pub(super) fn refresh_pool_aliases(&mut self) {
-        if self.at_pool.is_empty() && self.copies_of.is_empty() {
+        #[cfg(target_os = "macos")]
+        let watch = write_watch::mode() != write_watch::Mode::Off;
+        #[cfg(not(target_os = "macos"))]
+        let watch = false;
+        if self.at_pool.is_empty() && self.copies_of.is_empty() && !watch {
             return;
         }
         let pools = self.host.memory();
@@ -4115,6 +4119,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let since = std::mem::replace(&mut self.pool_alias_gen, pool_gen);
         let changed = pools.changed_since(since);
         if changed.as_ref().is_some_and(|c| c.is_empty()) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if watch {
+            if let Some(ranges) = &changed {
+                self.write_audit.note_remapped_ranges(
+                    ranges,
+                    &pools,
+                    &mut self.textures,
+                    &mut self.hot_keys,
+                    self.sync_serial,
+                );
+            }
+        }
+        if self.at_pool.is_empty() && self.copies_of.is_empty() {
             return;
         }
         let bounds = changed.as_ref().map(|c| (c[0].0, c[c.len() - 1].1));

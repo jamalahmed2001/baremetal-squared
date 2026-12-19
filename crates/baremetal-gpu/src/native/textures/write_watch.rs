@@ -209,6 +209,7 @@ pub(in crate::native) struct Audit {
     pool_handles: FlatU64Map<(usize, SpatialHandle)>,
     seen_keys: baremetal_core::fast_hash::HashSet<usize>,
     cand_keys: Vec<usize>,
+    remapped_dirty: FastSet<usize>,
 }
 
 impl Audit {
@@ -295,6 +296,63 @@ impl Audit {
         self.index_built = true;
         self.indexed_high_water = textures.len();
     }
+
+    pub(in crate::native) fn note_remapped_ranges<B: ResourceBackend>(
+        &mut self,
+        ranges: &[(usize, usize)],
+        pools: &PoolTable,
+        textures: &mut Textures<B>,
+        hot: &mut Vec<usize>,
+        serial: u64,
+    ) {
+        let mode = mode();
+        if mode == Mode::Off || ranges.is_empty() {
+            return;
+        }
+        if !self.index_built
+            || textures.len() > self.indexed_high_water
+            || self.indexed_entries > textures.len().saturating_mul(2) + 4096
+        {
+            self.rebuild_index(textures);
+        }
+        self.seen_keys.clear();
+        self.cand_keys.clear();
+        {
+            let (seen, cand) = (&mut self.seen_keys, &mut self.cand_keys);
+            self.va_index.for_each_overlapping(ranges, |key| {
+                if seen.insert(key) {
+                    cand.push(key);
+                }
+            });
+        }
+        let mut writes = Writes::default();
+        for &key in &self.cand_keys {
+            let Some(t) = textures.get(&key) else { continue };
+            if t.kept_from_memory() || t.gpu_written || t.info.written_kind() {
+                continue;
+            }
+            let (base, size) = (t.info.memory as usize, t.info.size);
+            if size == 0 || !pools.any_mapped(base as u64, size as u64) {
+                continue;
+            }
+            let end = base.saturating_add(size);
+            let first = ranges.partition_point(|&(_, hi)| hi <= base);
+            for &(lo, hi) in &ranges[first..] {
+                if lo >= end {
+                    break;
+                }
+                if lo < hi {
+                    writes.push(None, lo.max(base), hi.min(end));
+                }
+            }
+        }
+        if writes.count == 0 {
+            return;
+        }
+        let mut dirty = std::mem::take(&mut self.remapped_dirty);
+        self.collect(mode, writes, textures, &mut dirty, hot, serial);
+        self.remapped_dirty = dirty;
+    }
 }
 
 #[derive(Default)]
@@ -311,6 +369,7 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         if mode == Mode::Off {
             return;
         }
+        dirty.extend(std::mem::take(&mut self.write_audit.remapped_dirty));
         self.host.drain_texture_gpu_writes();
         let pools = self.host.memory();
         let mut writes = std::mem::take(&mut *WRITES.lock().unwrap_or_else(|e| e.into_inner()));
@@ -914,5 +973,136 @@ mod tests {
                 && !TextureState::wants_baseline(&title.textures[&3])
                 && Snapshot::new(&title.textures[&3]).is_none()
         }));
+    }
+
+    #[test]
+    fn remapped_ranges_hint_dirty_on_and_hot_keys_hot_skipping_unmapped() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let memory = [0x42; 256];
+        let memory_b = [0x24; 256];
+        let memory_far = [0x11; 256];
+        let mut title = super::super::offlock_probe_tests::fixture(&memory, 3);
+        {
+            let t1 = title.textures.get_mut(&1).unwrap();
+            t1.info.memory = memory_b.as_ptr();
+        }
+        {
+            let t2 = title.textures.get_mut(&2).unwrap();
+            t2.info.memory = memory_far.as_ptr();
+        }
+
+        let pools = title.host.memory();
+        let pool_bytes = vec![0u8; 1024];
+        let info = PoolInfo {
+            id: 42,
+            base: pool_bytes.as_ptr() as usize,
+            len: pool_bytes.len(),
+            memory_entry: None,
+        };
+        pools.pool_created(&info);
+        let base0 = memory.as_ptr() as usize;
+        let base1 = memory_b.as_ptr() as usize;
+        let base2 = memory_far.as_ptr() as usize;
+        // Only textures 0 and 2 are mapped; 1 overlaps the remap range but stays unmapped-only.
+        pools.mapped(base0, 256, &info, 0);
+        pools.mapped(base2, 256, &info, 512);
+
+        let ranges = [(base0 + 16, base0 + 48), (base1 + 8, base1 + 24)];
+
+        with_test_mode(Mode::On, || {
+            title.hot_keys.clear();
+            title.write_audit.remapped_dirty.clear();
+            title.textures.get_mut(&0).unwrap().write_watch.hints.clear();
+            title.write_audit.note_remapped_ranges(
+                &ranges,
+                &pools,
+                &mut title.textures,
+                &mut title.hot_keys,
+                1,
+            );
+            assert!(title.write_audit.remapped_dirty.contains(&0));
+            assert!(!title.write_audit.remapped_dirty.contains(&1), "unmapped-only must be ignored");
+            assert!(!title.write_audit.remapped_dirty.contains(&2), "non-overlapping mapped must be ignored");
+            assert_eq!(title.textures[&0].write_watch.hints, [(16, 48)]);
+            assert!(title.textures[&1].write_watch.hints.is_empty());
+            assert!(title.textures[&2].write_watch.hints.is_empty());
+        });
+
+        with_test_mode(Mode::Hot, || {
+            title.hot_keys.clear();
+            title.write_audit.remapped_dirty.clear();
+            {
+                let t0 = title.textures.get_mut(&0).unwrap();
+                t0.blank = false;
+                t0.partial = false;
+                t0.uploads = 3;
+                t0.hot_until = 0;
+                t0.sampled_sees_writes = true;
+                t0.write_watch.hints.clear();
+            }
+            title.write_audit.note_remapped_ranges(
+                &ranges,
+                &pools,
+                &mut title.textures,
+                &mut title.hot_keys,
+                2,
+            );
+            assert!(
+                !title.write_audit.remapped_dirty.contains(&0),
+                "Hot must not on-lock dirty already-uploaded remaps"
+            );
+            assert!(title.hot_keys.contains(&0));
+            assert!(!title.textures[&0].sampled_sees_writes);
+            assert!(title.textures[&0].hot_until > 2);
+            assert!(!title.hot_keys.contains(&1));
+            assert!(!title.hot_keys.contains(&2));
+        });
+
+        with_test_mode(Mode::Hot, || {
+            title.hot_keys.clear();
+            title.write_audit.remapped_dirty.clear();
+            {
+                let t0 = title.textures.get_mut(&0).unwrap();
+                t0.blank = true;
+                t0.partial = false;
+                t0.uploads = 0;
+                t0.hot_until = 0;
+                t0.sampled_sees_writes = true;
+            }
+            title.write_audit.note_remapped_ranges(
+                &[(base0, base0 + 32)],
+                &pools,
+                &mut title.textures,
+                &mut title.hot_keys,
+                3,
+            );
+            assert!(title.write_audit.remapped_dirty.contains(&0));
+            assert!(title.hot_keys.contains(&0));
+        });
+
+        // Empty / non-overlapping ranges leave state alone.
+        with_test_mode(Mode::On, || {
+            title.write_audit.remapped_dirty.clear();
+            title.textures.get_mut(&0).unwrap().write_watch.hints.clear();
+            title.textures.get_mut(&2).unwrap().write_watch.hints.clear();
+            title.write_audit.note_remapped_ranges(
+                &[],
+                &pools,
+                &mut title.textures,
+                &mut title.hot_keys,
+                4,
+            );
+            title.write_audit.note_remapped_ranges(
+                &[(base2 + 0x10_0000, base2 + 0x10_0100)],
+                &pools,
+                &mut title.textures,
+                &mut title.hot_keys,
+                4,
+            );
+            assert!(title.write_audit.remapped_dirty.is_empty());
+            assert!(title.textures[&0].write_watch.hints.is_empty());
+            assert!(title.textures[&2].write_watch.hints.is_empty());
+        });
     }
 }
