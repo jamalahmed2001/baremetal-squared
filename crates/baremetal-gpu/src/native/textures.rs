@@ -472,6 +472,7 @@ fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usiz
 /// Number of leading title mip levels (`dropped_levels()` or more) that should be left off `info`
 /// right now because leading fine mips above the tail have zero mapped pages in `pools`. Outside
 /// pools (`!pools.any_mapped(memory, size)`), falls back to `info.dropped_levels()`.
+/// GFX10: mips are smallest-first (`mips[0].offset` highest); span is `[mips[mip], mips[mip-1])`.
 pub(super) fn unmapped_leading_mips(info: &TextureInfo, pools: &PoolTable) -> usize {
     let floor = info.dropped_levels();
     let Some(desc) = info.desc() else {
@@ -2067,7 +2068,7 @@ fn probe_nonzero(
     if size == 0 {
         return false;
     }
-    let mut offsets = [0usize; 4];
+    let mut offsets = [0usize; 5];
     let mut count = 0usize;
     let mut push = |off: usize| {
         if off < size && !offsets[..count].contains(&off) && count < offsets.len() {
@@ -2078,6 +2079,10 @@ fn probe_nonzero(
     push((size / 2) & !4095);
     if layout.mips.len() > 1 {
         let last = layout.mips.len() as u32 - 1;
+        // GFX10 reverse-mip: mip 0 is at the high end; fine-first streaming misses coarse samples.
+        if let Some(off) = mip_sample_offset(layout, size, 0) {
+            push(off);
+        }
         if let Some(off) = mip_sample_offset(layout, size, layout.first_tail_mip.min(last)) {
             push(off);
         }

@@ -195,6 +195,11 @@ fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
     pools.pool_created(&pool);
 
     let va = 0x4_0000_0000usize;
+    // GFX10 reverse-mip: mip 0 is last (highest offset), not at 0.
+    assert!(
+        layout.mips[0].offset > layout.mips[1].offset,
+        "mips[0].offset must be above mips[1] (ascending would make mip_end < mip_start)"
+    );
     let mip1_off = layout.mips[1].offset as usize;
     // Map only the coarse tail [0 .. mip1_off); leading mips 0 and 1 are unmapped.
     pools.mapped(va, mip1_off, &pool, 0);
@@ -210,6 +215,7 @@ fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
         memory: va as *const u8,
         size,
     };
+    // If mip 0 wrongly checked 0..slice_size, this coarse mapping would yield unmapped=0.
     assert_eq!(unmapped_leading_mips(&info, &pools), 2);
 
     let mut t = Title::new(Recording::default(), pools.clone());

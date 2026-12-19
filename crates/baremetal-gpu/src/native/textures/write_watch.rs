@@ -411,16 +411,33 @@ impl Audit {
         self.events += writes.count as u64;
         self.overflow += u64::from(writes.overflow);
         if writes.overflow {
-            // The log lost writes. Restore the regular scanner and hot probes for covered copies.
+            // Lost writes/remaps: dirty covered *and* blank/partial/unuploaded (never covered).
             watch(|w| w.event_covered.clear());
             for (&key, t) in textures.iter_mut() {
-                t.write_watch.hints.clear();
-                if std::mem::take(&mut t.write_watch.covered) {
-                    t.write_watch.missed = true;
-                    t.hot_until = serial.wrapping_add(u64::from(HOT));
-                    hot.push(key);
-                    dirty.insert(key);
+                if t.kept_from_memory() || t.gpu_written || t.info.written_kind() {
+                    continue;
                 }
+                t.write_watch.hints.clear();
+                let was_covered = std::mem::take(&mut t.write_watch.covered);
+                let needs = was_covered || t.blank || t.partial || t.uploads == 0;
+                if !needs {
+                    if mode == Mode::Hot {
+                        t.sampled_sees_writes = false;
+                        if t.hot_until == 0 {
+                            hot.push(key);
+                        }
+                        t.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
+                    }
+                    continue;
+                }
+                if was_covered {
+                    t.write_watch.missed = true;
+                }
+                if t.hot_until == 0 {
+                    hot.push(key);
+                }
+                t.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
+                dirty.insert(key);
             }
         }
         if !writes.ranges.is_empty() {
@@ -621,7 +638,13 @@ impl Snapshot {
                 });
             if self.mode == Mode::On && !blank && result.covered && changed.len() * 2 <= pages.len()
             {
-                result.bands = detile_bands(job, tiled, &changed);
+                // Empty bands would upload nothing yet keep `covered` (scanner suppressed).
+                match detile_bands(job, tiled, &changed) {
+                    Some((levels, mips)) if !levels.is_empty() => {
+                        result.bands = Some((levels, mips));
+                    }
+                    _ => result.covered = false,
+                }
             }
         } else {
             // Report range overlap in check mode for a previously loaded texture that
@@ -670,7 +693,7 @@ fn detile_bands(job: &Job, tiled: &[u8], changed: &[Span]) -> Option<(Vec<Level>
             }
         }
     }
-    Some((levels, mips))
+    (!levels.is_empty()).then_some((levels, mips))
 }
 
 impl TextureState {
@@ -807,6 +830,144 @@ mod tests {
         assert_eq!(title.hot_keys, [0]);
         assert!(title.textures[&0].hot_until > 1);
         assert!(!watch(|w| w.event_covered.contains(&0)));
+    }
+
+    #[test]
+    fn empty_band_staging_clears_covered_for_full_detile() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+        use std::sync::Arc;
+
+        with_test_mode(Mode::On, || {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 128,
+                height: 128,
+                depth: 1,
+                mips: 4,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap();
+            let size = layout.size as usize;
+            assert!(size >= 16 * 1024);
+            let mut tiled = vec![0u8; size];
+            tiled[..HASH_CHUNK.min(size)].fill(0xAB);
+            let before: Arc<[Hash]> = vec![0u8; size]
+                .chunks(HASH_CHUNK)
+                .map(content_hash::hash)
+                .collect();
+            let snap = Snapshot {
+                hints: vec![(0, size)],
+                pages: Some(before),
+                mode: Mode::On,
+            };
+            let mips = layout.mips.len();
+            let job = Job {
+                snapshot: None,
+                rows: true,
+                key: 0,
+                serial: 1,
+                pools: Arc::new(PoolTable::default()),
+                memory: 0,
+                size,
+                format: 28,
+                dimension: Dimension::Tex2d,
+                layout: Arc::new(layout),
+                last: None,
+                parts: None,
+                uploaded_mips: 0,
+                partial: false,
+                // Skip every mip so row-band staging selects nothing.
+                skip: mips,
+            };
+            let result = snap.compare(&job, &tiled, false, false);
+            assert!(result.bands.is_none());
+            assert!(
+                !result.covered,
+                "empty bands must not suppress the scanner / skip full detile"
+            );
+        });
+    }
+
+    #[test]
+    fn overflow_dirties_blank_partial_and_unuploaded_not_only_covered() {
+        let memory = [0x42; 256];
+        let mut title = super::super::offlock_probe_tests::fixture(&memory, 4);
+        title.hot_keys.clear();
+        {
+            let t0 = title.textures.get_mut(&0).unwrap();
+            t0.blank = true;
+            t0.uploads = 1;
+            t0.hot_until = 0;
+            t0.write_watch.covered = false;
+        }
+        {
+            let t1 = title.textures.get_mut(&1).unwrap();
+            t1.partial = true;
+            t1.uploads = 2;
+            t1.hot_until = 0;
+            t1.write_watch.covered = false;
+        }
+        {
+            let t2 = title.textures.get_mut(&2).unwrap();
+            t2.uploads = 0;
+            t2.blank = false;
+            t2.partial = false;
+            t2.hot_until = 0;
+            t2.write_watch.covered = false;
+        }
+        {
+            let t3 = title.textures.get_mut(&3).unwrap();
+            t3.blank = false;
+            t3.partial = false;
+            t3.uploads = 3;
+            t3.hot_until = 0;
+            t3.write_watch.covered = false;
+            t3.sampled_sees_writes = true;
+        }
+        let mut dirty = FastSet::default();
+        title.write_audit.collect(
+            Mode::On,
+            Writes {
+                overflow: true,
+                ..Default::default()
+            },
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            5,
+        );
+        assert!(dirty.contains(&0), "blank must dirty on overflow");
+        assert!(dirty.contains(&1), "partial must dirty on overflow");
+        assert!(dirty.contains(&2), "unuploaded must dirty on overflow");
+        assert!(!dirty.contains(&3), "already-uploaded non-covered stays on scanner under On");
+        assert!(title.hot_keys.contains(&0));
+        assert!(title.hot_keys.contains(&1));
+        assert!(title.hot_keys.contains(&2));
+
+        dirty.clear();
+        title.hot_keys.clear();
+        title.textures.get_mut(&3).unwrap().sampled_sees_writes = true;
+        title.textures.get_mut(&3).unwrap().hot_until = 0;
+        title.write_audit.collect(
+            Mode::Hot,
+            Writes {
+                overflow: true,
+                ..Default::default()
+            },
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            6,
+        );
+        assert!(
+            title.hot_keys.contains(&3),
+            "Hot overflow must off-lock-probe already-uploaded writes"
+        );
+        assert!(!title.textures[&3].sampled_sees_writes);
+        assert!(!dirty.contains(&3));
     }
 
     #[test]

@@ -151,6 +151,41 @@ fn a_glyph_cache_stays_hot_after_its_window() {
     assert_eq!(mipmapped.hot_until, 0);
 }
 
+/// Blank probes must see fine-first GFX10 streaming (mip 0 at the high end), not only coarse mips.
+#[test]
+fn probe_nonzero_sees_fine_mip_zero_when_coarse_still_zero() {
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 256,
+        height: 256,
+        depth: 1,
+        mips: 4,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_S,
+    })
+    .unwrap();
+    assert!(layout.mips[0].offset > layout.mips[1].offset);
+    let size = layout.size as usize;
+    let mut mem = vec![0u8; size];
+    let off = mip_sample_offset(&layout, size, 0).expect("mip 0 sample");
+    mem[off] = 0xff;
+    let mut scratch = vec![0u8; PROBE_SAMPLE];
+    assert!(
+        probe_nonzero(None, mem.as_ptr() as usize, size, &layout, &mut scratch),
+        "nonzero only in mip 0 must wake a blank texture"
+    );
+    mem[off] = 0;
+    assert!(!probe_nonzero(
+        None,
+        mem.as_ptr() as usize,
+        size,
+        &layout,
+        &mut scratch
+    ));
+}
+
 /// With `BAREMETAL_PLACED_AGAIN=1`, a texture placed again before its first write is still
 /// probed until that write; a cold one gets the usual window.
 #[test]
