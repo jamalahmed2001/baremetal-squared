@@ -404,7 +404,9 @@ impl Linked {
 #[cfg(target_os = "macos")]
 fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
     let options = crate::native::shaders::options();
-    pixel.map_or(options, |pixel| crate::native::exposure::configure(pixel, options))
+    pixel.map_or(options, |pixel| {
+        crate::native::rcp_fast::configure(pixel, crate::native::exposure::configure(pixel, options))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -709,7 +711,13 @@ impl Shader {
                     let options = crate::native::shaders::fenced_builder(
                         baremetal_core::switches::BVH_BUILDER.on(),
                         &bytes,
-                        crate::native::exposure::configure(&bytes, crate::native::shaders::options()),
+                        crate::native::rcp_fast::configure(
+                            &bytes,
+                            crate::native::exposure::configure(
+                                &bytes,
+                                crate::native::shaders::options(),
+                            ),
+                        ),
                     );
                     baremetal_shader::emit::translate_with(&bytes, options)
                         .map(Arc::new)
@@ -729,12 +737,15 @@ impl Shader {
             let options = crate::native::shaders::fenced_builder(
                 baremetal_core::switches::BVH_BUILDER.on(),
                 &bytes,
-                crate::native::exposure::configure(
+                crate::native::rcp_fast::configure(
                     &bytes,
-                    baremetal_shader::emit::Options {
-                        integer_targets: integer,
-                        ..crate::native::shaders::options()
-                    },
+                    crate::native::exposure::configure(
+                        &bytes,
+                        baremetal_shader::emit::Options {
+                            integer_targets: integer,
+                            ..crate::native::shaders::options()
+                        },
+                    ),
                 ),
             );
             baremetal_shader::emit::translate_with(&bytes, options)

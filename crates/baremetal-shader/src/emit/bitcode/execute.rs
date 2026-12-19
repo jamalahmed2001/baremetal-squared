@@ -294,6 +294,7 @@ impl TestProgram {
                                     Bin::Add => fa + fb,
                                     Bin::Sub => fa - fb,
                                     Bin::Mul => fa * fb,
+                                    Bin::SDiv | Bin::DivArcp => fa / fb,
                                     _ => panic!("float bin op {op:?}"),
                                 };
                                 vec![r.to_bits() as u64]
@@ -312,7 +313,7 @@ impl TestProgram {
                                     Bin::AShr => sa.wrapping_shr(b as u32) as u64,
                                     Bin::UDiv => a.checked_div(b).unwrap_or(0),
                                     Bin::URem => a.checked_rem(b).unwrap_or(0),
-                                    Bin::SDiv => sa.checked_div(sb).unwrap_or(0) as u64,
+                                    Bin::SDiv | Bin::DivArcp => sa.checked_div(sb).unwrap_or(0) as u64,
                                 }]
                             }
                         }

@@ -96,6 +96,10 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    /// A float division that may be by a reciprocal (`arcp` alone: infinities,
+    /// NaNs and the sign of a zero stay): written as [`Bin::SDiv`] with that
+    /// flag. (A code of our own, not LLVM's.)
+    DivArcp = 20,
 }
 
 /// `atomicrmw` operations.
@@ -1336,6 +1340,10 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // (The fourth operand is the fast-math flags: 1 << 4 is `arcp`.)
+                    Op::Bin(Bin::DivArcp, a, b) => {
+                        w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 1 << 4])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

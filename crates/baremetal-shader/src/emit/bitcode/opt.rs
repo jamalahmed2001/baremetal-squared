@@ -2911,7 +2911,7 @@ impl Module {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
                 allow_alu && self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
             }
-            Op::Bin(Bin::SDiv, _, rhs) => {
+            Op::Bin(Bin::SDiv | Bin::DivArcp, _, rhs) => {
                 allow_alu
                     && self
                         .int_k(*rhs)
@@ -3259,7 +3259,7 @@ impl Module {
                 let base = need[i as usize];
                 let pure = match &inst.op {
                     // (an integer division the select kept away from zero is not one with the new value)
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => is_float(inst.ty),
+                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::DivArcp | Bin::URem, ..) => is_float(inst.ty),
                     Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
                     Op::Call(f, args) => {
                         effects[*f as usize] == Effect::Pure && !self.reads_quad(*f, args)
@@ -3512,7 +3512,7 @@ impl Module {
                 for &i in &self.blocks[b].body {
                     let inst = &self.insts[i as usize];
                     let ub = match &inst.op {
-                        Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => !is_float(inst.ty),
+                        Op::Bin(Bin::UDiv | Bin::SDiv | Bin::DivArcp | Bin::URem, ..) => !is_float(inst.ty),
                         Op::Load(_) => true,
                         Op::Call(f, args) => {
                             !(effects[*f as usize] == Effect::Pure && self.total_math(*f, args))
@@ -3555,7 +3555,7 @@ impl Module {
                 let pure = match &inst.op {
                     Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, ..)
                     | Op::Cast(Cast::FpToUi | Cast::FpToSi, _) => false,
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => is_float(inst.ty),
+                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::DivArcp | Bin::URem, ..) => is_float(inst.ty),
                     Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
                     Op::Call(f, args) => {
                         effects[*f as usize] == Effect::Pure

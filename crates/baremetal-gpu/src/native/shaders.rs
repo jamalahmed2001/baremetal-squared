@@ -46,6 +46,7 @@ fn builder_fenced() -> bool {
 /// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
+    let o = super::rcp_fast::configure(container, o);
     #[cfg(target_os = "macos")]
     return fenced_builder(builder_fenced(), container, o);
     #[cfg(not(target_os = "macos"))]
@@ -139,6 +140,9 @@ pub fn options() -> Options {
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
+        // `BAREMETAL_RCP_FAST=1`: CS/PS `v_rcp_f32` as `fdiv arcp` (zverdvd 68f0d31ad). Part of
+        // the options, so of the shader cache key.
+        rcp_fast: super::rcp_fast::enabled(),
         // Host companion sampler-words side buffer (`t3, space 2`) for #11 sampler-dword reads.
         sampler_words: true,
         ..Options::default()
