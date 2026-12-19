@@ -810,6 +810,45 @@ enum FastCmd {
         stencil: u8,
         subresources: bool,
     },
+    CopyTextureResource {
+        src: usize,
+        dst: usize,
+        slices: usize,
+        mip_sizes: Span,
+    },
+    CopyTextureRegion {
+        src: usize,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: usize,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
+    },
+    CopyBufferToTexture {
+        src: u64,
+        len: usize,
+        row_pitch: usize,
+        slice_pitch: usize,
+        size: [usize; 3],
+        dst: usize,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
+    },
+    CopyTextureToBuffer {
+        src: usize,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: u64,
+        len: usize,
+        row_pitch: usize,
+        slice_pitch: usize,
+    },
     /// Ambient pass after the dispatch or draw recorded just before (`ambient::after`), decided
     /// at record time; the request is built under `TITLE` (it reads the pipeline's table slots).
     Ambient {
@@ -843,6 +882,8 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     root_words: Vec<u32>,
     vertex_entries: Vec<(usize, u64, u32)>,
     clear_rects: Vec<crate::list::Rect>,
+    copy_mip_sizes: Vec<[usize; 3]>,
+    has_copies: bool,
     vertex_slots: InlineVertexSlots,
     last_compute_roots: Option<(u64, u64, Span)>,
     last_graphics_roots: Option<(u64, u64, Span)>,
@@ -888,6 +929,8 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             root_words: Vec::new(),
             vertex_entries: Vec::new(),
             clear_rects: Vec::new(),
+            copy_mip_sizes: Vec::new(),
+            has_copies: false,
             vertex_slots: InlineVertexSlots::default(),
             last_compute_roots: None,
             last_graphics_roots: None,
@@ -1156,11 +1199,23 @@ impl<B: GraphicsBackend> FastState<B> {
         Span { start, len: len as u16 }
     }
 
+    fn record_copy_mip_sizes(&mut self, sizes: &[[usize; 3]]) -> Span {
+        if sizes.is_empty() {
+            return Span::default();
+        }
+        let start = self.copy_mip_sizes.len() as u32;
+        let len = sizes.len().min(usize::from(u16::MAX));
+        self.copy_mip_sizes.extend_from_slice(&sizes[..len]);
+        Span { start, len: len as u16 }
+    }
+
     fn clear_arenas(&mut self) {
         self.root_entries.clear();
         self.root_words.clear();
         self.vertex_entries.clear();
         self.clear_rects.clear();
+        self.copy_mip_sizes.clear();
+        self.has_copies = false;
         self.last_compute_roots = None;
         self.last_graphics_roots = None;
         self.last_vertex = None;
@@ -1429,13 +1484,14 @@ fn resolve_target_set<'a>(
 }
 
 impl FastCmd {
-    fn to_cmd(
+    fn emit_cmds(
         &self,
         fast: &FastState<Metal>,
         t: &mut MetalTitle,
         targets_cache: &mut [Option<Option<Targets<Metal>>>],
-    ) -> Option<Cmd<Metal>> {
-        Some(match self {
+        emit: &mut impl FnMut(Cmd<Metal>),
+    ) {
+        let single = match self {
             FastCmd::Dispatch {
                 pso,
                 roots,
@@ -1445,7 +1501,7 @@ impl FastCmd {
                 indirect,
                 count,
                 records,
-            } => Cmd::Dispatch {
+            } => Some(Cmd::Dispatch {
                 pso: fast.compute_pipes[*pso as usize].get(t).clone(),
                 root: fast.resolve_roots_span(t, *roots),
                 heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
@@ -1454,7 +1510,7 @@ impl FastCmd {
                 indirect: *indirect,
                 count: *count,
                 records: *records,
-            },
+            }),
             FastCmd::Draw {
                 pipe,
                 topology,
@@ -1472,10 +1528,13 @@ impl FastCmd {
                 let resolved_targets = if *targets == u32::MAX {
                     Targets { color: Rc::from([]), depth: None }
                 } else {
-                    resolve_target_set(fast, t, targets_cache, *targets)?.clone()
+                    let Some(resolved) = resolve_target_set(fast, t, targets_cache, *targets) else {
+                        return;
+                    };
+                    resolved.clone()
                 };
                 let (pso, binding) = &fast.render_pipes[*pipe as usize];
-                Cmd::Draw {
+                Some(Cmd::Draw {
                     pso: pso.get(t).clone(),
                     binding: binding.as_ref().map(|b| b.get(t).clone()),
                     topology: *topology,
@@ -1489,42 +1548,181 @@ impl FastCmd {
                     indirect: *indirect,
                     count: *count,
                     records: *records,
-                }
+                })
             }
             FastCmd::ClearRtv { record, color, rects } => {
-                let (texture, _) = t.target_of(*record)?;
+                let Some((texture, _)) = t.target_of(*record) else {
+                    return;
+                };
                 let rects = if rects.len == 0 {
                     None
                 } else {
                     Some(Arc::from(&fast.clear_rects[rects.range()]))
                 };
-                Cmd::Clear {
+                Some(Cmd::Clear {
                     color: Some((texture, color.map(f64::from))),
                     depth: None,
                     rects,
-                }
+                })
             }
             FastCmd::ClearDsv { record, flags, depth, stencil, subresources } => {
-                let tex = if *subresources {
+                let Some(tex) = (if *subresources {
                     t.depth_target_of(*record).map(|(texture, _)| texture)
                 } else {
                     t.texture_of(record.resource as usize)
-                }?;
+                }) else {
+                    return;
+                };
                 let d = (*flags & 1 != 0).then_some(*depth);
                 let s = (*flags & 2 != 0).then_some(*stencil);
                 if d.is_none() && s.is_none() {
-                    return None;
+                    return;
                 }
-                Cmd::Clear {
+                Some(Cmd::Clear {
                     color: None,
                     depth: Some((tex, d, s)),
                     rects: None,
+                })
+            }
+            FastCmd::CopyTextureResource { src, dst, slices, mip_sizes } => {
+                if t.texture_of(*src).is_none() || t.texture_of(*dst).is_none() {
+                    return;
                 }
+                let sizes = &fast.copy_mip_sizes[mip_sizes.range()];
+                // Host levels first: a level a host texture was made without may give it all of them.
+                let levels: Vec<_> = (0..sizes.len())
+                    .map(|mip| (t.copy_level(*src, mip), t.copy_level(*dst, mip)))
+                    .collect();
+                let (Some(src_tex), Some(dst_tex)) = (t.texture_of(*src), t.texture_of(*dst)) else {
+                    return;
+                };
+                for slice in 0..*slices {
+                    for (mip, &(src_mip, dst_mip)) in levels.iter().enumerate() {
+                        let (Some(src_mip), Some(dst_mip)) = (src_mip, dst_mip) else {
+                            continue;
+                        };
+                        let size = sizes[mip];
+                        if size.contains(&0) {
+                            continue;
+                        }
+                        emit(Cmd::CopyTexture {
+                            src: src_tex.clone(),
+                            src_mip,
+                            src_slice: slice,
+                            src_origin: [0, 0, 0],
+                            size,
+                            dst: dst_tex.clone(),
+                            dst_mip,
+                            dst_slice: slice,
+                            dst_origin: [0, 0, 0],
+                        });
+                    }
+                }
+                return;
+            }
+            FastCmd::CopyTextureRegion {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            } => {
+                if size.contains(&0) || t.texture_of(*src).is_none() || t.texture_of(*dst).is_none() {
+                    return;
+                }
+                let (Some(src_mip), Some(dst_mip)) = (t.copy_level(*src, *src_mip), t.copy_level(*dst, *dst_mip)) else {
+                    return;
+                };
+                let (Some(src_tex), Some(dst_tex)) = (t.texture_of(*src), t.texture_of(*dst)) else {
+                    return;
+                };
+                Some(Cmd::CopyTexture {
+                    src: src_tex,
+                    src_mip,
+                    src_slice: *src_slice,
+                    src_origin: *src_origin,
+                    size: *size,
+                    dst: dst_tex,
+                    dst_mip,
+                    dst_slice: *dst_slice,
+                    dst_origin: *dst_origin,
+                })
+            }
+            FastCmd::CopyBufferToTexture {
+                src,
+                len,
+                row_pitch,
+                slice_pitch,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            } => {
+                if *len == 0 || size.contains(&0) || t.texture_of(*dst).is_none() {
+                    return;
+                }
+                let Some(dst_mip) = t.copy_level(*dst, *dst_mip) else {
+                    return;
+                };
+                let Some(dst_tex) = t.texture_of(*dst) else {
+                    return;
+                };
+                Some(Cmd::CopyBufferToTexture {
+                    src: *src,
+                    len: *len,
+                    row_pitch: *row_pitch,
+                    slice_pitch: *slice_pitch,
+                    size: *size,
+                    dst: dst_tex,
+                    dst_mip,
+                    dst_slice: *dst_slice,
+                    dst_origin: *dst_origin,
+                })
+            }
+            FastCmd::CopyTextureToBuffer {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                len,
+                row_pitch,
+                slice_pitch,
+            } => {
+                if *len == 0 || size.contains(&0) || t.texture_of(*src).is_none() {
+                    return;
+                }
+                let Some(src_mip) = t.copy_level(*src, *src_mip) else {
+                    return;
+                };
+                let Some(src_tex) = t.texture_of(*src) else {
+                    return;
+                };
+                Some(Cmd::CopyTextureToBuffer {
+                    src: src_tex,
+                    src_mip,
+                    src_slice: *src_slice,
+                    src_origin: *src_origin,
+                    size: *size,
+                    dst: *dst,
+                    len: *len,
+                    row_pitch: *row_pitch,
+                    slice_pitch: *slice_pitch,
+                })
             }
             FastCmd::Ambient { role, compute, targets } => {
-                return ambient_cmd(fast, t, targets_cache, *role, *compute, *targets);
+                ambient_cmd(fast, t, targets_cache, *role, *compute, *targets)
             }
-        })
+        };
+        if let Some(cmd) = single {
+            emit(cmd);
+        }
     }
 }
 
@@ -1597,9 +1795,7 @@ pub(super) fn build_segments(
     if l.done.is_empty() && l.list.cmds_len() == 0 {
         let mut cmds = Vec::with_capacity(l.fast.cmds.len());
         for (_, _, fcmd) in &l.fast.cmds {
-            if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache) {
-                cmds.push(cmd);
-            }
+            fcmd.emit_cmds(&l.fast, t, &mut targets_cache, &mut |cmd| cmds.push(cmd));
         }
         return vec![(l.list.with_cmds_and_notes(cmds), l.waits_slice().to_vec())];
     }
@@ -1612,9 +1808,10 @@ pub(super) fn build_segments(
         for (seg_idx, (seg_list, waits)) in l.done.iter().enumerate() {
             ins.clear();
             while cursor < fast.len() && fast[cursor].0 == seg_idx {
-                if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache) {
-                    ins.push((fast[cursor].1, cmd));
-                }
+                let pos = fast[cursor].1;
+                fast[cursor].2.emit_cmds(&l.fast, t, &mut targets_cache, &mut |cmd| {
+                    ins.push((pos, cmd));
+                });
                 cursor += 1;
             }
             let mut snap = seg_list.snapshot();
@@ -1625,9 +1822,10 @@ pub(super) fn build_segments(
         }
         ins.clear();
         while cursor < fast.len() {
-            if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache) {
-                ins.push((fast[cursor].1, cmd));
-            }
+            let pos = fast[cursor].1;
+            fast[cursor].2.emit_cmds(&l.fast, t, &mut targets_cache, &mut |cmd| {
+                ins.push((pos, cmd));
+            });
             cursor += 1;
         }
         let mut cur_snap = l.list.snapshot();
@@ -1639,9 +1837,10 @@ pub(super) fn build_segments(
     }
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
     for (seg, pos, fcmd) in fast {
-        if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache) {
-            by_seg[(*seg).min(done_len)].push((*pos, cmd));
-        }
+        let target_seg = (*seg).min(done_len);
+        fcmd.emit_cmds(&l.fast, t, &mut targets_cache, &mut |cmd| {
+            by_seg[target_seg].push((*pos, cmd));
+        });
     }
     let current_ins = by_seg.pop().unwrap_or_default();
     let mut out = Vec::with_capacity(done_len + 1);
@@ -2552,6 +2751,199 @@ pub(super) fn try_clear_dsv(
     true
 }
 
+/// Realizes texture resources referenced by list-local copies under `HoldSync` before
+/// `probe_jobs`/`dirty_jobs` so CPU-filled copy sources upload before `HoldSubmit` runs.
+pub(super) fn realize_pending_copies(t: &mut MetalTitle, lists: &glue::Lists) {
+    lists.each(|l| {
+        if !l.fast.has_copies {
+            return;
+        }
+        for (_, _, fcmd) in &l.fast.cmds {
+            match fcmd {
+                FastCmd::CopyTextureResource { src, dst, .. }
+                | FastCmd::CopyTextureRegion { src, dst, .. } => {
+                    let _ = t.realize(*src);
+                    let _ = t.realize(*dst);
+                }
+                FastCmd::CopyBufferToTexture { dst, .. } => {
+                    let _ = t.realize(*dst);
+                }
+                FastCmd::CopyTextureToBuffer { src, .. } => {
+                    let _ = t.realize(*src);
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// Attempts `CopyResource` between two textures without `TITLE`, deferring host-texture
+/// resolution to `build_segments`/`materialize`.
+pub(super) fn try_copy_texture_resource(
+    this: This,
+    src: usize,
+    dst: usize,
+    slices: usize,
+    mip_sizes: &[[usize; 3]],
+) -> bool {
+    if !enabled() || super::pass_on() || glue::tracing_targets() || mip_sizes.len() > usize::from(u16::MAX) {
+        return false;
+    }
+    if glue::with_plain_list_inner(this, |l| {
+        let seg = l.done.len();
+        let pos = l.list.cmds_len();
+        let mip_sizes = l.fast.record_copy_mip_sizes(mip_sizes);
+        l.fast.has_copies = true;
+        l.fast.cmds.push((seg, pos, FastCmd::CopyTextureResource { src, dst, slices, mip_sizes }));
+    })
+    .is_none()
+    {
+        return false;
+    }
+    glue::note_copy_recorded();
+    glue::mark_targets_drawn(&[dst]);
+    true
+}
+
+/// Attempts subresource-to-subresource `CopyTextureRegion` without `TITLE`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_copy_texture_region(
+    this: This,
+    src: usize,
+    src_mip: usize,
+    src_slice: usize,
+    src_origin: [usize; 3],
+    size: [usize; 3],
+    dst: usize,
+    dst_mip: usize,
+    dst_slice: usize,
+    dst_origin: [usize; 3],
+) -> bool {
+    if !enabled() || super::pass_on() || glue::tracing_targets() {
+        return false;
+    }
+    if glue::with_plain_list_inner(this, |l| {
+        let seg = l.done.len();
+        let pos = l.list.cmds_len();
+        l.fast.has_copies = true;
+        l.fast.cmds.push((
+            seg,
+            pos,
+            FastCmd::CopyTextureRegion {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            },
+        ));
+    })
+    .is_none()
+    {
+        return false;
+    }
+    glue::note_copy_recorded();
+    glue::mark_targets_drawn(&[dst]);
+    true
+}
+
+/// Attempts placed-footprint-to-texture `CopyTextureRegion` without `TITLE`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_copy_buffer_to_texture(
+    this: This,
+    src: u64,
+    len: usize,
+    row_pitch: usize,
+    slice_pitch: usize,
+    size: [usize; 3],
+    dst: usize,
+    dst_mip: usize,
+    dst_slice: usize,
+    dst_origin: [usize; 3],
+) -> bool {
+    if !enabled() || super::pass_on() || glue::tracing_targets() {
+        return false;
+    }
+    if glue::with_plain_list_inner(this, |l| {
+        l.list.flush_overlapping_value_writes(src, len);
+        let seg = l.done.len();
+        let pos = l.list.cmds_len();
+        l.fast.has_copies = true;
+        l.fast.cmds.push((
+            seg,
+            pos,
+            FastCmd::CopyBufferToTexture {
+                src,
+                len,
+                row_pitch,
+                slice_pitch,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            },
+        ));
+    })
+    .is_none()
+    {
+        return false;
+    }
+    glue::note_copy_recorded();
+    glue::mark_targets_drawn(&[dst]);
+    true
+}
+
+/// Attempts texture-to-placed-footprint `CopyTextureRegion` without `TITLE`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_copy_texture_to_buffer(
+    this: This,
+    src: usize,
+    src_mip: usize,
+    src_slice: usize,
+    src_origin: [usize; 3],
+    size: [usize; 3],
+    dst: u64,
+    len: usize,
+    row_pitch: usize,
+    slice_pitch: usize,
+) -> bool {
+    if !enabled() || super::pass_on() || glue::tracing_targets() {
+        return false;
+    }
+    if glue::with_plain_list_inner(this, |l| {
+        l.list.flush_overlapping_value_writes(dst, len);
+        let seg = l.done.len();
+        let pos = l.list.cmds_len();
+        l.fast.has_copies = true;
+        l.fast.cmds.push((
+            seg,
+            pos,
+            FastCmd::CopyTextureToBuffer {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                len,
+                row_pitch,
+                slice_pitch,
+            },
+        ));
+    })
+    .is_none()
+    {
+        return false;
+    }
+    glue::note_copy_recorded();
+    true
+}
+
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
 pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
     if let Some(raw_idx) = l.fast.pending_targets.take() {
@@ -2621,9 +3013,9 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
             // eliminating intermediate `by_seg` allocations and `merge_cmds` copies.
             l.list.cmds.reserve(l.fast.cmds.len());
             for (_, _, fcmd) in &l.fast.cmds {
-                if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache) {
+                fcmd.emit_cmds(&l.fast, t, &mut scratch.targets_cache, &mut |cmd| {
                     l.list.push_materialized(cmd);
-                }
+                });
             }
         } else {
             let need_segs = done_len + 1;
@@ -2634,11 +3026,11 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
                 seg_vec.clear();
             }
             for &(seg, pos, ref fcmd) in &l.fast.cmds {
-                let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache) else {
-                    continue;
-                };
                 let target_seg = seg.min(done_len);
-                scratch.by_seg[target_seg].push((pos, cmd));
+                let MaterializeScratch { targets_cache, by_seg, .. } = &mut *scratch;
+                fcmd.emit_cmds(&l.fast, t, targets_cache, &mut |cmd| {
+                    by_seg[target_seg].push((pos, cmd));
+                });
             }
             for (seg_idx, (seg_list, _)) in l.done.iter_mut().enumerate() {
                 let MaterializeScratch { by_seg, merge_buf, .. } = &mut *scratch;
@@ -4385,6 +4777,76 @@ mod tests {
             &finger(10, 1, 2, 3, 4, 9),
             false
         ));
+    }
+
+    #[test]
+    fn list_local_copies_record_without_title_and_flush_overlapping_value_writes() {
+        let list = crate::list::test_list(false, std::ptr::null());
+        // Record a value write overlapping the upcoming buffer-to-texture footprint at 0x2000..0x2100.
+        assert!(glue::write_value(list, 0x2010, 0xDEAD_BEEF, 4));
+        assert!(try_copy_buffer_to_texture(
+            list,
+            0x2000,
+            256,
+            64,
+            256,
+            [4, 4, 1],
+            0xAAA0,
+            0,
+            0,
+            [0, 0, 0],
+        ));
+        assert!(try_copy_texture_resource(
+            list,
+            0xAAA0,
+            0xBBB0,
+            2,
+            &[[16, 16, 1], [8, 8, 1]],
+        ));
+        assert!(try_copy_texture_region(
+            list,
+            0xBBB0,
+            0,
+            0,
+            [1, 2, 0],
+            [4, 4, 1],
+            0xCCC0,
+            0,
+            0,
+            [3, 4, 0],
+        ));
+        assert!(glue::write_value(list, 0x3020, 0x1234, 4));
+        assert!(try_copy_texture_to_buffer(
+            list,
+            0xCCC0,
+            0,
+            0,
+            [0, 0, 0],
+            [4, 4, 1],
+            0x3000,
+            256,
+            64,
+            256,
+        ));
+
+        let mut ml = crate::list::native(list).lock().unwrap();
+        assert!(ml.fast.has_copies);
+        assert_eq!(ml.fast.cmds.len(), 4);
+        assert_eq!(ml.fast.copy_mip_sizes, [[16, 16, 1], [8, 8, 1]]);
+        // Both overlapping value writes must have flushed into `l.list.cmds` strictly BEFORE the
+        // recorded `pos` of their respective copy commands.
+        let flushed_cmds = ml.list.cmds.len();
+        assert!(flushed_cmds >= 2, "overlapping value writes must flush before copy");
+        assert!(ml.list.value_writes.is_empty());
+        assert!(ml.fast.cmds[0].1 >= 1, "CopyBufferToTexture must sit after its flushed value write");
+        assert_eq!(ml.fast.cmds[3].1, flushed_cmds, "CopyTextureToBuffer must sit after its flushed value write");
+
+        ml.fast.cmds.clear();
+        ml.fast.clear_arenas();
+        assert!(!ml.fast.has_copies);
+        assert!(ml.fast.copy_mip_sizes.is_empty());
+        drop(ml);
+        crate::list::free_for_native_test(list);
     }
 
     /// Parallel `scan_heap_draw_sources` (4 lists, ≥24 cmds) must match serial and leave no stale

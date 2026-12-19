@@ -2422,6 +2422,7 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
                 t.pump();
             }
             drain_pending_drew(t);
+            super::list_local::realize_pending_copies(t, lists);
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
@@ -9591,11 +9592,15 @@ fn footprint_span(
 /// line).
 static COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+pub(super) fn note_copy_recorded() {
+    COPIES[0].fetch_add(1, Ordering::Relaxed);
+    COPIES[1].fetch_add(1, Ordering::Relaxed);
+}
+
 /// A texture copy was recorded: counted, logged once per kind with `BAREMETAL_TRACE_TARGETS`, and its
 /// destination texture (if any) is the GPU's from now on ([`Title::gpu_written`]).
 fn copied(t: &mut MetalTitle, what: &str, src: This, dst: Option<This>) {
-    COPIES[0].fetch_add(1, Ordering::Relaxed);
-    COPIES[1].fetch_add(1, Ordering::Relaxed);
+    note_copy_recorded();
     if let Some(d) = dst {
         t.gpu_written(d as usize);
         trace_bump(d as usize, 0);
@@ -9678,6 +9683,27 @@ pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
         dst_info.layout.slices.max(1) as usize
     };
     let slices = src_slices.min(dst_slices);
+    if let (Some(sd), Some(dd)) = (src_info.desc(), dst_info.desc()) {
+        if !copy_formats(sd.format, dd.format) {
+            return false;
+        }
+        let mip_sizes: Vec<[usize; 3]> = (0..mips)
+            .map(|mip| {
+                let s = mip_dims(&src_info, mip);
+                let d = mip_dims(&dst_info, mip);
+                [s[0].min(d[0]), s[1].min(d[1]), s[2].min(d[2])]
+            })
+            .collect();
+        if super::list_local::try_copy_texture_resource(
+            this,
+            src as usize,
+            dst as usize,
+            slices,
+            &mip_sizes,
+        ) {
+            return true;
+        }
+    }
     with_list_raw_kind(Metric::HoldListCopyResource, this, |t, l| {
         if t.texture_of(src as usize).is_none() || t.texture_of(dst as usize).is_none() {
             return false;
@@ -9765,6 +9791,20 @@ pub(crate) fn copy_texture_region(
             if size.contains(&0) {
                 return true;
             }
+            if super::list_local::try_copy_texture_region(
+                this,
+                src.resource as usize,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst.resource as usize,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            ) {
+                return true;
+            }
             let title_mips = (src_mip, dst_mip);
             with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(src.resource as usize).is_none() || t.texture_of(dst.resource as usize).is_none() {
@@ -9831,6 +9871,20 @@ pub(crate) fn copy_texture_region(
             else {
                 return false;
             };
+            if super::list_local::try_copy_buffer_to_texture(
+                this,
+                src_addr,
+                len,
+                row_pitch,
+                slice_pitch,
+                size,
+                dst.resource as usize,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            ) {
+                return true;
+            }
             with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(dst.resource as usize).is_none() {
                     return false;
@@ -9879,6 +9933,20 @@ pub(crate) fn copy_texture_region(
             else {
                 return false;
             };
+            if super::list_local::try_copy_texture_to_buffer(
+                this,
+                src.resource as usize,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst_addr,
+                len,
+                row_pitch,
+                slice_pitch,
+            ) {
+                return true;
+            }
             with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(src.resource as usize).is_none() {
                     return false;

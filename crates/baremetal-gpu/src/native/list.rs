@@ -3880,7 +3880,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// Flushes any deferred `value_writes` overlapping `addr..addr+len` into `self.cmds` in order
     /// before a subsequent copy/fill accesses the same memory range.
-    fn flush_overlapping_value_writes(&mut self, addr: u64, len: usize) {
+    pub(super) fn flush_overlapping_value_writes(&mut self, addr: u64, len: usize) {
         if self.value_writes.is_empty() || len == 0 {
             return;
         }
