@@ -32,6 +32,7 @@ pub(crate) mod guest;
 mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
+mod store_elide;
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,
@@ -445,24 +446,31 @@ fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool
     }
 }
 
+/// Identity of a render attachment subresource: root texture plus relative level/slice and view shape.
+/// A root target and a view of its first level/slice share a key so `BAREMETAL_MERGE_SAME_TARGETS` can merge them.
+pub(super) fn attachment_key(t: &Texture) -> (usize, u64, u64, u64, u64, u64, u64) {
+    let (root, level, slice) = match t.tex.parentTexture() {
+        Some(p) => (
+            Retained::as_ptr(&p) as usize,
+            t.tex.parentRelativeLevel() as u64,
+            t.tex.parentRelativeSlice() as u64,
+        ),
+        None => (Retained::as_ptr(&t.tex) as usize, 0, 0),
+    };
+    (
+        root,
+        level,
+        slice,
+        t.tex.pixelFormat().0 as u64,
+        t.tex.textureType().0 as u64,
+        t.tex.mipmapLevelCount() as u64,
+        t.tex.arrayLength() as u64,
+    )
+}
+
 /// Whether attaching `a` and attaching `b` write the same texels in the same format (#745 C1.2).
 pub(super) fn same_attachment_tex(a: &Texture, b: &Texture) -> bool {
-    if a.target_layers != b.target_layers {
-        return false;
-    }
-    if Retained::as_ptr(&a.tex) == Retained::as_ptr(&b.tex) {
-        return true;
-    }
-    let (Some(pa), Some(pb)) = (a.tex.parentTexture(), b.tex.parentTexture()) else {
-        return false;
-    };
-    Retained::as_ptr(&pa) == Retained::as_ptr(&pb)
-        && a.tex.pixelFormat() == b.tex.pixelFormat()
-        && a.tex.textureType() == b.tex.textureType()
-        && a.tex.parentRelativeLevel() == b.tex.parentRelativeLevel()
-        && a.tex.parentRelativeSlice() == b.tex.parentRelativeSlice()
-        && a.tex.mipmapLevelCount() == b.tex.mipmapLevelCount()
-        && a.tex.arrayLength() == b.tex.arrayLength()
+    a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
 }
 
 fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
@@ -2668,7 +2676,10 @@ impl Metal {
         };
         let buf = self
             .dev
-            .newBufferWithLength_options(slots * ENTRY, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(
+                slots * ENTRY,
+                self.buffer_options(MTLResourceOptions::StorageModeShared),
+            )
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -2988,7 +2999,7 @@ impl Metal {
             .dev
             .newBufferWithLength_options(
                 l.static_samplers.len() * ENTRY,
-                MTLResourceOptions::StorageModeShared,
+                self.buffer_options(MTLResourceOptions::StorageModeShared),
             )
             .ok_or("no static sampler table")?;
         let mut samplers = Vec::new();
@@ -3529,6 +3540,7 @@ impl ResourceBackend for Metal {
                 td.setWidth(width);
             }
             td.setStorageMode(MTLStorageMode::Shared);
+            self.apply_texture_hazard(&td);
             let mut usage = MTLTextureUsage::ShaderRead;
             if writable {
                 usage |= MTLTextureUsage::ShaderWrite;
@@ -3801,6 +3813,7 @@ impl ResourceBackend for Metal {
         } else {
             MTLStorageMode::Shared
         });
+        self.apply_texture_hazard(&td);
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -4118,6 +4131,7 @@ impl ResourceBackend for Metal {
             )
         };
         td.setStorageMode(MTLStorageMode::Shared);
+        self.apply_texture_hazard(&td);
         // Buffer-backed textures never take RenderTarget; only gate PixelFormatView like create_texture.
         let mut usage = MTLTextureUsage::ShaderRead;
         if !omits_pixel_format_view(d, 1, rt_no_pfv_enabled()) {
@@ -4821,7 +4835,12 @@ impl GraphicsBackend for Metal {
         // command buffer starts after the previous one finished, and each encoder after the one
         // before. `BAREMETAL_QUEUE_FENCE_ORDER` replaces the cross-CB shared-event drain with one
         // persistent queue fence (fail closed: missing fence falls back to the event path).
+        // `BAREMETAL_HAZARD_UNTRACKED` drops Metal's automatic waits, so the same Order fences
+        // must stay even when residency is off.
         let fence_on_barrier = fence_on_barrier();
+        if self.hazard_untracked && !queue.1.get() {
+            queue.1.set(true);
+        }
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
         let want_fence_order = self.queue_fence_order
@@ -6965,6 +6984,7 @@ impl Metal {
             ops,
             order,
             timed.as_deref(),
+            |s| self.buffer_options(s),
             |dst, o, len, value| {
                 if self.gate_stats.is_some() {
                     let note = self
@@ -7001,6 +7021,7 @@ fn encode_blit_core(
     ops: &[BlitOp<'_, Metal>],
     order: Ordering<'_>,
     timed: Option<&MTLBlitPassDescriptor>,
+    buf_opts: impl Fn(MTLResourceOptions) -> MTLResourceOptions,
     mut on_fill: impl FnMut((&Buffer, *const u8), usize, usize, u8),
     on_label: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
 ) -> Result<(), String> {
@@ -7025,8 +7046,11 @@ fn encode_blit_core(
         })
         .max()
         .map(|len| {
-            dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
-                .ok_or("no scratch buffer for a depth twin copy")
+            dev.newBufferWithLength_options(
+                len.max(256),
+                buf_opts(MTLResourceOptions::StorageModePrivate),
+            )
+            .ok_or("no scratch buffer for a depth twin copy")
         })
         .transpose()?;
     let e = Encoding(
@@ -7158,7 +7182,7 @@ fn encode_blit_core(
                     }
                     let Some(scratch) = dev.newBufferWithLength_options(
                         (row * rows * sz[2]).max(16),
-                        MTLResourceOptions::StorageModePrivate,
+                        buf_opts(MTLResourceOptions::StorageModePrivate),
                     ) else {
                         continue;
                     };
@@ -8244,6 +8268,7 @@ impl Metal {
                 let td = MTLTextureDescriptor::new();
                 td.setPixelFormat(pf);
                 td.setStorageMode(MTLStorageMode::Private);
+                self.apply_texture_hazard(&td);
                 td.setUsage(MTLTextureUsage::RenderTarget);
                 // SAFETY: these nonzero power-of-two dimensions fit the selected view.
                 unsafe {
@@ -8484,7 +8509,17 @@ fn fence_on_barrier() -> bool {
     static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FENCE_ON_BARRIER.get_or_init(|| {
         std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+            || baremetal_core::switches::HAZARD_UNTRACKED.on()
     })
+}
+
+/// Env-latched buffer options for workers that lack a `Metal` (matches `Metal::buffer_options`).
+fn device_buffer_options(storage: MTLResourceOptions) -> MTLResourceOptions {
+    if baremetal_core::switch_on!(baremetal_core::switches::HAZARD_UNTRACKED) {
+        storage | MTLResourceOptions::HazardTrackingModeUntracked
+    } else {
+        storage
+    }
 }
 
 fn compute_batch_gates() -> bool {
@@ -10341,7 +10376,7 @@ mod render_target_tests {
     }
 
     /// #745 C1.2: two views of one target over the same level and slice are one attachment;
-    /// another level, another slice or another texture is not.
+    /// a root and a view of its first level/slice match; another level, slice or texture does not.
     #[test]
     fn views_of_the_same_level_are_the_same_attachment() {
         let metal = Metal::new().expect("Metal device");
@@ -10374,6 +10409,68 @@ mod render_target_tests {
         assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
         assert!(!metal.same_attachment(&texture, &other));
         assert!(same_attachment_tex(&a, &b));
+        let mut plain = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        plain.render_target = true;
+        let root = metal.create_texture(&plain).unwrap();
+        let root_view = metal
+            .create_texture_view(
+                &root,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        assert!(metal.same_attachment(&root, &root_view), "root and view of mip0/slice0");
+        assert!(
+            !metal.same_attachment(&texture, &view(&texture, 0, 0)),
+            "full array root vs one slice"
+        );
+    }
+
+    /// `BAREMETAL_HAZARD_UNTRACKED`: device buffers/textures are Untracked; flag-off keeps Tracked.
+    #[test]
+    fn hazard_untracked_opt_in_untracks_buffers_and_textures() {
+        let off = Metal::new().expect("Metal device");
+        assert!(!off.hazard_untracked);
+        let heap = off.create_heap(HeapKind::Resource, 1).unwrap();
+        assert_eq!(
+            heap.buf.as_ref().unwrap().hazardTrackingMode(),
+            MTLHazardTrackingMode::Tracked
+        );
+        let tex = off.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        assert_eq!(tex.tex.hazardTrackingMode(), MTLHazardTrackingMode::Tracked);
+        let chained = Order::new(&off.dev, false);
+        assert!(chained.single.is_some(), "flag-off keeps the single fence chain");
+
+        let on = Metal::new().expect("Metal device").with_hazard_untracked(true);
+        assert!(on.hazard_untracked);
+        let heap = on.create_heap(HeapKind::Resource, 1).unwrap();
+        assert_eq!(
+            heap.buf.as_ref().unwrap().hazardTrackingMode(),
+            MTLHazardTrackingMode::Untracked
+        );
+        let tex = on.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        assert_eq!(tex.tex.hazardTrackingMode(), MTLHazardTrackingMode::Untracked);
+        let waves = Order::new(&on.dev, true);
+        assert!(waves.single.is_none(), "hazard_untracked uses barrier-only fence waves");
+    }
+
+    /// Flag-off defaults for the three ported opt-in GPU switches stay bit-identical to HEAD.
+    #[test]
+    fn ported_gpu_perf_switches_default_off() {
+        assert!(!baremetal_core::switches::HAZARD_UNTRACKED.on_for(None));
+        assert!(!baremetal_core::switches::METAL_STORE_ELIDE.on_for(None));
+        assert!(!baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on_for(None));
+        assert!(!baremetal_core::switches::COMPUTE_DEPGRAPH.on_for(None));
+        assert!(!baremetal_core::switches::COMPUTE_FUSION.on_for(None));
+        assert!(baremetal_core::switches::HAZARD_UNTRACKED.on_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(baremetal_core::switches::METAL_STORE_ELIDE.on_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(baremetal_core::switches::COMPUTE_DEPGRAPH.on_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(baremetal_core::switches::COMPUTE_FUSION.on_for(Some(std::ffi::OsStr::new("1"))));
     }
 
     #[test]
