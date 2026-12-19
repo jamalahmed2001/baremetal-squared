@@ -582,7 +582,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
-        let binding = Binding { name: name.into(), ..Binding::of(shader) };
+        let binding = Binding {
+            name: name.into(),
+            shader_hash: Binding::parse_stage_hash(name, "compute"),
+            ..Binding::of(shader)
+        };
         let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
         match made {
             #[cfg(target_os = "macos")]
@@ -621,7 +625,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
                     return false;
                 };
-                let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
+                let binding = Binding {
+                    name: name.as_str().into(),
+                    shader_hash: Binding::parse_stage_hash(name, "compute"),
+                    ..Binding::of(shader)
+                };
                 match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
                     Ok(None) => true,
                     Ok(Some(pso)) => {
@@ -669,6 +677,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         graphics: &Graphics,
         name: &str,
     ) -> Pipe<B> {
+        self.render_pipe_passes_with_ps_hash(vs, more, ps, graphics, name, None)
+    }
+
+    pub(crate) fn render_pipe_passes_with_ps_hash(
+        &mut self,
+        vs: &HostShader,
+        more: &[&HostShader],
+        ps: Option<&HostShader>,
+        graphics: &Graphics,
+        name: &str,
+        ps_hash: Option<u64>,
+    ) -> Pipe<B> {
         if std::iter::once(&vs).chain(more).any(|pass| self.refuse_mesh(pass, name)) {
             return Pipe::MeshRefused(MeshRefusal::OverLimit);
         }
@@ -691,7 +711,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return p.clone();
         }
         let put_off = self.shaders.put_off;
-        let made = self.make_render(vs, more, ps, graphics, name);
+        let made = self.make_render(vs, more, ps, graphics, name, ps_hash);
         #[cfg(target_os = "macos")]
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
@@ -718,6 +738,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         ps: Option<&HostShader>,
         g: &Graphics,
         name: &str,
+        ps_hash: Option<u64>,
     ) -> Pipe<B> {
         let mesh = vs.stage == baremetal_shader::HwStage::Ms;
         let failed = |w| if mesh { Pipe::MeshRefused(MeshRefusal::ConversionFailed) } else { Pipe::Refused(w) };
@@ -792,8 +813,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if env_set!("BAREMETAL_TRACE_PIPES") {
             tracing::info!(name, stencil = ?g.stencil(), depth = ?g.depth_test(), ?color_state, rect_strip, page_table = vs.memory || ps.is_some_and(|p| p.memory), "guessed pipeline state");
         }
-        let ps_full = ps.map(|ps| Binding { name: name.into(), ..Binding::of(ps) });
-        let mut vs_binding = Binding { name: name.into(), ..Binding::of(vs) };
+        let vs_hash = Binding::parse_stage_hash(name, if mesh { "mesh" } else { "vertex" })
+            .or_else(|| Binding::parse_stage_hash(name, "vertex"));
+        let ps_hash = ps_hash.or_else(|| Binding::parse_stage_hash(name, "pixel"));
+        let ps_full = ps.map(|ps| Binding { name: name.into(), shader_hash: ps_hash, ..Binding::of(ps) });
+        let mut vs_binding = Binding { name: name.into(), shader_hash: vs_hash, ..Binding::of(vs) };
         if let Some(p) = &ps_full {
             vs_binding.typed_buffers |= p.typed_buffers;
             vs_binding.heap_typed_buffers |= p.heap_typed_buffers;

@@ -717,6 +717,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
         static_samplers: vec![sampler],
         tlas_root_offset: None,
         uses_hw_rt: false,
+        shader_hash: None,
     };
     let attrs = [
         VertexAttr {
@@ -858,6 +859,7 @@ fn the_static_sampler_table_follows_the_root_parameters() {
             static_samplers: vec![point; samplers],
             tlas_root_offset: None,
             uses_hw_rt: false,
+            shader_hash: None,
         };
         let table = msc
             .locations(&l)
