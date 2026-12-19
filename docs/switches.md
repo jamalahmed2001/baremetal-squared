@@ -331,6 +331,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_CONCURRENT_COMPUTE` | bool | on | unless 0 | kill switch | 0 opens Metal compute encoders as serial instead of concurrent |
 | `BAREMETAL_COUNT_GREEN` | bool | off | set | diagnostic | Probes nine pixels per presented frame, counts blank-movie green frames, logs present pacing each second |
 | `BAREMETAL_DEBUG_MESH_DEPTH_ONLY` | bool | off | set | diagnostic | Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw |
+| `BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE` | bool | off | only 1 | experimental | Omits the untouched plane in standalone depth/stencil clears (#745, expires 2026-12-16) |
 | `BAREMETAL_DUMP_MESH_PAIRS` | string | unset | value | diagnostic | Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome |
 | `BAREMETAL_FENCE_ON_BARRIER` | bool | off | only 1 | experimental | Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap |
 | `BAREMETAL_FRAME_OVERLAP` | bool | off | only 1 | experimental | Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16) |

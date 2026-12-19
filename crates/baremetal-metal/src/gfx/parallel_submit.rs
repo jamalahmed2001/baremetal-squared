@@ -2201,6 +2201,7 @@ pub(super) fn prepare_render_pass_desc(
     dev: &ProtocolObject<dyn MTLDevice>,
     rp: &RenderPass<'_, Metal>,
     log_targetless: bool,
+    standalone_clear_ok: bool,
 ) -> Result<Option<(Retained<MTLRenderPassDescriptor>, (usize, usize), bool)>, String> {
     let mut samples = None;
     let mut rt_size = (usize::MAX, usize::MAX);
@@ -2303,32 +2304,49 @@ pub(super) fn prepare_render_pass_desc(
         }
     }
     if let Some(dp) = &rp.depth {
+        let combined = dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+        let single_plane_clear = standalone_clear_ok
+            && rp.draws.is_empty()
+            && combined
+            && (dp.clear.is_some() != dp.clear_stencil.is_some())
+            && depth_clear_skip_unused_plane_enabled();
         let a = desc.depthAttachment();
-        a.setTexture(Some(&dp.texture.tex));
-        a.setStoreAction(MTLStoreAction::Store);
-        match dp.clear {
-            Some(v) => {
-                a.setLoadAction(MTLLoadAction::Clear);
-                a.setClearDepth(v as f64);
-            }
-            None if discard_on && rp.discard_depth => {
-                a.setLoadAction(MTLLoadAction::DontCare);
-            }
-            None => a.setLoadAction(MTLLoadAction::Load),
-        }
-        if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
-            let a = desc.stencilAttachment();
+        if single_plane_clear && dp.clear.is_none() {
+            // Leave this plane unbound so its contents remain available to later passes.
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+        } else {
             a.setTexture(Some(&dp.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear_stencil {
+            match dp.clear {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearStencil(u32::from(v));
+                    a.setClearDepth(v as f64);
                 }
                 None if discard_on && rp.discard_depth => {
                     a.setLoadAction(MTLLoadAction::DontCare);
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
+            }
+        }
+        if combined {
+            let a = desc.stencilAttachment();
+            if single_plane_clear && dp.clear_stencil.is_none() {
+                a.setLoadAction(MTLLoadAction::DontCare);
+                a.setStoreAction(MTLStoreAction::DontCare);
+            } else {
+                a.setTexture(Some(&dp.texture.tex));
+                a.setStoreAction(MTLStoreAction::Store);
+                match dp.clear_stencil {
+                    Some(v) => {
+                        a.setLoadAction(MTLLoadAction::Clear);
+                        a.setClearStencil(u32::from(v));
+                    }
+                    None if discard_on && rp.discard_depth => {
+                        a.setLoadAction(MTLLoadAction::DontCare);
+                    }
+                    None => a.setLoadAction(MTLLoadAction::Load),
+                }
             }
         }
     }
@@ -2460,6 +2478,26 @@ thread_local! {
 #[cfg(test)]
 fn set_clear_fold_for_test(on: Option<bool>) {
     TEST_CLEAR_FOLD.with(|c| c.set(on));
+}
+
+fn depth_clear_skip_unused_plane_enabled() -> bool {
+    let env_on = baremetal_core::switch_on!(baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE);
+    #[cfg(test)]
+    if let Some(override_on) = TEST_DEPTH_CLEAR_SKIP_UNUSED_PLANE.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DEPTH_CLEAR_SKIP_UNUSED_PLANE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_depth_clear_skip_unused_plane_for_test(on: Option<bool>) {
+    TEST_DEPTH_CLEAR_SKIP_UNUSED_PLANE.with(|c| c.set(on));
 }
 
 /// `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1` (default off): skip empty 0-draw passes with no clears/resolve.
@@ -3659,7 +3697,7 @@ fn encode_packed_clear_only(
         discard_color_mask: 0,
         discard_depth: false,
     };
-    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
+    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false, true)? else {
         return Ok(());
     };
     let e = Encoding(
@@ -3696,7 +3734,7 @@ fn encode_coalesced_clear_only_worker(
         discard_color_mask: 0,
         discard_depth: false,
     };
-    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
+    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false, true)? else {
         return Ok(());
     };
     let next = passes.get(run_end);
@@ -3954,7 +3992,12 @@ fn encode_render_worker(
     {
         return Ok(());
     }
-    let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
+    let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(
+        shared.dev,
+        rp,
+        false,
+        folded_clears.is_empty() && merged_tail.is_empty(),
+    )? else {
         return Ok(());
     };
     for clear in folded_clears {
@@ -5271,6 +5314,89 @@ mod multi_clear_fold_tests {
             "Clear(T1) across Draw(T2) into Draw(T1) must leave T1 solid red on AGX, got {pixels:?}"
         );
         set_clear_fold_for_test(None);
+    }
+
+    #[test]
+    fn standalone_depth_stencil_clear_omits_untouched_plane_when_enabled() {
+        assert!(!baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE.on_for(None));
+        assert!(baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE.on_for(Some(
+            std::ffi::OsStr::new("1")
+        )));
+        let Ok(m) = Metal::new() else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_depth_clear_skip_unused_plane_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        let ds = depth_stencil_tex(&m);
+        let d_only = depth_tex(&m);
+
+        // Off by default: depth-only clear still binds both depth and stencil planes.
+        set_depth_clear_skip_unused_plane_for_test(Some(false));
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &clear_depth(&ds, 1.0), false, true)
+            .unwrap()
+            .unwrap();
+        assert!(desc.depthAttachment().texture().is_some());
+        assert_eq!(desc.depthAttachment().loadAction(), MTLLoadAction::Clear);
+        assert_eq!(desc.depthAttachment().storeAction(), MTLStoreAction::Store);
+        assert!(desc.stencilAttachment().texture().is_some());
+        assert_eq!(desc.stencilAttachment().loadAction(), MTLLoadAction::Load);
+        assert_eq!(desc.stencilAttachment().storeAction(), MTLStoreAction::Store);
+
+        // On: standalone depth-only clear omits stencil plane (no texture, DontCare load/store).
+        set_depth_clear_skip_unused_plane_for_test(Some(true));
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &clear_depth(&ds, 1.0), false, true)
+            .unwrap()
+            .unwrap();
+        assert!(desc.depthAttachment().texture().is_some());
+        assert_eq!(desc.depthAttachment().loadAction(), MTLLoadAction::Clear);
+        assert_eq!(desc.depthAttachment().storeAction(), MTLStoreAction::Store);
+        assert!(desc.stencilAttachment().texture().is_none());
+        assert_eq!(desc.stencilAttachment().loadAction(), MTLLoadAction::DontCare);
+        assert_eq!(desc.stencilAttachment().storeAction(), MTLStoreAction::DontCare);
+
+        // On: standalone stencil-only clear omits depth plane.
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &clear_stencil(&ds, 0), false, true)
+            .unwrap()
+            .unwrap();
+        assert!(desc.depthAttachment().texture().is_none());
+        assert_eq!(desc.depthAttachment().loadAction(), MTLLoadAction::DontCare);
+        assert_eq!(desc.depthAttachment().storeAction(), MTLStoreAction::DontCare);
+        assert!(desc.stencilAttachment().texture().is_some());
+        assert_eq!(desc.stencilAttachment().loadAction(), MTLLoadAction::Clear);
+        assert_eq!(desc.stencilAttachment().storeAction(), MTLStoreAction::Store);
+
+        // On: clearing both planes keeps both bound.
+        let mut both = clear_depth(&ds, 1.0);
+        both.depth.as_mut().unwrap().clear_stencil = Some(0);
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &both, false, true)
+            .unwrap()
+            .unwrap();
+        assert!(desc.depthAttachment().texture().is_some());
+        assert_eq!(desc.depthAttachment().loadAction(), MTLLoadAction::Clear);
+        assert!(desc.stencilAttachment().texture().is_some());
+        assert_eq!(desc.stencilAttachment().loadAction(), MTLLoadAction::Clear);
+
+        // On: folded/merged pass (standalone_clear_ok=false) keeps both planes bound.
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &clear_depth(&ds, 1.0), false, false)
+            .unwrap()
+            .unwrap();
+        assert!(desc.depthAttachment().texture().is_some());
+        assert!(desc.stencilAttachment().texture().is_some());
+        assert_eq!(desc.stencilAttachment().loadAction(), MTLLoadAction::Load);
+        assert_eq!(desc.stencilAttachment().storeAction(), MTLStoreAction::Store);
+
+        // On: non-combined D32Float keeps depth bound normally.
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &clear_depth(&d_only, 0.5), false, true)
+            .unwrap()
+            .unwrap();
+        assert!(desc.depthAttachment().texture().is_some());
+        assert_eq!(desc.depthAttachment().loadAction(), MTLLoadAction::Clear);
+        assert_eq!(desc.depthAttachment().storeAction(), MTLStoreAction::Store);
     }
 }
 

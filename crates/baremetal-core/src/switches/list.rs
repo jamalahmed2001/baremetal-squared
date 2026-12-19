@@ -595,6 +595,8 @@ super::switches! {
         "Probes nine pixels per presented frame, counts blank-movie green frames, logs present pacing each second";
     DEBUG_MESH_DEPTH_ONLY: Bool = "off", Metal, Diagnostic, Set,
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
+    DEPTH_CLEAR_SKIP_UNUSED_PLANE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Omits the untouched plane in standalone depth/stencil clears (#745, expires 2026-12-16)";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,

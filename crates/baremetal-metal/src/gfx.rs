@@ -8672,7 +8672,7 @@ impl Metal {
         if rp.draws.iter().any(|d| d.pipeline.uses_hw_rt) {
             self.encode_hw_rt_build_wait(cb);
         }
-        let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
+        let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true, true)? else {
             return Ok(());
         };
         let (gates, records) = collect_render_gate_records(rp);
