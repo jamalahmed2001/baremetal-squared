@@ -128,6 +128,9 @@ pub struct HeapAccess<'a> {
     /// Whether any unbounded stage in `all_stages` may access buffer descriptors (false for
     /// texture-only bindless reads, allowing sound buffer RAW hazard elision).
     pub unbounded_buffers: bool,
+    /// Whether any unbounded stage in `all_stages` may access texture descriptors (false when
+    /// only buffer descriptors are bindless-indexed and texture SRVs are statically bounded).
+    pub unbounded_textures: bool,
     /// Whether the title's pool table currently has any VA aliases (two title VAs mapping the
     /// same physical pool page).
     pub va_aliases: bool,
@@ -166,6 +169,7 @@ impl Default for HeapAccess<'_> {
             writes_textures: true,
             reads_typed_buffers: true,
             unbounded_buffers: true,
+            unbounded_textures: true,
             va_aliases: true,
             untracked_resources: false,
             root_cbv_reads: &[],
