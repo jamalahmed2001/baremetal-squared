@@ -57,7 +57,7 @@ pub(crate) struct Upscale {
     /// with its dispatches left out last frame's composited output), MetalFX's output and the
     /// output after the copy, read once their command buffer has run.
     frame: u64,
-    probe: Option<(Cb, [RawBuffer; 4])>,
+    probe: Option<(Cb, MTLPixelFormat, [RawBuffer; 4])>,
 }
 
 impl Metal {
@@ -145,10 +145,10 @@ impl Upscale {
             auto_exposure: false,
         };
         self.frame += 1;
-        if let Some((cb, crops)) = self.probe.take_if(|p| p.0.status().0 >= 4)
+        if let Some((cb, format, crops)) = self.probe.take_if(|p| p.0.status().0 >= 4)
             && cb.status() == MTLCommandBufferStatus::Completed
         {
-            report(self.frame, &crops);
+            report(self.frame, format, &crops);
         }
         self.flight.retain(|cb| cb.status().0 < 4);
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
@@ -243,8 +243,12 @@ impl Upscale {
                     output, 0, 0, origin, size, target, 0, 0, origin,
                 );
             }
-            if let Some(out2) = &pass.output2 {
-                // SAFETY: same size/format as `target`; the title's second 1080p UAV (`6-mfx`).
+            if let Some(out2) = &pass.output2
+                && out2.tex.width() == desc.output[0]
+                && out2.tex.height() == desc.output[1]
+                && out2.tex.pixelFormat() == desc.output_format
+            {
+                // SAFETY: dimensions and pixel format match `output` (checked above).
                 unsafe {
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                         output, 0, 0, origin, size, &out2.tex, 0, 0, origin,
@@ -253,7 +257,7 @@ impl Upscale {
             }
         }
         if let ([Some(Ok(c)), Some(Ok(f)), Some(Ok(o))], Some(Ok(a))) = (before, crops(target)) {
-            self.probe = Some((cb.retain(), [c, f, o, a]));
+            self.probe = Some((cb.retain(), desc.output_format, [c, f, o, a]));
         }
         if let Some(order) = order {
             order.update_blit(&blit);
@@ -265,23 +269,38 @@ impl Upscale {
 }
 
 /// Logs the colour's non-finite texels, and the mean colour and black share of FidelityFX's
-/// output, MetalFX's and the title's after the copy: what `9` gives post-processing against what
-/// FidelityFX did.
-fn report(frame: u64, crops: &[RawBuffer; 4]) {
+/// output, MetalFX's and the title's after the copy: what `9` / `6-mfx` gives post-processing
+/// against what the title's upscaler did.
+fn report(frame: u64, format: MTLPixelFormat, crops: &[RawBuffer; 4]) {
     let colour = super::metalfx_check::words::<u16>(&crops[0]);
     let non_finite = colour
         .chunks_exact(4)
         .filter(|p| p[..3].iter().any(|&h| h & 0x7c00 == 0x7c00));
     let non_finite = non_finite.count();
     let summary = |b: &RawBuffer| {
-        let texels = super::metalfx_check::words::<u32>(b);
-        let (mut sum, mut black) = ([0f64; 3], 0usize);
-        for &t in texels {
-            let c = super::metalfx_check::rgb9e5(t);
-            (0..3).for_each(|i| sum[i] += f64::from(c[i]));
-            black += usize::from(c == [0.0; 3]);
+        let (mut sum, mut black, mut n) = ([0f64; 3], 0usize, 0usize);
+        if format == MTLPixelFormat::RGBA16Float {
+            for p in super::metalfx_check::words::<u16>(b).chunks_exact(4) {
+                let c = [
+                    super::metalfx_check::half(p[0]),
+                    super::metalfx_check::half(p[1]),
+                    super::metalfx_check::half(p[2]),
+                ];
+                if c.iter().all(|v| v.is_finite()) {
+                    (0..3).for_each(|i| sum[i] += f64::from(c[i]));
+                }
+                black += usize::from(c == [0.0; 3]);
+                n += 1;
+            }
+        } else {
+            for &t in super::metalfx_check::words::<u32>(b) {
+                let c = super::metalfx_check::rgb9e5(t);
+                (0..3).for_each(|i| sum[i] += f64::from(c[i]));
+                black += usize::from(c == [0.0; 3]);
+                n += 1;
+            }
         }
-        let n = texels.len().max(1) as f64;
+        let n = n.max(1) as f64;
         (sum.map(|s| (s / n) as f32), (black as f64 / n) as f32)
     };
     let [fsr, metalfx, after] = [&crops[1], &crops[2], &crops[3]].map(summary);

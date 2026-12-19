@@ -68,6 +68,8 @@ pub(crate) enum Mode {
     Replace,
     /// `6-mfx`: MetalFX replaces the title's TAAU chain.
     Taau,
+    /// `6-mfx-check`: compare MetalFX with the title's TAAU; picture unchanged.
+    TaauCheck,
 }
 
 pub(crate) fn mode(spec: &str) -> Option<Mode> {
@@ -75,6 +77,7 @@ pub(crate) fn mode(spec: &str) -> Option<Mode> {
         "9-check" => Some(Mode::Check),
         "9" => Some(Mode::Replace),
         "6-mfx" => Some(Mode::Taau),
+        "6-mfx-check" => Some(Mode::TaauCheck),
         _ => None,
     }
 }
@@ -90,6 +93,10 @@ pub(super) fn on() -> bool {
 
 fn replaces() -> bool {
     matches!(asked(), Some(Mode::Replace | Mode::Taau))
+}
+
+fn is_taau() -> bool {
+    matches!(asked(), Some(Mode::Taau | Mode::TaauCheck))
 }
 
 fn probe() -> bool {
@@ -192,7 +199,7 @@ pub(super) fn takes_lock(l: &MetalList) -> bool {
     };
     let taau = matches!(shader.hash.as_str(), TAAU_PRE | TAAU);
     (on() && in_chain(&shader.hash))
-        || (asked() == Some(Mode::Taau) && taau)
+        || (is_taau() && taau)
         || (probe() && probe_n(&shader.hash).is_some_and(|n| n.load(Relaxed) < 3))
 }
 
@@ -284,7 +291,7 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return;
     };
-    if asked() == Some(Mode::Taau) {
+    if is_taau() {
         if shader.hash == TAAU {
             let root = l.list.compute_args().to_vec();
             l.list.cmds.push(Cmd::Upscale {
@@ -425,7 +432,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
 ) -> Option<UpscalePass<T>> {
     build_pass(
-        asked() == Some(Mode::Taau),
+        is_taau(),
         replaces(),
         constants,
         inputs,
@@ -639,6 +646,8 @@ mod tests {
         assert_eq!(mode(" 9 "), Some(Mode::Replace));
         assert_eq!(mode("6-mfx"), Some(Mode::Taau));
         assert_eq!(mode(" 6-mfx "), Some(Mode::Taau));
+        assert_eq!(mode("6-mfx-check"), Some(Mode::TaauCheck));
+        assert_eq!(mode(" 6-mfx-check "), Some(Mode::TaauCheck));
         for other in ["7", "6", "6-mfx-probe", "8", "9check", "99", ""] {
             assert_eq!(mode(other), None, "{other}");
         }
