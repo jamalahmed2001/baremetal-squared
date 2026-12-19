@@ -559,7 +559,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, orders));
             }
             if orders {
-                if legacy_barriers_buffer_only(slice, elide, |r| {
+                if slice.iter().any(|b| b.kind == 1) {
+                    crate::native::glue::with_list(this, |_, l| l.list.note_aliasing_barrier());
+                    crate::native::glue::barrier(this);
+                } else if legacy_barriers_buffer_only(slice, elide, |r| {
                     crate::resource::buffer_bytes(r).is_some()
                 }) {
                     crate::native::glue::barrier_buffers(this);
@@ -1534,6 +1537,26 @@ fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct GlobalBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<GlobalBarrier>() == 16);
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn global_barriers_order(gbs: &[GlobalBarrier]) -> bool {
+    gbs.iter()
+        .any(|g| enhanced_access_orders(g.sync_before, g.access_before, g.access_after))
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct BufferBarrierHeader {
     sync_before: u32,
     sync_after: u32,
@@ -1588,12 +1611,22 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let ownership = crate::native::textures::barrier_ownership();
         let mut full_orders = false;
         let mut buf_orders = false;
+        let mut has_aliasing = false;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
                 continue;
             }
             match g.kind {
-                GLOBAL_GROUP => full_orders = true,
+                GLOBAL_GROUP => {
+                    let Some(gbs) = title_items(g.barriers.cast::<GlobalBarrier>(), g.count, BARRIERS_REFUSED)
+                    else {
+                        full_orders = true;
+                        continue;
+                    };
+                    if global_barriers_order(gbs) {
+                        full_orders = true;
+                    }
+                }
                 BUFFER_GROUP => {
                     let Some(bbs) = title_items(g.barriers.cast::<BufferBarrierHeader>(), g.count, BARRIERS_REFUSED)
                     else {
@@ -1612,6 +1645,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         continue;
                     };
                     for tb in tbs {
+                        if (tb.flags & FLAG_DISCARD) != 0 {
+                            has_aliasing = true;
+                        }
                         if enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
                             || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
                         {
@@ -1628,6 +1664,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let orders = full_orders || buf_orders;
         if crate::native::pass_on() {
             crate::native::glue::pass_note_barrier(this, &describe_groups(groups, orders));
+        }
+        if has_aliasing {
+            crate::native::glue::with_list(this, |_, l| l.list.note_aliasing_barrier());
         }
         if full_orders {
             crate::native::glue::barrier(this);
@@ -2348,7 +2387,7 @@ mod tests {
         assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 4, "a buffer group's count is checked now that its entries are read");
         let global = BarrierGroup { kind: 0, count: u32::MAX, barriers: items.as_ptr() };
         assert_eq!(recorded(&|| barrier_groups(list, 1, (&raw const global).cast())), 1);
-        assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 4, "a global group's count is not checked");
+        assert_eq!(IMPLAUSIBLE.load(Relaxed), refused + 5, "a global group's count is checked now that its entries are read");
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
@@ -2556,5 +2595,52 @@ mod tests {
         assert!(enhanced_access_orders(0x10, COMMON, SRV), "COMMON before must order");
         assert!(enhanced_access_orders(0x10, SRV, COMMON), "COMMON after must order");
         assert!(enhanced_access_orders(0x10, NO_ACCESS, SRV), "NO_ACCESS must order");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn global_barriers_order_narrows_sync_none_and_pure_read_to_read() {
+        const SRV: u32 = 0x80;
+        const COPY_SRC: u32 = 0x400;
+        const DSV_READ: u32 = 0x40;
+        const UAV: u32 = 0x10;
+        const COMMON: u32 = 0;
+        const NO_ACCESS: u32 = 0x8000_0000;
+        let gb = |sync_before, sync_after, access_before, access_after| GlobalBarrier {
+            sync_before,
+            sync_after,
+            access_before,
+            access_after,
+        };
+
+        assert!(!global_barriers_order(&[]));
+        assert!(
+            !global_barriers_order(&[gb(0, 0x10, UAV, SRV)]),
+            "sync_before == 0 global barrier must not force full_orders"
+        );
+        assert!(
+            !global_barriers_order(&[gb(0x10, 0x10, SRV, COPY_SRC), gb(0x10, 0x10, DSV_READ, SRV)]),
+            "pure read-to-read global barriers must not force full_orders"
+        );
+        assert!(
+            global_barriers_order(&[gb(0x10, 0x10, SRV, COPY_SRC), gb(0x10, 0x10, UAV, SRV)]),
+            "RAW global barrier must keep full_orders"
+        );
+        assert!(
+            global_barriers_order(&[gb(0x10, 0x10, SRV, UAV)]),
+            "WAR global barrier must keep full_orders"
+        );
+        assert!(
+            global_barriers_order(&[gb(0x10, 0x10, UAV, UAV)]),
+            "WAW global barrier must keep full_orders"
+        );
+        assert!(
+            global_barriers_order(&[gb(0x10, 0x10, COMMON, SRV)]),
+            "COMMON access global barrier must fail closed"
+        );
+        assert!(
+            global_barriers_order(&[gb(0x10, 0x10, NO_ACCESS, SRV)]),
+            "NO_ACCESS global barrier must fail closed"
+        );
     }
 }

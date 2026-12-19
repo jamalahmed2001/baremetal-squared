@@ -188,6 +188,9 @@ pub enum BarrierBefore {
     TitleBuffers,
     Title,
     Required,
+    /// Title-recorded aliasing barrier (`D3D12_RESOURCE_BARRIER_TYPE_ALIASING` or discard):
+    /// ordered above `Required` so coalescing never drops the pass-wide aliasing fail-closed signal.
+    Aliasing,
 }
 
 impl BarrierBefore {

@@ -160,7 +160,9 @@ impl ComputeBarriers {
         if enabled {
             let metric = match recorded {
                 BarrierBefore::None => Metric::ComputeBarriersSynthetic,
-                BarrierBefore::TitleBuffers | BarrierBefore::Title => Metric::ComputeBarriersTitle,
+                BarrierBefore::TitleBuffers | BarrierBefore::Title | BarrierBefore::Aliasing => {
+                    Metric::ComputeBarriersTitle
+                }
                 BarrierBefore::Required => Metric::ComputeBarriersList,
             };
             frame_time::count(metric, 1);

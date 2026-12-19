@@ -3216,6 +3216,8 @@ pub struct NativeList<B: GraphicsBackend> {
     pub(super) hw_rt_before: Vec<u64>,
     /// Whole-resource `DiscardResource` marks at command boundary `cmds.len()` (`BAREMETAL_DISCARD_DONTCARE`).
     pub(super) discard_marks: Vec<(usize, Rc<B::Texture>)>,
+    /// Command indices where a title aliasing/discard barrier occurred (fails closed heap-placed texture disjointness).
+    pub(super) aliasing_barriers: Vec<usize>,
     #[cfg(target_os = "macos")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
@@ -3243,6 +3245,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             value_writes: Vec::new(),
             hw_rt_before: Vec::new(),
             discard_marks: Vec::new(),
+            aliasing_barriers: Vec::new(),
             #[cfg(target_os = "macos")]
             heap_work: std::cell::Cell::new(None),
             state: State {
@@ -3582,6 +3585,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.notes.clear();
         self.value_writes.clear();
         self.discard_marks.clear();
+        self.aliasing_barriers.clear();
         #[cfg(target_os = "macos")]
         self.heap_work.set(None);
         self.state.compute = None;
@@ -3652,6 +3656,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             value_writes: std::mem::take(&mut self.value_writes),
             hw_rt_before: std::mem::take(&mut self.hw_rt_before),
             discard_marks: std::mem::take(&mut self.discard_marks),
+            aliasing_barriers: std::mem::take(&mut self.aliasing_barriers),
             ..NativeList::default()
         }
     }
@@ -3671,6 +3676,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             value_writes: self.value_writes.clone(),
             hw_rt_before: self.hw_rt_before.clone(),
             discard_marks: self.discard_marks.clone(),
+            aliasing_barriers: self.aliasing_barriers.clone(),
             ..NativeList::default()
         }
     }
@@ -3679,6 +3685,15 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `MTLLoadAction::DontCare` when `BAREMETAL_DISCARD_DONTCARE=1` and no intervening write occurs.
     pub fn discard_resource(&mut self, tex: &Rc<B::Texture>) {
         self.discard_marks.push((self.cmds.len(), tex.clone()));
+    }
+
+    /// Record a title aliasing/discard barrier at the current command boundary so the Metal compute
+    /// hazard planner fails closed on heap-placed texture disjointness for the affected pass.
+    pub fn note_aliasing_barrier(&mut self) {
+        let at = self.cmds.len();
+        if self.aliasing_barriers.last().copied() != Some(at) {
+            self.aliasing_barriers.push(at);
+        }
     }
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the

@@ -720,6 +720,7 @@ pub(crate) struct PlanScratch {
     is_synthetic: Vec<bool>,
     dispatch_needs_tex: Vec<bool>,
     dispatch_writes_tex: Vec<bool>,
+    dispatch_writes_buf: Vec<bool>,
     wave: IntervalSet,
     next: IntervalSet,
     merge_scratch: Vec<(u64, u64)>,
@@ -735,6 +736,7 @@ impl PlanScratch {
         self.is_synthetic.clear();
         self.dispatch_needs_tex.clear();
         self.dispatch_writes_tex.clear();
+        self.dispatch_writes_buf.clear();
         self.wave.clear();
         self.next.clear();
         self.merge_scratch.clear();
@@ -746,7 +748,7 @@ impl PlanScratch {
 }
 
 /// Cap for per-barrier `memoryBarrierWithResources` lists (`srt54558 #252`).
-const RESOURCE_BARRIER_MAX: usize = 16;
+const RESOURCE_BARRIER_MAX: usize = 32;
 
 #[inline]
 fn dispatch_unbounded_buffers(d: &Dispatch<'_, Metal>) -> bool {
@@ -1153,12 +1155,25 @@ impl Wave {
         self.unbounded_tex_writes |= other.unbounded_tex_writes;
     }
 
+    #[cfg(test)]
     fn add(
         &mut self,
         metal: &Metal,
         d: &Dispatch<'_, Metal>,
         unbounded_buffers: bool,
         keep_raw: bool,
+        resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+    ) {
+        self.add_with_aliasing(metal, d, unbounded_buffers, keep_raw, true, resolve);
+    }
+
+    fn add_with_aliasing(
+        &mut self,
+        metal: &Metal,
+        d: &Dispatch<'_, Metal>,
+        unbounded_buffers: bool,
+        keep_raw: bool,
+        allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) {
         let access = d.heap_access;
@@ -1179,7 +1194,10 @@ impl Wave {
         if unbounded_buffers {
             self.unknown |= RAW_BINDLESS;
         }
-        if self.add_bound_views(metal, d, keep_raw, resolve).is_none() {
+        if self
+            .add_bound_views(metal, d, keep_raw, allow_heap_placed, resolve)
+            .is_none()
+        {
             self.unknown |= HEAP_UNKNOWN;
         }
     }
@@ -1189,6 +1207,7 @@ impl Wave {
         metal: &Metal,
         d: &Dispatch<'_, Metal>,
         keep_raw: bool,
+        allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) -> Option<()> {
         let access = d.heap_access;
@@ -1252,8 +1271,17 @@ impl Wave {
                             push_unique_usize(&mut self.tex_reads, ptr);
                         }
                     }
+                    SlotTexId::HeapPlaced(ptr) if allow_heap_placed => {
+                        if writes {
+                            push_unique_usize(&mut self.tex_writes, ptr);
+                        } else {
+                            push_unique_usize(&mut self.tex_reads, ptr);
+                        }
+                    }
                     SlotTexId::NotATexture => {}
-                    SlotTexId::TypedBuffer | SlotTexId::UnknownFailClosed => {
+                    SlotTexId::HeapPlaced(_)
+                    | SlotTexId::TypedBuffer
+                    | SlotTexId::UnknownFailClosed => {
                         return None;
                     }
                 }
@@ -1359,14 +1387,32 @@ impl Wave {
     }
 }
 
+/// Per-dispatch barrier scope decided by [`plan_with_mode_scratch`].
+///
+/// Parallel to `PlannedPass::active`:
+/// - `None`: no barrier (either no boundary or elided pure read-only boundary).
+/// - `Buffers`: `MTLBarrierScope::Buffers` only.
+/// - `Textures`: `MTLBarrierScope::Textures` only (no owed or incoming buffer writes).
+/// - `Full`: `MTLBarrierScope::Buffers | MTLBarrierScope::Textures`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PlannedScope {
+    #[default]
+    None,
+    Buffers,
+    Textures,
+    Full,
+}
+
 pub(super) struct PlannedPass<'d, 'r> {
     pub(super) active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
     /// Parallel to `active`: `true` when `active[i].1` is a synthetic buffer-only hazard barrier
     /// whose adjacent waves need no texture/typed-buffer cache flush, so `Mode::Narrow` can emit
     /// `MTLBarrierScope::Buffers` even when the pass also binds read-only textures.
     pub(super) buffer_only_synthetic: Vec<bool>,
+    /// Parallel to `active`: exact barrier scope decided by `plan_with_mode_scratch`.
+    pub(super) planned_scope: Vec<PlannedScope>,
     /// Parallel to `active`: exact `MTLBuffer` list for synthetic buffer-only barriers when
-    /// `BAREMETAL_COMPUTE_RESOURCE_BARRIERS` resolves ≤16 known buffers (`srt54558 #252`).
+    /// `BAREMETAL_COMPUTE_RESOURCE_BARRIERS` resolves ≤32 known buffers (`srt54558 #252`).
     pub(super) resource_barriers: Vec<Option<Vec<Res>>>,
 }
 
@@ -1376,14 +1422,17 @@ impl<'d, 'r> PlannedPass<'d, 'r> {
     pub(super) fn from_owned(
         active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
         buffer_only_synthetic: Vec<bool>,
+        planned_scope: Vec<PlannedScope>,
         resource_barriers: Vec<Option<Vec<Res>>>,
     ) -> Self {
         let n = active.len();
         debug_assert_eq!(buffer_only_synthetic.len(), n);
+        debug_assert_eq!(planned_scope.len(), n);
         debug_assert_eq!(resource_barriers.len(), n);
         Self {
             active,
             buffer_only_synthetic,
+            planned_scope,
             resource_barriers,
         }
     }
@@ -1479,6 +1528,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         is_synthetic,
         dispatch_needs_tex,
         dispatch_writes_tex,
+        dispatch_writes_buf,
         wave,
         next,
         merge_scratch,
@@ -1488,11 +1538,16 @@ fn plan_with_mode_scratch<'d, 'r>(
         synthetic,
     } = scratch;
     let trace = enabled && buffer_barriers && frame_time::enabled();
+    let pass_has_aliasing = dispatches
+        .iter()
+        .any(|d| d.barrier_before == BarrierBefore::Aliasing);
+    let allow_heap_placed = !pass_has_aliasing;
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
         Vec::with_capacity(dispatches.len());
     is_synthetic.reserve(dispatches.len());
     dispatch_needs_tex.reserve(dispatches.len());
     dispatch_writes_tex.reserve(dispatches.len());
+    dispatch_writes_buf.reserve(dispatches.len());
     let mut carry = BarrierBefore::None;
     let mut previous_unknown = false;
     // Use the zero-lookup raw-V# title-VA fast path only pass-wide when every active dispatch
@@ -1649,6 +1704,11 @@ fn plan_with_mode_scratch<'d, 'r>(
         } else {
             d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
         });
+        dispatch_writes_buf.push(if buffer_barriers {
+            dispatch_has_buf_writes(d, unknown)
+        } else {
+            true
+        });
         active.push((d, before));
     }
     // Pass 1 already tracks exact per-buffer intervals whenever no dispatch carries a whole-pool
@@ -1663,7 +1723,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     let dropped = if need_plan_waves {
         plan_waves(mode, &mut active, synthetic, trace, |wave, d| {
             let ub = unbounded_buffers(d);
-            wave.add(metal, d, ub, trace, &resolve);
+            wave.add_with_aliasing(metal, d, ub, trace, allow_heap_placed, &resolve);
         })
     } else {
         0
@@ -1683,7 +1743,12 @@ fn plan_with_mode_scratch<'d, 'r>(
     let per_tex_track = per_tex_track_active();
     let why_trace = trace_compute_barrier_why();
     let mut buffer_only_synthetic = vec![false; active.len()];
+    let mut planned_scope = active
+        .iter()
+        .map(|(_, b)| if b.is_set() { PlannedScope::Full } else { PlannedScope::None })
+        .collect::<Vec<_>>();
     if buffer_barriers && !active.is_empty() {
+        let mut owed_buf_write = false;
         let mut owed_tex_write = false;
         // True when any wave since last full barrier had `writes_textures || all_writes`
         // (independent of range/root poisoning that also sets `owed_tex_write`).
@@ -1701,15 +1766,32 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             let wave_writes_tex = dispatch_writes_tex[start..end].iter().any(|&t| t);
+            let wave_writes_buf = dispatch_writes_buf[start..end].iter().any(|&b| b);
             let wave_shader_tex = active[start..end].iter().any(|(d, _)| {
                 d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
             });
             let wave_reads_any_tex = active[start..end]
                 .iter()
                 .any(|(d, _)| !d.heap_access.buffer_only);
-            let eligible_kind = is_synthetic[start]
-                || active[start].1 == BarrierBefore::TitleBuffers
-                || (wave_narrow && active[start].1.is_set());
+            let is_aliasing = active[start].1 == BarrierBefore::Aliasing;
+            // Pure read-only waves on both sides (zero owed writes and zero incoming writes)
+            // have no RAW, WAW, or WAR hazard — elide the redundant barrier completely.
+            if start > 0
+                && !is_aliasing
+                && !owed_buf_write
+                && !owed_tex_write
+                && !wave_writes_buf
+                && !wave_writes_tex
+            {
+                active[start].1 = BarrierBefore::None;
+                planned_scope[start] = PlannedScope::None;
+                start = end;
+                continue;
+            }
+            let eligible_kind = !is_aliasing
+                && (is_synthetic[start]
+                    || active[start].1 == BarrierBefore::TitleBuffers
+                    || (wave_narrow && active[start].1.is_set()));
             let mut narrow = false;
             let mut narrowed_via_raw_waw = false;
             if start > 0 && eligible_kind {
@@ -1754,6 +1836,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                         &owed_tex_roots,
                         owed_typed_write,
                         &active[start..end],
+                        allow_heap_placed,
                         why_trace,
                     ) {
                         // Disjoint root MTLTextures: Buffers-only; keep owed_tex_roots until a full barrier.
@@ -1776,8 +1859,17 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             if narrow {
                 buffer_only_synthetic[start] = true;
+                planned_scope[start] = PlannedScope::Buffers;
+                owed_buf_write = false;
             } else if start > 0 {
-                // Full Buffers|Textures barrier clears any owed texture/typed write debt.
+                if !is_aliasing && !owed_buf_write && !wave_writes_buf && (owed_tex_write || wave_writes_tex) {
+                    // No owed or incoming buffer writes: Textures-only suffices (zero buffer RAW/WAW/WAR).
+                    planned_scope[start] = PlannedScope::Textures;
+                } else {
+                    planned_scope[start] = PlannedScope::Full;
+                    owed_buf_write = false;
+                }
+                // Textures or Full barrier clears any owed texture/typed write debt.
                 owed_tex_write = false;
                 owed_tex_from_shader = false;
                 owed_tex_roots.clear();
@@ -1785,6 +1877,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                 owed_typed_write = false;
                 since_full_start = start;
             }
+            owed_buf_write |= wave_writes_buf;
             owed_tex_write |= wave_writes_tex;
             owed_tex_from_shader |= wave_shader_tex;
             if per_tex_track {
@@ -1794,6 +1887,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     &mut owed_tex_roots,
                     &mut owed_tex_unknown,
                     &mut owed_typed_write,
+                    allow_heap_placed,
                     why_trace,
                 );
             }
@@ -1804,8 +1898,58 @@ fn plan_with_mode_scratch<'d, 'r>(
     PlannedPass {
         active,
         buffer_only_synthetic,
+        planned_scope,
         resource_barriers,
     }
+}
+
+/// Whether `d` may write buffer memory (raw buffer UAV, typed buffer UAV, buffer-backed texture
+/// UAV, untracked/unbounded buffer UAV, or unresolved/incomplete write range). Fail-closed `true`.
+fn dispatch_has_buf_writes(d: &Dispatch<'_, Metal>, unknown: bool) -> bool {
+    let access = d.heap_access;
+    if access.unbounded_buffer_writes()
+        || access.untracked_resources
+        || !access.ranges_complete
+        || unknown
+    {
+        return true;
+    }
+    let has_range_write = access.ranges.iter().any(|r| r.writes);
+    let has_root_write = d
+        .root_heap_views
+        .as_deref()
+        .is_some_and(|roots| roots.iter().any(|&(_, w)| w));
+    if !has_range_write && !has_root_write {
+        return false;
+    }
+    let Some(heap) = d.heaps.resource else {
+        return true;
+    };
+    let mut writes_buf = false;
+    let ok = for_each_access_slot(d, true, false, |index| {
+        if index >= heap.count {
+            writes_buf = true;
+            return false;
+        }
+        let Some([gpu, texture, _]) = heap.effective_argument_words(index) else {
+            writes_buf = true;
+            return false;
+        };
+        if texture == 0 || gpu != 0 {
+            writes_buf = true;
+            return false;
+        }
+        if matches!(
+            root_texture_identity(heap, index),
+            SlotTexId::KnownRoot(_) | SlotTexId::HeapPlaced(_)
+        ) {
+            true
+        } else {
+            writes_buf = true;
+            false
+        }
+    });
+    !ok || writes_buf
 }
 
 fn resource_barriers_enabled() -> bool {
@@ -1819,6 +1963,9 @@ enum SlotTexId {
     /// Typed buffer descriptor (`texture != 0 && gpu != 0`): aliases buffers/typed-reads (#211), never standalone MTLTextures.
     TypedBuffer,
     KnownRoot(usize),
+    /// Non-buffer `MTLHeap`-placed texture root ptr: disjoint across distinct placed roots when
+    /// no aliasing barrier occurred in the pass, while still excluded from `memoryBarrierWithResources`.
+    HeapPlaced(usize),
     UnknownFailClosed,
 }
 
@@ -1836,7 +1983,7 @@ fn classify_texture_res_retained(res: &Res) -> (SlotTexId, Option<Res>) {
     // SAFETY: answers `textureType`, so it is an MTLTexture.
     let tex: Retained<ProtocolObject<dyn MTLTexture>> =
         unsafe { Retained::cast_unchecked(res.clone()) };
-    if tex.buffer().is_some() || MTLResource::heap(&**res).is_some() {
+    if tex.buffer().is_some() {
         return (SlotTexId::UnknownFailClosed, None);
     }
     // DenseAlloc.res / heap.refs.0 already store the root for child views; still walk.
@@ -1845,10 +1992,10 @@ fn classify_texture_res_retained(res: &Res) -> (SlotTexId, Option<Res>) {
         root = p;
     }
     let root_res: Res = ProtocolObject::from_ref(&*root).retain();
-    if MTLResource::heap(&*root_res).is_some() {
-        return (SlotTexId::UnknownFailClosed, None);
-    }
     let ptr = Retained::as_ptr(&root) as usize;
+    if MTLResource::heap(&*root_res).is_some() {
+        return (SlotTexId::HeapPlaced(ptr), None);
+    }
     (SlotTexId::KnownRoot(ptr), Some(root_res))
 }
 
@@ -1879,10 +2026,10 @@ fn root_texture_identity_retained(heap: &Heap, index: usize) -> (SlotTexId, Opti
         if !alloc.is_texture {
             return (SlotTexId::UnknownFailClosed, None);
         }
-        // Heap-placed textures: memoryBarrierWithResources on the texture is not proven to
-        // synchronize MTLHeap aliases — match refs-path fail-closed.
+        // Heap-placed textures: track root identity for disjointness when no aliasing barrier
+        // occurred in the pass, while keeping `Option<Res> == None` for `memoryBarrierWithResources`.
         if MTLResource::heap(&*alloc.res).is_some() {
-            return (SlotTexId::UnknownFailClosed, None);
+            return (SlotTexId::HeapPlaced(id), None);
         }
         // gfx.rs stores root parent in DenseAlloc.res; id is that root MTLTexture ptr.
         return (SlotTexId::KnownRoot(id), Some(alloc.res.clone()));
@@ -1928,6 +2075,7 @@ fn accumulate_owed_tex_roots(
     owed_tex_roots: &mut Vec<usize>,
     owed_tex_unknown: &mut bool,
     owed_typed_write: &mut bool,
+    allow_heap_placed: bool,
     why_trace: bool,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1964,7 +2112,11 @@ fn accumulate_owed_tex_roots(
                     push_unique_usize(owed_tex_roots, ptr);
                     true
                 }
-                SlotTexId::UnknownFailClosed => {
+                SlotTexId::HeapPlaced(ptr) if allow_heap_placed => {
+                    push_unique_usize(owed_tex_roots, ptr);
+                    true
+                }
+                SlotTexId::HeapPlaced(_) | SlotTexId::UnknownFailClosed => {
                     *owed_tex_unknown = true;
                     if why_trace {
                         BARRIER_WHY.pt_owed_slot_unk.fetch_add(1, Relaxed);
@@ -1987,6 +2139,7 @@ fn per_tex_next_wave_disjoint(
     owed_tex_roots: &[usize],
     owed_typed_write: bool,
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    allow_heap_placed: bool,
     why_trace: bool,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2043,7 +2196,15 @@ fn per_tex_next_wave_disjoint(
                     false
                 }
                 SlotTexId::KnownRoot(_) => true,
-                SlotTexId::UnknownFailClosed => {
+                SlotTexId::HeapPlaced(ptr) if allow_heap_placed => {
+                    if owed_tex_roots.contains(&ptr) {
+                        conflict = true;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                SlotTexId::HeapPlaced(_) | SlotTexId::UnknownFailClosed => {
                     slot_unk = true;
                     false
                 }
@@ -2334,7 +2495,9 @@ fn collect_dispatch_root_tex_writes(d: &Dispatch<'_, Metal>, out: &mut Vec<Res>)
     for_each_access_slot(d, true, false, |index| {
         match root_texture_identity_retained(heap, index) {
             (SlotTexId::NotATexture, _) => true,
-            (SlotTexId::TypedBuffer, _) | (SlotTexId::UnknownFailClosed, _) => false,
+            (SlotTexId::TypedBuffer, _)
+            | (SlotTexId::HeapPlaced(_), _)
+            | (SlotTexId::UnknownFailClosed, _) => false,
             (SlotTexId::KnownRoot(_), Some(res)) => {
                 // Root first; also list the bound child view so AGX flushes view caches
                 // (memoryBarrierWithResources on root alone was insufficient — black face / hot16).
@@ -2370,6 +2533,7 @@ fn resolve_tex_resource_barrier(
         &mut owed_tex_roots,
         &mut owed_tex_unknown,
         &mut owed_typed_write,
+        false,
         false,
     );
     if owed_tex_unknown || owed_typed_write || owed_tex_roots.is_empty() {
@@ -4695,22 +4859,30 @@ mod tests {
             "untracked_resources must fall back to memoryBarrierWithScope"
         );
 
-        // Fail closed: >16 unique buffers.
-        let heap_wide = metal.create_heap(HeapKind::Resource, 32).unwrap();
-        let pools: Vec<_> = (0..18)
+        // 20 unique buffers (<= RESOURCE_BARRIER_MAX = 32) must resolve to a resource barrier list;
+        // >32 unique buffers must fall back to memoryBarrierWithScope.
+        let heap_wide = metal.create_heap(HeapKind::Resource, 64).unwrap();
+        let pools: Vec<_> = (0..34)
             .map(|_| metal.host_buffer(256).unwrap())
             .collect();
         for (i, (buf, base)) in pools.iter().enumerate() {
             metal.write_buffer(&heap_wide, i, buf, *base, 64);
         }
-        let r_all = [HeapRange {
+        let r_20 = [HeapRange {
             start: 0,
-            end: 18,
+            end: 20,
             writes: true,
             fragment: false,
             pool_pairs: false,
         }];
-        let mk_wide = |pipe| Dispatch {
+        let r_34 = [HeapRange {
+            start: 0,
+            end: 34,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk_wide = |pipe, ranges| Dispatch {
             pipeline: pipe,
             root: RootArgs::default(),
             resources: Vec::new(),
@@ -4722,7 +4894,7 @@ mod tests {
                 all_stages: 0,
                 all_writes: false,
                 heap_write_mask: 0,
-                ranges: &r_all,
+                ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
                 buffer_only: true,
@@ -4738,12 +4910,28 @@ mod tests {
             count: Option::None,
             barrier_before: None,
         };
-        let wide = [mk_wide(&p1), mk_wide(&p2)];
         let pool_refs: Vec<_> = pools.iter().map(|(b, _)| b).collect();
         let resolve_wide = pool_resolver(&pool_refs);
+        let wide_ok = [mk_wide(&p1, &r_20), mk_wide(&p2, &r_20)];
+        let (planned_20, _) = plan_with_mode(
+            &metal,
+            &wide_ok,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve_wide,
+        );
+        assert!(planned_20.buffer_only_synthetic[1]);
+        assert_eq!(
+            planned_20.resource_barriers[1].as_ref().map(Vec::len),
+            Some(20),
+            "20 unique buffers (<= 32) must resolve to memoryBarrierWithResources"
+        );
+        let wide_over = [mk_wide(&p1, &r_34), mk_wide(&p2, &r_34)];
         let (planned_wide, _) = plan_with_mode(
             &metal,
-            &wide,
+            &wide_over,
             true,
             true,
             DependencyMode::Off,
@@ -4753,7 +4941,7 @@ mod tests {
         assert!(planned_wide.buffer_only_synthetic[1]);
         assert!(
             planned_wide.resource_barriers[1].is_none(),
-            ">16 unique buffers must fall back to memoryBarrierWithScope"
+            ">32 unique buffers must fall back to memoryBarrierWithScope"
         );
     }
 
@@ -6781,13 +6969,16 @@ mod tests {
         let Some(placed) = mtl_heap.newTextureWithDescriptor(&td) else {
             return;
         };
+        let placed_ptr = Retained::as_ptr(&placed) as usize;
         let placed_res: Res = ProtocolObject::from_retained(placed);
-        assert_eq!(classify_texture_res(&placed_res), SlotTexId::UnknownFailClosed);
-        // Dense path uses the same MTLResource::heap check on DenseAlloc.res.
         assert_eq!(
-            classify_texture_res_retained(&placed_res).0,
-            SlotTexId::UnknownFailClosed
+            classify_texture_res(&placed_res),
+            SlotTexId::HeapPlaced(placed_ptr)
         );
+        // Retained resource stays None so heap-placed textures never enter memoryBarrierWithResources.
+        let (placed_id, placed_ret) = classify_texture_res_retained(&placed_res);
+        assert_eq!(placed_id, SlotTexId::HeapPlaced(placed_ptr));
+        assert!(placed_ret.is_none());
     }
 
     #[test]
@@ -9204,5 +9395,330 @@ mod tests {
             &miss_resolve,
         );
         assert_eq!(planned_al.active[1].1, Required);
+    }
+
+    #[test]
+    fn heap_placed_textures_track_disjointness_and_fail_closed_on_aliasing() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+        use objc2_metal::{
+            MTLDevice as _, MTLHeap as _, MTLHeapDescriptor, MTLPixelFormat, MTLStorageMode,
+            MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+        };
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(1 << 20);
+        hd.setStorageMode(MTLStorageMode::Private);
+        let Some(mtl_heap) = metal.dev.newHeapWithDescriptor(&hd) else {
+            return;
+        };
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        // SAFETY: plain size properties of a fresh descriptor.
+        unsafe {
+            td.setWidth(16);
+            td.setHeight(16);
+            td.setMipmapLevelCount(1);
+        }
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        td.setStorageMode(MTLStorageMode::Private);
+        let Some(placed_a) = mtl_heap.newTextureWithDescriptor(&td) else {
+            return;
+        };
+        let Some(placed_b) = mtl_heap.newTextureWithDescriptor(&td) else {
+            return;
+        };
+
+        // Bind both heap-placed textures directly into descriptor slots 0 and 1.
+        let bind_placed = |index: usize, tex: &Retained<ProtocolObject<dyn MTLTexture>>| {
+            let gpu_id = (index as u64) + 1;
+            // SAFETY: index is within live coherent heap.
+            unsafe {
+                heap.contents_ptr().add(index).write([0, gpu_id, 0]);
+            }
+            let res: Res = ProtocolObject::from_ref(&**tex).retain();
+            let id = Retained::as_ptr(tex) as usize;
+            if let Some(dense_cell) = &heap.dense {
+                let mut dense = dense_cell.borrow_mut();
+                dense.set_entry(
+                    index,
+                    Some(id),
+                    move || crate::gfx::DenseAlloc {
+                        res,
+                        alive: crate::metal::Alive::new(),
+                        is_texture: true,
+                    },
+                    Option::None,
+                    false,
+                );
+            } else {
+                heap.refs.borrow_mut().insert(
+                    index,
+                    std::rc::Rc::new((res, Option::None, crate::metal::Alive::new())),
+                );
+            }
+        };
+        bind_placed(0, &placed_a);
+        bind_placed(1, &placed_b);
+
+        assert!(matches!(root_texture_identity(&heap, 0), SlotTexId::HeapPlaced(_)));
+        assert!(matches!(root_texture_identity(&heap, 1), SlotTexId::HeapPlaced(_)));
+
+        let write_a_and_buf = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let read_b_and_buf = [
+            HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let read_a_and_buf = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+
+        let mk = |pipe, ranges, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+        let resolve = pool_resolver(&[&pool]);
+
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(true)));
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+
+        // 1. Non-aliased pass: disjoint heap-placed textures narrow to Buffers.
+        let disjoint = [
+            mk(&p1, &write_a_and_buf, true, None),
+            mk(&p2, &read_b_and_buf, false, Title),
+        ];
+        let (planned_dj, _) = plan_with_mode(
+            &metal,
+            &disjoint,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        // 2. Same heap-placed texture RAW stays Full and does NOT enter memoryBarrierWithResources.
+        let same = [
+            mk(&p1, &write_a_and_buf, true, None),
+            mk(&p2, &read_a_and_buf, false, Title),
+        ];
+        let (planned_same, _) = plan_with_mode(
+            &metal,
+            &same,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        // 3. Aliasing barrier anywhere in the pass MUST fail closed on HeapPlaced disjointness!
+        let aliased_pass = [
+            mk(&p1, &write_a_and_buf, true, BarrierBefore::Aliasing),
+            mk(&p2, &read_b_and_buf, false, Title),
+        ];
+        let (planned_alias, _) = plan_with_mode(
+            &metal,
+            &aliased_pass,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+
+        assert!(
+            planned_dj.buffer_only_synthetic[1],
+            "disjoint heap-placed textures in non-aliased pass must narrow under PER_TEX_TRACK"
+        );
+        assert!(
+            !planned_same.buffer_only_synthetic[1],
+            "same heap-placed texture RAW must stay Full"
+        );
+        assert!(
+            planned_same.resource_barriers[1].is_none(),
+            "heap-placed texture must not use per-resource memoryBarrierWithResources"
+        );
+        assert!(
+            !planned_alias.buffer_only_synthetic[1],
+            "Aliasing barrier in pass must fail closed on heap-placed texture disjointness"
+        );
+    }
+
+    #[test]
+    fn owed_buf_write_elides_read_only_barriers_and_emits_textures_only_scope() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let buf_read = [HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false }];
+        let buf_write = [HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false }];
+        let tex_read = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let tex_write = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Pure read-only waves on both sides: redundant Title barrier is elided to None!
+        let ro_chain = [
+            mk(&p1, &buf_read, false, None),
+            mk(&p2, &tex_read, false, Title),
+        ];
+        let (planned_ro, _) = plan_with_mode(
+            &metal,
+            &ro_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_ro.active[1].1, None);
+        assert_eq!(planned_ro.planned_scope[1], PlannedScope::None);
+
+        // 2. Read-only wave followed by buffer writer (WAR): MUST NOT elide barrier!
+        let war_chain = [
+            mk(&p1, &buf_read, false, None),
+            mk(&p2, &buf_write, false, Title),
+        ];
+        let (planned_war, _) = plan_with_mode(
+            &metal,
+            &war_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_war.active[1].1, Title);
+        assert_ne!(planned_war.planned_scope[1], PlannedScope::None);
+
+        // 3. Texture-only writer (!owed_buf_write && owed_tex_write) -> texture-only reader
+        //    (!wave_writes_buf): emits PlannedScope::Textures (NOT Full)!
+        let tex_only_chain = [
+            mk(&p1, &tex_write, true, None),
+            mk(&p2, &tex_read, false, Title),
+        ];
+        let (planned_tex, _) = plan_with_mode(
+            &metal,
+            &tex_only_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_tex.active[1].1, Title);
+        assert_eq!(planned_tex.planned_scope[1], PlannedScope::Textures);
+
+        // 4. Texture-only writer -> buffer writer (potential buffer WAR): keeps PlannedScope::Full!
+        let tex_then_buf_write = [
+            mk(&p1, &tex_write, true, None),
+            mk(&p2, &buf_write, false, Title),
+        ];
+        let (planned_tbw, _) = plan_with_mode(
+            &metal,
+            &tex_then_buf_write,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_tbw.active[1].1, Title);
+        assert_eq!(planned_tbw.planned_scope[1], PlannedScope::Full);
+
+        // 5. Aliasing barrier between read-only waves is NEVER elided!
+        let alias_ro = [
+            mk(&p1, &tex_read, false, None),
+            mk(&p2, &tex_read, false, BarrierBefore::Aliasing),
+        ];
+        let (planned_al, _) = plan_with_mode(
+            &metal,
+            &alias_ro,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_al.active[1].1, BarrierBefore::Aliasing);
+        assert_eq!(planned_al.planned_scope[1], PlannedScope::Full);
     }
 }
