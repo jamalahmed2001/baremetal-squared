@@ -1883,7 +1883,6 @@ fn plan_with_mode_scratch<'d, 'r>(
             if per_tex_track {
                 accumulate_owed_tex_roots(
                     &active[start..end],
-                    wave_writes_tex,
                     &mut owed_tex_roots,
                     &mut owed_tex_unknown,
                     &mut owed_typed_write,
@@ -2071,7 +2070,6 @@ fn push_unique_usize(out: &mut Vec<usize>, ptr: usize) {
 /// Record owed texture roots after a wave that wrote textures (fail closed on unprovable slots).
 fn accumulate_owed_tex_roots(
     wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
-    wave_writes_tex: bool,
     owed_tex_roots: &mut Vec<usize>,
     owed_tex_unknown: &mut bool,
     owed_typed_write: &mut bool,
@@ -2080,18 +2078,14 @@ fn accumulate_owed_tex_roots(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     for &(d, _) in wave {
-        if !(d.heap_access.writes_textures
-            || d.heap_access.unbounded_texture_writes()
-            || wave_writes_tex)
-        {
+        if !(d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()) {
             continue;
         }
+        // `untracked_resources` is strictly buffer-only (root `View::Srv`/`View::Uav` +
+        // `lock_words` in `host.rs`), so it never introduces unknown texture writes.
         // Note: `all_stages != 0` only means unbounded *reads* (`host.rs:855-866` still pushes
         // every bounded write range whenever `!all_writes && ranges_complete`).
-        if d.heap_access.unbounded_texture_writes()
-            || !d.heap_access.ranges_complete
-            || d.heap_access.untracked_resources
-        {
+        if d.heap_access.unbounded_texture_writes() || !d.heap_access.ranges_complete {
             *owed_tex_unknown = true;
             if why_trace {
                 BARRIER_WHY.pt_owed_flag.fetch_add(1, Relaxed);
@@ -2101,7 +2095,7 @@ fn accumulate_owed_tex_roots(
         let Some(heap) = d.heaps.resource else {
             continue;
         };
-        let ok = for_each_access_slot(d, true, false, |index| {
+        let ok = for_each_tex_slot(d, true, false, |index| {
             match root_texture_identity(heap, index) {
                 SlotTexId::NotATexture => true,
                 SlotTexId::TypedBuffer => {
@@ -2147,9 +2141,7 @@ fn per_tex_next_wave_disjoint(
         if !owed_typed_write {
             // Writer waves had complete bounded write ranges with zero textures and zero typed buffers.
             return next_wave.iter().all(|&(d, _)| {
-                !d.heap_access.reads_typed_buffers
-                    && !d.heap_access.unbounded_texture_writes()
-                    && !d.heap_access.untracked_resources
+                !d.heap_access.reads_typed_buffers && !d.heap_access.unbounded_texture_writes()
             });
         }
         // Only typed buffers were written (zero standalone MTLTextures): under `image_only_narrow`,
@@ -2157,9 +2149,7 @@ fn per_tex_next_wave_disjoint(
         // textures, even with bindless image SRV tables (`all_stages != 0`).
         if image_only_narrow_enabled()
             && next_wave.iter().all(|&(d, _)| {
-                dispatch_is_image_only_narrow(d)
-                    && image_only_root_views_safe(d)
-                    && !d.heap_access.untracked_resources
+                dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d)
             })
         {
             return true;
@@ -2171,7 +2161,6 @@ fn per_tex_next_wave_disjoint(
             || d.heap_access.unbounded_texture_writes()
             || !d.heap_access.ranges_complete
             || bindless_tex
-            || d.heap_access.untracked_resources
         {
             if why_trace {
                 BARRIER_WHY.pt_next_flag.fetch_add(1, Relaxed);
@@ -2183,7 +2172,7 @@ fn per_tex_next_wave_disjoint(
         };
         let mut conflict = false;
         let mut slot_unk = false;
-        let ok = for_each_access_slot(d, false, false, |index| {
+        let ok = for_each_tex_slot(d, false, false, |index| {
             match root_texture_identity(heap, index) {
                 SlotTexId::NotATexture => true,
                 SlotTexId::TypedBuffer => {
@@ -2276,10 +2265,55 @@ fn push_unique_res(out: &mut Vec<Res>, res: Res) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolPairMode {
+    /// Narrow via `root_heap_views`; fail closed (`false`) if `root_heap_views` is `None`.
+    RootsOrFail,
+    /// Texture-only walker: skip `pool_pairs` ranges (`host.rs` `write_pairs` writes raw buffers only).
+    Skip,
+    /// Resource-barrier buffer collector: narrow via `root_heap_views` when present, else expand
+    /// `range.start..range.end.min(heap.count)` (deduplicated & capped by `RESOURCE_BARRIER_MAX`).
+    RootsOrExpand,
+}
+
 fn for_each_access_slot(
     d: &Dispatch<'_, Metal>,
     writes_only: bool,
     reads_only: bool,
+    visit: impl FnMut(usize) -> bool,
+) -> bool {
+    for_each_access_slot_inner(d, writes_only, reads_only, PoolPairMode::RootsOrFail, visit)
+}
+
+fn for_each_tex_slot(
+    d: &Dispatch<'_, Metal>,
+    writes_only: bool,
+    reads_only: bool,
+    visit: impl FnMut(usize) -> bool,
+) -> bool {
+    for_each_access_slot_inner(d, writes_only, reads_only, PoolPairMode::Skip, visit)
+}
+
+fn for_each_buf_slot(
+    d: &Dispatch<'_, Metal>,
+    writes_only: bool,
+    reads_only: bool,
+    visit: impl FnMut(usize) -> bool,
+) -> bool {
+    for_each_access_slot_inner(
+        d,
+        writes_only,
+        reads_only,
+        PoolPairMode::RootsOrExpand,
+        visit,
+    )
+}
+
+fn for_each_access_slot_inner(
+    d: &Dispatch<'_, Metal>,
+    writes_only: bool,
+    reads_only: bool,
+    pool_pairs: PoolPairMode,
     mut visit: impl FnMut(usize) -> bool,
 ) -> bool {
     let access = d.heap_access;
@@ -2294,21 +2328,50 @@ fn for_each_access_slot(
             continue;
         }
         if range.pool_pairs {
-            let Some(roots) = d.root_heap_views.as_deref() else {
-                return false;
-            };
-            for &(index, writes) in roots {
-                if writes_only && !writes {
-                    continue;
+            match pool_pairs {
+                PoolPairMode::Skip => continue,
+                PoolPairMode::RootsOrFail => {
+                    let Some(roots) = d.root_heap_views.as_deref() else {
+                        return false;
+                    };
+                    for &(index, writes) in roots {
+                        if writes_only && !writes {
+                            continue;
+                        }
+                        if reads_only && writes {
+                            continue;
+                        }
+                        if index < range.start || index >= range.end {
+                            continue;
+                        }
+                        if !visit(index) {
+                            return false;
+                        }
+                    }
                 }
-                if reads_only && writes {
-                    continue;
-                }
-                if index < range.start || index >= range.end {
-                    continue;
-                }
-                if !visit(index) {
-                    return false;
+                PoolPairMode::RootsOrExpand => {
+                    if let Some(roots) = d.root_heap_views.as_deref() {
+                        for &(index, writes) in roots {
+                            if writes_only && !writes {
+                                continue;
+                            }
+                            if reads_only && writes {
+                                continue;
+                            }
+                            if index < range.start || index >= range.end {
+                                continue;
+                            }
+                            if !visit(index) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        for index in range.start..range.end.min(heap.count) {
+                            if !visit(index) {
+                                return false;
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -2335,10 +2398,8 @@ fn for_each_access_slot(
                 } else {
                     true
                 };
-                role_ok
-                    && index >= r.start
-                    && index < r.end
-                    && (!r.pool_pairs || d.root_heap_views.as_deref().is_some())
+                let visited_in_range = !r.pool_pairs || pool_pairs != PoolPairMode::Skip;
+                role_ok && index >= r.start && index < r.end && visited_in_range
             }) {
                 continue;
             }
@@ -2463,7 +2524,13 @@ fn collect_dispatch_buffers(
     out: &mut Vec<Res>,
 ) -> bool {
     let access = d.heap_access;
-    if access.untracked_resources || access.unbounded_buffer_writes() || !access.ranges_complete {
+    // Every `host.rs` site that sets `untracked_resources = true` (root `View::Srv`/`View::Uav`
+    // and `lock_words`) pushes the backing `MTLBuffer` into `d.resources`, which we insert below.
+    // Fail closed only if `untracked_resources` is set with an empty `d.resources`.
+    if (access.untracked_resources && d.resources.is_empty())
+        || access.unbounded_buffer_writes()
+        || !access.ranges_complete
+    {
         return false;
     }
     for b in &d.resources {
@@ -2475,7 +2542,7 @@ fn collect_dispatch_buffers(
     let Some(heap) = d.heaps.resource else {
         return true;
     };
-    for_each_access_slot(d, writes_only, false, |index| {
+    for_each_buf_slot(d, writes_only, false, |index| {
         match heap_slot_buffer(heap, index) {
             None => false,
             Some(HeapSlotBuf::Skip) => true,
@@ -2486,13 +2553,16 @@ fn collect_dispatch_buffers(
 
 fn collect_dispatch_root_tex_writes(d: &Dispatch<'_, Metal>, out: &mut Vec<Res>) -> bool {
     let access = d.heap_access;
-    if access.untracked_resources || access.unbounded_texture_writes() || !access.ranges_complete {
+    if !(access.writes_textures || access.unbounded_texture_writes()) {
+        return true;
+    }
+    if access.unbounded_texture_writes() || !access.ranges_complete {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
         return true;
     };
-    for_each_access_slot(d, true, false, |index| {
+    for_each_tex_slot(d, true, false, |index| {
         match root_texture_identity_retained(heap, index) {
             (SlotTexId::NotATexture, _) => true,
             (SlotTexId::TypedBuffer, _)
@@ -2529,7 +2599,6 @@ fn resolve_tex_resource_barrier(
     let mut owed_typed_write = false;
     accumulate_owed_tex_roots(
         prior,
-        true,
         &mut owed_tex_roots,
         &mut owed_tex_unknown,
         &mut owed_typed_write,
@@ -2551,7 +2620,7 @@ fn resolve_tex_resource_barrier(
     // WAR: next-wave writes only (bindless SRV reads need not be listed).
     for &(d, _) in next {
         let a = d.heap_access;
-        if a.untracked_resources
+        if (a.untracked_resources && d.resources.is_empty())
             || a.unbounded_buffer_writes()
             || a.unbounded_texture_writes()
             || !a.ranges_complete
@@ -9720,5 +9789,309 @@ mod tests {
         );
         assert_eq!(planned_al.active[1].1, BarrierBefore::Aliasing);
         assert_eq!(planned_al.planned_scope[1], PlannedScope::Full);
+    }
+
+    #[test]
+    fn per_tex_track_unpoisoned_by_mixed_wave_untracked_and_pool_pairs() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        let (root_buf, _) = metal.host_buffer(256).unwrap();
+        // SAFETY: `base` backs `pool` for 4096 bytes.
+        let off_b = unsafe { base.add(256) };
+        let off_c = unsafe { base.add(512) };
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        metal.write_buffer(&heap, 5, &pool, off_b, 64);
+        metal.write_buffer(&heap, 6, &pool, off_c, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        let tex2 = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8))
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        metal.write_texture(&heap, 1, &tex2, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex1_uav_and_pp = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true },
+        ];
+        let buf_only_write = [
+            HeapRange { start: 6, end: 7, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let tex2_srv_and_pp = [
+            HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true },
+        ];
+        let tex1_srv_and_pp = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true },
+        ];
+
+        let mk = |pipe, ranges, writes_tex, complete, untracked, resources, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources,
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: complete,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: untracked,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Mixed Wave 0: [D0 tex1 writer with untracked root buf + pool_pairs,
+        // D1 buffer-only (!writes_textures) with !ranges_complete].
+        // Wave 1 (after Title): disjoint tex2 reader + untracked root buf + pool_pairs.
+        let disjoint_chain = [
+            mk(&p1, &tex1_uav_and_pp, true, true, true, vec![&root_buf], None),
+            mk(&p2, &buf_only_write, false, false, false, Vec::new(), None),
+            mk(&p1, &tex2_srv_and_pp, false, true, true, vec![&root_buf], Title),
+        ];
+        // Same Wave 0 followed by Wave 1 reading tex1 (real same-root RAW hazard -> must stay Full).
+        let conflict_chain = [
+            mk(&p1, &tex1_uav_and_pp, true, true, true, vec![&root_buf], None),
+            mk(&p2, &buf_only_write, false, false, false, Vec::new(), None),
+            mk(&p1, &tex1_srv_and_pp, false, true, true, vec![&root_buf], Title),
+        ];
+
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(true)));
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+        let (planned_dj, _) = plan_with_mode(
+            &metal,
+            &disjoint_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        let (planned_cf, _) = plan_with_mode(
+            &metal,
+            &conflict_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+
+        assert_eq!(planned_dj.active[1].1, None, "D0 and D1 must share Wave 0");
+        assert!(
+            planned_dj.buffer_only_synthetic[2],
+            "mixed-wave buffer-only dispatch, untracked root buf, and pool_pairs must not poison per_tex_track"
+        );
+        assert_eq!(planned_dj.planned_scope[2], PlannedScope::Buffers);
+        assert_eq!(planned_cf.active[1].1, None, "D0 and D1 must share Wave 0");
+        assert!(
+            !planned_cf.buffer_only_synthetic[2],
+            "real same-root texture RAW must still fail closed to Full"
+        );
+        assert_eq!(planned_cf.planned_scope[2], PlannedScope::Full);
+    }
+
+    #[test]
+    fn tex_resource_barrier_allows_listed_untracked_and_bounded_next_pool_pairs() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool_a, base_a) = metal.host_buffer(4096).unwrap();
+        let (pool_b, base_b) = metal.host_buffer(4096).unwrap();
+        let (root_buf, _) = metal.host_buffer(256).unwrap();
+        metal.write_buffer(&heap, 4, &pool_a, base_a, 64);
+        metal.write_buffer(&heap, 5, &pool_b, base_b, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        let resolve = pool_resolver(&[&pool_a, &pool_b]);
+
+        let tex1_uav = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let buf_only_write = [
+            HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let next_bindless_pp = [
+            HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true },
+        ];
+        let mk = |pipe, ranges, writes_tex, all_stages, untracked, resources, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources,
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: all_stages != 0,
+                va_aliases: false,
+                untracked_resources: untracked,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        let chain = [
+            mk(&p1, &tex1_uav, true, 0, true, vec![&root_buf], None),
+            mk(&p2, &buf_only_write, false, 0, false, Vec::new(), None),
+            mk(&p1, &next_bindless_pp, false, 0xff, true, vec![&root_buf], Title),
+        ];
+        // Negative control 1: untracked_resources with empty d.resources must fail closed.
+        let empty_untracked = [
+            mk(&p1, &tex1_uav, true, 0, true, Vec::new(), None),
+            mk(&p2, &next_bindless_pp, false, 0xff, false, Vec::new(), Title),
+        ];
+
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        let (planned_empty, _) = plan_with_mode(
+            &metal,
+            &empty_untracked,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+
+        // Negative control 2: >RESOURCE_BARRIER_MAX (32) unique buffers in next pool_pairs fails closed.
+        let heap_wide = metal.create_heap(HeapKind::Resource, 40).unwrap();
+        metal.write_texture(&heap_wide, 0, &tex1, 0.0);
+        let wide_pools: Vec<_> = (0..34).map(|_| metal.host_buffer(256).unwrap()).collect();
+        for (i, (buf, b)) in wide_pools.iter().enumerate() {
+            metal.write_buffer(&heap_wide, 1 + i, buf, *b, 64);
+        }
+        let wide_tex_uav = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let wide_next_pp = [
+            HeapRange { start: 1, end: 35, writes: true, fragment: false, pool_pairs: true },
+        ];
+        let mk_wide = |pipe, ranges, writes_tex, all_stages, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap_wide), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: all_stages != 0,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+        let wide_chain = [
+            mk_wide(&p1, &wide_tex_uav, true, 0, None),
+            mk_wide(&p2, &wide_next_pp, false, 0xff, Title),
+        ];
+        let (planned_wide, _) = plan_with_mode(
+            &metal,
+            &wide_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &|_, _| Option::None,
+        );
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+
+        assert_eq!(planned.active[1].1, None, "D0 and D1 must share Wave 0");
+        let res = planned.resource_barriers[2]
+            .as_ref()
+            .expect("listed untracked root buffer + bounded next pool_pairs must resolve");
+        let root_tex_ptr = match root_texture_identity(&heap, 0) {
+            SlotTexId::KnownRoot(p) => p,
+            other => panic!("expected KnownRoot, got {other:?}"),
+        };
+        let has_ptr = |ptr: usize| {
+            res.iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == ptr)
+        };
+        assert!(has_ptr(root_tex_ptr), "must include root Tex1");
+        assert!(
+            has_ptr(Retained::as_ptr(&root_buf.buf) as *const _ as usize),
+            "must include untracked root buffer from d.resources"
+        );
+        assert!(
+            has_ptr(Retained::as_ptr(&pool_a.buf) as *const _ as usize)
+                && has_ptr(Retained::as_ptr(&pool_b.buf) as *const _ as usize),
+            "must include expanded pool_pairs buffers"
+        );
+        assert!(
+            planned_empty.resource_barriers[1].is_none(),
+            "untracked_resources with empty d.resources must fail closed"
+        );
+        assert!(
+            planned_wide.resource_barriers[1].is_none(),
+            "pool_pairs expanding beyond RESOURCE_BARRIER_MAX (32) must fail closed"
+        );
     }
 }
