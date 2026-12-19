@@ -478,11 +478,34 @@ const BLAS_COMPACT_MIN_SAVINGS: usize = 2048;
 const BLAS_COMPACT_BUDGET_PER_DRAIN: usize = 64 * 1024 * 1024;
 /// Number of 4-byte `u32` compacted-size query slots per shared buffer batch.
 const BLAS_COMPACT_SLOTS_PER_BUF: usize = 2048;
+/// Drain ready static-BLAS compact copies every N TLAS content-hash misses (transform hashes miss every frame).
+const BLAS_COMPACT_DRAIN_CADENCE_DEFAULT: u64 = 4;
 
 /// `BAREMETAL_METAL_BLAS_COMPACT`: two-phase async static BLAS compaction (default ON; `0` off).
 pub fn blas_compact_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_BLAS_COMPACT").as_deref() != Ok("0"))
+}
+
+/// `BAREMETAL_METAL_BLAS_COMPACT_DRAIN`: `1` = every miss; unset = 4; `0` = only new guest TLAS VA.
+fn blas_compact_drain_cadence() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("BAREMETAL_METAL_BLAS_COMPACT_DRAIN").as_deref() {
+        Ok(s) => s.parse().unwrap_or(BLAS_COMPACT_DRAIN_CADENCE_DEFAULT),
+        Err(_) => BLAS_COMPACT_DRAIN_CADENCE_DEFAULT,
+    })
+}
+
+/// New TLAS VA always drains; else every `cadence` misses (`0` → never on rebuild).
+pub(crate) fn should_drain_compactions_on_tlas_miss(
+    is_new_tlas_va: bool,
+    miss_count: u64,
+    cadence: u64,
+) -> bool {
+    if is_new_tlas_va {
+        return true;
+    }
+    cadence != 0 && miss_count % cadence == 0
 }
 
 /// `BAREMETAL_METAL_RT_SCRATCH_PER_JOB=1`: disjoint per-job scratch ranges (default OFF).
@@ -691,6 +714,8 @@ pub struct BvhMetalCache {
     compacted: u64,
     /// Cumulative unified-RAM bytes saved by static BLAS compaction.
     compacted_saved_bytes: u64,
+    /// TLAS content-hash misses (compact-drain cadence).
+    tlas_misses: u64,
     fallback_reason: Option<Fallback>,
     fallback_counts: HashMap<Fallback, u64>,
     last_summary: Option<Instant>,
@@ -2025,7 +2050,15 @@ impl BvhMetalCache {
             self.touch_tlas_blas_refs(instances);
             return Ok(self.top.get(&key).expect("contains"));
         }
-        self.drain_ready_compactions(queue);
+        self.tlas_misses = self.tlas_misses.wrapping_add(1);
+        // Avoid 64 MiB compact drains on every transform-hashed TLAS miss (STATIC_CAP RTGI).
+        if should_drain_compactions_on_tlas_miss(
+            !self.top_generation.contains_key(&guest_va),
+            self.tlas_misses,
+            blas_compact_drain_cadence(),
+        ) {
+            self.drain_ready_compactions(queue);
+        }
         let tlas = {
             let mut resolved = std::mem::take(&mut self.tlas_resolve_scratch);
             resolved.clear();
@@ -3483,6 +3516,25 @@ fn resource_id_public(id: MTLResourceID) -> u64 {
 #[cfg(test)]
 fn resource_id(id: MTLResourceID) -> u64 {
     resource_id_public(id)
+}
+
+#[cfg(test)]
+mod compact_drain_cadence_tests {
+    use super::should_drain_compactions_on_tlas_miss;
+
+    #[test]
+    fn new_tlas_va_always_drains_rebuilds_follow_cadence() {
+        assert!(should_drain_compactions_on_tlas_miss(true, 1, 4));
+        assert!(should_drain_compactions_on_tlas_miss(true, 3, 4));
+        assert!(!should_drain_compactions_on_tlas_miss(false, 1, 4));
+        assert!(!should_drain_compactions_on_tlas_miss(false, 2, 4));
+        assert!(!should_drain_compactions_on_tlas_miss(false, 3, 4));
+        assert!(should_drain_compactions_on_tlas_miss(false, 4, 4));
+        assert!(should_drain_compactions_on_tlas_miss(false, 8, 4));
+        assert!(!should_drain_compactions_on_tlas_miss(false, 5, 0));
+        assert!(should_drain_compactions_on_tlas_miss(false, 1, 1));
+        assert!(should_drain_compactions_on_tlas_miss(false, 7, 1));
+    }
 }
 
 #[cfg(test)]
