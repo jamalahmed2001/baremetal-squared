@@ -1906,7 +1906,7 @@ impl ComputeBackend for Metal {
         Ok(Pipeline(
             self.compiler()?.compute(dxil, Some(layout))?,
             self.static_samplers(Some(layout))?,
-            layout.bounds_checked,
+            crate::msc::effective_bounds_checked(dxil, Some(layout)),
             layout.uses_hw_rt,
             layout.tlas_root_offset,
         ))
@@ -1928,7 +1928,7 @@ impl ComputeBackend for Metal {
             Ok(Pipeline(
                 state?,
                 self.static_samplers(layout)?,
-                layout.is_some_and(|l| l.bounds_checked),
+                crate::msc::effective_bounds_checked(dxil, layout),
                 layout.is_some_and(|l| l.uses_hw_rt),
                 layout.and_then(|l| l.tlas_root_offset),
             ))

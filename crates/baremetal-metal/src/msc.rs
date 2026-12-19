@@ -557,8 +557,10 @@ impl Msc {
         dxil: &[u8],
         entry: Option<&str>,
         layout: &str,
+        shader_hash: Option<u64>,
         dual_source: bool,
     ) -> String {
+        let (fast_ir, force_bounds) = bounds_decision(fast_ir_mode(), bounds_allowlist(), dxil, shader_hash);
         library_key(
             dxil,
             entry,
@@ -567,7 +569,8 @@ impl Msc {
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
-            fast_ir_for_dxil(dxil),
+            fast_ir,
+            force_bounds,
             msc_stage_flags_enabled(),
         )
     }
@@ -575,26 +578,30 @@ impl Msc {
     /// The cache key of [`Self::convert_mesh_with`]'s library and reflection, made as
     /// [`Self::library_cache_key`] is: the only way it is made, with the switch the conversion
     /// itself uses (#476 was a mesh key without it).
-    fn mesh_cache_key(&self, dxil: &[u8], layout: &str) -> String {
+    fn mesh_cache_key(&self, dxil: &[u8], layout: &str, shader_hash: Option<u64>) -> String {
+        let (fast_ir, force_bounds) = bounds_decision(fast_ir_mode(), bounds_allowlist(), dxil, shader_hash);
         mesh_key(
             dxil,
             layout,
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
-            fast_ir_for_dxil(dxil),
+            fast_ir,
+            force_bounds,
             msc_stage_flags_enabled(),
         )
     }
 
-    fn vertex_geom_emu_cache_key(&self, dxil: &[u8], layout: &str) -> String {
+    fn vertex_geom_emu_cache_key(&self, dxil: &[u8], layout: &str, shader_hash: Option<u64>) -> String {
+        let (fast_ir, force_bounds) = bounds_decision(fast_ir_mode(), bounds_allowlist(), dxil, shader_hash);
         vertex_geom_emu_key(
             dxil,
             layout,
             self.unaligned_typed(dxil),
             self.applied_target(),
             &self.id,
-            fast_ir_for_dxil(dxil),
+            fast_ir,
+            force_bounds,
             msc_stage_flags_enabled(),
         )
     }
@@ -664,8 +671,8 @@ impl Msc {
             return self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target());
         };
         let started = std::time::Instant::now();
-        let layout_text = format!("{layout:?}");
-        let key = self.library_cache_key(dxil, entry, &layout_text, dual_source);
+        let layout_text = format_layout_for_cache(layout);
+        let key = self.library_cache_key(dxil, entry, &layout_text, layout.and_then(|l| l.shader_hash), dual_source);
         if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
             let (stage, lib) = b.split_at_checked(4)?;
             Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
@@ -707,8 +714,8 @@ impl Msc {
         } else {
             STAGE_MESH
         };
-        let layout_text = format!("{layout:?}");
-        let key = self.mesh_cache_key(dxil, &layout_text);
+        let layout_text = format_layout_for_cache(layout);
+        let key = self.mesh_cache_key(dxil, &layout_text, layout.and_then(|l| l.shader_hash));
         if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
             && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
         {
@@ -756,8 +763,8 @@ impl Msc {
         dxil: &[u8],
         layout: Option<&RootLayout>,
     ) -> Result<(Vec<u8>, String), ConvError> {
-        let layout_text = format!("{layout:?}");
-        let key = self.vertex_geom_emu_cache_key(dxil, &layout_text);
+        let layout_text = format_layout_for_cache(layout);
+        let key = self.vertex_geom_emu_cache_key(dxil, &layout_text, layout.and_then(|l| l.shader_hash));
         if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
             && let Some(decoded) = decode_vertex_geom_emu_cache(&b)
         {
@@ -1021,9 +1028,15 @@ impl Msc {
                 sym::<SetSignature>(h, "IRCompilerSetGlobalRootSignature")(comp, signature);
             }
             // Opt-in: strip MSC bounds checks (`BAREMETAL_FAST_IR=1` or `nobounds_compute`,
-            // `srt54558 #279`); own cache key (`fast-ir`).
-            let strip_bounds = fast_ir_for_dxil(dxil);
-            let bounds = if !strip_bounds && layout.is_some_and(|l| l.bounds_checked) {
+            // `srt54558 #279`) except for console-hash allowlisted shaders (`BAREMETAL_BOUNDS_SHADERS`);
+            // both overrides get isolated cache keys (`fast-ir` / `bounds-forced`).
+            let (strip_bounds, force_bounds) = bounds_decision(
+                fast_ir_mode(),
+                bounds_allowlist(),
+                dxil,
+                layout.and_then(|l| l.shader_hash),
+            );
+            let bounds = if force_bounds || (!strip_bounds && layout.is_some_and(|l| l.bounds_checked)) {
                 BOUNDS_CHECK
             } else {
                 0
@@ -1133,36 +1146,131 @@ fn fast_ir_mode() -> FastIrMode {
     })
 }
 
-fn bounds_allowlist() -> &'static [String] {
-    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        std::env::var("BAREMETAL_BOUNDS_SHADERS")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect()
-    })
+/// Console-container BLAKE3 u64 hashes (first 8 bytes, big-endian) of the 88 shaders that read
+/// at an unchecked `-1` sentinel through a sized view and therefore require `BOUNDS_CHECK` even
+/// when `BAREMETAL_FAST_IR=nobounds_compute` strips bounds checks elsewhere (28 CS, 9 PS, 3 VS, 48 MS).
+const BUILT_IN_BOUNDS_SHADERS: [u64; 88] = [
+    // Cs (28)
+    0x13fe788a3c12362f, 0x1990de5f0da40d2e, 0x20b29129b7ef19a1, 0x280ca1bc1c661b09,
+    0x2dc364df5d3278b8, 0x3b4f6eb5edb79848, 0x4ffbe3ba14ce55f2, 0x50d8d611c254e5ed,
+    0x655606bde02cfb00, 0x6a6ba6d64dfab671, 0x6d0d87c947389c8d, 0x6f2179fb967ad15a,
+    0x6f6258015564a908, 0x743d27046a4314fb, 0x940c2635dc1312f4, 0x98fef92f7a6d825e,
+    0x9f1e01df5796c330, 0xa90b4f953443a7f4, 0xbff3758517ad9142, 0xc940b98b5601d7a8,
+    0xcf76630573822d04, 0xd0e2a82c01b3fdf1, 0xd19c3febe49c9d35, 0xdcfecfae48dceed5,
+    0xe99d19aac5b0bcb4, 0xec19b58c520add6c, 0xfbfcd5cf080a1ed0, 0xffa3a7645374474b,
+    // Ps (9)
+    0x0aabf9978d6c1976, 0x0e44bcc54eaebe5f, 0x316642a29f9cd8b4, 0x5257b845b0f23ebc,
+    0x70f21bca39f8ad66, 0x71996c117964b3e3, 0x7e61ded8e3ae2371, 0xcf56badd6a32cc9d,
+    0xcfa481f13ee33032,
+    // Vs (3)
+    0x6eb03b4868a95283, 0x8d977ecd40314c81, 0xa75e6cb0943032f7,
+    // Ms (48)
+    0x04a476614783166d, 0x12640f2cf4aad897, 0x12c1f0c692c4bd3a, 0x1375725680791e8c,
+    0x1d465fb3467c048e, 0x24275b19e4ccd834, 0x244ba68d7972654b, 0x28e7e23c7ff5875d,
+    0x2b5ef0b19ff1d4dc, 0x352017470627ba09, 0x3c2a9ba9910ad06f, 0x42b02542f8f07c03,
+    0x47f8c10c016f4db1, 0x49c2ee5f1a758bf0, 0x4a2ebf94d9636f16, 0x51143b3b48a006c2,
+    0x567da428cfc03514, 0x632920c79f26d5cc, 0x674e860f9713b8ce, 0x6948226bc3d3c0da,
+    0x6a84008fd80c7e59, 0x723c0f73f234e194, 0x845e43ad8fd96abe, 0x851babd34fb468b8,
+    0x86b7d1912899c047, 0x95a280f62e6feedf, 0x98c35e6a66277c07, 0x9add314e03c677f0,
+    0xa62abba7a1c35478, 0xa7e6f56e963ae8d6, 0xab008fdce9f216c6, 0xac8417c1462fea2a,
+    0xb296476093fcf4ae, 0xb76a0e6a2437533b, 0xc7ede3ef60c9fa72, 0xc8155d9a6952386e,
+    0xc9b8ab4259d96bed, 0xc9c56f3b1649f46a, 0xce9a4098a3a8c4ee, 0xd269315ed9cbd560,
+    0xdc244c81ba909a31, 0xdc2477e242987cdf, 0xddc0b79da38f31e0, 0xf18956ca7892fb77,
+    0xf638b039aaebacdf, 0xf64592f3c743a85a, 0xf902351d178799de, 0xfb37acf10a35dedd,
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundsList {
+    None,
+    All,
+    Hashes(std::collections::HashSet<u64>),
 }
 
-fn fast_ir_for_dxil(dxil: &[u8]) -> bool {
-    match fast_ir_mode() {
-        FastIrMode::Off => false,
-        FastIrMode::All => true,
-        FastIrMode::ComputeOnly => {
-            if dxil_program_kind(dxil) != Some(5) {
-                return false;
+impl BoundsList {
+    fn parse(raw: Option<&str>) -> Self {
+        let value = raw.map(str::trim).unwrap_or_default();
+        match value.to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "none" => return Self::None,
+            "1" | "on" | "default" => {
+                return Self::Hashes(BUILT_IN_BOUNDS_SHADERS.into_iter().collect());
             }
-            let allow = bounds_allowlist();
-            if !allow.is_empty() {
-                let hash = blake3::hash(dxil).to_hex();
-                let prefix = &hash.as_str()[..16];
-                if allow.iter().any(|h| h == prefix) {
-                    return false;
-                }
-            }
-            true
+            "all" => return Self::All,
+            _ => {}
         }
+        let mut set = std::collections::HashSet::new();
+        for tok in value.split([',', ';', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
+            if tok.eq_ignore_ascii_case("default") {
+                set.extend(BUILT_IN_BOUNDS_SHADERS);
+                continue;
+            }
+            let hex = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
+            if hex.len() == 16
+                && let Ok(h) = u64::from_str_radix(hex, 16)
+            {
+                set.insert(h);
+            } else {
+                tracing::warn!(token = tok, "BAREMETAL_BOUNDS_SHADERS: ignoring invalid 16-hex shader hash");
+            }
+        }
+        if set.is_empty() { Self::None } else { Self::Hashes(set) }
+    }
+
+    fn contains(&self, hash: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Hashes(set) => set.contains(&hash),
+        }
+    }
+}
+
+fn bounds_allowlist() -> &'static BoundsList {
+    static LIST: std::sync::OnceLock<BoundsList> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| BoundsList::parse(std::env::var("BAREMETAL_BOUNDS_SHADERS").ok().as_deref()))
+}
+
+/// Returns `(strip_bounds, force_bounds)` for a conversion.
+/// An allowlisted console hash always forces `BOUNDS_CHECK` ON (never stripped), so bounds-checked
+/// and nobounds-compute conversions keep distinct flags and cache keys.
+fn bounds_decision(
+    mode: FastIrMode,
+    list: &BoundsList,
+    dxil: &[u8],
+    shader_hash: Option<u64>,
+) -> (bool, bool) {
+    let force_bounds = shader_hash.is_some_and(|h| list.contains(h));
+    let strip_bounds = !force_bounds
+        && match mode {
+            FastIrMode::Off => false,
+            FastIrMode::All => true,
+            FastIrMode::ComputeOnly => dxil_program_kind(dxil) == Some(5),
+        };
+    (strip_bounds, force_bounds)
+}
+
+/// Whether `dxil` with `layout` is converted with `IRCompatibilityFlagBoundsCheck` enabled.
+pub(crate) fn effective_bounds_checked(dxil: &[u8], layout: Option<&RootLayout>) -> bool {
+    let (strip_bounds, force_bounds) = bounds_decision(
+        fast_ir_mode(),
+        bounds_allowlist(),
+        dxil,
+        layout.and_then(|l| l.shader_hash),
+    );
+    force_bounds || (!strip_bounds && layout.is_some_and(|l| l.bounds_checked))
+}
+
+/// Format `layout` for MSC disk-cache keys without `shader_hash`, keeping default disk caches
+/// warm; any per-shader bounds override is isolated explicitly via `setup_parts`.
+fn format_layout_for_cache(layout: Option<&RootLayout>) -> String {
+    match layout {
+        None => "None".to_owned(),
+        Some(l) => format!(
+            "Some(RootLayout {{ params: {:?}, bounds_checked: {:?}, static_samplers: {:?}, uses_hw_rt: {:?}, tlas_root_offset: {:?} }})",
+            l.params, l.bounds_checked, l.static_samplers, l.uses_hw_rt, l.tlas_root_offset,
+        ),
     }
 }
 
@@ -1241,6 +1349,7 @@ fn setup_parts(
     unaligned_typed: bool,
     target: Option<&Target>,
     fast_ir: bool,
+    force_bounds: bool,
     stage_flags: bool,
 ) -> Vec<&[u8]> {
     // Conversions made before the min-LOD clamp flag and the LOD bias flag
@@ -1262,9 +1371,13 @@ fn setup_parts(
     if let Some(t) = target {
         parts.push(t.key.as_bytes());
     }
-    // `BAREMETAL_FAST_IR=1` conversions stay off the default disk-cache keys.
+    // `BAREMETAL_FAST_IR=1` / `nobounds_compute` conversions stay off the default disk-cache keys.
     if fast_ir {
         parts.push(b"fast-ir");
+    }
+    // `BAREMETAL_BOUNDS_SHADERS` forced-bounds conversions stay off both default and `fast-ir` keys.
+    if force_bounds {
+        parts.push(b"bounds-forced");
     }
     // `BAREMETAL_MSC_STAGE_FLAGS=1` conversions stay off the default disk-cache keys.
     if stage_flags {
@@ -1276,6 +1389,7 @@ fn setup_parts(
 /// The cache key of [`Msc::convert_with`]'s library: `unaligned_typed` is
 /// [`Msc::unaligned_typed`] of `dxil`, `target` [`Msc::applied_target`], `layout` the root
 /// layout's `Debug` text and `id` the converter's.
+#[allow(clippy::too_many_arguments)]
 fn library_key(
     dxil: &[u8],
     entry: Option<&str>,
@@ -1285,9 +1399,10 @@ fn library_key(
     target: Option<&Target>,
     id: &str,
     fast_ir: bool,
+    force_bounds: bool,
     stage_flags: bool,
 ) -> String {
-    let mut parts = setup_parts(dual_source, unaligned_typed, target, fast_ir, stage_flags);
+    let mut parts = setup_parts(dual_source, unaligned_typed, target, fast_ir, force_bounds, stage_flags);
     parts.extend([
         dxil,
         entry.unwrap_or("").as_bytes(),
@@ -1301,6 +1416,7 @@ fn library_key(
 /// with the same converter setup parts as [`library_key`]. `v1` records had none of them, so a
 /// mesh program with typed buffers kept a conversion made without the unaligned typed-buffer
 /// switch, whatever `BAREMETAL_MSC_UNALIGNED_TYPED` said (#476); `v2` reads none of them back.
+#[allow(clippy::too_many_arguments)]
 fn mesh_key(
     dxil: &[u8],
     layout: &str,
@@ -1308,14 +1424,16 @@ fn mesh_key(
     target: Option<&Target>,
     id: &str,
     fast_ir: bool,
+    force_bounds: bool,
     stage_flags: bool,
 ) -> String {
     let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
-    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir, stage_flags));
+    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir, force_bounds, stage_flags));
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vertex_geom_emu_key(
     dxil: &[u8],
     layout: &str,
@@ -1323,10 +1441,11 @@ fn vertex_geom_emu_key(
     target: Option<&Target>,
     id: &str,
     fast_ir: bool,
+    force_bounds: bool,
     stage_flags: bool,
 ) -> String {
     let mut parts: Vec<&[u8]> = vec![b"vertex-geom-emu-v1"];
-    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir, stage_flags));
+    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir, force_bounds, stage_flags));
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
@@ -1413,7 +1532,7 @@ mod tests {
             crate::disk::key(&parts)
         };
         for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id, false, false);
+            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id, false, false, false);
             assert_eq!(key, old(dual, unaligned));
         }
     }
@@ -1427,11 +1546,11 @@ mod tests {
         let targets = [None, Some(Target::new(1009, 26)), Some(Target::new(1010, 26)), Some(Target::new(1009, 27))];
         let library: Vec<_> = targets
             .iter()
-            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id, false, false))
+            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id, false, false, false))
             .collect();
         let mesh: Vec<_> = targets
             .iter()
-            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id, false, false))
+            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id, false, false, false))
             .collect();
         for keys in [&library, &mesh] {
             for (i, a) in keys.iter().enumerate() {
@@ -1453,12 +1572,12 @@ mod tests {
             let fast = fast_ir_enabled();
             let stage = msc_stage_flags_enabled();
             assert_eq!(
-                msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, typed, used, &msc.id, fast, stage)
+                msc.mesh_cache_key(dxil, layout, None),
+                mesh_key(dxil, layout, typed, used, &msc.id, fast, false, stage)
             );
             for dual in [false, true] {
-                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id, fast, stage);
-                assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual), key);
+                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id, fast, false, stage);
+                assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, None, dual), key);
             }
         }
     }
@@ -1550,13 +1669,13 @@ mod tests {
             layout.as_bytes(),
             id.as_bytes(),
         ]);
-        let off = mesh_key(dxil, layout, false, None, id, false, false);
-        let on = mesh_key(dxil, layout, true, None, id, false, false);
+        let off = mesh_key(dxil, layout, false, None, id, false, false, false);
+        let on = mesh_key(dxil, layout, true, None, id, false, false, false);
         assert_ne!(off, on);
         assert_ne!(off, v1);
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
-        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id, false, false));
+        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id, false, false, false));
     }
 
     /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
@@ -1583,12 +1702,12 @@ mod tests {
         for (msc, on) in [(&apple, wanted), (&without, false)] {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
-                msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id, fast, stage)
+                msc.mesh_cache_key(dxil, layout, None),
+                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id, fast, false, stage)
             );
             for dual in [false, true] {
                 assert_eq!(
-                    msc.library_cache_key(dxil, Some("main"), layout, dual),
+                    msc.library_cache_key(dxil, Some("main"), layout, None, dual),
                     library_key(
                         dxil,
                         Some("main"),
@@ -1598,6 +1717,7 @@ mod tests {
                         msc.applied_target(),
                         &msc.id,
                         fast,
+                        false,
                         stage
                     )
                 );
@@ -1619,10 +1739,10 @@ mod tests {
             parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
             crate::disk::key(&parts)
         };
-        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false);
-        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, true, false);
-        let off_mesh = mesh_key(dxil, layout, false, None, id, false, false);
-        let on_mesh = mesh_key(dxil, layout, false, None, id, true, false);
+        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false, false);
+        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, true, false, false);
+        let off_mesh = mesh_key(dxil, layout, false, None, id, false, false, false);
+        let on_mesh = mesh_key(dxil, layout, false, None, id, true, false, false);
         assert_eq!(off_lib, legacy_lib);
         assert_eq!(off_mesh, legacy_mesh);
         assert_ne!(off_lib, on_lib);
@@ -1632,12 +1752,12 @@ mod tests {
     #[test]
     fn vertex_geom_emu_key_is_isolated_from_library_and_mesh_keys() {
         let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
-        let vge = vertex_geom_emu_key(dxil, layout, false, None, id, false, false);
-        let lib = library_key(dxil, None, layout, false, false, None, id, false, false);
-        let mesh = mesh_key(dxil, layout, false, None, id, false, false);
+        let vge = vertex_geom_emu_key(dxil, layout, false, None, id, false, false, false);
+        let lib = library_key(dxil, None, layout, false, false, None, id, false, false, false);
+        let mesh = mesh_key(dxil, layout, false, None, id, false, false, false);
         assert_ne!(vge, lib);
         assert_ne!(vge, mesh);
-        assert_ne!(vge, vertex_geom_emu_key(dxil, layout, true, None, id, false, false));
+        assert_ne!(vge, vertex_geom_emu_key(dxil, layout, true, None, id, false, false, false));
         // Cache roundtrip decode check.
         let json = r#"{"EntryPoint":"main"}"#;
         let payload = b"MTLB_DUMMY";
@@ -1690,10 +1810,10 @@ mod tests {
         assert!(dxil_has_fp64(&truncated));
 
         let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
-        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false);
-        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, true);
-        let off_mesh = mesh_key(dxil, layout, false, None, id, false, false);
-        let on_mesh = mesh_key(dxil, layout, false, None, id, false, true);
+        let off_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false, false);
+        let on_lib = library_key(dxil, Some("main"), layout, false, false, None, id, false, false, true);
+        let off_mesh = mesh_key(dxil, layout, false, None, id, false, false, false);
+        let on_mesh = mesh_key(dxil, layout, false, None, id, false, false, true);
         assert_ne!(off_lib, on_lib);
         assert_ne!(off_mesh, on_mesh);
         // Off keeps the legacy key bit-for-bit.
@@ -1703,6 +1823,93 @@ mod tests {
             crate::disk::key(&parts)
         };
         assert_eq!(off_lib, legacy);
+    }
+
+    #[test]
+    fn nobounds_compute_allowlist_preserves_builtin_bounds_and_isolates_cache_keys() {
+        // Built-in list holds 88 distinct console container hashes.
+        let unique: std::collections::HashSet<u64> = BUILT_IN_BOUNDS_SHADERS.into_iter().collect();
+        assert_eq!(unique.len(), 88);
+        for on in ["default", "1", "on", "ON", " Default "] {
+            let parsed = BoundsList::parse(Some(on));
+            assert!(parsed.contains(0x13fe788a3c12362f), "{on}");
+            assert!(parsed.contains(0x655606bde02cfb00), "{on}");
+            assert!(!parsed.contains(0xdeadbeef01234567), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("none")] {
+            assert_eq!(BoundsList::parse(off), BoundsList::None, "{off:?}");
+        }
+        assert_eq!(BoundsList::parse(Some("all")), BoundsList::All);
+        let custom = BoundsList::parse(Some("13fe788a3c12362f, 0xDEADBEEF01234567"));
+        assert!(custom.contains(0x13fe788a3c12362f));
+        assert!(custom.contains(0xdeadbeef01234567));
+        assert!(!custom.contains(0x655606bde02cfb00));
+
+        let cs_hdr = (5u32 << 16).to_le_bytes();
+        let ps_hdr = 0u32.to_le_bytes();
+        let cs = dxbc_with(&[(b"DXIL", &cs_hdr)]);
+        let ps = dxbc_with(&[(b"DXIL", &ps_hdr)]);
+        let default_list = BoundsList::parse(Some("default"));
+
+        // (a) A CS hash in BUILT_IN keeps bounds checks (not stripped, forced ON) under ComputeOnly + default.
+        let (strip_listed, force_listed) = bounds_decision(
+            FastIrMode::ComputeOnly,
+            &default_list,
+            &cs,
+            Some(0x13fe788a3c12362f),
+        );
+        assert!(!strip_listed);
+        assert!(force_listed);
+
+        // (b) An unlisted CS strips bounds checks under ComputeOnly + default.
+        let (strip_unlisted, force_unlisted) = bounds_decision(
+            FastIrMode::ComputeOnly,
+            &default_list,
+            &cs,
+            Some(0xdeadbeef01234567),
+        );
+        assert!(strip_unlisted);
+        assert!(!force_unlisted);
+
+        // Graphics shaders are never stripped by ComputeOnly, while listed PS still forces bounds ON.
+        let (strip_ps_unlisted, force_ps_unlisted) = bounds_decision(
+            FastIrMode::ComputeOnly,
+            &default_list,
+            &ps,
+            Some(0xdeadbeef01234567),
+        );
+        assert!(!strip_ps_unlisted && !force_ps_unlisted);
+        let (strip_ps_listed, force_ps_listed) = bounds_decision(
+            FastIrMode::ComputeOnly,
+            &default_list,
+            &ps,
+            Some(0x0aabf9978d6c1976),
+        );
+        assert!(!strip_ps_listed && force_ps_listed);
+
+        // (c) Cache keys for bounds-forced, nobounds-compute, and default never collide,
+        // and format_layout_for_cache strips shader_hash so default keys stay warm.
+        let id = "/x/converter 1 t";
+        let layout_a = RootLayout {
+            bounds_checked: false,
+            shader_hash: Some(0x13fe788a3c12362f),
+            ..Default::default()
+        };
+        let layout_b = RootLayout {
+            bounds_checked: false,
+            shader_hash: Some(0xdeadbeef01234567),
+            ..Default::default()
+        };
+        let text_a = format_layout_for_cache(Some(&layout_a));
+        let text_b = format_layout_for_cache(Some(&layout_b));
+        assert_eq!(text_a, text_b);
+
+        let key_listed = library_key(&cs, None, &text_a, false, false, None, id, strip_listed, force_listed, false);
+        let key_unlisted = library_key(&cs, None, &text_b, false, false, None, id, strip_unlisted, force_unlisted, false);
+        let key_default = library_key(&cs, None, &text_a, false, false, None, id, false, false, false);
+        assert_ne!(key_listed, key_unlisted);
+        assert_ne!(key_listed, key_default);
+        assert_ne!(key_unlisted, key_default);
     }
 
     #[test]

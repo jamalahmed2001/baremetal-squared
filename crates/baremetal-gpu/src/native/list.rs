@@ -958,6 +958,8 @@ pub struct Binding {
     pub split_mesh: bool,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
+    /// Console shader container BLAKE3 prefix (first 8 bytes as big-endian `u64`) for this stage.
+    pub shader_hash: Option<u64>,
     /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
@@ -1005,6 +1007,7 @@ impl Default for Binding {
             ps_heap_access: None,
             split_mesh: false,
             name: Rc::from(""),
+            shader_hash: None,
             rect_strip: false,
             uses_hw_rt: false,
             tlas_root_offset: None,
@@ -1372,6 +1375,7 @@ impl Binding {
             ps_heap_access: None,
             split_mesh: false,
             name: "".into(),
+            shader_hash: None,
             rect_strip: false,
             uses_hw_rt: shader.uses_hw_rt,
             tlas_root_offset: shader.uses_hw_rt.then_some(
@@ -1435,7 +1439,24 @@ impl Binding {
             static_samplers: self.static_samplers.clone(),
             uses_hw_rt: self.uses_hw_rt,
             tlas_root_offset: self.tlas_root_offset,
+            shader_hash: self.shader_hash,
         })
+    }
+
+    /// Parses a stage's 16-hex console container BLAKE3 hash from pipeline labels like
+    /// `"compute 13fe788a3c12362f"`, `"vertex <h16> pixel <h16>"`, or `"mesh <h16>"`.
+    pub(crate) fn parse_stage_hash(name: &str, stage: &str) -> Option<u64> {
+        let mut tokens = name.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == stage
+                && let Some(hex) = tokens.next()
+                && hex.len() == 16
+                && let Ok(h) = u64::from_str_radix(hex, 16)
+            {
+                return Some(h);
+            }
+        }
+        None
     }
 
     /// Whether Apple Metal Shader Converter must emit explicit `IRCompatibilityFlagBoundsCheck`

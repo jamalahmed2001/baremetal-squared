@@ -177,6 +177,7 @@ fn hw_rt_two_instance_tlas_rayquery_hits_on_apple9() {
         static_samplers: vec![],
         uses_hw_rt: true,
         tlas_root_offset: Some(USER_HW_RT_TLAS * 4),
+        shader_hash: None,
     };
     assert!(layout.uses_hw_rt);
     assert_eq!(layout.tlas_root_offset, Some(USER_HW_RT_TLAS * 4));

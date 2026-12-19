@@ -5989,8 +5989,9 @@ fn make_host_pipe(
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
                 let mesh_name = format!("mesh {}", mesh.hash);
+                let ps_hash = pixel.and_then(|p| u64::from_str_radix(&p.hash, 16).ok());
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                let made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name);
+                let made = t.render_pipe_passes_with_ps_hash(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name, ps_hash);
                 if matches!(
                     made,
                     Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -6001,7 +6002,7 @@ fn make_host_pipe(
                     let prev_wait = t.compile_wait;
                     t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
                     let more_fb: Vec<&baremetal_shader::emit::HostShader> = fb.passes[1..].iter().map(|p| &**p).collect();
-                    let retried = t.render_pipe_passes(&fb.passes[0], &more_fb, fb.pixel.as_deref(), g, &mesh_name);
+                    let retried = t.render_pipe_passes_with_ps_hash(&fb.passes[0], &more_fb, fb.pixel.as_deref(), g, &mesh_name, ps_hash);
                     t.compile_wait = prev_wait;
                     retried
                 } else {

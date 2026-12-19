@@ -70,6 +70,9 @@ pub struct RootLayout {
     pub uses_hw_rt: bool,
     /// Byte offset of [`baremetal_shader::emit::USER_HW_RT_TLAS`] in the root argument block.
     pub tlas_root_offset: Option<u32>,
+    /// Console shader container BLAKE3 prefix (first 8 bytes, big-endian `u64` / 16-hex) for
+    /// per-shader MSC bounds-check allowlisting (`BAREMETAL_BOUNDS_SHADERS`).
+    pub shader_hash: Option<u64>,
 }
 
 /// Stage bit in [`HeapAccess::all_stages`] for compute, vertex, or mesh shaders.
