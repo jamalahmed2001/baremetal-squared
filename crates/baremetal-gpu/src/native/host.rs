@@ -5362,6 +5362,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let mut cur = mirrored_ref.cursor();
                     let mut local_any_guest = false;
                     let mut local_revalidated = 0u64;
+                    let mut guest_fenced = false;
                     for range in &part_ranges[p] {
                         let s = range.start;
                         let e = range.end;
@@ -5375,6 +5376,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let head = unsafe { read_volatile_16(ptr) };
                         let is_guest = head_is_direct_guest(&head, ctx.view_tag);
                         if is_guest {
+                            // Acquire once/part before guest tails; skip unchanged direct_pool on workers.
+                            if !guest_fenced {
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                                guest_fenced = true;
+                            }
+                            let prev = cur.get(index);
+                            let tail_ptr = (ctx.heap_start + index as u64 * 32 + 16) as *const u8;
+                            // SAFETY: `index < heap.count`; Acquire fence above ordered the tail.
+                            let tail = unsafe { read_volatile_16(tail_ptr) };
+                            if direct_vsharp::direct_guest_tile_noop(
+                                head,
+                                tail,
+                                prev,
+                                ctx.mem_dep_floor,
+                                ctx.deps.memory,
+                            ) {
+                                continue;
+                            }
                             local_any_guest = true;
                             dst.push((index, head, true, chunk_has_guest, None));
                             continue;
