@@ -919,6 +919,8 @@ fn encode_piece_passes<'p>(
     let mut gap_coalesced: Vec<usize> = Vec::new();
     let merge_blits = merge_blits_enabled();
     let tbdr_elide = tbdr_load_elide_enabled();
+    let store_elide_plan =
+        store_elide::enabled().then(|| store_elide::plan(&passes[range.start..range.end]));
     let mut cleared_colors = ClearedColorTracker::default();
     let mut side_wait: Option<u64> = None;
     let mut side_moved = false;
@@ -1121,7 +1123,7 @@ fn encode_piece_passes<'p>(
                         let next = passes.get(pass_end);
                         let drop_color_store = opt_cb_stores_enabled()
                             && adjacent_clear_kills_color_store(rp, next);
-                        let (kill_color_mask, kill_depth, kill_stencil) =
+                        let (mut kill_color_mask, mut kill_depth, mut kill_stencil) =
                             if adjacent_clear_dontcare_enabled() {
                                 // Ambient reads attachments; skip DontCare across prepared ambient.
                                 let ambient_blocked =
@@ -1135,6 +1137,22 @@ fn encode_piece_passes<'p>(
                             } else {
                                 (0, false, false)
                             };
+                        if let Some(elide_plan) = &store_elide_plan {
+                            let elide = if consumed == 1 && gap_coalesced.is_empty() {
+                                elide_plan[n - range.start]
+                            } else {
+                                store_elide::plan_pass_skipping(
+                                    rp,
+                                    passes,
+                                    pass_end,
+                                    range.end,
+                                    &gap_coalesced,
+                                )
+                            };
+                            kill_color_mask |= elide.color_mask();
+                            kill_depth |= elide.depth;
+                            kill_stencil |= elide.stencil;
+                        }
                         let pre = take_pre_encoded_gates(&mut hoisted, n, &merged_idxs);
                         let elide_clears = if tbdr_elide {
                             tbdr_plan_elide_clears(&cleared_colors, rp, &fc)
@@ -3018,10 +3036,7 @@ fn opt_cb_stores_enabled() -> bool {
 
 pub(super) fn adjacent_clear_dontcare_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1")
-            || baremetal_core::switches::METAL_STORE_ELIDE.on()
-    })
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1"))
 }
 
 pub(super) fn adjacent_clear_color_kill_mask(
@@ -3077,7 +3092,7 @@ pub(super) fn apply_adjacent_clear_dontcare_stores(
     kill_depth: bool,
     kill_stencil: bool,
 ) {
-    if !adjacent_clear_dontcare_enabled() {
+    if !adjacent_clear_dontcare_enabled() && !store_elide::enabled() {
         return;
     }
     for i in 0..rp.color.len().min(8) {
