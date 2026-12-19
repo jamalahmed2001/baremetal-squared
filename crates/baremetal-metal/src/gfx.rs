@@ -7944,6 +7944,32 @@ static void gate_one(device const uint *count, device const uint *record, device
         bool fits = vertices + first <= 0xfffffffful && out[2] % 3 == 0;
         out[0] = fits ? uint(vertices) : 0u;
         out[2] = fits ? uint(first) : 0u;
+    } else if (at.w == 7u || at.w == 8u) {
+        // Indirect conservative dilate (7 = Triangles, 8 = non-indexed TriangleStrip):
+        // out[0..5] holds gated DrawArguments; out[5..8] (+20 bytes) holds
+        // MTLDispatchThreadgroupsIndirectArguments [object_tg_x, instance_count, 1].
+        if (at.y == 4u) {
+            out[4] = 0u;
+        }
+        uint stride = trace.z;
+        uint vcount = out[0];
+        uint inst = out[1];
+        uint tg_x = 0u;
+        if (run && stride > 0u && inst > 0u && vcount >= 3u) {
+            uint work = (at.w == 7u) ? ((vcount / 3u) * 3u) : (vcount - 2u);
+            if (work > 0u) {
+                tg_x = (work + stride - 1u) / stride;
+            }
+        }
+        if (tg_x > 0u) {
+            out[5] = tg_x;
+            out[6] = inst;
+            out[7] = 1u;
+        } else {
+            out[5] = 0u;
+            out[6] = 0u;
+            out[7] = 0u;
+        }
     }
 }
 kernel void gate(device const uint *count [[buffer(20)]],
@@ -7955,9 +7981,9 @@ kernel void gate(device const uint *count [[buffer(20)]],
     gate_one(count, record, out, at, trace, stats);
 }
 // A pass's or barrier-free compute span's records at once, a thread each (`Metal::encode_gates_into`):
-// the count word and the record by their GPU addresses, `at` and the trace's pipeline, 40 bytes;
+// the count word and the record by their GPU addresses, `at`, pipeline, and aux word, 40 bytes;
 // ten words out a record starting at `trace.w`; `trace.z` bounds the grid.
-struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, pad; };
+struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, aux; };
 kernel void gates(constant GateEntry *table [[buffer(20)]],
                   device uint *out [[buffer(22)]],
                   constant uint4 &trace [[buffer(24)]],
@@ -7966,18 +7992,20 @@ kernel void gates(constant GateEntry *table [[buffer(20)]],
     if (at.x >= trace.z) { return; }
     GateEntry e = table[at.x];
     gate_one(e.count, e.record, out + (trace.w + at.x) * 10u, uint4(e.index, e.words, e.counted, e.kind),
-             uint4(trace.x, e.pipe, 0u, 0u), stats);
+             uint4(trace.x, e.pipe, e.aux, 0u), stats);
 }
 "#;
 
 /// One indirect record of a render pass ([`Metal::encode_gates`]): its count word and index (if
-/// counted), the record, its words, its kind and the trace's name for its pipeline.
+/// counted), the record, its words, its kind, the trace's name for its pipeline, and an optional
+/// auxiliary parameter (`object_stride` for indirect conservative dilate kinds 7/8, else 0).
 pub(crate) struct GateRecord<'a> {
     pub(crate) count: Option<(&'a Buffer, *const u8, u32)>,
     pub(crate) record: (&'a Buffer, *const u8),
     pub(crate) words: u32,
     pub(crate) kind: u32,
     pub(crate) pipe: u32,
+    pub(crate) aux: u32,
 }
 
 /// Bytes between two records' words in what [`Metal::encode_gates`] writes: the five words a
@@ -8672,6 +8700,9 @@ impl Metal {
                 let at = g.contents().as_ptr() as usize + base_off;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
+                    if r.kind == 7 || r.kind == 8 {
+                        continue;
+                    }
                     let name = format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" });
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
@@ -9411,6 +9442,39 @@ fn conservative_repeat(
     sent.viewport = Some(base);
 }
 
+/// Verifies that every vertex-buffer slot required by a stage-in `ConservativeDilate` pipeline
+/// is bound in `vertex_buffers` with an in-bounds pointer. Fails closed if any slot is missing.
+fn stage_in_buffers_bound(required_slot_mask: u32, vertex_buffers: &[(usize, &Buffer, *const u8)]) -> bool {
+    if required_slot_mask == 0 {
+        return true;
+    }
+    let mut present = 0u32;
+    for &(slot, b, title) in vertex_buffers {
+        if slot < crate::msc::MAX_STAGE_IN_ELEMENTS && (title as usize) >= (b.base as usize) {
+            present |= 1u32 << slot;
+        }
+    }
+    (present & required_slot_mask) == required_slot_mask
+}
+
+enum DilateExecution<'a> {
+    Direct(crate::conservative_dilate::DilateDispatch),
+    Indirect {
+        plan: crate::conservative_dilate::IndirectDilatePlan,
+        args_buf: &'a ProtocolObject<dyn MTLBuffer>,
+        args_off: usize,
+    },
+}
+
+impl DilateExecution<'_> {
+    fn is_strip(&self) -> bool {
+        match self {
+            Self::Direct(p) => p.is_strip,
+            Self::Indirect { plan, .. } => plan.is_strip,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_render_draws_slice(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -9520,54 +9584,98 @@ pub(crate) fn encode_render_draws_slice(
         }
         let dilate_plan = if let Some(dilate) = d.pipeline.conservative_dilate.as_ref()
             && conservative_dilate_enabled()
-            && d.indirect.is_none()
             && conservative_viewport_ok(viewport.width, viewport.height, conservative_max_dim())
+            && stage_in_buffers_bound(dilate.vertex_streams.required_slot_mask, &d.vertex_buffers)
         {
-            match d.call {
-                DrawCall::Arrays {
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    first_instance,
-                } => crate::conservative_dilate::plan_dispatch(
-                    dilate.vertex_output_size,
-                    dilate.max_prims_per_mesh_tg,
-                    d.topology,
-                    false,
-                    false,
-                    0,
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    0,
-                    first_instance,
-                )
-                .map(|plan| (dilate, plan, None)),
-                DrawCall::Indexed {
-                    index_count,
-                    instance_count,
-                    first_index,
-                    base_vertex,
-                    first_instance,
-                    wide,
-                } => d.index_buffer.and_then(|(b, title)| {
-                    let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
-                    crate::conservative_dilate::plan_dispatch(
+            if d.indirect.is_some() {
+                if let (Some((args_buf, base_off)), Some(at)) = (gated, gates[k]) {
+                    let args_off = base_off + at;
+                    match d.call {
+                        DrawCall::Arrays { .. } => crate::conservative_dilate::plan_indirect_dispatch(
+                            dilate.vertex_output_size,
+                            dilate.max_prims_per_mesh_tg,
+                            d.topology,
+                            false,
+                            false,
+                            0,
+                        )
+                        .map(|plan| {
+                            (
+                                dilate,
+                                DilateExecution::Indirect { plan, args_buf, args_off },
+                                None,
+                            )
+                        }),
+                        DrawCall::Indexed { wide, .. } => d.index_buffer.and_then(|(b, title)| {
+                            let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
+                            crate::conservative_dilate::plan_indirect_dispatch(
+                                dilate.vertex_output_size,
+                                dilate.max_prims_per_mesh_tg,
+                                d.topology,
+                                true,
+                                wide,
+                                ib_addr,
+                            )
+                            .map(|plan| {
+                                (
+                                    dilate,
+                                    DilateExecution::Indirect { plan, args_buf, args_off },
+                                    Some(b),
+                                )
+                            })
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                match d.call {
+                    DrawCall::Arrays {
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        first_instance,
+                    } => crate::conservative_dilate::plan_dispatch(
                         dilate.vertex_output_size,
                         dilate.max_prims_per_mesh_tg,
                         d.topology,
-                        true,
-                        wide,
-                        ib_addr,
+                        false,
+                        false,
+                        0,
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        0,
+                        first_instance,
+                    )
+                    .map(|plan| (dilate, DilateExecution::Direct(plan), None)),
+                    DrawCall::Indexed {
                         index_count,
                         instance_count,
                         first_index,
                         base_vertex,
                         first_instance,
-                    )
-                    .map(|plan| (dilate, plan, Some(b)))
-                }),
-                _ => None,
+                        wide,
+                    } => d.index_buffer.and_then(|(b, title)| {
+                        let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
+                        crate::conservative_dilate::plan_dispatch(
+                            dilate.vertex_output_size,
+                            dilate.max_prims_per_mesh_tg,
+                            d.topology,
+                            true,
+                            wide,
+                            ib_addr,
+                            index_count,
+                            instance_count,
+                            first_index,
+                            base_vertex,
+                            first_instance,
+                        )
+                        .map(|plan| (dilate, DilateExecution::Direct(plan), Some(b)))
+                    }),
+                    _ => None,
+                }
             }
         } else {
             None
@@ -9587,14 +9695,14 @@ pub(crate) fn encode_render_draws_slice(
                 DILATE_FALLBACKS.fetch_add(1, Relaxed);
                 if d.pipeline.conservative_dilate.is_none() {
                     DILATE_FB_NO_PSO.fetch_add(1, Relaxed);
-                } else if d.indirect.is_some() {
-                    DILATE_FB_INDIRECT.fetch_add(1, Relaxed);
                 } else if !conservative_viewport_ok(
                     viewport.width,
                     viewport.height,
                     conservative_max_dim(),
                 ) {
                     DILATE_FB_VIEWPORT.fetch_add(1, Relaxed);
+                } else if d.indirect.is_some() {
+                    DILATE_FB_INDIRECT.fetch_add(1, Relaxed);
                 } else {
                     DILATE_FB_PLAN.fetch_add(1, Relaxed);
                 }
@@ -9690,7 +9798,7 @@ pub(crate) fn encode_render_draws_slice(
             }
         }
         use_render_resources_batched(e, &mut use_scratch, res_usage, res_stages);
-        if let Some((dilate, plan, ib_buf)) = dilate_plan {
+        if let Some((dilate, exec, ib_buf)) = dilate_plan {
             if let Some(b) = ib_buf
                 && names(b)
             {
@@ -9699,38 +9807,97 @@ pub(crate) fn encode_render_draws_slice(
                     e.useResource_usage_stages(res, MTLResourceUsage::Read, MTLRenderStages::Object);
                 }
             }
+            let table_len = dilate.vertex_streams.table_len;
+            if table_len > 0 {
+                let mut vb_table = [crate::conservative_dilate::IrRuntimeVertexBuffer::default();
+                    crate::msc::MAX_STAGE_IN_ELEMENTS];
+                use_scratch.clear();
+                for &(slot, b, title) in &d.vertex_buffers {
+                    if slot < table_len && (title as usize) >= (b.base as usize) {
+                        let off = title as usize - b.base as usize;
+                        vb_table[slot] = crate::conservative_dilate::IrRuntimeVertexBuffer {
+                            addr: b.buf.gpuAddress() + off as u64,
+                            length: b.buf.length().saturating_sub(off).min(u32::MAX as usize) as u32,
+                            stride: dilate.vertex_streams.strides[slot],
+                        };
+                        if names(b) {
+                            let res = ProtocolObject::from_ref(&*b.buf);
+                            if sent
+                                .held
+                                .use_changed(res, MTLResourceUsage::Read.0, MTLRenderStages::Object.0)
+                            {
+                                use_scratch.push(NonNull::from(res));
+                            }
+                        }
+                    }
+                }
+                use_render_resources_batched(
+                    e,
+                    &mut use_scratch,
+                    MTLResourceUsage::Read,
+                    MTLRenderStages::Object,
+                );
+                // SAFETY: `table_len <= MAX_STAGE_IN_ELEMENTS`; `setObjectBytes` copies before returning.
+                unsafe {
+                    e.setObjectBytes_length_atIndex(
+                        NonNull::from(&vb_table[0]).cast(),
+                        table_len
+                            * std::mem::size_of::<crate::conservative_dilate::IrRuntimeVertexBuffer>(),
+                        VERTEX_BUFFERS,
+                    );
+                }
+            }
             let mesh_u = crate::conservative_dilate::DilateUniforms::new(
                 viewport.width,
                 viewport.height,
-                plan.is_strip,
+                exec.is_strip(),
                 r.depth_clip,
                 cull,
                 r.front_ccw,
                 dilate.max_prims_per_mesh_tg,
             );
-            // SAFETY: setObjectBytes/setMeshBytes copy the POD structs before returning.
+            // SAFETY: setObjectBytes/setMeshBytes copy the POD structs before returning; indirect
+            // buffers point to live gated 40-byte records written by the pre-pass `gates` kernel.
             unsafe {
-                e.setObjectBytes_length_atIndex(
-                    NonNull::from(&plan.draw_params).cast(),
-                    std::mem::size_of_val(&plan.draw_params),
-                    DRAW_ARGUMENTS,
-                );
-                e.setObjectBytes_length_atIndex(
-                    NonNull::from(&plan.draw_info).cast(),
-                    std::mem::size_of_val(&plan.draw_info),
-                    UNIFORMS,
-                );
                 e.setMeshBytes_length_atIndex(
                     NonNull::from(&mesh_u).cast(),
                     std::mem::size_of_val(&mesh_u),
                     0,
                 );
+                match exec {
+                    DilateExecution::Direct(plan) => {
+                        e.setObjectBytes_length_atIndex(
+                            NonNull::from(&plan.draw_params).cast(),
+                            std::mem::size_of_val(&plan.draw_params),
+                            DRAW_ARGUMENTS,
+                        );
+                        e.setObjectBytes_length_atIndex(
+                            NonNull::from(&plan.draw_info).cast(),
+                            std::mem::size_of_val(&plan.draw_info),
+                            UNIFORMS,
+                        );
+                        e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            plan.object_threadgroups,
+                            plan.object_threads,
+                            plan.mesh_threads,
+                        );
+                    }
+                    DilateExecution::Indirect { plan, args_buf, args_off } => {
+                        e.setObjectBuffer_offset_atIndex(Some(args_buf), args_off, DRAW_ARGUMENTS);
+                        e.setObjectBytes_length_atIndex(
+                            NonNull::from(&plan.draw_info).cast(),
+                            std::mem::size_of_val(&plan.draw_info),
+                            UNIFORMS,
+                        );
+                        e.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            args_buf,
+                            args_off + crate::conservative_dilate::DILATE_INDIRECT_TG_OFFSET,
+                            plan.object_threads,
+                            plan.mesh_threads,
+                        );
+                    }
+                }
             }
-            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                plan.object_threadgroups,
-                plan.object_threads,
-                plan.mesh_threads,
-            );
             frame_time::count(Metric::Draws, 1);
             continue;
         }
@@ -13977,9 +14144,9 @@ mod unaligned_typed_view_tests {
         let p1 = b1.base as *const u8;
         let p2 = b2.base as *const u8;
         let gate_records = [
-            GateRecord { count: Some((&b1, p1, 0)), record: (&b1, p1), words: 3, kind: 2, pipe: 1 },
-            GateRecord { count: Some((&b1, p1, 1)), record: (&b2, p2), words: 3, kind: 2, pipe: 2 },
-            GateRecord { count: None, record: (&b1, p1), words: 3, kind: 2, pipe: 3 },
+            GateRecord { count: Some((&b1, p1, 0)), record: (&b1, p1), words: 3, kind: 2, pipe: 1, aux: 0 },
+            GateRecord { count: Some((&b1, p1, 1)), record: (&b2, p2), words: 3, kind: 2, pipe: 2, aux: 0 },
+            GateRecord { count: None, record: (&b1, p1), words: 3, kind: 2, pipe: 3, aux: 0 },
         ];
         let (out, base_off) = m.gate_buffer(gate_records.len()).unwrap();
         m.encode_gates_into(&e, &gate_records, false, (&out, base_off, 0), None, true).unwrap();
@@ -14155,7 +14322,7 @@ mod unaligned_typed_view_tests {
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let p = buf.base as *const u8;
         let many: Vec<_> = (0..120)
-            .map(|i| GateRecord { count: Some((&buf, p, i)), record: (&buf, p), words: 3, kind: 2, pipe: i })
+            .map(|i| GateRecord { count: Some((&buf, p, i)), record: (&buf, p), words: 3, kind: 2, pipe: i, aux: 0 })
             .collect();
         let q = m.create_queue().unwrap();
         let cb = q.0.commandBuffer().unwrap();
@@ -14234,6 +14401,7 @@ mod unaligned_typed_view_tests {
             words: 3,
             kind,
             pipe: i as u32,
+            aux: 0,
         };
         let records = [
             rec(0, 6),
@@ -14276,5 +14444,95 @@ mod unaligned_typed_view_tests {
         assert_eq!(read_out(3), [0, 0, 0], "over-limit indirect DispatchMesh still gated to zero");
         assert_eq!(read_out(4), [12, 0, 0], "compute Dispatch (n, 0, 0) must remain unchanged");
         assert_eq!(read_out(5), [12, 0, 2], "indirect DispatchMesh with nonzero z must not promote");
+    }
+
+    #[test]
+    fn indirect_conservative_dilate_gates_compute_object_threadgroups() {
+        let m = Metal::new().unwrap();
+        let (buf, ptr) = m.host_buffer(512).unwrap();
+        // Each input record is padded to 8 u32s (32 bytes) in `buf`.
+        let cases: &[[u32; 5]] = &[
+            [300, 2, 6, 0, 1],        // 0: kind 7 (Triangles, Arrays, stride=255) -> tg=[2, 2, 1]
+            [9, 3, 1, (-2i32) as u32, 4], // 1: kind 7 (Triangles, Indexed, stride=6) -> usable=9, ceil(9/6)=2 -> tg=[2, 3, 1]
+            [2, 1, 0, 0, 0],          // 2: kind 7 (< 3 verts) -> tg=[0, 0, 0]
+            [9, 0, 0, 0, 0],          // 3: kind 7 (0 instances) -> tg=[0, 0, 0]
+            [10, 2, 0, 0, 0],         // 4: kind 8 (TriangleStrip, stride=3) -> work=8, ceil(8/3)=3 -> tg=[3, 2, 1]
+            [100_000_000, 1, 0, 0, 0], // 5: kind 7 (over 2^26 vertex limit) -> gated to zero, tg=[0, 0, 0]
+        ];
+        // SAFETY: `buf` is 512 bytes; 6 * 32 = 192 bytes fit cleanly.
+        unsafe {
+            let dst = ptr.cast::<u32>();
+            for (i, c) in cases.iter().enumerate() {
+                dst.add(i * 8).copy_from_nonoverlapping(c.as_ptr(), 5);
+            }
+        }
+        let rec = |i: usize, words: u32, kind: u32, aux: u32| GateRecord {
+            count: None,
+            // SAFETY: `i * 32 < 512`.
+            record: (&buf, unsafe { ptr.add(i * 32) }),
+            words,
+            kind,
+            pipe: i as u32,
+            aux,
+        };
+        let records = [
+            rec(0, 4, 7, 255),
+            rec(1, 5, 7, 6),
+            rec(2, 4, 7, 255),
+            rec(3, 5, 7, 6),
+            rec(4, 4, 8, 3),
+            rec(5, 4, 7, 255),
+        ];
+        let (readback, rb_ptr) = m.host_buffer(records.len() * GATE_STRIDE).unwrap();
+        let q = m.create_queue().unwrap();
+        let cb = q.0.commandBuffer().unwrap();
+        let e = cb.computeCommandEncoder().unwrap();
+        let (out, off) = m.encode_gates(&e, &records, false).unwrap();
+        e.endEncoding();
+        let b = cb.blitCommandEncoder().unwrap();
+        // SAFETY: `off + records.len() * GATE_STRIDE` fits inside `out` and `readback`.
+        unsafe {
+            b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &out,
+                off,
+                &readback.buf,
+                0,
+                records.len() * GATE_STRIDE,
+            );
+        }
+        b.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let read_all = |i: usize| -> ([u32; 5], [u32; 3]) {
+            // SAFETY: `readback` holds `records.len() * GATE_STRIDE` (10 u32s per slot) after completion.
+            unsafe {
+                let p = rb_ptr.add(i * GATE_STRIDE).cast::<u32>();
+                (
+                    [*p, *p.add(1), *p.add(2), *p.add(3), *p.add(4)],
+                    [*p.add(5), *p.add(6), *p.add(7)],
+                )
+            }
+        };
+        assert_eq!(read_all(0), ([300, 2, 6, 0, 0], [2, 2, 1]));
+        assert_eq!(read_all(1), ([9, 3, 1, (-2i32) as u32, 4], [2, 3, 1]));
+        assert_eq!(read_all(2), ([2, 1, 0, 0, 0], [0, 0, 0]));
+        assert_eq!(read_all(3), ([9, 0, 0, 0, 0], [0, 0, 0]));
+        assert_eq!(read_all(4), ([10, 2, 0, 0, 0], [3, 2, 1]));
+        assert_eq!(read_all(5), ([0, 0, 0, 0, 0], [0, 0, 0]));
+    }
+
+    #[test]
+    fn stage_in_buffers_bound_enforces_required_slots() {
+        let m = Metal::new().unwrap();
+        let (b0, p0) = m.host_buffer(64).unwrap();
+        let (b2, p2) = m.host_buffer(64).unwrap();
+        assert!(stage_in_buffers_bound(0, &[]));
+        assert!(!stage_in_buffers_bound(1 << 0, &[]));
+        assert!(stage_in_buffers_bound(1 << 0, &[(0, &b0, p0)]));
+        assert!(!stage_in_buffers_bound((1 << 0) | (1 << 2), &[(0, &b0, p0)]));
+        assert!(stage_in_buffers_bound((1 << 0) | (1 << 2), &[(0, &b0, p0), (2, &b2, p2)]));
+        // Pointer below buffer base must fail closed.
+        let bad_ptr = (p0 as usize).saturating_sub(4) as *const u8;
+        assert!(!stage_in_buffers_bound(1 << 0, &[(0, &b0, bad_ptr)]));
     }
 }

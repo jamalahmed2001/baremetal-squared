@@ -1,11 +1,14 @@
 //! Single-pass (1×) conservative triangle dilation (`BAREMETAL_CONSERVATIVE_RASTER=dilate`).
 //!
 //! Replaces the 5× viewport-shift `conservative_repeat` replay for conservative vertex pipelines
-//! that have no `[[stage_in]]` vertex attributes (e.g., pure vertex-pull light-cluster passes):
+//! (both vertex-pull and `[[stage_in]]` attribute layouts, and both direct and indirect draws):
 //!
 //! 1. **Object stage**: the title's unmodified DXIL vertex shader compiled by Metal Shader
 //!    Converter with `IRCompilerEnableGeometryAndTessellationEmulation(true)`
 //!    (`<entry>.dxil_irconverter_object_shader`, `tessellationEnabled = false`).
+//!    For pipelines with `[[stage_in]]` attributes, MSC synthesizes a separate linked stage-in
+//!    function (`IRMetalLibSynthesizeStageInFunction`) bound via `objectLinkedFunctions`, reading
+//!    `IRRuntimeVertexBuffer` descriptors from object buffer slot 6 (`kIRVertexBufferBindPoint`).
 //!    It handles indexed/non-indexed draws, `SV_VertexID`/`SV_InstanceID`, root arguments, and
 //!    descriptor heaps identically to the vertex pipeline, writing vertex outputs into the
 //!    16,256-byte object-to-mesh payload.
@@ -18,15 +21,20 @@
 //! 3. **Fragment stage**: the title's unmodified MSC-converted fragment shader, now running **1×**
 //!    per covered pixel instead of **5×**.
 //!
-//! Any unsupported pipeline or draw shape (stage-in attributes, unsupported outputs, indirect
-//! draws, non-triangle topology, indexed triangle strips, viewport > `max_dim`, or MSC/Metal
+//! Indirect draws (`ExecuteIndirect`) reuse the pre-pass `gates` compute kernel to write
+//! `[obj_tg_x, instance_count, 1]` at `+20` bytes inside each 40-byte gated slot alongside the
+//! gated `DrawArguments` at `+0`, dispatching via `drawMeshThreadgroupsWithIndirectBuffer`.
+//!
+//! Any unsupported pipeline or draw shape (unsupported formats/outputs, non-triangle topology,
+//! indexed triangle strips, viewport > `max_dim`, missing required vertex buffer, or MSC/Metal
 //! refusal) fails closed cleanly back to 4-corner `conservative_repeat`.
 
-use crate::resources::{Cull, Format, RenderPipelineDesc, Topology};
+use crate::msc::{MAX_STAGE_IN_ELEMENTS, StageInElement};
+use crate::resources::{Cull, Format, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
 use baremetal_core::fast_hash::HashMap as FastMap;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -108,12 +116,39 @@ impl DilateUniforms {
     }
 }
 
+/// Byte offset inside each 40-byte `GATE_STRIDE` slot where `gates` writes the 12-byte
+/// `MTLDispatchThreadgroupsIndirectArguments` (`[obj_tg_x, instance_count, 1]`) for indirect
+/// conservative dilate draws (`kind = 7` Triangles, `kind = 8` TriangleStrip).
+pub(crate) const DILATE_INDIRECT_TG_OFFSET: usize = 20;
+
+/// Exact C-ABI match to `IRRuntimeVertexBuffer` in Apple's `metal_irconverter_runtime.h` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IrRuntimeVertexBuffer {
+    pub addr: u64,
+    pub length: u32,
+    pub stride: u32,
+}
+
+/// Vertex stream metadata for stage-in `ConservativeDilate` pipelines (`table_len == 0` when
+/// the vertex shader has no `[[stage_in]]` inputs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DilateVertexStreams {
+    /// Number of `IRRuntimeVertexBuffer` entries to bind at object buffer slot 6 (`max_slot + 1`).
+    pub(crate) table_len: usize,
+    /// Bitmask of vertex buffer slots referenced by the pipeline's input attributes.
+    pub(crate) required_slot_mask: u32,
+    /// Byte stride per slot (`0` for `constant` streams so every vertex/instance reads offset 0).
+    pub(crate) strides: [u32; MAX_STAGE_IN_ELEMENTS],
+}
+
 /// Compiled companion Object+Mesh pipeline state for 1-pass conservative triangle dilation.
 #[derive(Clone)]
 pub(crate) struct ConservativeDilate {
     pub(crate) pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pub(crate) vertex_output_size: u32,
     pub(crate) max_prims_per_mesh_tg: u32,
+    pub(crate) vertex_streams: DilateVertexStreams,
 }
 
 /// Dispatch geometry computed for one direct draw call using [`ConservativeDilate`].
@@ -125,6 +160,128 @@ pub(crate) struct DilateDispatch {
     pub object_threads: MTLSize,
     pub mesh_threads: MTLSize,
     pub is_strip: bool,
+}
+
+/// Dispatch geometry for an indirect draw call using [`ConservativeDilate`] (everything known at
+/// encode time; `object_threadgroups` is computed on the GPU by `gates` at `+20` bytes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct IndirectDilatePlan {
+    pub draw_info: IrRuntimeDrawInfo,
+    pub object_threads: MTLSize,
+    pub mesh_threads: MTLSize,
+    pub object_stride: u32,
+    pub is_strip: bool,
+}
+
+/// Computes the count-independent object-threadgroup stride and topology parameters shared by
+/// direct (`plan_dispatch`) and indirect (`plan_indirect_dispatch`) conservative dilate draws.
+fn plan_topology_stride(
+    vertex_output_size: u32,
+    max_prims_per_mesh_tg: u32,
+    topology: Topology,
+    indexed: bool,
+) -> Option<(u8, bool, u32, u32, u32)> {
+    if vertex_output_size == 0 || max_prims_per_mesh_tg == 0 {
+        return None;
+    }
+    let (prim_topo, is_strip) = match (topology, indexed) {
+        (Topology::Triangles, _) => (IR_PRIM_TRIANGLE, false),
+        // Indexed triangle strips may use primitive restart cut indices; fail closed on those.
+        (Topology::TriangleStrip, false) => (IR_PRIM_TRIANGLE_STRIP, true),
+        _ => return None,
+    };
+    let max_verts_in_payload = (PAYLOAD_VERTEX_BYTES as u32) / vertex_output_size;
+    let (obj_stride, obj_tg_size, patches_per_obj_tg) = if !is_strip {
+        let max_prims_payload = max_verts_in_payload / 3;
+        let max_prims_tg = MAX_OBJECT_THREADS_PER_TG / 3;
+        let max_prims = max_prims_payload.min(max_prims_tg);
+        if max_prims == 0 {
+            return None;
+        }
+        let stride = max_prims * 3;
+        (stride, stride, max_prims)
+    } else {
+        // Triangle strip overlaps 2 vertices per object threadgroup.
+        let max_prims_payload = max_verts_in_payload.saturating_sub(2);
+        let max_prims_tg = MAX_OBJECT_THREADS_PER_TG.saturating_sub(2);
+        let max_prims = max_prims_payload.min(max_prims_tg);
+        if max_prims == 0 {
+            return None;
+        }
+        let stride = max_prims;
+        (stride, stride + 2, max_prims)
+    };
+    Some((prim_topo, is_strip, obj_stride, obj_tg_size, patches_per_obj_tg))
+}
+
+/// Pure CPU mirror of the GPU `gates` kernel formula (`kind = 7` Triangles, `kind = 8` TriangleStrip)
+/// computing `[object_tg_x, instance_count, 1]` (or `[0, 0, 0]` on empty/degenerate draws).
+#[cfg(test)]
+pub(crate) fn indirect_dilate_threadgroups(
+    count: u32,
+    instance_count: u32,
+    object_stride: u32,
+    is_strip: bool,
+) -> [u32; 3] {
+    if object_stride == 0 || instance_count == 0 || count < 3 {
+        return [0, 0, 0];
+    }
+    let work = if !is_strip {
+        (count / 3) * 3
+    } else {
+        count - 2
+    };
+    if work == 0 {
+        return [0, 0, 0];
+    }
+    let tg_x = work.div_ceil(object_stride);
+    [tg_x, instance_count, 1]
+}
+
+/// Computes `drawMeshThreadgroupsWithIndirectBuffer` parameters and MSC object-shader uniforms
+/// for an indirect draw. Returns `None` if the draw shape is unsupported (fail-closed).
+pub(crate) fn plan_indirect_dispatch(
+    vertex_output_size: u32,
+    max_prims_per_mesh_tg: u32,
+    topology: Topology,
+    indexed: bool,
+    wide_index: bool,
+    index_buffer_gpu_addr: u64,
+) -> Option<IndirectDilatePlan> {
+    let (prim_topo, is_strip, obj_stride, obj_tg_size, patches_per_obj_tg) =
+        plan_topology_stride(vertex_output_size, max_prims_per_mesh_tg, topology, indexed)?;
+    let (index_type, ib_addr) = if indexed {
+        (if wide_index { 2u16 } else { 1u16 }, index_buffer_gpu_addr)
+    } else {
+        (0u16, 0u64)
+    };
+    let draw_info = IrRuntimeDrawInfo {
+        index_type,
+        primitive_topology: prim_topo,
+        threads_per_patch: 3,
+        max_input_primitives_per_mesh_threadgroup: max_prims_per_mesh_tg as u16,
+        object_threadgroup_vertex_stride: obj_stride as u16,
+        mesh_threadgroup_primitive_stride: max_prims_per_mesh_tg as u16,
+        gs_instance_count: 1,
+        patches_per_object_threadgroup: patches_per_obj_tg as u16,
+        input_control_points_per_patch: 3,
+        index_buffer: ib_addr,
+    };
+    Some(IndirectDilatePlan {
+        draw_info,
+        object_threads: MTLSize {
+            width: obj_tg_size as usize,
+            height: 1,
+            depth: 1,
+        },
+        mesh_threads: MTLSize {
+            width: max_prims_per_mesh_tg as usize,
+            height: 1,
+            depth: 1,
+        },
+        object_stride: obj_stride,
+        is_strip,
+    })
 }
 
 /// Computes `drawMeshThreadgroups` parameters and MSC object-shader uniforms for a direct draw.
@@ -143,50 +300,25 @@ pub(crate) fn plan_dispatch(
     base_vertex: i32,
     first_instance: u32,
 ) -> Option<DilateDispatch> {
-    if vertex_output_size == 0 || max_prims_per_mesh_tg == 0 || instance_count == 0 || count < 3 {
+    if instance_count == 0 || count < 3 {
         return None;
     }
-    let (prim_topo, is_strip) = match (topology, indexed) {
-        (Topology::Triangles, _) => (IR_PRIM_TRIANGLE, false),
-        // Indexed triangle strips may use primitive restart cut indices; fail closed on those.
-        (Topology::TriangleStrip, false) => (IR_PRIM_TRIANGLE_STRIP, true),
-        _ => return None,
-    };
+    let (prim_topo, is_strip, obj_stride, obj_tg_size, patches_per_obj_tg) =
+        plan_topology_stride(vertex_output_size, max_prims_per_mesh_tg, topology, indexed)?;
 
-    let max_verts_in_payload = (PAYLOAD_VERTEX_BYTES as u32) / vertex_output_size;
-    let (prim_count, obj_stride, obj_tg_size, obj_tg_x, patches_per_obj_tg) = if !is_strip {
-        let max_prims_payload = max_verts_in_payload / 3;
-        let max_prims_tg = MAX_OBJECT_THREADS_PER_TG / 3;
-        let max_prims = max_prims_payload.min(max_prims_tg);
-        if max_prims == 0 {
-            return None;
-        }
+    let obj_tg_x = if !is_strip {
         let prims = count / 3;
         if prims == 0 {
             return None;
         }
-        let stride = max_prims * 3;
-        let usable = prims * 3;
-        let tg_x = usable.div_ceil(stride);
-        (prims, stride, stride, tg_x, max_prims)
+        (prims * 3).div_ceil(obj_stride)
     } else {
-        // Triangle strip overlaps 2 vertices per object threadgroup.
-        let max_prims_payload = max_verts_in_payload.saturating_sub(2);
-        let max_prims_tg = MAX_OBJECT_THREADS_PER_TG.saturating_sub(2);
-        let max_prims = max_prims_payload.min(max_prims_tg);
-        if max_prims == 0 {
-            return None;
-        }
         let prims = count.checked_sub(2)?;
         if prims == 0 {
             return None;
         }
-        let stride = max_prims;
-        let tg_size = stride + 2;
-        let tg_x = prims.div_ceil(stride);
-        (prims, stride, tg_size, tg_x, max_prims)
+        prims.div_ceil(obj_stride)
     };
-    let _ = prim_count;
 
     let (index_type, draw_params, ib_addr) = if indexed {
         (
@@ -346,10 +478,162 @@ pub(crate) struct DilateVertexLayout {
     pub varyings: Vec<VertexOutputField>,
 }
 
+/// Maps [`VertexFormat`] to Apple MSC's `IRFormat` enum (`ir_format.h`).
+/// Returns `None` for formats with no exact `IRFormat` match (fail-closed).
+pub(crate) fn vertex_format_to_ir_format(f: VertexFormat) -> Option<u32> {
+    Some(match f {
+        VertexFormat::Float => 41,       // IRFormatR32Float
+        VertexFormat::Float2 => 16,      // IRFormatR32G32Float
+        VertexFormat::Float3 => 6,       // IRFormatR32G32B32Float
+        VertexFormat::Float4 => 2,       // IRFormatR32G32B32A32Float
+        VertexFormat::Uint => 42,        // IRFormatR32Uint
+        VertexFormat::Uint2 => 17,       // IRFormatR32G32Uint
+        VertexFormat::Uint3 => 7,        // IRFormatR32G32B32Uint
+        VertexFormat::Uint4 => 3,        // IRFormatR32G32B32A32Uint
+        VertexFormat::Sint => 43,        // IRFormatR32Sint
+        VertexFormat::Sint2 => 18,       // IRFormatR32G32Sint
+        VertexFormat::Sint3 => 8,        // IRFormatR32G32B32Sint
+        VertexFormat::Sint4 => 4,        // IRFormatR32G32B32A32Sint
+        VertexFormat::Half => 54,        // IRFormatR16Float
+        VertexFormat::Half2 => 34,       // IRFormatR16G16Float
+        VertexFormat::Half4 => 10,       // IRFormatR16G16B16A16Float
+        VertexFormat::Unorm16 => 56,     // IRFormatR16Unorm
+        VertexFormat::Unorm16x2 => 35,   // IRFormatR16G16Unorm
+        VertexFormat::Unorm16x4 => 11,   // IRFormatR16G16B16A16Unorm
+        VertexFormat::Snorm16 => 58,     // IRFormatR16Snorm
+        VertexFormat::Snorm16x2 => 37,   // IRFormatR16G16Snorm
+        VertexFormat::Snorm16x4 => 13,   // IRFormatR16G16B16A16Snorm
+        VertexFormat::Uint16 => 57,      // IRFormatR16Uint
+        VertexFormat::Uint16x2 => 36,    // IRFormatR16G16Uint
+        VertexFormat::Uint16x4 => 12,    // IRFormatR16G16B16A16Uint
+        VertexFormat::Sint16 => 59,      // IRFormatR16Sint
+        VertexFormat::Sint16x2 => 38,    // IRFormatR16G16Sint
+        VertexFormat::Sint16x4 => 14,    // IRFormatR16G16B16A16Sint
+        VertexFormat::Unorm8 => 61,      // IRFormatR8Unorm
+        VertexFormat::Unorm8x2 => 49,    // IRFormatR8G8Unorm
+        VertexFormat::Unorm8x4 => 28,    // IRFormatR8G8B8A8Unorm
+        VertexFormat::Snorm8 => 63,      // IRFormatR8Snorm
+        VertexFormat::Snorm8x2 => 51,    // IRFormatR8G8Snorm
+        VertexFormat::Snorm8x4 => 31,    // IRFormatR8G8B8A8Snorm
+        VertexFormat::Uint8 => 62,       // IRFormatR8Uint
+        VertexFormat::Uint8x2 => 50,     // IRFormatR8G8Uint
+        VertexFormat::Uint8x4 => 30,     // IRFormatR8G8B8A8Uint
+        VertexFormat::Sint8 => 64,       // IRFormatR8Sint
+        VertexFormat::Sint8x2 => 52,     // IRFormatR8G8Sint
+        VertexFormat::Sint8x4 => 32,     // IRFormatR8G8B8A8Sint
+        VertexFormat::Unorm1010102 => 24, // IRFormatR10G10B10A2Unorm
+        VertexFormat::Snorm1010102 => return None,
+        VertexFormat::FloatRG11B10 => 26, // IRFormatR11G11B10Float
+    })
+}
+
+/// Extracts non-system-value `(semantic_name, semantic_index)` inputs in signature order from
+/// a DXBC/DXIL container's `ISG1` (or `ISGN`) part.
+pub(crate) fn dxil_vertex_input_semantics(dxil: &[u8]) -> Option<Vec<(String, u32)>> {
+    if dxil.len() < 36 || dxil.get(..4)? != b"DXBC" {
+        return None;
+    }
+    let parts = u32::from_le_bytes(dxil.get(28..32)?.try_into().ok()?) as usize;
+    if parts > 64 || 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
+        return None;
+    }
+    let mut found: Option<(&[u8], bool)> = None;
+    for i in 0..parts {
+        let off = u32::from_le_bytes(dxil.get(32 + i * 4..36 + i * 4)?.try_into().ok()?) as usize;
+        let hdr = dxil.get(off..off.checked_add(8)?)?;
+        let tag = &hdr[..4];
+        let is_isg1 = tag == b"ISG1";
+        if !is_isg1 && tag != b"ISGN" {
+            continue;
+        }
+        let len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+        let data = dxil.get(off + 8..(off + 8).checked_add(len)?)?;
+        found = Some((data, is_isg1));
+        if is_isg1 {
+            break;
+        }
+    }
+    let (data, is_isg1) = found?;
+    let count = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let row_stride = if is_isg1 { 32usize } else { 24usize };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = 8usize.checked_add(i.checked_mul(row_stride)?)?;
+        let row = data.get(start..start.checked_add(row_stride)?)?;
+        let w = |k: usize| u32::from_le_bytes(row[k * 4..k * 4 + 4].try_into().unwrap());
+        let (name_off, sem_idx, sys_val) = if is_isg1 {
+            (w(1) as usize, w(2), w(3))
+        } else {
+            (w(0) as usize, w(1), w(2))
+        };
+        if sys_val != 0 {
+            continue;
+        }
+        let tail = data.get(name_off..)?;
+        let end = tail.iter().position(|&b| b == 0)?;
+        let name = std::str::from_utf8(&tail[..end]).ok()?;
+        if name.is_empty() {
+            return None;
+        }
+        out.push((name.to_owned(), sem_idx));
+    }
+    Some(out)
+}
+
+/// Builds MSC stage-in synthesis descriptors and runtime vertex-stream metadata from the pipeline's
+/// DXIL `ISG1` signature, `attributes`, and `streams`. Returns `None` (fail-closed) on any
+/// mismatch or unsupported format/slot.
+pub(crate) fn build_stage_in_layout(
+    dxil: &[u8],
+    attributes: &[VertexAttr],
+    streams: &[VertexStream],
+) -> Option<(Vec<StageInElement>, DilateVertexStreams)> {
+    if attributes.is_empty() {
+        return Some((Vec::new(), DilateVertexStreams::default()));
+    }
+    if attributes.len() > MAX_STAGE_IN_ELEMENTS {
+        return None;
+    }
+    let semantics = dxil_vertex_input_semantics(dxil)?;
+    if semantics.len() != attributes.len() {
+        return None;
+    }
+    let mut elements = Vec::with_capacity(attributes.len());
+    let mut vs = DilateVertexStreams::default();
+    for (attr, (sem_name, sem_idx)) in attributes.iter().zip(semantics) {
+        if attr.slot >= MAX_STAGE_IN_ELEMENTS {
+            return None;
+        }
+        let offset = u32::try_from(attr.offset).ok()?;
+        let stream = streams.iter().find(|s| s.slot == attr.slot)?;
+        let ir_format = vertex_format_to_ir_format(attr.format)?;
+        let per_instance = stream.per_instance && !stream.constant;
+        let stride = if stream.constant {
+            0
+        } else {
+            u32::try_from(stream.stride).ok()?
+        };
+        vs.strides[attr.slot] = stride;
+        vs.required_slot_mask |= 1u32 << attr.slot;
+        vs.table_len = vs.table_len.max(attr.slot + 1);
+        elements.push(StageInElement {
+            semantic_name: sem_name,
+            semantic_index: sem_idx,
+            ir_format,
+            input_slot: attr.slot as u32,
+            aligned_byte_offset: offset,
+            per_instance,
+        });
+    }
+    Some((elements, vs))
+}
+
 /// Parses MSC's `IRShaderReflectionCopyJSONString` output for a vertex shader and verifies
-/// it is eligible for stage-in-free conservative dilation. Returns `None` (fail-closed) on
-/// any unsupported input/output or layout mismatch.
-pub(crate) fn parse_vs_reflection_json(json: &str) -> Option<DilateVertexLayout> {
+/// it is eligible for conservative dilation with at most `max_input_count` stage-in inputs
+/// (`0` for stage-in-free pipelines; `d.attributes.len()` when a stage-in function was
+/// synthesized, allowing MSC to dead-code-eliminate unused `ISG1` inputs).
+/// Returns `None` (fail-closed) on any unsupported input/output or layout mismatch.
+pub(crate) fn parse_vs_reflection_json(json: &str, max_input_count: usize) -> Option<DilateVertexLayout> {
     let root = JsonValue::parse(json)?;
     if root.get_str("ShaderType")? != "Vertex" {
         return None;
@@ -359,9 +643,8 @@ pub(crate) fn parse_vs_reflection_json(json: &str) -> Option<DilateVertexLayout>
         return None;
     }
     let state = root.get("state")?;
-    // Stage-in vertex inputs require synthesizing/linking a stage-in function; fail closed.
     let inputs = state.get("vertex_inputs")?.as_array()?;
-    if !inputs.is_empty() {
+    if inputs.len() > max_input_count {
         return None;
     }
     let expected_size = state.get_u32("vertex_output_size_in_bytes")?;
@@ -932,25 +1215,54 @@ pub(crate) fn try_compile_conservative_dilate(
         log_dilate_compile_once(d, false, "mesh");
         return None;
     }
-    if !d.attributes.is_empty() {
-        log_dilate_compile_once(d, false, "attributes");
-        return None;
-    }
     if d.cull == Cull::All {
         log_dilate_compile_once(d, false, "cull_all");
         return None;
     }
-    let (obj_lib_bytes, refl_json) = match msc.convert_vertex_for_geometry_emulation(d.vs, d.vs_layout) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::debug!("conservative dilate: MSC vertex geometry-emulation skipped: {e}");
-            log_dilate_compile_once(d, false, "msc_err");
-            return None;
-        }
+    let Some((stage_in_elems, vertex_streams)) =
+        build_stage_in_layout(d.vs, d.attributes, d.streams)
+    else {
+        log_dilate_compile_once(d, false, "stage_in_layout");
+        return None;
     };
-    let Some(layout) = parse_vs_reflection_json(&refl_json) else {
+    let (obj_lib_bytes, stage_in_lib_bytes, refl_json) =
+        match msc.convert_vertex_for_geometry_emulation_with_stage_in(d.vs, d.vs_layout, &stage_in_elems) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("conservative dilate: MSC vertex geometry-emulation skipped: {e}");
+                log_dilate_compile_once(d, false, "msc_err");
+                return None;
+            }
+        };
+    let Some(layout) = parse_vs_reflection_json(&refl_json, stage_in_elems.len()) else {
         log_dilate_compile_once(d, false, "refl_parse");
         return None;
+    };
+    let stage_in_fn = if let Some(stage_in_bytes) = stage_in_lib_bytes {
+        let stage_in_lib = match crate::metal::load_library(dev, &stage_in_bytes) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("conservative dilate: failed loading stage-in metallib: {e}");
+                log_dilate_compile_once(d, false, "stage_in_lib_err");
+                return None;
+            }
+        };
+        let f = stage_in_lib
+            .newFunctionWithName(&NSString::from_str("irconverter_stage_in_shader"))
+            .or_else(|| {
+                stage_in_lib
+                    .functionNames()
+                    .iter()
+                    .next()
+                    .and_then(|name| stage_in_lib.newFunctionWithName(&name))
+            });
+        let Some(f) = f else {
+            log_dilate_compile_once(d, false, "stage_in_fn_err");
+            return None;
+        };
+        Some(f)
+    } else {
+        None
     };
     let obj_lib = match crate::metal::load_library(dev, &obj_lib_bytes) {
         Ok(l) => l,
@@ -1023,6 +1335,12 @@ pub(crate) fn try_compile_conservative_dilate(
         pd.setMeshFunction(Some(&mesh_fn));
         pd.setFragmentFunction(Some(frag_fn));
     }
+    if let Some(stage_in_fn) = stage_in_fn {
+        let linked = MTLLinkedFunctions::linkedFunctions();
+        let fns = NSArray::from_retained_slice(&[stage_in_fn]);
+        linked.setFunctions(Some(&fns));
+        pd.setObjectLinkedFunctions(Some(&linked));
+    }
     pd.setPayloadMemoryLength(PAYLOAD_TOTAL_BYTES);
     pd.setMaxTotalThreadsPerObjectThreadgroup(MAX_OBJECT_THREADS_PER_TG as usize);
     pd.setMaxTotalThreadsPerMeshThreadgroup(MAX_PRIMS_PER_MESH_TG as usize);
@@ -1055,6 +1373,7 @@ pub(crate) fn try_compile_conservative_dilate(
         pso,
         vertex_output_size: layout.stride,
         max_prims_per_mesh_tg: MAX_PRIMS_PER_MESH_TG,
+        vertex_streams,
     })
 }
 
@@ -1310,7 +1629,7 @@ mod tests {
                 ]
             }
         }"#;
-        let layout = parse_vs_reflection_json(light_cluster).expect("supported stage-in-free VS");
+        let layout = parse_vs_reflection_json(light_cluster, 0).expect("supported stage-in-free VS");
         assert_eq!(layout.entry, "main");
         assert_eq!(layout.stride, 32);
         assert_eq!(layout.position_offset, 0);
@@ -1323,7 +1642,7 @@ mod tests {
         assert!(msl.contains("uint v0 [[user(texcoord3)]] [[flat]];"), "{msl}");
         assert!(msl.contains("float4 sv_position0 [[position]];"), "{msl}");
 
-        // Stage-in inputs present -> fail closed.
+        // Stage-in input count must not exceed max_input_count (1 succeeds for max>=1, fails for max=0).
         let with_stage_in = r#"{
             "EntryPoint": "main",
             "ShaderType": "Vertex",
@@ -1333,7 +1652,9 @@ mod tests {
                 "vertex_outputs": [{"columnCount": 4, "elementType": "Float", "index": 1, "name": "sv_position0"}]
             }
         }"#;
-        assert!(parse_vs_reflection_json(with_stage_in).is_none());
+        assert!(parse_vs_reflection_json(with_stage_in, 0).is_none());
+        assert!(parse_vs_reflection_json(with_stage_in, 1).is_some());
+        assert!(parse_vs_reflection_json(with_stage_in, 2).is_some());
 
         // Mismatched struct size -> fail closed.
         let bad_size = r#"{
@@ -1345,7 +1666,7 @@ mod tests {
                 "vertex_outputs": [{"columnCount": 4, "elementType": "Float", "index": 1, "name": "sv_position0"}]
             }
         }"#;
-        assert!(parse_vs_reflection_json(bad_size).is_none());
+        assert!(parse_vs_reflection_json(bad_size, 0).is_none());
 
         // Unsupported SV output (SV_ClipDistance) -> fail closed.
         let with_clip = r#"{
@@ -1360,7 +1681,124 @@ mod tests {
                 ]
             }
         }"#;
-        assert!(parse_vs_reflection_json(with_clip).is_none());
+        assert!(parse_vs_reflection_json(with_clip, 0).is_none());
+    }
+
+    #[test]
+    fn ir_runtime_vertex_buffer_matches_msc_c_abi() {
+        assert_eq!(size_of::<IrRuntimeVertexBuffer>(), 16);
+        assert_eq!(align_of::<IrRuntimeVertexBuffer>(), 8);
+        assert_eq!(offset_of!(IrRuntimeVertexBuffer, addr), 0);
+        assert_eq!(offset_of!(IrRuntimeVertexBuffer, length), 8);
+        assert_eq!(offset_of!(IrRuntimeVertexBuffer, stride), 12);
+    }
+
+    #[test]
+    fn dxil_vertex_input_semantics_and_stage_in_layout_mapping() {
+        let vs = include_bytes!("../tests/fixtures/tri_vs.dxil");
+        let sems = dxil_vertex_input_semantics(vs).expect("tri_vs ISG1 semantics");
+        assert_eq!(
+            sems,
+            vec![
+                ("POSITION".to_owned(), 0),
+                ("TEXCOORD".to_owned(), 0),
+                ("COLOR".to_owned(), 0),
+            ]
+        );
+        assert!(dxil_vertex_input_semantics(b"not dxbc").is_none());
+
+        let attrs = [
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+            VertexAttr { format: VertexFormat::Float4, slot: 2, offset: 0 },
+        ];
+        let streams = [
+            VertexStream { slot: 0, stride: 16, per_instance: false, constant: false },
+            VertexStream { slot: 2, stride: 32, per_instance: true, constant: false },
+        ];
+        let (elems, vstreams) = build_stage_in_layout(vs, &attrs, &streams).expect("valid stage-in layout");
+        assert_eq!(elems.len(), 3);
+        assert_eq!(elems[0].semantic_name, "POSITION");
+        assert_eq!(elems[0].ir_format, 16); // IRFormatR32G32Float
+        assert!(!elems[0].per_instance);
+        assert_eq!(elems[2].semantic_name, "COLOR");
+        assert_eq!(elems[2].ir_format, 2); // IRFormatR32G32B32A32Float
+        assert_eq!(elems[2].input_slot, 2);
+        assert!(elems[2].per_instance);
+        assert_eq!(vstreams.table_len, 3);
+        assert_eq!(vstreams.required_slot_mask, (1 << 0) | (1 << 2));
+        assert_eq!(vstreams.strides[0], 16);
+        assert_eq!(vstreams.strides[1], 0);
+        assert_eq!(vstreams.strides[2], 32);
+
+        // Constant stream forces stride 0 and per_instance=false so every vertex/instance reads offset 0.
+        let const_streams = [
+            VertexStream { slot: 0, stride: 16, per_instance: true, constant: true },
+            VertexStream { slot: 2, stride: 32, per_instance: false, constant: false },
+        ];
+        let (ce, cvs) = build_stage_in_layout(vs, &attrs, &const_streams).expect("constant stream");
+        assert!(!ce[0].per_instance);
+        assert_eq!(cvs.strides[0], 0);
+
+        // Fail-closed checks: unsupported Snorm1010102, missing stream, count mismatch, slot >= 31.
+        let bad_fmt = [
+            VertexAttr { format: VertexFormat::Snorm1010102, slot: 0, offset: 0 },
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+            VertexAttr { format: VertexFormat::Float4, slot: 2, offset: 0 },
+        ];
+        assert!(build_stage_in_layout(vs, &bad_fmt, &streams).is_none());
+        assert!(build_stage_in_layout(vs, &attrs, &streams[..1]).is_none());
+        assert!(build_stage_in_layout(vs, &attrs[..2], &streams).is_none());
+        let bad_slot = [
+            VertexAttr { format: VertexFormat::Float2, slot: 31, offset: 0 },
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+            VertexAttr { format: VertexFormat::Float4, slot: 2, offset: 0 },
+        ];
+        assert!(build_stage_in_layout(vs, &bad_slot, &streams).is_none());
+
+        // Stage-in-free layout passes through empty.
+        let (empty_e, empty_s) = build_stage_in_layout(b"", &[], &[]).expect("empty attributes");
+        assert!(empty_e.is_empty());
+        assert_eq!(empty_s.table_len, 0);
+        assert_eq!(empty_s.required_slot_mask, 0);
+    }
+
+    #[test]
+    fn plan_indirect_dispatch_and_gpu_gate_threadgroups_match_plan_dispatch() {
+        for &(vout, topo, indexed, wide) in &[
+            (16u32, Topology::Triangles, false, false),
+            (32u32, Topology::Triangles, true, false),
+            (48u32, Topology::Triangles, true, true),
+            (256u32, Topology::Triangles, false, false),
+            (32u32, Topology::TriangleStrip, false, false),
+            (512u32, Topology::TriangleStrip, false, false),
+        ] {
+            let ind = plan_indirect_dispatch(vout, MAX_PRIMS_PER_MESH_TG, topo, indexed, wide, 0x2000)
+                .expect("supported indirect topology");
+            for count in [0u32, 1, 2, 3, 4, 5, 6, 9, ind.object_stride, ind.object_stride + 1, ind.object_stride + 3, 1000] {
+                for inst in [0u32, 1, 4] {
+                    let tg = indirect_dilate_threadgroups(count, inst, ind.object_stride, ind.is_strip);
+                    let direct = plan_dispatch(vout, MAX_PRIMS_PER_MESH_TG, topo, indexed, wide, 0x2000, count, inst, 0, 0, 0);
+                    match direct {
+                        None => assert_eq!(tg, [0, 0, 0], "empty/degenerate must gate to zero tg"),
+                        Some(d) => {
+                            assert_eq!(ind.draw_info, d.draw_info);
+                            assert_eq!(ind.object_threads, d.object_threads);
+                            assert_eq!(ind.mesh_threads, d.mesh_threads);
+                            assert_eq!(ind.is_strip, d.is_strip);
+                            assert_eq!(tg[0] as usize, d.object_threadgroups.width);
+                            assert_eq!(tg[1] as usize, d.object_threadgroups.height);
+                            assert_eq!(tg[2] as usize, d.object_threadgroups.depth);
+                        }
+                    }
+                }
+            }
+        }
+        // Unsupported indirect topologies fail closed.
+        assert!(plan_indirect_dispatch(32, 32, Topology::TriangleStrip, true, false, 0x1000).is_none());
+        assert!(plan_indirect_dispatch(32, 32, Topology::Lines, false, false, 0).is_none());
+        assert!(plan_indirect_dispatch(32, 32, Topology::Rectangles, false, false, 0).is_none());
+        assert!(plan_indirect_dispatch(0, 32, Topology::Triangles, false, false, 0).is_none());
     }
 
     #[test]
@@ -2131,10 +2569,15 @@ mod tests {
     }
 
     #[test]
-    fn stage_in_conservative_pipeline_fails_closed_to_repeat_fallback() {
+    fn stage_in_conservative_pipeline_builds_dilate_pso_and_fails_closed_on_unsupported() {
+        use crate::backend::{ComputeBackend, Heaps, RootArgs};
         use crate::gfx::{ConservativeMode, set_conservative_mode_for_test};
         use crate::metal::Metal;
-        use crate::resources::{GraphicsBackend, Raster, VertexAttr, VertexFormat, VertexStream};
+        use crate::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, GraphicsBackend, HeapKind, Pass,
+            PassSubmission, Raster, RenderPass, ResourceBackend, SamplerDesc, TextureDesc,
+            VertexAttr, VertexFormat, VertexStream, Viewport,
+        };
 
         if crate::msc::converter_for_test().is_none() {
             return;
@@ -2150,22 +2593,183 @@ mod tests {
             VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
             VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
         ];
+        let streams = [VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }];
+
+        // 1. Supported stage-in pipeline compiles companion dilate PSO with linked stage-in function.
         set_conservative_mode_for_test(Some(ConservativeMode::Dilate));
-        let pipe = metal
+        let pipe_dilate = metal
             .create_render_pipeline(&RenderPipelineDesc {
                 vs,
                 ps: Some(ps),
                 attributes: &attrs,
-                streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+                streams: &streams,
                 color: &[Format::Rgba8Unorm],
+                cull: Cull::None,
                 raster: Raster { conservative: true, ..Default::default() },
                 ..Default::default()
             })
-            .expect("stage-in conservative pipeline must still compile cleanly");
+            .expect("stage-in conservative pipeline must compile with dilate");
+        let dilate = pipe_dilate
+            .conservative_dilate
+            .as_ref()
+            .expect("stage-in conservative VS must build 1-pass dilate PSO");
+        assert_eq!(dilate.vertex_streams.table_len, 1);
+        assert_eq!(dilate.vertex_streams.required_slot_mask, 1);
+        assert_eq!(dilate.vertex_streams.strides[0], 32);
+
+        // 2. Unsupported stage-in format (Snorm1010102) still fails closed cleanly.
+        let bad_attrs = [
+            VertexAttr { format: VertexFormat::Snorm1010102, slot: 0, offset: 0 },
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+            VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+        ];
+        let pipe_bad = metal
+            .create_render_pipeline(&RenderPipelineDesc {
+                vs,
+                ps: Some(ps),
+                attributes: &bad_attrs,
+                streams: &streams,
+                color: &[Format::Rgba8Unorm],
+                cull: Cull::None,
+                raster: Raster { conservative: true, ..Default::default() },
+                ..Default::default()
+            })
+            .expect("unsupported stage-in format must still build plain vertex PSO");
+        assert!(pipe_bad.conservative_dilate.is_none());
+
+        // 3. End-to-end GPU draw parity (direct AND indirect) against 4-corner Grid(2) on a
+        // sub-pixel triangle positioned in a pixel corner so non-conservative raster would miss it.
+        set_conservative_mode_for_test(Some(ConservativeMode::Grid(2)));
+        let pipe_ref = metal
+            .create_render_pipeline(&RenderPipelineDesc {
+                vs,
+                ps: Some(ps),
+                attributes: &attrs,
+                streams: &streams,
+                color: &[Format::Rgba8Unorm],
+                cull: Cull::None,
+                raster: Raster { conservative: true, ..Default::default() },
+                ..Default::default()
+            })
+            .expect("reference stage-in pipeline");
         set_conservative_mode_for_test(None);
-        assert!(
-            pipe.conservative_dilate.is_none(),
-            "stage-in VS must fail closed (conservative_dilate = None) to 4-corner conservative_repeat"
-        );
+
+        let (w, h) = (16usize, 16usize);
+        let ndc_x = |px: f32| (px / w as f32) * 2.0 - 1.0;
+        let ndc_y = |py: f32| 1.0 - (py / h as f32) * 2.0;
+        // Tiny triangle tucked into pixel (5, 4)'s top-left corner (misses pixel center (5.5, 4.5)).
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct V {
+            pos: [f32; 2],
+            uv: [f32; 2],
+            col: [f32; 4],
+        }
+        let verts = [
+            V { pos: [ndc_x(4.95), ndc_y(3.95)], uv: [0.5, 0.5], col: [0.0, 1.0, 0.0, 1.0] },
+            V { pos: [ndc_x(5.25), ndc_y(3.95)], uv: [0.5, 0.5], col: [0.0, 1.0, 0.0, 1.0] },
+            V { pos: [ndc_x(4.95), ndc_y(4.25)], uv: [0.5, 0.5], col: [0.0, 1.0, 0.0, 1.0] },
+        ];
+        let (vbuf, vptr) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `vptr` owns 4096 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vptr, std::mem::size_of_val(&verts));
+        }
+        let ind_args: [u32; 4] = [3, 1, 0, 0];
+        let (ind_buf, ind_ptr) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `ind_ptr` owns 4096 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ind_args.as_ptr().cast::<u8>(), ind_ptr, std::mem::size_of_val(&ind_args));
+        }
+        let mut tdesc = TextureDesc::d2(Format::Rgba8Unorm, w, h);
+        tdesc.render_target = true;
+        let target = metal.create_texture(&tdesc).unwrap();
+        let white_tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1))
+            .unwrap();
+        metal.upload_texture(&white_tex, 0, 0, &[255; 4], 4, 0);
+        let sampler = metal.create_sampler(&SamplerDesc::default()).unwrap();
+        let res_heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let smp_heap = metal.create_heap(HeapKind::Sampler, 2).unwrap();
+        metal.write_texture(&res_heap, 0, &white_tex, 0.0);
+        metal.write_sampler(&smp_heap, 0, &sampler, 0.0);
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let mut fval = 0u64;
+
+        let mut render = |mode: ConservativeMode, pipe: &crate::gfx::RenderPipeline, use_indirect: bool| -> Vec<u8> {
+            set_conservative_mode_for_test(Some(mode));
+            let state = DrawState {
+                viewport: Some(Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f32,
+                    height: h as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }),
+                ..Default::default()
+            };
+            let draw = Draw {
+                pipeline: pipe,
+                topology: Topology::Triangles,
+                state,
+                root: RootArgs::default()
+                    .constants(&[0.5f32.to_bits(), 0, 0, 0])
+                    .address(metal.heap_address(&res_heap, 0))
+                    .address(metal.heap_address(&smp_heap, 0)),
+                fragment_root: None,
+                object_root: None,
+                heaps: Heaps { resource: Some(&res_heap), sampler: Some(&smp_heap) },
+                heap_access: Default::default(),
+                resources: vec![],
+                vertex_buffers: vec![(0, &vbuf, vptr)],
+                index_buffer: None,
+                indirect: use_indirect.then_some((&ind_buf, ind_ptr)),
+                count: None,
+                call: DrawCall::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+            };
+            fval += 1;
+            metal
+                .submit_passes(
+                    &queue,
+                    &PassSubmission {
+                        passes: &[Pass::Render(RenderPass {
+                            color: vec![ColorTarget {
+                                texture: &target,
+                                clear: Some([0.0; 4]),
+                            }],
+                            depth: None,
+                            draws: vec![draw],
+                            barrier_before: true,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        })],
+                        waits: &[],
+                        signals: &[(&fence, fval)],
+                    },
+                )
+                .unwrap();
+            set_conservative_mode_for_test(None);
+            assert!(metal.wait(&fence, fval, 10_000), "GPU did not finish");
+            let mut px = vec![0u8; w * h * 4];
+            metal.read_texture(&target, 0, 0, &mut px, w * 4, 0);
+            px
+        };
+
+        let ref_px = render(ConservativeMode::Grid(2), &pipe_ref, false);
+        let dilate_direct_px = render(ConservativeMode::Dilate, &pipe_dilate, false);
+        let dilate_indirect_px = render(ConservativeMode::Dilate, &pipe_dilate, true);
+
+        let hit = |px: &[u8], x: usize, y: usize| px[(y * w + x) * 4 + 1] > 200;
+        assert!(hit(&ref_px, 5, 4), "reference 4-corner draw must hit pixel (5, 4)");
+        assert!(hit(&dilate_direct_px, 5, 4), "stage-in direct dilate must hit pixel (5, 4)");
+        assert!(hit(&dilate_indirect_px, 5, 4), "stage-in indirect dilate must hit pixel (5, 4)");
+        assert_eq!(dilate_direct_px, dilate_indirect_px, "indirect dilate must match direct dilate pixel-for-pixel");
     }
 }

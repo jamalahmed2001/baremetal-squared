@@ -1948,7 +1948,7 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     for &(bd, _) in &active[idx..end] {
                         if let Some(record) = bd.indirect {
                             let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe, aux: 0 });
                         }
                     }
                     if !batch_records.is_empty() {
@@ -2359,13 +2359,39 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
             DrawCall::Arrays { .. } | DrawCall::Rects => 4,
             DrawCall::Mesh { .. } => 3,
         };
-        let kind = match d.call {
+        let base_kind = match d.call {
             DrawCall::Rects => 1,
             DrawCall::InstancedRect => 5,
             DrawCall::Mesh { groups: [0, 1, 1] } => 4,
             DrawCall::Mesh { .. } => 6,
             _ if d.topology == Topology::Rectangles => 3,
             _ => 0,
+        };
+        let (kind, aux) = if base_kind == 0
+            && crate::gfx::conservative_dilate_enabled()
+            && let Some(dilate) = d.pipeline.conservative_dilate.as_ref()
+        {
+            let indexed_ok = match d.call {
+                DrawCall::Arrays { .. } => Some((false, false)),
+                DrawCall::Indexed { wide, .. } if d.index_buffer.is_some() => Some((true, wide)),
+                _ => None,
+            };
+            if let Some((indexed, wide)) = indexed_ok
+                && let Some(plan) = crate::conservative_dilate::plan_indirect_dispatch(
+                    dilate.vertex_output_size,
+                    dilate.max_prims_per_mesh_tg,
+                    d.topology,
+                    indexed,
+                    wide,
+                    0,
+                )
+            {
+                (if plan.is_strip { 8 } else { 7 }, plan.object_stride)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (base_kind, 0)
         };
         gates.push(d.indirect.map(|record| {
             let pipe = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32;
@@ -2375,6 +2401,7 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
                 words,
                 kind,
                 pipe,
+                aux,
             });
             (records.len() - 1) * GATE_STRIDE
         }));

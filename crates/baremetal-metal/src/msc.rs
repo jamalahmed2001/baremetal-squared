@@ -22,6 +22,7 @@ type MakeSignature = unsafe extern "C" fn(*const Descriptor, *mut *mut c_void) -
 type SetSignature = unsafe extern "C" fn(*mut c_void, *const c_void);
 type SetFlags = unsafe extern "C" fn(*mut c_void, u32);
 type SetDualSource = unsafe extern "C" fn(*mut c_void, u32);
+type SetStageInMode = unsafe extern "C" fn(*mut c_void, u32);
 type SetBool = unsafe extern "C" fn(*mut c_void, bool);
 /// `IRCompilerSetMinimumGPUFamily(IRCompiler*, IRGPUFamily)`.
 type SetFamily = unsafe extern "C" fn(*mut c_void, u32);
@@ -52,6 +53,58 @@ pub const STAGE_VERTEX: i32 = 1;
 pub const STAGE_MESH: i32 = 5;
 const STAGE_AMPLIFICATION: i32 = 6;
 const REFLECTION_VERSION_1_0: u32 = 1;
+/// `IRStageInCodeGenerationModeUseSeparateStageInFunction`.
+const STAGE_IN_SEPARATE_FUNCTION: u32 = 1;
+/// `IRInputLayoutDescriptorVersion_1`.
+const INPUT_LAYOUT_VERSION_1: u32 = 1;
+/// Maximum input elements in `IRInputLayoutDescriptor1`.
+pub(crate) const MAX_STAGE_IN_ELEMENTS: usize = 31;
+
+/// One vertex input element described for `IRMetalLibSynthesizeStageInFunction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StageInElement {
+    pub semantic_name: String,
+    pub semantic_index: u32,
+    pub ir_format: u32,
+    pub input_slot: u32,
+    pub aligned_byte_offset: u32,
+    pub per_instance: bool,
+}
+
+/// `IRInputElementDescriptor1` in `metal_irconverter.h` (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IrInputElementDescriptor1 {
+    semantic_index: u32,
+    format: u32,
+    input_slot: u32,
+    aligned_byte_offset: u32,
+    instance_data_step_rate: u32,
+    input_slot_class: u32,
+}
+
+/// `IRInputLayoutDescriptor1` in `metal_irconverter.h` (1000 bytes, 8-byte aligned).
+#[repr(C)]
+struct IrInputLayoutDescriptor1 {
+    semantic_names: [*const c_char; MAX_STAGE_IN_ELEMENTS],
+    input_element_descs: [IrInputElementDescriptor1; MAX_STAGE_IN_ELEMENTS],
+    num_elements: u32,
+}
+
+/// `IRVersionedInputLayoutDescriptor` in `metal_irconverter.h` (1008 bytes, 8-byte aligned).
+#[repr(C)]
+struct IrVersionedInputLayoutDescriptor {
+    version: u32,
+    _pad: u32,
+    desc_1_0: IrInputLayoutDescriptor1,
+}
+
+type SynthesizeStageIn = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const IrVersionedInputLayoutDescriptor,
+    *mut c_void,
+) -> bool;
 
 /// `IRVersionedMSInfo` (version followed by `IRMSInfo_1_0`). The single-member union
 /// is 4-aligned, so flattening it preserves the C layout: 32 bytes, threads at offset 20.
@@ -606,6 +659,27 @@ impl Msc {
         )
     }
 
+    fn vertex_geom_emu_stage_in_cache_key(
+        &self,
+        dxil: &[u8],
+        layout: &str,
+        stage_in_key: &[u8],
+        shader_hash: Option<u64>,
+    ) -> String {
+        let (fast_ir, force_bounds) = bounds_decision(fast_ir_mode(), bounds_allowlist(), dxil, shader_hash);
+        vertex_geom_emu_stage_in_key(
+            dxil,
+            layout,
+            stage_in_key,
+            self.unaligned_typed(dxil),
+            self.applied_target(),
+            &self.id,
+            fast_ir,
+            force_bounds,
+            msc_stage_flags_enabled(),
+        )
+    }
+
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
     pub fn convert(&self, dxil: &[u8], entry: Option<&str>) -> Result<(i32, Vec<u8>), ConvError> {
         self.convert_with(dxil, entry, None, false)
@@ -781,6 +855,47 @@ impl Msc {
         Ok((lib, json))
     }
 
+    /// Converts a DXIL vertex shader with geometry/tessellation emulation enabled, optionally
+    /// synthesizing a separate linked stage-in function (`IRMetalLibSynthesizeStageInFunction`)
+    /// when `stage_in` is non-empty.
+    pub(crate) fn convert_vertex_for_geometry_emulation_with_stage_in(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        stage_in: &[StageInElement],
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>, String), ConvError> {
+        if stage_in.is_empty() {
+            let (obj_lib, json) = self.convert_vertex_for_geometry_emulation(dxil, layout)?;
+            return Ok((obj_lib, None, json));
+        }
+        if stage_in.len() > MAX_STAGE_IN_ELEMENTS {
+            return Err(ConvError {
+                code: u32::MAX,
+                msg: format!("too many stage-in elements ({})", stage_in.len()),
+            });
+        }
+        let layout_text = format_layout_for_cache(layout);
+        let stage_in_key = encode_stage_in_key(stage_in);
+        let key = self.vertex_geom_emu_stage_in_cache_key(
+            dxil,
+            &layout_text,
+            &stage_in_key,
+            layout.and_then(|l| l.shader_hash),
+        );
+        if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
+            && let Some((obj_lib, stage_in_lib, json)) = decode_vertex_geom_emu_stage_in_cache(&b)
+        {
+            return Ok((obj_lib, Some(stage_in_lib), json));
+        }
+        let (obj_lib, stage_in_lib, json) =
+            self.convert_vertex_geom_emu_stage_in_uncached(dxil, layout, stage_in, self.applied_target())?;
+        if let Some(dir) = crate::disk::dir() {
+            let bytes = encode_vertex_geom_emu_stage_in_cache(&obj_lib, &stage_in_lib, &json);
+            crate::disk::write(dir, &key, &bytes);
+        }
+        Ok((obj_lib, Some(stage_in_lib), json))
+    }
+
     fn convert_vertex_geom_emu_uncached(
         &self,
         dxil: &[u8],
@@ -788,7 +903,7 @@ impl Msc {
         target: Option<&Target>,
     ) -> Result<(Vec<u8>, String), ConvError> {
         let h = self.h;
-        self.compiled(dxil, None, layout, false, true, target, |out| {
+        self.compiled(dxil, None, layout, false, true, false, target, |_comp, out| {
             // SAFETY: the converter's documented C API; every object is destroyed below.
             unsafe {
                 let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
@@ -817,22 +932,137 @@ impl Msc {
         })
     }
 
+    fn convert_vertex_geom_emu_stage_in_uncached(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        stage_in: &[StageInElement],
+        target: Option<&Target>,
+    ) -> Result<(Vec<u8>, Vec<u8>, String), ConvError> {
+        let h = self.h;
+        // SAFETY: `h` is a live dlopen handle.
+        let synth_ptr = unsafe { libc::dlsym(h, c"IRMetalLibSynthesizeStageInFunction".as_ptr()) };
+        if synth_ptr.is_null() {
+            return Err(ConvError {
+                code: u32::MAX,
+                msg: "converter lacks IRMetalLibSynthesizeStageInFunction".into(),
+            });
+        }
+        // SAFETY: `synth_ptr` is the non-null C symbol `IRMetalLibSynthesizeStageInFunction`.
+        let synthesize: SynthesizeStageIn = unsafe { std::mem::transmute_copy(&synth_ptr) };
+
+        let mut c_names = Vec::with_capacity(stage_in.len());
+        for el in stage_in {
+            c_names.push(CString::new(el.semantic_name.as_str()).map_err(|_| ConvError {
+                code: u32::MAX,
+                msg: "stage-in semantic name contains NUL byte".into(),
+            })?);
+        }
+        let mut desc = IrInputLayoutDescriptor1 {
+            semantic_names: [std::ptr::null(); MAX_STAGE_IN_ELEMENTS],
+            input_element_descs: [IrInputElementDescriptor1::default(); MAX_STAGE_IN_ELEMENTS],
+            num_elements: stage_in.len() as u32,
+        };
+        for (i, (el, cname)) in stage_in.iter().zip(&c_names).enumerate() {
+            desc.semantic_names[i] = cname.as_ptr();
+            desc.input_element_descs[i] = IrInputElementDescriptor1 {
+                semantic_index: el.semantic_index,
+                format: el.ir_format,
+                input_slot: el.input_slot,
+                aligned_byte_offset: el.aligned_byte_offset,
+                instance_data_step_rate: u32::from(el.per_instance),
+                input_slot_class: u32::from(el.per_instance),
+            };
+        }
+        let versioned = IrVersionedInputLayoutDescriptor {
+            version: INPUT_LAYOUT_VERSION_1,
+            _pad: 0,
+            desc_1_0: desc,
+        };
+
+        self.compiled(dxil, None, layout, false, true, true, target, |comp, out| {
+            // SAFETY: the converter's documented C API; every object is destroyed before return
+            // and `c_names` / `versioned` outlive `synthesize`.
+            unsafe {
+                let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
+                if stage != STAGE_VERTEX {
+                    return Err(ConvError {
+                        code: u32::MAX,
+                        msg: format!("expected vertex stage ({STAGE_VERTEX}), got {stage}"),
+                    });
+                }
+                let refl = sym::<Create>(h, "IRShaderReflectionCreate")();
+                if refl.is_null() {
+                    return Err(ConvError {
+                        code: u32::MAX,
+                        msg: "failed to allocate shader reflection".into(),
+                    });
+                }
+                if !sym::<GetLib>(h, "IRObjectGetReflection")(out, stage, refl) {
+                    sym::<Destroy>(h, "IRShaderReflectionDestroy")(refl);
+                    return Err(ConvError {
+                        code: u32::MAX,
+                        msg: "missing vertex shader reflection".into(),
+                    });
+                }
+                let json = self.reflect_json_from(refl);
+                let stage_in_res = if json.is_ok() {
+                    let sbin = sym::<Create>(h, "IRMetalLibBinaryCreate")();
+                    let sr = if synthesize(comp, refl, &versioned, sbin) {
+                        let n = sym::<LibSize>(h, "IRMetalLibGetBytecodeSize")(sbin);
+                        let mut v = vec![0u8; n];
+                        sym::<LibBytes>(h, "IRMetalLibGetBytecode")(sbin, v.as_mut_ptr());
+                        if v.is_empty() {
+                            Err(ConvError {
+                                code: u32::MAX,
+                                msg: "synthesized stage-in metallib is empty".into(),
+                            })
+                        } else {
+                            Ok(v)
+                        }
+                    } else {
+                        Err(ConvError {
+                            code: u32::MAX,
+                            msg: "IRMetalLibSynthesizeStageInFunction failed".into(),
+                        })
+                    };
+                    sym::<Destroy>(h, "IRMetalLibBinaryDestroy")(sbin);
+                    sr
+                } else {
+                    Err(ConvError {
+                        code: u32::MAX,
+                        msg: "missing or invalid shader JSON reflection".into(),
+                    })
+                };
+                sym::<Destroy>(h, "IRShaderReflectionDestroy")(refl);
+                let json = json?;
+                let stage_in_lib = stage_in_res?;
+
+                let lib = sym::<Create>(h, "IRMetalLibBinaryCreate")();
+                let r = if sym::<GetLib>(h, "IRObjectGetMetalLibBinary")(out, stage, lib) {
+                    let n = sym::<LibSize>(h, "IRMetalLibGetBytecodeSize")(lib);
+                    let mut v = vec![0u8; n];
+                    sym::<LibBytes>(h, "IRMetalLibGetBytecode")(lib, v.as_mut_ptr());
+                    Ok((v, stage_in_lib, json))
+                } else {
+                    Err(ConvError {
+                        code: u32::MAX,
+                        msg: "no metallib for vertex geometry-emulation stage".into(),
+                    })
+                };
+                sym::<Destroy>(h, "IRMetalLibBinaryDestroy")(lib);
+                r
+            }
+        })
+    }
+
     fn reflect_json(&self, object: *const c_void, stage: i32) -> Result<String, ConvError> {
-        type CopyJson = unsafe extern "C" fn(*const c_void) -> *const c_char;
-        type ReleaseStr = unsafe extern "C" fn(*const c_char);
         let fail = || ConvError {
             code: u32::MAX,
             msg: "missing or invalid shader JSON reflection".into(),
         };
-        // SAFETY: the converter's documented C API; reflection and string are freed before return.
+        // SAFETY: the converter's documented C API; reflection is freed before return.
         unsafe {
-            let copy_ptr = libc::dlsym(self.h, c"IRShaderReflectionCopyJSONString".as_ptr());
-            let rel_ptr = libc::dlsym(self.h, c"IRShaderReflectionReleaseString".as_ptr());
-            if copy_ptr.is_null() || rel_ptr.is_null() {
-                return Err(fail());
-            }
-            let copy_json: CopyJson = std::mem::transmute_copy(&copy_ptr);
-            let release_str: ReleaseStr = std::mem::transmute_copy(&rel_ptr);
             let r = sym::<Create>(self.h, "IRShaderReflectionCreate")();
             if r.is_null() {
                 return Err(fail());
@@ -841,16 +1071,38 @@ impl Msc {
                 sym::<Destroy>(self.h, "IRShaderReflectionDestroy")(r);
                 return Err(fail());
             }
-            let s = copy_json(r);
-            let out = if s.is_null() {
+            let out = self.reflect_json_from(r);
+            sym::<Destroy>(self.h, "IRShaderReflectionDestroy")(r);
+            out
+        }
+    }
+
+    /// # Safety
+    /// `refl` must be a live, populated `IRShaderReflection*`.
+    unsafe fn reflect_json_from(&self, refl: *const c_void) -> Result<String, ConvError> {
+        type CopyJson = unsafe extern "C" fn(*const c_void) -> *const c_char;
+        type ReleaseStr = unsafe extern "C" fn(*const c_char);
+        let fail = || ConvError {
+            code: u32::MAX,
+            msg: "missing or invalid shader JSON reflection".into(),
+        };
+        // SAFETY: caller guarantees `refl` is live; returned C string is released before return.
+        unsafe {
+            let copy_ptr = libc::dlsym(self.h, c"IRShaderReflectionCopyJSONString".as_ptr());
+            let rel_ptr = libc::dlsym(self.h, c"IRShaderReflectionReleaseString".as_ptr());
+            if copy_ptr.is_null() || rel_ptr.is_null() {
+                return Err(fail());
+            }
+            let copy_json: CopyJson = std::mem::transmute_copy(&copy_ptr);
+            let release_str: ReleaseStr = std::mem::transmute_copy(&rel_ptr);
+            let s = copy_json(refl);
+            if s.is_null() {
                 Err(fail())
             } else {
                 let text = CStr::from_ptr(s).to_string_lossy().into_owned();
                 release_str(s);
                 Ok(text)
-            };
-            sym::<Destroy>(self.h, "IRShaderReflectionDestroy")(r);
-            out
+            }
         }
     }
 
@@ -936,7 +1188,7 @@ impl Msc {
         target: Option<&Target>,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let h = self.h;
-        self.compiled(dxil, entry, layout, dual_source, false, target, |out| {
+        self.compiled(dxil, entry, layout, dual_source, false, false, target, |_comp, out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.
             unsafe {
                 let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
@@ -964,7 +1216,7 @@ impl Msc {
         })
     }
 
-    /// Compiles `dxil` and hands the converter's output object to `f`.
+    /// Compiles `dxil` and hands the converter's compiler and output object to `f`.
     #[allow(clippy::too_many_arguments)]
     fn compiled<T>(
         &self,
@@ -973,8 +1225,9 @@ impl Msc {
         layout: Option<&RootLayout>,
         dual_source: bool,
         geometry_emulation: bool,
+        separate_stage_in: bool,
         target: Option<&Target>,
-        f: impl FnOnce(*mut c_void) -> Result<T, ConvError>,
+        f: impl FnOnce(*mut c_void, *mut c_void) -> Result<T, ConvError>,
     ) -> Result<T, ConvError> {
         let h = self.h;
         // SAFETY: the symbols are the converter's documented C API; every object is destroyed below.
@@ -991,6 +1244,18 @@ impl Msc {
                 }
                 let set: SetBool = std::mem::transmute_copy(&set);
                 set(comp, true);
+            }
+            if separate_stage_in {
+                let set = libc::dlsym(h, c"IRCompilerSetStageInGenerationMode".as_ptr());
+                if set.is_null() {
+                    sym::<Destroy>(h, "IRCompilerDestroy")(comp);
+                    return Err(ConvError {
+                        code: u32::MAX,
+                        msg: "converter lacks IRCompilerSetStageInGenerationMode".into(),
+                    });
+                }
+                let set: SetStageInMode = std::mem::transmute_copy(&set);
+                set(comp, STAGE_IN_SEPARATE_FUNCTION);
             }
             if self.unaligned_typed(dxil) {
                 let set = libc::dlsym(h, UNALIGNED_TYPED.as_ptr());
@@ -1110,7 +1375,7 @@ impl Msc {
                 };
                 Err(ConvError { code, msg })
             } else {
-                let r = f(out);
+                let r = f(comp, out);
                 sym::<Destroy>(h, "IRObjectDestroy")(out);
                 r
             };
@@ -1450,6 +1715,39 @@ fn vertex_geom_emu_key(
     crate::disk::key(&parts)
 }
 
+fn encode_stage_in_key(stage_in: &[StageInElement]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + stage_in.len() * 32);
+    out.extend_from_slice(&(stage_in.len() as u32).to_le_bytes());
+    for el in stage_in {
+        out.extend_from_slice(&(el.semantic_name.len() as u32).to_le_bytes());
+        out.extend_from_slice(el.semantic_name.as_bytes());
+        out.extend_from_slice(&el.semantic_index.to_le_bytes());
+        out.extend_from_slice(&el.ir_format.to_le_bytes());
+        out.extend_from_slice(&el.input_slot.to_le_bytes());
+        out.extend_from_slice(&el.aligned_byte_offset.to_le_bytes());
+        out.push(u8::from(el.per_instance));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vertex_geom_emu_stage_in_key(
+    dxil: &[u8],
+    layout: &str,
+    stage_in_key: &[u8],
+    unaligned_typed: bool,
+    target: Option<&Target>,
+    id: &str,
+    fast_ir: bool,
+    force_bounds: bool,
+    stage_flags: bool,
+) -> String {
+    let mut parts: Vec<&[u8]> = vec![b"vertex-geom-emu-stagein-v1"];
+    parts.extend(setup_parts(false, unaligned_typed, target, fast_ir, force_bounds, stage_flags));
+    parts.extend([dxil, layout.as_bytes(), stage_in_key, id.as_bytes()]);
+    crate::disk::key(&parts)
+}
+
 fn decode_vertex_geom_emu_cache(bytes: &[u8]) -> Option<(Vec<u8>, String)> {
     let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
     let end = 4usize.checked_add(len)?;
@@ -1459,6 +1757,30 @@ fn decode_vertex_geom_emu_cache(bytes: &[u8]) -> Option<(Vec<u8>, String)> {
         return None;
     }
     Some((lib.to_vec(), json))
+}
+
+fn encode_vertex_geom_emu_stage_in_cache(obj_lib: &[u8], stage_in_lib: &[u8], json: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + json.len() + stage_in_lib.len() + obj_lib.len());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(stage_in_lib.len() as u32).to_le_bytes());
+    out.extend_from_slice(json.as_bytes());
+    out.extend_from_slice(stage_in_lib);
+    out.extend_from_slice(obj_lib);
+    out
+}
+
+fn decode_vertex_geom_emu_stage_in_cache(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, String)> {
+    let json_len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    let stage_in_len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let json_end = 8usize.checked_add(json_len)?;
+    let stage_in_end = json_end.checked_add(stage_in_len)?;
+    let json = std::str::from_utf8(bytes.get(8..json_end)?).ok()?.to_owned();
+    let stage_in_lib = bytes.get(json_end..stage_in_end)?;
+    let obj_lib = bytes.get(stage_in_end..)?;
+    if json.is_empty() || stage_in_lib.is_empty() || obj_lib.is_empty() {
+        return None;
+    }
+    Some((obj_lib.to_vec(), stage_in_lib.to_vec(), json))
 }
 
 fn decode_mesh_cache(bytes: &[u8], wanted: i32) -> Option<(MeshStage, Vec<u8>)> {
@@ -1767,6 +2089,76 @@ mod tests {
         rec.extend_from_slice(payload);
         assert_eq!(decode_vertex_geom_emu_cache(&rec), Some((payload.to_vec(), json.to_string())));
         assert_eq!(decode_vertex_geom_emu_cache(&rec[..3]), None);
+    }
+
+    #[test]
+    fn ir_input_layout_descriptor_matches_msc_c_abi() {
+        assert_eq!(size_of::<IrInputElementDescriptor1>(), 24);
+        assert_eq!(align_of::<IrInputElementDescriptor1>(), 4);
+        assert_eq!(offset_of!(IrInputElementDescriptor1, semantic_index), 0);
+        assert_eq!(offset_of!(IrInputElementDescriptor1, format), 4);
+        assert_eq!(offset_of!(IrInputElementDescriptor1, input_slot), 8);
+        assert_eq!(offset_of!(IrInputElementDescriptor1, aligned_byte_offset), 12);
+        assert_eq!(offset_of!(IrInputElementDescriptor1, instance_data_step_rate), 16);
+        assert_eq!(offset_of!(IrInputElementDescriptor1, input_slot_class), 20);
+
+        assert_eq!(size_of::<IrInputLayoutDescriptor1>(), 1000);
+        assert_eq!(align_of::<IrInputLayoutDescriptor1>(), 8);
+        assert_eq!(offset_of!(IrInputLayoutDescriptor1, semantic_names), 0);
+        assert_eq!(offset_of!(IrInputLayoutDescriptor1, input_element_descs), 248);
+        assert_eq!(offset_of!(IrInputLayoutDescriptor1, num_elements), 992);
+
+        assert_eq!(size_of::<IrVersionedInputLayoutDescriptor>(), 1008);
+        assert_eq!(align_of::<IrVersionedInputLayoutDescriptor>(), 8);
+        assert_eq!(offset_of!(IrVersionedInputLayoutDescriptor, version), 0);
+        assert_eq!(offset_of!(IrVersionedInputLayoutDescriptor, desc_1_0), 8);
+    }
+
+    #[test]
+    fn vertex_geom_emu_stage_in_key_and_cache_codec_roundtrip() {
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let e0 = vec![StageInElement {
+            semantic_name: "POSITION".into(),
+            semantic_index: 0,
+            ir_format: 16,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            per_instance: false,
+        }];
+        let e1 = vec![StageInElement {
+            semantic_name: "POSITION".into(),
+            semantic_index: 0,
+            ir_format: 16,
+            input_slot: 0,
+            aligned_byte_offset: 4,
+            per_instance: false,
+        }];
+        let k0 = encode_stage_in_key(&e0);
+        let k1 = encode_stage_in_key(&e1);
+        assert_ne!(k0, k1);
+        let s0 = vertex_geom_emu_stage_in_key(dxil, layout, &k0, false, None, id, false, false, false);
+        let s1 = vertex_geom_emu_stage_in_key(dxil, layout, &k1, false, None, id, false, false, false);
+        let plain = vertex_geom_emu_key(dxil, layout, false, None, id, false, false, false);
+        assert_ne!(s0, s1);
+        assert_ne!(s0, plain);
+
+        let obj = b"MTLB_OBJ";
+        let stage_in = b"MTLB_STAGE_IN";
+        let json = r#"{"EntryPoint":"main"}"#;
+        let rec = encode_vertex_geom_emu_stage_in_cache(obj, stage_in, json);
+        assert_eq!(
+            decode_vertex_geom_emu_stage_in_cache(&rec),
+            Some((obj.to_vec(), stage_in.to_vec(), json.to_string()))
+        );
+        assert_eq!(decode_vertex_geom_emu_stage_in_cache(&rec[..7]), None);
+        assert_eq!(
+            decode_vertex_geom_emu_stage_in_cache(&encode_vertex_geom_emu_stage_in_cache(b"", stage_in, json)),
+            None
+        );
+        assert_eq!(
+            decode_vertex_geom_emu_stage_in_cache(&encode_vertex_geom_emu_stage_in_cache(obj, b"", json)),
+            None
+        );
     }
 
     /// Minimal DXBC with named parts (bounds-checked parser fixture).
