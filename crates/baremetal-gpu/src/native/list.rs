@@ -4969,6 +4969,8 @@ mod title_view_cost {
 
     #[test]
     fn fresh_and_reset_list_default_blend_factor_to_ones() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::NativeList;
         let mut l = NativeList::<Recording>::default();
         assert_eq!(l.state.draw.blend_factor, [1.0; 4]);
         l.set_blend_factor([0.25, 0.5, 0.75, 1.0]);
