@@ -159,6 +159,31 @@ fn lds_shared_across_the_halves_behind_a_uniform_branch() {
 }
 
 #[test]
+fn adjacent_lds_reads_keep_the_cross_half_data() {
+    let mut w = vec![V_LSHLREV_V1_2_V0];
+    w.extend(DS_WRITE_V0_AT_V1);
+    w.extend([
+        0x4C06_00BF, // v_sub_nc_u32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xBF07_8004, // s_cmp_lg_u32 s4, 0
+        0xBF84_0009, // s_cbranch_scc0 end
+        S_WAITCNT_LGKM,
+    ]);
+    w.extend(DS_READ_V2_AT_V3);
+    w.extend([0xD8D8_0000, 0x0400_0001]); // ds_read_b32 v4, v1
+    w.push(S_WAITCNT_LGKM);
+    w.push(0x4A04_0902); // v_add_nc_u32 v2, v2, v4
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    let got = run(&w, 1, 1);
+    if got.is_empty() {
+        return;
+    }
+    assert_eq!(got, [63; 64]);
+    assert_eq!(run(&w, 1, 0), [CANARY; 64]);
+}
+
+#[test]
 fn the_thread_group_info_sgpr_numbers_the_console_waves() {
     // Two console waves of 64, four host waves. `s5`, the info SGPR (bit 10), holds the wave's
     // index in bits 6-11 and 20-24 and the group's wave count in bits 0-5; `(s5 & 0xfc0)` is

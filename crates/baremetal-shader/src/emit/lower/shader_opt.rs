@@ -64,6 +64,8 @@ pub(super) const FAST_MATH: u32 = 2048;
 pub(super) const FAST_FLUSH: u32 = 4096;
 /// Correct signed zero once for dynamic `v_min3_f32`/`v_max3_f32` (bit-exact).
 pub(super) const MIN_MAX3: u32 = 8192;
+/// Use one barrier for adjacent plain LDS reads in split console flow.
+pub(super) const ADJACENT_LDS_READS: u32 = 131072;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

@@ -8009,7 +8009,20 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
+        if self.console_cf && self.halves && !self.synchronized {
+            // Adjacent plain reads in the same block cannot change the LDS contents.
+            // The first read waits for the producers, and any following write still waits.
+            let follows_read = shader_opt::on(shader_opt::ADJACENT_LDS_READS)
+                && i != 0
+                && [i - 1, i].into_iter().all(|index| {
+                    let load = &self.x.p.blocks[b].insts[index];
+                    matches!(load.fields, Fields::Ds { gds: false, .. })
+                        && matches!(load.name(), "ds_read_b32" | "ds_read2_b32")
+                });
+            if !follows_read {
+                self.group_barrier(self.writes_uavs);
+            }
+        }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -27009,6 +27022,35 @@ mod tests {
             assert_eq!(retry.uav_fences, 2, "the explicit title barrier still fences UAVs, before and after");
             assert_eq!(ordinary.synced_uav_fences + retry.synced_uav_fences, 0);
         }).unwrap();
+    }
+
+    #[test]
+    fn adjacent_lds_reads_remove_only_their_middle_barrier() {
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.extend([0xD8D8_0000, 0x0300_0001]); // ds_read_b32 v3, v1
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        super::super::console_tests::with_body_parts(&body, 64, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let lower = |bits| {
+                super::shader_opt::BITS.with(|enabled| {
+                    let previous = enabled.replace(Some(bits));
+                    let result =
+                        super::lower_program(&converted, false, super::Flow::Console, None);
+                    enabled.set(previous);
+                    result.unwrap()
+                })
+            };
+            let before = lower(0);
+            let after = lower(super::shader_opt::ADJACENT_LDS_READS);
+            assert!(!before.synchronized && !after.synchronized);
+            assert_eq!(after.barriers + 1, before.barriers);
+        })
+        .unwrap();
     }
 
     #[test]
