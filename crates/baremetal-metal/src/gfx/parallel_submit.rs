@@ -1833,21 +1833,33 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
     let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
     let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for (idx, &(d, before)) in active.iter().enumerate() {
-        let barrier_before = before.is_set();
+        let planned_scope = planned
+            .planned_scope
+            .get(idx)
+            .copied()
+            .unwrap_or(if before.is_set() {
+                compute_hazards::PlannedScope::Full
+            } else {
+                compute_hazards::PlannedScope::None
+            });
+        let barrier_before =
+            before.is_set() && planned_scope != compute_hazards::PlannedScope::None;
         let emit_barrier =
             emit_barrier_before_dispatch(idx, barrier_before, skip_leading_barrier);
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
+        let tex_only_planned = planned_scope == compute_hazards::PlannedScope::Textures;
         let mut wave_narrow_scope = None;
         let mut used_resource_barrier = false;
         let narrow_override = !wave_narrow
             && barrier_before
             && barriers_enabled
-            && buffer_only_synth
-            && !pass_buffer_only
-            && !matches!(mode, compute_barriers::Mode::Off);
+            && !matches!(mode, compute_barriers::Mode::Off)
+            && ((buffer_only_synth && !pass_buffer_only) || tex_only_planned);
         if wave_narrow && barriers_enabled && barrier_before {
             let scope = if buffer_only_synth {
                 MTLBarrierScope::Buffers
+            } else if tex_only_planned {
+                compute_barriers::scoped_barrier_scope(false, true, false, true)
             } else {
                 let mut end = idx + 1;
                 while end < active.len() && !active[end].1.is_set() {
@@ -1906,15 +1918,24 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                 wave_wrote_textures = false;
             }
         } else if narrow_override {
-            if emit_barrier
-                && let Some((scope, _)) = Metal::compute_barrier_scope(
+            let override_scope = if tex_only_planned {
+                match mode {
+                    compute_barriers::Mode::Narrow => Some((MTLBarrierScope::Textures, false)),
+                    compute_barriers::Mode::Verify => {
+                        Some((MTLBarrierScope::Buffers | MTLBarrierScope::Textures, true))
+                    }
+                    compute_barriers::Mode::Off => None,
+                }
+            } else {
+                Metal::compute_barrier_scope(
                     mode,
                     barriers_enabled,
                     pass_buffer_only,
                     barrier_before,
                     buffer_only_synth,
                 )
-            {
+            };
+            if emit_barrier && let Some((scope, _)) = override_scope {
                 used_resource_barrier = planned
                     .resource_barriers
                     .get(idx)
@@ -2033,7 +2054,9 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             if frame_time::enabled() {
                 frame_time::count(Metric::Dispatches, 1);
                 frame_time::count(Metric::ComputeDispatches, 1);
-                let metric = if scope.contains(MTLBarrierScope::Textures) {
+                let metric = if scope.contains(MTLBarrierScope::Buffers)
+                    && scope.contains(MTLBarrierScope::Textures)
+                {
                     Metric::ComputeBarriersFull
                 } else {
                     Metric::ComputeBarriersBuffers
@@ -2047,14 +2070,28 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                 if emit_barrier {
                     if used_resource_barrier {
                         frame_time::count(Metric::ComputeBarriersBuffers, 1);
-                    } else if let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
-                        mode,
-                        barriers_enabled,
-                        pass_buffer_only,
-                        barrier_before,
-                        buffer_only_synth,
-                    ) {
-                        let metric = if scope.contains(MTLBarrierScope::Textures) {
+                    } else if let Some((scope, verify_diff)) = if tex_only_planned {
+                        match mode {
+                            compute_barriers::Mode::Narrow => {
+                                Some((MTLBarrierScope::Textures, false))
+                            }
+                            compute_barriers::Mode::Verify => {
+                                Some((MTLBarrierScope::Buffers | MTLBarrierScope::Textures, true))
+                            }
+                            compute_barriers::Mode::Off => None,
+                        }
+                    } else {
+                        Metal::compute_barrier_scope(
+                            mode,
+                            barriers_enabled,
+                            pass_buffer_only,
+                            barrier_before,
+                            buffer_only_synth,
+                        )
+                    } {
+                        let metric = if scope.contains(MTLBarrierScope::Buffers)
+                            && scope.contains(MTLBarrierScope::Textures)
+                        {
                             Metric::ComputeBarriersFull
                         } else {
                             Metric::ComputeBarriersBuffers

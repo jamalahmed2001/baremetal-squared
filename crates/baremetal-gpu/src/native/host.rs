@@ -11174,6 +11174,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             arena.discarded.clear();
             let mut discard_i = 0usize;
+            let mut aliasing_i = 0usize;
             for (ci, c) in l
                 .cmds
                 .iter()
@@ -11185,6 +11186,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 arena.discarded.retain(|d| !Rc::ptr_eq(d, &tex));
                 arena.discarded.push(tex);
                 discard_i += 1;
+            }
+            while aliasing_i < l.aliasing_barriers.len() && l.aliasing_barriers[aliasing_i] <= ci {
+                pending_barrier = pending_barrier.max(BarrierBefore::Aliasing);
+                aliasing_i += 1;
             }
             if let Some(kind) = c.submit_barrier_kind() {
                 pending_barrier = pending_barrier.max(kind);

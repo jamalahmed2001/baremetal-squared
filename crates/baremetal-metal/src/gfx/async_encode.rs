@@ -403,6 +403,7 @@ enum OwnedPass {
 struct OwnedPlan {
     active: Vec<(usize, BarrierBefore)>,
     buffer_only_synthetic: Vec<bool>,
+    planned_scope: Vec<compute_hazards::PlannedScope>,
     resource_barriers: SliceRange,
 }
 
@@ -1119,6 +1120,7 @@ impl OwnedPassBundle {
                         OwnedPlan {
                             active,
                             buffer_only_synthetic: p.buffer_only_synthetic.clone(),
+                            planned_scope: p.planned_scope.clone(),
                             resource_barriers,
                         }
                     });
@@ -1588,6 +1590,7 @@ impl OwnedPassBundle {
                         .map(|&(d_idx, b)| (&compute_storage[idx][d_idx], b))
                         .collect(),
                     buffer_only_synthetic: p.buffer_only_synthetic.clone(),
+                    planned_scope: p.planned_scope.clone(),
                     resource_barriers: self.rebuild_resource_barriers(p),
                 })
             })
@@ -2914,6 +2917,11 @@ mod tests {
                 (&dispatches[2], BarrierBefore::None),
             ],
             buffer_only_synthetic: vec![false, true, false],
+            planned_scope: vec![
+                compute_hazards::PlannedScope::None,
+                compute_hazards::PlannedScope::Buffers,
+                compute_hazards::PlannedScope::None,
+            ],
             resource_barriers: vec![None, Some(vec![r0.clone(), r1.clone()]), None],
         };
         let passes = [Pass::Compute(&dispatches)];
