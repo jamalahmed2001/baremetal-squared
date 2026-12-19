@@ -6091,10 +6091,36 @@ pub(crate) struct Owed {
     /// first. Attached after the commit (the failure is known when the next piece fails to
     /// start), hence the mutex; an attach after the completion pays what is there at once, which
     /// is that order kept.
+    /// Serializes concurrent `pay_refund` callers so later attachments never signal events before
+    /// an earlier attachment's fills finish landing. Taken before `refund`.
+    paying: std::sync::Mutex<()>,
     refund: std::sync::Mutex<Refund>,
     has_refund: std::sync::atomic::AtomicBool,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+}
+
+/// Takes `slot` and runs `pay` under `paying` so concurrent payers execute in attachment order,
+/// returning the taken value after releasing `paying` so held resources drop outside the lock.
+fn pay_slot_ordered<T: Default>(
+    paying: &std::sync::Mutex<()>,
+    slot: &std::sync::Mutex<T>,
+    is_empty: impl Fn(&T) -> bool,
+    pay: impl FnOnce(&T),
+) -> Option<T> {
+    if is_empty(&slot.lock().unwrap_or_else(|e| e.into_inner())) {
+        return None;
+    }
+    let taken = {
+        let _paying = paying.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()));
+        if is_empty(&taken) {
+            return None;
+        }
+        pay(&taken);
+        taken
+    };
+    Some(taken)
 }
 
 /// Fills (buffer, offset, length, byte) and then events (raised, never lowered) an [`Owed`] pays
@@ -6143,6 +6169,7 @@ impl Owed {
             events,
             fills,
             signals,
+            paying: std::sync::Mutex::new(()),
             refund: std::sync::Mutex::default(),
             has_refund: std::sync::atomic::AtomicBool::new(false),
             completed: std::sync::atomic::AtomicBool::new(false),
@@ -6188,26 +6215,31 @@ impl Owed {
 
     /// Writes each refunded fill, in order, then raises each refunded event (never lowers it).
     /// Called from the completion handler, so a waiter sees the writes and the signals only after
-    /// this command buffer's passes have run — the order the console kept. They are taken out
-    /// under the lock, so the handler and a racing attach never both pay them (a second payment
-    /// could overwrite a newer value the title wrote in between).
+    /// this command buffer's passes have run — the order the console kept. Payment runs under
+    /// `paying` so a racing attach cannot signal a later event while an earlier fill is landing,
+    /// and retained buffers/events drop after releasing `paying`.
     fn pay_refund(&self) {
-        let refund = std::mem::take(&mut *self.refund.lock().unwrap_or_else(|e| e.into_inner()));
-        if refund.fills.is_empty() && refund.events.is_empty() {
+        let Some(refund) = pay_slot_ordered(
+            &self.paying,
+            &self.refund,
+            |r| r.fills.is_empty() && r.events.is_empty(),
+            |refund| {
+                for (buf, off, len, value) in refund.fills.iter() {
+                    // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
+                    unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                crate::encode_parallel::signal_events_cpu(&refund.events);
+            },
+        ) else {
             return;
-        }
-        for (buf, off, len, value) in refund.fills.iter() {
-            // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-            unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        crate::encode_parallel::signal_events_cpu(&refund.events);
+        };
+        let (fills_len, events_len) = (refund.fills.len(), refund.events.len());
+        drop(refund);
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
-                "metal: paid {} value writes and {} signals the GPU could not take (a piece boundary or a refused re-encode), after its earlier passes",
-                refund.fills.len(),
-                refund.events.len()
+                "metal: paid {fills_len} value writes and {events_len} signals the GPU could not take (a piece boundary or a refused re-encode), after its earlier passes",
             );
         }
     }
@@ -6261,6 +6293,13 @@ struct Flight {
 /// buffers complete take it for reading.
 #[cfg(test)]
 pub(crate) static FLIGHTS_IN_TESTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Held while lost/drained flights are paid on the CPU so concurrent callers pay in serial order.
+/// Taken before [`FLIGHTS`]; nothing paid under it acquires [`FLIGHTS`].
+static RECOVER_PAYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Lowest serial currently being paid under [`RECOVER_PAYING`] (`u64::MAX` when idle), so
+/// [`work_done`] treats flights mid-recovery as still owed.
+static RECOVER_PAYING_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Committed command buffers Metal has not reported on, oldest first, and per queue the newest
 /// serial Metal failed and when.
@@ -6360,16 +6399,17 @@ pub(crate) fn work_mark() -> u64 {
 }
 
 /// Whether Metal has reported on every committed command buffer with a serial below `mark`
-/// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
-/// that asks, so none below `mark` is still being encoded.
+/// (completed, failed, or fully paid as lost). A command buffer is made and committed on the
+/// thread that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     if !async_encode::committed_past(mark) {
         return false;
     }
     if MIN_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) >= mark {
-        return true;
+        return RECOVER_PAYING_MIN.load(std::sync::atomic::Ordering::Acquire) >= mark;
     }
-    flights().iter().all(|f| f.serial >= mark)
+    let all_past = flights().iter().all(|f| f.serial >= mark);
+    all_past && RECOVER_PAYING_MIN.load(std::sync::atomic::Ordering::Acquire) >= mark
 }
 
 /// The host may subscribe to command-buffer completion to drive fence publication.
@@ -6436,22 +6476,68 @@ pub fn recover_lost() -> usize {
     recover_lost_after(LOST_BEHIND_A_FAILURE, LOST_ANYWAY)
 }
 
+/// Drains every item matching `is_due` from `queue` and pays them in ascending serial order under
+/// `paying`, while publishing the lowest serial still being paid into `paying_min` (`u64::MAX`
+/// when idle). Returns the paid items so callers drop held resources after releasing `paying`.
+fn settle_ordered<T>(
+    paying: &std::sync::Mutex<()>,
+    queue: &std::sync::Mutex<std::collections::VecDeque<T>>,
+    paying_min: &std::sync::atomic::AtomicU64,
+    serial_of: impl Fn(&T) -> u64,
+    mut is_due: impl FnMut(&T) -> bool,
+    mut on_drained: impl FnMut(&std::collections::VecDeque<T>),
+    mut pay: impl FnMut(&T),
+) -> Vec<T> {
+    // Nothing of ours to pay: do not wait on another thread's payment.
+    {
+        let q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.iter().any(&mut is_due) {
+            return Vec::new();
+        }
+    }
+    struct ClearPaying<'a>(&'a std::sync::atomic::AtomicU64);
+    impl Drop for ClearPaying<'_> {
+        fn drop(&mut self) {
+            self.0.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let due = {
+        let _paying = paying.lock().unwrap_or_else(|e| e.into_inner());
+        let due = {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut taken, kept): (Vec<T>, Vec<T>) = q.drain(..).partition(&mut is_due);
+            *q = kept.into();
+            taken.sort_unstable_by_key(&serial_of);
+            if let Some(first) = taken.first() {
+                paying_min.store(serial_of(first), std::sync::atomic::Ordering::Release);
+            }
+            on_drained(&q);
+            taken
+        };
+        let _clear = ClearPaying(paying_min);
+        for item in &due {
+            pay(item);
+        }
+        due
+    };
+    due
+}
+
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::Duration) -> usize {
     let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let lost: Vec<Flight> = {
-        let mut flying = flights();
-        let is_lost = |f: &Flight| {
-            f.since.elapsed() >= anyway
-                || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
-        };
-        let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
-        *flying = kept.into();
-        update_min_in_flight(&flying, false);
-        lost
+    let is_lost = |f: &Flight| {
+        f.since.elapsed() >= anyway
+            || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
     };
-    for f in &lost {
-        f.owed.recover();
-    }
+    let lost = settle_ordered(
+        &RECOVER_PAYING,
+        &FLIGHTS,
+        &RECOVER_PAYING_MIN,
+        |f| f.serial,
+        is_lost,
+        |flying| update_min_in_flight(flying, false),
+        |f| f.owed.recover(),
+    );
     if !lost.is_empty() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -6642,6 +6728,168 @@ mod residency_gate_tests {
     }
 }
 
+#[cfg(test)]
+mod ordered_payment_tests {
+    use super::{pay_slot_ordered, settle_ordered};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    /// Many threads draining finished/lost serials at once pay every serial once, in strict
+    /// ascending order, while `paying_min` keeps observers from treating a mid-payment serial as
+    /// done, and a caller with nothing due returns without waiting on another thread's payment.
+    #[test]
+    fn what_finished_serials_owe_is_paid_in_order_by_many_threads() {
+        const SERIALS: u64 = 1500;
+        let paying = Mutex::new(());
+        let queue: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+        let paying_min = AtomicU64::new(u64::MAX);
+        let min_in_flight = AtomicU64::new(0);
+        let done = AtomicU64::new(0);
+        let paid: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let premature_done = AtomicU64::new(0);
+
+        let is_work_done = |mark: u64| -> bool {
+            if min_in_flight.load(Ordering::Acquire) >= mark {
+                return paying_min.load(Ordering::Acquire) >= mark;
+            }
+            let all_past = queue.lock().unwrap().iter().all(|&s| s >= mark);
+            all_past && paying_min.load(Ordering::Acquire) >= mark
+        };
+
+        let pay = |&serial: &u64| {
+            if serial % 7 == 0 {
+                std::thread::sleep(Duration::from_micros(40));
+            } else if serial % 3 == 0 {
+                std::thread::yield_now();
+            }
+            // While `serial` is still being paid, `mark = serial + 1` must NOT report done.
+            if is_work_done(serial + 1) {
+                premature_done.fetch_add(1, Ordering::Relaxed);
+            }
+            paid.lock().unwrap().push(serial);
+        };
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while paid.lock().unwrap().len() < SERIALS as usize {
+                        let d = done.load(Ordering::Acquire);
+                        let _ = settle_ordered(
+                            &paying,
+                            &queue,
+                            &paying_min,
+                            |&x| x,
+                            |&x| x <= d,
+                            |q| {
+                                let next_min = q.front().copied().unwrap_or(d + 1);
+                                min_in_flight.store(next_min, Ordering::Release);
+                            },
+                            pay,
+                        );
+                    }
+                });
+            }
+            for serial in 1..=SERIALS {
+                {
+                    let mut q = queue.lock().unwrap();
+                    q.push_back(serial);
+                    let next_min = q.front().copied().unwrap_or(serial + 1);
+                    min_in_flight.store(next_min, Ordering::Release);
+                }
+                done.store(serial, Ordering::Release);
+                if serial % 11 == 0 {
+                    std::thread::sleep(Duration::from_micros(30));
+                }
+            }
+        });
+
+        let paid = paid.into_inner().unwrap();
+        let first_inversion = paid.windows(2).find(|w| w[0] >= w[1]);
+        assert_eq!(
+            (paid.len() as u64, first_inversion),
+            (SERIALS, None),
+            "later serial paid before earlier one"
+        );
+        assert_eq!(premature_done.load(Ordering::Relaxed), 0, "work_done passed an unpaid serial");
+        assert_eq!(paying_min.load(Ordering::Acquire), u64::MAX);
+
+        // Fast path: with nothing due, a caller returns immediately even while `paying` is held.
+        let held = paying.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let res = settle_ordered(&paying, &queue, &paying_min, |&x| x, |_| true, |_| {}, |_| {});
+                tx.send(res.len()).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok(0));
+        });
+        drop(held);
+    }
+
+    /// Concurrent `pay_slot_ordered` callers (as when `attach_refund` races a completion handler
+    /// on the same `Owed`) execute payment in strict attachment order and drop resources outside
+    /// the payment lock.
+    #[test]
+    fn pay_slot_ordered_serializes_racing_attachments_and_drops_outside_lock() {
+        let paying = Mutex::new(());
+        let slot: Mutex<Vec<u64>> = Mutex::new(vec![1]);
+        let first_started = AtomicBool::new(false);
+        let first_done = AtomicBool::new(false);
+        let second_saw_first_incomplete = AtomicBool::new(false);
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let paying_ref = &paying;
+        let slot_ref = &slot;
+        let started_ref = &first_started;
+        let done_ref = &first_done;
+
+        std::thread::scope(|s| {
+            let t1 = s.spawn(move || {
+                pay_slot_ordered(paying_ref, slot_ref, Vec::is_empty, |items| {
+                    assert_eq!(items, &[1]);
+                    started_ref.store(true, Ordering::Release);
+                    release_first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    done_ref.store(true, Ordering::Release);
+                })
+            });
+            while !first_started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Attach a second batch while the first is still paying, then race to pay it.
+            slot.lock().unwrap().push(2);
+            let t2 = s.spawn(|| {
+                pay_slot_ordered(&paying, &slot, Vec::is_empty, |items| {
+                    assert_eq!(items, &[2]);
+                    if !first_done.load(Ordering::Acquire) {
+                        second_saw_first_incomplete.store(true, Ordering::Relaxed);
+                    }
+                })
+            });
+            std::thread::sleep(Duration::from_millis(15));
+            release_first_tx.send(()).unwrap();
+            assert_eq!(t1.join().unwrap(), Some(vec![1]));
+            assert_eq!(t2.join().unwrap(), Some(vec![2]));
+        });
+        assert!(!second_saw_first_incomplete.load(Ordering::Relaxed));
+
+        // Returned items drop outside `paying`: taking `paying.try_lock()` inside Drop succeeds.
+        let dropped_outside_lock = AtomicBool::new(false);
+        struct DropCheck<'a>(&'a Mutex<()>, &'a AtomicBool);
+        impl Drop for DropCheck<'_> {
+            fn drop(&mut self) {
+                self.1.store(self.0.try_lock().is_ok(), Ordering::Relaxed);
+            }
+        }
+        let check_slot: Mutex<Option<DropCheck<'_>>> =
+            Mutex::new(Some(DropCheck(&paying, &dropped_outside_lock)));
+        let taken = pay_slot_ordered(&paying, &check_slot, Option::is_none, |_| {});
+        assert!(taken.is_some());
+        drop(taken);
+        assert!(dropped_outside_lock.load(Ordering::Relaxed));
+    }
+}
+
 /// The process's residency sets (each heap's and the pool's), weakly, so a stop can give back what
 /// they hold before the process exits ([`stop_gpu`]).
 pub(crate) struct TrackedSets(pub(crate) Vec<objc2::rc::Weak<ProtocolObject<dyn MTLResidencySet>>>);
@@ -6758,10 +7006,15 @@ fn wake_and_drain(
         );
         drain_until(start + longest);
     }
-    let left: Vec<Flight> = flights().drain(..).collect();
-    for f in &left {
-        f.owed.recover();
-    }
+    let left = settle_ordered(
+        &RECOVER_PAYING,
+        &FLIGHTS,
+        &RECOVER_PAYING_MIN,
+        |f| f.serial,
+        |_| true,
+        |flying| update_min_in_flight(flying, false),
+        |f| f.owed.recover(),
+    );
     (in_flight, left.len())
 }
 
