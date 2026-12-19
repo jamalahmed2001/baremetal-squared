@@ -551,7 +551,8 @@ fn paired_lds_fences_a_join_read_after_an_else_read_and_clears_after_s_barrier()
     .unwrap();
     for reverse in [false, true] {
         let got = paired.values.as_ref().unwrap().run_paired(64, reverse);
-        assert_eq!(got.barriers, 9, "no extra lds_fence immediately after s_barrier");
+        // 9 plus the UAV fences before and after each of the two s_barriers.
+        assert_eq!(got.barriers, 13, "no extra lds_fence immediately after s_barrier");
         assert_eq!(got.output, vec![77; 128], "reverse={reverse}");
     }
 }

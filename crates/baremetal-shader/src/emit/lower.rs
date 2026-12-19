@@ -164,6 +164,8 @@ pub(crate) struct Lowered {
     pub barrier_modes: Vec<i64>,
     #[cfg(test)]
     pub uav_fences: usize,
+    #[cfg(test)]
+    pub synced_uav_fences: usize,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -3055,7 +3057,7 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             wave_size: self.s.wave_size,
             barriers: if cfg!(test) || shader_opt::on(shader_opt::LOCKSTEP_FIRST) {
-                self.s.m.written_calls("dx.op.barrier")
+                self.s.m.group_sync_count()
             } else {
                 0
             },
@@ -3063,6 +3065,8 @@ impl<'a> Lower<'a> {
             barrier_modes: self.s.m.written_barrier_modes(),
             #[cfg(test)]
             uav_fences: self.s.m.uav_fence_count(),
+            #[cfg(test)]
+            synced_uav_fences: self.s.m.synced_uav_fence_count(),
             #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
@@ -8286,11 +8290,16 @@ impl<'a> Lower<'a> {
     /// Synchronize the group and fence LDS. Console waits before an s_barrier
     /// also make UAV writes visible, so those barriers can request a UAV fence,
     /// in the form [`Options::barrier_fence`](super::Options) names.
+    /// By default (`BarrierFence::Translator`), the UAV fence goes in calls of
+    /// its own before and after the rendezvous: Apple's converter lowers a
+    /// combined `1 | 2 | 8` to an execution-only rendezvous after a device
+    /// fence, so LDS reads after it were unordered (#323).
     fn group_barrier(&mut self, fence_uavs: bool) {
         let modes: &[u32] = match (fence_uavs, self.barrier_fence) {
             (false, _) | (true, BarrierFence::LdsOnly) => &[1 | 8],
             (true, BarrierFence::Split) => &[2, 1 | 8],
-            (true, BarrierFence::Translator | BarrierFence::Combined) => &[1 | 2 | 8],
+            (true, BarrierFence::Combined) => &[1 | 2 | 8],
+            (true, BarrierFence::Translator) => &[2, 1 | 8, 2],
         };
         for &mode in modes {
             let mode = self.s.m.i32(mode);
@@ -26778,7 +26787,8 @@ mod tests {
             ).unwrap();
             assert_eq!(lowered.split_barriers, 1);
             assert_eq!(lowered.barriers, 2);
-            assert_eq!(lowered.uav_fences, 2);
+            assert_eq!(lowered.uav_fences, 4, "a fence before and after each barrier");
+            assert_eq!(lowered.synced_uav_fences, 0, "the rendezvous itself keeps the LDS fence");
         }
     }
 
@@ -26809,19 +26819,23 @@ mod tests {
             let mut converted = parts.clone();
             converted.st = &st;
             let modes = |flow, form| super::lower_program_with(&converted, false, flow, None, crate::emit::Options { barrier_fence: form, ..Default::default() }).unwrap().barrier_modes;
+            let combined = modes(super::Flow::Console, Combined);
             let ordinary = modes(super::Flow::Console, Translator);
             let retry = modes(super::Flow::SplitLdsRetry, Translator);
-            assert!(ordinary.iter().filter(|&&m| m == 11).count() > 1, "{ordinary:?}");
-            assert_eq!(retry.iter().filter(|&&m| m == 11).count(), 1, "{retry:?}");
-            // In place of each combined barrier: itself, an LDS-only one, or a UAV fence then one.
+            assert!(combined.iter().filter(|&&m| m == 11).count() > 1, "{combined:?}");
+            // In place of each combined barrier: itself, an LDS-only one, a UAV fence then one,
+            // or the translator's default UAV fences before and after the LDS rendezvous (#323).
             let each = |of: &[i64], to: &[i64]| -> Vec<i64> {
                 of.iter().flat_map(|&m| if m == 11 { to.to_vec() } else { vec![m] }).collect()
             };
+            assert_eq!(ordinary, each(&combined, &[2, 9, 2]));
+            assert_eq!(retry.iter().filter(|&&m| m == 2).count(), 2, "{retry:?}");
+            assert!(!retry.contains(&11), "{retry:?}");
             for flow in [super::Flow::Console, super::Flow::SplitLdsRetry] {
-                // Combined is the translator's form before #313, in the retry too.
-                assert_eq!(modes(flow, Combined), ordinary);
-                assert_eq!(modes(flow, LdsOnly), each(&ordinary, &[9]));
-                assert_eq!(modes(flow, Split), each(&ordinary, &[2, 9]));
+                // Combined is the translator's form before #313/#323, in the retry too.
+                assert_eq!(modes(flow, Combined), combined);
+                assert_eq!(modes(flow, LdsOnly), each(&combined, &[9]));
+                assert_eq!(modes(flow, Split), each(&combined, &[2, 9]));
             }
         }).unwrap();
     }
@@ -26840,8 +26854,9 @@ mod tests {
             let retry = super::lower_program(&converted, false, super::Flow::SplitLdsRetry, None).unwrap();
             assert!(ordinary.synchronized && retry.synchronized);
             assert_eq!(ordinary.barriers, retry.barriers);
-            assert!(ordinary.uav_fences > 1);
-            assert_eq!(retry.uav_fences, 1, "the explicit title barrier still fences UAVs");
+            assert!(ordinary.uav_fences > 2);
+            assert_eq!(retry.uav_fences, 2, "the explicit title barrier still fences UAVs, before and after");
+            assert_eq!(ordinary.synced_uav_fences + retry.synced_uav_fences, 0);
         }).unwrap();
     }
 

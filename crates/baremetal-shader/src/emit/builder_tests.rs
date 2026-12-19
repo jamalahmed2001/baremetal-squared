@@ -82,11 +82,11 @@ fn lowered(builder_fenced: bool) -> lower::Lowered {
 fn a_builder_programs_coherent_load_and_atomic_are_fenced() {
     let plain = lowered(false);
     assert!(plain.memory, "the accesses are title memory");
-    assert_eq!(plain.barriers, 0, "no fences without the option");
+    assert_eq!(plain.uav_fences, 0, "no fences without the option");
 
     let fenced = lowered(true);
     // One fence before the glc load, one each side of the atomic.
-    assert_eq!(fenced.barriers, 3);
+    assert_eq!(fenced.uav_fences, 3);
     // Global memory fences (mode 2) with the compute group's (mode 8).
     assert_eq!(fenced.barrier_modes, vec![10, 10, 10]);
     // The fences-only slice: title memory is bound as without the option.
