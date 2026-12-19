@@ -894,6 +894,8 @@ fn encode_piece_passes<'p>(
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
     let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
+    // Indices already packed by gap coalesce (CLEAR_PAST_PASS); skipped when reached.
+    let mut gap_coalesced: Vec<usize> = Vec::new();
     let merge_blits = merge_blits_enabled();
     let tbdr_elide = tbdr_load_elide_enabled();
     let mut cleared_colors = ClearedColorTracker::default();
@@ -902,6 +904,10 @@ fn encode_piece_passes<'p>(
     let mut hoisted: Option<HoistedGates> = None;
     let mut n = range.start;
     while n < range.end {
+        if gap_coalesced.iter().any(|&i| i == n) {
+            n += 1;
+            continue;
+        }
         // Defer clear-only folds; encode intervening gap passes (do not jump).
         if clear_fold_enabled()
             && let Pass::Render(c) = &passes[n]
@@ -913,6 +919,38 @@ fn encode_piece_passes<'p>(
             folded_clears.push(c);
             n += 1;
             continue;
+        }
+        // Orphan same-geom clears split by conflict-free gaps → one packed clear encoder.
+        if clear_fold_enabled()
+            && matches!(&passes[n], Pass::Render(rp) if is_clear_only_render(rp))
+            && let Some((idxs, colors, depth)) =
+                plan_gap_coalesced_clear_only(passes, n, range.end)
+        {
+            for &i in &idxs {
+                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+            }
+            match encode_packed_clear_only(shared, cb, colors, depth, order_ref) {
+                Ok(()) => {
+                    wave.has_render = true;
+                    if tbdr_elide {
+                        for &i in &idxs {
+                            if let Pass::Render(c) = &passes[i] {
+                                for att in &c.color {
+                                    if let Some(val) = att.clear {
+                                        cleared_colors.record_clear(att.texture, val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    gap_coalesced.extend(idxs.iter().copied().filter(|&i| i != n));
+                    n += 1;
+                    continue;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
         }
         let pass = &passes[n];
         if tbdr_elide && is_prepared_ambient(ambient_passes, n) {
@@ -3468,17 +3506,70 @@ fn plan_coalesced_clear_only_inner<'a>(
     Some((run_end, colors, depth))
 }
 
-fn encode_coalesced_clear_only_worker(
+/// Gap-aware orphan clear plan (CLEAR_PAST_PASS): pack ≥2 same-geom clears across conflict-free gaps.
+fn plan_gap_coalesced_clear_only<'a>(
+    passes: &'a [Pass<'a, Metal>],
+    start: usize,
+    end: usize,
+) -> Option<(
+    Vec<usize>,
+    Vec<ColorTarget<'a, Metal>>,
+    Option<DepthTarget<'a, Metal>>,
+)> {
+    if start >= end {
+        return None;
+    }
+    let Pass::Render(c0) = &passes[start] else {
+        return None;
+    };
+    if !is_clear_only_render(c0) {
+        return None;
+    }
+    let geom = clear_only_uniform_geom(c0)?;
+    let mut idxs = vec![start];
+    let mut colors = Vec::new();
+    let mut depth = None;
+    if !try_extend_coalesced_clears(&mut colors, &mut depth, c0) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    push_cleared_tex_keys(c0, &mut keys);
+    let mut i = start + 1;
+    while i < end {
+        match &passes[i] {
+            Pass::Render(rp)
+                if !is_clear_only_render(rp)
+                    && idxs.iter().any(|&j| {
+                        matches!(&passes[j], Pass::Render(c) if clear_fold_compatible(c, rp))
+                    }) =>
+            {
+                return None;
+            }
+            Pass::Render(rp) if is_skippable_noop_render(rp) => i += 1,
+            Pass::Render(rp) if is_clear_only_render(rp) => {
+                if !clear_only_matches_geom(rp, geom)
+                    || !try_extend_coalesced_clears(&mut colors, &mut depth, rp)
+                {
+                    break;
+                }
+                push_cleared_tex_keys(rp, &mut keys);
+                idxs.push(i);
+                i += 1;
+            }
+            other if pass_may_touch_cleared(other, &keys) => break,
+            _ => i += 1,
+        }
+    }
+    (idxs.len() >= 2).then_some((idxs, colors, depth))
+}
+
+fn encode_packed_clear_only(
     shared: &WorkerShared<'_>,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
-    passes: &[Pass<'_, Metal>],
-    ambient_passes: &[Option<ambient::PreparedAmbient>],
-    start: usize,
-    run_end: usize,
+    colors: Vec<ColorTarget<'_, Metal>>,
+    depth: Option<DepthTarget<'_, Metal>>,
     order: Ordering<'_>,
 ) -> Result<(), String> {
-    let (_, colors, depth) = plan_coalesced_clear_only_inner(passes, start, run_end)
-        .ok_or("coalesced clear-only run vanished")?;
     let rp = RenderPass {
         color: colors,
         depth,
@@ -3490,20 +3581,54 @@ fn encode_coalesced_clear_only_worker(
     let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
         return Ok(());
     };
-    if adjacent_clear_dontcare_enabled() {
-        let next = passes.get(run_end);
-        let ambient_blocked =
-            (start..=run_end).any(|k| is_prepared_ambient(ambient_passes, k));
-        if !ambient_blocked {
-            let (kd, ks) = adjacent_clear_kills_depth_stencil(&rp, next);
-            apply_adjacent_clear_dontcare_stores(
-                &desc,
-                &rp,
-                adjacent_clear_color_kill_mask(&rp, next),
-                kd,
-                ks,
-            );
-        }
+    let e = Encoding(
+        cb.renderCommandEncoderWithDescriptor(&desc)
+            .ok_or_else(|| render_encoder_error(&rp))?,
+    );
+    if let Some(o) = order {
+        o.wait_render(&e, render_allows_rr_frag_wait(&rp));
+        o.update_render(&e);
+    }
+    e.end();
+    Ok(())
+}
+
+fn encode_coalesced_clear_only_worker(
+    shared: &WorkerShared<'_>,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    run_end: usize,
+    order: Ordering<'_>,
+) -> Result<(), String> {
+    let (_, colors, depth) = plan_coalesced_clear_only_inner(passes, start, run_end)
+        .ok_or("coalesced clear-only run vanished")?;
+    if !adjacent_clear_dontcare_enabled() {
+        return encode_packed_clear_only(shared, cb, colors, depth, order);
+    }
+    let rp = RenderPass {
+        color: colors,
+        depth,
+        draws: Vec::new(),
+        barrier_before: false,
+        discard_color_mask: 0,
+        discard_depth: false,
+    };
+    let Some((desc, _, _)) = prepare_render_pass_desc(shared.dev, &rp, false)? else {
+        return Ok(());
+    };
+    let next = passes.get(run_end);
+    let ambient_blocked = (start..=run_end).any(|k| is_prepared_ambient(ambient_passes, k));
+    if !ambient_blocked {
+        let (kd, ks) = adjacent_clear_kills_depth_stencil(&rp, next);
+        apply_adjacent_clear_dontcare_stores(
+            &desc,
+            &rp,
+            adjacent_clear_color_kill_mask(&rp, next),
+            kd,
+            ks,
+        );
     }
     let e = Encoding(
         cb.renderCommandEncoderWithDescriptor(&desc)
@@ -5242,6 +5367,307 @@ mod coalesced_clear_only_tests {
         assert!(
             plan_coalesced_clear_only_inner(&alone, 0, alone.len()).is_none(),
             "clear + trailing noop alone must not count as a coalesced multi-clear run"
+        );
+    }
+
+    fn buffer_only_access() -> baremetal_backend::backend::HeapAccess<'static> {
+        baremetal_backend::backend::HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn tex_capable_access() -> baremetal_backend::backend::HeapAccess<'static> {
+        baremetal_backend::backend::HeapAccess {
+            buffer_only: false,
+            writes_textures: false,
+            all_writes: false,
+            ..buffer_only_access()
+        }
+    }
+
+    fn test_cs(m: &Metal) -> crate::metal::Pipeline {
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    kernel void k(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                        o[i] = i;
+                    }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        crate::metal::Pipeline(
+            m.dev
+                .newComputePipelineStateWithFunction_error(
+                    &lib
+                        .newFunctionWithName(&objc2_foundation::NSString::from_str("k"))
+                        .unwrap(),
+                )
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        )
+    }
+
+    fn buffer_only_dispatch<'a>(
+        cs: &'a crate::metal::Pipeline,
+        barrier_before: baremetal_backend::backend::BarrierBefore,
+    ) -> baremetal_backend::backend::Dispatch<'a, Metal> {
+        baremetal_backend::backend::Dispatch {
+            pipeline: cs,
+            root: baremetal_backend::backend::RootArgs::default(),
+            resources: Vec::new(),
+            heaps: baremetal_backend::backend::Heaps::default(),
+            heap_access: buffer_only_access(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before,
+        }
+    }
+
+    #[test]
+    fn gap_coalesce_packs_clears_across_buffer_only_compute() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let d = depth_tex(&m);
+        let cs = test_cs(&m);
+        let dispatch = buffer_only_dispatch(
+            &cs,
+            baremetal_backend::backend::BarrierBefore::None,
+        );
+        let passes = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear_depth(&d, 1.0)),
+        ];
+        // Contiguous planner stops at Compute.
+        assert!(
+            plan_coalesced_clear_only_inner(&passes, 0, passes.len()).is_none(),
+            "contiguous coalesce must still stop at intervening Compute"
+        );
+        let (idxs, colors, depth) =
+            plan_gap_coalesced_clear_only(&passes, 0, passes.len()).expect("gap coalesce");
+        assert_eq!(idxs, vec![0, 2, 4]);
+        assert_eq!(colors.len(), 2);
+        assert!(depth.is_some());
+        assert!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), true).is_none(),
+            "orphan clears with no draw target must not fold"
+        );
+    }
+
+    #[test]
+    fn gap_coalesce_ignores_barrier_before_on_buffer_only_gap() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let cs = test_cs(&m);
+        // barrier_before does not touch cleared textures; CLEAR_PAST_PASS still packs.
+        let dispatch = buffer_only_dispatch(
+            &cs,
+            baremetal_backend::backend::BarrierBefore::Title,
+        );
+        let passes = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        let (idxs, colors, _) =
+            plan_gap_coalesced_clear_only(&passes, 0, passes.len()).expect("gap");
+        assert_eq!(idxs, vec![0, 2]);
+        assert_eq!(colors.len(), 2);
+    }
+
+    #[test]
+    fn gap_coalesce_fails_closed_on_tex_capable_compute_or_touching_blit() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let cs = test_cs(&m);
+        let mut dispatch = buffer_only_dispatch(
+            &cs,
+            baremetal_backend::backend::BarrierBefore::None,
+        );
+        dispatch.heap_access = tex_capable_access();
+        let blocked_cs = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        assert!(
+            plan_gap_coalesced_clear_only(&blocked_cs, 0, blocked_cs.len()).is_none(),
+            "tex-capable compute must flush before absorbing a later clear"
+        );
+
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let blit = Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+            src: &a,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [1, 1, 1],
+            dst: (&buf, ptr),
+            len: 4,
+            row_pitch: 4,
+            slice_pitch: 4,
+        }]);
+        let blocked_blit = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            blit,
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        assert!(
+            plan_gap_coalesced_clear_only(&blocked_blit, 0, blocked_blit.len()).is_none(),
+            "blit that reads a pending cleared tex must not gap-coalesce past it"
+        );
+    }
+
+    #[test]
+    fn gap_coalesce_parent_texture_alias_blocks_past_sibling_view_blit() {
+        let Ok(m) = Metal::new() else { return };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = baremetal_backend::resources::TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.render_target = true;
+        let parent = m.create_texture(&desc).unwrap();
+        let slice0 = m
+            .create_texture_view(
+                &parent,
+                &baremetal_backend::resources::ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: baremetal_backend::resources::ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        let slice0_sibling = {
+            let mut b = slice0.shallow_snapshot();
+            // SAFETY: mip0/slice0 view of parent matching slice0.
+            b.tex = unsafe {
+                parent
+                    .tex
+                    .newTextureViewWithPixelFormat_textureType_levels_slices(
+                        slice0.tex.pixelFormat(),
+                        slice0.tex.textureType(),
+                        objc2_foundation::NSRange {
+                            location: 0,
+                            length: 1,
+                        },
+                        objc2_foundation::NSRange {
+                            location: 0,
+                            length: 1,
+                        },
+                    )
+            }
+            .unwrap();
+            b
+        };
+        assert!(tex_ptr(&slice0) != tex_ptr(&slice0_sibling));
+        assert_eq!(
+            cleared_tex_root_key(&slice0),
+            cleared_tex_root_key(&slice0_sibling)
+        );
+        let other = rt_tex(&m);
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        // Blit names the sibling view; root-key alias must still conflict with cleared slice0.
+        let blit = Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+            src: &slice0_sibling,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [1, 1, 1],
+            dst: (&buf, ptr),
+            len: 4,
+            row_pitch: 4,
+            slice_pitch: 4,
+        }]);
+        let passes = [
+            Pass::Render(clear_color(&slice0, [0.0, 0.0, 0.0, 1.0])),
+            blit,
+            Pass::Render(clear_color(&other, [1.0, 0.0, 0.0, 1.0])),
+        ];
+        assert!(
+            plan_gap_coalesced_clear_only(&passes, 0, passes.len()).is_none(),
+            "parentTexture-aliased sibling blit must fail-closed and stop gap coalesce"
+        );
+        let mut keys = Vec::new();
+        push_cleared_tex_keys(match &passes[0] {
+            Pass::Render(c) => c,
+            _ => unreachable!(),
+        }, &mut keys);
+        assert!(
+            keys_touch_tex(&keys, &slice0_sibling),
+            "cleared root key must match sibling view"
+        );
+    }
+
+    #[test]
+    fn gap_coalesce_yields_to_later_fold_target() {
+        let Ok(m) = Metal::new() else { return };
+        let a = rt_tex(&m);
+        let b = rt_tex(&m);
+        let cs = test_cs(&m);
+        let dispatch = buffer_only_dispatch(
+            &cs,
+            baremetal_backend::backend::BarrierBefore::None,
+        );
+        // Clear(A) → CS → Clear(B) → Render(A,B): fold wins; gap coalesce must not steal.
+        let draw = RenderPass {
+            color: vec![
+                ColorTarget {
+                    texture: &a,
+                    clear: None,
+                },
+                ColorTarget {
+                    texture: &b,
+                    clear: None,
+                },
+            ],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let passes = [
+            Pass::Render(clear_color(&a, [0.0, 0.0, 0.0, 1.0])),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear_color(&b, [1.0, 0.0, 0.0, 1.0])),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 3))
+        );
+        assert!(
+            plan_gap_coalesced_clear_only(&passes, 0, passes.len()).is_none(),
+            "gap coalesce must yield when a later fold-compatible target exists"
         );
     }
 }
