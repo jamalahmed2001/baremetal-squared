@@ -7403,6 +7403,7 @@ fn flow_dxgi_format(format: baremetal_backend::resources::Format) -> u32 {
         R16Uint => 57,
         D16Unorm => 55,
         Bc1Srgb => 72,
+        Bc2Srgb => 75,
         Bc3Srgb => 78,
         Bgr5a1Unorm => 86,
         Abgr4Unorm => 115,

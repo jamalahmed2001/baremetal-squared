@@ -200,6 +200,8 @@ fn srgb_pair(f: Format) -> Option<Format> {
         Format::Bgra8UnormSrgb => Format::Bgra8Unorm,
         Format::Bc1 => Format::Bc1Srgb,
         Format::Bc1Srgb => Format::Bc1,
+        Format::Bc2 => Format::Bc2Srgb,
+        Format::Bc2Srgb => Format::Bc2,
         Format::Bc3 => Format::Bc3Srgb,
         Format::Bc3Srgb => Format::Bc3,
         Format::Bc7 => Format::Bc7Srgb,
