@@ -365,6 +365,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         native_f16: false,
         // Fast reciprocals are measured on the Metal host only (zverdvd 68f0d31ad).
         rcp_fast: false,
+        // Conservative HiZ minimum gathers are measured on the Metal host only (zverdvd 497a18deb).
+        min_gather_samples: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,

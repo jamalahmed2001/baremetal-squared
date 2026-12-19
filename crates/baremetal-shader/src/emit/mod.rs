@@ -300,6 +300,8 @@ mod predicate_tests;
 mod rcp_fast_tests;
 #[cfg(test)]
 mod agx_fp16_sat_tests;
+#[cfg(test)]
+mod conservative_hiz_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -378,6 +380,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_CVT_LEAN",
     "BAREMETAL_AGX_FP16_SAT",
     "BAREMETAL_VRT1_FLIP_FACING",
+    "BAREMETAL_CONSERVATIVE_HIZ",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -983,6 +986,12 @@ pub struct Options {
     /// depth and colour passes draw one surface with two programs whose positions must agree to
     /// the last bit. Off by default; part of the shader cache key.
     pub rcp_fast: bool,
+    /// `BAREMETAL_CONSERVATIVE_HIZ=1` (native Metal host, port of zverdvd `497a18deb`): a level-0
+    /// single-channel 2D sample (`image_sample_lz`, 32-bit coords and data) reads the minimum of
+    /// the 2x2 texels a bilinear sample weighs via one `textureGather.f32` and three `FMin`s.
+    /// Set per program for the depth pyramid's first level (`CS_InitDepthPyramid3x3`,
+    /// `2dc602192abf6288`); off by default and part of the shader cache key.
+    pub min_gather_samples: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console
@@ -1055,6 +1064,7 @@ impl Default for Options {
             zero_copy_memory: false,
             native_f16: false,
             rcp_fast: false,
+            min_gather_samples: false,
             rect_list: false,
             extra_params: 0,
             copy_params: [0; 32],

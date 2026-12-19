@@ -457,6 +457,7 @@ fn lower_program_with(
         // programs whose positions must agree to the last bit (port of zverdvd 68f0d31ad).
         lower.rcp_fast =
             options.rcp_fast && matches!(parts.native.stage, HwStage::Cs | HwStage::Ps);
+        lower.min_gather_samples = options.min_gather_samples;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -968,6 +969,8 @@ struct Lower<'a> {
     native_f16: bool,
     /// [`Options::rcp_fast`](super::Options), restricted to compute and pixel stages.
     rcp_fast: bool,
+    /// [`Options::min_gather_samples`](super::Options).
+    min_gather_samples: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1949,6 +1952,7 @@ impl<'a> Lower<'a> {
             frame_seconds_at: None,
             native_f16: false,
             rcp_fast: false,
+            min_gather_samples: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -17631,6 +17635,21 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args)
                 }
+                62 if self.min_gather_samples
+                    && name == "image_sample_lz"
+                    && kind == 2
+                    && dmask.count_ones() == 1
+                    && !*a16
+                    && !*d16 =>
+                {
+                    let m = self.min_gather(c, args, &os[..2], dmask.trailing_zeros());
+                    let Operand::Vector { reg, .. } = *data else {
+                        return Err("an image result");
+                    };
+                    let x = self.as_int(m);
+                    self.write(inst, Reg::V(reg), x, guard);
+                    return Ok(());
+                }
                 62 => {
                     // The level follows the coordinates.
                     let lod = if base == "image_sample_l" {
@@ -17758,6 +17777,28 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Minimum of the 2x2 texels a bilinear sample weighs in `channel`
+    /// (`Options::min_gather_samples`, `BAREMETAL_CONSERVATIVE_HIZ`): one `textureGather.f32`
+    /// and three `FMin`s. `args` holds `[handle, sampler, coord0..coord3]`.
+    fn min_gather(&mut self, c: usize, mut args: Vec<V>, offsets: &[V], channel: u32) -> V {
+        args.extend(offsets);
+        args.push(self.s.m.i32(channel));
+        let g = self.s.op(
+            c,
+            "textureGather.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            73,
+            &args,
+        );
+        let mut m = self.s.m.extract(c, g, 0);
+        for k in 1..4 {
+            let x = self.s.m.extract(c, g, k);
+            m = self.binary(36, m, x);
+        }
+        m
     }
 
     /// The direction a cube sample's face coordinates stand for: the
