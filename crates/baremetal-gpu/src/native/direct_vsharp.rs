@@ -51,6 +51,27 @@ fn record_of(head: [u8; 16]) -> [u8; 12] {
     head[..12].try_into().expect("12 bytes")
 }
 
+/// `claim_parts` early-`None` (incomplete direct_record or unchanged direct_pool stamp); pure reads.
+#[inline]
+pub(super) fn direct_guest_tile_noop(
+    head: [u8; 16],
+    tail: [u8; 16],
+    prev_stamp: Option<&MirrorStamp>,
+    mem_dep_floor: u64,
+    memory: u64,
+) -> bool {
+    let record = record_of(head);
+    let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+    if check != slot_check(&head[4..12], &tail) {
+        return guest_descriptors::direct_record(&record);
+    }
+    prev_stamp.is_some_and(|s| {
+        s.direct_pool_eq(tail)
+            && s.record == record
+            && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
+    })
+}
+
 /// Deferred host metadata updates accumulated while `heap.mirrored` is immutably borrowed during
 /// a tiled table scan (`classify_changes_tiled_guest`).
 pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
@@ -141,21 +162,17 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         memory: u64,
         resources: u64,
     ) -> Option<GuestClaim> {
+        if direct_guest_tile_noop(head, tail, prev_stamp, host.mem_dep_floor.get(), memory) {
+            return None;
+        }
         let record = record_of(head);
         let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
         if check != slot_check(&head[4..12], &tail) {
-            if guest_descriptors::direct_record(&record) {
-                return None;
-            }
+            // `direct_record` incompletes already returned via `direct_guest_tile_noop`.
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
             return Some(GuestClaim::Cpu);
-        }
-        if prev_stamp.is_some_and(|s| {
-            s.direct_pool_eq(tail) && s.record == record && host.stamp_current(s, memory, resources)
-        }) {
-            return None;
         }
         if index < self.slot_count
             && let Some(stamp) = host.try_write_direct_vsharp(
@@ -1039,5 +1056,167 @@ mod tests {
         assert!(!heap.guest.borrow().has_active_or_fallback());
         assert_eq!(heap.heap.slots[3], [0x3000_0800, 0, 1024]);
         assert!(heap.mirrored.borrow().get(&3).is_some_and(|s| s.is_direct_pool()));
+    }
+
+    /// Parallel workers skip unchanged direct_pool stamps; slots/stamps match serial classify.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_direct_guest_tile_noop_matches_serial_classify_spans_guest() {
+        use mirror_cache::PrepMode;
+
+        const N: usize = 512;
+        let mutated = [3usize, 64, 200, 400, 511];
+        let mut records = vec![[0u32; 8]; N];
+        let mut host = NativeHost::new(DirectRecording::default());
+        host.guest_mode = PrepMode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 0x2_0000,
+            memory_entry: None,
+        };
+        host.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+        let start = records.as_mut_ptr() as u64;
+        let heap = host.heap(HeapKind::Resource, start, N).unwrap();
+        *heap.addresses.borrow_mut() =
+            Some(Rc::new(addr::Pages::new(&host.backend, N * 32).unwrap()));
+        *heap.strides.borrow_mut() = Some(Rc::new(
+            addr::Pages::new(&host.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)
+                .unwrap(),
+        ));
+
+        let seed_slot = |i: usize| {
+            if i % 17 == 0 {
+                NULL_VSHARP
+            } else {
+                cbv_vsharp(0x7000_0000 + ((i as u64) % 0x100) * 256, 256)
+            }
+        };
+        let mutate_slot = |i: usize| cbv_vsharp(0x7000_1000 + (i as u64) * 16, 128);
+        for i in 0..N {
+            write_guest_slot(&mut records[i], u32::MAX, (i as u32).wrapping_add(1), seed_slot(i));
+        }
+
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, N)],
+            ..Binding::default()
+        };
+        host.remirror_tables(&roots, Some(&binding));
+        assert!(
+            (0..N).all(|i| heap.mirrored.borrow().get(&i).is_some_and(|s| s.is_direct_pool())),
+            "seed remirror must stamp every slot direct_pool"
+        );
+
+        for &i in &mutated {
+            write_guest_slot(
+                &mut records[i],
+                u32::MAX,
+                (i as u32).wrapping_add(99),
+                mutate_slot(i),
+            );
+        }
+
+        let deps = table_clean::Dependencies {
+            memory: host.memory.generation(),
+            resources: host.resources_epoch.get(),
+            spans: host.spans_made.get(),
+        };
+        let snap = || -> (Vec<[u64; 3]>, Vec<(usize, [u8; 12], [u64; 2], u8)>) {
+            let slots = heap.heap.slots[..N].to_vec();
+            let stamps = (0..N)
+                .filter_map(|i| {
+                    heap.mirrored
+                        .borrow()
+                        .get(&i)
+                        .map(|s| (i, s.record, s.payload, s.flags_u8()))
+                })
+                .collect();
+            (slots, stamps)
+        };
+
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        host.classify_changes_tiled_guest(
+            &heap, 0, N, deps, &mut quick_ser, &mut hits_ser, None, PrepMode::On,
+        );
+        let (slots_ser, stamps_ser) = snap();
+        assert!(
+            quick_ser.is_empty() && hits_ser.is_empty(),
+            "direct coherent path leaves quick empty"
+        );
+        for &i in &mutated {
+            assert_ne!(
+                slots_ser[i][2], 256,
+                "serial must rewrite mutated slot {i}"
+            );
+        }
+
+        // Re-seed stamps, re-apply mutations, classify via parallel spans path.
+        for i in 0..N {
+            write_guest_slot(&mut records[i], u32::MAX, (i as u32).wrapping_add(1), seed_slot(i));
+        }
+        host.remirror_tables(&roots, Some(&binding));
+        for &i in &mutated {
+            write_guest_slot(
+                &mut records[i],
+                u32::MAX,
+                (i as u32).wrapping_add(99),
+                mutate_slot(i),
+            );
+        }
+
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        host.classify_spans_guest(
+            &heap, &[0..N], deps, &mut quick_par, &mut hits_par, None, PrepMode::On,
+        );
+        let (slots_par, stamps_par) = snap();
+
+        assert!(quick_par.is_empty() && hits_par.is_empty());
+        assert_eq!(slots_par, slots_ser, "coherent slot words must match serial");
+        assert_eq!(stamps_par, stamps_ser, "mirror stamps must match serial");
+        // Helper alone: unchanged stamped seed must noop; mutated must not.
+        let head_tail = |i: usize| -> ([u8; 16], [u8; 16]) {
+            let p = (start + i as u64 * 32) as *const u8;
+            // SAFETY: test owns `records` for the full heap.
+            unsafe { (read_volatile_16(p), read_volatile_16(p.add(16))) }
+        };
+        // After parallel classify, mutated stamps match new tails → noop; prove pre-classify helper
+        // on a fresh seed stamp vs mutated bytes via a dedicated slot.
+        let probe = 7usize;
+        write_guest_slot(
+            &mut records[probe],
+            u32::MAX,
+            (probe as u32).wrapping_add(1),
+            seed_slot(probe),
+        );
+        host.remirror_tables(&roots, Some(&binding));
+        let stamp = heap.mirrored.borrow().get(&probe).cloned();
+        let (h0, t0) = head_tail(probe);
+        assert!(direct_guest_tile_noop(
+            h0,
+            t0,
+            stamp.as_ref(),
+            host.mem_dep_floor.get(),
+            host.memory.generation(),
+        ));
+        write_guest_slot(
+            &mut records[probe],
+            u32::MAX,
+            (probe as u32).wrapping_add(99),
+            mutate_slot(probe),
+        );
+        let (h1, t1) = head_tail(probe);
+        assert!(!direct_guest_tile_noop(
+            h1,
+            t1,
+            stamp.as_ref(),
+            host.mem_dep_floor.get(),
+            host.memory.generation(),
+        ));
+        let _ = records;
     }
 }
