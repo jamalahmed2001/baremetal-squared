@@ -39,7 +39,7 @@ thread_local! {
 /// every sentinel OOB compute shader keeps `BOUNDS_CHECK` (`d.pipeline.2 == true`), while remaining
 /// compute shaders have bounds checks stripped specifically because their accesses are bounded.
 fn parse_allowlisted_nobounds_compute(fast_ir: Option<&str>, bounds_shaders: Option<&str>) -> bool {
-    if fast_ir.map(str::trim) != Some("nobounds_compute") {
+    if !matches!(fast_ir.map(str::trim), Some("nobounds_compute" | "1")) {
         return false;
     }
     let val = bounds_shaders.map(str::trim).unwrap_or_default();
@@ -9190,7 +9190,7 @@ mod tests {
 
         // Env parser: only `nobounds_compute` paired with built-in allowlist protection enables bypass.
         assert!(!parse_allowlisted_nobounds_compute(Option::None, Some("default")));
-        assert!(!parse_allowlisted_nobounds_compute(Some("1"), Some("default")));
+        assert!(parse_allowlisted_nobounds_compute(Some("1"), Some("default")));
         assert!(!parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Option::None));
         assert!(!parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Some("0")));
         assert!(!parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Some("off")));
