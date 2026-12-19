@@ -325,6 +325,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_COMPUTE_BUFFER_BARRIERS` | bool | on | unless 0 | stable | 0 disables synthetic compute boundaries for overlapping buffer accesses (#526) (needs `BAREMETAL_CONCURRENT_COMPUTE`) |
 | `BAREMETAL_COMPUTE_DEP_BARRIERS` | enum | off | value | experimental | 1 elides independent compute barriers. verify counts candidates (#681, expires 14 days after merge) |
 | `BAREMETAL_COMPUTE_EXACT_HAZARDS` | enum | 1 | value | experimental | 1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 14 days after merge) (needs `BAREMETAL_COMPUTE_BUFFER_BARRIERS`) |
+| `BAREMETAL_COMPUTE_GATE_OUTPUT_BARRIER` | bool | off | only 1 | experimental | Restricts each compute gate's output barrier to its indirect arguments buffer (needs `BAREMETAL_CONCURRENT_COMPUTE`) |
 | `BAREMETAL_COMPUTE_NARROW_BARRIERS` | enum | 1 | value | experimental | 1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 14 days after merge) |
 | `BAREMETAL_LIST_BOUNDARY_FREE` | bool | off | only 1 | experimental | 1: no implicit full barrier between command lists of one submit; the title's own barriers still order (#681) |
 | `BAREMETAL_COMPUTE_HAZARD_SAME_PIPE_FREE` | bool | on | unless 0 | kill switch | 1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; picture bisection aid for #329 (#681) |

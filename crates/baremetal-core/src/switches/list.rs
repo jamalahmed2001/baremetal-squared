@@ -583,6 +583,8 @@ super::switches! {
         "1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_FUSION: Bool = "off", Metal, Experimental, OnlyOne,
         "1: keep consecutive same-pipeline dispatches in one encoder section (skip buffer-range splits between them; title barriers still split); measurable alone when DEPGRAPH is off or suppressed", requires CONCURRENT_COMPUTE;
+    COMPUTE_GATE_OUTPUT_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
+        "Restricts each compute gate's output barrier to its indirect arguments buffer", requires CONCURRENT_COMPUTE;
     COMPUTE_NARROW_BARRIERS: Enum = "1", Metal, Experimental, Value,
         "1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 14 days after merge)";
     LIST_BOUNDARY_FREE: Bool = "off", Metal, Experimental, OnlyOne,

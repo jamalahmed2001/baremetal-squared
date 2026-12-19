@@ -18,6 +18,8 @@ pub mod encode_worker;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+#[cfg(test)]
+mod gate_barrier_tests;
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
