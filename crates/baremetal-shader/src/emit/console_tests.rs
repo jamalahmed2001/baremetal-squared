@@ -786,3 +786,101 @@ fn paired_v_cmp_class_f32_neg_abs_preserves_denormal_class_4_without_float_ops()
         assert_eq!(got.output, expected, "reverse={reverse}");
     }
 }
+
+fn wave32_body_native(body: &[u32], threads: u32) -> NativeProgram {
+    let mut native = body_native(body, threads, 0);
+    native.wave64 = false;
+    native
+}
+
+/// On RDNA2, `v_writelane_b32` ignores `EXEC`, so writing to an inactive lane under narrowed
+/// `EXEC` must still update that lane in both fast-path and lockstep lowerings (reproduces the
+/// wave-shared BVH stack corruption in half-res RT shadow passes on partial/silhouette tiles).
+#[test]
+fn wave32_v_writelane_ignores_exec_guard_on_inactive_lane() {
+    let body = [
+        0x7E2E_0291, // v_mov_b32 v23, 17
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE8A_0386, // s_mov_b32 s10, 6
+        0xD4C3_000B, 0x0202_0090, // v_cmp_le_u32 s11, 16, v0 (lanes 16..31)
+        0xBE8C_3C0B, // s_and_saveexec_b32 s12, s11 (lane 6 is inactive)
+        0xD761_0017, 0x0001_0CAA, // v_writelane_b32 v23, 42, 6
+        0xD760_000D, 0x0000_1517, // v_readlane_b32 s13, v23, s10 (dynamic lane 6)
+        0x7E04_020D, // v_mov_b32 v2, s13
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+    ];
+    let native = wave32_body_native(&body, 32);
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let options = super::Options { wave32_host: true, ..Default::default() };
+    let expected: Vec<u32> = (0..32).map(|lane| if lane >= 16 { 42 } else { 0 }).collect();
+
+    // Fast path (no divergent branch, straight-line narrowed EXEC).
+    let fast = lower_structured(&native, &p, &structure::structure(&p).unwrap(), options).unwrap();
+    assert_eq!(fast.values.as_ref().unwrap().run(32, &[], false).output, expected, "fast path");
+
+    // Lockstep path (same EXEC narrowing as 52f01bcb9deb1536 / caa50df725bcb2cb).
+    let q = super::lockstep::branches(&p);
+    let st = structure::lockstep(&q).unwrap();
+    let lock = lower_structured(&native, &q, &st, options).unwrap();
+    assert_eq!(lock.values.as_ref().unwrap().run(32, &[], false).output, expected, "lockstep");
+}
+
+/// A Wave32 `v_writelane_b32`/`v_readlane_b32` inside a divergent `s_cbranch_execz` region must be
+/// refused by the per-lane fast path (`DIVERGENT_EXCHANGE`) so the emitter retries in lockstep;
+/// otherwise inactive lanes jump over the lane write and corrupt the wave-shared VGPR stack.
+#[test]
+fn wave32_divergent_writelane_refuses_fast_path_and_preserves_inactive_lane_in_lockstep() {
+    let body = [
+        0x7E2E_0291, // v_mov_b32 v23, 17
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE8A_0386, // s_mov_b32 s10, 6
+        0xD4C3_000B, 0x0202_0090, // v_cmp_le_u32 s11, 16, v0 (lanes 16..31)
+        0xBE8C_3C0B, // s_and_saveexec_b32 s12, s11
+        0xBF88_0005, // s_cbranch_execz restore (skip 5 words)
+        0xD761_0017, 0x0001_0CAA, // v_writelane_b32 v23, 42, 6
+        0xD760_000D, 0x0000_1517, // v_readlane_b32 s13, v23, s10
+        0x7E04_020D, // v_mov_b32 v2, s13
+        0xBEFE_030C, // restore: s_mov_b32 exec_lo, s12
+    ];
+    let native = wave32_body_native(&body, 32);
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let options = super::Options { wave32_host: true, ..Default::default() };
+
+    let err = lower_structured(&native, &p, &structure::structure(&p).unwrap(), options)
+        .err()
+        .expect("per-lane fast path must refuse divergent v_writelane_b32");
+    assert!(
+        matches!(err, ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. }),
+        "unexpected refusal: {err}"
+    );
+
+    let q = super::lockstep::branches(&p);
+    let st = structure::lockstep(&q).unwrap();
+    let lock = lower_structured(&native, &q, &st, options).unwrap();
+    let expected: Vec<u32> = (0..32).map(|lane| if lane >= 16 { 42 } else { 0 }).collect();
+    assert_eq!(lock.values.as_ref().unwrap().run(32, &[], false).output, expected);
+}
+
+/// Positive control: a Wave32 `v_readlane_b32` at a reconvergence point after a divergent
+/// `s_cbranch_execz` diamond is reached by all 32 lanes together and stays on the fast path.
+#[test]
+fn wave32_reconverged_readlane_after_divergent_diamond_stays_on_fast_path() {
+    let body = [
+        0x7E2E_0291, // v_mov_b32 v23, 17
+        0xBE8A_0394, // s_mov_b32 s10, 20
+        0xD4C3_000B, 0x0202_0090, // v_cmp_le_u32 s11, 16, v0 (lanes 16..31)
+        0xBE8C_3C0B, // s_and_saveexec_b32 s12, s11
+        0xBF88_0001, // s_cbranch_execz join (skip 1 word)
+        0x7E2E_02AA, // v_mov_b32 v23, 42 (lanes 16..31 only)
+        0xBEFE_030C, // join: s_mov_b32 exec_lo, s12 (all 32 lanes reconverge)
+        0xD760_000D, 0x0000_1517, // v_readlane_b32 s13, v23, s10 (lane 20 -> 42)
+        0x7E04_020D, // v_mov_b32 v2, s13
+    ];
+    let native = wave32_body_native(&body, 32);
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let options = super::Options { wave32_host: true, ..Default::default() };
+
+    let fast = lower_structured(&native, &p, &structure::structure(&p).unwrap(), options)
+        .expect("reconverged v_readlane_b32 must stay on fast path");
+    assert_eq!(fast.values.as_ref().unwrap().run(32, &[], false).output, vec![42; 32]);
+}

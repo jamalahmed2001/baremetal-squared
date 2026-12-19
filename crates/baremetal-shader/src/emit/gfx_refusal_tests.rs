@@ -5865,7 +5865,10 @@ pub(crate) const SPILLED_JOIN_32: &[u32] = &[
 fn a_32_lane_wave_translates_in_lockstep_where_the_fast_path_refuses() {
     for threads in [32, 64, 256] {
         let fast = emit_cs_by(SPILLED_JOIN_32, false, threads, false, true).err().map(|e| e.to_string());
-        assert!(fast.as_deref().is_some_and(|e| e.contains("a lane mask read as data")), "{threads}: {fast:?}");
+        assert!(
+            fast.as_deref().is_some_and(|e| e.contains(super::lower::DIVERGENT_EXCHANGE)),
+            "{threads}: {fast:?}"
+        );
         if let Err(e) = emit_cs(SPILLED_JOIN_32, false, threads, false) {
             panic!("{threads}: {e}");
         }

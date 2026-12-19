@@ -1027,6 +1027,8 @@ struct Lower<'a> {
     rect_pass: Option<rect::RectPass>,
     /// Per-block common-subexpression cache of page-table lookups ([`Lower::memory_entry`]).
     memory_cache: Map<(usize, V, V, bool), MemoryEntry>,
+    /// Per-block cache for [`Lower::divergent_lane_block`].
+    divergent_lane_cache: Map<usize, bool>,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1985,6 +1987,7 @@ impl<'a> Lower<'a> {
             loaded_inputs: Map::default(),
             rect_pass: None,
             memory_cache: Map::default(),
+            divergent_lane_cache: Map::default(),
         }
     }
 
@@ -12380,10 +12383,11 @@ impl<'a> Lower<'a> {
         // A pixel program's first lane read under a guard: the guard, lowered only if used (#147).
         self.first_lane_inside =
             self.x.st.guards[b][i].filter(|_| self.s.pixel && name == "v_readfirstlane_b32");
-        // A scalar result (`v_readlane`, `v_readfirstlane`) is written
-        // whatever EXEC holds.
+        // A scalar result (`v_readlane`, `v_readfirstlane`) and `v_writelane_b32`
+        // ignore EXEC on RDNA2.
         let mut guard = match v.dst {
             Some(Operand::Scalar { .. }) => None,
+            _ if name == "v_writelane_b32" => None,
             _ => self.guard(b, i)?,
         };
         if let Some(d) = v.dpp {
@@ -13631,6 +13635,13 @@ impl<'a> Lower<'a> {
                     };
                     self.cross_lane(false, outside)?;
                 }
+                if self.x.native.stage == HwStage::Cs
+                    && !self.console_cf
+                    && !self.x.st.lockstep
+                    && self.divergent_lane_block(self.cur_ir)
+                {
+                    return Err(DIVERGENT_EXCHANGE);
+                }
                 let r = if self.mask_data == MaskData::Host {
                     self.read_lane(a, lane)
                 } else {
@@ -13641,8 +13652,8 @@ impl<'a> Lower<'a> {
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
                 let (a, selector) = (s(self, 0)?, s(self, 1)?);
-                let lane = crate::resource::lane_of(v.src[1], self.x.p.wave64)
-                    .map_or(selector, |lane| self.s.m.i32(lane));
+                let lane_const = crate::resource::lane_of(v.src[1], self.x.p.wave64);
+                let lane = lane_const.map_or(selector, |lane| self.s.m.i32(lane));
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -13650,7 +13661,20 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
+                if let Some(lane_const) = lane_const
+                    && let Some(r) = inst.write(Reg::V(reg))
+                    && self.spill_of_missing(r, lane_const)
+                {
+                    return int(self, old);
+                }
                 self.cross_lane(false, outside_compute!("v_writelane_b32"))?;
+                if self.x.native.stage == HwStage::Cs
+                    && !self.console_cf
+                    && !self.x.st.lockstep
+                    && self.divergent_lane_block(self.cur_ir)
+                {
+                    return Err(DIVERGENT_EXCHANGE);
+                }
                 let me = self.lane_index();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
@@ -21631,6 +21655,102 @@ impl<'a> Lower<'a> {
             }),
             _ => false,
         }
+    }
+
+    /// Whether lanes of a console wave may reach IR block `b` unevenly on the per-lane fast path:
+    /// inside a per-lane loop, or control-dependent on a non-uniform branch (a divergent branch
+    /// that can reach `b` and can also reach an exit or enclosing loop back-edge avoiding `b`
+    /// along forward CFG edges). Instructions that ignore `EXEC` (`v_readlane_b32`,
+    /// `v_writelane_b32`) cannot run safely there when inactive lanes branched away, and must retry
+    /// in wave-wide control flow (lockstep / console flow).
+    fn divergent_lane_block(&mut self, b: usize) -> bool {
+        if let Some(&cached) = self.divergent_lane_cache.get(&b) {
+            return cached;
+        }
+        let res = self.compute_divergent_lane_block(b);
+        self.divergent_lane_cache.insert(b, res);
+        res
+    }
+
+    fn compute_divergent_lane_block(&self, b: usize) -> bool {
+        if self.lane_loops().iter().any(|body| body.contains(&b)) {
+            return true;
+        }
+        let p = self.x.p;
+        let n = p.blocks.len();
+        let rank = &self.rpo;
+        if rank[b] == usize::MAX {
+            return false;
+        }
+        // Blocks that can reach `b` along forward edges (excluding back-edges).
+        let mut reaches_b = vec![false; n];
+        let mut work = vec![b];
+        reaches_b[b] = true;
+        while let Some(v) = work.pop() {
+            for &u in &p.blocks[v].preds {
+                if rank[u] < rank[v] && !reaches_b[u] {
+                    reaches_b[u] = true;
+                    work.push(u);
+                }
+            }
+        }
+        // Blocks that can reach a program exit, or a back-edge of a loop containing `b`, without
+        // passing through `b` along forward edges.
+        let mut avoids_b = vec![false; n];
+        for (u, block) in p.blocks.iter().enumerate() {
+            if u != b && rank[u] != usize::MAX && matches!(block.exit, Exit::End | Exit::Indirect) {
+                avoids_b[u] = true;
+                work.push(u);
+            }
+        }
+        // Only compute natural loops when `b` can actually reach itself in the CFG.
+        let mut seen = vec![false; n];
+        let mut cycle_work = p.blocks[b].exit.successors();
+        let mut in_cycle = false;
+        while let Some(x) = cycle_work.pop() {
+            if x == b {
+                in_cycle = true;
+                break;
+            }
+            if rank[x] != usize::MAX && !std::mem::replace(&mut seen[x], true) {
+                cycle_work.extend(p.blocks[x].exit.successors());
+            }
+        }
+        if in_cycle {
+            let loops = wide_loops::natural_loops(p, rank);
+            for (&h, body) in &loops {
+                if !body.contains(&b) {
+                    continue;
+                }
+                for &u in body {
+                    if u != b
+                        && !avoids_b[u]
+                        && p.blocks[u].exit.successors().into_iter().any(|s| s == h)
+                    {
+                        avoids_b[u] = true;
+                        work.push(u);
+                    }
+                }
+            }
+        }
+        while let Some(v) = work.pop() {
+            for &u in &p.blocks[v].preds {
+                if u != b && rank[u] < rank[v] && !avoids_b[u] {
+                    avoids_b[u] = true;
+                    work.push(u);
+                }
+            }
+        }
+        (0..n).any(|u| {
+            u != b
+                && reaches_b[u]
+                && avoids_b[u]
+                && matches!(
+                    self.x.st.exits[u],
+                    LaneExit::Branch { when, .. }
+                        if self.x.st.bools.support(when).into_iter().any(|a| !self.uniform_atom_on(a, u))
+                )
+        })
     }
 
     /// Like [`Self::uniform_atom`], but for a compare evaluated in block `use_b` also accepts VGPR
