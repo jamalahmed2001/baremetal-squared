@@ -855,7 +855,7 @@ fn push_stage_heap_ranges_with<B: GraphicsBackend>(
     if stage.unbounded {
         p.heap_all_stages |= if fragment { STAGE_FRAGMENT } else { STAGE_FIRST };
         p.heap_all_writes |= stage.unbounded_writes;
-        if stage.unbounded_writes {
+        if stage.unbounded_writes && stage.unbounded_textures && stage.unbounded_buffers {
             return;
         }
     }
@@ -11558,6 +11558,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap_access: HeapAccess {
                             all_stages: prep.heap_all_stages,
                             all_writes: prep.heap_all_writes,
+                            heap_write_mask: if !prep.heap_all_writes {
+                                0
+                            } else {
+                                pso.binding.as_ref().map_or(
+                                    baremetal_backend::backend::HEAP_WRITE_BOTH,
+                                    |b| b.effective_unbounded_write_mask(),
+                                )
+                            },
                             ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
                             ranges_complete: prep.heap_ranges_complete,
                             guest_descriptors,
@@ -11881,6 +11889,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             heap_access: HeapAccess {
                                 all_stages: prep.heap_all_stages,
                                 all_writes: prep.heap_all_writes,
+                                heap_write_mask: if prep.heap_all_writes {
+                                    baremetal_backend::backend::HEAP_WRITE_BOTH
+                                } else {
+                                    0
+                                },
                                 ranges: &heap_ranges[prep.heap_ranges.0..prep.heap_ranges.1],
                                 ranges_complete: prep.heap_ranges_complete,
                                 guest_descriptors,

@@ -1842,7 +1842,7 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     w.heap_access.buffer_only
                         && !w.heap_access.reads_typed_buffers
                         && !w.heap_access.writes_textures
-                        && !w.heap_access.all_writes
+                        && !w.heap_access.unbounded_texture_writes()
                 });
                 let owed_tex = wave_wrote_textures;
                 let (mut scope, still_owed) = compute_barriers::wave_narrow_scope_deferred(
@@ -2007,9 +2007,9 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             ),
         }
         if wave_narrow {
-            // Match planner owed-tex (`writes_textures || all_writes`); range poison uses buffer_only_synthetic.
+            // Match planner owed-tex (`writes_textures || unbounded_texture_writes`); range poison uses buffer_only_synthetic.
             wave_wrote_textures |=
-                d.heap_access.writes_textures || d.heap_access.all_writes;
+                d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes();
         }
         if let Some(scope) = wave_narrow_scope {
             if frame_time::enabled() {
@@ -2583,7 +2583,7 @@ impl ClearedColorTracker {
 /// Fail-closed: any heap access that may write a texture invalidates forwarded clears.
 fn heap_access_may_write_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
     access.writes_textures
-        || access.all_writes
+        || access.unbounded_texture_writes()
         || (!access.buffer_only && !access.ranges_complete)
 }
 
@@ -3229,7 +3229,7 @@ fn keys_touch_tex(keys: &[(usize, usize)], tex: &Texture) -> bool {
 
 /// Fail-closed: any non-buffer-only / texture-capable heap access may sample a cleared RT.
 fn heap_access_may_touch_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
-    access.writes_textures || access.all_writes || !access.buffer_only
+    access.writes_textures || access.unbounded_texture_writes() || !access.buffer_only
 }
 
 fn blit_touches_cleared_keys(op: &BlitOp<'_, Metal>, keys: &[(usize, usize)]) -> bool {
@@ -4240,6 +4240,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+            heap_write_mask: 0,
                 ranges: &r_write,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4908,6 +4909,7 @@ mod multi_clear_fold_tests {
         baremetal_backend::backend::HeapAccess {
             all_stages: 0,
             all_writes: false,
+            heap_write_mask: 0,
             ranges: &[],
             ranges_complete: true,
             guest_descriptors: false,
@@ -4926,6 +4928,7 @@ mod multi_clear_fold_tests {
             buffer_only: false,
             writes_textures: false,
             all_writes: false,
+            heap_write_mask: 0,
             ..buffer_only_access()
         }
     }
@@ -5401,6 +5404,7 @@ mod coalesced_clear_only_tests {
         baremetal_backend::backend::HeapAccess {
             all_stages: 0,
             all_writes: false,
+            heap_write_mask: 0,
             ranges: &[],
             ranges_complete: true,
             guest_descriptors: false,
@@ -5419,6 +5423,7 @@ mod coalesced_clear_only_tests {
             buffer_only: false,
             writes_textures: false,
             all_writes: false,
+            heap_write_mask: 0,
             ..buffer_only_access()
         }
     }
@@ -6154,6 +6159,7 @@ mod render_pass_merge_tests {
         HeapAccess {
             all_stages: 0,
             all_writes: false,
+            heap_write_mask: 0,
             ranges: &[],
             ranges_complete: true,
             guest_descriptors: false,
@@ -6233,6 +6239,7 @@ mod render_pass_merge_tests {
         }];
         let uav_access = HeapAccess {
             all_writes: false,
+            heap_write_mask: 0,
             ranges: &UAV_RANGE,
             ..no_uav_access()
         };
@@ -6576,6 +6583,7 @@ mod tbdr_load_elide_tests {
         HeapAccess {
             all_stages: 0,
             all_writes: false,
+            heap_write_mask: 0,
             ranges: &[],
             ranges_complete: true,
             guest_descriptors: false,
@@ -6704,6 +6712,7 @@ mod tbdr_load_elide_tests {
         }];
         let uav_access = HeapAccess {
             all_writes: false,
+            heap_write_mask: 0,
             ranges: &UAV_RANGE,
             ..no_uav_access()
         };

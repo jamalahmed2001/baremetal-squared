@@ -80,6 +80,12 @@ pub const STAGE_FIRST: u8 = 1;
 /// Stage bit in [`HeapAccess::all_stages`] for fragment shaders.
 pub const STAGE_FRAGMENT: u8 = 2;
 
+/// Bindless write-domain mask bits for [`HeapAccess::heap_write_mask`].
+/// Bit 0 = buffers (raw/structured/typed/CBV/unknown), bit 1 = textures.
+pub const HEAP_WRITE_BUFFERS: u8 = 1;
+pub const HEAP_WRITE_TEXTURES: u8 = 2;
+pub const HEAP_WRITE_BOTH: u8 = HEAP_WRITE_BUFFERS | HEAP_WRITE_TEXTURES;
+
 /// A contiguous `[start, end)` range of entries in `Heaps::resource` that a translated shader stage
 /// may dereference (`writes`: through an unordered-access view; `fragment`: fragment stage on a
 /// render pass, ignored on compute).
@@ -102,6 +108,11 @@ pub struct HeapAccess<'a> {
     pub all_stages: u8,
     /// Whether any stage in `all_stages` may write through an unbounded unordered-access view.
     pub all_writes: bool,
+    /// Bindless write domain mask when `all_writes` is true (`HEAP_WRITE_BUFFERS` = 1,
+    /// `HEAP_WRITE_TEXTURES` = 2, `HEAP_WRITE_BOTH` = 3). Defaults to `HEAP_WRITE_BOTH`
+    /// (fail-closed) when unproved so buffer-only bindless writes never poison texture barriers
+    /// and texture-only bindless writes never poison buffer intervals.
+    pub heap_write_mask: u8,
     /// Statically bounded entry ranges accessed by the command's stages.
     pub ranges: &'a [HeapRange],
     /// Every bounded heap access resolved to a range during submit preparation.
@@ -128,11 +139,26 @@ pub struct HeapAccess<'a> {
     pub root_cbv_reads: &'a [(u64, u64)],
 }
 
+impl HeapAccess<'_> {
+    /// Whether this command may write through an unbounded buffer descriptor-heap UAV.
+    #[inline]
+    pub const fn unbounded_buffer_writes(&self) -> bool {
+        self.all_writes && (self.heap_write_mask & HEAP_WRITE_BUFFERS) != 0
+    }
+
+    /// Whether this command may write through an unbounded texture/typed descriptor-heap UAV.
+    #[inline]
+    pub const fn unbounded_texture_writes(&self) -> bool {
+        self.all_writes && (self.heap_write_mask & HEAP_WRITE_TEXTURES) != 0
+    }
+}
+
 impl Default for HeapAccess<'_> {
     fn default() -> Self {
         HeapAccess {
             all_stages: STAGE_FIRST | STAGE_FRAGMENT,
             all_writes: true,
+            heap_write_mask: HEAP_WRITE_BOTH,
             ranges: &[],
             ranges_complete: false,
             guest_descriptors: false,
