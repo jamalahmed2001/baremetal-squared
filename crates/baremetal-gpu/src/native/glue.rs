@@ -885,11 +885,11 @@ fn apply_realize_fast(
                     return;
                 }
                 if let Some(info) = crate::resource::placed_info(address, &res)
-                    && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+                    && let Some(pool_id) = t.host.memory().first_mapped_pool(address, info.size as u64)
                 {
                     let size = info.size;
                     let _realize = Timer::new(Metric::Realize);
-                    t.placed_view(address, key, pool.id, info, false);
+                    t.placed_view(address, key, pool_id, info, false);
                     scratch.sync_epoch(t);
                     if t.host.knows(key) {
                         scratch.known_placed.insert(key, Some(size));
@@ -907,10 +907,10 @@ fn apply_realize_fast(
             }
             if let Some(&Some(size)) = scratch.known_placed.get(&key)
                 && t.host.knows(key)
-                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+                && let Some(pool_id) = t.host.memory().first_mapped_pool(address, size as u64)
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.texture_placed(address, key, pool.id, size);
+                t.texture_placed(address, key, pool_id, size);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
                     scratch.known_placed.insert(key, Some(size));
@@ -919,11 +919,11 @@ fn apply_realize_fast(
                 return;
             }
             if let Some(info) = crate::resource::placed_info(address, &res)
-                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+                && let Some(pool_id) = t.host.memory().first_mapped_pool(address, info.size as u64)
             {
                 let size = info.size;
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, true);
+                t.placed_view(address, key, pool_id, info, true);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
                     scratch.known_placed.insert(key, Some(size));
@@ -4867,10 +4867,10 @@ fn apply_realize(
             }
             if (placement || !t.host.knows(key))
                 && let Some(info) = crate::resource::placed_info(address, &res)
-                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+                && let Some(pool_id) = t.host.memory().first_mapped_pool(address, info.size as u64)
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, placement);
+                t.placed_view(address, key, pool_id, info, placement);
             }
         }
         // A view of a texture object that no list has used yet.

@@ -577,6 +577,30 @@ impl PoolTable {
             .any(|(_, m)| g.pools.contains_key(&m.pool))
     }
 
+    /// Pool id of the first mapped byte in `[addr, addr + len)`, or `None` if wholly unmapped.
+    /// Placed streamed textures can have unmapped leading mips at `addr` while tail mips are mapped.
+    pub fn first_mapped_pool(&self, addr: u64, len: u64) -> Option<usize> {
+        let addr = usize::try_from(addr).ok()?;
+        let len = usize::try_from(len).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len)?;
+        let g = self.read();
+        if let Some((_, m)) = g
+            .maps
+            .range(..=addr)
+            .next_back()
+            .filter(|&(&a, m)| a + m.len > addr && g.pools.contains_key(&m.pool))
+        {
+            return Some(m.pool);
+        }
+        g.maps
+            .range(addr..end)
+            .find(|(_, m)| g.pools.contains_key(&m.pool))
+            .map(|(_, m)| m.pool)
+    }
+
     /// Resolves the contiguous mapped prefix of `[addr, addr + len)`: returns
     /// [`ResolvedPrefix::Linear`] when all mapped pages up to `addr + len` (or the first unmapped
     /// gap) follow linearly in one pool, or [`ResolvedPrefix::Scattered`] with the mapped prefix
@@ -1771,6 +1795,22 @@ mod tests {
         t.pool_released(&p);
         assert!(t.resolve(0x7000_1000, 1).is_none());
         assert_eq!(t.take_released(), vec![1]);
+    }
+
+    #[test]
+    fn first_mapped_pool_finds_later_mapped_page_when_leading_byte_is_unmapped() {
+        let t = PoolTable::default();
+        let p = pool(7);
+        t.pool_created(&p);
+        // Simulate a 256 KiB placed texture whose leading 192 KiB (fine mips) are unmapped
+        // while the trailing 64 KiB (coarse tail) is mapped.
+        t.mapped(0x7003_0000, 0x1_0000, &p, 0);
+        assert!(t.resolve(0x7000_0000, 1).is_none(), "leading byte is unmapped");
+        assert_eq!(t.first_mapped_pool(0x7000_0000, 0x4_0000), Some(7));
+        assert_eq!(t.first_mapped_pool(0x7003_0000, 0x1_0000), Some(7));
+        assert_eq!(t.first_mapped_pool(0x7000_0000, 0x3_0000), None);
+        assert_eq!(t.first_mapped_pool(0x7004_0000, 0x1_0000), None);
+        assert_eq!(t.first_mapped_pool(0x7003_0000, 0), None);
     }
 
     #[test]
