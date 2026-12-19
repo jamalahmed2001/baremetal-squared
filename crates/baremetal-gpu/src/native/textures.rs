@@ -353,6 +353,13 @@ impl TextureInfo {
         if depth && format == Format::R16Unorm {
             format = Format::D16Unorm;
         }
+        // A typeless 32-bit texture for unordered access is one the title may run atomics on,
+        // through an R32_UINT view: Metal makes only an R32_UINT texture atomic, and its
+        // R32_FLOAT views are casts. Not a render target's: its attachments take the texture's
+        // own format.
+        if !depth && self.format == R32_TYPELESS && self.flags & UNORDERED_ACCESS != 0 && !self.render_target() {
+            format = Format::R32Uint;
+        }
         let (dim, d) = match self.dimension {
             Dimension::Tex3d => (TexDim::D3, self.depth_or_layers as usize),
             _ if self.depth_or_layers > 1 => (TexDim::D2Array, self.depth_or_layers as usize),
@@ -415,6 +422,8 @@ pub(super) fn host_texture_bytes(desc: &TextureDesc) -> u64 {
     per_slice.saturating_mul(slices as u64)
 }
 
+/// `DXGI_FORMAT_R32_TYPELESS`.
+const R32_TYPELESS: u32 = 39;
 /// Largest side (texels) from which a sampled texture loses its top level under [`drop_top_mip`].
 const DROP_TOP_MIP_MIN_SIDE: u32 = 1024;
 /// Largest side (texels) from which, with `BAREMETAL_TEXTURE_DROP_TOP_MIP=2`, a second level goes too.
@@ -2877,7 +2886,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 && (o.width, o.height, o.depth_or_layers) == (info.width, info.height, info.depth_or_layers)
                 && o.flags & UNORDERED_ACCESS == info.flags & UNORDERED_ACCESS
                 && (o.format == 115) == (info.format == 115)
-                && o.desc().is_some_and(|d| d.format == desc.format)
+                // A typeless owner's texture (made R32_UINT, see `TextureInfo::desc`) serves
+                // R32_FLOAT views too.
+                && o.desc().is_some_and(|d| {
+                    d.format == desc.format
+                        || o.format == R32_TYPELESS && desc.format == Format::R32Float
+                })
         };
         if let Some(found) = self
             .at_memory

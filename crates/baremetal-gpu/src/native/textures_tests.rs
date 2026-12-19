@@ -402,6 +402,95 @@ fn water_height_readback_alignment_applies_only_to_render_xor() {
     assert!(BackMode::accepts_layout(&info, true));
 }
 
+#[test]
+fn r32_typeless_uav_uses_r32uint_and_serves_r32float_identical_copy() {
+    use crate::native::host::mirror_tests::Recording;
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let mem = [0u8; 16 * 16 * 4];
+    let make_info = |format: u32, flags: u32| TextureInfo {
+        dimension: Dimension::Tex2d,
+        format,
+        width: 16,
+        height: 16,
+        depth_or_layers: 1,
+        flags,
+        layout: layout.clone(),
+        memory: mem.as_ptr(),
+        size: mem.len(),
+    };
+
+    // DXGI_FORMAT_R32_TYPELESS (39) with UAV (and neither RT nor depth) becomes R32Uint so
+    // Metal enables MTLTextureUsage::ShaderAtomic while keeping PixelFormatView for R32Float casts.
+    let uav = make_info(R32_TYPELESS, UNORDERED_ACCESS);
+    let uav_desc = uav.desc().expect("typeless UAV desc");
+    assert_eq!(uav_desc.format, Format::R32Uint);
+    assert!(uav_desc.unordered_access);
+
+    // Render targets, depth targets, sampled-only typeless, and concrete R32_FLOAT (41) stay unchanged.
+    assert_eq!(make_info(R32_TYPELESS, RENDER_TARGET | UNORDERED_ACCESS).desc().unwrap().format, Format::R32Float);
+    assert_eq!(make_info(R32_TYPELESS, DEPTH_STENCIL | UNORDERED_ACCESS).desc().unwrap().format, Format::D32Float);
+    assert_eq!(make_info(R32_TYPELESS, 0).desc().unwrap().format, Format::R32Float);
+    assert_eq!(make_info(41, UNORDERED_ACCESS).desc().unwrap().format, Format::R32Float);
+
+    let insert = |title: &mut Title<Recording>, key: usize, info: TextureInfo| {
+        let addr = info.memory as usize;
+        title.at_memory.entry(addr).or_default().push(key);
+        title.textures.insert(
+            key,
+            Tracked {
+                write_watch: Default::default(),
+                texture: Rc::new(key),
+                info,
+                serial: 1,
+                last: None,
+                parts: Default::default(),
+                uploads: 0,
+                uploaded_mips: 0,
+                hot_until: 0,
+                probe: None,
+                sampled_sees_writes: false,
+                partial_rewrites: 0,
+                unchanged_whole: 0,
+                skipped: 0,
+                partial: false,
+                blank: false,
+                target_views: Vec::new(),
+                gpu_written: false,
+                barrier_owned: false,
+                used: 0,
+                dropped: 0,
+                host_bytes: 0,
+                pool_origin: None,
+                last_named_epoch: 0,
+            },
+        );
+    };
+
+    // An R32_TYPELESS UAV owner (R32Uint) serves an R32_FLOAT UAV alias at the same memory.
+    let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    insert(&mut t, 1, uav.clone());
+    let f32_uav = make_info(41, UNORDERED_ACCESS);
+    assert_eq!(t.identical_copy(&f32_uav, None), Some(1));
+
+    // Conversely, a concrete R32_FLOAT UAV owner lacks ShaderAtomic and must not serve R32_TYPELESS UAV.
+    let mut t2 = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    insert(&mut t2, 2, f32_uav);
+    assert_eq!(t2.identical_copy(&uav, None), None);
+}
+
 /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,
 /// element sizes 1 to 8, the shapes a world run names (#46).
 #[test]
