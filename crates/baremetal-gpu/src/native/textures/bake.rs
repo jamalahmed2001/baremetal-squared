@@ -1265,6 +1265,94 @@ struct HeldHash {
     wide_in_verify: u64,
 }
 
+/// Pre-scanned segment result captured during submission scanning so `scan_held_in` hits on the
+/// segment's very first held submission without running `fresh_found` again.
+pub(crate) struct SeededSegment<B: PresentBackend + DescriptorBackend> {
+    key: (u64, u64),
+    serial: u64,
+    found: HeapFound<B>,
+    fp: u64,
+    bufs: Vec<BufRec>,
+    deps: HeldDeps<B>,
+}
+
+/// Deterministic 128-bit structural key over a segment's heap-reading draws/dispatches so a
+/// `NativeList` scanned before `Rc::new` matches the identical snapshot inside `Title::held`.
+pub(crate) fn segment_seed_key<B: GraphicsBackend>(list: &NativeList<B>) -> Option<(u64, u64)> {
+    const MUL0: u64 = 0x517c_c1b7_2722_0a95;
+    const MUL1: u64 = 0x9e37_79b1_85eb_ca87;
+    let mut h0 = 0x243f_6a88_85a3_08d3u64;
+    let mut h1 = 0x1319_8a2e_0370_7344u64;
+    let mut count = 0u64;
+    let allow_draw = !record_sources() || list.may_bake;
+    let mut mix = |v: u64| {
+        h0 = (h0.rotate_left(5) ^ v).wrapping_mul(MUL0);
+        h1 = (h1.rotate_right(7) ^ v.wrapping_mul(MUL1)).wrapping_add(0xc2b2_ae3d_27d4_eb4f);
+    };
+    let mut visit_cmd = |cmd: &Cmd<B>| {
+        let (is_dispatch, binding_ptr, heap, indirect, root) = match cmd {
+            Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. }
+                if allow_draw && is_heap_draw(b) =>
+            {
+                (0u64, Rc::as_ptr(b) as usize as u64, heap, *indirect, root)
+            }
+            Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
+                let Some(b) = pso.binding.as_ref().filter(|b| is_heap_draw(b)) else {
+                    return;
+                };
+                (1u64, (b as *const Binding) as usize as u64, heap, *indirect, root)
+            }
+            _ => return,
+        };
+        count += 1;
+        mix(is_dispatch);
+        mix(heap.start);
+        mix(heap.count as u64);
+        mix(binding_ptr);
+        mix(indirect.unwrap_or(u64::MAX));
+        mix(root.len() as u64);
+        for (slot, r) in root.iter().enumerate() {
+            let Some(r) = r.as_ref() else { continue };
+            mix((slot as u64) << 2);
+            match r {
+                Root::Table(th, at) => {
+                    mix(1);
+                    mix(th.start);
+                    mix(*at as u64);
+                }
+                Root::View(addr) => {
+                    mix(2);
+                    mix(*addr);
+                }
+                Root::Constants(words) => {
+                    mix(3);
+                    mix(words.len() as u64);
+                    for &w in words.iter() {
+                        mix(u64::from(w));
+                    }
+                }
+            }
+        }
+    };
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        for &ci in &list.heap_draw_cmds {
+            if let Some(cmd) = list.cmds.get(ci as usize) {
+                visit_cmd(cmd);
+            }
+        }
+    } else {
+        for cmd in &list.cmds {
+            visit_cmd(cmd);
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    mix(count);
+    mix(list.cmds.len() as u64);
+    Some((h0, h1))
+}
+
 /// [`Title::scan_held_in`]'s per-submission maps, kept on the title so their capacity is reused.
 pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     held: Vec<Rc<NativeList<B>>>,
@@ -1273,6 +1361,7 @@ pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     scratch: Vec<u8>,
     readable_heaps: HashMap<u64, bool>,
     reval_tlb: MapCache,
+    seeded: HashMap<(u64, u64), SeededSegment<B>>,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
@@ -1284,6 +1373,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
             scratch: Vec::with_capacity(CBV_BYTES),
             readable_heaps: HashMap::default(),
             reval_tlb: MapCache::default(),
+            seeded: HashMap::default(),
         }
     }
 }
@@ -1520,6 +1610,10 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     /// Last presented frame (`crate::frame::current()`) at which this held segment was freshly
     /// scanned or revalidated (`BAREMETAL_HELD_REVAL_ONCE_A_FRAME`, default ON).
     validated_frame: std::cell::Cell<u64>,
+    /// True when `records`, `words`, and `bufs` hold a full revalidation snapshot from `HeapDrawScan`.
+    /// False for same-frame-only seeds from `packet_prep::bake` (valid only while `validated_frame`
+    /// and `pool_gen` still match, then upgraded by `fresh_found`).
+    has_reval_deps: bool,
 }
 
 /// Same 64 KiB page overlap test as `host.rs::refresh_spans`'s `pool_touched`.
@@ -1701,7 +1795,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0) };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0), has_reval_deps: true };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -2622,6 +2716,14 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
         idx
     }
 
+    fn is_pristine(&self) -> bool {
+        self.seen_buffers_inline.is_empty()
+            && self.seen_buffers.is_empty()
+            && self.seen_tables.is_empty()
+            && self.seen_texture_words.is_empty()
+            && self.heaps.iter().all(|s| s.heap.is_none() && s.heap_raw.is_none())
+    }
+
     fn clear_reuse(&mut self) {
         self.last_buffer = None;
         self.seen_buffers_inline.clear();
@@ -2697,6 +2799,9 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     bufs: Option<Vec<BufRec>>,
     /// With `bufs`: the records and words read besides.
     deps: Option<HeldDeps<B>>,
+    /// Per-segment seeds captured during isolated submission scans, drained into
+    /// `Title::held_reval_scratch.seeded` on `finish_heap_draw_scan`.
+    seeded: Vec<SeededSegment<B>>,
     since: Option<std::time::Instant>,
     /// Reused across `ensure_sources_with_fast` Off/Verify calls (avoids per-heap `Vec::new`).
     ensure_misses: Vec<(usize, bool)>,
@@ -2770,6 +2875,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             has_trace_spec: heap_draw_trace_spec().is_some(),
             bufs: None,
             deps: None,
+            seeded: Vec::new(),
             since: None,
             ensure_misses: Vec::new(),
             ensure_miss_records: Vec::new(),
@@ -2835,6 +2941,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.has_trace_spec = heap_draw_trace_spec().is_some();
         self.bufs = None;
         self.deps = None;
+        self.seeded.clear();
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
@@ -2884,6 +2991,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.probe_only = false;
         self.bufs = None;
         self.deps = None;
+        self.seeded.clear();
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
@@ -4035,6 +4143,18 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
     }
 
+    /// Clones the scan's current result without consuming `self` (used when seeding `held_scanned`).
+    fn clone_found(&self) -> HeapFound<B> {
+        let mut out = Vec::new();
+        for (part, work) in [(&self.draws, Work::Draws), (&self.dispatches, Work::Dispatches)] {
+            for slot in &part.heaps {
+                let Some(heap) = slot.heap.as_ref() else { continue };
+                out.push((heap.clone(), slot.indices.clone(), slot.pipeline.clone(), slot.draws, work));
+            }
+        }
+        out
+    }
+
     /// The scan's result, both kinds of work, to cache and [`Self::absorb`] later.
     fn take_found(&mut self) -> HeapFound<B> {
         let mut out = Vec::new();
@@ -4126,6 +4246,60 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
+        // When scanning an isolated segment on the main thread under `BAKE_HELD_ONCE`, capture its
+        // full `(found, bufs, deps)` in the same pass so `scan_held_in` hits on its first held
+        // submission without re-scanning via `fresh_found`.
+        let seed_key = if !self.worker
+            && self.shared_table_dedup.is_none()
+            && self.deps.is_none()
+            && !self.probe_only
+            && held_once().is_some()
+            && self.draws.is_pristine()
+            && self.dispatches.is_pristine()
+            && list.has_heap_work()
+        {
+            segment_seed_key(list)
+        } else {
+            None
+        };
+        if let Some(key) = seed_key {
+            let hash_mode = HeldHashMode::from_switch();
+            self.seen_dep_records.clear();
+            self.seen_dep_words.clear();
+            self.fp.set(0);
+            self.bufs = Some(Vec::new());
+            self.deps = Some(HeldDeps {
+                records: Vec::new(),
+                words: Vec::new(),
+                hash_mode,
+                pool_gen: std::cell::Cell::new(title.host.memory().generation()),
+                validated_frame: std::cell::Cell::new(crate::frame::current()),
+                has_reval_deps: true,
+            });
+            if list.heap_draw_cmds_synced == list.cmds.len() {
+                self.visit_native_list_cmd_indices(title, list, &list.heap_draw_cmds);
+            } else {
+                for cmd in &list.cmds {
+                    self.visit_native_cmd(title, list, cmd);
+                }
+            }
+            let deps = self.deps.take().expect("set above");
+            let fp = deps_fp(self.fp.get(), &deps);
+            let bufs = self.bufs.take().unwrap_or_default();
+            let found = self.clone_found();
+            self.seen_dep_records.clear();
+            self.seen_dep_words.clear();
+            self.fp.set(0);
+            self.seeded.push(SeededSegment {
+                key,
+                serial: title.sync_serial,
+                found,
+                fp,
+                bufs,
+                deps,
+            });
+            return;
+        }
         if list.heap_draw_cmds_synced == list.cmds.len() {
             self.visit_native_list_cmd_indices(title, list, &list.heap_draw_cmds);
             return;
@@ -4484,6 +4658,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     pub(crate) fn finish_heap_draw_scan(&mut self, mut scan: HeapDrawScan<B>) {
+        if !scan.seeded.is_empty() {
+            for seg in scan.seeded.drain(..) {
+                self.held_reval_scratch.seeded.insert(seg.key, seg);
+            }
+            if self.held_reval_scratch.seeded.len() > 256 {
+                let cur_frame = crate::frame::current();
+                self.held_reval_scratch.seeded.retain(|_, s| {
+                    cur_frame == 0 || cur_frame.saturating_sub(s.deps.validated_frame.get()) <= 2
+                });
+            }
+        }
         let Some(since) = scan.since else {
             self.restore_bake_scan_scratch(scan);
             return;
@@ -4723,6 +4908,40 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.finish_heap_draw_scan(scan);
     }
 
+    /// Seeds a pre-validated off-lock `packet_prep::bake` segment result so `scan_held_in` can
+    /// absorb it directly on the same frame without running `fresh_found`.
+    pub(crate) fn seed_prepared_held_segment(
+        &mut self,
+        key: (u64, u64),
+        found: HeapFound<B>,
+        pool_gen: u64,
+    ) {
+        let cur_frame = crate::frame::current();
+        self.held_reval_scratch.seeded.insert(
+            key,
+            SeededSegment {
+                key,
+                serial: self.sync_serial,
+                found,
+                fp: 0,
+                bufs: Vec::new(),
+                deps: HeldDeps {
+                    records: Vec::new(),
+                    words: Vec::new(),
+                    hash_mode: HeldHashMode::from_switch(),
+                    pool_gen: std::cell::Cell::new(pool_gen),
+                    validated_frame: std::cell::Cell::new(cur_frame),
+                    has_reval_deps: false,
+                },
+            },
+        );
+        if self.held_reval_scratch.seeded.len() > 256 {
+            self.held_reval_scratch.seeded.retain(|_, s| {
+                cur_frame == 0 || cur_frame.saturating_sub(s.deps.validated_frame.get()) <= 2
+            });
+        }
+    }
+
     /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE=N` a segment scanned
     /// within the last `N` submissions is not read again (its constant buffers are what the scan
     /// reads, and the title does not rewrite those while the GPU still has the list); the heap
@@ -4758,6 +4977,40 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let skip_same_frame = held_reval_once_a_frame() && !verify && !probe && cur_frame != 0;
         let mut cache = std::mem::take(&mut self.held_scanned);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
+        // Promote segments seeded during submission scanning into `cache` so newly held segments
+        // hit on their very first held submission without running `fresh_found`.
+        if !probe && !rs.seeded.is_empty() {
+            for list in self.held.segments() {
+                if !list.has_heap_work() {
+                    continue;
+                }
+                let key = Rc::as_ptr(list) as usize;
+                if cache.contains_key(&key) {
+                    continue;
+                }
+                if let Some(seed_key) = segment_seed_key(list)
+                    && let Some(seeded) = rs.seeded.remove(&seed_key)
+                {
+                    cache.insert(
+                        key,
+                        (
+                            Rc::downgrade(list),
+                            seeded.serial,
+                            seeded.found,
+                            seeded.fp,
+                            seeded.bufs,
+                            0,
+                            seeded.deps,
+                        ),
+                    );
+                }
+            }
+            if rs.seeded.len() > 64 {
+                rs.seeded.retain(|_, s| {
+                    cur_frame == 0 || cur_frame.saturating_sub(s.deps.validated_frame.get()) <= 2
+                });
+            }
+        }
         let mut pool_since = HashMap::default();
         // Same-frame absorb after first validation — borrow segments, no Rc clone.
         if skip_same_frame {
@@ -4772,7 +5025,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     e.6.hash_mode == hash_mode
                         && serial.saturating_sub(e.1) <= age
                         && e.6.validated_frame.get() == cur_frame
-                        && held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since)
+                        && if e.6.has_reval_deps {
+                            held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since)
+                        } else {
+                            e.6.pool_gen.get() == pool_gen
+                        }
                 });
                 if !warm {
                     all_warm = false;
@@ -4806,7 +5063,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         rs.held.extend(self.held.segments().cloned());
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
-        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb } = &mut rs;
+        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb, .. } = &mut rs;
         hashed.clear();
         records_hashed.clear();
         readable_heaps.clear();
@@ -4862,7 +5119,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 e.6.hash_mode == hash_mode && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if !held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since) {
+                    if !e.6.has_reval_deps {
+                        if skip_same_frame
+                            && e.6.validated_frame.get() == cur_frame
+                            && e.6.pool_gen.get() == pool_gen
+                        {
+                            Some(&e.2)
+                        } else {
+                            changed += 1;
+                            None
+                        }
+                    } else if !held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since) {
                         changed += 1;
                         None
                     } else if skip_same_frame && e.6.validated_frame.get() == cur_frame {
@@ -4997,6 +5264,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             hash_mode,
             pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(crate::frame::current()),
+            has_reval_deps: true,
         });
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
@@ -5065,7 +5333,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for list in held {
             let key = Rc::as_ptr(list) as usize;
             let Some(e) = cache.get(&key) else { continue };
-            if e.6.hash_mode != hash_mode
+            if !e.6.has_reval_deps
+                || e.6.hash_mode != hash_mode
                 || serial.saturating_sub(e.1) > age
                 || skip_frame.is_some_and(|f| e.6.validated_frame.get() == f)
                 || !held_pool_gen_ok(&memory, &e.4, &e.6, pool_gen, pool_since)
@@ -5398,6 +5667,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             hash_mode: HeldHashMode::Legacy,
             pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(0),
+            has_reval_deps: true,
         });
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
@@ -7056,6 +7326,7 @@ mod tests {
             hash_mode: HeldHashMode::Fast,
             pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
+            has_reval_deps: true,
         });
         held_scan.visit_draw(
             &title,
@@ -7074,6 +7345,7 @@ mod tests {
             hash_mode: HeldHashMode::Fast,
             pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
+            has_reval_deps: true,
         });
         held_scan.visit_draw(
             &title,
@@ -8266,5 +8538,90 @@ mod tests {
         );
 
         drop((buf_bytes, views, other));
+    }
+
+    /// A `NativeList` segment scanned during submission (`keep_heap_draw_sources` / `visit_native_list`)
+    /// seeds `held_scanned` so its very first held submission hits the cache without running `fresh_found`.
+    #[test]
+    fn seeded_segment_hits_held_cache_on_first_held_submission() {
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Binding, NativeList, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut buf_bytes = [0u32; 64];
+        buf_bytes[0] = 5;
+        let va: usize = 0x7200_0000;
+        let pool = PoolInfo {
+            id: 5,
+            base: buf_bytes.as_mut_ptr() as usize,
+            len: std::mem::size_of_val(&buf_bytes),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = [0u32; 8 * 8];
+        let heap = t.host.heap(HeapKind::Resource, views.as_mut_ptr() as u64, 8).unwrap();
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            heap: true,
+            views: vec![(1, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_view(1, va as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+
+        // Submission 1: scan `&list` before it is wrapped in `Rc::new(list.snapshot())` for `held`.
+        t.sync_serial = 10;
+        let mut submit_scan = HeapDrawScan::new_fast(mem.clone(), true);
+        submit_scan.visit_native_list(&t, &list);
+        assert_eq!(submit_scan.found().0, vec![5]);
+        t.finish_heap_draw_scan(submit_scan);
+        assert!(
+            !t.held_reval_scratch.seeded.is_empty(),
+            "submission scan must seed segment for held promotion"
+        );
+
+        // Segment moves to `held` as a freshly snapshotted `Rc<NativeList>` (new Rc pointer).
+        let held_seg = Rc::new(list.snapshot());
+        let held_key = Rc::as_ptr(&held_seg) as usize;
+        t.held.push(1, Item::Segment(held_seg, Vec::new()));
+
+        // Submission 2: first held scan promotes the seeded entry and hits without rescanning.
+        t.sync_serial = 11;
+        let mode = HeldHashMode::from_switch();
+        let mut held_scan = HeapDrawScan::new_fast(mem.clone(), true);
+        t.scan_held_in(&mut held_scan, Some(false), None, mode);
+        assert_eq!(held_scan.found().0, vec![5]);
+        let cached_serial = t.held_scanned.get(&held_key).map(|e| e.1);
+        assert_eq!(
+            cached_serial,
+            Some(10),
+            "first held submission must hit seeded entry (serial 10) instead of rescanning (serial 11)"
+        );
+
+        // Mutating the CBV busts revalidation on the next check (when not skipped same-frame)
+        // and triggers a fresh scan that picks up the new index.
+        buf_bytes[0] = 6;
+        t.held_scanned.get(&held_key).unwrap().6.validated_frame.set(0);
+        t.sync_serial = 12;
+        let mut held_scan2 = HeapDrawScan::new_fast(mem.clone(), true);
+        t.scan_held_in(&mut held_scan2, Some(false), None, mode);
+        assert_eq!(held_scan2.found().0, vec![6]);
+        assert_eq!(
+            t.held_scanned.get(&held_key).map(|e| e.1),
+            Some(12),
+            "mutated CBV must bust seeded entry and rescan at serial 12"
+        );
+
+        let _ = (buf_bytes, views);
     }
 }

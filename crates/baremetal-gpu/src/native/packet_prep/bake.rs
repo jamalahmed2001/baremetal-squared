@@ -576,12 +576,19 @@ fn shape(list: &MetalList) -> Shape {
     )
 }
 
+struct PreparedSeed {
+    key: (u64, u64),
+    draws: DrawSources,
+    dispatches: DrawSources,
+}
+
 struct Piece {
     shape: Shape,
     sources: DrawSources,
     dispatches: DrawSources,
     observations: Observations,
     tables: HashSet<HeapRead>,
+    seeds: Vec<PreparedSeed>,
 }
 
 pub(in crate::native) struct PreparedBake {
@@ -667,6 +674,7 @@ pub(in crate::native) fn test_scan(
         tables,
         dispatches: Default::default(),
         observations,
+        seeds: Vec::new(),
     }];
     let _lock = crate::native::glue::lock_for_test();
     let initial = TEST_READS.with(std::cell::Cell::get);
@@ -678,7 +686,7 @@ pub(in crate::native) fn test_scan(
         &mut Vec::new(),
         false,
     ));
-    let (draws, dispatches, heaps) = combine(title, pieces).expect("validated heap");
+    let (draws, dispatches, heaps, _) = combine(title, pieces).expect("validated heap");
     finish_prepared_sources(title, draws, dispatches, &heaps, began);
     let apply = began.elapsed();
     let validation_reads = TEST_READS.with(std::cell::Cell::get) - initial;
@@ -698,8 +706,33 @@ fn capture(list: &MetalList, snap: &Snapshot) -> Piece {
         block: RefCell::default(),
         observations: RefCell::default(),
     };
-    for (segment, _) in segments(list) {
-        visit_segment(segment, &mut scan, &mut dispatches, &reads);
+    let mut seeds = Vec::new();
+    for (seg_idx, (segment, _)) in segments(list).enumerate() {
+        if !list.fast.segment_has_cmds(seg_idx)
+            && let Some(seed_key) = segment_seed_key(segment)
+        {
+            let mut seg_draws = ReadScan::new(snap.memory.clone());
+            let mut seg_dispatches = ReadScan::new(snap.memory.clone());
+            visit_segment(segment, &mut seg_draws, &mut seg_dispatches, &reads);
+            let mut s_draws = seg_draws.by_heap;
+            let mut s_dispatches = seg_dispatches.by_heap;
+            normalize(&mut s_draws);
+            normalize(&mut s_dispatches);
+            for (dst, src) in [(&mut scan.by_heap, &s_draws), (&mut dispatches.by_heap, &s_dispatches)] {
+                for (&heap, (indices, name, n)) in src {
+                    let entry = dst.entry(heap).or_insert_with(|| (Vec::new(), name.clone(), 0));
+                    entry.0.extend_from_slice(indices);
+                    entry.2 += *n;
+                }
+            }
+            seeds.push(PreparedSeed {
+                key: seed_key,
+                draws: s_draws,
+                dispatches: s_dispatches,
+            });
+        } else {
+            visit_segment(segment, &mut scan, &mut dispatches, &reads);
+        }
     }
     list.fast
         .visit_bake_draws(&mut scan, &mut dispatches, &reads);
@@ -709,6 +742,7 @@ fn capture(list: &MetalList, snap: &Snapshot) -> Piece {
         dispatches: dispatches.by_heap,
         observations: reads.observations.into_inner(),
         tables: reads.tables.into_inner(),
+        seeds,
     }
 }
 
@@ -906,7 +940,7 @@ fn apply_mode(
     if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
         return false;
     }
-    let Some((mut draws, mut dispatches, heaps)) = combine(title, packet.pieces) else {
+    let Some((mut draws, mut dispatches, heaps, seeds)) = combine(title, packet.pieces) else {
         return false;
     };
     if check {
@@ -964,6 +998,20 @@ fn apply_mode(
         title.finish_heap_draw_scan(expected);
         return true;
     }
+    if !seeds.is_empty() {
+        for seed in seeds {
+            let mut found = Vec::with_capacity(seed.draws.len() + seed.dispatches.len());
+            for (part, work) in [(seed.draws, Work::Draws), (seed.dispatches, Work::Dispatches)] {
+                for (heap_key, (indices, name, n)) in part {
+                    let Some(heap) = heaps.get(&heap_key) else { continue };
+                    found.push((heap.clone(), indices, Rc::<str>::from(name), n, work));
+                }
+            }
+            if !found.is_empty() {
+                title.seed_prepared_held_segment(seed.key, found, packet.snapshot.memory_epoch);
+            }
+        }
+    }
     finish_prepared_sources(title, draws, dispatches, &heaps, packet.started);
     true
 }
@@ -975,10 +1023,12 @@ fn combine(
     DrawSources,
     DrawSources,
     HashMap<HeapRead, Rc<crate::native::list::NativeHeap<Metal>>, baremetal_core::fast_hash::FxBuildHasher>,
+    Vec<PreparedSeed>,
 )> {
     let mut draws = DrawSources::default();
     let mut dispatches = DrawSources::default();
     let mut heaps = HashMap::default();
+    let mut seeds = Vec::new();
     for piece in pieces {
         for key in piece
             .tables
@@ -999,10 +1049,11 @@ fn combine(
                 entry.2 += n;
             }
         }
+        seeds.extend(piece.seeds);
     }
     normalize(&mut draws);
     normalize(&mut dispatches);
-    Some((draws, dispatches, heaps))
+    Some((draws, dispatches, heaps, seeds))
 }
 
 #[cfg(test)]
