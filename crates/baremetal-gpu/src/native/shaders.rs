@@ -43,17 +43,49 @@ fn builder_fenced() -> bool {
     baremetal_core::switches::BVH_BUILDER.on()
 }
 
+/// BLAKE3 container hash prefix of `CS_InitDepthPyramid3x3` (depth pyramid level 0).
+const HIZ_INIT_SHADER: &str = "2dc602192abf6288";
+
+/// `BAREMETAL_CONSERVATIVE_HIZ=1` (off by default, port of zverdvd `497a18deb`): the depth
+/// pyramid's first level (`CS_InitDepthPyramid3x3`, `2dc602192abf6288`) takes 3x3 point taps that
+/// miss up to a column and a row at 1280x720 into 512x256, causing intermittent occlusion culling
+/// of objects behind thin gaps. With this switch, its single-channel 2D `image_sample_lz` taps
+/// read the minimum of the 2x2 texels a bilinear sample weighs (`Options::min_gather_samples`).
+fn conservative_hiz_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = baremetal_core::env_on("BAREMETAL_CONSERVATIVE_HIZ");
+        if on {
+            tracing::info!(
+                "BAREMETAL_CONSERVATIVE_HIZ=1: CS_InitDepthPyramid3x3 (2dc602192abf6288) uses minimum 2x2 gathers"
+            );
+        }
+        on
+    })
+}
+
+fn is_hiz_init_hash(hash: &str) -> bool {
+    hash.starts_with(HIZ_INIT_SHADER)
+}
+
+/// Sets `Options::min_gather_samples` for `CS_InitDepthPyramid3x3` when
+/// `BAREMETAL_CONSERVATIVE_HIZ=1`. Part of `Options`, so the shader cache keys on it.
+pub(crate) fn conservative_hiz(container: &[u8], o: Options) -> Options {
+    let min_gather_samples = o.min_gather_samples
+        || (conservative_hiz_enabled()
+            && is_hiz_init_hash(blake3::hash(container).to_hex().as_str()));
+    Options { min_gather_samples, ..o }
+}
+
 /// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
     let o = super::rcp_fast::configure(container, o);
+    let o = conservative_hiz(container, o);
     #[cfg(target_os = "macos")]
     return fenced_builder(builder_fenced(), container, o);
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = container;
-        o
-    }
+    o
 }
 
 /// [`fenced_options`] with the switch `on`.
@@ -971,6 +1003,21 @@ mod builder_tests {
         let runs = BVH_BUILDER.on_for(BVH_BUILDER.var_os().as_deref());
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
+    }
+
+    #[test]
+    fn conservative_hiz_targets_only_depth_pyramid_init_and_keys_options_apart() {
+        assert!(is_hiz_init_hash("2dc602192abf6288"));
+        assert!(is_hiz_init_hash("2dc602192abf62880123456789abcdef"));
+        assert!(!is_hiz_init_hash("00fae01469d3945d"));
+        assert!(!is_hiz_init_hash(""));
+
+        let off = Options::default();
+        assert!(!off.min_gather_samples);
+        let on = Options { min_gather_samples: true, ..off };
+        assert_ne!(format!("{off:?}"), format!("{on:?}"));
+        assert!(!conservative_hiz(b"synthetic", off).min_gather_samples);
+        assert!(conservative_hiz(b"synthetic", on).min_gather_samples);
     }
 }
 

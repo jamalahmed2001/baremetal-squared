@@ -711,11 +711,14 @@ impl Shader {
                     let options = crate::native::shaders::fenced_builder(
                         baremetal_core::switches::BVH_BUILDER.on(),
                         &bytes,
-                        crate::native::rcp_fast::configure(
+                        crate::native::shaders::conservative_hiz(
                             &bytes,
-                            crate::native::exposure::configure(
+                            crate::native::rcp_fast::configure(
                                 &bytes,
-                                crate::native::shaders::options(),
+                                crate::native::exposure::configure(
+                                    &bytes,
+                                    crate::native::shaders::options(),
+                                ),
                             ),
                         ),
                     );
