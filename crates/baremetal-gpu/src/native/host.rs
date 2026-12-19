@@ -10375,11 +10375,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         })?;
                         p.heap = Some(h);
                     }
-                    // Serial Draw write_pairs runs after VS/PS args when neither stage uses memory.
-                    if !b.memory
-                        && !b.ps.as_ref().is_some_and(|ps| ps.memory)
-                        && let Some(h) = p.heap.as_ref()
-                    {
+                    // Draw write_pairs runs after VS/PS args even if VS/MS used memory, since PS may add root-view pairs.
+                    if let Some(h) = p.heap.as_ref() {
                         self.write_pairs_cached(h, cache.as_deref_mut())?;
                     }
                 } else if pod.needs_heap {
@@ -10505,6 +10502,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         tracing::warn!(cmd = kind, fields = ?fields, "BAREMETAL_PARALLEL_PREP=verify mismatch");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_draw_args(
+        &self,
+        root: &[Option<Root<B>>],
+        b: &Binding,
+        heaps: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>),
+        quad_sample_mask: Option<u8>,
+        p: &mut Prep<B>,
+        bufs: &mut Vec<Rc<B::Buffer>>,
+        root_cbv_reads: &mut Vec<(u64, u64)>,
+        pass_slabs: &mut arena::PassSlabs,
+        mut cache: Option<&mut SubArgCache<B>>,
+    ) -> Result<(), String> {
+        {
+            #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
+            self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads, cache.as_deref_mut())?;
+        }
+        if b.memory {
+            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
+        }
+        if b.view_addresses {
+            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
+        }
+        if b.sampler_words {
+            self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+        }
+        if b.atomic_locks {
+            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+        }
+        if let Some(ps) = &b.ps {
+            let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
+            {
+                #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
+                self.translated_args(
+                    root, ps, heaps.0.as_ref(), [u32::MAX; 3], quad_sample_mask, p, bufs, root_cbv_reads, cache.as_deref_mut(),
+                )?;
+            }
+            if ps.memory {
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
+            }
+            if ps.view_addresses {
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
+            }
+            if ps.sampler_words {
+                self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+            }
+            if ps.atomic_locks {
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+            }
+            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
+        }
+        if let Some(h) = p.heap.as_ref() {
+            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs_cached(h, cache.as_deref_mut())?; }
+        }
+        Ok(())
     }
 
     fn prep(
@@ -10834,51 +10888,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 #[cfg(target_os = "macos")]
                 let args_timer = Timer::new(Metric::Args);
                 match binding {
-                    Some(b) => {
-                        {
-                            #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                            self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, p, bufs, root_cbv_reads, cache.as_deref_mut())?;
-                        }
-                        if b.memory {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
-                        }
-                        if b.view_addresses {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
-                        }
-                        if b.sampler_words {
-                            self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
-                        }
-                        if b.atomic_locks {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
-                        }
-                        if let Some(ps) = &b.ps {
-                            let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
-                            {
-                                #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                                self.translated_args(
-                                    root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, p, bufs, root_cbv_reads, cache.as_deref_mut(),
-                                )?;
-                            }
-                            if ps.memory {
-                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
-                            }
-                            if ps.view_addresses {
-                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
-                            }
-                            if ps.sampler_words {
-                                self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
-                            }
-                            if ps.atomic_locks {
-                                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
-                            }
-                            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
-                        }
-                        if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
-                            && let Some(h) = p.heap.as_ref()
-                        {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs_cached(h, cache.as_deref_mut())?; }
-                        }
-                    }
+                    Some(b) => self.bind_draw_args(
+                        root,
+                        b,
+                        heaps,
+                        state.quad_sample_mask,
+                        p,
+                        bufs,
+                        root_cbv_reads,
+                        pass_slabs,
+                        cache.as_deref_mut(),
+                    )?,
                     None => { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, p, bufs)?; }
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
@@ -12551,6 +12571,74 @@ mod tests {
         assert_eq!(h.root_buffer(0x7000_0180).unwrap().1, gpu_a, "unrelated remap keeps root_buffer");
         h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x6000);
         assert_ne!(h.root_buffer(0x7000_0180).unwrap().1, gpu_a, "overlapping remap updates root_buffer");
+    }
+
+    #[test]
+    fn pixel_root_view_pairs_are_written_after_memory_vertex_stage() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{ROOT_SRV_VIEW, UserData};
+        use baremetal_shader::RootType;
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 1,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        h.memory().mapped(0x7000_0000, 0x1000, &pool, 0x2000);
+
+        let root = vec![Some(Root::View(0x7000_0180))];
+        let b = Binding {
+            memory: true,
+            ps: Some(Rc::new(Binding {
+                dwords: 1,
+                user_data: vec![UserData {
+                    index: 0,
+                    slot: 0,
+                    root: RootType::Descriptor,
+                    dword: ROOT_SRV_VIEW,
+                }],
+                ..Binding::default()
+            })),
+            ..Binding::default()
+        };
+        let mut p = Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: (0, 0),
+            vertex: (0, 0),
+            index: None,
+            blit: (0, 0),
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (0, 0),
+            heap_ranges_complete: true,
+            untracked_resources: false,
+            root_cbv_reads: (0, 0),
+        };
+        let mut bufs = Vec::new();
+        let mut cbv_reads = Vec::new();
+        let mut pass_slabs = arena::PassSlabs::default();
+
+        h.bind_draw_args(
+            &root,
+            &b,
+            &(Some(heap.clone()), None),
+            None,
+            &mut p,
+            &mut bufs,
+            &mut cbv_reads,
+            &mut pass_slabs,
+            None,
+        )
+        .unwrap();
+        assert_eq!(heap.pairs.get().1, 2);
     }
 
     #[test]
