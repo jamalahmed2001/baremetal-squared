@@ -2149,6 +2149,8 @@ fn blend_factor(f: BlendFactor) -> MTLBlendFactor {
         BlendFactor::InvSrc1Color => MTLBlendFactor::OneMinusSource1Color,
         BlendFactor::Src1Alpha => MTLBlendFactor::Source1Alpha,
         BlendFactor::InvSrc1Alpha => MTLBlendFactor::OneMinusSource1Alpha,
+        BlendFactor::AlphaFactor => MTLBlendFactor::BlendAlpha,
+        BlendFactor::InvAlphaFactor => MTLBlendFactor::OneMinusBlendAlpha,
     }
 }
 

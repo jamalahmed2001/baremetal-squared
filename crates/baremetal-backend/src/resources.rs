@@ -669,6 +669,10 @@ pub enum BlendFactor {
     InvSrc1Color,
     Src1Alpha,
     InvSrc1Alpha,
+    /// The alpha channel of `OMSetBlendFactor` (`D3D12_BLEND_ALPHA_FACTOR`, 20).
+    AlphaFactor,
+    /// One minus the alpha channel of `OMSetBlendFactor` (`D3D12_BLEND_INV_ALPHA_FACTOR`, 21).
+    InvAlphaFactor,
 }
 
 /// `D3D12_BLEND_OP`.
