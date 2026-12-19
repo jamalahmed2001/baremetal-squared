@@ -3234,11 +3234,9 @@ fn take_compatible_folded_clears<'a>(
     taken
 }
 
+#[inline]
 fn cleared_tex_root_key(tex: &Texture) -> usize {
-    tex.tex.parentTexture().map_or_else(
-        || tex_ptr(tex) as usize,
-        |p| Retained::as_ptr(&p) as *const u8 as usize,
-    )
+    tex.attachment_key.0
 }
 
 fn push_cleared_tex_keys(clear: &RenderPass<'_, Metal>, keys: &mut Vec<(usize, usize)>) {

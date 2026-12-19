@@ -447,31 +447,48 @@ fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool
     }
 }
 
-/// Identity of a render attachment subresource: root texture plus relative level/slice and view shape.
-/// A root target and a view of its first level/slice share a key so `BAREMETAL_MERGE_SAME_TARGETS` can merge them.
-pub(super) fn attachment_key(t: &Texture) -> (usize, u64, u64, u64, u64, u64, u64) {
-    let (root, level, slice) = match t.tex.parentTexture() {
+/// Precomputes `(root_ptr, parent_relative_level, parent_relative_slice, target_layers)` once at
+/// `Texture` construction so `attachment_key` and `same_attachment_tex` emit zero ObjC messages.
+fn compute_attachment_key(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    target_layers: usize,
+) -> (usize, u32, u32, u32) {
+    let (root, level, slice) = match tex.parentTexture() {
         Some(p) => (
             Retained::as_ptr(&p) as usize,
-            t.tex.parentRelativeLevel() as u64,
-            t.tex.parentRelativeSlice() as u64,
+            tex.parentRelativeLevel() as u32,
+            tex.parentRelativeSlice() as u32,
         ),
-        None => (Retained::as_ptr(&t.tex) as usize, 0, 0),
+        None => (std::ptr::from_ref(tex) as *const u8 as usize, 0, 0),
     };
+    (root, level, slice, target_layers as u32)
+}
+
+/// Identity of a render attachment subresource: root texture plus relative level/slice and view shape.
+/// A root target and a view of its first level/slice share a key so `BAREMETAL_MERGE_SAME_TARGETS` can merge them.
+#[inline]
+pub(super) fn attachment_key(t: &Texture) -> (usize, u64, u64, u64, u64, u64, u64) {
+    let (root, level, slice, _) = t.attachment_key;
     (
         root,
-        level,
-        slice,
-        t.tex.pixelFormat().0 as u64,
-        t.tex.textureType().0 as u64,
-        t.tex.mipmapLevelCount() as u64,
-        t.tex.arrayLength() as u64,
+        u64::from(level),
+        u64::from(slice),
+        t.meta.mtl_format.0 as u64,
+        t.meta.ty.0 as u64,
+        t.meta.mip_levels as u64,
+        t.meta.array_length as u64,
     )
 }
 
 /// Whether attaching `a` and attaching `b` write the same texels in the same format (#745 C1.2).
+/// Pure integer tuple compare from cached `Texture` fields (zero ObjC messages on hot paths).
+#[inline]
 pub(super) fn same_attachment_tex(a: &Texture, b: &Texture) -> bool {
-    a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
+    a.attachment_key == b.attachment_key
+        && a.meta.mtl_format == b.meta.mtl_format
+        && a.meta.ty == b.meta.ty
+        && a.meta.mip_levels == b.meta.mip_levels
+        && a.meta.array_length == b.meta.array_length
 }
 
 fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
@@ -1181,6 +1198,7 @@ struct TextureMeta {
     width: usize,
     height: usize,
     slices: usize,
+    array_length: usize,
     mip_levels: usize,
     sample_count: usize,
     is_buffer: bool,
@@ -1196,6 +1214,7 @@ impl TextureMeta {
             width: t.width(),
             height: t.height(),
             slices: mtl_texture_slices(t),
+            array_length: t.arrayLength(),
             mip_levels: t.mipmapLevelCount(),
             sample_count: t.sampleCount(),
             is_buffer,
@@ -1209,12 +1228,15 @@ struct CachedTexView {
     gpu_id: u64,
     can_write: bool,
     meta: TextureMeta,
+    attachment_key: (usize, u32, u32, u32),
 }
 
 pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     gpu_id: u64,
     root_ptr: usize,
+    /// Precomputed `(root_ptr, mip, slice, target_layers)` for zero-ObjC `same_attachment`.
+    pub(super) attachment_key: (usize, u32, u32, u32),
     can_write: bool,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
@@ -1786,6 +1808,7 @@ impl Texture {
             tex: self.tex.clone(),
             gpu_id: self.gpu_id,
             root_ptr: 0,
+            attachment_key: self.attachment_key,
             can_write: self.can_write,
             format: self.format,
             meta: self.meta,
@@ -3870,12 +3893,14 @@ impl ResourceBackend for Metal {
         let gpu_id = resource_id(tex.gpuResourceID());
         let root_ptr = Retained::as_ptr(&tex) as *const u8 as usize;
         let can_write = usage.contains(MTLTextureUsage::ShaderWrite);
+        let array_length = if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 };
         let meta = TextureMeta {
             ty,
             mtl_format,
             width: d.width,
             height: d.height,
-            slices: if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 },
+            slices: array_length,
+            array_length,
             mip_levels: d.mips,
             sample_count: 1,
             is_buffer: false,
@@ -3885,6 +3910,7 @@ impl ResourceBackend for Metal {
             tex,
             gpu_id,
             root_ptr,
+            attachment_key: (root_ptr, 0, 0, 1),
             can_write,
             format: d.format,
             meta,
@@ -4033,6 +4059,7 @@ impl ResourceBackend for Metal {
                 tex: hit.tex.clone(),
                 gpu_id: hit.gpu_id,
                 root_ptr: t.root_ptr,
+                attachment_key: hit.attachment_key,
                 can_write: hit.can_write,
                 format: title_format,
                 meta: hit.meta,
@@ -4048,6 +4075,7 @@ impl ResourceBackend for Metal {
             let gpu_id = hit.gpu_id;
             let can_write = hit.can_write;
             let meta = hit.meta;
+            let attachment_key = hit.attachment_key;
             if views.0.len() >= TEXTURE_VIEWS {
                 let (ref mut hot, ref mut cold) = *views;
                 std::mem::swap(hot, cold);
@@ -4058,6 +4086,7 @@ impl ResourceBackend for Metal {
                 tex,
                 gpu_id,
                 root_ptr: t.root_ptr,
+                attachment_key,
                 can_write,
                 format: title_format,
                 meta,
@@ -4091,6 +4120,7 @@ impl ResourceBackend for Metal {
                 tex: t.tex.clone(),
                 gpu_id: t.gpu_id,
                 root_ptr: t.root_ptr,
+                attachment_key: (t.attachment_key.0, t.attachment_key.1, t.attachment_key.2, 1),
                 can_write: t.can_write,
                 format: title_format,
                 meta: t.meta,
@@ -4125,21 +4155,33 @@ impl ResourceBackend for Metal {
             width: tex.width(),
             height: tex.height(),
             slices: mtl_texture_slices(&tex),
+            array_length: tex.arrayLength(),
             mip_levels: levels.length,
             sample_count: t.meta.sample_count,
             is_buffer: t.meta.is_buffer,
             has_parent: !t.meta.is_buffer && tex.parentTexture().is_some(),
         };
+        let attachment_key = compute_attachment_key(&tex, 1);
         if views.0.len() >= TEXTURE_VIEWS {
             let (ref mut hot, ref mut cold) = *views;
             std::mem::swap(hot, cold);
             hot.clear();
         }
-        views.0.insert(key, CachedTexView { tex: tex.clone(), gpu_id, can_write, meta });
+        views.0.insert(
+            key,
+            CachedTexView {
+                tex: tex.clone(),
+                gpu_id,
+                can_write,
+                meta,
+                attachment_key,
+            },
+        );
         Ok(Texture {
             tex,
             gpu_id,
             root_ptr: t.root_ptr,
+            attachment_key,
             can_write,
             format: title_format,
             meta,
@@ -4160,6 +4202,7 @@ impl ResourceBackend for Metal {
             return Err("layered attachment does not cover the requested 2D array slices".into());
         }
         view.target_layers = v.slices.1;
+        view.attachment_key.3 = v.slices.1 as u32;
         Ok(view)
     }
 
@@ -4198,10 +4241,12 @@ impl ResourceBackend for Metal {
         let gpu_id = resource_id(tex.gpuResourceID());
         let can_write = d.unordered_access;
         let meta = TextureMeta::of(&tex);
+        let attachment_key = compute_attachment_key(&tex, 1);
         Ok(Texture {
             tex,
             gpu_id,
             root_ptr: 0,
+            attachment_key,
             can_write,
             format: d.format,
             meta,
@@ -8584,6 +8629,7 @@ impl Metal {
                     tex: scratch_tex,
                     gpu_id: 0,
                     root_ptr: scratch_root,
+                    attachment_key: (scratch_root, 0, 0, 1),
                     can_write: false,
                     format: target.format,
                     meta: scratch_meta,
@@ -10731,6 +10777,67 @@ mod render_target_tests {
             !metal.same_attachment(&texture, &view(&texture, 0, 0)),
             "full array root vs one slice"
         );
+    }
+
+    #[test]
+    fn cached_attachment_key_matches_root_mip_slice_and_layers() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 3;
+        desc.mips = 2;
+        desc.render_target = true;
+        let tex = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let root_ptr = Retained::as_ptr(&tex.tex) as usize;
+        assert_eq!(tex.attachment_key, (root_ptr, 0, 0, 1));
+        assert_ne!(tex.attachment_key.0, other.attachment_key.0);
+
+        let v_m1_s2 = metal
+            .create_texture_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (1, 1),
+                    slices: (2, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        assert_eq!(v_m1_s2.attachment_key, (root_ptr, 1, 2, 1));
+        assert_eq!(v_m1_s2.shallow_snapshot().attachment_key, (root_ptr, 1, 2, 1));
+
+        let layered = metal
+            .create_layered_target_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2Array),
+                    mips: (0, 1),
+                    slices: (1, 2),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        assert_eq!(layered.attachment_key, (root_ptr, 0, 1, 2));
+        assert!(!same_attachment_tex(&tex, &layered));
+        assert!(!same_attachment_tex(&v_m1_s2, &layered));
+
+        let layered_same = metal
+            .create_layered_target_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2Array),
+                    mips: (0, 1),
+                    slices: (1, 2),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        assert_eq!(layered.attachment_key, layered_same.attachment_key);
+        assert!(same_attachment_tex(&layered, &layered_same));
     }
 
     /// `BAREMETAL_HAZARD_UNTRACKED`: device buffers/textures are Untracked; flag-off keeps Tracked.
