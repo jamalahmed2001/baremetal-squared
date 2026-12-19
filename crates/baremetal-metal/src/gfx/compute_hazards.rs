@@ -261,7 +261,7 @@ fn record_barrier_why_blocked(
     }
     if next_wave
         .iter()
-        .any(|(d, _)| d.heap_access.writes_textures || d.heap_access.all_writes)
+        .any(|(d, _)| d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes())
     {
         BARRIER_WHY.wave_tex_writes_tex.fetch_add(1, Relaxed);
         return;
@@ -345,7 +345,7 @@ fn record_barrier_why_and_maybe_log(
 #[inline]
 fn dispatch_is_image_only_narrow(d: &Dispatch<'_, Metal>) -> bool {
     !d.heap_access.reads_typed_buffers
-        && !d.heap_access.all_writes
+        && !d.heap_access.unbounded_texture_writes()
         && !d.heap_access.writes_textures
 }
 
@@ -753,25 +753,42 @@ fn slot_needs_tex_barrier_with<'a>(
 
 /// No typed-buffer L1 dependency (`srt54558 #211`); `writes_textures` handled separately.
 #[inline]
+fn heap_access_is_image_only(access: &crate::backend::HeapAccess<'_>) -> bool {
+    !access.reads_typed_buffers && !access.unbounded_texture_writes()
+}
+
+#[inline]
 fn dispatch_is_image_only(d: &Dispatch<'_, Metal>) -> bool {
-    !d.heap_access.reads_typed_buffers && !d.heap_access.all_writes
+    heap_access_is_image_only(&d.heap_access)
+}
+
+/// Static (no-heap) part of [`dispatch_needs_tex_barrier`]: returns `Some(ans)` when decided by
+/// `HeapAccess` flags alone, or `None` when `root_heap_views` must be inspected.
+fn heap_access_needs_tex_barrier_static(
+    access: &crate::backend::HeapAccess<'_>,
+    range_needs_tex: bool,
+) -> Option<bool> {
+    if access.unbounded_texture_writes() || access.writes_textures || range_needs_tex {
+        return Some(true);
+    }
+    if access.buffer_only {
+        return Some(false);
+    }
+    // Image-only: incomplete ranges must not invent a Textures need (#211).
+    let image_only = heap_access_is_image_only(access);
+    if !image_only
+        && (!access.ranges_complete || (access.all_stages != 0 && access.unbounded_buffers))
+    {
+        return Some(true);
+    }
+    None
 }
 
 fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) -> bool {
-    if d.heap_access.all_writes || d.heap_access.writes_textures || range_needs_tex {
-        return true;
+    if let Some(ans) = heap_access_needs_tex_barrier_static(&d.heap_access, range_needs_tex) {
+        return ans;
     }
-    if d.heap_access.buffer_only {
-        return false;
-    }
-    // Image-only: incomplete ranges must not invent a Textures need (#211).
     let image_only = dispatch_is_image_only(d);
-    if !image_only
-        && (!d.heap_access.ranges_complete
-            || (d.heap_access.all_stages != 0 && d.heap_access.unbounded_buffers))
-    {
-        return true;
-    }
     if let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) {
         let mut lookup = None;
         for &(index, writes) in roots {
@@ -792,18 +809,30 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
     false
 }
 
+/// Static (no-heap) part of [`dispatch_has_tex_writes`]: returns `Some(ans)` when decided by
+/// `HeapAccess` flags alone, or `None` when `root_heap_views` must be inspected.
+fn heap_access_has_tex_writes_static(
+    access: &crate::backend::HeapAccess<'_>,
+    range_writes_tex: bool,
+) -> Option<bool> {
+    if access.writes_textures || access.unbounded_texture_writes() {
+        return Some(true);
+    }
+    if access.buffer_only || trust_no_tex_writes_enabled() {
+        return Some(false);
+    }
+    if range_writes_tex {
+        return Some(true);
+    }
+    None
+}
+
 /// Owed `Textures` invalidation. `buffer_only` ignores unresolved raw `range_writes_tex` (no tex/typed ops).
 /// With `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1`, also trust fail-closed `writes_textures == false`
 /// (no texture/typed-buffer UAVs in DXIL) and skip range/root poisoning.
 fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> bool {
-    if d.heap_access.writes_textures || d.heap_access.all_writes {
-        return true;
-    }
-    if d.heap_access.buffer_only || trust_no_tex_writes_enabled() {
-        return false;
-    }
-    if range_writes_tex {
-        return true;
+    if let Some(ans) = heap_access_has_tex_writes_static(&d.heap_access, range_writes_tex) {
+        return ans;
     }
     let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) else {
         return false;
@@ -1498,7 +1527,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         dispatch_writes_tex.push(if buffer_barriers {
             dispatch_has_tex_writes(d, range_writes_tex)
         } else {
-            d.heap_access.writes_textures || d.heap_access.all_writes
+            d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
         });
         active.push((d, before));
     }
@@ -1553,7 +1582,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             let wave_writes_tex = dispatch_writes_tex[start..end].iter().any(|&t| t);
             let wave_shader_tex = active[start..end].iter().any(|(d, _)| {
-                d.heap_access.writes_textures || d.heap_access.all_writes
+                d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
             });
             let wave_reads_any_tex = active[start..end]
                 .iter()
@@ -1588,7 +1617,8 @@ fn plan_with_mode_scratch<'d, 'r>(
                         )
                         || (defer_synth >= 2
                             && active[start..end].iter().all(|(d, _)| {
-                                !d.heap_access.reads_typed_buffers && !d.heap_access.all_writes
+                                !d.heap_access.reads_typed_buffers
+                                    && !d.heap_access.unbounded_texture_writes()
                             }))
                     {
                         narrow = true;
@@ -1782,12 +1812,15 @@ fn accumulate_owed_tex_roots(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     for &(d, _) in wave {
-        if !(d.heap_access.writes_textures || d.heap_access.all_writes || wave_writes_tex) {
+        if !(d.heap_access.writes_textures
+            || d.heap_access.unbounded_texture_writes()
+            || wave_writes_tex)
+        {
             continue;
         }
         // Note: `all_stages != 0` only means unbounded *reads* (`host.rs:855-866` still pushes
         // every bounded write range whenever `!all_writes && ranges_complete`).
-        if d.heap_access.all_writes
+        if d.heap_access.unbounded_texture_writes()
             || !d.heap_access.ranges_complete
             || d.heap_access.untracked_resources
         {
@@ -1842,7 +1875,7 @@ fn per_tex_next_wave_disjoint(
             // Writer waves had complete bounded write ranges with zero textures and zero typed buffers.
             return next_wave.iter().all(|&(d, _)| {
                 !d.heap_access.reads_typed_buffers
-                    && !d.heap_access.all_writes
+                    && !d.heap_access.unbounded_texture_writes()
                     && !d.heap_access.untracked_resources
             });
         }
@@ -1863,7 +1896,7 @@ fn per_tex_next_wave_disjoint(
         // buffer_only + all_stages is buffer bindless only — do not block Buffers narrowing.
         let bindless_tex = d.heap_access.all_stages != 0 && !d.heap_access.buffer_only;
         if d.heap_access.reads_typed_buffers
-            || d.heap_access.all_writes
+            || d.heap_access.unbounded_texture_writes()
             || !d.heap_access.ranges_complete
             || bindless_tex
             || d.heap_access.untracked_resources
@@ -2054,7 +2087,7 @@ fn push_slot_interval(heap: &Heap, index: usize, writes: bool, out: &mut Interva
 /// GPU-VA write intervals for a dispatch. `false` = unresolved (fail closed).
 fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
     let access = d.heap_access;
-    if access.all_writes || !access.ranges_complete || access.unbounded_buffers {
+    if access.unbounded_buffer_writes() || !access.ranges_complete || access.unbounded_buffers {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -2077,7 +2110,7 @@ fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) 
     // `unbounded_buffers` alone (still scan any explicit ranges below for typed-buffer views).
     let unbounded_typed = access.unbounded_buffers
         && (access.reads_typed_buffers || !image_only_narrow_enabled());
-    if access.all_writes || !access.ranges_complete || unbounded_typed {
+    if access.unbounded_texture_writes() || !access.ranges_complete || unbounded_typed {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -2149,7 +2182,7 @@ fn collect_dispatch_buffers(
     out: &mut Vec<Res>,
 ) -> bool {
     let access = d.heap_access;
-    if access.untracked_resources || access.all_writes || !access.ranges_complete {
+    if access.untracked_resources || access.unbounded_buffer_writes() || !access.ranges_complete {
         return false;
     }
     for b in &d.resources {
@@ -2172,7 +2205,7 @@ fn collect_dispatch_buffers(
 
 fn collect_dispatch_root_tex_writes(d: &Dispatch<'_, Metal>, out: &mut Vec<Res>) -> bool {
     let access = d.heap_access;
-    if access.untracked_resources || access.all_writes || !access.ranges_complete {
+    if access.untracked_resources || access.unbounded_texture_writes() || !access.ranges_complete {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -2534,6 +2567,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -2853,6 +2887,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: true,
@@ -2960,6 +2995,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: true,
@@ -3099,6 +3135,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &pool_pair_write,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3222,6 +3259,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3427,6 +3465,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3520,6 +3559,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3737,6 +3777,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_pair_0,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3763,6 +3804,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_pair_1,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3806,6 +3848,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_pair_0,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3832,6 +3875,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_pair_1,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3874,6 +3918,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_pair_0,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3900,6 +3945,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_pair_1,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -3961,6 +4007,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4057,6 +4104,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4173,6 +4221,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4290,6 +4339,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4434,6 +4484,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_write,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4525,6 +4576,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges: &r_all,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4599,6 +4651,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4710,6 +4763,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: complete,
                 guest_descriptors: false,
@@ -4832,6 +4886,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -4951,6 +5006,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: guest,
@@ -5062,6 +5118,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -5168,6 +5225,11 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes,
+                heap_write_mask: if all_writes {
+                    baremetal_backend::backend::HEAP_WRITE_BOTH
+                } else {
+                    0
+                },
                 ranges: &ranges,
                 ranges_complete: complete,
                 guest_descriptors: false,
@@ -5271,6 +5333,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: guest,
@@ -5433,6 +5496,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -5525,6 +5589,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -5635,6 +5700,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -5774,6 +5840,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -5866,6 +5933,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -5971,6 +6039,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: guest,
@@ -6139,6 +6208,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: guest,
@@ -6347,6 +6417,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -6654,6 +6725,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -6776,6 +6848,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -6931,6 +7004,11 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes,
+                heap_write_mask: if all_writes {
+                    baremetal_backend::backend::HEAP_WRITE_BOTH
+                } else {
+                    0
+                },
                 ranges,
                 ranges_complete: complete,
                 guest_descriptors: false,
@@ -7090,6 +7168,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -7193,6 +7272,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -7314,6 +7394,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -7532,6 +7613,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -7708,6 +7790,11 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes,
+                heap_write_mask: if all_writes {
+                    baremetal_backend::backend::HEAP_WRITE_BOTH
+                } else {
+                    0
+                },
                 ranges,
                 ranges_complete: complete,
                 guest_descriptors: false,
@@ -7821,6 +7908,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -7918,6 +8006,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -8100,6 +8189,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -8248,6 +8338,7 @@ mod tests {
             heap_access: HeapAccess {
                 all_stages: 0,
                 all_writes: false,
+                heap_write_mask: 0,
                 ranges,
                 ranges_complete: true,
                 guest_descriptors: false,
@@ -8349,5 +8440,72 @@ mod tests {
         assert!(!baremetal_core::switches::COMPUTE_FUSION.on_for(Option::None));
         assert!(baremetal_core::switches::COMPUTE_DEPGRAPH.on_for(Some(std::ffi::OsStr::new("1"))));
         assert!(baremetal_core::switches::COMPUTE_FUSION.on_for(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    #[test]
+    fn bindless_heap_write_mask_splits_buffer_and_texture_hazards() {
+        use baremetal_backend::backend::{
+            HEAP_WRITE_BOTH, HEAP_WRITE_BUFFERS, HEAP_WRITE_TEXTURES, HeapAccess, STAGE_FIRST,
+        };
+        let base = HeapAccess {
+            all_stages: STAGE_FIRST,
+            all_writes: true,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: true,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        };
+
+        // 1. Buffer-only bindless UAV writer (no texture UAVs): must NOT trigger texture barriers or owed tex writes.
+        let buf_only_bindless = HeapAccess {
+            heap_write_mask: HEAP_WRITE_BUFFERS,
+            buffer_only: true,
+            ..base
+        };
+        assert!(buf_only_bindless.unbounded_buffer_writes());
+        assert!(!buf_only_bindless.unbounded_texture_writes());
+        assert!(heap_access_is_image_only(&buf_only_bindless));
+        assert_eq!(heap_access_needs_tex_barrier_static(&buf_only_bindless, false), Some(false));
+        assert_eq!(heap_access_has_tex_writes_static(&buf_only_bindless, false), Some(false));
+
+        // 2. Image-SRV + bindless buffer-only UAV writer: does not invent texture writes or tex-barrier need.
+        let img_srv_buf_uav = HeapAccess {
+            heap_write_mask: HEAP_WRITE_BUFFERS,
+            buffer_only: false,
+            ..base
+        };
+        assert!(img_srv_buf_uav.unbounded_buffer_writes());
+        assert!(!img_srv_buf_uav.unbounded_texture_writes());
+        assert!(heap_access_is_image_only(&img_srv_buf_uav));
+        assert_eq!(heap_access_needs_tex_barrier_static(&img_srv_buf_uav, false), Option::None);
+        assert_eq!(heap_access_has_tex_writes_static(&img_srv_buf_uav, false), Option::None);
+
+        // 3. Texture-only bindless UAV writer: triggers texture barrier/writes, NOT buffer unbounded writes.
+        let tex_only_bindless = HeapAccess {
+            heap_write_mask: HEAP_WRITE_TEXTURES,
+            writes_textures: true,
+            unbounded_buffers: false,
+            ..base
+        };
+        assert!(!tex_only_bindless.unbounded_buffer_writes());
+        assert!(tex_only_bindless.unbounded_texture_writes());
+        assert!(!heap_access_is_image_only(&tex_only_bindless));
+        assert_eq!(heap_access_needs_tex_barrier_static(&tex_only_bindless, false), Some(true));
+        assert_eq!(heap_access_has_tex_writes_static(&tex_only_bindless, false), Some(true));
+
+        // 4. Conservative default (`HEAP_WRITE_BOTH`) fails closed on both domains.
+        let conservative = HeapAccess::default();
+        assert_eq!(conservative.heap_write_mask, HEAP_WRITE_BOTH);
+        assert!(conservative.unbounded_buffer_writes());
+        assert!(conservative.unbounded_texture_writes());
+        assert_eq!(heap_access_needs_tex_barrier_static(&conservative, false), Some(true));
+        assert_eq!(heap_access_has_tex_writes_static(&conservative, false), Some(true));
     }
 }

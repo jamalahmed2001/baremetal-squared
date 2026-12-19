@@ -436,6 +436,28 @@ fn native_barrier_orders(b: &Barrier, elide_read_only: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn legacy_barriers_buffer_only(
+    barriers: &[Barrier],
+    elide_read_only: bool,
+    is_buffer: impl Fn(This) -> bool,
+) -> bool {
+    let mut saw_ordering = false;
+    for b in barriers {
+        if !native_barrier_orders(b, elide_read_only) {
+            continue;
+        }
+        saw_ordering = true;
+        // Only Transition (0) and UAV (2) barriers naming a known non-null D3D12 buffer can
+        // narrow to `TitleBuffers`; aliasing (1), global UAV (`first == null`), and texture
+        // barriers keep a full barrier.
+        if !matches!(b.kind, 0 | 2) || b.first.is_null() || !is_buffer(b.first) {
+            return false;
+        }
+    }
+    saw_ordering
+}
+
+#[cfg(target_os = "macos")]
 fn native_barrier_counts(barriers: &[Barrier], elide: bool) -> [[u64; 2]; 4] {
     let mut counts = [[0; 2]; 4];
     for b in barriers {
@@ -537,7 +559,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, orders));
             }
             if orders {
-                crate::native::glue::barrier(this);
+                if legacy_barriers_buffer_only(slice, elide, |r| {
+                    crate::resource::buffer_bytes(r).is_some()
+                }) {
+                    crate::native::glue::barrier_buffers(this);
+                } else {
+                    crate::native::glue::barrier(this);
+                }
             }
         }
     }
@@ -2177,6 +2205,29 @@ mod tests {
         }
         assert!(native_barrier_orders(&Barrier { kind: 1, ..read }, true));
         assert!(native_barrier_orders(&UAV_BARRIER, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_buffer_only_barriers_narrow_to_buffer_barrier() {
+        let buf_ptr = 0x1000usize as This;
+        let tex_ptr = 0x2000usize as This;
+        let is_buf = |p: This| p == buf_ptr;
+        let read_tex = Barrier { kind: 0, flags: 0, first: tex_ptr, second: 0x80u64 << 32, last: 0x40 };
+        let uav_buf = Barrier { kind: 2, flags: 0, first: buf_ptr, second: 0, last: 0 };
+        let trans_buf = Barrier { kind: 0, flags: 0, first: buf_ptr, second: 0x8u64 << 32, last: 0x40 };
+        let trans_tex = Barrier { kind: 0, flags: 0, first: tex_ptr, second: 0x8u64 << 32, last: 0x40 };
+        let alias_buf = Barrier { kind: 1, flags: 0, first: buf_ptr, second: 0, last: 0 };
+
+        // Pure buffer UAV + ignored READ->READ texture transition narrows to buffer barrier.
+        assert!(legacy_barriers_buffer_only(&[uav_buf, read_tex], true, is_buf));
+        assert!(legacy_barriers_buffer_only(&[trans_buf], true, is_buf));
+        // Any ordering texture barrier, global UAV (null), or aliasing barrier stays full.
+        assert!(!legacy_barriers_buffer_only(&[uav_buf, trans_tex], true, is_buf));
+        assert!(!legacy_barriers_buffer_only(&[UAV_BARRIER], true, is_buf));
+        assert!(!legacy_barriers_buffer_only(&[alias_buf], true, is_buf));
+        // Pure READ->READ without any ordering barrier returns false.
+        assert!(!legacy_barriers_buffer_only(&[read_tex], true, is_buf));
     }
 
     #[cfg(target_os = "macos")]
