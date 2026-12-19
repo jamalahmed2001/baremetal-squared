@@ -799,8 +799,9 @@ pub struct UserData {
 /// `BAREMETAL_BARRIER_FENCE`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BarrierFence {
-    /// `1|2|8`, except LDS-only `1|8` for the barriers of the console schedule reached by the
-    /// split-LDS retry (#313).
+    /// Separate UAV fences before and after the LDS rendezvous (`2`, `1|8`, `2`), except
+    /// LDS-only `1|8` for the barriers of the console schedule reached by the split-LDS retry
+    /// (#313, #323).
     #[default]
     Translator,
     /// `1|2|8` at every such barrier, the split-LDS retry's included (as before #313).

@@ -385,6 +385,21 @@ impl Module {
         count
     }
 
+    /// Barriers that sync the group (UAV fences around them are separate calls).
+    pub(crate) fn group_sync_count(&self) -> usize {
+        self.schedule_cost(self.blocks.iter().flat_map(|block| block.body.iter().copied()), &self.live())[0]
+    }
+
+    /// Barriers that both sync the group and fence UAVs: the converter lowers those to a
+    /// rendezvous without the LDS fence (#323), so none should be written by default.
+    #[cfg(test)]
+    pub(crate) fn synced_uav_fence_count(&self) -> usize {
+        self.blocks.iter().flat_map(|block| block.body.iter()).filter(|&&i| {
+            matches!(&self.insts[i as usize].op, Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.barrier"
+                && self.int_value(args[1]).is_some_and(|mode| mode & 3 == 3))
+        }).count()
+    }
+
     #[cfg(test)]
     pub(crate) fn uav_fence_count(&self) -> usize {
         self.schedule_cost(self.blocks.iter().flat_map(|block| block.body.iter().copied()), &self.live())[2]
