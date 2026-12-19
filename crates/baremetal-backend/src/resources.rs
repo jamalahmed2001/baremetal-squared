@@ -893,8 +893,9 @@ pub struct Viewport {
     pub max_depth: f32,
 }
 
-/// Per-draw state a title sets with its own calls. `None` / zero: the whole target, no constant.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+/// Per-draw state a title sets with its own calls. `None` / zero: the whole target, no stencil
+/// ref; `blend_factor` defaults to `[1.0; 4]` per D3D12 `OMSetBlendFactor` initial/reset state.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct DrawState {
     pub viewport: Option<Viewport>,
     /// `RSSetScissorRects`: left, top, right, bottom (texels); clipped to the target.
@@ -903,6 +904,18 @@ pub struct DrawState {
     /// Four single-sample coverage bits for each 2×2 pixel quad. `None` keeps every pixel.
     pub quad_sample_mask: Option<u8>,
     pub blend_factor: [f32; 4],
+}
+
+impl Default for DrawState {
+    fn default() -> Self {
+        Self {
+            viewport: None,
+            scissor: None,
+            stencil_ref: 0,
+            quad_sample_mask: None,
+            blend_factor: [1.0; 4],
+        }
+    }
 }
 
 pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
@@ -1195,7 +1208,17 @@ pub trait PresentBackend: GraphicsBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::Format;
+    use super::{DrawState, Format};
+
+    #[test]
+    fn draw_state_defaults_blend_factor_to_ones() {
+        let state = DrawState::default();
+        assert_eq!(state.viewport, None);
+        assert_eq!(state.scissor, None);
+        assert_eq!(state.stencil_ref, 0);
+        assert_eq!(state.quad_sample_mask, None);
+        assert_eq!(state.blend_factor, [1.0; 4]);
+    }
 
     #[test]
     fn color_casts_require_uncompressed_non_depth_texels_of_the_same_size() {
