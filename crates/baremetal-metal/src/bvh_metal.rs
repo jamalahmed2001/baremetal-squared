@@ -2368,14 +2368,13 @@ impl crate::metal::Metal {
         }
     }
 
-    /// Attach a ring slot of the dedicated RT `MTLResidencySet` (VRT1 headers + live TLASes + live BLASes)
-    /// to `cb`, advancing and refreshing at most once per `build_serial`. Returns `true` when active.
-    pub(crate) fn hw_rt_use_residency_set(
+    /// Returns the active ring slot of the dedicated RT `MTLResidencySet` (VRT1 headers + live TLASes
+    /// + live BLASes), advancing and refreshing at most once per `build_serial`.
+    pub(crate) fn hw_rt_residency_set(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) -> bool {
+    ) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
         if !self.residency_sets {
-            return false;
+            return None;
         }
         let mut cache = self.bvh_metal.borrow_mut();
         cache.flush_pending_builds();
@@ -2394,7 +2393,7 @@ impl crate::metal::Metal {
                 None => {
                     let d = MTLResidencySetDescriptor::new();
                     let Ok(s) = self.dev.newResidencySetWithDescriptor_error(&d) else {
-                        return false;
+                        return None;
                     };
                     cache.rt_residency_sets[next_slot] = Some(s.clone());
                     s
@@ -2470,8 +2469,17 @@ impl crate::metal::Metal {
         } else {
             cur
         };
-        if let Some(set) = cache.rt_residency_sets[active_slot].as_ref() {
-            cb.useResidencySet(&**set);
+        cache.rt_residency_sets[active_slot].clone()
+    }
+
+    /// Attach a ring slot of the dedicated RT `MTLResidencySet` (VRT1 headers + live TLASes + live BLASes)
+    /// to `cb`, advancing and refreshing at most once per `build_serial`. Returns `true` when active.
+    pub(crate) fn hw_rt_use_residency_set(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> bool {
+        if let Some(set) = self.hw_rt_residency_set() {
+            cb.useResidencySet(&*set);
             true
         } else {
             false
