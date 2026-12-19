@@ -15,8 +15,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Cap live BLASes so a long session cannot unbounded-grow AS memory on 36 GB hosts.
-/// GTA VI records ~10k BLASes; 2,048 was far too small (`missed_blas` in the tens of thousands).
-const MAX_LIVE_BLAS: usize = 8192;
+/// Compact aliases share `Rc<MetalBvh>` while occupying map entries, and world streaming crosses
+/// 8,192 live entries late in a run (`missed_blas` thrashing); 16,384 (~3.2 MiB host metadata,
+/// compacted exact-sized static ASes) covers the full working set with `BAREMETAL_MAX_LIVE_BLAS`
+/// override for tuning.
+const MAX_LIVE_BLAS_DEFAULT: usize = 16384;
+const MAX_LIVE_BLAS_MIN: usize = 1024;
+const MAX_LIVE_BLAS_MAX: usize = 65536;
+
+fn parse_max_live_blas(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(MAX_LIVE_BLAS_DEFAULT, |n| {
+            n.clamp(MAX_LIVE_BLAS_MIN, MAX_LIVE_BLAS_MAX)
+        })
+}
+
+fn max_live_blas() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_max_live_blas(std::env::var("BAREMETAL_MAX_LIVE_BLAS").ok().as_deref())
+    })
+}
 
 /// Cap cached CPU-decoded Xbox geometry upload buffers (static BLASes already retain their own
 /// Metal BVH; once built, keeping 20k raw upload buffers wastes ~1 GiB of unified memory).
@@ -2117,7 +2136,8 @@ impl BvhMetalCache {
 
     /// Evict least-recently-referenced-by-TLAS BLASes (not FIFO of static world geometry).
     fn evict_blas_if_needed(&mut self) {
-        while self.bottom.len() >= MAX_LIVE_BLAS {
+        let cap = max_live_blas();
+        while self.bottom.len() >= cap {
             let victim = self
                 .bottom_generation
                 .keys()
@@ -4149,8 +4169,22 @@ mod a_rt_scratch_per_job {
 
 #[cfg(test)]
 mod blas_alias_tests {
-    use super::{clear_stale_blas_alias, record_blas_alias, resolve_blas_alias_root};
+    use super::{
+        MAX_LIVE_BLAS_DEFAULT, MAX_LIVE_BLAS_MAX, MAX_LIVE_BLAS_MIN, clear_stale_blas_alias,
+        parse_max_live_blas, record_blas_alias, resolve_blas_alias_root,
+    };
     use std::collections::HashMap;
+
+    #[test]
+    fn max_live_blas_defaults_to_16384_and_clamps_override() {
+        assert_eq!(MAX_LIVE_BLAS_DEFAULT, 16384);
+        assert_eq!(parse_max_live_blas(None), 16384);
+        assert_eq!(parse_max_live_blas(Some("")), 16384);
+        assert_eq!(parse_max_live_blas(Some("bad")), 16384);
+        assert_eq!(parse_max_live_blas(Some("24576")), 24576);
+        assert_eq!(parse_max_live_blas(Some("1")), MAX_LIVE_BLAS_MIN);
+        assert_eq!(parse_max_live_blas(Some("999999")), MAX_LIVE_BLAS_MAX);
+    }
 
     #[test]
     fn chained_copy_aliases_resolve_to_root() {
