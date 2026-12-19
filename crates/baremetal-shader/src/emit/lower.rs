@@ -10993,8 +10993,9 @@ impl<'a> Lower<'a> {
     /// `buffer_load_{dword*,ubyte,sbyte,ushort,sshort}` through a descriptor the program builds
     /// around its constant table (`s_getpc_b64` plus an offset, stride in dword 1 bits 16-29,
     /// `records` in dword 2, `OOB_SELECT` in dword 3 bits 28-29): reads the table's elements and
-    /// returns 0 for any element failing the RDNA2 ISA table 35 range check (`SOFFSET` moves the
-    /// base without changing the bounds, matching [`Self::computed_buffer`]).
+    /// returns 0 for any element failing the range check. Raw (`OOB_SELECT 3`) checks count
+    /// `SOFFSET` (`offset + soffset + payload > records`, measured on RDNA1/RDNA2 hardware; the
+    /// descriptor's base still does not count).
     #[allow(clippy::too_many_arguments)]
     fn code_buffer_load(
         &mut self,
@@ -11066,25 +11067,33 @@ impl<'a> Lower<'a> {
         } else {
             Some(None)
         };
-        // Widen to 64-bit for mode 3 only when `index * stride` is present, could overflow u32,
-        // and at least the first component can fit within `records`.
+        // Widen to 64-bit for mode 3 when two or more dynamic byte offsets are present (so
+        // `index * stride + voffset + soffset` cannot wrap u32) and at least the first component
+        // can fit within `records`. Raw (`OOB_SELECT 3`) range checks count `SOFFSET`, measured on
+        // RDNA1 and RDNA2 hardware; the descriptor's base does not count.
+        let has_row = index.is_some() && stride != 0;
         let byte64 = if bounds == 3
             && u64::from(records) >= u64::from(immediate) + u64::from(bytes)
-            && let Some(ix) = index
-            && stride != 0
+            && (has_row || (voffset.is_some() && soffset.is_some()))
         {
             let i64t = self.s.m.int(64);
             self.s.flags |= flags::INT64;
-            let ix64 = self.s.m.cast(c, Cast::ZExt, ix, i64t);
-            let st64 = self.s.m.int_const(i64t, i64::from(stride));
-            let row64 = self.s.m.bin(c, Bin::Mul, ix64, st64);
-            let b64 = if let Some(vo) = voffset {
-                let vo64 = self.s.m.cast(c, Cast::ZExt, vo, i64t);
-                self.s.m.bin(c, Bin::Add, row64, vo64)
-            } else {
-                row64
-            };
-            Some((i64t, b64))
+            let mut b64: Option<V> = None;
+            if let Some(ix) = index
+                && stride != 0
+            {
+                let ix64 = self.s.m.cast(c, Cast::ZExt, ix, i64t);
+                let st64 = self.s.m.int_const(i64t, i64::from(stride));
+                b64 = Some(self.s.m.bin(c, Bin::Mul, ix64, st64));
+            }
+            for term in [voffset, soffset].into_iter().flatten() {
+                let t64 = self.s.m.cast(c, Cast::ZExt, term, i64t);
+                b64 = Some(match b64 {
+                    Some(acc) => self.s.m.bin(c, Bin::Add, acc, t64),
+                    None => t64,
+                });
+            }
+            b64.map(|b| (i64t, b))
         } else {
             None
         };
@@ -11115,7 +11124,8 @@ impl<'a> Lower<'a> {
                 // OOB_SELECT=2 disables range checks, except an empty descriptor returns 0.
                 2 => (records != 0).then_some(None),
                 _ => {
-                    // Mode 3 checks the component's payload end against `records` without u32 overflow.
+                    // Mode 3 checks the component's payload end (including SOFFSET) against
+                    // `records` without u32 overflow.
                     let const_end = u64::from(immediate) + u64::from(bytes * (k + 1));
                     if u64::from(records) < const_end {
                         None
@@ -11124,9 +11134,9 @@ impl<'a> Lower<'a> {
                         if let Some((i64t, b64)) = byte64 {
                             let lim = self.s.m.int_const(i64t, rem as i64);
                             Some(Some(self.s.m.cmp(c, pred::IULE, b64, lim)))
-                        } else if let Some(vo) = voffset {
+                        } else if let Some(dyn_off) = voffset.or(soffset) {
                             let lim = self.s.m.i32(rem as u32);
-                            Some(Some(self.s.m.cmp(c, pred::IULE, vo, lim)))
+                            Some(Some(self.s.m.cmp(c, pred::IULE, dyn_off, lim)))
                         } else {
                             Some(None)
                         }

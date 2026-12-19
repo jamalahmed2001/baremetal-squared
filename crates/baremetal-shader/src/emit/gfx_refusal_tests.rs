@@ -6907,6 +6907,80 @@ fn code_table_buffer_subword_and_indexed_loads_lower_across_oob_modes() {
 }
 
 #[test]
+fn code_table_buffer_raw_range_check_counts_soffset() {
+    let sfi0_flags = |dxil: &[u8]| -> u64 {
+        let container = Container::parse(dxil).expect("valid DXIL container");
+        let part = container.part(FourCC::SFI0).expect("SFI0 part");
+        u64::from_le_bytes(part.data.try_into().expect("8-byte SFI0"))
+    };
+    const SFI0_INT64: u64 = 0x8000;
+
+    // SOFFSET-only raw load (no offen, no idxen, soffset = s0, records = 16): OOB_SELECT 3 must
+    // emit a 32-bit range check on SOFFSET (differs from OOB_SELECT 2 which disables checks), and
+    // does not need 64-bit widening.
+    let so_oob2 = emit_cs(
+        &code_table_buffer_words(12, 0x0000, 0, 0, 16, 0x2101_6FAC, 0),
+        false,
+        32,
+        false,
+    )
+    .expect("soffset-only OOB_SELECT 2");
+    let so_oob3 = emit_cs(
+        &code_table_buffer_words(12, 0x0000, 0, 0, 16, 0x3101_6FAC, 0),
+        false,
+        32,
+        false,
+    )
+    .expect("soffset-only OOB_SELECT 3");
+    assert_ne!(so_oob3.dxil, so_oob2.dxil, "OOB_SELECT 3 must range-check SOFFSET");
+    assert!(so_oob3.dxil.len() > so_oob2.dxil.len());
+    assert_eq!(sfi0_flags(&so_oob3.dxil) & SFI0_INT64, 0, "single dynamic term stays 32-bit");
+
+    // offen + non-zero SOFFSET (voffset = s0, soffset = s1, records = 16): OOB_SELECT 3 widens
+    // `voffset + soffset` to 64-bit so u32 wraparound cannot bypass the bound, whereas offen-only
+    // (soffset = 0) stays 32-bit.
+    let vo_only = emit_cs(
+        &code_table_buffer_words(12, 0x1000, 0x80, 0, 16, 0x3101_6FAC, 0),
+        false,
+        32,
+        false,
+    )
+    .expect("offen-only OOB_SELECT 3");
+    let vo_and_so_oob2 = emit_cs(
+        &code_table_buffer_words(12, 0x1000, 1, 0, 16, 0x2101_6FAC, 0),
+        false,
+        32,
+        false,
+    )
+    .expect("offen+soffset OOB_SELECT 2");
+    let vo_and_so_oob3 = emit_cs(
+        &code_table_buffer_words(12, 0x1000, 1, 0, 16, 0x3101_6FAC, 0),
+        false,
+        32,
+        false,
+    )
+    .expect("offen+soffset OOB_SELECT 3");
+    assert_eq!(sfi0_flags(&vo_only.dxil) & SFI0_INT64, 0, "offen-only stays 32-bit");
+    assert_eq!(sfi0_flags(&vo_and_so_oob2.dxil) & SFI0_INT64, 0, "OOB_SELECT 2 needs no INT64");
+    assert_ne!(
+        sfi0_flags(&vo_and_so_oob3.dxil) & SFI0_INT64,
+        0,
+        "offen + soffset widens range check to i64"
+    );
+    assert_ne!(vo_and_so_oob3.dxil, vo_and_so_oob2.dxil);
+
+    // Inline constant SOFFSET = 8 (0x88) with offen + 16-byte table lowers cleanly as well.
+    let inline_so = emit_cs(
+        &code_table_buffer_words(12, 0x1000, 0x88, 0, 16, 0x3101_6FAC, 0),
+        false,
+        32,
+        false,
+    )
+    .expect("offen + inline SOFFSET 8");
+    Container::parse(&inline_so.dxil).expect("valid DXIL container");
+}
+
+#[test]
 fn code_table_buffer_rejects_swizzled_add_tid_non_buffer_and_stores() {
     // Swizzled dword 1 (bit 30 set).
     let swizzled = code_table_buffer_words(12, 0x1000, 0x80, 0, 16, 0x3101_6FAC, 1);
