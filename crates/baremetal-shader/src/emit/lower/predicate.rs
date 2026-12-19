@@ -509,6 +509,29 @@ impl Lower<'_> {
     }
 }
 
+/// Pair values for reachable preds only. Do not zip a filtered list with full `preds`
+/// (unreachable holes shift later values onto the wrong edge).
+pub(super) fn pair_reachable_preds<T>(
+    preds: &[usize],
+    values: impl IntoIterator<Item = T>,
+    reachable: impl Fn(usize) -> bool,
+) -> Vec<(T, usize)> {
+    let mut values = values.into_iter();
+    preds
+        .iter()
+        .copied()
+        .filter(|&q| reachable(q))
+        .map(|q| {
+            (
+                values
+                    .next()
+                    .expect("a value for each reachable predecessor"),
+                q,
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::emit::console_tests::with_body_parts;
@@ -559,5 +582,19 @@ mod tests {
             0xBF85_FFFB, // s_cbranch_scc1 loop
         ];
         assert_eq!(why(&looped, 128, 512), None);
+    }
+
+    /// Filtered values zipped with full `preds` shift across unreachable holes; the helper must not.
+    #[test]
+    fn pair_reachable_preds_does_not_shift_across_unreachable_holes() {
+        let preds = [1usize, 2, 3];
+        let vals = ['a', 'c'];
+        let got = super::pair_reachable_preds(&preds, vals, |q| q != 2);
+        assert_eq!(got, [('a', 1), ('c', 3)]);
+        // Pre-fix pairing in `uniform_heap_index` / sampler `Source::Phi`:
+        // `values.iter().zip(preds)` put `c` on unreachable pred 2.
+        let shifted: Vec<_> = vals.iter().copied().zip(preds).collect();
+        assert_eq!(shifted, [('a', 1), ('c', 2)]);
+        assert_ne!(shifted, got);
     }
 }
