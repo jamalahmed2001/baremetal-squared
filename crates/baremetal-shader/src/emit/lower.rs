@@ -14036,6 +14036,56 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Low 16 bits of `bits` (`i32`) as DXIL `half` with optional `abs`/`neg` modifiers.
+    /// Under `BAREMETAL_AGX_FP16_SAT=fp16|all`, emits native `half` `FAbs` / `-0.0h - x`
+    /// (which fold into free AGX `.abs`/`.neg` source modifiers) instead of integer bit ops.
+    fn bits_as_half(&mut self, bits: V, abs: bool, neg: bool) -> V {
+        let c = self.cur;
+        let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+        if super::agx_fp16_sat_opt().fp16() && (abs || neg) {
+            let raw = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+            let mut h = self.s.m.cast(c, Cast::Bitcast, raw, f16t);
+            if abs {
+                h = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 6, &[h]);
+            }
+            if neg {
+                let neg_zero = self.s.m.f16(0x8000);
+                h = self.s.m.bin(c, Bin::Sub, neg_zero, h);
+            }
+            return h;
+        }
+        let mut x = bits;
+        if abs {
+            let magnitude = self.s.m.i32(0x7FFF);
+            x = self.s.m.bin(c, Bin::And, x, magnitude);
+        }
+        if neg {
+            let sign = self.s.m.i32(0x8000);
+            x = self.s.m.bin(c, Bin::Xor, x, sign);
+        }
+        let raw = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, raw, f16t)
+    }
+
+    /// Truncates an `i32` factor for `v_{mul,mul_hi,mad}_{u32_u24,i32_i24}` to 24 bits
+    /// (zero- or sign-extended). Under `BAREMETAL_AGX_FP16_SAT=sat|all`, elides the shift
+    /// pair when known-bits analysis proves the upper 8 bits already match.
+    fn mask24(&mut self, v: V, signed: bool) -> V {
+        if super::agx_fp16_sat_opt().sat() {
+            if signed && self.s.m.known_i24(v) {
+                return v;
+            }
+            if !signed && self.s.m.known_u24(v) {
+                return v;
+            }
+        }
+        let c = self.cur;
+        let sh = self.s.m.i32(8);
+        let op = if signed { Bin::AShr } else { Bin::LShr };
+        let t = self.s.m.bin(c, Bin::Shl, v, sh);
+        self.s.m.bin(c, op, t, sh)
+    }
+
     /// `v_fma_f16`, `v_fmac_f16`, `v_mad_f16` and `v_mac_f16` as one native `half` multiply-add
     /// ([`Options::native_f16`](super::Options), #708): each source's 16 bits as a `half` (`abs`
     /// clears and `neg` flips the sign bit, as the console's modifiers do, so NaNs keep their
@@ -14054,33 +14104,24 @@ impl<'a> Lower<'a> {
         let accumulates = matches!(name, "v_fmac_f16" | "v_mac_f16");
         let mut halves = [None; 3];
         for (k, half) in halves.iter_mut().enumerate() {
-            let bits = if k == 2 && accumulates {
+            let (bits, abs, neg) = if k == 2 && accumulates {
                 // The accumulator is the destination's half that is written, as in `valu16_op`.
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
                 };
                 let high = v.opsel >> 3 & 1 != 0;
                 let x = self.value_half(inst.read(Reg::V(reg)).ok_or("an accumulator")?, high)?;
-                if high {
+                let x = if high {
                     let k16 = self.s.m.i32(16);
                     self.s.m.bin(c, Bin::LShr, x, k16)
                 } else {
                     x
-                }
+                };
+                (x, false, false)
             } else {
-                let mut x = self.half_src(inst, k)?;
-                if v.abs >> k & 1 != 0 {
-                    let magnitude = self.s.m.i32(0x7FFF);
-                    x = self.s.m.bin(c, Bin::And, x, magnitude);
-                }
-                if v.neg >> k & 1 != 0 {
-                    let sign = self.s.m.i32(0x8000);
-                    x = self.s.m.bin(c, Bin::Xor, x, sign);
-                }
-                x
+                (self.half_src(inst, k)?, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0)
             };
-            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
-            *half = Some(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+            *half = Some(self.bits_as_half(bits, abs, neg));
         }
         let [Some(a), Some(b), Some(acc)] = halves else {
             unreachable!()
@@ -14200,17 +14241,8 @@ impl<'a> Lower<'a> {
             if self.native_f16 && super::f16_packed_enabled() && v.omod == 0 {
                 let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
                 let half_op = |l: &mut Self, k: usize| -> Result<V, Why> {
-                    let mut x = l.half_src(inst, k)?;
-                    if v.abs >> k & 1 != 0 {
-                        let mag = l.s.m.i32(0x7FFF);
-                        x = l.s.m.bin(c, Bin::And, x, mag);
-                    }
-                    if v.neg >> k & 1 != 0 {
-                        let sign = l.s.m.i32(0x8000);
-                        x = l.s.m.bin(c, Bin::Xor, x, sign);
-                    }
-                    let bits = l.s.m.cast(c, Cast::Trunc, x, i16t);
-                    Ok(l.s.m.cast(c, Cast::Bitcast, bits, f16t))
+                    let x = l.half_src(inst, k)?;
+                    Ok(l.bits_as_half(x, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
                 };
                 let (a, b) = (half_op(self, 0)?, half_op(self, 1)?);
                 let mut r = match name {
@@ -14581,18 +14613,13 @@ impl<'a> Lower<'a> {
             for high in [false, true] {
                 let mut xs = Vec::with_capacity(n);
                 for k in 0..n {
-                    let mut h = if op == "fmac_f16" {
+                    let h = if op == "fmac_f16" {
                         self.fmac_half(inst, k, high)?
                     } else {
                         self.packed_src(inst, k, high, true)?
                     };
                     let neg = if high { v.neg_hi } else { v.neg };
-                    if neg >> k & 1 != 0 {
-                        let sign = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, sign);
-                    }
-                    let bits = self.s.m.cast(c, Cast::Trunc, h, i16t);
-                    xs.push(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+                    xs.push(self.bits_as_half(h, false, neg >> k & 1 != 0));
                 }
                 let mut r = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
@@ -14860,11 +14887,7 @@ impl<'a> Lower<'a> {
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let signed = name == "v_mul_i32_i24";
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (k(self, 8), if signed { Bin::AShr } else { Bin::LShr });
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let (a, b) = (self.mask24(a, signed), self.mask24(b, signed));
                 if matches!(&inst.fields, Fields::Valu(v) if v.clamp) {
                     self.clamp_mul_mad24(c, a, b, None, signed)
                 } else {
@@ -14876,11 +14899,7 @@ impl<'a> Lower<'a> {
                 // of each operand, zero- or sign-extended, multiplied.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let signed = name == "v_mul_hi_i32_i24";
-                let (sh, op) = (k(self, 8), if signed { Bin::AShr } else { Bin::LShr });
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let (a, b) = (self.mask24(a, signed), self.mask24(b, signed));
                 self.mul_hi(a, b, signed)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
@@ -14967,11 +14986,7 @@ impl<'a> Lower<'a> {
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let signed = name == "v_mad_i32_i24";
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (k(self, 8), if signed { Bin::AShr } else { Bin::LShr });
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let (a, b) = (self.mask24(a, signed), self.mask24(b, signed));
                 if matches!(&inst.fields, Fields::Valu(v) if v.clamp) {
                     self.clamp_mul_mad24(c, a, b, Some(d), signed)
                 } else {

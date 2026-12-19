@@ -341,6 +341,10 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Float(u32::from(bits)))
+    }
 
     /// The IEEE 754 bits of a constant `f32` (including through a bitcast of an integer constant).
     pub fn f32_bits(&self, mut v: V) -> Option<u32> {

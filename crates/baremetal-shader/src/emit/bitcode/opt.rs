@@ -4641,6 +4641,55 @@ mod tests {
         m.blocks[b].body.len()
     }
 
+    /// `BAREMETAL_AGX_FP16_SAT=sat|all`: FOLD elides `(x & 0xFFFFFF) << 8 >>l 8` (known-u24)
+    /// and `(x & 0x7FFFFF) << 8 >>a 8` (known-i24), leaving them untouched under `off`/`fp16`.
+    #[test]
+    fn agx_fp16_sat_elides_known_u24_and_i24_shift_masks() {
+        let build = || {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let (one, two, k8, u24_mask, i24_mask) =
+                (m.i32(1), m.i32(2), m.i32(8), m.i32(0xFF_FFFF), m.i32(0x7F_FFFF));
+            let x = m.call(b, reads, vec![one, two]);
+            let u24 = m.bin(b, Bin::And, x, u24_mask);
+            let sh_u = m.bin(b, Bin::Shl, u24, k8);
+            let back_u = m.bin(b, Bin::LShr, sh_u, k8);
+            let i24 = m.bin(b, Bin::And, x, i24_mask);
+            let sh_i = m.bin(b, Bin::Shl, i24, k8);
+            let back_i = m.bin(b, Bin::AShr, sh_i, k8);
+            m.call(b, writes, vec![back_u, back_i]);
+            m.terminate(b, Term::Ret);
+            m
+        };
+        let shifts = |m: &Module| {
+            m.blocks[0]
+                .body
+                .iter()
+                .filter(|&&i| {
+                    matches!(
+                        m.insts[i as usize].op,
+                        Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, ..)
+                    )
+                })
+                .count()
+        };
+        for mode in [crate::emit::AgxFp16SatOpt::Off, crate::emit::AgxFp16SatOpt::Fp16] {
+            let mut m = build();
+            crate::emit::with_agx_fp16_sat_opt(mode, || m.optimise(FOLD | DEAD));
+            assert_eq!(shifts(&m), 4, "{mode:?} keeps both shift pairs");
+        }
+        for mode in [crate::emit::AgxFp16SatOpt::Sat, crate::emit::AgxFp16SatOpt::All] {
+            let mut m = build();
+            crate::emit::with_agx_fp16_sat_opt(mode, || m.optimise(FOLD | DEAD));
+            assert_eq!(shifts(&m), 0, "{mode:?} elides both known-24 shift pairs");
+        }
+    }
+
     #[test]
     fn unread_results_without_effect_are_dropped() {
         let Kit {

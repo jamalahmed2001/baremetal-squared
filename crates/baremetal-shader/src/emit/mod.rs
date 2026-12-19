@@ -298,6 +298,8 @@ mod communicating_tests;
 mod predicate_tests;
 #[cfg(test)]
 mod rcp_fast_tests;
+#[cfg(test)]
+mod agx_fp16_sat_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -369,8 +371,12 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_SHADER_RT_DIET",
     "BAREMETAL_BITCODE_OPT",
     "BAREMETAL_BITCODE_OPT_PS",
+    "BAREMETAL_SHADER_REMAT_V2",
+    "BAREMETAL_SHADER_REMAT_V3",
+    "BAREMETAL_SHADER_REMAT_CAP",
     "BAREMETAL_F16_PACKED",
     "BAREMETAL_CVT_LEAN",
+    "BAREMETAL_AGX_FP16_SAT",
     "BAREMETAL_VRT1_FLIP_FACING",
 ];
 
@@ -633,21 +639,75 @@ pub(crate) fn parse_typed_buf_v2_pass(value: Option<&str>) -> u32 {
     }
 }
 
-/// Stub for MetalX's AGX FP16 sat opt (off by default for bit-exact parity).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// `BAREMETAL_AGX_FP16_SAT`: Apple AGX native `half` source modifiers (`fp16`) and
+/// known-bits `u24`/`i24` shift-mask elision (`sat`). Off by default (cache-keyed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum AgxFp16SatOpt {
+    #[default]
     Off,
+    /// Native `half` `FAbs` / `-0.0h - x` modifiers (fold into free AGX `.abs`/`.neg`).
+    Fp16,
+    /// Known-bits `u24`/`i24` `(x << 8) >> 8` elision in `lower` and `bitcode::opt::FOLD`.
+    Sat,
+    /// Both `fp16` and `sat` (`1` / `on` / `all`).
+    All,
 }
+
 impl AgxFp16SatOpt {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        let Some(raw) = value.map(str::trim) else {
+            return Self::Off;
+        };
+        if raw.eq_ignore_ascii_case("1")
+            || raw.eq_ignore_ascii_case("on")
+            || raw.eq_ignore_ascii_case("all")
+        {
+            Self::All
+        } else if raw.eq_ignore_ascii_case("fp16") {
+            Self::Fp16
+        } else if raw.eq_ignore_ascii_case("sat") {
+            Self::Sat
+        } else {
+            Self::Off
+        }
+    }
+
     pub(crate) fn sat(self) -> bool {
-        false
+        matches!(self, Self::Sat | Self::All)
+    }
+
+    pub(crate) fn fp16(self) -> bool {
+        matches!(self, Self::Fp16 | Self::All)
     }
 }
+
 pub(crate) fn agx_fp16_sat_opt() -> AgxFp16SatOpt {
-    AgxFp16SatOpt::Off
+    #[cfg(test)]
+    if let Some(mode) = TEST_AGX_FP16_SAT_OPT.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<AgxFp16SatOpt> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        AgxFp16SatOpt::parse(std::env::var("BAREMETAL_AGX_FP16_SAT").ok().as_deref())
+    })
 }
+
 #[cfg(test)]
-pub(crate) fn with_agx_fp16_sat_opt<R>(_mode: AgxFp16SatOpt, f: impl FnOnce() -> R) -> R {
+thread_local! {
+    static TEST_AGX_FP16_SAT_OPT: std::cell::Cell<Option<AgxFp16SatOpt>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with [`agx_fp16_sat_opt`] overridden on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn with_agx_fp16_sat_opt<R>(mode: AgxFp16SatOpt, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<AgxFp16SatOpt>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_AGX_FP16_SAT_OPT.set(self.0);
+        }
+    }
+    let _guard = Restore(TEST_AGX_FP16_SAT_OPT.replace(Some(mode)));
     f()
 }
 
@@ -2208,6 +2268,7 @@ mod tests {
         // test programs.
         const NOT_TRANSLATION: &[&str] = &[
             "BAREMETAL_SHADER_LOOP_LIMIT",
+            "BAREMETAL_SHADER_CENSUS",
             "BAREMETAL_TRACE_CONSOLE_FLOW",
             "BAREMETAL_WARP",
             "BAREMETAL_PC_DXC",
