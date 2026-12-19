@@ -1249,6 +1249,11 @@ impl StageHeapAccess {
     }
 
     #[inline]
+    pub fn effective_unbounded_textures(&self) -> bool {
+        self.unbounded && self.unbounded_textures
+    }
+
+    #[inline]
     pub fn effective_unbounded_buffers(&self) -> bool {
         self.unbounded && self.unbounded_buffers
     }

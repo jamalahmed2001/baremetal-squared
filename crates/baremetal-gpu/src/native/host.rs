@@ -852,6 +852,8 @@ fn push_stage_heap_ranges_with<B: GraphicsBackend>(
     ranges_from: usize,
     ranges: &mut Vec<HeapRange>,
 ) {
+    let drop_bounded_reads =
+        stage.unbounded && stage.unbounded_textures && stage.unbounded_buffers;
     if stage.unbounded {
         p.heap_all_stages |= if fragment { STAGE_FRAGMENT } else { STAGE_FIRST };
         p.heap_all_writes |= stage.unbounded_writes;
@@ -861,7 +863,7 @@ fn push_stage_heap_ranges_with<B: GraphicsBackend>(
     }
     let max_idx = baremetal_shader::emit::HEAP_VIEWS as usize - 1;
     let mut push = |start: usize, end: usize, writes: bool, pool_pairs: bool| {
-        if start >= end || (stage.unbounded && !writes) {
+        if start >= end || (drop_bounded_reads && !writes) {
             return;
         }
         if ranges.len() > ranges_from
@@ -11599,6 +11601,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 prep.heap_all_stages != 0,
                                 |b| prep.heap_all_stages != 0 && b.effective_unbounded_buffers(),
                             ),
+                            unbounded_textures: pso.binding.as_ref().map_or(
+                                prep.heap_all_stages != 0,
+                                |b| prep.heap_all_stages != 0 && b.effective_unbounded_textures(),
+                            ),
                             va_aliases,
                             untracked_resources: prep.untracked_resources,
                             root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
@@ -11938,6 +11944,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                                 None => b.ps_heap_access.as_ref().map_or(
                                                     true,
                                                     StageHeapAccess::effective_unbounded_buffers,
+                                                ),
+                                            };
+                                        vs_unbounded || ps_unbounded
+                                    },
+                                ),
+                                unbounded_textures: binding.as_ref().map_or(
+                                    prep.heap_all_stages != 0,
+                                    |b| {
+                                        let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
+                                            && b.effective_unbounded_textures();
+                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT)
+                                            != 0
+                                            && match b.ps.as_ref() {
+                                                Some(ps) => ps.effective_unbounded_textures(),
+                                                None => b.ps_heap_access.as_ref().map_or(
+                                                    true,
+                                                    StageHeapAccess::effective_unbounded_textures,
                                                 ),
                                             };
                                         vs_unbounded || ps_unbounded
