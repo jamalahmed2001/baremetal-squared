@@ -14,6 +14,7 @@ pub use crate::bvh_metal::{BvhMetalCache, Fallback as BvhMetalFallback};
 
 pub(crate) mod ambient;
 pub mod async_encode;
+pub mod encode_worker;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;

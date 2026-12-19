@@ -65,6 +65,10 @@ mod dispatch_how;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
+pub(crate) mod offlock_prep;
+#[cfg(target_os = "macos")]
+mod pump_offlock;
+#[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
 mod present_dump;
