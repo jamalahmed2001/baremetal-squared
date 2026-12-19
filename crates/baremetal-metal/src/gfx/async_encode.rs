@@ -192,11 +192,13 @@ pub fn drain() {
     if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0 {
         return;
     }
-    let (lock, cv) = idle_sync();
-    let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while *pending > 0 {
-        pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
-    }
+    super::encode_worker::with_title_unlocked(|| {
+        let (lock, cv) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *pending > 0 {
+            pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+    });
 }
 
 /// Copies FIFO-worker fence carry back onto `queue` after [`drain`] before non-async submits.

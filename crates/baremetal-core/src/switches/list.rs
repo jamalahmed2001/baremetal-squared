@@ -339,6 +339,8 @@ super::switches! {
         "1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17)";
     NOTE_WRITTEN_MEMO: Enum = "1", Gpu, Experimental, Value,
         "1 decodes unordered-access keys in place, cached for clean tables; verify compares ordered keys (#537, exp. 2026-12-16)";
+    OFFLOCK_PREP: Enum = "off", Gpu, Experimental, Value,
+        "1: remirror stamp-select (+ encode-ack wait) with TITLE released; check compares select sets (s334)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
@@ -365,6 +367,8 @@ super::switches! {
         "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental, Number,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
+    PUMP_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
+        "1: run REFRESH_DUE title pump after releasing TITLE (coalesce one per submit); check compares locked vs offlock order (s344)";
     QUICK_BUFFER_CLEANUP: Enum = "1", Gpu, Experimental, Value,
         "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
     QUICK_RUN: Enum = "1", Gpu, Experimental, Value,

@@ -4850,6 +4850,114 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Indices into `indices`/`records` that need remirror (order preserved). Locked stamp/pending
+    /// compare for `BAREMETAL_OFFLOCK_PREP=check`.
+    #[cfg(target_os = "macos")]
+    fn select_changed_indices_serial(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        dependencies: table_clean::Dependencies,
+    ) -> Vec<usize> {
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let mut out = Vec::new();
+        for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
+            let current = match mirrored.get(&index) {
+                Some(stamp) => {
+                    same_record(&stamp.record, record)
+                        && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                }
+                None => same_record(record, &[0; 12]),
+            };
+            if !current
+                && pending.get(&index)
+                    != Some(&(*record, dependencies.memory, dependencies.resources))
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Snapshot stamps under TITLE, release TITLE for pure select, optionally check vs locked.
+    #[cfg(target_os = "macos")]
+    fn select_changed_offlock(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        dependencies: table_clean::Dependencies,
+    ) -> Option<Vec<usize>> {
+        use super::offlock_prep::{StampSnap, select_changed};
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "BAREMETAL_OFFLOCK_PREP={}: remirror stamp-select with TITLE released (s334)",
+                if super::offlock_prep::checking() { "check" } else { "1" }
+            );
+        });
+        let stamps: Vec<Option<StampSnap>> = {
+            let mirrored = heap.mirrored.borrow();
+            indices
+                .iter()
+                .map(|&index| {
+                    mirrored.get(&index).map(|s| StampSnap {
+                        record: s.record,
+                        memory: s.memory,
+                        fixed_null: s.fixed_null(),
+                        direct_pool: s.is_direct_pool(),
+                        resources: s.resources(),
+                        epoch: s.epoch.get(),
+                    })
+                })
+                .collect()
+        };
+        let pending: Vec<(usize, [u8; 12], u64, u64)> = {
+            let p = heap.pending_mirror.borrow();
+            indices
+                .iter()
+                .filter_map(|&index| {
+                    p.get(&index)
+                        .map(|&(rec, mem, res)| (index, rec, mem, res))
+                })
+                .collect()
+        };
+        let mut versions = baremetal_core::fast_hash::HashMap::default();
+        for snap in stamps.iter().flatten() {
+            if let Some((key, _)) = snap.resources {
+                versions.insert(key, self.resource_version(key));
+            }
+        }
+        let memory = dependencies.memory;
+        let epoch = dependencies.resources;
+        let offlock = super::glue::with_title_unlocked(|| {
+            select_changed(
+                indices,
+                records,
+                &stamps,
+                &pending,
+                memory,
+                epoch,
+                &versions,
+                false,
+            )
+        });
+        if super::offlock_prep::checking() {
+            let serial = self.select_changed_indices_serial(heap, indices, records, dependencies);
+            if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
+                tracing::warn!(
+                    offlock = offlock.len(),
+                    serial = serial.len(),
+                    "BAREMETAL_OFFLOCK_PREP=check: remirror select mismatch; using locked select"
+                );
+                return Some(serial);
+            }
+        }
+        Some(offlock)
+    }
+
     /// Shared with the ordered path. Stamps, pending attempts, and view records use the
     /// same comparison and classification in both modes.
     #[allow(clippy::too_many_arguments)]
@@ -6917,7 +7025,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     None
                 };
-                if let Some(batch) = batch.as_ref()
+                #[cfg(target_os = "macos")]
+                let offlock_prep = super::offlock_prep::enabled();
+                #[cfg(not(target_os = "macos"))]
+                let offlock_prep = false;
+                if offlock_prep {
+                    // s334: stamp-select on owned snaps with TITLE released; classify only hits.
+                    let indices: Vec<usize> = if let Some(batch) = batch.as_ref()
+                        && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
+                    {
+                        let all = batch.ordered_slots(table.1, ordered);
+                        let lo = all.partition_point(|&i| i < *at);
+                        let hi = all.partition_point(|&i| i < end);
+                        all[lo..hi].to_vec()
+                    } else {
+                        (*at..end).collect()
+                    };
+                    let records: Vec<[u8; 12]> =
+                        indices.iter().map(|&i| record_of(i).0).collect();
+                    #[cfg(target_os = "macos")]
+                    let changed = self
+                        .select_changed_offlock(h, &indices, &records, dependencies)
+                        .unwrap_or_else(|| {
+                            self.select_changed_indices_serial(h, &indices, &records, dependencies)
+                        });
+                    #[cfg(not(target_os = "macos"))]
+                    let changed: Vec<usize> = (0..indices.len()).collect();
+                    let hit_indices = changed.iter().map(|&i| indices[i]);
+                    self.classify_changes(
+                        h,
+                        hit_indices,
+                        dependencies,
+                        &mut quick,
+                        Some(&mut cached_hits),
+                        saved,
+                        record_of,
+                    );
+                } else if let Some(batch) = batch.as_ref()
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let all = batch.ordered_slots(table.1, ordered);
