@@ -411,6 +411,59 @@ fn probes_once_a_frame_take_one_round_per_frame() {
 }
 
 #[test]
+fn probes_once_a_frame_keeps_per_submission_probes_while_movie_plane_is_hot() {
+    let plane_mem = vec![0x42u8; 512 * 512];
+    let mut t = fixture(&plane_mem, 1);
+    let _on = switch::force(switch::PROBE_ONCE_A_FRAME);
+
+    // Configure key 0 as a 512x512 single-mip R8_UNORM (256 KiB) movie Y plane that is hot.
+    let plane_layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 512,
+        height: 512,
+        depth: 1,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    {
+        let tr = t.textures.get_mut(&0).unwrap();
+        tr.info.format = 61; // DXGI_FORMAT_R8_UNORM
+        tr.info.width = 512;
+        tr.info.height = 512;
+        tr.info.layout = plane_layout;
+        tr.info.size = plane_mem.len();
+        tr.hot_until = t.sync_serial + 10;
+    }
+
+    assert!(t.has_active_movie_plane());
+    assert!(t.take_probe_round(7));
+    assert!(
+        t.take_probe_round(7),
+        "active movie plane must keep per-submission probes under PROBE_ONCE_A_FRAME"
+    );
+
+    // A glyph cache (A8_UNORM = 65) of the same size is excluded.
+    t.textures.get_mut(&0).unwrap().info.format = 65;
+    assert!(!t.has_active_movie_plane());
+    assert!(t.take_probe_round(8));
+    assert!(!t.take_probe_round(8), "glyph cache must not force per-submission probes");
+
+    // Once a movie plane cools (`hot_until <= sync_serial`), throttling resumes.
+    {
+        let tr = t.textures.get_mut(&0).unwrap();
+        tr.info.format = 61;
+        tr.hot_until = t.sync_serial;
+    }
+    assert!(!t.has_active_movie_plane());
+    assert!(t.take_probe_round(9));
+    assert!(!t.take_probe_round(9));
+}
+
+#[test]
 fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds() {
     let hot_mem = [0x42; 256];
     let blank_mem = [0u8; 256];
