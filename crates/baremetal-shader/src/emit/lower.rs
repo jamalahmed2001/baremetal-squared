@@ -3108,15 +3108,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: (self.synchronized
-                || self.paired
-                || self.lds_first_init
-                || !self.wave_joins.is_empty()
-                || !self.data_joins.is_empty()
-                || self.s.pixel
-                || self.s.mesh.is_some()
-                || sampler_words)
-            .then(|| self.s.m.test_program()),
+            values: Some(self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -5513,6 +5505,57 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Raw 32-bit float source bits with `abs`/`neg` applied as sign-bit ops
+    /// so signalling NaNs and denormals are preserved without quieting or flushing.
+    fn fsrc_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let selected = Self::sdwa_src(inst, k);
+        let mut x = match op {
+            _ if selected.is_some() => {
+                let (sel, sext) = selected.expect("checked");
+                let high = matches!(sel, 2 | 3 | 5);
+                let x = match self
+                    .half16_src(inst, k, high)
+                    .filter(|_| !(k == 0 && self.src0.is_some()))
+                {
+                    Some(x) => x,
+                    None if k == 0 && self.src0.is_some() => self.src0.expect("checked"),
+                    None => self.operand(inst, &op)?,
+                };
+                self.select_bits(x, sel, sext)
+            }
+            _ if k == 0 && self.src0.is_some() => self.src0.expect("checked"),
+            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
+                if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
+            {
+                let r = if matches!(op, Operand::Vector { .. }) {
+                    Reg::V(reg)
+                } else {
+                    Reg::S(reg)
+                };
+                let val = inst.read(r).ok_or("an unread operand")?;
+                match self.floats.get(&val) {
+                    Some(&f) => self.as_int(f),
+                    None => self.i32_of(val)?,
+                }
+            }
+            _ => self.operand(inst, &op)?,
+        };
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let mask = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, mask);
+        }
+        if v.neg >> k & 1 != 0 {
+            let sign = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, sign);
+        }
+        Ok(x)
+    }
+
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -6193,24 +6236,34 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    fn either_zero_or_denormal(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let exp = self.s.m.i32(0x7F80_0000);
+        let zero = self.s.m.i32(0);
+        let (ab, bb) = (self.as_int(a), self.as_int(b));
+        let ae = self.s.m.bin(c, Bin::And, ab, exp);
+        let be = self.s.m.bin(c, Bin::And, bb, exp);
+        let az = self.s.m.cmp(c, pred::EQ, ae, zero);
+        let bz = self.s.m.cmp(c, pred::EQ, be, zero);
+        self.s.m.bin(c, Bin::Or, az, bz)
+    }
+
     /// `v_fma_legacy_f32` and `v_fmac_legacy_f32`, RDNA2's encodings of what GFX10.1 had as
     /// `v_mad_legacy_f32` and `v_mac_legacy_f32`: one rounding, with DX9's rule that a zero
     /// factor makes the product +0 against anything (both factors made 0, so `0 * 0 + c`).
     /// Denormals, unknown: whether the console reads a denormal factor as 0 here is not measured
-    /// (`semantics_tests` guesses it does, as measured for `v_mul_legacy_f32`); this keeps it, as
-    /// `legacy_mul` does, and the host keeps denormals (#323).
+    /// (`semantics_tests` guesses it does, as measured for `v_mul_legacy_f32`); this flushes
+    /// zero-exponent factors to 0 via the exponent bits (#323).
     fn legacy_fma(&mut self, a: V, b: V, cc: V) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = self.either_zero_or_denormal(a, b);
         let a = self.s.m.select(c, z, zero, a);
         let b = self.s.m.select(c, z, zero, b);
         self.fmad(a, b, cc)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9 (denormals read as zero via exponent bits).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         if let Some(result) = self.known_legacy_mul(a, b) {
             return result;
@@ -6218,9 +6271,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = self.either_zero_or_denormal(a, b);
         self.s.m.select(c, z, zero, m)
     }
 
@@ -12830,9 +12881,13 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
+                }
+                if v.abs != 0 || v.neg != 0 {
+                    let a = self.fsrc_bits(inst, 0)?;
+                    return int(self, a);
                 }
                 match s(self, 0) {
                     Ok(a) => {
@@ -15287,19 +15342,20 @@ impl<'a> Lower<'a> {
                 let Fields::Valu(v) = &inst.fields else {
                     unreachable!()
                 };
-                let (mut x, abs_mask, neg_mask) = if f16 {
-                    (self.half_src(inst, 0)?, 0x7FFF, 0x8000)
+                let x = if f16 {
+                    let mut h = self.half_src(inst, 0)?;
+                    if v.abs & 1 != 0 {
+                        let m = self.s.m.i32(0x7FFF);
+                        h = self.s.m.bin(c, Bin::And, h, m);
+                    }
+                    if v.neg & 1 != 0 {
+                        let s = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, s);
+                    }
+                    h
                 } else {
-                    (self.src_bits(inst, 0)?, 0x7FFF_FFFF, 0x8000_0000)
+                    self.fsrc_bits(inst, 0)?
                 };
-                if v.abs & 1 != 0 {
-                    let m = self.s.m.i32(abs_mask);
-                    x = self.s.m.bin(c, Bin::And, x, m);
-                }
-                if v.neg & 1 != 0 {
-                    let s = self.s.m.i32(neg_mask);
-                    x = self.s.m.bin(c, Bin::Xor, x, s);
-                }
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
@@ -27724,5 +27780,138 @@ mod narrow16_tests {
     #[ignore]
     fn denormal_halves_by_one_add_match_the_bit_rounding_everywhere() {
         check(1);
+    }
+
+    fn load_v4_v7_prologue() -> [u32; 4] {
+        [
+            0x3406_0084, // v_lshlrev_b32 v3, 4, v0
+            0xE038_1000, // buffer_load_dwordx4 v[4:7], v3, s[4:7], 0 offen
+            0x8001_0403,
+            0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        ]
+    }
+
+    #[test]
+    fn legacy_mul_flushes_denormal_operands_to_zero() {
+        let mut body = load_v4_v7_prologue().to_vec();
+        body.push(0x0E04_0B04); // v_mul_legacy_f32 v2, v4, v5
+        let lowered = crate::emit::console_tests::lower_body(&body, 64, false).unwrap();
+        let cases = [
+            (0x0000_0001u32, 0x7F80_0000u32, 0x0000_0000u32), // +min denorm * +Inf -> +0.0
+            (0x807F_FFFF, 0xFF80_0000, 0x0000_0000),          // -max denorm * -Inf -> +0.0
+            (0x0000_0001, 0x7FC0_0001, 0x0000_0000),          // +min denorm * qNaN -> +0.0
+            (0x7FC0_0001, 0x8000_0001, 0x0000_0000),          // qNaN * -min denorm -> +0.0
+            (0x0000_0001, 0x7F7F_FFFF, 0x0000_0000),          // +min denorm * FLT_MAX -> +0.0
+            (0x8000_0000, 0x7F80_0000, 0x0000_0000),          // -0.0 * +Inf -> +0.0
+            (0x3F80_0000, 0x4000_0000, 0x4000_0000),          // 1.0 * 2.0 -> 2.0
+        ];
+        let mut input = vec![0u32; 64 * 4];
+        for (lane, &(a, b, _)) in cases.iter().enumerate() {
+            input[lane * 4] = a;
+            input[lane * 4 + 1] = b;
+        }
+        let exec = lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(a, b, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                exec.output[lane], want,
+                "v_mul_legacy_f32({a:#010x}, {b:#010x}) = {:#010x}, want {want:#010x}",
+                exec.output[lane]
+            );
+        }
+
+        // Literal denormal constant operand: always produces +0.0 (and folds when FAST_MATH is on).
+        let mut lit_body = load_v4_v7_prologue().to_vec();
+        lit_body.extend([0x0E04_08FF, 0x0000_0001]); // v_mul_legacy_f32 v2, 0x0000_0001, v4
+        let lit_lowered = crate::emit::console_tests::lower_body(&lit_body, 64, false).unwrap();
+        let lit_prog = lit_lowered.values.as_ref().unwrap();
+        if super::shader_opt::on(super::shader_opt::FAST_MATH) {
+            assert!(!lit_prog.has_float_mul(), "literal denormal should fold to +0.0");
+        }
+        let mut lit_input = vec![0u32; 64 * 4];
+        lit_input[0] = 0x7FC0_0001; // qNaN
+        lit_input[4] = 0x7F80_0000; // +Inf
+        let lit_exec = lit_prog.run(64, &lit_input, false);
+        assert_eq!(lit_exec.output[0], 0x0000_0000);
+        assert_eq!(lit_exec.output[1], 0x0000_0000);
+    }
+
+    #[test]
+    fn legacy_fma_flushes_denormal_factors_to_zero() {
+        let cases = [
+            (0x0000_0001u32, 0x7F80_0000u32, 1.0f32.to_bits(), 1.0f32.to_bits()),
+            (0x807F_FFFF, 0x7FC0_0001, (-2.5f32).to_bits(), (-2.5f32).to_bits()),
+            (2.0f32.to_bits(), 3.0f32.to_bits(), 1.0f32.to_bits(), 7.0f32.to_bits()),
+        ];
+        let mut input = vec![0u32; 64 * 4];
+        for (lane, &(a, b, c, _)) in cases.iter().enumerate() {
+            input[lane * 4] = a;
+            input[lane * 4 + 1] = b;
+            input[lane * 4 + 2] = c;
+        }
+
+        // v_fma_legacy_f32_e64 v2, v4, v5, v6
+        let mut fma_body = load_v4_v7_prologue().to_vec();
+        fma_body.extend([
+            0xD540_0002,
+            (262 << 18) | (261 << 9) | 260,
+        ]);
+        let fma_lowered = crate::emit::console_tests::lower_body(&fma_body, 64, false).unwrap();
+        let fma_exec = fma_lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(a, b, c, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                fma_exec.output[lane], want,
+                "v_fma_legacy_f32({a:#010x}, {b:#010x}, {c:#010x}) = {:#010x}, want {want:#010x}",
+                fma_exec.output[lane]
+            );
+        }
+
+        // v_fmac_legacy_f32 v2, v4, v5 (accumulator initialized from v6)
+        let mut fmac_body = load_v4_v7_prologue().to_vec();
+        fmac_body.extend([
+            0x7E04_0306, // v_mov_b32 v2, v6
+            0x0C04_0B04, // v_fmac_legacy_f32 v2, v4, v5
+        ]);
+        let fmac_lowered = crate::emit::console_tests::lower_body(&fmac_body, 64, false).unwrap();
+        let fmac_exec = fmac_lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(a, b, c, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                fmac_exec.output[lane], want,
+                "v_fmac_legacy_f32({a:#010x}, {b:#010x}, {c:#010x}) = {:#010x}, want {want:#010x}",
+                fmac_exec.output[lane]
+            );
+        }
+    }
+
+    #[test]
+    fn v_cmp_class_f32_modifiers_preserve_signalling_nan() {
+        let run_case = |abs: u32, neg: u32, mov_neg: bool, x: u32, mask: u32| -> u32 {
+            let mut body = load_v4_v7_prologue().to_vec();
+            if mov_neg {
+                body.extend([
+                    0xD581_0004, // v_mov_b32_e64 v4, -v4
+                    (1 << 29) | 260,
+                ]);
+            }
+            body.extend([
+                0xD488_000A | ((abs & 1) << 8), // v_cmp_class_f32_e64 s[10:11], [abs/neg] v4, v5
+                ((neg & 1) << 29) | (261 << 9) | 260,
+                0xD501_0002, // v_cndmask_b32_e64 v2, 0, 1, s[10:11]
+                (10 << 18) | (129 << 9) | 128,
+            ]);
+            let lowered = crate::emit::console_tests::lower_body(&body, 64, false).unwrap();
+            let mut input = vec![0u32; 64 * 4];
+            input[0] = x;
+            input[1] = mask;
+            lowered.values.as_ref().unwrap().run(64, &input, false).output[0]
+        };
+
+        assert_eq!(run_case(0, 1, false, 0x7F80_0001, 1 << 0), 1, "NEG(+sNaN) is sNaN");
+        assert_eq!(run_case(0, 1, false, 0x7F80_0001, 1 << 1), 0, "NEG(+sNaN) is not qNaN");
+        assert_eq!(run_case(0, 1, false, 0xFF80_0001, 1 << 0), 1, "NEG(-sNaN) is sNaN");
+        assert_eq!(run_case(1, 0, false, 0xFF80_0001, 1 << 0), 1, "ABS(-sNaN) is sNaN");
+        assert_eq!(run_case(1, 1, false, 0x7F80_0001, 1 << 0), 1, "-ABS(+sNaN) is sNaN");
+        assert_eq!(run_case(0, 1, false, 0x0000_0001, 1 << 4), 1, "NEG(+denorm) is -denorm");
+        assert_eq!(run_case(1, 0, false, 0x8000_0001, 1 << 7), 1, "ABS(-denorm) is +denorm");
+        assert_eq!(run_case(0, 0, true, 0x7F80_0001, 1 << 0), 1, "v_mov_b32 -(+sNaN) is sNaN");
     }
 }
