@@ -2452,7 +2452,22 @@ fn merge_render_passes_enabled() -> bool {
 
 fn merge_same_targets_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_SAME_TARGETS").as_deref() == Ok("1"))
+    let env_on = *ON.get_or_init(|| baremetal_core::switches::MERGE_SAME_TARGETS.on());
+    #[cfg(test)]
+    if let Some(override_on) = MERGE_SAME_TARGETS_TEST.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static MERGE_SAME_TARGETS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_merge_same_targets_for_test(on: Option<bool>) {
+    MERGE_SAME_TARGETS_TEST.with(|c| c.set(on));
 }
 
 /// `BAREMETAL_MERGE_BLITS` (default OFF; opt-in `"1"`): consecutive non-ambient `Pass::Blit`s share
@@ -4752,10 +4767,11 @@ mod multi_clear_fold_tests {
 
     #[test]
     fn clear_fold_rejects_sibling_attachment_views() {
-        // Opt-in before OnceLock init; no-op if another test already read the flag.
-        // SAFETY: test-only env init before reading `merge_same_targets_enabled`.
-        unsafe { std::env::set_var("BAREMETAL_MERGE_SAME_TARGETS", "1") };
-        let Ok(m) = Metal::new() else { return };
+        set_merge_same_targets_for_test(Some(true));
+        let Ok(m) = Metal::new() else {
+            set_merge_same_targets_for_test(None);
+            return;
+        };
         let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
         desc.dim = TexDim::D2Array;
         desc.depth_or_layers = 2;
@@ -4831,9 +4847,9 @@ mod multi_clear_fold_tests {
             vec![Some([0.25, 0.5, 0.75, 1.0])]
         );
         // `same_merge_tex` still treats siblings as mergeable for render-pass merging.
-        if merge_same_targets_enabled() {
-            assert!(same_merge_tex(&a, &b));
-        }
+        assert!(merge_same_targets_enabled());
+        assert!(same_merge_tex(&a, &b));
+        set_merge_same_targets_for_test(None);
     }
 
     fn noop_pass<'a>(tex: &'a Texture) -> RenderPass<'a, Metal> {
@@ -5687,8 +5703,9 @@ mod coalesced_clear_only_tests {
 mod render_pass_merge_tests {
     use super::{
         can_merge_render_passes, hoist_render_gate_run_end, hoist_render_gates_enabled,
-        render_pass_writes_uav, same_attachment_view, set_hoist_render_gates_for_test, Buffer,
-        Metal, RenderPipeline, Texture,
+        render_pass_writes_uav, same_attachment_view, same_merge_tex,
+        set_hoist_render_gates_for_test, set_merge_same_targets_for_test, tex_ptr, Buffer, Metal,
+        RenderPipeline, Texture,
     };
     use baremetal_backend::backend::{ComputeBackend as _, HeapAccess, HeapRange, Heaps, RootArgs};
     use baremetal_backend::resources::{
@@ -5696,7 +5713,7 @@ mod render_pass_merge_tests {
         ResourceBackend as _, TexDim, TextureDesc, Topology, ViewDesc,
     };
     use objc2_foundation::NSString;
-    use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+    use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor, MTLTexture};
 
     fn rt_tex(m: &Metal) -> Texture {
         let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
@@ -5862,6 +5879,109 @@ mod render_pass_merge_tests {
         assert!(!same_attachment_view(&a, &view(&texture, 0, 0)));
         assert!(!same_attachment_view(&a, &view(&other, 0, 1)));
         assert!(!same_attachment_view(&texture, &other));
+    }
+
+    /// #745 C1.2: flag-off keeps pointer-only merge; flag-on merges sibling same-texel views and
+    /// still fails closed on barriers, clears, and different targets.
+    #[test]
+    fn merge_same_targets_opt_in_sibling_views_fail_closed() {
+        let Ok(m) = Metal::new() else { return };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = m.create_texture(&desc).unwrap();
+        let other = m.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            m.create_texture_view(
+                t,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (mip, 1),
+                    slices: (slice, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap()
+        };
+        let a = view(&texture, 0, 1);
+        // Distinct MTLTexture wrapper over the same level/slice (bypass view cache).
+        let mut b = a.shallow_snapshot();
+        // SAFETY: valid mip 0 / slice 1 range matching `a` on the same parent texture.
+        b.tex = unsafe {
+            texture
+                .tex
+                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                    a.tex.pixelFormat(),
+                    a.tex.textureType(),
+                    objc2_foundation::NSRange {
+                        location: 0,
+                        length: 1,
+                    },
+                    objc2_foundation::NSRange {
+                        location: 1,
+                        length: 1,
+                    },
+                )
+        }
+        .unwrap();
+        assert!(same_attachment_view(&a, &b));
+        assert!(tex_ptr(&a) != tex_ptr(&b), "distinct MTLTexture wrappers");
+
+        let pipe = test_pipe(&m);
+        let first = color_pass(&a, vec![arrays_draw(&pipe, None, None)], None, false);
+        let sibling = color_pass(&b, vec![arrays_draw(&pipe, None, None)], None, false);
+        let same_ptr = color_pass(&a, vec![arrays_draw(&pipe, None, None)], None, false);
+        let different = color_pass(&other, vec![arrays_draw(&pipe, None, None)], None, false);
+        let barred = color_pass(&b, vec![arrays_draw(&pipe, None, None)], None, true);
+        let cleared = color_pass(
+            &b,
+            vec![arrays_draw(&pipe, None, None)],
+            Some([1.0, 0.0, 0.0, 1.0]),
+            false,
+        );
+
+        set_merge_same_targets_for_test(Some(false));
+        assert!(
+            !same_merge_tex(&a, &b),
+            "flag-off: sibling views are not the same merge tex"
+        );
+        assert!(
+            !can_merge_render_passes(&first, &sibling),
+            "flag-off: sibling same-texel passes must not merge"
+        );
+        assert!(
+            can_merge_render_passes(&first, &same_ptr),
+            "flag-off: identical attachment pointers still merge"
+        );
+        assert!(!can_merge_render_passes(&first, &different));
+        assert!(!can_merge_render_passes(&first, &barred));
+        assert!(!can_merge_render_passes(&first, &cleared));
+
+        set_merge_same_targets_for_test(Some(true));
+        assert!(same_merge_tex(&a, &b), "flag-on: sibling same-texel views merge");
+        assert!(
+            can_merge_render_passes(&first, &sibling),
+            "flag-on: adjacent draws on the same texels through two views share a pass"
+        );
+        assert!(
+            !can_merge_render_passes(&first, &barred),
+            "flag-on: barrier_before still blocks"
+        );
+        assert!(
+            !can_merge_render_passes(&first, &cleared),
+            "flag-on: a clear on the next pass still blocks"
+        );
+        assert!(
+            !can_merge_render_passes(&first, &different),
+            "flag-on: a different texture still blocks"
+        );
+        assert!(!same_attachment_view(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!same_attachment_view(&a, &view(&texture, 0, 0)), "another slice");
+
+        set_merge_same_targets_for_test(None);
     }
 
     #[test]

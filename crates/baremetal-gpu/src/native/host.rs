@@ -8811,6 +8811,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Frame-line counts for #745 C1.2 (`rp_same_subresource`, `rp_repeat_targets`): render pass
+    /// boundaries between adjacent draws on the same texels through different view objects
+    /// (counted inside a merged pass too, so both arms of an A/B count the same boundaries), and
+    /// render passes on the previous render pass's targets with other passes between them.
+    #[cfg(target_os = "macos")]
+    fn count_target_repeats(
+        &self,
+        cmds: &[&Cmd<B>],
+        groups: &[Group],
+        cut: &[bool],
+        same_texels: impl Fn(&Targets<B>, &Targets<B>) -> bool,
+    ) {
+        fn targets<B: GraphicsBackend>(c: &Cmd<B>) -> Option<&Targets<B>> {
+            match c {
+                Cmd::Draw { targets, .. } => Some(targets),
+                _ => None,
+            }
+        }
+        let (mut same, mut repeat) = (0, 0);
+        // The last render pass's targets, and whether nothing came after it.
+        let mut last: Option<(&Targets<B>, bool)> = None;
+        for g in groups {
+            let Group::Render(a, b) = *g else {
+                if let Some((_, adjacent)) = &mut last {
+                    *adjacent = false;
+                }
+                continue;
+            };
+            let Some(first) = targets(cmds[a]) else { continue };
+            if let Some((before, adjacent)) = last
+                && !before.same(first)
+                && same_texels(before, first)
+            {
+                if adjacent && !cut[a] {
+                    same += 1;
+                } else {
+                    repeat += 1;
+                }
+            } else if let Some((before, false)) = last
+                && before.same(first)
+            {
+                repeat += 1;
+            }
+            // Boundaries a merged pass took in.
+            same += (a + 1..b)
+                .filter(|&k| {
+                    targets(cmds[k])
+                        .zip(targets(cmds[k - 1]))
+                        .is_some_and(|(x, y)| !x.same(y))
+                })
+                .count() as u64;
+            last = targets(cmds[b - 1]).map(|t| (t, true));
+        }
+        frame_time::count(Metric::RpSameSubresource, same);
+        frame_time::count(Metric::RpRepeatTargets, repeat);
+    }
+
     /// For each of `cmds`, the twin copies to run before it (the twin, and whether into the depth
     /// texture), in order; a command that has any starts a pass (`cut`). A command uses the
     /// depth side of a texture as its depth target, as a copy's source or destination, or
@@ -10968,9 +11025,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
         // `BAREMETAL_MERGE_SAME_TARGETS=1` (#745 C1.2): draws on the same texture levels through
         // two view objects of the title's (two descriptors of one target) share a pass too.
-        static MERGE_SAME_TARGETS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let merge_views = *MERGE_SAME_TARGETS
-            .get_or_init(|| std::env::var("BAREMETAL_MERGE_SAME_TARGETS").as_deref() == Ok("1"));
+        let merge_views = baremetal_core::switch_on!(baremetal_core::switches::MERGE_SAME_TARGETS);
+        let same_texels = |x: &Targets<B>, y: &Targets<B>| {
+            x.same_by(y, |a, b| Rc::ptr_eq(a, b) || self.backend.same_attachment(a, b))
+        };
         let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
             (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
             (
@@ -10986,11 +11044,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 | Cmd::CopyTextureToBuffer { .. },
             ) => true,
             (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => {
-                x.same(y)
-                    || (merge_views
-                        && x.same_by(y, |a, b| {
-                            Rc::ptr_eq(a, b) || self.backend.same_attachment(a, b)
-                        }))
+                x.same(y) || (merge_views && same_texels(x, y))
             }
             _ => false,
         };
@@ -11389,6 +11443,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
                 i = j;
             }
+        }
+        #[cfg(target_os = "macos")]
+        if frame_time::enabled() {
+            self.count_target_repeats(&cmds, &arena.prep.groups, &arena.prep.cut, same_texels);
         }
 
         let arena::SubmitArena {

@@ -301,6 +301,8 @@ super::switches! {
         "Overrides frame-pacing interval to at most 1/N seconds (0 = uncapped, unset = title interval)";
     MEMORY_TABLE_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17)";
+    MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: adjacent draws on one texture level through two view objects share a pass (#745 C1.2, review by 2026-12-16)";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
