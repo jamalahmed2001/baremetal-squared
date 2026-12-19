@@ -2285,7 +2285,7 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
                 };
                 // Keep the current write-event snapshot when both rounds name the same copy.
                 use super::textures::write_watch::{Mode, mode};
-                if matches!(mode(), Mode::On | Mode::Blank) {
+                if matches!(mode(), Mode::On | Mode::Blank | Mode::Hot) {
                     jobs.extend(earlier);
                     jobs
                 } else {

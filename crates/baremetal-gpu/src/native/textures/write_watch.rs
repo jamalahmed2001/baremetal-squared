@@ -20,6 +20,8 @@ pub(in crate::native) enum Mode {
     On,
     /// Dirty+hot only when `blank || partial || uploads == 0` (no baselines / row bands).
     Blank,
+    /// Dirty+hot for blank/partial/unuploaded; off-lock whole-probe (`hot_keys`) for already-uploaded writes.
+    Hot,
 }
 
 #[cfg(test)]
@@ -53,6 +55,7 @@ pub(in crate::native) fn mode() -> Mode {
             "1" => Mode::On,
             "check" => Mode::Check,
             "blank" => Mode::Blank,
+            "hot" => Mode::Hot,
             _ => Mode::Off,
         }
     })
@@ -432,9 +435,17 @@ impl Audit {
                     continue;
                 }
                 self.matched += 1;
-                if mode == Mode::Blank {
+                if matches!(mode, Mode::Blank | Mode::Hot) {
                     if t.blank || t.partial || t.uploads == 0 {
                         dirty.insert(key);
+                        if t.hot_until == 0 {
+                            hot.push(key);
+                        }
+                        t.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
+                    } else if mode == Mode::Hot {
+                        // Already-uploaded texture received a write (e.g., streamed VT tiles):
+                        // schedule an off-lock whole-read probe without blocking TITLE.
+                        t.sampled_sees_writes = false;
                         if t.hot_until == 0 {
                             hot.push(key);
                         }
@@ -609,7 +620,7 @@ impl TextureState {
             return false;
         }
         match mode() {
-            Mode::Off | Mode::Blank => false,
+            Mode::Off | Mode::Blank | Mode::Hot => false,
             Mode::Check => true,
             Mode::On => {
                 !t.write_watch.hints.is_empty()
@@ -879,6 +890,29 @@ mod tests {
             !TextureState::wants_cpu_path(&title.textures[&0])
                 && !TextureState::wants_baseline(&title.textures[&0])
                 && Snapshot::new(&title.textures[&0]).is_none()
+        }));
+
+        // Under Hot: already-uploaded texture (3) stays out of on-lock `dirty` and routes to off-lock `hot_keys`.
+        title.textures.get_mut(&3).unwrap().sampled_sees_writes = true;
+        let mut writes2 = Writes::default();
+        writes2.push(None, memory_ok.as_ptr() as usize, memory_ok.as_ptr() as usize + 16);
+        dirty.clear();
+        title.hot_keys.clear();
+        title.write_audit.collect(
+            Mode::Hot,
+            writes2,
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            2,
+        );
+        assert!(!dirty.contains(&3), "Hot must not stall TITLE with on-lock dirty hash for already-uploaded textures");
+        assert!(title.hot_keys.contains(&3), "Hot must queue already-uploaded write for off-lock whole probe");
+        assert!(!title.textures[&3].sampled_sees_writes, "Hot must force whole-hash probe on next ProbeWorker round");
+        assert!(with_test_mode(Mode::Hot, || {
+            !TextureState::wants_cpu_path(&title.textures[&3])
+                && !TextureState::wants_baseline(&title.textures[&3])
+                && Snapshot::new(&title.textures[&3]).is_none()
         }));
     }
 }
