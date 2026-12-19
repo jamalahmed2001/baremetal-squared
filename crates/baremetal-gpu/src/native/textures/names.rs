@@ -140,6 +140,10 @@ impl Title<Metal> {
         };
         if !super::super::packet_prep::bake::apply(self, lists, prepared_bake) {
             super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
+        } else if super::super::packet_prep::bake::offlock_list_bake_held() && !self.held.is_empty()
+        {
+            // Packet covered lists only; held still needs TITLE (`BAREMETAL_OFFLOCK_LIST_BAKE_HELD`).
+            super::super::list_local::keep_held_draw_sources(self);
         }
         named
     }

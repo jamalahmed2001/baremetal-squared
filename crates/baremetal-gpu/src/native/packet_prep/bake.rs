@@ -400,11 +400,37 @@ pub(in crate::native) fn test_write_between_bake_capture_and_apply(
     found
 }
 
+/// `BAREMETAL_OFFLOCK_LIST_BAKE_HELD=1`: keep offlock list bake when `held` is non-empty; held is
+/// scanned under TITLE after a successful list apply. Default off = HEAD behaviour.
+pub(in crate::native) fn offlock_list_bake_held() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_OFFLOCK_LIST_BAKE_HELD.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_OFFLOCK_LIST_BAKE_HELD").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OFFLOCK_LIST_BAKE_HELD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_offlock_list_bake_held(v: Option<bool>) {
+    TEST_OFFLOCK_LIST_BAKE_HELD.with(|c| c.set(v));
+}
+
 pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
     if !prepare_enabled() {
         return None;
     }
-    let snapshot = with_title(|title| title.held.is_empty().then(|| snapshot(title)))??;
+    // Held segments are scanned under TITLE after apply when the opt-in is on; do not skip list
+    // capture for them. Flag off keeps the held.is_empty() gate (identical to HEAD).
+    let snapshot = with_title(|title| {
+        (offlock_list_bake_held() || title.held.is_empty()).then(|| snapshot(title))
+    })??;
     let started = std::time::Instant::now();
     match lists {
         Lists::Live(live) => {
@@ -484,7 +510,8 @@ fn apply_mode(
 ) -> bool {
     let Some(packet) = packet else { return false };
     let _lock = lock_timer();
-    if !title.held.is_empty()
+    // Held is not a reject when offlock_list_bake_held; caller still scans held after a hit.
+    if (!offlock_list_bake_held() && !title.held.is_empty())
         || title.host.bake_buffer_epoch() != Some(packet.snapshot.resource_epoch)
         || packet.snapshot.memory.generation() != packet.snapshot.memory_epoch
         || !list_shapes_match(lists, &packet.pieces)
@@ -611,4 +638,72 @@ fn combine(
     normalize(&mut draws);
     normalize(&mut dispatches);
     Some((draws, dispatches, heaps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hold::Item;
+    use crate::native::list::NativeList;
+    use crate::native::list_local::KEEP_HELD_SCAN_RUNS;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+
+    fn packet(title: &MetalTitle) -> PreparedBake {
+        PreparedBake {
+            snapshot: snapshot(title),
+            pieces: vec![],
+            started: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn offlock_list_bake_held_flag_off_rejects_held_like_head() {
+        let Some(()) = with_title(|title| {
+            set_test_offlock_list_bake_held(Some(false));
+            title
+                .held
+                .push(1, Item::Segment(Rc::new(NativeList::default()), Vec::new()));
+            assert!(!title.held.is_empty());
+            let lists = Lists::Owned(&[]);
+            assert!(
+                !apply_mode(title, &lists, Some(packet(title)), RecordMode::On),
+                "flag off must reject list bake when held is nonempty (HEAD)"
+            );
+            set_test_offlock_list_bake_held(None);
+        }) else {
+            return;
+        };
+    }
+
+    #[test]
+    fn offlock_list_bake_held_applies_and_scans_held_once() {
+        let Some(()) = with_title(|title| {
+            set_test_offlock_list_bake_held(Some(true));
+            title
+                .held
+                .push(1, Item::Segment(Rc::new(NativeList::default()), Vec::new()));
+            assert!(!title.held.is_empty());
+            assert!(offlock_list_bake_held());
+
+            let lists = Lists::Owned(&[]);
+            assert!(
+                apply_mode(title, &lists, Some(packet(title)), RecordMode::On),
+                "flag on: held nonempty must not discard a validated list bake packet"
+            );
+
+            let before = KEEP_HELD_SCAN_RUNS.load(Ordering::Relaxed);
+            let _ = title.keep_submission_names(&lists, Some(packet(title)), |_| Vec::new());
+            let runs = KEEP_HELD_SCAN_RUNS
+                .load(Ordering::Relaxed)
+                .saturating_sub(before);
+            assert_eq!(
+                runs, 1,
+                "successful offlock list apply must scan held under TITLE exactly once"
+            );
+            set_test_offlock_list_bake_held(None);
+        }) else {
+            return;
+        };
+    }
 }
