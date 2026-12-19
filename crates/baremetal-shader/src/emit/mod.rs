@@ -296,6 +296,8 @@ mod synchronized_tests;
 mod communicating_tests;
 #[cfg(test)]
 mod predicate_tests;
+#[cfg(test)]
+mod rcp_fast_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -915,6 +917,12 @@ pub struct Options {
     /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
     /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
+    /// `BAREMETAL_RCP_FAST=1` (native Metal host, port of zverdvd `68f0d31ad`): console
+    /// reciprocals (`v_rcp_f32`, `v_rcp_iflag_f32`, 1 ULP on GFX10) emit `fdiv arcp` instead of
+    /// exact division, keeping infinities, NaNs and signed zero. Compute and pixel stages only:
+    /// depth and colour passes draw one surface with two programs whose positions must agree to
+    /// the last bit. Off by default; part of the shader cache key.
+    pub rcp_fast: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console
@@ -986,6 +994,7 @@ impl Default for Options {
             paired_waves: false,
             zero_copy_memory: false,
             native_f16: false,
+            rcp_fast: false,
             rect_list: false,
             extra_params: 0,
             copy_params: [0; 32],

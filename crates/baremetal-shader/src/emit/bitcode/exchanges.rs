@@ -104,7 +104,7 @@ impl Module {
             for_each_operand(op, |v| { if let V::Inst(j) = v { read |= after.contains(&j); } });
             let allowed = match op {
                 // As in `hoist_exchanges`: a batch moves as one exchange.
-                Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
+                Op::Bin(Bin::UDiv | Bin::SDiv | Bin::DivArcp | Bin::URem, ..) => false,
                 Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) | Op::Gep(..) => true,
                 Op::Load(p) | Op::Store(p, _) => {
                     let mut p = *p;
@@ -623,7 +623,7 @@ impl Module {
                 }
                 let op = &self.insts[i as usize].op;
                 let pure = match op {
-                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
+                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::DivArcp | Bin::URem, ..) => false,
                     Op::Bin(..)
                     | Op::Cast(..)
                     | Op::Cmp(..)

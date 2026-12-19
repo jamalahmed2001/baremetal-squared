@@ -45,6 +45,10 @@ fn main() {
     options.shadow_occlusion = baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on();
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
     options.native_f16 = baremetal_core::switches::NATIVE_F16.on();
+    options.rcp_fast = matches!(
+        std::env::var("BAREMETAL_RCP_FAST").ok().as_deref().map(str::trim),
+        Some("1" | "on")
+    );
     while let Some(a) = args.next() {
         let mut number = || args.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
         match a.as_str() {
