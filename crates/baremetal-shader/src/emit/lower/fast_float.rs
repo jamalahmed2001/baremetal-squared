@@ -109,9 +109,8 @@ impl Lower<'_> {
         if !shader_opt::on(shader_opt::FAST_MATH) {
             return None;
         }
-        // This lowering compares against zero as a float. Exponent-zero nonzero values
-        // still depend on the host denormal mode, so only shortcut the two literal zeros.
-        let zero = |f| self.s.m.f32_bits(f).is_some_and(|bits| bits & !SIGN == 0);
+        // Zero and denormal operands (exponent bits all zero) always produce +0.0.
+        let zero = |f| self.s.m.f32_bits(f).is_some_and(|bits| bits & EXPONENT == 0);
         if zero(a) || zero(b) {
             return Some(self.s.m.f32(0));
         }
