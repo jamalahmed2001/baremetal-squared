@@ -11925,8 +11925,11 @@ impl<'a> Lower<'a> {
                     incoming.push((self.s.m.bool(j == 0), at));
                 }
                 let phi = if self.predication.is_some() {
-                    let picks: Vec<_> = incoming.iter().zip(&self.x.p.blocks[*block].preds)
-                        .map(|(&(x, _), &q)| (x, q)).collect();
+                    let picks = predicate::pair_reachable_preds(
+                        &self.x.p.blocks[*block].preds,
+                        incoming.iter().map(|&(x, _)| x),
+                        |q| self.block[q].is_some(),
+                    );
                     self.predicate_select(*block, &picks)?
                 } else {
                     let phi = self.s.m.phi(join, self.s.t.i1);
@@ -12112,8 +12115,11 @@ impl<'a> Lower<'a> {
                 }
                 let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
                 if self.predication.is_some() {
-                    let picks: Vec<_> = incoming.iter().zip(&self.x.p.blocks[*block].preds)
-                        .map(|(&(x, _), &q)| (x, q)).collect();
+                    let picks = predicate::pair_reachable_preds(
+                        &self.x.p.blocks[*block].preds,
+                        incoming.iter().map(|&(x, _)| x),
+                        |q| self.block[q].is_some(),
+                    );
                     return self.predicate_select(*block, &picks);
                 }
                 let phi = self.s.m.phi(join, self.s.t.i32);
