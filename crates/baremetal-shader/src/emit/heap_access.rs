@@ -1,11 +1,15 @@
 //! Static DXIL classification of unbounded (bindless-indexed) resource-heap accesses.
 //!
 //! Splits legacy `unbounded` into [`StageHeapAccess::unbounded_textures`] (DXIL `ResourceKind`
-//! `1..=9`) and [`StageHeapAccess::unbounded_buffers`] (DXIL `ResourceKind` `10..=16`, or any
-//! unannotated or unrecognized handle) so compute hazard planning can soundly elide buffer RAW
-//! barriers when only textures are bindless-indexed without ignoring unified-heap buffer SRVs.
+//! `1..=9`) and [`StageHeapAccess::unbounded_buffers`] (DXIL `ResourceKind` `10..=13`, `15`, or
+//! any unannotated or unrecognized handle; excluding read-only `14` Sampler and `16`
+//! `RTAccelerationStructure`) so compute hazard planning can soundly elide buffer RAW barriers
+//! when only textures, samplers, or TLAS acceleration structures are bindless-indexed.
 
-use super::{HEAP_VIEWS, MEMORY_SPACE, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE, UserData};
+use super::{
+    HEAP_VIEWS, MEMORY_SPACE, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE, USER_HW_RT_TLAS,
+    UserData,
+};
 use crate::RootType;
 
 /// Resource-heap unbounded access summary of a translated shader stage.
@@ -174,6 +178,12 @@ const fn is_texture_kind(kind: u32) -> bool {
     matches!(kind, 1..=9)
 }
 
+/// Whether DXIL `ResourceProperties` word 0 names a read-only non-aliasing descriptor kind
+/// (`14`: Sampler, `16`: RTAccelerationStructure) that never aliases buffer or texture heap writes.
+const fn is_non_aliasing_kind(kind: u32) -> bool {
+    matches!(kind, 14 | 16)
+}
+
 fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapAccess> {
     #[derive(Clone, Copy)]
     enum PendingStruct {
@@ -206,6 +216,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
         annotated: bool,
         has_texture: bool,
         has_buffer: bool,
+        has_non_aliasing: bool,
         unknown_props: bool,
         writes: bool,
         texture_writes: bool,
@@ -584,6 +595,14 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                             if is_texture_kind(kind) {
                                                                 handle.has_texture = true;
                                                                 handle.texture_writes |= is_uav;
+                                                            } else if is_non_aliasing_kind(kind) && !is_uav {
+                                                                handle.has_non_aliasing = true;
+                                                            } else if is_non_aliasing_kind(kind) {
+                                                                handle.unknown_props = true;
+                                                                handle.has_texture = true;
+                                                                handle.has_buffer = true;
+                                                                handle.texture_writes = true;
+                                                                handle.buffer_writes = true;
                                                             } else {
                                                                 handle.has_buffer = true;
                                                                 handle.buffer_writes |= is_uav;
@@ -631,6 +650,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                             annotated: false,
                                                             has_texture: false,
                                                             has_buffer: false,
+                                                            has_non_aliasing: false,
                                                             unknown_props: false,
                                                             writes: false,
                                                             texture_writes: false,
@@ -646,6 +666,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                             annotated: false,
                                                             has_texture: true,
                                                             has_buffer: true,
+                                                            has_non_aliasing: false,
                                                             unknown_props: true,
                                                             writes: true,
                                                             texture_writes: true,
@@ -784,6 +805,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                         #[allow(clippy::too_many_arguments)]
                         fn is_bounded_index(
                             v: u32,
+                            writes: bool,
                             user_data: &[UserData],
                             value_base: u64,
                             const_int: &[Option<u32>],
@@ -827,21 +849,29 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                         && eval_const(b, 0, value_base, const_int, inst_base, nodes) == Some(1))
                                         || (eval_const(a, 0, value_base, const_int, inst_base, nodes) == Some(1)
                                             && matches!(node_b, Some(Node::PairIndex)));
-                                    if is_pair_plus_one {
+                                    let is_tlas_plus_const = !writes
+                                        && ((matches!(node_a, Some(Node::UserDword(USER_HW_RT_TLAS)))
+                                            && eval_const(b, 0, value_base, const_int, inst_base, nodes)
+                                                .is_some_and(|k| k <= 16))
+                                            || (eval_const(a, 0, value_base, const_int, inst_base, nodes)
+                                                .is_some_and(|k| k <= 16)
+                                                && matches!(node_b, Some(Node::UserDword(USER_HW_RT_TLAS)))));
+                                    if is_pair_plus_one || is_tlas_plus_const {
                                         *leaves += 1;
                                     }
-                                    is_pair_plus_one
+                                    is_pair_plus_one || is_tlas_plus_const
                                 }
                                 Node::UserDword(ud_idx) => {
+                                    let is_tlas = !writes && ud_idx == USER_HW_RT_TLAS;
                                     let is_root_pair = user_data.iter().any(|u| {
                                         u.index == ud_idx
                                             && u.root == RootType::Descriptor
                                             && matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW)
                                     });
-                                    if is_root_pair {
+                                    if is_root_pair || is_tlas {
                                         *leaves += 1;
                                     }
-                                    is_root_pair
+                                    is_root_pair || is_tlas
                                 }
                                 Node::LShr(addr, shift)
                                     if eval_const(shift, 0, value_base, const_int, inst_base, nodes) == Some(5) =>
@@ -864,11 +894,11 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                 }
                                 Node::Select(t, f) => {
                                     is_bounded_index(
-                                        t, user_data, value_base, const_int, inst_base, nodes, phi_args, visiting,
-                                        seen, leaves,
+                                        t, writes, user_data, value_base, const_int, inst_base, nodes, phi_args,
+                                        visiting, seen, leaves,
                                     ) && is_bounded_index(
-                                        f, user_data, value_base, const_int, inst_base, nodes, phi_args, visiting,
-                                        seen, leaves,
+                                        f, writes, user_data, value_base, const_int, inst_base, nodes, phi_args,
+                                        visiting, seen, leaves,
                                     )
                                 }
                                 Node::Phi(start, len) => {
@@ -879,7 +909,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                     let args = &phi_args[start as usize..start as usize + usize::from(len)];
                                     let all_ok = args.iter().all(|&arg| {
                                         is_bounded_index(
-                                            arg, user_data, value_base, const_int, inst_base, nodes, phi_args,
+                                            arg, writes, user_data, value_base, const_int, inst_base, nodes, phi_args,
                                             visiting, seen, leaves,
                                         )
                                     });
@@ -902,12 +932,14 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
                         for handle in heap_handles {
+                            let writes = !handle.annotated || handle.writes;
                             let idx_id = skip_null_guard(handle.index);
                             visiting.clear();
                             seen.clear();
                             let mut leaves = 0usize;
                             if is_bounded_index(
                                 idx_id,
+                                writes,
                                 user_data,
                                 value_base,
                                 &const_int,
@@ -920,7 +952,12 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                             ) {
                                 continue;
                             }
-                            if !handle.annotated || handle.unknown_props {
+                            if !handle.annotated
+                                || handle.unknown_props
+                                || (!handle.has_texture
+                                    && !handle.has_buffer
+                                    && !handle.has_non_aliasing)
+                            {
                                 out.unbounded_textures = true;
                                 out.unbounded_buffers = true;
                                 out.unbounded_writes = true;
@@ -1220,5 +1257,68 @@ mod tests {
         });
         assert_eq!(classify_heap_access(&dxil, &[]), StageHeapAccess::conservative());
         assert_eq!(classify_heap_access(b"not dxbc", &[]), StageHeapAccess::conservative());
+    }
+
+    #[test]
+    fn vrt1_tlas_and_sampler_handles_do_not_set_unbounded_buffers() {
+        let user_data = vec![UserData {
+            index: USER_HW_RT_TLAS,
+            slot: super::super::HW_RT_TLAS,
+            root: RootType::Constants,
+            dword: 0,
+        }];
+        // 1. Dynamic RTAccelerationStructure (kind 16) + dynamic Sampler (kind 14) +
+        //    USER_HW_RT_TLAS + Add(USER_HW_RT_TLAS, 3) -> none should set unbounded_buffers.
+        let dxil = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32_t = s.t.i32;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            let cbv = s.user_data_handle();
+            let row_idx = s.m.i32(USER_HW_RT_TLAS / 4);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, row_idx]);
+            let tlas_base = s.m.extract(b, row, USER_HW_RT_TLAS % 4);
+            let three = s.m.i32(3);
+            let tlas_plus_3 = s.m.bin(b, Bin::Add, tlas_base, three);
+            let tlas_dyn = s.m.bin(b, Bin::Add, tlas_base, tid);
+            let _h_tlas_base = s.heap_handle(b, tlas_base, false, false, (16, 0));
+            let _h_tlas_off = s.heap_handle(b, tlas_plus_3, false, false, (16, 0));
+            let _h_tlas_dyn = s.heap_handle(b, tlas_dyn, false, true, (16, 0));
+            // Sampler annotated on the resource-heap flag path (is_sampler = false, kind = 14).
+            let _h_samp = s.heap_handle(b, tid, false, true, (14, 0));
+        });
+        assert_eq!(classify_heap_access(&dxil, &user_data), StageHeapAccess::none());
+
+        // 2. Dynamic Texture2D SRV + dynamic RTAS (kind 16) sets unbounded_textures only.
+        let dxil_tex_rt = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32_t = s.t.i32;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            let _h_tex = s.heap_handle(b, tid, false, true, (2, 0));
+            let _h_rtas = s.heap_handle(b, tid, false, true, (16, 0));
+        });
+        let access_tex_rt = classify_heap_access(&dxil_tex_rt, &user_data);
+        assert!(access_tex_rt.unbounded && access_tex_rt.unbounded_textures);
+        assert!(!access_tex_rt.unbounded_buffers);
+        assert!(!access_tex_rt.unbounded_writes);
+
+        // 3. Negative control: invalid UAV bit on kind 16 or kind 14 fails closed.
+        for bad_props in [14u32 | 0x1000, 16u32 | 0x1000] {
+            let dxil_bad = build_cs_with_handles(&[], |s| {
+                let b = s.entry;
+                let zero = s.m.i32(0);
+                let i32_t = s.t.i32;
+                let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+                let _h = s.heap_handle(b, tid, false, true, (bad_props, 0));
+            });
+            assert_eq!(
+                classify_heap_access(&dxil_bad, &[]),
+                StageHeapAccess::conservative(),
+                "UAV bit on kind {} must fail closed",
+                bad_props & 0xff
+            );
+        }
     }
 }
