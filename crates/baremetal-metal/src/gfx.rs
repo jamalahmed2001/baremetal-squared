@@ -9618,6 +9618,46 @@ pub(crate) fn encode_render_draws_slice(
         } else {
             None
         };
+        if conservative_dilate_enabled() && uses_conservative_emulation(d.pipeline) {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static DILATE_HITS: AtomicU64 = AtomicU64::new(0);
+            static DILATE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+            static DILATE_FB_NO_PSO: AtomicU64 = AtomicU64::new(0);
+            static DILATE_FB_INDIRECT: AtomicU64 = AtomicU64::new(0);
+            static DILATE_FB_VIEWPORT: AtomicU64 = AtomicU64::new(0);
+            static DILATE_FB_PLAN: AtomicU64 = AtomicU64::new(0);
+            static DILATE_EVENTS: AtomicU64 = AtomicU64::new(0);
+            if dilate_plan.is_some() {
+                DILATE_HITS.fetch_add(1, Relaxed);
+            } else {
+                DILATE_FALLBACKS.fetch_add(1, Relaxed);
+                if d.pipeline.conservative_dilate.is_none() {
+                    DILATE_FB_NO_PSO.fetch_add(1, Relaxed);
+                } else if d.indirect.is_some() {
+                    DILATE_FB_INDIRECT.fetch_add(1, Relaxed);
+                } else if !conservative_viewport_ok(
+                    viewport.width,
+                    viewport.height,
+                    conservative_max_dim(),
+                ) {
+                    DILATE_FB_VIEWPORT.fetch_add(1, Relaxed);
+                } else {
+                    DILATE_FB_PLAN.fetch_add(1, Relaxed);
+                }
+            }
+            let n = DILATE_EVENTS.fetch_add(1, Relaxed) + 1;
+            if n == 1 || (n & 127) == 0 {
+                tracing::info!(
+                    dilate_hits = DILATE_HITS.load(Relaxed),
+                    dilate_fallbacks = DILATE_FALLBACKS.load(Relaxed),
+                    fb_no_pso = DILATE_FB_NO_PSO.load(Relaxed),
+                    fb_indirect = DILATE_FB_INDIRECT.load(Relaxed),
+                    fb_viewport = DILATE_FB_VIEWPORT.load(Relaxed),
+                    fb_plan = DILATE_FB_PLAN.load(Relaxed),
+                    "conservative_dilate draw stats"
+                );
+            }
+        }
         let active_pso = dilate_plan
             .as_ref()
             .map_or(&d.pipeline.pso, |(dilate, _, _)| &dilate.pso);

@@ -28,7 +28,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
@@ -880,6 +880,43 @@ fn cached_dilate_mesh_function(
     Ok(f)
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn dilate_pipeline_hashes(d: &RenderPipelineDesc<'_>) -> (u64, u64, u64) {
+    let vs_hash = fnv1a_64(d.vs);
+    let ps_hash = d.ps.map_or(0, fnv1a_64);
+    let mut h = vs_hash ^ ps_hash.rotate_left(17);
+    h = h.wrapping_mul(0x100000001b3) ^ (d.attributes.len() as u64);
+    h = h.wrapping_mul(0x100000001b3) ^ (d.cull as u64);
+    (h, vs_hash, ps_hash)
+}
+
+fn log_dilate_compile_once(d: &RenderPipelineDesc<'_>, compiled: bool, reason: &'static str) {
+    static LOGGED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    let (pipe_hash, vs_hash, ps_hash) = dilate_pipeline_hashes(d);
+    let set = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    if set.lock().unwrap_or_else(|e| e.into_inner()).insert(pipe_hash) {
+        tracing::info!(
+            pipe_hash = format_args!("{pipe_hash:016x}"),
+            vs_hash = format_args!("{vs_hash:016x}"),
+            ps_hash = format_args!("{ps_hash:016x}"),
+            dilate_compiled = compiled,
+            reason,
+            attrs = d.attributes.len(),
+            cull = ?d.cull,
+            conservative = d.raster.conservative,
+            "conservative_dilate compile"
+        );
+    }
+}
+
 /// Attempts to build the companion 1-pass conservative dilation Object+Mesh PSO for a vertex
 /// pipeline. Any unsupported shader/layout or compiler refusal logs once and returns `None`
 /// (fail-closed back to 4-corner `conservative_repeat`).
@@ -891,21 +928,35 @@ pub(crate) fn try_compile_conservative_dilate(
     targetless_sample_count: usize,
     configure_attachments: impl FnOnce(&MTLMeshRenderPipelineDescriptor),
 ) -> Option<ConservativeDilate> {
-    if d.mesh.is_some() || !d.attributes.is_empty() || d.cull == Cull::All {
+    if d.mesh.is_some() {
+        log_dilate_compile_once(d, false, "mesh");
+        return None;
+    }
+    if !d.attributes.is_empty() {
+        log_dilate_compile_once(d, false, "attributes");
+        return None;
+    }
+    if d.cull == Cull::All {
+        log_dilate_compile_once(d, false, "cull_all");
         return None;
     }
     let (obj_lib_bytes, refl_json) = match msc.convert_vertex_for_geometry_emulation(d.vs, d.vs_layout) {
         Ok(v) => v,
         Err(e) => {
             tracing::debug!("conservative dilate: MSC vertex geometry-emulation skipped: {e}");
+            log_dilate_compile_once(d, false, "msc_err");
             return None;
         }
     };
-    let layout = parse_vs_reflection_json(&refl_json)?;
+    let Some(layout) = parse_vs_reflection_json(&refl_json) else {
+        log_dilate_compile_once(d, false, "refl_parse");
+        return None;
+    };
     let obj_lib = match crate::metal::load_library(dev, &obj_lib_bytes) {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!("conservative dilate: failed loading object metallib: {e}");
+            log_dilate_compile_once(d, false, "obj_lib_err");
             return None;
         }
     };
@@ -927,6 +978,7 @@ pub(crate) fn try_compile_conservative_dilate(
                 "conservative dilate: object shader {obj_name} specialization failed: {}",
                 e.localizedDescription()
             );
+            log_dilate_compile_once(d, false, "obj_fn_err");
             return None;
         }
     };
@@ -936,6 +988,7 @@ pub(crate) fn try_compile_conservative_dilate(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("{e}");
+            log_dilate_compile_once(d, false, "mesh_fn_err");
             return None;
         }
     };
@@ -944,13 +997,21 @@ pub(crate) fn try_compile_conservative_dilate(
     let frag_fn: &ProtocolObject<dyn MTLFunction> = match ff {
         Some(f) => f,
         None => {
-            let lib = dev
+            let Some(lib) = dev
                 .newLibraryWithSource_options_error(
                     &NSString::from_str("fragment void baremetal_no_fragment() {}"),
                     None,
                 )
-                .ok()?;
-            empty_frag = lib.newFunctionWithName(&NSString::from_str("baremetal_no_fragment"))?;
+                .ok()
+            else {
+                log_dilate_compile_once(d, false, "empty_frag_err");
+                return None;
+            };
+            let Some(f) = lib.newFunctionWithName(&NSString::from_str("baremetal_no_fragment")) else {
+                log_dilate_compile_once(d, false, "empty_frag_err");
+                return None;
+            };
+            empty_frag = f;
             &empty_frag
         }
     };
@@ -984,10 +1045,12 @@ pub(crate) fn try_compile_conservative_dilate(
                 "conservative dilate: Metal mesh PSO build failed (falling back to conservative_repeat): {}",
                 e.localizedDescription()
             );
+            log_dilate_compile_once(d, false, "pso_err");
             return None;
         }
     };
 
+    log_dilate_compile_once(d, true, "ok");
     Some(ConservativeDilate {
         pso,
         vertex_output_size: layout.stride,
