@@ -549,7 +549,7 @@ impl Metal {
                     buffer_barriers,
                     barriers_enabled,
                 );
-                if !planned.active.is_empty() && barriers_enabled {
+                if !planned.title_dep_planned && !planned.active.is_empty() && barriers_enabled {
                     compute_dependencies::plan(self, &mut planned.active);
                 }
                 compute_plans.push(Some(planned));

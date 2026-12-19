@@ -32,6 +32,19 @@ thread_local! {
     static FORCE_TEX_RESOURCE_BARRIERS: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override for allowlisted `BAREMETAL_FAST_IR=nobounds_compute` + `BAREMETAL_BOUNDS_SHADERS`.
     static FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only override for `BAREMETAL_COMPUTE_DEP_BARRIERS` (OnceLock is process-latched).
+    static FORCE_DEPENDENCY_MODE: Cell<Option<DependencyMode>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn title_dependency_mode() -> DependencyMode {
+    #[cfg(test)]
+    {
+        if let Some(v) = FORCE_DEPENDENCY_MODE.with(|c| c.get()) {
+            return v;
+        }
+    }
+    super::compute_barriers::dependency_mode()
 }
 
 /// True only when `BAREMETAL_FAST_IR=nobounds_compute` is paired with a `BAREMETAL_BOUNDS_SHADERS`
@@ -1414,6 +1427,9 @@ pub(super) struct PlannedPass<'d, 'r> {
     /// Parallel to `active`: exact `MTLBuffer` list for synthetic buffer-only barriers when
     /// `BAREMETAL_COMPUTE_RESOURCE_BARRIERS` resolves ≤32 known buffers (`srt54558 #252`).
     pub(super) resource_barriers: Vec<Option<Vec<Res>>>,
+    /// `true` when unified title-barrier dependency elision (`BAREMETAL_COMPUTE_DEP_BARRIERS`)
+    /// already ran inside `plan_with_mode_scratch` so callers skip legacy `compute_dependencies::plan`.
+    pub(super) title_dep_planned: bool,
 }
 
 impl<'d, 'r> PlannedPass<'d, 'r> {
@@ -1434,6 +1450,7 @@ impl<'d, 'r> PlannedPass<'d, 'r> {
             buffer_only_synthetic,
             planned_scope,
             resource_barriers,
+            title_dep_planned: true,
         }
     }
 }
@@ -1731,6 +1748,25 @@ fn plan_with_mode_scratch<'d, 'r>(
     if dropped != 0 {
         frame_time::count(Metric::ComputeHazardBarriersDropped, dropped);
     }
+    // Unified title-barrier elision (`BAREMETAL_COMPUTE_DEP_BARRIERS`): run BEFORE the scope-
+    // narrowing loop using `compute_hazards::Wave` so `planned_scope`, `owed_tex_write`, and
+    // `resource_barriers` reflect the final merged waves across buffers and textures.
+    let dep_mode = if enabled {
+        title_dependency_mode()
+    } else {
+        DependencyMode::Off
+    };
+    let skippable = if dep_mode != DependencyMode::Off && active.iter().any(|(_, b)| b.is_title()) {
+        plan_title_waves(dep_mode, &mut active, |wave, d| {
+            let ub = unbounded_buffers(d);
+            wave.add_with_aliasing(metal, d, ub, false, allow_heap_placed, &resolve);
+        })
+    } else {
+        0
+    };
+    if skippable != 0 {
+        frame_time::count(Metric::ComputeBarriersSkippable, skippable);
+    }
     // Compute buffer-only barrier eligibility on the final post-elision waves so any wave merged
     // by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
     // Under `BAREMETAL_COMPUTE_WAVE_NARROW=1`, `Title` barriers between waves with zero owed
@@ -1899,6 +1935,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         buffer_only_synthetic,
         planned_scope,
         resource_barriers,
+        title_dep_planned: enabled,
     }
 }
 
@@ -2950,6 +2987,49 @@ impl History {
         self.prior.intervals = next.intervals.clone();
         self.prior.unknown = next.unknown;
     }
+}
+
+/// Elide `Title` / `TitleBuffers` barriers when adjacent waves have zero buffer or texture
+/// RAW/WAW/WAR conflicts (never elides `Aliasing` or `Required` list/synthetic boundaries).
+fn plan_title_waves<T: Copy>(
+    mode: DependencyMode,
+    active: &mut [(T, BarrierBefore)],
+    mut add: impl FnMut(&mut Wave, T),
+) -> u64 {
+    if mode == DependencyMode::Off || !active.iter().any(|&(_, before)| before.is_title()) {
+        return 0;
+    }
+    let mut prior = Wave::default();
+    let mut next = Wave::default();
+    let mut merge_scratch: Vec<(u64, u64)> = Vec::new();
+    let mut start = 0;
+    let mut skippable = 0;
+    while start < active.len() {
+        let mut end = start + 1;
+        while end < active.len() && !active[end].1.is_set() {
+            end += 1;
+        }
+        for &(d, _) in &active[start..end] {
+            add(&mut next, d);
+        }
+        next.finish();
+        if start > 0 && active[start].1.is_title() && prior.can_join(&next) {
+            skippable += 1;
+            if mode == DependencyMode::Elide {
+                active[start].1 = BarrierBefore::None;
+            }
+            prior
+                .intervals
+                .extend_from_set(&next.intervals, &mut merge_scratch);
+            prior.unknown |= next.unknown;
+            prior.merge_tex_from(&next);
+        } else {
+            std::mem::swap(&mut prior, &mut next);
+        }
+        next.clear();
+        start = end;
+    }
+    skippable
 }
 
 fn plan_waves<T: Copy>(
@@ -10516,6 +10596,182 @@ mod tests {
         assert!(
             planned_wide.resource_barriers[1].is_none(),
             ">RESOURCE_BARRIER_MAX (32) typed-buffer resources must fail closed"
+        );
+    }
+
+    #[test]
+    fn unified_title_dep_elides_disjoint_title_and_preserves_real_hazards() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool_a, base_a) = metal.host_buffer(4096).unwrap();
+        let (pool_b, base_b) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool_a, base_a, 64);
+        metal.write_buffer(&heap, 5, &pool_b, base_b, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        let tex2 = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        metal.write_texture(&heap, 1, &tex2, 0.0);
+        let resolve = pool_resolver(&[&pool_a, &pool_b]);
+
+        let w_t1_ba = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let w_t2_bb = [
+            HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let r_t1 = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let r_ba = [
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let w_ba = [
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let w_t1 = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+        ];
+
+        let mk = |pipe, ranges, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+
+        // 1. Disjoint Title (tex1+bufA -> tex2+bufB) elides AND propagates merged owed_tex_write
+        //    so Wave 2 reading tex1 keeps its Title barrier with Full scope.
+        let merged_chain = [
+            mk(&p1, &w_t1_ba, true, None),
+            mk(&p2, &w_t2_bb, true, Title),
+            mk(&p1, &r_t1, false, Title),
+        ];
+        let (planned_merged, _) = plan_with_mode(
+            &metal,
+            &merged_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(planned_merged.title_dep_planned);
+        assert_eq!(planned_merged.active[1].1, None, "disjoint Title must elide");
+        assert_eq!(planned_merged.planned_scope[1], PlannedScope::None);
+        assert_eq!(planned_merged.active[2].1, Title, "merged tex1 RAW must keep Title");
+        assert_eq!(planned_merged.planned_scope[2], PlannedScope::Full);
+
+        // 2. Disjoint TitleBuffers also elides; Aliasing and Required NEVER elide.
+        let tb_chain = [
+            mk(&p1, &w_t1_ba, true, None),
+            mk(&p2, &w_t2_bb, true, BarrierBefore::TitleBuffers),
+        ];
+        let (planned_tb, _) = plan_with_mode(
+            &metal,
+            &tb_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_tb.active[1].1, None, "disjoint TitleBuffers must elide");
+        assert_eq!(planned_tb.planned_scope[1], PlannedScope::None);
+
+        for must_keep in [BarrierBefore::Aliasing, Required] {
+            let chain = [
+                mk(&p1, &w_t1_ba, true, None),
+                mk(&p2, &w_t2_bb, true, must_keep),
+            ];
+            let (planned_keep, _) = plan_with_mode(
+                &metal,
+                &chain,
+                true,
+                true,
+                DependencyMode::Off,
+                dispatch_unbounded_buffers,
+                &resolve,
+            );
+            assert_eq!(
+                planned_keep.active[1].1, must_keep,
+                "{must_keep:?} must never be elided by title dependency planning"
+            );
+        }
+
+        // 3. Real buffer and texture RAW / WAW / WAR Title barriers must all be preserved.
+        let hazard_cases: [(&str, [Dispatch<'_, Metal>; 2]); 6] = [
+            ("buf RAW", [mk(&p1, &w_ba, false, None), mk(&p2, &r_ba, false, Title)]),
+            ("buf WAW", [mk(&p1, &w_ba, false, None), mk(&p2, &w_ba, false, Title)]),
+            ("buf WAR", [mk(&p1, &r_ba, false, None), mk(&p2, &w_ba, false, Title)]),
+            ("tex RAW", [mk(&p1, &w_t1, true, None), mk(&p2, &r_t1, false, Title)]),
+            ("tex WAW", [mk(&p1, &w_t1, true, None), mk(&p2, &w_t1, true, Title)]),
+            ("tex WAR", [mk(&p1, &r_t1, false, None), mk(&p2, &w_t1, true, Title)]),
+        ];
+        for (name, chain) in hazard_cases {
+            let (planned_h, _) = plan_with_mode(
+                &metal,
+                &chain,
+                true,
+                true,
+                DependencyMode::Off,
+                dispatch_unbounded_buffers,
+                &resolve,
+            );
+            assert_eq!(
+                planned_h.active[1].1, Title,
+                "{name} Title barrier must be preserved"
+            );
+        }
+
+        // 4. Verify mode counts skippable barriers without mutating `active`.
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Verify)));
+        let (planned_verify, _) = plan_with_mode(
+            &metal,
+            &merged_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+        assert_eq!(
+            planned_verify.active[1].1, Title,
+            "Verify mode must not clear Title barriers"
         );
     }
 }

@@ -8420,7 +8420,7 @@ impl Metal {
         }
         use compute_barriers::{ComputeBarriers, Mode};
         let mode = narrow_barriers_mode();
-        if barriers_enabled {
+        if !planned.title_dep_planned && barriers_enabled {
             compute_dependencies::plan(self, &mut planned.active);
         }
         let active = &planned.active;
