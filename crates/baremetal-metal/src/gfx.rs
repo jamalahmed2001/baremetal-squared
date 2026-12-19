@@ -79,6 +79,8 @@ type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 128;
 const RETIRED_OBJECTS: usize = 4096;
+/// Upper bound for deferring dead sticky-residency reclamation mid-frame before forcing a sweep.
+const STICKY_DEFER_CAP: usize = 65536;
 /// Periodic sticky-residency sweep cadence (~120 frames at ~64 CBs/frame).
 const STICKY_SWEEP_INTERVAL: u32 = 120 * 64;
 /// Sweep sticky-retired entries when residency bytes exceed 70% of `recommendedMaxWorkingSetSize`.
@@ -607,6 +609,8 @@ pub struct Heap {
     seen_evicted_gen: Cell<u64>,
     /// Dead sticky allocations were deferred while `async_encode` was busy; reclaim once idle.
     sticky_dead_deferred: Cell<bool>,
+    /// Last `FRAME_EPOCH` in which dead sticky allocations were scanned for this heap.
+    last_evict_frame: Cell<u64>,
     /// Uses remaining before checking `allocatedSize() > threshold` for periodic sticky sweep.
     sweep_countdown: Cell<u32>,
     /// Override threshold in bytes for periodic sweep (0 = 70% of `recommendedMaxWorkingSetSize`).
@@ -734,8 +738,12 @@ impl Heap {
         if self.set.is_some() {
             let membership_dirty = if self.sticky.get() {
                 if change.retired && change.retired_dead {
-                    if async_encode::is_busy() && metrics.total_retired <= RETIRED_OBJECTS {
-                        self.sticky_dead_deferred.set(true);
+                    self.sticky_dead_deferred.set(true);
+                    let frame = crate::metal::frame_epoch();
+                    let same_frame = frame != 0 && self.last_evict_frame.get() == frame;
+                    if (async_encode::is_busy() || same_frame)
+                        && metrics.total_retired <= STICKY_DEFER_CAP
+                    {
                         change.needs_add || !change.was_committed
                     } else {
                         true
@@ -807,7 +815,11 @@ impl Heap {
     /// In sticky mode (`self.sticky == true`), still-live allocations stay resident across `1 -> 0`
     /// overwrites; only evicted/destroyed allocations are removed unless `eager` is true.
     fn commit_set(&self, metal: &Metal) -> bool {
-        self.commit_set_mode(metal, !self.sticky.get())
+        self.commit_set_mode(metal, !self.sticky.get(), false)
+    }
+
+    fn commit_set_evict_dead(&self, metal: &Metal) -> bool {
+        self.commit_set_mode(metal, !self.sticky.get(), true)
     }
 
     pub(super) fn shallow_snapshot(&self) -> Self {
@@ -839,6 +851,7 @@ impl Heap {
             sticky_retired: Cell::new(0),
             seen_evicted_gen: Cell::new(0),
             sticky_dead_deferred: Cell::new(false),
+            last_evict_frame: Cell::new(0),
             sweep_countdown: Cell::new(0),
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
@@ -847,10 +860,10 @@ impl Heap {
     }
 
     fn commit_set_eager(&self, metal: &Metal) -> bool {
-        self.commit_set_mode(metal, true)
+        self.commit_set_mode(metal, true, false)
     }
 
-    fn commit_set_mode(&self, metal: &Metal, eager: bool) -> bool {
+    fn commit_set_mode(&self, metal: &Metal, eager: bool, force_evict_dead: bool) -> bool {
         let mut published = false;
         if let Some(set) = &self.set {
             let Some(_changes) = RESIDENCY.changes() else { return false };
@@ -863,12 +876,19 @@ impl Heap {
             if self.set_commits.get() == 0 {
                 to_add.push(NonNull::from(ProtocolObject::from_ref(&**self.buf())));
             }
+            let evicted_epoch = crate::metal::evicted_gen();
+            let frame = crate::metal::frame_epoch();
+            let same_frame = frame != 0 && self.last_evict_frame.get() == frame;
+            let need_dead_scan = force_evict_dead
+                || self.sticky_dead_deferred.get()
+                || self.seen_evicted_gen.get() != evicted_epoch;
             let defer_dead_removes = !eager
+                && !force_evict_dead
                 && self.sticky.get()
-                && async_encode::is_busy()
-                && self.sticky_retired.get() <= RETIRED_OBJECTS
+                && self.sticky_retired.get() <= STICKY_DEFER_CAP
                 && self.set_commits.get() > 0
-                && dense.as_ref().is_some_and(|d| !d.has_pending_adds());
+                && (async_encode::is_busy() || same_frame);
+            let scan_sticky = need_dead_scan && !defer_dead_removes;
             {
                 let mut add_res = |allocation: &Res| {
                     to_add.push(NonNull::from(ProtocolObject::from_ref(&**allocation)));
@@ -883,16 +903,18 @@ impl Heap {
                                 |a| add_res(&a.res),
                                 |a| remove_res(&a.res),
                             );
-                        } else if defer_dead_removes {
+                        } else if !scan_sticky {
                             dense.reconcile_sticky(
                                 |a| add_res(&a.res),
                                 |a| remove_res(&a.res),
+                                false,
                                 |_, _| false,
                             );
                         } else {
                             dense.reconcile_sticky(
                                 |a| add_res(&a.res),
                                 |a| remove_res(&a.res),
+                                true,
                                 |_, a| !a.alive.is_alive(),
                             );
                         }
@@ -941,11 +963,12 @@ impl Heap {
             metal.keep_until_done(gone, views);
             self.dirty.set(false);
             self.views_dirty.set(false);
-            if defer_dead_removes {
-                self.sticky_dead_deferred.set(true);
-            } else {
+            if eager || scan_sticky {
                 self.sticky_dead_deferred.set(false);
-                self.seen_evicted_gen.set(crate::metal::evicted_gen());
+                self.seen_evicted_gen.set(evicted_epoch);
+                self.last_evict_frame.set(frame);
+            } else if need_dead_scan {
+                self.sticky_dead_deferred.set(true);
             }
         }
         published
@@ -974,19 +997,22 @@ impl Heap {
         }
         let evicted_epoch = crate::metal::evicted_gen();
         if self.sticky_dead_deferred.get() || self.seen_evicted_gen.get() != evicted_epoch {
-            if busy && self.sticky_retired.get() <= RETIRED_OBJECTS {
-                // Defer dead-sticky removal until async_encode is idle (or next add commit) so a
-                // single evicted/shared texture mid-frame never stalls on `async_encode::drain()`.
+            let frame = crate::metal::frame_epoch();
+            let same_frame = frame != 0 && self.last_evict_frame.get() == frame;
+            if (busy || same_frame) && self.sticky_retired.get() <= STICKY_DEFER_CAP {
+                // Defer dead-sticky removal until async_encode is idle at the next frame boundary
+                // so mid-frame drops never stall on `async_encode::drain()` or scan sticky_ids 34x/frame.
                 self.sticky_dead_deferred.set(true);
                 return StickyAction::None;
             }
-            self.sticky_dead_deferred.set(false);
-            self.seen_evicted_gen.set(evicted_epoch);
             if let Some(dense) = &self.dense
                 && dense.borrow().has_sticky_matching(|_, a| !a.alive.is_alive())
             {
                 return StickyAction::EvictDead;
             }
+            self.sticky_dead_deferred.set(false);
+            self.seen_evicted_gen.set(evicted_epoch);
+            self.last_evict_frame.set(frame);
         }
         StickyAction::None
     }
@@ -1789,7 +1815,7 @@ impl Texture {
             can_write: self.can_write,
             format: self.format,
             meta: self.meta,
-            alive: crate::metal::Alive::new(),
+            alive: crate::metal::Alive::inert(),
             target_layers: self.target_layers,
             present_view: std::cell::OnceCell::new(),
             views: RefCell::default(),
@@ -2765,6 +2791,7 @@ impl Metal {
             sticky_retired: Cell::new(0),
             seen_evicted_gen: Cell::new(crate::metal::evicted_gen()),
             sticky_dead_deferred: Cell::new(false),
+            last_evict_frame: Cell::new(0),
             sweep_countdown: Cell::new(STICKY_SWEEP_INTERVAL),
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
@@ -2849,7 +2876,8 @@ impl Metal {
             if heap.dirty.get() || action != StickyAction::None {
                 let published = match action {
                     StickyAction::SweepAll => heap.commit_set_eager(self),
-                    _ => heap.commit_set(self),
+                    StickyAction::EvictDead => heap.commit_set_evict_dead(self),
+                    StickyAction::None => heap.commit_set(self),
                 };
                 if published {
                     self.request(set);
@@ -8587,7 +8615,7 @@ impl Metal {
                     can_write: false,
                     format: target.format,
                     meta: scratch_meta,
-                    alive: crate::metal::Alive::new(),
+                    alive: crate::metal::Alive::inert(),
                     target_layers: 1,
                     present_view: Default::default(),
                     views: Default::default(),

@@ -685,17 +685,19 @@ impl<R, V> Dense<R, V> {
     /// allocation with entries the set does not hold, one `remove` for each it holds that has none.
     /// The caller publishes the set (if either count is not 0) and only then calls [`Self::finish_commit`].
     pub fn reconcile(&mut self, add: impl FnMut(&R), remove: impl FnMut(&R)) -> (u64, u64) {
-        self.reconcile_sticky(add, remove, |_, _| true)
+        self.reconcile_sticky(add, remove, true, |_, _| true)
     }
 
-    /// Brings Metal's membership up to date in O(changed + sticky) time, removing a committed
-    /// `count == 0` allocation only when `should_remove(key, resource)` returns `true`.
+    /// Brings Metal's membership up to date in O(changed) time when `scan_sticky == false` or
+    /// O(changed + sticky) when `scan_sticky == true`, removing a committed `count == 0`
+    /// allocation only when `scan_sticky && should_remove(key, resource)` returns `true`.
     /// Live allocations where `should_remove` returns `false` remain committed and owned so
     /// ring-heap `1 -> 0 -> 1` overwrites trigger zero residency-set commits.
     pub fn reconcile_sticky(
         &mut self,
         mut add: impl FnMut(&R),
         mut remove: impl FnMut(&R),
+        scan_sticky: bool,
         mut should_remove: impl FnMut(usize, &R) -> bool,
     ) -> (u64, u64) {
         let (mut adds, mut removes) = (0, 0);
@@ -712,7 +714,7 @@ impl<R, V> Dense<R, V> {
                     self.retired_ids.push(id);
                 }
                 (true, false) => {
-                    if should_remove(a.key, &a.resource) {
+                    if scan_sticky && should_remove(a.key, &a.resource) {
                         remove(&a.resource);
                         removes += 1;
                         a.committed = false;
@@ -726,31 +728,33 @@ impl<R, V> Dense<R, V> {
                 (true, true) => {}
             }
         }
-        let mut i = 0;
-        while i < self.sticky_ids.len() {
-            let id = self.sticky_ids[i];
-            let Some(a) = self.allocations[id as usize].as_mut() else {
-                self.sticky_ids.swap_remove(i);
-                continue;
-            };
-            if a.count != 0 {
-                // Re-used while still resident: leave committed, drop from sticky list.
-                a.sticky = false;
-                self.sticky_ids.swap_remove(i);
-            } else if !a.committed {
-                a.sticky = false;
-                self.retired_ids.push(id);
-                self.sticky_ids.swap_remove(i);
-            } else if should_remove(a.key, &a.resource) {
-                remove(&a.resource);
-                removes += 1;
-                a.committed = false;
-                a.sticky = false;
-                self.sticky_count -= 1;
-                self.retired_ids.push(id);
-                self.sticky_ids.swap_remove(i);
-            } else {
-                i += 1;
+        if scan_sticky {
+            let mut i = 0;
+            while i < self.sticky_ids.len() {
+                let id = self.sticky_ids[i];
+                let Some(a) = self.allocations[id as usize].as_mut() else {
+                    self.sticky_ids.swap_remove(i);
+                    continue;
+                };
+                if a.count != 0 {
+                    // Re-used while still resident: leave committed, drop from sticky list.
+                    a.sticky = false;
+                    self.sticky_ids.swap_remove(i);
+                } else if !a.committed {
+                    a.sticky = false;
+                    self.retired_ids.push(id);
+                    self.sticky_ids.swap_remove(i);
+                } else if should_remove(a.key, &a.resource) {
+                    remove(&a.resource);
+                    removes += 1;
+                    a.committed = false;
+                    a.sticky = false;
+                    self.sticky_count -= 1;
+                    self.retired_ids.push(id);
+                    self.sticky_ids.swap_remove(i);
+                } else {
+                    i += 1;
+                }
             }
         }
         (adds, removes)
@@ -987,7 +991,7 @@ mod tests {
         let c1 = dense.set_entry(0, Some(10), || live_tex.clone(), None, true);
         let c2 = dense.set_entry(1, Some(20), || dead_tex.clone(), None, true);
         assert!(c1.needs_add && c2.needs_add);
-        assert_eq!(dense.reconcile_sticky(|_| {}, |_| unreachable!(), |_, _| false), (2, 0));
+        assert_eq!(dense.reconcile_sticky(|_| {}, |_| unreachable!(), false, |_, _| panic!("must not scan")), (2, 0));
         dense.finish_commit();
         assert_eq!(dense.sticky_retired(), 0);
 
@@ -1003,6 +1007,7 @@ mod tests {
         let (adds, removes) = dense.reconcile_sticky(
             |_| unreachable!(),
             |r| removed.push(**r),
+            true,
             |key, _| key == 20,
         );
         assert_eq!((adds, removes), (0, 1));
@@ -1017,7 +1022,7 @@ mod tests {
         let readd = dense.set_entry(2, Some(10), || panic!("still owned by sticky dense"), None, true);
         assert!(readd.added && !readd.needs_add);
         assert_eq!(dense.sticky_retired(), 0);
-        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| unreachable!(), |_, _| true), (0, 0));
+        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| unreachable!(), true, |_, _| true), (0, 0));
         dense.finish_commit();
         assert_eq!(dense.membership(), HashSet::from([10]));
 
@@ -1037,7 +1042,7 @@ mod tests {
         // Commit key 10, then retire it into sticky_ids.
         dense.set_entry(0, Some(10), || Rc::new(10), None, false);
         assert!(dense.has_pending_adds());
-        assert_eq!(dense.reconcile_sticky(|_| {}, |_| unreachable!(), |_, _| false), (1, 0));
+        assert_eq!(dense.reconcile_sticky(|_| {}, |_| unreachable!(), false, |_, _| panic!("must not scan")), (1, 0));
         dense.finish_commit();
         assert!(!dense.has_pending_adds());
         dense.set_entry(0, None, || unreachable!(), None, false);
@@ -1045,20 +1050,43 @@ mod tests {
 
         // Uncommitted transient key 20 goes 0 -> 1 -> 0 while dead key 10 is sticky:
         // has_pending_adds() is false, so deferring dead removal yields (0, 0) (no set.commit / drain)
-        // while still retiring transient key 20 cleanly.
+        // while still retiring transient key 20 cleanly without scanning sticky_ids.
         dense.set_entry(1, Some(20), || Rc::new(20), None, false);
         assert!(dense.has_pending_adds());
         dense.set_entry(1, None, || unreachable!(), None, false);
         assert!(!dense.has_pending_adds());
-        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| unreachable!(), |_, _| false), (0, 0));
+        let mut scanned = 0usize;
+        assert_eq!(
+            dense.reconcile_sticky(|_| unreachable!(), |_| unreachable!(), false, |_, _| {
+                scanned += 1;
+                true
+            }),
+            (0, 0)
+        );
+        assert_eq!(scanned, 0, "scan_sticky=false must not visit sticky_ids");
         let (gone, _) = dense.finish_commit();
         assert_eq!(gone.len(), 1);
         assert_eq!(*gone[0], 20);
         assert_eq!(dense.sticky_retired(), 1);
         assert_eq!(dense.membership(), HashSet::from([10]));
 
+        // Adding key 30 with scan_sticky=false stays O(dirty_ids) and never touches sticky_ids.
+        dense.set_entry(2, Some(30), || Rc::new(30), None, false);
+        let mut added = Vec::new();
+        assert_eq!(
+            dense.reconcile_sticky(|r| added.push(**r), |_| unreachable!(), false, |_, _| {
+                scanned += 1;
+                true
+            }),
+            (1, 0)
+        );
+        assert_eq!(added, [30]);
+        assert_eq!(scanned, 0, "add-only reconcile with scan_sticky=false must skip sticky_ids");
+        dense.finish_commit();
+        assert_eq!(dense.sticky_retired(), 1);
+
         // Once idle, dead sticky key 10 is reclaimed cleanly in one batch.
-        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| {}, |k, _| k == 10), (0, 1));
+        assert_eq!(dense.reconcile_sticky(|_| unreachable!(), |_| {}, true, |k, _| k == 10), (0, 1));
         let (gone, _) = dense.finish_commit();
         assert_eq!(gone.len(), 1);
         assert_eq!(*gone[0], 10);
