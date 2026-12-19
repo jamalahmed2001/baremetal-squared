@@ -1592,6 +1592,7 @@ impl OwnedPassBundle {
                     buffer_only_synthetic: p.buffer_only_synthetic.clone(),
                     planned_scope: p.planned_scope.clone(),
                     resource_barriers: self.rebuild_resource_barriers(p),
+                    title_dep_planned: true,
                 })
             })
             .collect()
@@ -2495,7 +2496,7 @@ impl Metal {
                     buffer_barriers,
                     barriers_enabled,
                 );
-                if !planned.active.is_empty() && barriers_enabled {
+                if !planned.title_dep_planned && !planned.active.is_empty() && barriers_enabled {
                     compute_dependencies::plan(self, &mut planned.active);
                 }
                 compute_plans.push(Some(planned));
@@ -2923,6 +2924,7 @@ mod tests {
                 compute_hazards::PlannedScope::None,
             ],
             resource_barriers: vec![None, Some(vec![r0.clone(), r1.clone()]), None],
+            title_dep_planned: true,
         };
         let passes = [Pass::Compute(&dispatches)];
         let plans = [Some(planned)];
