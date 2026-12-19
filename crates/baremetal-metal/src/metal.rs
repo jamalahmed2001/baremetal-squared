@@ -11,10 +11,21 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static EVICTED_GEN: AtomicU64 = AtomicU64::new(0);
+static FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn evicted_gen() -> u64 {
     EVICTED_GEN.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn note_frame_boundary() {
+    FRAME_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn frame_epoch() -> u64 {
+    FRAME_EPOCH.load(Ordering::Relaxed)
 }
 
 /// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
@@ -25,6 +36,12 @@ pub(crate) struct Alive(std::rc::Rc<std::cell::Cell<bool>>);
 impl Alive {
     pub(crate) fn new() -> Self {
         Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+    }
+
+    /// Inert token for transient snapshots/scratch objects never tracked in a descriptor heap:
+    /// `mark_dead()` sees `false` and never increments `EVICTED_GEN`.
+    pub(crate) fn inert() -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(false)))
     }
 
     #[inline]
@@ -821,7 +838,7 @@ impl Buffer {
             _compute_pool_range: None,
             gpu: AtomicU64::new(gpu),
             is_resident: AtomicBool::new(self.is_resident.load(std::sync::atomic::Ordering::Relaxed)),
-            alive: Alive::new(),
+            alive: Alive::inert(),
             resident: std::cell::RefCell::new(None),
             views: std::cell::RefCell::default(),
         }
@@ -2048,6 +2065,59 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
 
 #[cfg(test)]
 mod tests {
+    /// `Alive::inert()` must never bump `EVICTED_GEN`, and dropping `Buffer::shallow_snapshot`
+    /// must leave `EVICTED_GEN` unchanged while dropping a real `Buffer` increments it once.
+    #[test]
+    fn alive_inert_and_buffer_shallow_snapshot_never_bump_evicted_gen() {
+        let before = super::evicted_gen();
+        let inert = super::Alive::inert();
+        assert!(!inert.is_alive());
+        inert.mark_dead();
+        inert.mark_dead();
+        assert_eq!(super::evicted_gen(), before);
+
+        let live = super::Alive::new();
+        assert!(live.is_alive());
+        live.mark_dead();
+        assert!(!live.is_alive());
+        assert_eq!(super::evicted_gen(), before + 1);
+        live.mark_dead();
+        assert_eq!(super::evicted_gen(), before + 1);
+
+        if let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice()
+            && let Some(mtl_buf) = dev.newBufferWithLength_options(64, objc2_metal::MTLResourceOptions::StorageModeShared)
+        {
+            let base = mtl_buf.contents().as_ptr().cast::<u8>();
+            let real = super::Buffer {
+                buf: mtl_buf,
+                base,
+                len: 64,
+                pool: false,
+                _compute_pool_range: None,
+                gpu: Default::default(),
+                is_resident: Default::default(),
+                alive: super::Alive::new(),
+                resident: Default::default(),
+                views: Default::default(),
+            };
+            let gen_before_snap = super::evicted_gen();
+            let snap = real.shallow_snapshot();
+            assert!(!snap.alive.is_alive());
+            drop(snap);
+            assert_eq!(
+                super::evicted_gen(),
+                gen_before_snap,
+                "dropping Buffer::shallow_snapshot must not bump EVICTED_GEN"
+            );
+            drop(real);
+            assert_eq!(
+                super::evicted_gen(),
+                gen_before_snap + 1,
+                "dropping real Buffer must still bump EVICTED_GEN once"
+            );
+        }
+    }
+
     /// The window switch needs the converter's unaligned typed buffers; without them it is off.
     #[test]
     fn texbuf_window_needs_unaligned_typed_buffers() {
