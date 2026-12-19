@@ -1,5 +1,6 @@
 //! Completed writes are hints. A whole read confirms changed pages before row uploads.
 //! Inline CPU stores and GPU shader writes still need the scanner.
+//! `blank`: dirty+hot only for blank/partial/unuploaded (no baselines or row bands).
 use super::*;
 use crate::native::content_hash::{self, Hash};
 use crate::native::interval_index::{FlatU64Map, IntervalIndex, SpatialHandle};
@@ -17,6 +18,8 @@ pub(in crate::native) enum Mode {
     Off,
     Check,
     On,
+    /// Dirty+hot only when `blank || partial || uploads == 0` (no baselines / row bands).
+    Blank,
 }
 
 #[cfg(test)]
@@ -49,6 +52,7 @@ pub(in crate::native) fn mode() -> Mode {
         {
             "1" => Mode::On,
             "check" => Mode::Check,
+            "blank" => Mode::Blank,
             _ => Mode::Off,
         }
     })
@@ -428,6 +432,16 @@ impl Audit {
                     continue;
                 }
                 self.matched += 1;
+                if mode == Mode::Blank {
+                    if t.blank || t.partial || t.uploads == 0 {
+                        dirty.insert(key);
+                        if t.hot_until == 0 {
+                            hot.push(key);
+                        }
+                        t.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
+                    }
+                    continue;
+                }
                 t.write_watch.hints.extend_from_slice(&hints);
                 merge(&mut t.write_watch.hints);
                 if t.write_watch.hints.len() > 64 {
@@ -469,16 +483,19 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) fn new<B: ResourceBackend>(t: &Tracked<B>) -> Option<Self> {
         let mode = mode();
-        (mode != Mode::Off && !t.gpu_written && !t.info.written_kind()).then(|| Self {
-            hints: t.write_watch.hints.clone(),
-            pages: t
-                .write_watch
-                .baseline
-                .as_ref()
-                .filter(|(hash, _)| Some(*hash) == t.last)
-                .map(|(_, pages)| pages.clone()),
-            mode,
-        })
+        // Blank never builds page baselines or row bands: dirty marks alone drive GPU detile.
+        (matches!(mode, Mode::On | Mode::Check) && !t.gpu_written && !t.info.written_kind()).then(
+            || Self {
+                hints: t.write_watch.hints.clone(),
+                pages: t
+                    .write_watch
+                    .baseline
+                    .as_ref()
+                    .filter(|(hash, _)| Some(*hash) == t.last)
+                    .map(|(_, pages)| pages.clone()),
+                mode,
+            },
+        )
     }
 }
 
@@ -592,7 +609,7 @@ impl TextureState {
             return false;
         }
         match mode() {
-            Mode::Off => false,
+            Mode::Off | Mode::Blank => false,
             Mode::Check => true,
             Mode::On => {
                 !t.write_watch.hints.is_empty()
@@ -798,5 +815,70 @@ mod tests {
         );
         assert!(dirty.contains(&0));
         assert!(!dirty.contains(&1));
+    }
+
+    #[test]
+    fn blank_mode_dirties_only_blank_partial_or_unuploaded() {
+        let memory = [0x42; 256];
+        let memory_b = [0x24; 256];
+        let memory_c = [0x11; 256];
+        let memory_ok = [0x55; 256];
+        let mut title = super::super::offlock_probe_tests::fixture(&memory, 4);
+        {
+            let t0 = title.textures.get_mut(&0).unwrap();
+            t0.blank = true;
+            t0.hot_until = 0;
+        }
+        {
+            let t1 = title.textures.get_mut(&1).unwrap();
+            t1.info.memory = memory_b.as_ptr();
+            t1.partial = true;
+            t1.hot_until = 0;
+        }
+        {
+            let t2 = title.textures.get_mut(&2).unwrap();
+            t2.info.memory = memory_c.as_ptr();
+            t2.uploads = 0;
+            t2.hot_until = 0;
+        }
+        {
+            // Already-uploaded, non-blank, non-partial: must stay clean under Blank.
+            let t3 = title.textures.get_mut(&3).unwrap();
+            t3.info.memory = memory_ok.as_ptr();
+            t3.blank = false;
+            t3.partial = false;
+            t3.uploads = 2;
+            t3.hot_until = 0;
+        }
+
+        let mut writes = Writes::default();
+        writes.push(None, memory.as_ptr() as usize, memory.as_ptr() as usize + 16);
+        writes.push(None, memory_b.as_ptr() as usize, memory_b.as_ptr() as usize + 16);
+        writes.push(None, memory_c.as_ptr() as usize, memory_c.as_ptr() as usize + 16);
+        writes.push(None, memory_ok.as_ptr() as usize, memory_ok.as_ptr() as usize + 16);
+        let mut dirty = FastSet::default();
+        title.hot_keys.clear();
+        title.write_audit.collect(
+            Mode::Blank,
+            writes,
+            &mut title.textures,
+            &mut dirty,
+            &mut title.hot_keys,
+            1,
+        );
+        assert!(dirty.contains(&0));
+        assert!(dirty.contains(&1));
+        assert!(dirty.contains(&2));
+        assert!(!dirty.contains(&3));
+        assert!(title.hot_keys.contains(&0));
+        assert!(title.hot_keys.contains(&1));
+        assert!(title.hot_keys.contains(&2));
+        assert!(!title.hot_keys.contains(&3));
+        assert!(title.textures[&0].hot_until > 1);
+        assert!(with_test_mode(Mode::Blank, || {
+            !TextureState::wants_cpu_path(&title.textures[&0])
+                && !TextureState::wants_baseline(&title.textures[&0])
+                && Snapshot::new(&title.textures[&0]).is_none()
+        }));
     }
 }
