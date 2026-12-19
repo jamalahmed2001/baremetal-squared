@@ -2,13 +2,312 @@
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
 use baremetal_core::fast_hash::{HashMap, HashSet};
-use std::{cell::{Cell, RefCell, RefMut}, collections::{hash_map::Entry, BTreeMap}, ops::Range};
+use std::{cell::{Cell, Ref, RefCell, RefMut}, collections::{hash_map::Entry, BTreeMap}, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
     pub memory: u64,
     pub resources: u64,
     pub spans: u64,
+}
+
+/// Cross-execute 64-slot (`2 KiB`) header digest for incremental `remirror` without `mprotect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlockDigest {
+    pub hash: u64,
+    pub deps: Dependencies,
+    pub dirty: bool,
+}
+
+impl Default for BlockDigest {
+    fn default() -> Self {
+        Self {
+            hash: 0,
+            deps: Dependencies { memory: 0, resources: 0, spans: 0 },
+            dirty: true,
+        }
+    }
+}
+
+struct BlockDigestTable {
+    blocks: Vec<BlockDigest>,
+    mem_dep_floor: u64,
+}
+
+#[inline(always)]
+fn is_direct_guest_slot(lo: u64, chk: u32, view_tag: u32) -> bool {
+    let tag = lo as u32;
+    if tag != view_tag {
+        return false;
+    }
+    if chk != 0 {
+        return true;
+    }
+    let idx = (lo >> 32) as u32;
+    idx == crate::descriptor::DIRECT_GUEST_INDEX
+        || idx == crate::descriptor::DIRECT_GUEST_UAV_INDEX
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn has_crc() -> bool {
+    #[cfg(target_feature = "crc")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "crc"))]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        static CRC: AtomicU8 = AtomicU8::new(0);
+        match CRC.load(Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let ok = std::arch::is_aarch64_feature_detected!("crc");
+                CRC.store(if ok { 1 } else { 2 }, Relaxed);
+                ok
+            }
+        }
+    }
+}
+
+const SEED_C0: u32 = 0x0000_0000;
+const SEED_C1: u32 = 0x9e37_79b9;
+const SEED_D0: u32 = 0x85eb_ca6b;
+const SEED_D1: u32 = 0xc2b2_ae35;
+const FX_SEED0: u64 = 0x243f_6a88_85a3_08d3;
+const FX_SEED1: u64 = 0x9e37_79b9_7f4a_7c15;
+const FX_MUL: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline(always)]
+fn fx_fold(h: u64, w: u64) -> u64 {
+    (h.rotate_left(5) ^ w).wrapping_mul(FX_MUL)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+#[inline]
+unsafe fn hash_block_64_crc(base: *const u8, view_tag: u32) -> Option<u64> {
+    use std::arch::aarch64::{__crc32cd, __crc32cw, __crc32d, __crc32w};
+    let (mut c0, mut c1) = (SEED_C0, SEED_C1);
+    let (mut d0, mut d1) = (SEED_D0, SEED_D1);
+    let aligned8 = (base as usize) & 7 == 0;
+    for pair in 0..32usize {
+        let p0 = unsafe { base.add(pair * 64) };
+        let p1 = unsafe { base.add(pair * 64 + 32) };
+        let (lo0, hi_chk0, lo1, hi_chk1) = if aligned8 {
+            // SAFETY: caller guarantees `base..base+2048` is readable and 8-byte aligned.
+            unsafe {
+                (
+                    u64::from_le(p0.cast::<u64>().read_volatile()),
+                    u64::from_le(p0.add(8).cast::<u64>().read_volatile()),
+                    u64::from_le(p1.cast::<u64>().read_volatile()),
+                    u64::from_le(p1.add(8).cast::<u64>().read_volatile()),
+                )
+            }
+        } else {
+            // SAFETY: caller guarantees `base..base+2048` is readable; `[u8; 8]` has align 1.
+            unsafe {
+                (
+                    u64::from_le_bytes(p0.cast::<[u8; 8]>().read_volatile()),
+                    u64::from_le_bytes(p0.add(8).cast::<[u8; 8]>().read_volatile()),
+                    u64::from_le_bytes(p1.cast::<[u8; 8]>().read_volatile()),
+                    u64::from_le_bytes(p1.add(8).cast::<[u8; 8]>().read_volatile()),
+                )
+            }
+        };
+        let hi0 = hi_chk0 as u32;
+        let chk0 = (hi_chk0 >> 32) as u32;
+        let hi1 = hi_chk1 as u32;
+        let chk1 = (hi_chk1 >> 32) as u32;
+        if is_direct_guest_slot(lo0, chk0, view_tag) || is_direct_guest_slot(lo1, chk1, view_tag) {
+            return None;
+        }
+        c0 = __crc32cd(c0, lo0);
+        c1 = __crc32d(c1, lo0);
+        c0 = __crc32cw(c0, hi0);
+        c1 = __crc32w(c1, hi0);
+
+        d0 = __crc32cd(d0, lo1);
+        d1 = __crc32d(d1, lo1);
+        d0 = __crc32cw(d0, hi1);
+        d1 = __crc32w(d1, hi1);
+    }
+    c0 = __crc32cw(c0, d0);
+    c1 = __crc32w(c1, d1);
+    Some((u64::from(c1) << 32) | u64::from(c0))
+}
+
+unsafe fn hash_block_64_fx(base: *const u8, view_tag: u32) -> Option<u64> {
+    let (mut h0, mut h1) = (FX_SEED0, FX_SEED1);
+    let aligned8 = (base as usize) & 7 == 0;
+    for pair in 0..32usize {
+        let p0 = unsafe { base.add(pair * 64) };
+        let p1 = unsafe { base.add(pair * 64 + 32) };
+        let (lo0, hi_chk0, lo1, hi_chk1) = if aligned8 {
+            unsafe {
+                (
+                    u64::from_le(p0.cast::<u64>().read_volatile()),
+                    u64::from_le(p0.add(8).cast::<u64>().read_volatile()),
+                    u64::from_le(p1.cast::<u64>().read_volatile()),
+                    u64::from_le(p1.add(8).cast::<u64>().read_volatile()),
+                )
+            }
+        } else {
+            unsafe {
+                (
+                    u64::from_le_bytes(p0.cast::<[u8; 8]>().read_volatile()),
+                    u64::from_le_bytes(p0.add(8).cast::<[u8; 8]>().read_volatile()),
+                    u64::from_le_bytes(p1.cast::<[u8; 8]>().read_volatile()),
+                    u64::from_le_bytes(p1.add(8).cast::<[u8; 8]>().read_volatile()),
+                )
+            }
+        };
+        let hi0 = hi_chk0 as u32;
+        let chk0 = (hi_chk0 >> 32) as u32;
+        let hi1 = hi_chk1 as u32;
+        let chk1 = (hi_chk1 >> 32) as u32;
+        if is_direct_guest_slot(lo0, chk0, view_tag) || is_direct_guest_slot(lo1, chk1, view_tag) {
+            return None;
+        }
+        h0 = fx_fold(fx_fold(h0, lo0), u64::from(hi0));
+        h1 = fx_fold(fx_fold(h1, lo1), u64::from(hi1));
+    }
+    Some(fx_fold(h0, h1))
+}
+
+/// Computes the 64-bit digest over bytes `0..12` of 64 consecutive 32-byte descriptor slots
+/// starting at `base`. Returns `None` if any slot is a direct-guest descriptor.
+///
+/// # Safety
+/// Caller guarantees `base..base + 64 * 32` is mapped readable.
+#[inline]
+pub(super) unsafe fn hash_block_64(base: *const u8, view_tag: u32) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    if has_crc() {
+        // SAFETY: caller guarantees readability; `has_crc()` confirmed ARMv8 CRC32.
+        return unsafe { hash_block_64_crc(base, view_tag) };
+    }
+    // SAFETY: caller guarantees readability.
+    unsafe { hash_block_64_fx(base, view_tag) }
+}
+
+/// Incremental 64-slot block digest accumulator matching [`hash_block_64`] bit-for-bit, so
+/// `classify_changes_tiled_guest_with` hashes the exact 64 `head` values it already volatile-read.
+#[derive(Clone, Copy)]
+pub(super) struct BlockDigestAcc {
+    c0: u32,
+    c1: u32,
+    d0: u32,
+    d1: u32,
+    h0: u64,
+    h1: u64,
+    use_crc: bool,
+    odd: bool,
+    ok: bool,
+}
+
+impl BlockDigestAcc {
+    #[inline]
+    pub(super) fn new() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let use_crc = has_crc();
+        #[cfg(not(target_arch = "aarch64"))]
+        let use_crc = false;
+        Self {
+            c0: SEED_C0,
+            c1: SEED_C1,
+            d0: SEED_D0,
+            d1: SEED_D1,
+            h0: FX_SEED0,
+            h1: FX_SEED1,
+            use_crc,
+            odd: false,
+            ok: true,
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "crc")]
+    #[inline]
+    unsafe fn fold_crc(a: &mut u32, b: &mut u32, lo: u64, hi: u32) {
+        use std::arch::aarch64::{__crc32cd, __crc32cw, __crc32d, __crc32w};
+        *a = __crc32cd(*a, lo);
+        *b = __crc32d(*b, lo);
+        *a = __crc32cw(*a, hi);
+        *b = __crc32w(*b, hi);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "crc")]
+    #[inline]
+    unsafe fn finish_crc(c0: u32, c1: u32, d0: u32, d1: u32) -> u64 {
+        use std::arch::aarch64::{__crc32cw, __crc32w};
+        let lo = __crc32cw(c0, d0);
+        let hi = __crc32w(c1, d1);
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    #[inline(always)]
+    pub(super) fn push_head(&mut self, head: &[u8; 16], view_tag: u32) {
+        if !self.ok {
+            return;
+        }
+        let lo = u64::from_le_bytes(head[0..8].try_into().expect("8 bytes"));
+        let hi = u32::from_le_bytes(head[8..12].try_into().expect("4 bytes"));
+        let chk = u32::from_le_bytes(head[12..16].try_into().expect("4 bytes"));
+        if is_direct_guest_slot(lo, chk, view_tag) {
+            self.ok = false;
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_crc {
+            if !self.odd {
+                // SAFETY: `self.use_crc` confirmed ARMv8 CRC32 support.
+                unsafe { Self::fold_crc(&mut self.c0, &mut self.c1, lo, hi) };
+            } else {
+                // SAFETY: `self.use_crc` confirmed ARMv8 CRC32 support.
+                unsafe { Self::fold_crc(&mut self.d0, &mut self.d1, lo, hi) };
+            }
+            self.odd = !self.odd;
+            return;
+        }
+        if !self.odd {
+            self.h0 = fx_fold(fx_fold(self.h0, lo), u64::from(hi));
+        } else {
+            self.h1 = fx_fold(fx_fold(self.h1, lo), u64::from(hi));
+        }
+        self.odd = !self.odd;
+    }
+
+    #[inline]
+    pub(super) fn finish(self) -> Option<u64> {
+        if !self.ok {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_crc {
+            // SAFETY: `self.use_crc` confirmed ARMv8 CRC32 support.
+            return Some(unsafe { Self::finish_crc(self.c0, self.c1, self.d0, self.d1) });
+        }
+        Some(fx_fold(self.h0, self.h1))
+    }
+}
+
+/// Computes the 64-slot block digest directly from 64 L1D-loaded 16-byte headers.
+#[inline]
+pub(super) fn hash_heads_64(heads: &[std::mem::MaybeUninit<[u8; 16]>], view_tag: u32) -> Option<u64> {
+    debug_assert_eq!(heads.len(), 64);
+    let mut acc = BlockDigestAcc::new();
+    for slot in heads {
+        // SAFETY: caller initialized all 64 slots in `heads`.
+        let head = unsafe { slot.assume_init_ref() };
+        acc.push_head(head, view_tag);
+        if !acc.ok {
+            return None;
+        }
+    }
+    acc.finish()
 }
 
 pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
@@ -47,6 +346,14 @@ pub(super) struct CleanTables {
     written_maps: RefCell<Vec<HashMap<(usize, usize), Written>>>,
     /// Cleared `Written` values recycled across submissions (Vec capacity retained).
     written_vals: RefCell<Vec<Written>>,
+    /// Cross-execute 64-slot header digests per readable resource heap `(addr, id)`.
+    /// Unlike `entries`/`seen`/`partial`, these persist across `begin()`/`Drop` scopes and are
+    /// invalidated per-block by `invalidate()` and `Entries::block_dirty`.
+    block_digests: RefCell<HashMap<Heap, BlockDigestTable>>,
+    /// Scanned-block digest candidates pooled across `batch_tables_guest` calls.
+    pending_digests: RefCell<Vec<(usize, u64)>>,
+    #[cfg(test)]
+    block_digest_hits: Cell<u64>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -290,6 +597,7 @@ impl CleanTables {
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
+        self.mark_block_dirty(heap, first, end);
         if !self.active.get() {
             return;
         }
@@ -302,6 +610,114 @@ impl CleanTables {
             }
         }
         self.partial.borrow_mut().retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
+    }
+
+    pub(super) fn mark_block_dirty(&self, heap: u64, first: usize, end: usize) {
+        let mut digests = self.block_digests.borrow_mut();
+        if digests.is_empty() {
+            return;
+        }
+        for (&(addr, _), table) in digests.iter_mut() {
+            if addr != heap {
+                continue;
+            }
+            if first == 0 && end == usize::MAX {
+                for b in &mut table.blocks {
+                    b.dirty = true;
+                }
+            } else if first < end && !table.blocks.is_empty() {
+                let b0 = first >> 6;
+                let b1 = ((end - 1) >> 6).min(table.blocks.len() - 1);
+                if b0 <= b1 {
+                    for b in &mut table.blocks[b0..=b1] {
+                        b.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn block_digests_borrow(
+        &self,
+        heap: Heap,
+        block_count: usize,
+        mem_dep_floor: u64,
+    ) -> Ref<'_, [BlockDigest]> {
+        {
+            let mut digests = self.block_digests.borrow_mut();
+            let table = digests.entry(heap).or_insert_with(|| BlockDigestTable {
+                blocks: vec![BlockDigest::default(); block_count],
+                mem_dep_floor,
+            });
+            if table.blocks.len() != block_count {
+                table.blocks.resize(block_count, BlockDigest::default());
+            }
+            if table.mem_dep_floor != mem_dep_floor {
+                for b in &mut table.blocks {
+                    b.dirty = true;
+                }
+                table.mem_dep_floor = mem_dep_floor;
+            }
+        }
+        Ref::map(self.block_digests.borrow(), |m| m[&heap].blocks.as_slice())
+    }
+
+    pub(super) fn commit_block_digests(
+        &self,
+        heap: Heap,
+        block_count: usize,
+        deps: Dependencies,
+        mem_dep_floor: u64,
+        candidates: &[(usize, u64)],
+        mut allow: impl FnMut(usize) -> bool,
+    ) {
+        let mut digests = self.block_digests.borrow_mut();
+        let table = digests.entry(heap).or_insert_with(|| BlockDigestTable {
+            blocks: vec![BlockDigest::default(); block_count],
+            mem_dep_floor,
+        });
+        if table.blocks.len() != block_count {
+            table.blocks.resize(block_count, BlockDigest::default());
+        }
+        if table.mem_dep_floor != mem_dep_floor {
+            for b in &mut table.blocks {
+                b.dirty = true;
+            }
+            table.mem_dep_floor = mem_dep_floor;
+        }
+        for &(b, hash) in candidates {
+            if b >= table.blocks.len() {
+                continue;
+            }
+            if allow(b) {
+                table.blocks[b] = BlockDigest { hash, deps, dirty: false };
+            } else {
+                table.blocks[b].dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn take_pending_digests(&self) -> Vec<(usize, u64)> {
+        let mut v = self.pending_digests.take();
+        v.clear();
+        v
+    }
+
+    pub(super) fn put_pending_digests(&self, mut v: Vec<(usize, u64)>) {
+        v.clear();
+        self.pending_digests.replace(v);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn note_block_digest_hits(&self, n: u64) {
+        self.block_digest_hits.set(self.block_digest_hits.get() + n);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn block_digest_hits(&self) -> u64 {
+        self.block_digest_hits.get()
     }
 
     #[inline]
@@ -496,5 +912,67 @@ mod tests {
         assert!(w.records.is_empty());
         assert!(w.records.capacity() >= rec_cap);
         assert!(w.keys.capacity() >= key_cap);
+    }
+
+    #[test]
+    fn block_digest_64_matches_accumulator_and_detects_any_header_byte() {
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
+        let mut mem = vec![0u8; 64 * 32];
+        for slot in 0..64usize {
+            for b in 0..12usize {
+                mem[slot * 32 + b] = ((slot * 17 + b * 31 + 5) & 0xFF) as u8;
+            }
+            // Non-VIEW_TAG payload bytes 12..32
+            for b in 12..32usize {
+                mem[slot * 32 + b] = 0xAA;
+            }
+        }
+        let base_hash = unsafe { hash_block_64(mem.as_ptr(), view_tag) }.expect("non-guest block");
+        let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; 64];
+        for slot in 0..64usize {
+            let h: [u8; 16] = mem[slot * 32..slot * 32 + 16].try_into().unwrap();
+            heads[slot].write(h);
+        }
+        assert_eq!(
+            hash_heads_64(&heads, view_tag),
+            Some(base_hash),
+            "hash_heads_64 / BlockDigestAcc must match hash_block_64 bit-for-bit"
+        );
+
+        // Mutating bytes 12..32 on non-VIEW_TAG slots must NOT change the digest.
+        for slot in [0, 31, 63] {
+            for b in 12..32 {
+                mem[slot * 32 + b] ^= 0x55;
+            }
+        }
+        assert_eq!(
+            unsafe { hash_block_64(mem.as_ptr(), view_tag) },
+            Some(base_hash),
+            "bytes 12..32 on non-VIEW_TAG slots must not perturb block digest"
+        );
+
+        // Mutating ANY single byte in 0..12 of ANY of the 64 slots MUST change the digest.
+        for slot in 0..64usize {
+            for b in 0..12usize {
+                let idx = slot * 32 + b;
+                mem[idx] ^= 0x01;
+                let h = unsafe { hash_block_64(mem.as_ptr(), view_tag) };
+                assert_ne!(
+                    h,
+                    Some(base_hash),
+                    "mutating slot {slot} byte {b} must bust the 64-slot block digest"
+                );
+                mem[idx] ^= 0x01;
+            }
+        }
+
+        // Direct-guest descriptor (VIEW_TAG + nonzero check dword) returns None.
+        mem[3 * 32..3 * 32 + 4].copy_from_slice(&view_tag.to_le_bytes());
+        mem[3 * 32 + 12..3 * 32 + 16].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            unsafe { hash_block_64(mem.as_ptr(), view_tag) },
+            None,
+            "direct-guest slot must disable block digest"
+        );
     }
 }

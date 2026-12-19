@@ -1322,9 +1322,16 @@ fn partition_remirror_spans_into<const PARTS: usize>(
                 off = 0;
                 continue;
             }
-            let take = (len - off).min(target - virt);
+            let mut take = (len - off).min(target - virt);
             let a = sp.start + off;
-            let b = a + take;
+            let mut b = a + take;
+            // Align mid-span splits up to a 64-slot boundary when possible so aligned block digests
+            // stay intact inside one worker part and `virt` reaches `target` in one step.
+            if b < sp.end && (b & 63) != 0 && (sp.end - a) >= 64 {
+                let aligned = ((b + 63) & !63).min(sp.end);
+                b = aligned;
+                take = b - a;
+            }
             match out[p].last_mut() {
                 Some(last) if last.end == a => last.end = b,
                 _ => out[p].push(a..b),
@@ -5164,27 +5171,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let one = [at..end];
         match (end - at <= 64, fast) {
             (true, mirror_cache::PrepMode::Off) => {
-                self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, &one, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, &one, dependencies, quick, cached_hits, saved, None);
             }
             (true, mirror_cache::PrepMode::On) => {
-                self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, &one, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, &one, dependencies, quick, cached_hits, saved, None);
             }
             (true, mirror_cache::PrepMode::Verify) => {
-                self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, &one, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, &one, dependencies, quick, cached_hits, saved, None);
             }
             (false, mirror_cache::PrepMode::Off) => {
-                self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, &one, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, &one, dependencies, quick, cached_hits, saved, None);
             }
             (false, mirror_cache::PrepMode::On) => {
-                self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, &one, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, &one, dependencies, quick, cached_hits, saved, None);
             }
             (false, mirror_cache::PrepMode::Verify) => {
-                self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, &one, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, &one, dependencies, quick, cached_hits, saved, None);
             }
         }
     }
 
     /// One classify over many sorted non-overlapping spans; parallel when total ≥ min (any span count).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn classify_spans_guest(
         &self,
@@ -5193,8 +5201,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
+        saved: Option<&mut quick_run::Views>,
+        fast: mirror_cache::PrepMode,
+    ) {
+        self.classify_spans_guest_digests(heap, spans, dependencies, quick, cached_hits, saved, fast, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_spans_guest_digests(
+        &self,
+        heap: &NativeHeap<B>,
+        spans: &[std::ops::Range<usize>],
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
         mut saved: Option<&mut quick_run::Views>,
         fast: mirror_cache::PrepMode,
+        mut scanned_blocks: Option<&mut Vec<(usize, u64)>>,
     ) {
         // After `union`: one span — clamp on the stack (no `Vec`).
         if spans.len() == 1 {
@@ -5211,33 +5234,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     match fast {
                         mirror_cache::PrepMode::Off => {
                             self.classify_changes_tiled_guest_with::<512, 8, 0>(
-                                heap, &one, dependencies, quick, cached_hits, saved,
+                                heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks,
                             );
                         }
                         mirror_cache::PrepMode::On => {
                             self.classify_changes_tiled_guest_with::<512, 8, 1>(
-                                heap, &one, dependencies, quick, cached_hits, saved,
+                                heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks,
                             );
                         }
                         mirror_cache::PrepMode::Verify => {
                             self.classify_changes_tiled_guest_with::<512, 8, 2>(
-                                heap, &one, dependencies, quick, cached_hits, saved,
+                                heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks,
                             );
                         }
                     }
                     return;
                 }
             }
-            self.classify_changes_tiled_guest(
-                heap,
-                one[0].start,
-                one[0].end,
-                dependencies,
-                quick,
-                cached_hits,
-                saved,
-                fast,
-            );
+            match (total_slots <= 64, fast) {
+                (true, mirror_cache::PrepMode::Off) => {
+                    self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks);
+                }
+                (true, mirror_cache::PrepMode::On) => {
+                    self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks);
+                }
+                (true, mirror_cache::PrepMode::Verify) => {
+                    self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks);
+                }
+                (false, mirror_cache::PrepMode::Off) => {
+                    self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks);
+                }
+                (false, mirror_cache::PrepMode::On) => {
+                    self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks);
+                }
+                (false, mirror_cache::PrepMode::Verify) => {
+                    self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, &one, dependencies, quick, cached_hits, saved, scanned_blocks);
+                }
+            }
             return;
         }
 
@@ -5273,17 +5306,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match fast {
                     mirror_cache::PrepMode::Off => {
                         self.classify_changes_tiled_guest_with::<512, 8, 0>(
-                            heap, clamped, dependencies, quick, cached_hits, saved,
+                            heap, clamped, dependencies, quick, cached_hits, saved, scanned_blocks,
                         );
                     }
                     mirror_cache::PrepMode::On => {
                         self.classify_changes_tiled_guest_with::<512, 8, 1>(
-                            heap, clamped, dependencies, quick, cached_hits, saved,
+                            heap, clamped, dependencies, quick, cached_hits, saved, scanned_blocks,
                         );
                     }
                     mirror_cache::PrepMode::Verify => {
                         self.classify_changes_tiled_guest_with::<512, 8, 2>(
-                            heap, clamped, dependencies, quick, cached_hits, saved,
+                            heap, clamped, dependencies, quick, cached_hits, saved, scanned_blocks,
                         );
                     }
                 }
@@ -5291,16 +5324,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         for span in clamped {
-            self.classify_changes_tiled_guest(
-                heap,
-                span.start,
-                span.end,
-                dependencies,
-                quick,
-                cached_hits,
-                saved.as_deref_mut(),
-                fast,
-            );
+            let one = [span.start..span.end];
+            match (span.end - span.start <= 64, fast) {
+                (true, mirror_cache::PrepMode::Off) => {
+                    self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, &one, dependencies, quick, cached_hits, saved.as_deref_mut(), scanned_blocks.as_deref_mut());
+                }
+                (true, mirror_cache::PrepMode::On) => {
+                    self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, &one, dependencies, quick, cached_hits, saved.as_deref_mut(), scanned_blocks.as_deref_mut());
+                }
+                (true, mirror_cache::PrepMode::Verify) => {
+                    self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, &one, dependencies, quick, cached_hits, saved.as_deref_mut(), scanned_blocks.as_deref_mut());
+                }
+                (false, mirror_cache::PrepMode::Off) => {
+                    self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, &one, dependencies, quick, cached_hits, saved.as_deref_mut(), scanned_blocks.as_deref_mut());
+                }
+                (false, mirror_cache::PrepMode::On) => {
+                    self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, &one, dependencies, quick, cached_hits, saved.as_deref_mut(), scanned_blocks.as_deref_mut());
+                }
+                (false, mirror_cache::PrepMode::Verify) => {
+                    self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, &one, dependencies, quick, cached_hits, saved.as_deref_mut(), scanned_blocks.as_deref_mut());
+                }
+            }
         }
     }
 
@@ -5313,6 +5357,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
         mut saved: Option<&mut quick_run::Views>,
+        mut scanned_blocks: Option<&mut Vec<(usize, u64)>>,
     ) {
         if slot_spans.is_empty() {
             return;
@@ -5342,6 +5387,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let has_pending = !pending.is_empty();
         let slot_views = heap.slot_has_views.borrow();
+        let use_block_digests = FAST != 2 && heap.kind == HeapKind::Resource && heap.count >= 64;
+        let heap_id = (heap as *const NativeHeap<B>).cast::<()>();
+        let block_digests = use_block_digests.then(|| {
+            self.clean_tables.block_digests_borrow(
+                (heap.start, heap_id),
+                heap.count >> 6,
+                self.mem_dep_floor.get(),
+            )
+        });
         type PreCached<E> = Option<*const Rc<mirror_cache::CachedMirror<E>>>;
         type ParallelHit<E> = (usize, [u8; 16], bool, bool, PreCached<E>);
         #[cfg(target_os = "macos")]
@@ -5365,6 +5419,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     slot_views: *const [u64],
                     cleared_zero: *const [u64],
                     guest: *const guest_descriptors::GuestHeap,
+                    block_digests: *const [table_clean::BlockDigest],
                     mirror_cache: *const (),
                     spans: *const (),
                     resource_versions: *const CacheMap<usize, u64>,
@@ -5375,6 +5430,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     cz_skip: bool,
                     cache_mirrors: bool,
                     keep_placed_srv: bool,
+                    want_digests: bool,
                     heap_kind: HeapKind,
                     deps: table_clean::Dependencies,
                     mem_dep_floor: u64,
@@ -5390,6 +5446,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     slot_views: &slot_views[..],
                     cleared_zero: &cleared_zero[..],
                     guest: &*guest_state,
+                    block_digests: block_digests
+                        .as_deref()
+                        .unwrap_or(&[]) as *const [table_clean::BlockDigest],
                     mirror_cache: mirror_cache
                         .as_deref()
                         .map(|m| m as *const _ as *const ())
@@ -5412,6 +5471,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     cz_skip,
                     cache_mirrors: self.cache_mirrors,
                     keep_placed_srv: self.keep_placed_srv,
+                    want_digests: use_block_digests && scanned_blocks.is_some(),
                     heap_kind: heap.kind,
                     deps: dependencies,
                     mem_dep_floor: self.mem_dep_floor.get(),
@@ -5433,12 +5493,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let out: [std::cell::UnsafeCell<Vec<ParallelHit<B::Descriptor>>>; PARTS] =
                     reused.map(std::cell::UnsafeCell::new);
-                struct OutPtr<E>(*const [std::cell::UnsafeCell<Vec<ParallelHit<E>>>; PARTS]);
+                let scanned_out: [std::cell::UnsafeCell<Vec<(usize, u64)>>; PARTS] =
+                    std::array::from_fn(|_| std::cell::UnsafeCell::new(Vec::new()));
+                struct OutPtr<E>(
+                    *const [std::cell::UnsafeCell<Vec<ParallelHit<E>>>; PARTS],
+                    *const [std::cell::UnsafeCell<Vec<(usize, u64)>>; PARTS],
+                );
                 // SAFETY: each part index is claimed once; pointee lives until join.
                 unsafe impl<E> Sync for OutPtr<E> {}
-                let out_ptr = OutPtr(&out);
+                let out_ptr = OutPtr(&out, &scanned_out);
                 let any_guest_flag = std::sync::atomic::AtomicBool::new(false);
                 let revalidated_total = std::sync::atomic::AtomicU64::new(0);
+                #[cfg(test)]
+                let block_hits_total = std::sync::atomic::AtomicU64::new(0);
                 let next_part = std::sync::atomic::AtomicUsize::new(0);
                 let hits = {
                 let ctx_ref = &ctx;
@@ -5457,20 +5524,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         // SAFETY: each `p` is claimed at most once; `ctx` targets stay immutable until join.
-                        let (mirrored_ref, pending_ref, sv_ref, cz_ref, guest_ref, dst) = unsafe {
+                        let (mirrored_ref, pending_ref, sv_ref, cz_ref, guest_ref, bd_ref, dst, scanned_dst) = unsafe {
                             (
                                 &*ctx.mirrored,
                                 &*ctx.pending,
                                 &*ctx.slot_views,
                                 &*ctx.cleared_zero,
                                 &*ctx.guest,
+                                &*ctx.block_digests,
                                 &mut *(*out_ptr.0)[p].get(),
+                                &mut *(*out_ptr.1)[p].get(),
                             )
                         };
                     let mut cur = mirrored_ref.cursor();
                     let mut local_any_guest = false;
                     let mut local_revalidated = 0u64;
+                    #[cfg(test)]
+                    let mut local_block_hits = 0u64;
                     let mut guest_fenced = false;
+                    let has_bd = !bd_ref.is_empty();
                     for range in &part_ranges[p] {
                         let s = range.start;
                         let e = range.end;
@@ -5478,10 +5550,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         let chunk_has_guest = guest_ref.has_any_in_range(s, e);
-                        for index in s..e {
+                        let mut cursor = s;
+                        while cursor < e {
+                            let aligned_block = has_bd && (cursor & 63) == 0 && cursor + 64 <= e;
+                            let seg_end = if aligned_block {
+                                let b = cursor >> 6;
+                                let bd = &bd_ref[b];
+                                if !bd.dirty
+                                    && bd.deps == ctx.deps
+                                    && !mirrored_ref.block_is_dirty(b)
+                                    && !pending_ref.block_any(b)
+                                    && !(chunk_has_guest && guest_ref.has_any_in_range(cursor, cursor + 64))
+                                {
+                                    let base = (ctx.heap_start + cursor as u64 * 32) as *const u8;
+                                    // SAFETY: caller verified `records_readable(heap)` and `cursor + 64 <= heap.count`.
+                                    if let Some(digest) = unsafe { table_clean::hash_block_64(base, ctx.view_tag) }
+                                        && digest == bd.hash
+                                    {
+                                        #[cfg(test)]
+                                        {
+                                            local_block_hits += 1;
+                                        }
+                                        cursor += 64;
+                                        continue;
+                                    }
+                                }
+                                cursor + 64
+                            } else if has_bd && (cursor & 63) != 0 {
+                                ((cursor + 63) & !63).min(e)
+                            } else {
+                                e
+                            };
+                            let mut acc = (aligned_block && ctx.want_digests)
+                                .then(table_clean::BlockDigestAcc::new);
+                            for index in cursor..seg_end {
                         let ptr = (ctx.heap_start + index as u64 * 32) as *const u8;
                         // SAFETY: caller verified `records_readable(heap)` and `e <= heap.count`.
                         let head = unsafe { read_volatile_16(ptr) };
+                        if let Some(acc) = acc.as_mut() {
+                            acc.push_head(&head, ctx.view_tag);
+                        }
                         let is_guest = head_is_direct_guest(&head, ctx.view_tag);
                         if is_guest {
                             // Acquire once/part before guest tails; skip unchanged direct_pool on workers.
@@ -5644,10 +5752,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             };
                             dst.push((index, head, false, false, pre_cached));
                         }
+                            }
+                            if let Some(acc) = acc
+                                && let Some(new_hash) = acc.finish()
+                            {
+                                scanned_dst.push((cursor >> 6, new_hash));
+                            }
+                            cursor = seg_end;
                         }
                     }
                     if local_revalidated != 0 {
                         revalidated_total.fetch_add(local_revalidated, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    #[cfg(test)]
+                    if local_block_hits != 0 {
+                        block_hits_total.fetch_add(local_block_hits, std::sync::atomic::Ordering::Relaxed);
                     }
                     if local_any_guest {
                         any_guest_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5662,6 +5781,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let rev = revalidated_total.load(std::sync::atomic::Ordering::Relaxed);
                         if rev > 0 {
                             frame_time::count(Metric::StampRevalidated, rev);
+                        }
+                    }
+                    #[cfg(test)]
+                    {
+                        let hits = block_hits_total.load(std::sync::atomic::Ordering::Relaxed);
+                        if hits > 0 {
+                            self.clean_tables.note_block_digest_hits(hits);
+                        }
+                    }
+                    if let Some(out_blocks) = scanned_blocks.as_deref_mut() {
+                        for cell in scanned_out {
+                            out_blocks.extend(cell.into_inner());
                         }
                     }
                     Some(out.map(std::cell::UnsafeCell::into_inner))
@@ -5968,6 +6099,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         } else {
             let span_guest_flags = span_guest_flags.as_deref().unwrap_or(&[]);
+            let bd_slice = block_digests.as_deref();
             let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
             let mut guest_bits = [0u64; BIT_WORDS];
             for (si, span) in slot_spans.iter().enumerate() {
@@ -5978,7 +6110,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let span_has_guest = span_guest_flags.get(si).copied().unwrap_or(false);
                 let mut cursor = at;
                 while cursor < end {
-                    let tile_len = (end - cursor).min(TILE_SLOTS);
+                    let aligned_block = bd_slice.is_some() && (cursor & 63) == 0 && cursor + 64 <= end;
+                    let tile_len = if aligned_block {
+                        let b = cursor >> 6;
+                        if let Some(bd) = bd_slice.and_then(|s| s.get(b))
+                            && !bd.dirty
+                            && bd.deps == dependencies
+                            && !mirrored.block_is_dirty(b)
+                            && !pending.block_any(b)
+                            && !span_has_guest
+                        {
+                            let base = (heap.start + cursor as u64 * 32) as *const u8;
+                            // SAFETY: caller verified `records_readable(heap)` and `cursor + 64 <= heap.count`.
+                            if let Some(digest) = unsafe { table_clean::hash_block_64(base, view_tag) }
+                                && digest == bd.hash
+                            {
+                                #[cfg(test)]
+                                self.clean_tables.note_block_digest_hits(1);
+                                cursor += 64;
+                                continue;
+                            }
+                        }
+                        64
+                    } else if bd_slice.is_some() && (cursor & 63) != 0 {
+                        (((cursor + 63) & !63).min(end) - cursor).min(TILE_SLOTS)
+                    } else {
+                        (end - cursor).min(TILE_SLOTS)
+                    };
                     let tile_base = heap.start + cursor as u64 * 32;
                     let bit_words = (tile_len + 63) >> 6;
                     guest_bits[..bit_words].fill(0);
@@ -5996,7 +6154,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             any_guest = true;
                         }
                     }
-                    // ONE Acquire barrier for the entire 512-slot tile when any slot is a direct-guest slot!
+                    // ONE Acquire barrier for the entire tile when any slot is a direct-guest slot!
                     if any_guest {
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     }
@@ -6011,12 +6169,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
                         process_slot(index, head, is_guest, tile_has_guest, None, quick, cached_hits);
                     }
+                    if aligned_block
+                        && !any_guest
+                        && let Some(out_blocks) = scanned_blocks.as_deref_mut()
+                        && let Some(new_hash) = table_clean::hash_heads_64(&heads[..64], view_tag)
+                    {
+                        out_blocks.push((cursor >> 6, new_hash));
+                    }
                     cursor += tile_len;
                 }
             }
         }
         drop(process_slot);
-        drop((slot_views, mirrored, pending, views, guest_state, resource_versions));
+        drop((block_digests, slot_views, mirrored, pending, views, guest_state, resource_versions));
         if let Some(batch) = direct_batch { batch.finish(self, heap); }
         if let Some(mut to_clear) = to_clear {
             for &index in &to_clear { self.clear_guest_entry(heap, index); }

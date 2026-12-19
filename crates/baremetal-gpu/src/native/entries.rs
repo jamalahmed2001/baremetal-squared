@@ -24,6 +24,9 @@ pub struct Entries<T> {
     /// 1-bit-per-slot occupancy bitset for dense indices (`0..slots`), letting `get`/`remove`
     /// reject empty slots in a single L1D bit test without dereferencing paged slot storage.
     slot_bits: Vec<u64>,
+    /// Optional 1-bit-per-64-slot-block dirty bitset (lazily allocated via [`Self::enable_block_dirty`])
+    /// so cross-execute `BlockDigest` validation detects any host-side slot mutation in O(1).
+    block_dirty: Vec<u64>,
 }
 
 impl<T> Entries<T> {
@@ -51,7 +54,63 @@ impl<T> Entries<T> {
             page_live,
             page_bits,
             slot_bits: if dense { vec![0; count.div_ceil(64)] } else { Vec::new() },
+            block_dirty: Vec::new(),
         }
+    }
+
+    /// Enables per-64-slot-block dirty tracking (idempotent; starts all blocks dirty).
+    #[inline]
+    pub fn enable_block_dirty(&mut self) {
+        if self.block_dirty.is_empty() && self.slots >= 64 {
+            let blocks = self.slots >> 6;
+            self.block_dirty = vec![!0u64; blocks.div_ceil(64)];
+        }
+    }
+
+    #[inline(always)]
+    fn mark_block_dirty(&mut self, index: usize) {
+        if !self.block_dirty.is_empty() {
+            let b = index >> 6;
+            if let Some(word) = self.block_dirty.get_mut(b >> 6) {
+                *word |= 1u64 << (b & 63);
+            }
+        }
+    }
+
+    /// Whether any slot in the aligned 64-slot block `block` was mutated since the last
+    /// [`Self::clear_block_dirty`] call. Returns `true` (fail-closed) if tracking is disabled.
+    #[inline(always)]
+    pub fn block_is_dirty(&self, block: usize) -> bool {
+        if self.block_dirty.is_empty() {
+            return true;
+        }
+        self.block_dirty
+            .get(block >> 6)
+            .is_none_or(|&w| (w & (1u64 << (block & 63))) != 0)
+    }
+
+    #[inline(always)]
+    pub fn clear_block_dirty(&mut self, block: usize) {
+        if let Some(word) = self.block_dirty.get_mut(block >> 6) {
+            *word &= !(1u64 << (block & 63));
+        }
+    }
+
+    /// Whether any entry is occupied inside the aligned 64-slot block `[block*64, block*64+64)`.
+    #[inline(always)]
+    pub fn block_any(&self, block: usize) -> bool {
+        if self.occupied == 0 {
+            return false;
+        }
+        let s = block << 6;
+        let e = s + 64;
+        if !self.slot_bits.is_empty() {
+            if self.slot_bits.get(block).is_some_and(|&w| w != 0) {
+                return true;
+            }
+            return !self.sparse.is_empty() && self.sparse.range(s..e).next().is_some();
+        }
+        self.sparse.range(s..e).next().is_some()
     }
 
     /// Monotonic counter bumped on every mutation (`insert`, `remove` of a present entry, `clear`).
@@ -113,6 +172,7 @@ impl<T> Entries<T> {
         };
         self.occupied += usize::from(old.is_none());
         self.version = self.version.wrapping_add(1);
+        self.mark_block_dirty(index);
         old
     }
 
@@ -149,12 +209,14 @@ impl<T> Entries<T> {
                     r
                 };
                 self.version = self.version.wrapping_add(1);
+                self.mark_block_dirty(index);
                 r
             }
             None => {
                 let r = f(self.sparse.get(&index));
                 self.occupied += usize::from(self.sparse.insert(index, value).is_none());
                 self.version = self.version.wrapping_add(1);
+                self.mark_block_dirty(index);
                 r
             }
         }
@@ -201,6 +263,7 @@ impl<T> Entries<T> {
         if old.is_some() {
             self.occupied -= 1;
             self.version = self.version.wrapping_add(1);
+            self.mark_block_dirty(*index);
         }
         old
     }
@@ -215,6 +278,7 @@ impl<T> Entries<T> {
         self.page_live.fill(0);
         self.page_bits.fill(0);
         self.slot_bits.fill(0);
+        self.block_dirty.fill(!0u64);
     }
 
     /// Reads of neighbouring entries (a table's span) that find a dense page once.

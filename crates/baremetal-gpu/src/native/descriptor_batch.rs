@@ -906,13 +906,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 quick_run::TypedPromote::None
             };
+            let mut pending_digests = self.clean_tables.take_pending_digests();
+            let collect_digests = record_clean
+                && fast != mirror_cache::PrepMode::Verify
+                && heap.kind == HeapKind::Resource
+                && heap.count >= 64;
             if !scratch.merged.is_empty() {
+                if collect_digests {
+                    heap.mirrored.borrow_mut().enable_block_dirty();
+                }
                 quick.clear();
                 cached_hits.clear();
                 views.clear();
                 let saved = (heap.addresses.borrow().is_some() || heap.strides.borrow().is_some())
                     .then_some(&mut views);
-                self.classify_spans_guest(
+                self.classify_spans_guest_digests(
                     heap,
                     &scratch.merged,
                     dependencies,
@@ -920,6 +928,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     &mut cached_hits,
                     saved,
                     fast,
+                    collect_digests.then_some(&mut pending_digests),
                 );
                 if !quick.is_empty() {
                     let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
@@ -998,6 +1007,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .is_err()
                         {
                             batch_all_covered = false;
+                            self.clean_tables.put_pending_digests(pending_digests);
                             cached_hits.clear();
                             self.quick_cached.replace(cached_hits);
                             quick.clear();
@@ -1038,6 +1048,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let Some(mark_deps) = clean_mark_deps(dependencies, self.batch_dependencies()) else {
                 batch_all_covered = false;
+                self.clean_tables.put_pending_digests(pending_digests);
                 return_heap_pools(
                     &mut hb.spans,
                     &mut hb.promote_slots,
@@ -1048,6 +1059,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             scratch.blocked.sort_unstable_by_key(|r| r.start);
             scratch.blocked.dedup();
+            if !pending_digests.is_empty() {
+                let pending_ref = heap.pending_mirror.borrow();
+                let guest_ref = heap.guest.borrow();
+                let mut mirrored_mut = heap.mirrored.borrow_mut();
+                let blocked = &scratch.blocked;
+                let ordered = &scratch.ordered;
+                self.clean_tables.commit_block_digests(
+                    (heap.start, identity),
+                    heap.count >> 6,
+                    mark_deps,
+                    self.mem_dep_floor.get(),
+                    &pending_digests,
+                    |b| {
+                        let s = b << 6;
+                        let e = s + 64;
+                        if pending_ref.block_any(b) || guest_ref.has_any_in_range(s, e) {
+                            return false;
+                        }
+                        let bi = blocked.partition_point(|r| r.end <= s);
+                        if blocked.get(bi).is_some_and(|r| r.start < e) {
+                            return false;
+                        }
+                        let oi = ordered.partition_point(|&idx| idx < s);
+                        if ordered.get(oi).is_some_and(|&idx| idx < e) {
+                            return false;
+                        }
+                        mirrored_mut.clear_block_dirty(b);
+                        true
+                    },
+                );
+            }
+            self.clean_tables.put_pending_digests(pending_digests);
             if !scratch.blocked.is_empty() || !scratch.ordered.is_empty() {
                 batch_all_covered = false;
             }
@@ -3069,6 +3112,293 @@ mod tests {
             &[5],
             "only the single blocked slot should remain for ordered remirror_tables"
         );
+        let _ = slots;
+    }
+
+    #[test]
+    fn block_digest_skips_unchanged_64_slot_blocks_and_busts_on_mutation_deps_or_dirty() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.descriptor_batch = Mode::On;
+        host.guest_mode = PrepMode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        // 128 slots = two aligned 64-slot blocks: block 0 (0..64) and block 1 (64..128).
+        const N: usize = 128;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        for i in 0..N as u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let mut list = NativeList::default();
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let run_execute = |host: &NativeHost<Recording>| {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+        };
+
+        // Execute 1: cold mirror of all 128 slots commits digests for blocks 0 and 1.
+        run_execute(&host);
+        assert_eq!(host.clean_tables.block_digest_hits(), 0);
+        let expected_after_exec1 = heap.heap.borrow().clone();
+        assert_eq!(expected_after_exec1.len(), N);
+
+        // (a) Execute 2 (new clean_tables scope): both unchanged 64-slot blocks skip via digest,
+        // zero rewrites, exact same state as a full scan.
+        let version_before = heap.mirrored.borrow().version();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits(),
+            2,
+            "unchanged 128-slot span across executes must skip both 64-slot blocks"
+        );
+        assert_eq!(
+            heap.mirrored.borrow().version(),
+            version_before,
+            "digest-skipped blocks must perform zero mirror rewrites"
+        );
+        assert_eq!(*heap.heap.borrow(), expected_after_exec1);
+
+        // (b) Mutating a descriptor in block 1 (slot 90) busts block 1 while block 0 still skips.
+        record(heap.start + 90 * 32, View::Constant(0x7000_0000 + 256 * 200, 512));
+        let hits_before = host.clean_tables.block_digest_hits();
+        let version_before = heap.mirrored.borrow().version();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            1,
+            "only unchanged block 0 must skip when block 1 mutated"
+        );
+        assert_eq!(
+            heap.mirrored.borrow().version() - version_before,
+            1,
+            "only mutated slot 90 must be rewritten"
+        );
+        assert_eq!(heap.heap.borrow()[&90].1, 512);
+
+        // Mutating ANY single byte in 0..12 of a slot in block 0 (plain guest store, no host call)
+        // must bust block 0's digest (tested across all 12 header bytes of slot 13).
+        for byte_off in 0..12usize {
+            let p = (heap.start + 13 * 32 + byte_off as u64) as *mut u8;
+            // SAFETY: `slots` backs `heap.start..heap.start + N * 32`.
+            let orig = unsafe { p.read() };
+            unsafe { p.write(orig ^ 0x01) };
+            let hits_before = host.clean_tables.block_digest_hits();
+            run_execute(&host);
+            assert_eq!(
+                host.clean_tables.block_digest_hits() - hits_before,
+                1,
+                "mutating slot 13 header byte {byte_off} must bust block 0 while block 1 still skips"
+            );
+            unsafe { p.write(orig) };
+            // Restore original view and re-prime both blocks.
+            run_execute(&host);
+        }
+
+        // Re-prime both blocks cleanly.
+        run_execute(&host);
+        let hits_before = host.clean_tables.block_digest_hits();
+        run_execute(&host);
+        assert_eq!(host.clean_tables.block_digest_hits() - hits_before, 2);
+
+        // (c1) Changing deps (`resources_epoch` and `memory.generation()`) busts both blocks.
+        host.resources_epoch
+            .set(host.resources_epoch.get().wrapping_add(1));
+        let hits_before = host.clean_tables.block_digest_hits();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            0,
+            "resources_epoch bump must bust all cached block digests"
+        );
+        // Next execute under the new resources_epoch hits both blocks again.
+        let hits_before = host.clean_tables.block_digest_hits();
+        run_execute(&host);
+        assert_eq!(host.clean_tables.block_digest_hits() - hits_before, 2);
+
+        host.memory.mapped(
+            0x7100_0000,
+            4096,
+            &PoolInfo {
+                id: 2,
+                base: 0x3100_0000,
+                len: 4096,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+        let hits_before = host.clean_tables.block_digest_hits();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            0,
+            "memory generation bump must bust all cached block digests"
+        );
+        // Re-prime under new memory generation.
+        let hits_before = host.clean_tables.block_digest_hits();
+        run_execute(&host);
+        assert_eq!(host.clean_tables.block_digest_hits() - hits_before, 2);
+
+        // (c2) Marking block 0 dirty via `clean_tables.invalidate` (outside active scope) busts
+        // ONLY block 0; mutating `heap.mirrored` in block 1 busts ONLY block 1.
+        host.clean_tables.invalidate(heap.start, 10, 11);
+        let hits_before = host.clean_tables.block_digest_hits();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            1,
+            "clean_tables.invalidate on slot 10 must bust block 0 only"
+        );
+
+        heap.mirrored.borrow_mut().remove(&70);
+        let hits_before = host.clean_tables.block_digest_hits();
+        let version_before = heap.mirrored.borrow().version();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            1,
+            "mirrored removal on slot 70 must bust block 1 only"
+        );
+        assert_eq!(
+            heap.mirrored.borrow().version() - version_before,
+            1,
+            "busting block 1 after mirrored removal must re-mirror slot 70"
+        );
+
+        let _ = slots;
+    }
+
+    #[test]
+    fn block_digest_parallel_2048_slots_skips_and_busts_exact_block() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.descriptor_batch = Mode::On;
+        host.guest_mode = PrepMode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            1 << 20,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 1 << 20,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        // 2048 slots = 32 aligned 64-slot blocks (exercises 6-way parallel worker path).
+        const N: usize = 2048;
+        let mut slots = vec![0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        for i in 0..N as u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let mut list = NativeList::default();
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let run_execute = |host: &NativeHost<Recording>| {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+        };
+
+        // Cold execute mirrors all 2048 slots and commits all 32 block digests.
+        run_execute(&host);
+        assert_eq!(heap.heap.borrow().len(), N);
+
+        // Warm execute: all 32 blocks skip with zero mirror writes.
+        let hits_before = host.clean_tables.block_digest_hits();
+        let ver_before = heap.mirrored.borrow().version();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            32,
+            "parallel classify must skip all 32 unchanged 64-slot blocks"
+        );
+        assert_eq!(heap.mirrored.borrow().version(), ver_before);
+
+        // Mutate 1 slot inside block 19 (slot 19*64 + 17 = 1233): 31 blocks skip, 1 busts & re-mirrors.
+        record(
+            heap.start + 1233 * 32,
+            View::Constant(0x7000_0000 + 1233 * 256, 512),
+        );
+        let hits_before = host.clean_tables.block_digest_hits();
+        let ver_before = heap.mirrored.borrow().version();
+        run_execute(&host);
+        assert_eq!(
+            host.clean_tables.block_digest_hits() - hits_before,
+            31,
+            "mutating 1 slot in 2048-slot parallel scan must skip the other 31 blocks"
+        );
+        assert_eq!(heap.mirrored.borrow().version() - ver_before, 1);
+        assert_eq!(heap.heap.borrow()[&1233].1, 512);
+
         let _ = slots;
     }
 
