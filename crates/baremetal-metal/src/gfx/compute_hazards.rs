@@ -30,6 +30,44 @@ thread_local! {
     static FORCE_PER_TEX_TRACK: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override for `BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS` (OnceLock is process-latched).
     static FORCE_TEX_RESOURCE_BARRIERS: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only override for allowlisted `BAREMETAL_FAST_IR=nobounds_compute` + `BAREMETAL_BOUNDS_SHADERS`.
+    static FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// True only when `BAREMETAL_FAST_IR=nobounds_compute` is paired with a `BAREMETAL_BOUNDS_SHADERS`
+/// setting that protects the built-in sentinel shaders (`default`/`1`/`on`/`all`). Under this mode,
+/// every sentinel OOB compute shader keeps `BOUNDS_CHECK` (`d.pipeline.2 == true`), while remaining
+/// compute shaders have bounds checks stripped specifically because their accesses are bounded.
+fn parse_allowlisted_nobounds_compute(fast_ir: Option<&str>, bounds_shaders: Option<&str>) -> bool {
+    if fast_ir.map(str::trim) != Some("nobounds_compute") {
+        return false;
+    }
+    let val = bounds_shaders.map(str::trim).unwrap_or_default();
+    match val.to_ascii_lowercase().as_str() {
+        "1" | "on" | "default" | "all" => true,
+        "" | "0" | "off" | "none" => false,
+        other => other
+            .split([',', ';', ' '])
+            .map(str::trim)
+            .any(|tok| tok == "default"),
+    }
+}
+
+#[inline]
+fn allowlisted_nobounds_compute_active() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.get()) {
+            return v;
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_allowlisted_nobounds_compute(
+            std::env::var("BAREMETAL_FAST_IR").ok().as_deref(),
+            std::env::var("BAREMETAL_BOUNDS_SHADERS").ok().as_deref(),
+        )
+    })
 }
 
 #[inline]
@@ -404,6 +442,25 @@ const COVERED_SYNTHETIC: u16 = 1 << 10;
 const COVERED_TITLE: u16 = 1 << 11;
 const EXACT: u16 = 1 << 12;
 const CONSERVATIVE: u16 = 1 << 13;
+const HARD_UNKNOWN: u16 = WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES;
+
+/// `RAW_BINDLESS` (read-only bindless buffer reads) only conflicts when the *other* wave actually
+/// writes buffers (RAW or WAR); pure read-only bindless waves never conflict with each other.
+#[inline]
+fn effective_raw_bindless(
+    prior_unknown: u16,
+    prior_writes: bool,
+    next_unknown: u16,
+    next_writes: bool,
+) -> u16 {
+    if ((prior_unknown & RAW_BINDLESS) != 0 && next_writes)
+        || ((next_unknown & RAW_BINDLESS) != 0 && prior_writes)
+    {
+        RAW_BINDLESS
+    } else {
+        0
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Access {
@@ -1135,12 +1192,23 @@ impl Wave {
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) -> Option<()> {
         let access = d.heap_access;
+        let bounds_ok = d.pipeline.2 || allowlisted_nobounds_compute_active();
         if !access.ranges_complete
-            || !d.pipeline.2
+            || !bounds_ok
             || access.ranges.iter().any(|r| r.start > r.end)
         {
             return None;
         }
+        // When `compute_pool_ranges.resolve` misses (non-pool / transient / untracked buffers),
+        // fall back to the exact GPU-VA interval `[gpu, gpu + len)` whenever `!access.va_aliases`,
+        // matching `RangeMemo::decode_range_uncached` instead of poisoning `HEAP_UNKNOWN`.
+        let resolve_or_gpu = |gpu: u64, len: u64| -> Option<std::ops::Range<u64>> {
+            resolve(gpu, len).or_else(|| {
+                (!access.va_aliases && gpu != 0 && len != 0)
+                    .then(|| gpu.checked_add(len).map(|end| gpu..end))
+                    .flatten()
+            })
+        };
         // Only require `root_heap_views` when a legacy whole-pool `pool_pairs` range must be
         // narrowed back to its exact `RootPair` slots; exact non-`pool_pairs` ranges (including
         // W2-01's resolved 1-slot `RootPair` ranges) are already exact in `access.ranges`.
@@ -1166,7 +1234,7 @@ impl Wave {
                 if gpu == 0 || metadata == 0 {
                     continue;
                 }
-                let span = resolve(gpu, metadata)?;
+                let span = resolve_or_gpu(gpu, metadata)?;
                 self.push_span(
                     Access { start: span.start, end: span.end, writes, pool_pairs: false },
                     keep_raw,
@@ -1194,7 +1262,7 @@ impl Wave {
                 // `[gpu, gpu + size)`.
                 let byte_len = u64::from(metadata as u32);
                 if byte_len != 0 {
-                    let span = resolve(gpu, byte_len)?;
+                    let span = resolve_or_gpu(gpu, byte_len)?;
                     self.push_span(
                         Access { start: span.start, end: span.end, writes, pool_pairs: false },
                         keep_raw,
@@ -1209,7 +1277,7 @@ impl Wave {
             .into_iter()
             .chain(d.count.map(|(b, at, _)| (b, at, 4)))
         {
-            let span = resolve(metal.gpu_address(buffer, at), len)?;
+            let span = resolve_or_gpu(metal.gpu_address(buffer, at), len)?;
             self.push_span(
                 Access { start: span.start, end: span.end, writes: false, pool_pairs: false },
                 keep_raw,
@@ -1217,7 +1285,14 @@ impl Wave {
         }
         // Root CBVs bound directly via root descriptors are read-only pool ranges.
         for &(gpu, max_len) in access.root_cbv_reads {
-            let span = metal.compute_pool_ranges.resolve_clamped(gpu, max_len)?;
+            let span = metal
+                .compute_pool_ranges
+                .resolve_clamped(gpu, max_len)
+                .or_else(|| {
+                    (!access.va_aliases && gpu != 0 && max_len != 0)
+                        .then(|| gpu.checked_add(max_len).map(|end| gpu..end))
+                        .flatten()
+                })?;
             self.push_span(
                 Access {
                     start: span.start,
@@ -1232,7 +1307,16 @@ impl Wave {
     }
 
     fn can_join(&self, next: &Self) -> bool {
-        if self.unknown != 0 || next.unknown != 0 {
+        if ((self.unknown | next.unknown) & HARD_UNKNOWN) != 0 {
+            return false;
+        }
+        if effective_raw_bindless(
+            self.unknown,
+            !self.intervals.writes.is_empty(),
+            next.unknown,
+            !next.intervals.writes.is_empty(),
+        ) != 0
+        {
             return false;
         }
         if self.intervals.conflicts_with(&next.intervals) {
@@ -2430,7 +2514,14 @@ struct History {
 
 impl History {
     fn classify(&self, next: &IntervalSet, unknown: u16, legacy: u16) -> u16 {
-        let mut flags = legacy | unknown | self.prior.unknown;
+        let non_rb = (unknown | self.prior.unknown) & !RAW_BINDLESS;
+        let rb = effective_raw_bindless(
+            self.prior.unknown,
+            !self.prior.intervals.writes.is_empty(),
+            unknown,
+            !next.writes.is_empty(),
+        );
+        let mut flags = legacy | non_rb | rb;
         if self.prior.intervals.conflicts_with(next) {
             flags |= EXACT;
         }
@@ -2510,6 +2601,7 @@ fn plan_waves<T: Copy>(
             prior
                 .intervals
                 .extend_from_set(&next.intervals, &mut merge_scratch);
+            prior.unknown |= next.unknown;
             prior.merge_tex_from(&next);
         } else {
             std::mem::swap(&mut prior, &mut next);
@@ -8898,5 +8990,219 @@ mod tests {
         w_buf_uav.finish();
         assert_ne!(w_buf_uav.unknown & ALL_WRITES, 0);
         assert!(!w_buf_uav.can_join(&w_buf_only));
+    }
+
+    #[test]
+    fn allowlisted_nobounds_compute_clears_false_heap_unknown_while_preserving_oob_safety() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        // Env parser: only `nobounds_compute` paired with built-in allowlist protection enables bypass.
+        assert!(!parse_allowlisted_nobounds_compute(Option::None, Some("default")));
+        assert!(!parse_allowlisted_nobounds_compute(Some("1"), Some("default")));
+        assert!(!parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Option::None));
+        assert!(!parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Some("0")));
+        assert!(!parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Some("off")));
+        assert!(!parse_allowlisted_nobounds_compute(
+            Some("nobounds_compute"),
+            Some("deadbeef01234567"),
+        ));
+        for allow in ["default", "1", "on", "all", "default,0xdeadbeef01234567"] {
+            assert!(
+                parse_allowlisted_nobounds_compute(Some("nobounds_compute"), Some(allow)),
+                "allow={allow}"
+            );
+        }
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (mut p_nobounds, _) = make_test_pipelines(&metal);
+        p_nobounds.2 = false;
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let resolve = pool_resolver(&[&pool]);
+        let r = [HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false }];
+        let mk = |complete| Dispatch {
+            pipeline: &p_nobounds,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &r,
+                ranges_complete: complete,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        // Default (nobounds not allowlisted): `!d.pipeline.2` MUST fail closed with HEAP_UNKNOWN.
+        FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.set(Some(false)));
+        let mut w_off = Wave::default();
+        w_off.add(&metal, &mk(true), false, false, &resolve);
+        assert_ne!(w_off.unknown & HEAP_UNKNOWN, 0);
+
+        // Allowlisted nobounds_compute: `!d.pipeline.2` does not poison HEAP_UNKNOWN...
+        FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.set(Some(true)));
+        let mut w_on = Wave::default();
+        w_on.add(&metal, &mk(true), false, false, &resolve);
+        assert_eq!(w_on.unknown & HEAP_UNKNOWN, 0);
+        // ...while incomplete ranges still fail closed!
+        let mut w_inc = Wave::default();
+        w_inc.add(&metal, &mk(false), false, false, &resolve);
+        FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.set(Option::None));
+        assert_ne!(w_inc.unknown & HEAP_UNKNOWN, 0);
+    }
+
+    #[test]
+    fn raw_bindless_only_blocks_when_other_wave_writes_buffers() {
+        let mk_wave = |s: Access, unk: u16| {
+            let mut w = Wave::default();
+            w.push_span(s, false);
+            w.unknown = unk;
+            w.finish();
+            w
+        };
+        let ro_a = mk_wave(span(100, 120, false), 0);
+        let ro_rb_a = mk_wave(span(100, 120, false), RAW_BINDLESS);
+        let ro_rb_b = mk_wave(span(200, 220, false), RAW_BINDLESS);
+        let wr_b = mk_wave(span(200, 220, true), 0);
+
+        // Read-only bindless + read-only non-bindless (or read-only bindless) MUST join (pure RAR).
+        assert!(ro_rb_a.can_join(&ro_a));
+        assert!(ro_a.can_join(&ro_rb_a));
+        assert!(ro_rb_a.can_join(&ro_rb_b));
+
+        // Read-only bindless vs buffer writer MUST block both RAW and WAR.
+        assert!(!wr_b.can_join(&ro_rb_a), "RAW with bindless buffer reader must block");
+        assert!(!ro_rb_a.can_join(&wr_b), "WAR with bindless buffer reader must block");
+
+        // History::classify must not report RAW_BINDLESS when neither wave writes buffers.
+        let mut history = History::default();
+        history.advance(&ro_rb_a, None, false);
+        assert_eq!(history.classify(&ro_a.intervals, ro_a.unknown, 0) & RAW_BINDLESS, 0);
+        assert_ne!(history.classify(&wr_b.intervals, wr_b.unknown, 0) & RAW_BINDLESS, 0);
+
+        // Multi-wave join in plan_waves: Wave 0 (RO) joins Wave 1 (RO + RAW_BINDLESS), and the
+        // merged Wave 0+1 MUST still block Wave 2 (buffer write) for WAR!
+        let baseline = [None, Required, Required];
+        let ranges = [
+            (span(100, 120, false), 0),
+            (span(140, 160, false), RAW_BINDLESS),
+            (span(200, 220, true), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1, 2], &ranges),
+            (1, vec![None, None, Required])
+        );
+    }
+
+    #[test]
+    fn pool_resolve_miss_falls_back_to_gpu_va_when_no_va_aliases() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `base` backs `pool` for 4096 bytes.
+        let off_b = unsafe { base.add(256) };
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        metal.write_buffer(&heap, 5, &pool, off_b, 64);
+        let miss_resolve = |_: u64, _: u64| Option::None;
+
+        let pp = [HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true }];
+        let mk = |pipe, root_slot, va_aliases| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &pp,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Some(vec![(root_slot, true)]),
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+
+        // `!va_aliases`: fallback to exact GPU-VA avoids HEAP_UNKNOWN, elides disjoint, keeps overlap.
+        let disjoint = [mk(&p1, 4, false), mk(&p2, 5, false)];
+        let mut w_no_alias = Wave::default();
+        w_no_alias.add(&metal, &disjoint[0], false, false, &miss_resolve);
+        assert_eq!(w_no_alias.unknown & HEAP_UNKNOWN, 0);
+        let (planned_dj, _) = plan_with_mode(
+            &metal,
+            &disjoint,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &miss_resolve,
+        );
+        assert_eq!(planned_dj.active[1].1, None);
+
+        let overlap = [mk(&p1, 4, false), mk(&p2, 4, false)];
+        let (planned_ov, _) = plan_with_mode(
+            &metal,
+            &overlap,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &miss_resolve,
+        );
+        assert_eq!(planned_ov.active[1].1, Required);
+
+        // `va_aliases = true`: MUST fail closed with HEAP_UNKNOWN and keep barrier!
+        let aliased = [mk(&p1, 4, true), mk(&p2, 5, true)];
+        let mut w_alias = Wave::default();
+        w_alias.add(&metal, &aliased[0], false, false, &miss_resolve);
+        assert_ne!(w_alias.unknown & HEAP_UNKNOWN, 0);
+        let (planned_al, _) = plan_with_mode(
+            &metal,
+            &aliased,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &miss_resolve,
+        );
+        assert_eq!(planned_al.active[1].1, Required);
     }
 }
