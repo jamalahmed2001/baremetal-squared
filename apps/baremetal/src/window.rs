@@ -157,6 +157,24 @@ fn window_activity_is_opt_in_and_can_end_without_a_window() {
     drop(activity);
 }
 
+#[test]
+fn window_layer_refresh_enables_display_sync_and_triple_buffering() {
+    autoreleasepool(|_| {
+        // SAFETY: CAMetalLayer class method; properties match QuartzCore.
+        unsafe {
+            let layer: *mut AnyObject = msg_send![class!(CAMetalLayer), layer];
+            assert!(!layer.is_null());
+            let _: () = msg_send![layer, setDisplaySyncEnabled: Bool::NO];
+            let _: () = msg_send![layer, setMaximumDrawableCount: 2usize];
+            configure_layer_refresh(layer);
+            let sync: Bool = msg_send![layer, displaySyncEnabled];
+            let drawables: usize = msg_send![layer, maximumDrawableCount];
+            assert!(sync.as_bool());
+            assert_eq!(drawables, 3);
+        }
+    });
+}
+
 unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
@@ -274,6 +292,9 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         let layer = layer.cast::<AnyObject>();
         let _: () = msg_send![layer, setFrame: rect];
         let _: () = msg_send![layer, setAutoresizingMask: 18u32]; // width and height sizable
+        // ProMotion VRR: sync to the display refresh (up to 120 Hz). Headless/create_layer
+        // leaves sync off; try_present already skips when no drawable is ready.
+        configure_layer_refresh(layer);
         let _: () = msg_send![view, setLayer: layer];
         let _: () = msg_send![view, setWantsLayer: Bool::YES];
         let _: () = msg_send![&*window, center];
@@ -304,6 +325,16 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
         }
         Ok(window)
+    }
+}
+
+/// Windowed CAMetalLayer pacing: vsync/ProMotion on, triple-buffered. Keeps the default
+/// drawable timeout so a missing drawable is a skipped present, not a stall.
+fn configure_layer_refresh(layer: *mut AnyObject) {
+    // SAFETY: caller passes a live CAMetalLayer on the main thread.
+    unsafe {
+        let _: () = msg_send![layer, setDisplaySyncEnabled: Bool::YES];
+        let _: () = msg_send![layer, setMaximumDrawableCount: 3usize];
     }
 }
 

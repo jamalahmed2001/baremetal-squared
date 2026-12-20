@@ -15,11 +15,13 @@ pub use crate::present_interp::{dump_next_generated, generated_shown};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::msg_send;
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceITUR_2100_PQ};
+use objc2_core_graphics::{
+    CGColorSpace, kCGColorSpaceExtendedLinearITUR_2020, kCGColorSpaceExtendedLinearSRGB,
+};
 use objc2_foundation::NSSize as CGSize;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAEDRMetadata, CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
 use baremetal_core::fast_hash::HashMap;
 use std::ptr::NonNull;
@@ -41,6 +43,18 @@ vertex Out present_vertex(uint i [[vertex_id]]) {
 fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> source [[texture(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     return source.sample(s, in.uv);
+}
+// HDR: PQ-encoded R10G10B10A2 (0..1) into linear EDR (1.0 = white_nits).
+constant float M1 = 0.1593017578125, M2 = 78.84375, C1 = 0.8359375, C2 = 18.8515625, C3 = 18.6875;
+float3 pq_to_nits(float3 e) {
+    float3 p = pow(max(e, 0.0), 1.0 / M2);
+    return 10000.0 * pow(max(p - C1, 0.0) / (C2 - C3 * p), 1.0 / M1);
+}
+fragment float4 present_pq_to_edr(Out in [[stage_in]], texture2d<float> source [[texture(0)]],
+                                  constant float& white_nits [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 c = source.sample(s, in.uv);
+    return float4(pq_to_nits(c.rgb) / max(white_nits, 1.0), 1.0);
 }
 "#;
 
@@ -95,20 +109,62 @@ fn hdr_source(enabled: bool, format: MTLPixelFormat) -> bool {
 }
 
 fn reporting_hdr() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_REPORT_HDR").as_deref() == Ok("1"))
+    baremetal_core::switches::REPORT_HDR.on()
 }
 
-/// Apple's direct PQ presentation path: preserve encoded values in a 10-bit
-/// drawable and let Core Animation interpret their BT.2020 primaries and PQ transfer.
+/// How a plane is drawn into the drawable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Mode {
+    Copy,
+    /// Straight alpha over what is there.
+    Over,
+    /// PQ-encoded 10-bit picture into linear EDR float (1.0 = [`EDR_WHITE_NITS`]).
+    PqToEdr,
+}
+
+/// Optical output scale / EDR 1.0: Apple's HDR10 metadata convention (100 nits = SDR white).
+const EDR_WHITE_NITS: f32 = 100.0;
+/// Peak the title was told (`display.rs` reports 1600); Core Animation tone-maps above the panel.
+const EDR_PEAK_NITS: f32 = 1600.0;
+
+/// Native macOS EDR swapchain: RGBA16Float + extended linear Rec.2020 (or sRGB) + EDR content.
+/// The present shader expands the title's PQ R10G10B10A2 into linear light relative to
+/// [`EDR_WHITE_NITS`]. Flag-off restores the layer via [`restore_sdr`].
 fn enable_hdr(layer: &CAMetalLayer) -> Result<(), String> {
-    // SAFETY: Core Graphics' immutable system color-space name (macOS 10.15+).
-    let colorspace = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ }))
-        .ok_or("PQ/BT.2020 color space unavailable")?;
-    layer.setPixelFormat(MTLPixelFormat::BGR10A2Unorm);
+    // SAFETY: Core Graphics' immutable system color-space names (macOS 10.15+ / 11.0+).
+    let colorspace = unsafe {
+        CGColorSpace::with_name(Some(kCGColorSpaceExtendedLinearITUR_2020)).or_else(|| {
+            CGColorSpace::with_name(Some(kCGColorSpaceExtendedLinearSRGB))
+        })
+    }
+    .ok_or("extended linear color space unavailable")?;
+    layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
     layer.setColorspace(Some(&colorspace));
     layer.setWantsExtendedDynamicRangeContent(true);
+    if CAEDRMetadata::isAvailable() {
+        let metadata = CAEDRMetadata::HDR10MetadataWithMinLuminance_maxLuminance_opticalOutputScale(
+            0.005,
+            EDR_PEAK_NITS,
+            EDR_WHITE_NITS,
+        );
+        layer.setEDRMetadata(Some(&metadata));
+    }
     Ok(())
+}
+
+/// Exact SDR flag-off parity: BGRA8, no EDR content, no HDR10 metadata, prior color space.
+fn restore_sdr(
+    layer: &CAMetalLayer,
+    format: MTLPixelFormat,
+    colorspace: Option<&CGColorSpace>,
+    extended: bool,
+) {
+    layer.setPixelFormat(format);
+    layer.setColorspace(colorspace);
+    layer.setWantsExtendedDynamicRangeContent(extended);
+    if CAEDRMetadata::isAvailable() {
+        layer.setEDRMetadata(None);
+    }
 }
 
 /// A `CAMetalLayer` presented to.
@@ -118,8 +174,8 @@ pub struct Surface {
     /// Drawables asked of the worker and not yet taken.
     pending: std::cell::Cell<u8>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    /// The copy pipeline for each drawable format seen, and whether it blends.
-    pipelines: RefCell<HashMap<(usize, bool), Pipeline>>,
+    /// The copy pipeline for each drawable format seen, and how it draws.
+    pipelines: RefCell<HashMap<(usize, Mode), Pipeline>>,
     /// The texture of the last drawable presented, readable when the layer is not frame-buffer
     /// only (the tests read their pixels from it).
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
@@ -280,24 +336,23 @@ fn pipeline(
     m: &Metal,
     surface: &Surface,
     format: MTLPixelFormat,
-    blend: bool,
+    mode: Mode,
 ) -> Result<Pipeline, String> {
-    if let Some(p) = surface.pipelines.borrow().get(&(format.0, blend)) {
+    if let Some(p) = surface.pipelines.borrow().get(&(format.0, mode)) {
         return Ok(p.clone());
     }
     let d = MTLRenderPipelineDescriptor::new();
     let name = |s: &str| NSString::from_str(s);
     d.setVertexFunction(surface.library.newFunctionWithName(&name("present_vertex")).as_deref());
-    d.setFragmentFunction(
-        surface
-            .library
-            .newFunctionWithName(&name("present_fragment"))
-            .as_deref(),
-    );
+    let frag = match mode {
+        Mode::PqToEdr => "present_pq_to_edr",
+        Mode::Copy | Mode::Over => "present_fragment",
+    };
+    d.setFragmentFunction(surface.library.newFunctionWithName(&name(frag)).as_deref());
     // SAFETY: colour attachment 0 always exists.
     let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
     a.setPixelFormat(format);
-    if blend {
+    if mode == Mode::Over {
         // Straight alpha: an overlay plane over the planes under it.
         a.setBlendingEnabled(true);
         a.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
@@ -309,7 +364,7 @@ fn pipeline(
         .dev
         .newRenderPipelineStateWithDescriptor_error(&d)
         .map_err(|e| e.localizedDescription().to_string())?;
-    surface.pipelines.borrow_mut().insert((format.0, blend), p.clone());
+    surface.pipelines.borrow_mut().insert((format.0, mode), p.clone());
     Ok(p)
 }
 
@@ -372,9 +427,12 @@ impl PresentBackend for Metal {
                         if wanted {
                             enable_hdr(&layer.0)?;
                         } else {
-                            layer.0.setPixelFormat(sdr_format);
-                            layer.0.setColorspace(sdr_colorspace.as_deref());
-                            layer.0.setWantsExtendedDynamicRangeContent(sdr_extended);
+                            restore_sdr(
+                                &layer.0,
+                                sdr_format,
+                                sdr_colorspace.as_deref(),
+                                sdr_extended,
+                            );
                         }
                         hdr = wanted;
                         tracing::info!(hdr, "Metal presentation color mode changed");
@@ -468,7 +526,7 @@ impl PresentBackend for Metal {
             crate::gfx::async_encode::sync_queue_fence_state(queue);
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             relay_queue_fence_into_cb(self, queue, &cb);
-            self.draw_planes(surface, &cb, &target, &src, &sources[1..])?;
+            self.draw_planes(surface, &cb, &target, &src, &sources[1..], hdr)?;
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
@@ -540,6 +598,7 @@ fn next_drawable(surface: &Surface, hdr: bool) -> Result<Option<MetalDrawable>, 
 
 impl Metal {
     /// Draws `first` and then each of `rest`, blended by its alpha, over `target`, in `cb`.
+    /// When `hdr`, the first plane is PQ→EDR into an RGBA16Float drawable.
     fn draw_planes(
         &self,
         surface: &Surface,
@@ -547,6 +606,7 @@ impl Metal {
         target: &ProtocolObject<dyn MTLTexture>,
         first: &ProtocolObject<dyn MTLTexture>,
         rest: &[&Texture],
+        hdr: bool,
     ) -> Result<(), String> {
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: colour attachment 0 always exists.
@@ -556,8 +616,16 @@ impl Metal {
         a.setStoreAction(MTLStoreAction::Store);
         // The pipelines are made before the encoder: one that fails returns with no encoder
         // open (#477). The guard ends the encoder on any other way out.
-        let states = (0..=rest.len())
-            .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
+        let modes: Vec<Mode> = (0..=rest.len())
+            .map(|i| match (hdr, i) {
+                (true, 0) => Mode::PqToEdr,
+                (_, 0) => Mode::Copy,
+                _ => Mode::Over,
+            })
+            .collect();
+        let states = modes
+            .iter()
+            .map(|&mode| pipeline(self, surface, target.pixelFormat(), mode))
             .collect::<Result<Vec<_>, _>>()?;
         let e = Encoding::new(cb.renderCommandEncoderWithDescriptor(&pass).ok_or("no render encoder")?);
         for (i, state) in states.iter().enumerate() {
@@ -572,6 +640,16 @@ impl Metal {
             e.setRenderPipelineState(state);
             // SAFETY: slot 0 of the fragment stage takes the source texture.
             unsafe { e.setFragmentTexture_atIndex(Some(source), 0) };
+            if modes[i] == Mode::PqToEdr {
+                // SAFETY: present_pq_to_edr reads one float at buffer(0).
+                unsafe {
+                    e.setFragmentBytes_length_atIndex(
+                        NonNull::from(&EDR_WHITE_NITS).cast(),
+                        4,
+                        0,
+                    )
+                };
+            }
             // SAFETY: three vertices, no buffers.
             unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         }
@@ -604,7 +682,7 @@ impl Metal {
                     crate::gfx::async_encode::sync_queue_fence_state(queue);
                     let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
                     relay_queue_fence_into_cb(self, queue, &cb);
-                    match self.draw_planes(surface, &cb, &drawable.texture(), output, rest) {
+                    match self.draw_planes(surface, &cb, &drawable.texture(), output, rest, hdr) {
                         Ok(()) => {
                             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
                             cb.commit();
@@ -668,13 +746,14 @@ impl Metal {
         let Some(spare) = surface.spares.borrow_mut().take(&self.dev, size, format) else { return Ok(false) };
         let back = surface.spares.borrow().back();
         let drawn = (|| {
-            let pipeline = pipeline(self, surface, format, false)?;
+            // Spare already holds linear EDR when hdr; the worker copies it as-is.
+            let pipeline = pipeline(self, surface, format, Mode::Copy)?;
             crate::gfx::async_encode::drain();
             crate::gfx::async_encode::sync_queue_fence_state(queue);
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             relay_queue_fence_into_cb(self, queue, &cb);
-            self.draw_planes(surface, &cb, &spare, src, rest)?;
-            self.draw_planes(surface, &cb, &target, output, rest)?;
+            self.draw_planes(surface, &cb, &spare, src, rest, hdr)?;
+            self.draw_planes(surface, &cb, &target, output, rest, hdr)?;
             cb.presentDrawable(ProtocolObject::from_ref(&**drawable));
             cb.commit();
             Ok::<_, String>(pipeline)
@@ -753,17 +832,53 @@ mod tests {
         assert!(!hdr_source(false, MTLPixelFormat::RGB10A2Unorm));
         assert!(!hdr_source(true, MTLPixelFormat::BGRA8Unorm));
         assert!(!hdr_source(true, MTLPixelFormat::RGBA16Float));
+    }
+
+    #[test]
+    fn edr_hdr_swapchain_uses_rgba16_float_and_extended_linear() {
         let layer = CAMetalLayer::new();
         enable_hdr(&layer).unwrap();
-        assert_eq!(layer.pixelFormat(), MTLPixelFormat::BGR10A2Unorm);
+        assert_eq!(layer.pixelFormat(), MTLPixelFormat::RGBA16Float);
         assert!(layer.wantsExtendedDynamicRangeContent());
         let colorspace = layer.colorspace().unwrap();
-        // SAFETY: Core Graphics' immutable system color-space name.
-        let expected = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ })).unwrap();
+        // SAFETY: Core Graphics' immutable system color-space names.
+        let expected = unsafe {
+            CGColorSpace::with_name(Some(kCGColorSpaceExtendedLinearITUR_2020)).or_else(|| {
+                CGColorSpace::with_name(Some(kCGColorSpaceExtendedLinearSRGB))
+            })
+        }
+        .unwrap();
         assert_eq!(
             CGColorSpace::name(Some(&colorspace)),
             CGColorSpace::name(Some(&expected))
         );
+        if CAEDRMetadata::isAvailable() {
+            assert!(layer.EDRMetadata().is_some());
+        }
+    }
+
+    #[test]
+    fn sdr_flag_off_restores_bgra8_without_edr() {
+        let layer = CAMetalLayer::new();
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setWantsExtendedDynamicRangeContent(false);
+        let sdr_format = layer.pixelFormat();
+        let sdr_colorspace = layer.colorspace();
+        let sdr_extended = layer.wantsExtendedDynamicRangeContent();
+        enable_hdr(&layer).unwrap();
+        assert_eq!(layer.pixelFormat(), MTLPixelFormat::RGBA16Float);
+        assert!(layer.wantsExtendedDynamicRangeContent());
+        restore_sdr(
+            &layer,
+            sdr_format,
+            sdr_colorspace.as_deref(),
+            sdr_extended,
+        );
+        assert_eq!(layer.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
+        assert!(!layer.wantsExtendedDynamicRangeContent());
+        if CAEDRMetadata::isAvailable() {
+            assert!(layer.EDRMetadata().is_none());
+        }
     }
 
     #[test]
@@ -834,9 +949,12 @@ mod tests {
                 "struct In { float4 position [[position]]; float2 uv; float4 missing [[user(missing)]]; };\n\
                  fragment float4 present_fragment(In in [[stage_in]]",
             )
-            .replace("source.sample(s, in.uv);", "source.sample(s, in.uv) + in.missing;");
+            .replace(
+                "return source.sample(s, in.uv);",
+                "return source.sample(s, in.uv) + in.missing;",
+            );
         assert!(broken.contains("fragment float4 present_fragment(In in [[stage_in]]"));
-        assert!(broken.contains("source.sample(s, in.uv) + in.missing;"));
+        assert!(broken.contains("return source.sample(s, in.uv) + in.missing;"));
         let library = std::mem::replace(
             &mut surface.library,
             metal
