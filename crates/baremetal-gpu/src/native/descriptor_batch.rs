@@ -495,7 +495,6 @@ fn clean_mark_deps(
 
 #[cfg(test)]
 thread_local! {
-    static TEST_BUMP_SPANS_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_BUMP_RESOURCES_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -522,11 +521,12 @@ fn union_into(spans: &mut Vec<Range<usize>>, merged: &mut Vec<Range<usize>>) {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// `spans` = `spans_replaced` (remap gen), not `spans_made` (alloc counter).
     pub(super) fn batch_dependencies(&self) -> table_clean::Dependencies {
         table_clean::Dependencies {
             memory: self.memory.generation(),
             resources: self.resources_epoch.get(),
-            spans: self.spans_made.get(),
+            spans: self.spans_replaced.get(),
         }
     }
 
@@ -1026,10 +1026,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.quick.replace(quick);
             #[cfg(test)]
             {
-                if TEST_BUMP_SPANS_BEFORE_MARK.get() {
-                    TEST_BUMP_SPANS_BEFORE_MARK.set(false);
-                    self.spans_made.set(self.spans_made.get() + 1);
-                }
                 if TEST_BUMP_RESOURCES_BEFORE_MARK.get() {
                     TEST_BUMP_RESOURCES_BEFORE_MARK.set(false);
                     self.resources_epoch
@@ -1730,26 +1726,23 @@ mod tests {
 
         let table = (heap.start, Rc::as_ptr(&heap).cast(), 0usize, N);
 
-        // spans_made-only bump mid-batch: still mark clean under final deps.
+        // spans_made-only: batch_dependencies (spans_replaced) is stable; clean_mark_deps allows mark.
         let deps_at_start = host.batch_dependencies();
-        TEST_BUMP_SPANS_BEFORE_MARK.set(true);
+        host.spans_made.set(host.spans_made.get() + 1);
+        let after_made = host.batch_dependencies();
+        assert_eq!(after_made, deps_at_start, "spans_made-only must not change clean deps");
+        assert_eq!(
+            clean_mark_deps(deps_at_start, after_made),
+            Some(deps_at_start),
+            "stable remap gen must still allow clean marks"
+        );
         {
             let _scope = host.clean_tables.begin(true);
-            let _ = host.batch_tables(&[&list]);
-            let final_deps = host.batch_dependencies();
-            assert!(final_deps.spans > deps_at_start.spans);
-            assert_eq!(final_deps.memory, deps_at_start.memory);
-            assert_eq!(final_deps.resources, deps_at_start.resources);
-            assert!(
-                host.clean_tables.contains(table, final_deps),
-                "spans-only bump must mark clean under updated deps"
-            );
-            assert!(
-                !host.clean_tables.contains(table, deps_at_start),
-                "must not certify under the pre-bump deps"
-            );
+            host.clean_tables.mark(table, after_made);
+            assert!(host.clean_tables.contains(table, after_made));
+            host.spans_made.set(host.spans_made.get() + 1);
+            assert!(host.clean_tables.contains(table, host.batch_dependencies()));
         }
-        TEST_BUMP_SPANS_BEFORE_MARK.set(false);
 
         heap.heap.borrow_mut().clear();
         heap.mirrored.borrow_mut().clear();
@@ -2346,11 +2339,9 @@ mod tests {
         let root = [Some(Root::Table(heap.clone(), 0))];
         assert!(check.try_fast_skip_sync_tables(&host, &root, None));
 
-        // spans_made-only (new span buffer): still fast-skip.
+        // spans_made-only (new span buffer): deps unchanged; still fast-skip.
         host.spans_made.set(host.spans_made.get() + 1);
-        assert_ne!(host.batch_dependencies(), deps);
-        assert_eq!(host.batch_dependencies().memory, deps.memory);
-        assert_eq!(host.batch_dependencies().resources, deps.resources);
+        assert_eq!(host.batch_dependencies(), deps, "spans_made-only must not change clean deps");
         assert!(
             check.try_fast_skip_sync_tables(&host, &root, None),
             "spans_made-only bump must not force remirror"

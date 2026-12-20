@@ -37,6 +37,31 @@ pub(super) struct FrameNames {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// Submission-time frame-name scan and pinning. Short-circuits when unlimited budget
+    /// (`budget.limit == 0`) and [`Self::names_wanted`] is false — no pins, no HashSet work.
+    pub(in crate::native) fn submission_names(
+        &mut self,
+        frame: u64,
+        mode: Mode,
+        scan: impl FnOnce(&Self) -> HashSet<usize>,
+    ) -> HashSet<usize> {
+        if self.budget.limit == 0 && !self.names_wanted() {
+            return HashSet::default();
+        }
+        if mode == Mode::Off {
+            if self.names_wanted() {
+                let keys = scan(self);
+                self.realize_names(&keys);
+                self.pin_names(&keys);
+                keys
+            } else {
+                HashSet::default()
+            }
+        } else {
+            self.names_for_frame(frame, mode, scan)
+        }
+    }
+
     pub(in crate::native) fn names_for_frame(
         &mut self,
         frame: u64,
@@ -123,20 +148,9 @@ impl Title<Metal> {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
-            if mode == Mode::Off {
-                if self.names_wanted() {
-                    let keys = super::super::list_local::scan_names_for_lists(self, lists);
-                    self.realize_names(&keys);
-                    self.pin_names(&keys);
-                    keys
-                } else {
-                    HashSet::default()
-                }
-            } else {
-                self.names_for_frame(crate::frame::current(), mode, |t| {
-                    super::super::list_local::scan_names_for_lists(t, lists)
-                })
-            }
+            self.submission_names(crate::frame::current(), mode, |t| {
+                super::super::list_local::scan_names_for_lists(t, lists)
+            })
         };
         if !super::super::packet_prep::bake::apply(self, lists, prepared_bake) {
             super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
@@ -145,5 +159,49 @@ impl Title<Metal> {
             super::super::list_local::keep_held_draw_sources(self);
         }
         named
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::host::mirror_tests::CoveredCopies;
+
+    #[test]
+    fn submission_names_short_circuits_with_unlimited_budget_and_runs_when_needed() {
+        let mut f = CoveredCopies::new();
+        let old = f.place(0, 32);
+        let heap = f.show(old);
+        let t = &mut f.title;
+        assert_eq!(t.budget.limit, 0);
+        assert!(!t.host.any_evicted());
+        assert!(!t.budget.trace_due());
+
+        let skipped = t.submission_names(1, Mode::On, |_| {
+            panic!("unlimited budget with no evictions/covered copies must skip frame_names scan")
+        });
+        assert!(skipped.is_empty());
+
+        t.set_texture_budget(1);
+        let mut scanned = false;
+        let pinned = t.submission_names(1, Mode::On, |_| {
+            scanned = true;
+            [old].into_iter().collect()
+        });
+        assert!(scanned, "finite budget must invoke frame_names scan");
+        assert!(pinned.contains(&old));
+        t.finish_submission_names(pinned);
+
+        t.set_texture_budget(0);
+        f.place(0x800, 16);
+        let mut covered_scanned = false;
+        let covered_pinned = f.title.submission_names(2, Mode::On, |_| {
+            covered_scanned = true;
+            [old].into_iter().collect()
+        });
+        assert!(covered_scanned, "unprotected covered copy must invoke frame_names scan");
+        assert!(covered_pinned.contains(&old));
+        f.title.finish_submission_names(covered_pinned);
+        drop(heap);
     }
 }

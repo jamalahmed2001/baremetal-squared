@@ -60,9 +60,69 @@ impl Offline {
         self.title.shaders.refused.iter().rev().find_map(|r| r.0.strip_prefix(&key)).unwrap_or("no pipeline").to_owned()
     }
 
+    /// Parse a `Format` Debug name as written by `BAREMETAL_PSO_MANIFEST` (`color=[...]`).
+    pub fn format_from_debug_name(name: &str) -> Option<Format> {
+        use Format::*;
+        Some(match name {
+            "Rgba8Unorm" => Rgba8Unorm,
+            "Rgba8UnormSrgb" => Rgba8UnormSrgb,
+            "Bgra8Unorm" => Bgra8Unorm,
+            "Bgra8UnormSrgb" => Bgra8UnormSrgb,
+            "Rgba16Float" => Rgba16Float,
+            "R32Float" => R32Float,
+            "D32Float" => D32Float,
+            "D32FloatS8" => D32FloatS8,
+            "R8Unorm" => R8Unorm,
+            "A8Unorm" => A8Unorm,
+            "R16Unorm" => R16Unorm,
+            "Rgba32Float" => Rgba32Float,
+            "Rg32Float" => Rg32Float,
+            "Rgb10a2Unorm" => Rgb10a2Unorm,
+            "Rg11b10Float" => Rg11b10Float,
+            "Rgba8Uint" => Rgba8Uint,
+            "Rg16Float" => Rg16Float,
+            "Rg16Unorm" => Rg16Unorm,
+            "R32Uint" => R32Uint,
+            "R8Uint" => R8Uint,
+            "Rgb9e5Float" => Rgb9e5Float,
+            "Rgba32Uint" => Rgba32Uint,
+            "Rgba16Unorm" => Rgba16Unorm,
+            "Rgba16Snorm" => Rgba16Snorm,
+            "Rg32Uint" => Rg32Uint,
+            "Rg16Uint" => Rg16Uint,
+            "Rg8Unorm" => Rg8Unorm,
+            "Rg8Uint" => Rg8Uint,
+            "R16Float" => R16Float,
+            "R16Uint" => R16Uint,
+            "D16Unorm" => D16Unorm,
+            "Rgba16Uint" => Rgba16Uint,
+            "Rgba8Snorm" => Rgba8Snorm,
+            "Bgr5a1Unorm" => Bgr5a1Unorm,
+            "Abgr4Unorm" => Abgr4Unorm,
+            "Rgba8Sint" => Rgba8Sint,
+            "R32Sint" => R32Sint,
+            "X32Stencil8" => X32Stencil8,
+            _ => return None,
+        })
+    }
+
     /// The render pipeline of a described vertex and pixel container (`rect`: drawn as a
     /// rectangle list), or why there is none. `Ok` says what was made.
     pub fn graphics(&mut self, vertex: &[u8], pixel: Option<&[u8]>, rect: bool, name: &str) -> Result<String, String> {
+        self.graphics_with_targets(vertex, pixel, rect, name, None, None)
+    }
+
+    /// Like [`Self::graphics`], but when `color` / `depth` come from a PSO manifest line they
+    /// become the Metal archive key (live runs hit the same RT formats). Stand-ins otherwise.
+    pub fn graphics_with_targets(
+        &mut self,
+        vertex: &[u8],
+        pixel: Option<&[u8]>,
+        rect: bool,
+        name: &str,
+        color: Option<Vec<Format>>,
+        depth: Option<Option<Format>>,
+    ) -> Result<String, String> {
         let vs = if rect { shaders::translate_rect(vertex) } else { shaders::translate(vertex) }.map_err(|e| format!("translation: {e}"))?;
         let ps = pixel.map(shaders::translate).transpose().map_err(|e| format!("translation: {e}"))?;
         // An input layout of the shader's own elements, once each (a rectangle variant declares
@@ -99,16 +159,25 @@ impl Offline {
         let mut g = Graphics::default();
         // SAFETY: a whole input layout subobject over the live records and names above.
         unsafe { g.read(12, subobject.as_ptr()) };
-        let outputs = ps.as_ref().map_or_else(Vec::new, |p| target_types(&p.dxil));
-        let targets = outputs.iter().map(|t| t.0 + 1).max().unwrap_or(0).min(8);
-        let color = (0..targets)
-            .map(|n| match outputs.iter().find(|t| t.0 == n) {
-                Some((_, 1)) => Format::Rgba32Uint,
-                _ => Format::Rgba8Unorm,
-            })
-            .collect();
-        // Always a depth target: a pixel shader may write depth.
-        let g = g.with_targets(color, Some(Format::D32Float));
+        let (color, depth, targets) = match (color, depth) {
+            (Some(color), Some(depth)) => {
+                let n = color.len();
+                (color, depth, n)
+            }
+            _ => {
+                let outputs = ps.as_ref().map_or_else(Vec::new, |p| target_types(&p.dxil));
+                let targets = outputs.iter().map(|t| t.0 + 1).max().unwrap_or(0).min(8) as usize;
+                let color = (0..targets)
+                    .map(|n| match outputs.iter().find(|t| t.0 == n as u32) {
+                        Some((_, 1)) => Format::Rgba32Uint,
+                        _ => Format::Rgba8Unorm,
+                    })
+                    .collect();
+                // Always a depth target: a pixel shader may write depth.
+                (color, Some(Format::D32Float), targets)
+            }
+        };
+        let g = g.with_targets(color, depth);
         let memory = |s: &baremetal_shader::emit::HostShader| if s.memory { " (page table)" } else { "" };
         let what = format!(
             "vertex {} inputs{}{}",
@@ -129,5 +198,26 @@ impl Offline {
             Pipe::Compute(pso) => Ok(format!("threads {:?}", pso.threads)),
             _ => Err(self.refusal(name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_from_debug_name_round_trips_manifest_rt_keys() {
+        assert_eq!(
+            Offline::format_from_debug_name("Rgba8UnormSrgb"),
+            Some(Format::Rgba8UnormSrgb)
+        );
+        assert_eq!(
+            Offline::format_from_debug_name("D32FloatS8"),
+            Some(Format::D32FloatS8)
+        );
+        assert_eq!(Offline::format_from_debug_name("Nope"), None);
+        let stand_in = (vec![Format::Rgba8Unorm], Some(Format::D32Float));
+        let recorded = (vec![Format::Rgba8UnormSrgb, Format::Rgba16Float], Some(Format::D32FloatS8));
+        assert_ne!(stand_in, recorded);
     }
 }

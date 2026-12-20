@@ -6819,18 +6819,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let mut views: Option<quick_run::Views> = None;
         let mut mirrored_any = false;
-        let mut past = Vec::new();
-        // resources/spans only change when a slot mirrors (UAV twin / fresh span); refresh then.
+        let mut past: Vec<usize> = Vec::new();
+        // `spans` = spans_replaced (remap gen); fresh spans_made must not force clean-table rescans.
         let mut dependencies = table_clean::Dependencies {
             memory: pool_gen,
             resources: self.resources_epoch.get(),
-            spans: self.spans_made.get(),
+            spans: self.spans_replaced.get(),
         };
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if mirrored_any {
                 dependencies.resources = self.resources_epoch.get();
-                dependencies.spans = self.spans_made.get();
+                dependencies.spans = self.spans_replaced.get();
             }
             let slot_promote = if !promote_typed {
                 quick_run::TypedPromote::None
@@ -7134,7 +7134,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            // Fresh spans bump `spans_made` only: mark under post-scan `spans_made`; replacements refuse.
+            // Fresh spans bump `spans_made` only (marks stay valid); replacements refuse.
             if live
                 && complete
                 && whole_all
@@ -7145,7 +7145,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let final_deps = table_clean::Dependencies {
                     memory: dependencies.memory,
                     resources: dependencies.resources,
-                    spans: self.spans_made.get(),
+                    spans: start_spans_replaced,
                 };
                 self.clean_tables.mark(table, final_deps);
                 if let Some(b) = batch.as_mut() {
@@ -14999,7 +14999,7 @@ mod tests {
             })
             .collect();
 
-        // Fresh span create during scan → mark clean under post-scan spans_made; second call skips.
+        // Fresh span create during scan → mark clean under spans_replaced; second call skips.
         {
             let h = NativeHost::new(super::mirror_tests::Recording::default());
             h.memory.mapped(VA, PAGE, &pools[0], PAGE);
@@ -15020,11 +15020,11 @@ mod tests {
             let deps = table_clean::Dependencies {
                 memory: h.memory.generation(),
                 resources: h.resources_epoch.get(),
-                spans: h.spans_made.get(),
+                spans: h.spans_replaced.get(),
             };
             assert!(
                 h.clean_tables.is_clean(table, deps),
-                "table must be marked clean under post-scan spans_made"
+                "table must be marked clean under spans_replaced"
             );
 
             let made = h.spans_made.get();
@@ -15035,15 +15035,11 @@ mod tests {
             assert!(h.clean_tables.is_clean(table, deps));
         }
 
-        // Span replacement during scan must refuse the clean mark.
+        // spans_replaced generation stamp: bump after a clean mark must stale it.
         {
             let h = NativeHost::new(super::mirror_tests::Recording::default());
             h.memory.mapped(VA, PAGE, &pools[0], PAGE);
             h.memory.mapped(VA + PAGE, PAGE, &pools[1], 0);
-            let _ = h.span(VA as u64, (2 * PAGE) as u64).unwrap();
-            assert_eq!(h.spans_made.get(), 1);
-            assert_eq!(h.spans_replaced.get(), 0);
-            h.memory.mapped(VA + PAGE, PAGE, &pools[2], 0);
 
             let records = [0u32; 128];
             let start = records.as_ptr() as u64;
@@ -15053,22 +15049,77 @@ mod tests {
             let table = (heap.start, Rc::as_ptr(&heap).cast(), 0, 16);
             let _scope = h.clean_tables.begin(true);
 
-            let replaced_before = h.spans_replaced.get();
             h.remirror_tables_with_batch(&roots, None, None);
+            let deps = h.batch_dependencies();
+            assert!(h.clean_tables.is_clean(table, deps));
+
+            h.spans_made.set(h.spans_made.get() + 1);
             assert!(
-                h.spans_replaced.get() > replaced_before,
-                "scan must replace the existing span"
+                h.clean_tables.is_clean(table, h.batch_dependencies()),
+                "spans_made-only must keep clean marks"
             );
-            let deps = table_clean::Dependencies {
-                memory: h.memory.generation(),
-                resources: h.resources_epoch.get(),
-                spans: h.spans_made.get(),
-            };
+            h.spans_replaced.set(h.spans_replaced.get() + 1);
             assert!(
-                !h.clean_tables.is_clean(table, deps),
-                "spans_replaced bump during scan must refuse clean mark"
+                !h.clean_tables.is_clean(table, h.batch_dependencies()),
+                "spans_replaced bump must stale clean marks"
             );
         }
+    }
+
+    /// Fresh spans on table B must not force table A to re-scan (spans_replaced generation stamp).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_clean_survives_spans_made_from_sibling_table() {
+        use crate::descriptor::{View, record};
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        const PAGE: usize = 65536;
+        const VA: usize = 0x25_5670_0000;
+        let pools: Vec<_> = (0..2)
+            .map(|i| PoolInfo {
+                id: i + 41,
+                base: 0x1001_8000 + i * 2 * PAGE,
+                len: 2 * PAGE,
+                memory_entry: None,
+            })
+            .collect();
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.memory.mapped(VA, PAGE, &pools[0], PAGE);
+        h.memory.mapped(VA + PAGE, PAGE, &pools[1], 0);
+
+        let records_a = [0u32; 128];
+        let records_b = [0u32; 128];
+        let start_a = records_a.as_ptr() as u64;
+        let start_b = records_b.as_ptr() as u64;
+        let heap_a = h.heap(HeapKind::Resource, start_a, 16).unwrap();
+        let heap_b = h.heap(HeapKind::Resource, start_b, 16).unwrap();
+        // Table A: plain empty slots (no span create). Table B: CBV that creates a fresh span.
+        record(start_b, View::Constant(VA as u64 + (PAGE as u64 - 16), 64));
+        let table_a = (heap_a.start, Rc::as_ptr(&heap_a).cast(), 0, 16);
+        let _scope = h.clean_tables.begin(true);
+
+        h.remirror_tables_with_batch(&[Some(Root::Table(heap_a.clone(), 0))], None, None);
+        let deps_after_a = h.batch_dependencies();
+        assert!(h.clean_tables.is_clean(table_a, deps_after_a));
+        assert_eq!(h.spans_made.get(), 0);
+        assert_eq!(h.spans_replaced.get(), 0);
+
+        h.remirror_tables_with_batch(&[Some(Root::Table(heap_b.clone(), 0))], None, None);
+        assert!(h.spans_made.get() >= 1, "table B must create a fresh span");
+        assert_eq!(h.spans_replaced.get(), 0);
+        let deps_after_b = h.batch_dependencies();
+        assert_eq!(deps_after_b, deps_after_a, "spans_made must not change clean deps");
+        assert!(
+            h.clean_tables.is_clean(table_a, deps_after_b),
+            "sibling fresh span must leave table A clean"
+        );
+
+        heap_a.heap.borrow_mut().clear();
+        h.remirror_tables_with_batch(&[Some(Root::Table(heap_a.clone(), 0))], None, None);
+        assert!(
+            heap_a.heap.borrow().is_empty(),
+            "clean hit must not remirror table A after sibling spans_made"
+        );
     }
 
     /// Seed a mem_dep `CachedMirror` for refresh_spans floor tests.
@@ -15292,7 +15343,7 @@ mod tests {
         let deps0 = table_clean::Dependencies {
             memory: h.memory.generation(),
             resources: h.resources_epoch.get(),
-            spans: h.spans_made.get(),
+            spans: h.spans_replaced.get(),
         };
         assert!(
             h.clean_tables.is_clean(table, deps0),
