@@ -34,6 +34,9 @@
 
 use super::super::{Bin, Cast, Const, Module, Op, TypeDef, V, pred};
 
+/// Above this, skip O(N²) `MEM_FWD | BARRIERS | LOADS` late passes; 129 KB shaders hang without it.
+const LATE_MEM_INST_LIMIT: usize = 8_192;
+
 /// What is known of a 32-bit value's zeros: a set of [`Zero::NEVER`] and [`Zero::PLUS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Zero(u8);
@@ -71,13 +74,13 @@ impl Module {
     /// by its `FMax`/`FMin`. Returns whether one was replaced.
     pub(super) fn zero_sign(&mut self) -> bool {
         let mut any = false;
-        let late = super::EXT_FOLD
-            | super::FOLD
-            | super::REUSE
-            | super::MEM_FWD
-            | super::BARRIERS
-            | super::LOADS;
-        for _ in 0..3 {
+        let fast = super::EXT_FOLD | super::FOLD | super::REUSE;
+        let (late, iters) = if self.insts.len() <= LATE_MEM_INST_LIMIT {
+            (fast | super::MEM_FWD | super::BARRIERS | super::LOADS, 3)
+        } else {
+            (fast, 1)
+        };
+        for _ in 0..iters {
             if !self.merge(late) {
                 break;
             }
@@ -112,7 +115,7 @@ impl Module {
     /// loop prove it).
     fn zero_facts(&self) -> Vec<Zero> {
         let mut facts = vec![Zero::ALL; self.insts.len()];
-        loop {
+        for _ in 0..64 {
             let mut changed = false;
             for blk in &self.blocks {
                 for &i in blk.phis.iter().chain(&blk.body) {
@@ -127,6 +130,8 @@ impl Module {
                 return facts;
             }
         }
+        // Did not converge: conservative bottom — partial result over-approximates, so discard it.
+        vec![Zero::NONE; self.insts.len()]
     }
 
     /// What the module notes' rules give for instruction `i` from the facts so far.
@@ -578,5 +583,29 @@ mod tests {
         });
         assert_eq!(selects.count(), 1);
         m.write();
+    }
+
+    #[test]
+    fn small_module_full_late_passes_drop_fabs_fixup() {
+        let mut k = kit();
+        let (x, y) = (k.load(0), k.load(1));
+        let (ax, ay) = (k.fabs(x), k.fabs(y));
+        let r = k.max_min(true, ax, ay);
+        k.store(r);
+        assert_eq!(k.selects_after(ZERO_SIGN), 0, "full late passes must drop the FAbs fixup");
+    }
+
+    #[test]
+    fn large_module_fast_path_preserves_literal_never_zero_optimisation() {
+        // 1.0f32 has magnitude bits set so Zero::NEVER fires from literal facts alone — no MEM_FWD.
+        let mut k = kit();
+        let mut v = k.load(0);
+        for _ in 0..super::LATE_MEM_INST_LIMIT + 10 {
+            v = k.fabs(v);
+        }
+        let c = k.m.f32(0x3F80_0000);
+        let r = k.max_min(true, c, v);
+        k.store(r);
+        assert_eq!(k.selects_after(ZERO_SIGN), 0, "literal never-zero must eliminate fixup on fast path");
     }
 }
