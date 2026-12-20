@@ -6211,13 +6211,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// host again for a heap-indexed read: a covered copy is placed again (the title still reads
     /// it, so the placement that covered it does not cover it again), an evicted or pending one
     /// made.
-    fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) {
+    pub(crate) fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) {
         if self.host.is_covered(key) {
             self.host.placed_again(key);
             self.covered_history.revived(key);
         }
         match placed {
             Some((address, res)) if !self.host.knows(key) || self.host.texture_at(key).is_none() => {
+                if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) {
+                    self.realize(key);
+                    return;
+                }
                 let Some(info) = crate::resource::placed_info(address, &res) else {
                     if self.pending.contains_key(&key) {
                         self.realize(key);

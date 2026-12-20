@@ -2899,6 +2899,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return false;
         }
         if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) {
+            // Re-register in `self.host` if a prior release/alias dropped the host mapping while
+            // `Title` still owns the texture, otherwise `mirror_index` stays `mir=none` forever.
+            if self.host.texture_at(key).is_none() {
+                let live = self.textures.get(&key).map(|t| (t.texture.clone(), &t.info, t.dropped)).or_else(|| {
+                    let (owner, info) = self.copies_of.get(&key)?;
+                    let t = self.textures.get(owner)?;
+                    Some((t.texture.clone(), info, self.host.dropped_count(*owner)))
+                });
+                if let Some((tex, info, dropped)) = live {
+                    self.host.register_texture(key, &tex);
+                    if let Some(desc) = info.host_desc_without(dropped) {
+                        if desc.format.is_depth() {
+                            self.host.register_depth(key, &tex, &desc);
+                        } else if desc.render_target {
+                            self.host.register_attachable(key);
+                        }
+                        self.host.set_dropped_levels(key, dropped, desc.mips);
+                    }
+                }
+            }
             return true;
         }
         let Some(info) = self.pending.remove(&key) else {
@@ -3716,6 +3736,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         for (address, placed, _) in gone.into_iter().chain(heirs) {
+            self.shared_by_view.remove(&placed);
+            if self.textures.contains_key(&placed) || self.copies_of.contains_key(&placed) {
+                continue;
+            }
             if self.placed.get(&address).is_some_and(|&(k, _)| k == placed) {
                 self.placed.remove(&address);
             }

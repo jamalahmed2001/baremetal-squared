@@ -6537,3 +6537,32 @@ fn gpu_detile_dispatch_hook_routes_and_falls_back_cleanly() {
     pools.pool_released(&pool_info);
     drop(backing);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn make_for_heap_read_reregisters_placed_texture_dropped_from_host() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x55);
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at + 12 * 32), key);
+    assert!(t.host.mirror(at + 12 * 32).unwrap());
+    assert_eq!(heap.shows_at(12), Some(key));
+
+    // Simulate asymmetric host release while `Title::textures` still tracks `key` (the exact
+    // `placed=true covered=false evicted=false mir="mir=none" shown_now=false` state).
+    t.host.release_resource(key);
+    assert!(t.host.texture_at(key).is_none());
+    assert!(!t.host.mirror_index(&heap, 12));
+    assert_eq!(t.host.entry_mirror_status(&heap, 12, Some(key)).1, "mir=none");
+
+    t.make_for_heap_read(key, Some((pool.va(0), words)));
+    assert!(t.host.texture_at(key).is_some(), "realize must re-register owned texture in host");
+    let now = t.host.mirror_index(&heap, 12) && heap.shows_at(12) == Some(key);
+    assert!(now, "mirror_index must recover placed slot instead of staying shown_now=false");
+    assert_eq!(t.host.entry_mirror_status(&heap, 12, Some(key)).1, "mir=ok");
+}
