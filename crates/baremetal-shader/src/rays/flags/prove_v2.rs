@@ -491,7 +491,8 @@ impl<'a> Cx<'a> {
                             Some(n) if node.is_none() => node = Some(n),
                             Some(_) => return None,
                             // A base: nothing a node test returned, and the
-                            // wave's one where broadcast.
+                            // wave's one where broadcast. No `base<<8`≅`<<5`
+                            // bypass (2d7b7b9cc): tainted bases corrupted RTGI.
                             None => {
                                 if self.nodes.abs_at(w, d) != Abs::Clean
                                     || uniform && !matches!(op, Operand::Scalar { .. })
