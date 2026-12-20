@@ -406,6 +406,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     batch_guest_scratch: RefCell<descriptor_batch::BatchGuestScratch>,
     /// Recycled [`descriptor_batch::Check`] across submissions (retains HashMap capacity).
     batch_check_scratch: RefCell<descriptor_batch::Check>,
+    /// Cross-execute generation-stamped 64-slot digests for remirror dirty-range skip.
+    remirror_skip: RefCell<descriptor_batch::RemirrorSkip>,
     /// Main-thread heap GPU lookup table for parallel prep (cleared each fill).
     #[cfg(target_os = "macos")]
     parallel_prep_heap_gpus: RefCell<Vec<(*const (), u64, u64, u64, u64)>>,
@@ -1646,6 +1648,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_views: RefCell::new(quick_run::Views::new()),
             batch_guest_scratch: RefCell::default(),
             batch_check_scratch: RefCell::default(),
+            remirror_skip: RefCell::default(),
             #[cfg(target_os = "macos")]
             parallel_prep_heap_gpus: RefCell::default(),
             #[cfg(target_os = "macos")]
@@ -3758,9 +3761,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
     }
 
+    fn invalidate_remirror(&self, heap_start: u64, first: usize, end: usize) {
+        self.clean_tables.invalidate(heap_start, first, end);
+        let heaps = self.heaps.borrow();
+        for h in heaps.iter() {
+            if h.start == heap_start {
+                self.remirror_skip
+                    .borrow_mut()
+                    .mark_range_dirty(Rc::as_ptr(h).cast(), first, end);
+            }
+        }
+    }
+
     /// The title released the heap whose descriptors start at `start`.
     pub fn drop_heap(&self, start: u64) {
-        self.clean_tables.invalidate(start, 0, usize::MAX);
+        self.invalidate_remirror(start, 0, usize::MAX);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start { h.records.set(super::list::Records::Released); }
@@ -4000,7 +4015,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.pending_mirror.borrow_mut().remove(&index);
                     heap.title_views.borrow_mut().remove(&index);
                     heap.typed_pending.borrow_mut().set(index, false, false);
-                    self.clean_tables.invalidate(heap.start, index, index + 1);
+                    self.invalidate_remirror(heap.start, index, index + 1);
                     self.backend.clear_entry(&heap.heap, index);
                     self.cleared.set(self.cleared.get() + 1);
                 }
@@ -4312,7 +4327,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
-        self.clean_tables.invalidate(heap.start, index, index + 1);
+        self.invalidate_remirror(heap.start, index, index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
         let record = if readable {
@@ -4452,7 +4467,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mirrored = hoist_stamps.then(|| heap.mirrored.borrow());
                 let pending = (hoist_stamps && guest_heap).then(|| heap.pending_mirror.borrow());
                 for (_, index, handle, readable, want) in &ops[run_start..run_end] {
-                    self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                    self.invalidate_remirror(heap.start, *index, *index + 1);
                     let (record, guest) = if *readable {
                         if guest_heap && *index < heap.count {
                             // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
@@ -4896,8 +4911,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(
-                "BAREMETAL_OFFLOCK_PREP={}: remirror stamp-select with TITLE released (s334)",
-                if super::offlock_prep::checking() { "check" } else { "1" }
+                title_split = super::offlock_prep::title_split_enabled(),
+                offlock_prep = super::offlock_prep::enabled(),
+                check = super::offlock_prep::unlock_checking(),
+                "remirror stamp-select with TITLE released (s334 / TITLE_SPLIT)"
             );
         });
         let stamps: Vec<Option<StampSnap>> = {
@@ -4946,13 +4963,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 false,
             )
         });
-        if super::offlock_prep::checking() {
+        if super::offlock_prep::unlock_checking() {
             let serial = self.select_changed_indices_serial(heap, indices, records, dependencies);
             if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
                 tracing::warn!(
                     offlock = offlock.len(),
                     serial = serial.len(),
-                    "BAREMETAL_OFFLOCK_PREP=check: remirror select mismatch; using locked select"
+                    "TITLE_SPLIT/OFFLOCK_PREP=check: remirror select mismatch; using locked select"
                 );
                 return Some(serial);
             }
@@ -6894,6 +6911,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 gaps.clear();
                 gaps.push((*at, end));
             }
+            // Generation-stamped 64-slot digests: drop unchanged aligned blocks from the scan.
+            if live
+                && self.records_readable(h)
+                && h.kind == HeapKind::Resource
+                && h.count >= 64
+                && !gaps.is_empty()
+            {
+                let identity = Rc::as_ptr(h).cast::<()>();
+                let step = Self::step(h.kind) as u64;
+                let mut skip = self.remirror_skip.borrow_mut();
+                let filtered = skip.filter_gaps(identity, &gaps, dependencies, |block| {
+                    let base = (h.start + (block as u64) * 64 * step) as *const u8;
+                    Some(descriptor_batch::hash_block_headers(base))
+                });
+                gaps = filtered;
+            }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
                 if let Some(b) = batch.as_mut() {
@@ -7028,11 +7061,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None
                 };
                 #[cfg(target_os = "macos")]
-                let offlock_prep = super::offlock_prep::enabled();
+                let offlock_prep = super::offlock_prep::unlock_enabled();
                 #[cfg(not(target_os = "macos"))]
                 let offlock_prep = false;
                 if offlock_prep {
-                    // s334: stamp-select on owned snaps with TITLE released; classify only hits.
+                    // s334 / TITLE_SPLIT: stamp-select with TITLE released; classify only hits.
                     let indices: Vec<usize> = if let Some(batch) = batch.as_ref()
                         && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                     {
@@ -7150,6 +7183,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.clean_tables.mark(table, final_deps);
                 if let Some(b) = batch.as_mut() {
                     b.note_clean(table, final_deps);
+                }
+                if self.records_readable(h) && h.kind == HeapKind::Resource && h.count >= 64 {
+                    let identity = Rc::as_ptr(h).cast::<()>();
+                    let step = Self::step(h.kind) as u64;
+                    let mut skip = self.remirror_skip.borrow_mut();
+                    let mut block = if (*at & 63) == 0 {
+                        *at >> 6
+                    } else {
+                        (*at >> 6) + 1
+                    };
+                    while (block << 6) + 64 <= end {
+                        let base = (h.start + (block as u64) * 64 * step) as *const u8;
+                        skip.commit_block(
+                            identity,
+                            block,
+                            descriptor_batch::hash_block_headers(base),
+                            final_deps,
+                        );
+                        block += 1;
+                    }
                 }
             }
             causes.reads_failed = reads_failed;

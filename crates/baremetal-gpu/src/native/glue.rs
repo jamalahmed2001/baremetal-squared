@@ -180,9 +180,10 @@ impl TitleGuard {
     }
 }
 
-/// Run `f` with TITLE unlocked when OFFLOCK_PREP is on and this thread holds TITLE.
+/// Run `f` with TITLE unlocked when OFFLOCK_PREP or `BAREMETAL_TITLE_SPLIT=1` is on and this
+/// thread holds TITLE. Flag-off matches base: `f` runs inline with TITLE still held.
 pub(crate) fn with_title_unlocked<R>(f: impl FnOnce() -> R) -> R {
-    if !super::offlock_prep::enabled() {
+    if !super::offlock_prep::unlock_enabled() {
         return f();
     }
     CURRENT_TITLE_GUARD.with(|cell| {
@@ -328,24 +329,32 @@ impl Drop for SubmitPumpCoalesce {
 }
 
 fn lock(kind: Metric) -> TitleGuard {
-    super::offlock_prep::wait_gate();
     struct WaiterGuard;
     impl Drop for WaiterGuard {
         fn drop(&mut self) {
             TITLE_WAITERS.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    let waiting = frame_time::start();
-    let guard = match TITLE.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            TITLE_WAITERS.fetch_add(1, Ordering::AcqRel);
-            let _waiter = WaiterGuard;
-            TITLE.lock().unwrap_or_else(|e| e.into_inner())
+    // Re-check PREP_GATE after TITLE: a waiter that passed wait_gate() before prep re-entered
+    // must release TITLE and wait, so no thread holds TITLE while an off-lock prep is active.
+    let (guard, held) = loop {
+        super::offlock_prep::wait_gate();
+        let waiting = frame_time::start();
+        let guard = match TITLE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                TITLE_WAITERS.fetch_add(1, Ordering::AcqRel);
+                let _waiter = WaiterGuard;
+                TITLE.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        if !super::offlock_prep::gate_busy() {
+            let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
+            break (guard, held);
         }
+        drop(guard);
     };
-    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain_retired();
     guard.drain_resources();
@@ -1080,6 +1089,11 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
+    // Same TOCTOU close as `lock`: never return a TITLE guard while prep is active.
+    if super::offlock_prep::gate_busy() {
+        drop(guard);
+        return None;
+    }
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain_retired();
@@ -1206,7 +1220,7 @@ fn with_title_untraced<R>(
     f: impl FnOnce(&mut MetalTitle) -> R,
 ) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
-    super::offlock_prep::wait_gate();
+    // `lock` waits on PREP_GATE and re-checks after acquiring TITLE.
     let mut guard = lock(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
