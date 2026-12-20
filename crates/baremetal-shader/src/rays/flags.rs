@@ -717,6 +717,7 @@ impl std::ops::Index<&Value> for Defs<'_> {
 }
 
 /// Operand `op` of `inst` as a value, or a constant.
+#[derive(Clone, Copy)]
 enum Arg {
     Value(Value),
     Const(u32),
@@ -866,7 +867,7 @@ fn operand_demands(inst: &ir::Inst, d: u32) -> Result<Vec<(Value, u32)>, &'stati
         ("v_xor_b32" | "s_xor_b32", 2) => vec![d, d],
         (
             "v_add_nc_u32" | "v_add_u32" | "s_add_u32" | "s_add_i32" | "v_sub_nc_u32" | "s_sub_u32"
-            | "s_sub_i32" | "s_mul_i32",
+            | "s_sub_i32" | "s_mul_i32" | "v_mul_lo_u32",
             2,
         ) => vec![upto(d); 2],
         ("v_mul_i32_i24" | "v_mul_u32_u24", 2) => vec![upto(d) & 0xff_ffff; 2],
@@ -1288,7 +1289,7 @@ impl<'a> Cx<'a> {
 
     /// The flag words the judge loop makes: `(word, insert)` of each
     /// `v_bfi_b32 word, 60, insert, base` its field reads reach.
-    fn flag_words(&self) -> Vec<(Value, Value)> {
+    fn flag_words(&self) -> Vec<(Value, Arg)> {
         let mut out = Vec::new();
         for (_, inst) in self.region_insts() {
             if inst.name() != "v_bfi_b32" {
@@ -1300,7 +1301,7 @@ impl<'a> Cx<'a> {
             if constant(m) != Some(0x3c) {
                 continue;
             }
-            if let (Some(w), Some(Arg::Value(y))) = (inst.writes.first(), arg(inst, y)) {
+            if let (Some(w), Some(y)) = (inst.writes.first(), arg(inst, y)) {
                 out.push((w.1, y));
             }
         }
@@ -1446,7 +1447,7 @@ impl<'a> Cx<'a> {
         out
     }
 
-    fn reads_field(&self, words: &[(Value, Value)], name: &str, offset: u32) -> bool {
+    fn reads_field(&self, words: &[(Value, Arg)], name: &str, offset: u32) -> bool {
         let made: FxHashSet<Value> = words.iter().map(|w| w.0).collect();
         self.field_reads(name, offset).iter().any(|&(_, w)| {
             self.word_web(w)
@@ -1460,7 +1461,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The fold of every field read's flag words, checked to agree.
-    fn fold(&self, words: &[(Value, Value)]) -> Result<Rows, &'static str> {
+    fn fold(&self, words: &[(Value, Arg)]) -> Result<Rows, &'static str> {
         let reads: Vec<Value> = self
             .field_reads("v_bfe_i32", 2)
             .into_iter()
@@ -1470,7 +1471,7 @@ impl<'a> Cx<'a> {
         if reads.is_empty() {
             return Err("no flag field read");
         }
-        let made: FxHashMap<Value, Value> = words.iter().copied().collect();
+        let made: FxHashMap<Value, Arg> = words.iter().copied().collect();
         let mut rows: Option<Rows> = None;
         for w in reads {
             // In value order: which reason a failure gives ([`Analysis::why`]) must not
@@ -1479,7 +1480,18 @@ impl<'a> Cx<'a> {
             web.sort_unstable();
             for v in web {
                 let Some(&y) = made.get(&v) else { continue };
-                let r = self.fold_insert(y, None, self.defs.get(&v).copied())?;
+                let r = match y {
+                    Arg::Value(y) => self.fold_insert(y, None, self.defs.get(&v).copied())?,
+                    // Only ForceNonOpaque consts: other k unlock opaque_path with no flags leaf.
+                    Arg::Const(k) => {
+                        let opacity = k >> 4 & 3;
+                        if opacity != 2 {
+                            return Err("a constant flag word");
+                        }
+                        let cull = ((k >> 2 & 3) as i32) << 30 >> 30;
+                        [(cull, opacity); 16]
+                    }
+                };
                 if rows.is_some_and(|x| x != r) {
                     return Err("flag words that disagree");
                 }
@@ -1496,7 +1508,7 @@ impl<'a> Cx<'a> {
     /// proven to read no bit of that value beyond [`DYNAMIC_RAY_BITS`]
     /// ([`Self::ray_bits_read`]): the rows of a combo are then those of
     /// every ray with it. The words must agree on both.
-    fn fold_dynamic(&self, words: &[(Value, Value)]) -> Result<(Value, [Rows; 16]), &'static str> {
+    fn fold_dynamic(&self, words: &[(Value, Arg)]) -> Result<(Value, [Rows; 16]), &'static str> {
         let reads: Vec<Value> = self
             .field_reads("v_bfe_i32", 2)
             .into_iter()
@@ -1506,12 +1518,15 @@ impl<'a> Cx<'a> {
         if reads.is_empty() {
             return Err("no flag field read");
         }
-        let made: FxHashMap<Value, Value> = words.iter().copied().collect();
+        let made: FxHashMap<Value, Arg> = words.iter().copied().collect();
         let mut out: Option<(Value, [Rows; 16])> = None;
         for w in reads {
             let web = self.word_web(w)?;
             for v in web {
                 let Some(&y) = made.get(&v) else { continue };
+                let Arg::Value(y) = y else {
+                    return Err("a constant flag word");
+                };
                 let ray = self.ray_leaf(y)?;
                 if self.ray_bits_read(y, ray)? & !DYNAMIC_RAY_BITS != 0 {
                     return Err("a flag word made of more of the ray's flags than its culling and opacity");
@@ -1852,7 +1867,7 @@ impl<'a> Cx<'a> {
             ("v_bfi_b32", [m, x, y]) => m & x | !m & y,
             ("v_mul_i32_i24", [x, y]) => i24(*x).wrapping_mul(i24(*y)) as u32,
             ("v_mul_u32_u24", [x, y]) => (x & 0xff_ffff).wrapping_mul(y & 0xff_ffff),
-            ("s_mul_i32", [x, y]) => x.wrapping_mul(*y),
+            ("s_mul_i32" | "v_mul_lo_u32", [x, y]) => x.wrapping_mul(*y),
             ("v_and_or_b32", [x, m, y]) => x & m | y,
             ("v_lshl_or_b32", [x, s, y]) => x << (s & 31) | y,
             ("v_lshl_add_u32", [x, s, y]) => (x << (s & 31)).wrapping_add(*y),
@@ -1863,8 +1878,9 @@ impl<'a> Cx<'a> {
     }
 
     /// Whether the judge short-circuits on opacity: `v_and_or_b32 x, t, 1,
-    /// o` with `o` the opacity field of a flag word, and `x` compared with 1.
-    fn short_circuit(&self, words: &[(Value, Value)]) -> bool {
+    /// o` (or commuted `1, t, o`) with `o` the opacity field of a flag word,
+    /// and `x` compared with 1.
+    fn short_circuit(&self, words: &[(Value, Arg)]) -> bool {
         let made: FxHashSet<Value> = words.iter().map(|w| w.0).collect();
         let opacity: FxHashSet<Value> = self
             .field_reads("v_bfe_u32", 4)
@@ -1880,13 +1896,14 @@ impl<'a> Cx<'a> {
             if inst.name() != "v_and_or_b32" {
                 continue;
             }
-            let Some([t, one, o]) = plain_src(inst) else {
+            let Some([a, b, o]) = plain_src(inst) else {
                 continue;
             };
-            let from_load =
-                matches!(arg(inst, t), Some(Arg::Value(v)) if self.loaded_dword(v).is_some());
-            if constant(one) == Some(1)
-                && from_load
+            let load_and_one = |t: &Operand, one: &Operand| {
+                constant(one) == Some(1)
+                    && matches!(arg(inst, t), Some(Arg::Value(v)) if self.loaded_dword(v).is_some())
+            };
+            if (load_and_one(a, b) || load_and_one(b, a))
                 && matches!(arg(inst, o), Some(Arg::Value(o)) if opacity.contains(&o))
                 && let Some(w) = inst.writes.first()
             {
@@ -1898,7 +1915,11 @@ impl<'a> Cx<'a> {
             (n.starts_with("v_cmp_ne_u32")
                 || n.starts_with("v_cmpx_ne_u32")
                 || n.starts_with("v_cmp_eq_u32")
-                || n.starts_with("v_cmpx_eq_u32"))
+                || n.starts_with("v_cmpx_eq_u32")
+                || n.starts_with("v_cmp_ne_i32")
+                || n.starts_with("v_cmpx_ne_i32")
+                || n.starts_with("v_cmp_eq_i32")
+                || n.starts_with("v_cmpx_eq_i32"))
                 && plain_src(inst).is_some_and(|src| {
                     let ones = src.iter().filter(|op| constant(op) == Some(1)).count();
                     let tested = src.iter().any(
@@ -3751,6 +3772,70 @@ mod tests {
             None
         );
         assert!(dynamic_at(D_DYNAMIC).is_some());
+    }
+
+    #[test]
+    fn v_mul_lo_u32_folds_like_s_mul_i32_in_flag_words() {
+        let mut a = Asm::default();
+        instance_flags_load(&mut a);
+        a.vop2("v_lshrrev_b32", 1, K(24), 1);
+        a.vop2("v_xor_b32", 2, K(1), 1);
+        a.vop3("v_bfe_i32", 2, &[V(2), K(0), K(2)]);
+        a.vop2("v_and_b32", 3, K(1), 2);
+        a.vop3("v_mul_lo_u32", 2, &[V(2), V(3)]);
+        a.vop2("v_and_b32", 2, K(3), 2);
+        a.vop3("v_and_or_b32", 5, &[K(12), V(1), V(2)]);
+        a.vop2("v_lshlrev_b32", 5, K(2), 5);
+        let at = a.vop3("v_bfi_b32", 7, &[K(60), V(5), V(8)]);
+        a.end();
+        let p = build(&a);
+        let rows = fold_at(&p, at).unwrap();
+        assert_eq!(match_cull(&rows), Some(Cull::Back));
+        assert_eq!(match_opacity(&rows), Some(Opacity::None));
+    }
+
+    #[test]
+    fn constant_force_non_opaque_bfi_and_commuted_short_circuit_prove_dxr_mask() {
+        let mut a = Asm::default();
+        let top = a.at();
+        a.vop3("v_bfi_b32", 7, &[K(60), K(32), V(8)]);
+        a.vop3("v_bfe_i32", 9, &[V(7), K(2), K(2)]);
+        a.vop3("v_bfe_u32", 10, &[V(7), K(4), K(2)]);
+        a.global("global_load_dword", 11, 20, 0, 0);
+        a.vop3("v_and_or_b32", 12, &[K(1), V(11), V(10)]);
+        a.vop3("v_cmpx_ne_i32", 126, &[K(1), V(12)]);
+        a.end();
+        let p = build(&a);
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
+        let lanes = crate::structure::structure(&p).ok();
+        let prep = Prep::new(&p, lanes.as_ref());
+        let cx = Cx::new(&p, &prep, &all, &all, false, &[site(&p, top)]);
+        let words = cx.flag_words();
+        assert_eq!(words.len(), 1);
+        assert!(cx.short_circuit(&words));
+        let rows = cx.fold(&words).unwrap();
+        assert_eq!(match_cull(&rows), Some(Cull::None));
+        assert_eq!(match_opacity(&rows), Some(Opacity::ForceNonOpaque));
+        assert!(cx.fold_dynamic(&words).is_err());
+    }
+
+    #[test]
+    fn constant_force_opaque_bfi_insert_is_rejected() {
+        let mut a = Asm::default();
+        let top = a.at();
+        // k=16: bits 5:4 = ForceOpaque — must not unlock opaque_path without a flags leaf.
+        a.vop3("v_bfi_b32", 7, &[K(60), K(16), V(8)]);
+        a.vop3("v_bfe_i32", 9, &[V(7), K(2), K(2)]);
+        a.vop3("v_bfe_u32", 10, &[V(7), K(4), K(2)]);
+        a.end();
+        let p = build(&a);
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
+        let lanes = crate::structure::structure(&p).ok();
+        let prep = Prep::new(&p, lanes.as_ref());
+        let cx = Cx::new(&p, &prep, &all, &all, false, &[site(&p, top)]);
+        let words = cx.flag_words();
+        assert_eq!(words.len(), 1);
+        assert!(cx.fold(&words).is_err());
     }
 }
 
