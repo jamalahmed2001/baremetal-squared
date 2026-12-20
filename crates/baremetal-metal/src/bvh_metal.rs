@@ -533,6 +533,41 @@ fn rt_scratch_per_job_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_SCRATCH_PER_JOB").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_METAL_RT_TLAS_DEDUP=0`: disable unchanged-instance TLAS GPU-build skip (default ON).
+/// Skips only when Metal instance-descriptor bytes + child AS resource ids + BLAS generations
+/// match the live TLAS for that guest VA (bit-identical acceleration structure).
+fn tlas_input_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_TLAS_DEDUP").as_deref() != Ok("0"))
+}
+
+/// Fingerprint of normalized Metal TLAS inputs (instance descriptors + child RIDs + BLAS gens).
+/// Child resource ids catch PERFORM_UPDATE ring-slot BLAS swaps that keep the same content hash.
+pub(crate) fn tlas_metal_fingerprint(
+    records: &[MTLAccelerationStructureUserIDInstanceDescriptor],
+    child_rids: &[u64],
+    blas_gens: &[u64],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    records.len().hash(&mut h);
+    for r in records {
+        for col in &r.transformationMatrix.columns {
+            col.x.to_bits().hash(&mut h);
+            col.y.to_bits().hash(&mut h);
+            col.z.to_bits().hash(&mut h);
+        }
+        r.options.bits().hash(&mut h);
+        r.mask.hash(&mut h);
+        r.intersectionFunctionTableOffset.hash(&mut h);
+        r.accelerationStructureIndex.hash(&mut h);
+        r.userID.hash(&mut h);
+    }
+    child_rids.hash(&mut h);
+    blas_gens.hash(&mut h);
+    h.finish()
+}
+
 /// `BAREMETAL_METAL_RT_TLAS_USAGE`: PreferFastIntersection (default), `fast` = PreferFastBuild, `none`.
 fn tlas_usage() -> MTLAccelerationStructureUsage {
     static USAGE: std::sync::OnceLock<MTLAccelerationStructureUsage> = std::sync::OnceLock::new();
@@ -717,10 +752,14 @@ pub struct BvhMetalCache {
     tlas_resolve_scratch: Vec<Option<Rc<MetalBvh>>>,
     /// Reused Metal instance-descriptor records for TLAS builds (grow-only).
     tlas_records_scratch: Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
+    /// Guest VA → last Metal TLAS input fingerprint (instance descs + child RIDs + BLAS gens).
+    tlas_input_fp: HashMap<u64, u64>,
     built: u64,
     cached: u64,
     /// Static BLAS rebuilds skipped (`geom_sig` match, `!is_update`).
     deduped: u64,
+    /// TLAS GPU builds skipped (byte-identical Metal instance descs + BLAS gens/RIDs).
+    tlas_deduped: u64,
     /// In-place BLAS refits / rebuilds that reused an existing `MTLAccelerationStructure`.
     refitted: u64,
     /// Two-phase async static BLAS compaction: size queries encoded into the open `pending_cb`.
@@ -764,6 +803,11 @@ impl BvhMetalCache {
 
     pub fn deduped(&self) -> u64 {
         self.deduped
+    }
+
+    /// TLAS GPU builds skipped by Metal instance-descriptor + BLAS-generation fingerprint.
+    pub fn tlas_deduped(&self) -> u64 {
+        self.tlas_deduped
     }
 
     pub fn refitted(&self) -> u64 {
@@ -969,9 +1013,11 @@ impl BvhMetalCache {
             self.top.remove(&(va, hash));
             self.tlas_pool.remove(&va);
             self.tlas_slots.remove(&va);
+            self.tlas_input_fp.remove(&va);
         }
         self.tlas_pool.retain(|va, _| keep.contains_key(va));
         self.top.retain(|(va, _), _| keep.contains_key(va));
+        self.tlas_input_fp.retain(|va, _| keep.contains_key(va));
     }
 
     fn end_pending_as_encoder(&mut self) {
@@ -2069,6 +2115,70 @@ impl BvhMetalCache {
             self.touch_tlas_blas_refs(instances);
             return Ok(self.top.get(&key).expect("contains"));
         }
+
+        // Resolve BLAS children + generations once; fingerprint may skip the GPU TLAS build when
+        // FEED_BLAS_EPOCH (or other) changes content_hash without touching Metal inputs.
+        let mut resolved = std::mem::take(&mut self.tlas_resolve_scratch);
+        resolved.clear();
+        resolved.reserve(instances.len());
+        let mut blas_gens = Vec::with_capacity(instances.len());
+        for inst in instances {
+            let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
+            let hash = self
+                .bottom_generation
+                .get(&inst.blas_va)
+                .copied()
+                .or_else(|| self.bottom_generation.get(&root).copied());
+            blas_gens.push(hash.unwrap_or(0));
+            let child = hash.and_then(|h| {
+                self.bottom
+                    .get(&(inst.blas_va, h))
+                    .or_else(|| self.bottom.get(&(root, h)))
+                    .cloned()
+            });
+            resolved.push(child);
+        }
+
+        let dev = queue.device();
+        let prepared = collect_live_tlas_records(instances, |i| {
+            resolved
+                .get(i)
+                .and_then(|o| o.as_deref())
+                .filter(|c| std::ptr::eq(&*c.structure.device(), &*dev))
+        });
+        let (records, children, input_fp) = match prepared {
+            Ok((records, children)) => {
+                let child_rids: Vec<u64> = children
+                    .iter()
+                    .map(|c| resource_id_public(c.gpuResourceID()))
+                    .collect();
+                let fp = tlas_metal_fingerprint(&records, &child_rids, &blas_gens);
+                if tlas_input_dedup_enabled()
+                    && self.tlas_input_fp.get(&guest_va) == Some(&fp)
+                    && let Some(&live_hash) = self.top_generation.get(&guest_va)
+                    && let Some(existing) = self.top.get(&(guest_va, live_hash))
+                {
+                    let clone = MetalTlas {
+                        structure: existing.structure.clone(),
+                        instance_nodes: existing.instance_nodes.clone(),
+                        children: existing.children.clone(),
+                    };
+                    self.tlas_records_scratch = records;
+                    self.tlas_resolve_scratch = resolved;
+                    self.tlas_deduped = self.tlas_deduped.wrapping_add(1);
+                    self.cached = self.cached.wrapping_add(1);
+                    self.touch_tlas_blas_refs(instances);
+                    self.set_latest_tlas(guest_va, content_hash, clone);
+                    return Ok(self.top.get(&key).expect("just remapped"));
+                }
+                (records, children, Some(fp))
+            }
+            Err(e) => {
+                self.tlas_resolve_scratch = resolved;
+                return Err(e);
+            }
+        };
+
         self.tlas_misses = self.tlas_misses.wrapping_add(1);
         // Avoid 64 MiB compact drains on every transform-hashed TLAS miss (STATIC_CAP RTGI).
         if should_drain_compactions_on_tlas_miss(
@@ -2079,34 +2189,13 @@ impl BvhMetalCache {
             self.drain_ready_compactions(queue);
         }
         let tlas = {
-            let mut resolved = std::mem::take(&mut self.tlas_resolve_scratch);
-            resolved.clear();
-            resolved.reserve(instances.len());
-            for inst in instances {
-                let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
-                let hash = self
-                    .bottom_generation
-                    .get(&inst.blas_va)
-                    .copied()
-                    .or_else(|| self.bottom_generation.get(&root).copied());
-                let child = hash.and_then(|h| {
-                    self.bottom
-                        .get(&(inst.blas_va, h))
-                        .or_else(|| self.bottom.get(&(root, h)))
-                        .cloned()
-                });
-                resolved.push(child);
-            }
-            let built = build_live_tlas(
-                self,
-                queue,
-                guest_va,
-                instances,
-                |i| resolved.get(i).and_then(|o| o.as_deref()),
-            );
+            let built = build_live_tlas_from_records(self, queue, guest_va, records, children);
             self.tlas_resolve_scratch = resolved;
             built?
         };
+        if let Some(fp) = input_fp {
+            self.tlas_input_fp.insert(guest_va, fp);
+        }
         // Pooled rebuilds reuse AS memory; only count a fresh guest VA as "built".
         if !self.top_generation.contains_key(&guest_va) {
             self.built += 1;
@@ -2580,6 +2669,11 @@ impl crate::metal::Metal {
     /// Static BLAS rebuilds skipped by geometry-signature dedup.
     pub fn hw_rt_blas_deduped(&self) -> u64 {
         self.bvh_metal.borrow().deduped()
+    }
+
+    /// TLAS GPU builds skipped by identical Metal instance descs + BLAS gens/RIDs.
+    pub fn hw_rt_tlas_deduped(&self) -> u64 {
+        self.bvh_metal.borrow().tlas_deduped()
     }
 
     /// Live TLAS; publishes as latest bind target.
@@ -3318,32 +3412,28 @@ fn write_instance_records(
     }
 }
 
-fn build_live_tlas<'a>(
-    cache: &mut BvhMetalCache,
-    queue: &CommandQueue,
-    guest_va: u64,
+/// Build Metal instance descriptors + unique BLAS children (1:1 ordinal with guest instances).
+fn collect_live_tlas_records<'a>(
     instances: &[LiveInstance],
     resolve: impl Fn(usize) -> Option<&'a MetalBvh>,
-) -> Result<MetalTlas, Fallback> {
-    let dev = queue.device();
-    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
-        return Err(Fallback::UnsupportedDevice);
-    }
+) -> Result<
+    (
+        Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
+        Vec<AccelerationStructure>,
+    ),
+    Fallback,
+> {
     let mut indices = HashMap::new();
     let mut children = Vec::new();
-    let mut records = std::mem::take(&mut cache.tlas_records_scratch);
-    records.clear();
-    records.reserve(instances.len());
-    let mut first_valid: Option<u32> = None;
+    let mut records = Vec::with_capacity(instances.len());
     for (i, inst) in instances.iter().enumerate() {
-        let child = resolve(i).filter(|c| std::ptr::eq(&*c.structure.device(), &*dev));
+        let child = resolve(i);
         if let Some(child) = child {
             let index = *indices.entry(inst.blas_va).or_insert_with(|| {
                 let index = children.len() as u32;
                 children.push(child.structure.clone());
                 index
             });
-            first_valid.get_or_insert(index);
             if let Ok(rec) = live_instance_record(inst, index) {
                 records.push(rec);
                 continue;
@@ -3352,7 +3442,11 @@ fn build_live_tlas<'a>(
         // Keep 1-to-1 Metal instance ordinal == VRT1 instance node index with a masked-out slot.
         records.push(MTLAccelerationStructureUserIDInstanceDescriptor {
             transformationMatrix: MTLPackedFloat4x3 {
-                columns: [MTLPackedFloat3 { x: 0.0, y: 0.0, z: 0.0 }; 4],
+                columns: [MTLPackedFloat3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                }; 4],
             },
             options: MTLAccelerationStructureInstanceOptions::None,
             mask: 0,
@@ -3360,6 +3454,24 @@ fn build_live_tlas<'a>(
             accelerationStructureIndex: 0,
             userID: inst.instance_id,
         });
+    }
+    if children.is_empty() {
+        return Err(Fallback::Empty);
+    }
+    Ok((records, children))
+}
+
+fn build_live_tlas_from_records(
+    cache: &mut BvhMetalCache,
+    queue: &CommandQueue,
+    guest_va: u64,
+    mut records: Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
+    children: Vec<AccelerationStructure>,
+) -> Result<MetalTlas, Fallback> {
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        cache.tlas_records_scratch = records;
+        return Err(Fallback::UnsupportedDevice);
     }
     if children.is_empty() {
         cache.tlas_records_scratch = records;
@@ -3398,14 +3510,13 @@ fn build_live_tlas<'a>(
         ring.instance_bufs[slot] = Some(buf.clone());
         buf
     };
-    cache.tlas_records_scratch = records;
+    cache.tlas_records_scratch = std::mem::take(&mut records);
     let desc = MTLInstanceAccelerationStructureDescriptor::new();
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
     desc.setInstanceDescriptorBuffer(Some(&buf));
     desc.setInstanceCount(record_count);
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
-    // Default to PreferFastIntersection on macOS 26+ (srt54558 #153: PreferFastBuild inflates
-    // 1.8k-2.6k-instance TLAS RTGI traversal cost by +15..25 ms/f on Apple Silicon).
+    // PreferFastIntersection: PreferFastBuild inflates large-TLAS RTGI traversal (+15..25 ms/f).
     desc.setUsage(tlas_usage());
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need_as = sizes.accelerationStructureSize;
@@ -3554,6 +3665,93 @@ mod compact_drain_cadence_tests {
         assert!(!should_drain_compactions_on_tlas_miss(false, 5, 0));
         assert!(should_drain_compactions_on_tlas_miss(false, 1, 1));
         assert!(should_drain_compactions_on_tlas_miss(false, 7, 1));
+    }
+}
+
+#[cfg(test)]
+mod tlas_metal_fingerprint_tests {
+    use super::*;
+
+    fn sample_record(
+        tx: f32,
+        index: u32,
+        user_id: u32,
+        mask: u32,
+    ) -> MTLAccelerationStructureUserIDInstanceDescriptor {
+        MTLAccelerationStructureUserIDInstanceDescriptor {
+            transformationMatrix: MTLPackedFloat4x3 {
+                columns: [
+                    MTLPackedFloat3 {
+                        x: 1.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    MTLPackedFloat3 {
+                        x: 0.0,
+                        y: 1.0,
+                        z: 0.0,
+                    },
+                    MTLPackedFloat3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 1.0,
+                    },
+                    MTLPackedFloat3 {
+                        x: tx,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                ],
+            },
+            options: MTLAccelerationStructureInstanceOptions::None,
+            mask,
+            intersectionFunctionTableOffset: 0,
+            accelerationStructureIndex: index,
+            userID: user_id,
+        }
+    }
+
+    #[test]
+    fn fingerprint_matches_identical_inputs_differs_on_desc_gen_or_rid() {
+        let a = [sample_record(0.0, 0, 1, 0xff)];
+        let b = [sample_record(0.0, 0, 1, 0xff)];
+        let rids = [0xABCDu64];
+        let gens = [7u64];
+        let base = tlas_metal_fingerprint(&a, &rids, &gens);
+        assert_eq!(base, tlas_metal_fingerprint(&b, &rids, &gens));
+        assert_ne!(
+            base,
+            tlas_metal_fingerprint(&[sample_record(1.0, 0, 1, 0xff)], &rids, &gens)
+        );
+        assert_ne!(
+            base,
+            tlas_metal_fingerprint(&a, &[0xABCE], &gens),
+            "child AS resource id must be part of the fingerprint"
+        );
+        assert_ne!(
+            base,
+            tlas_metal_fingerprint(&a, &rids, &[8]),
+            "BLAS generation must be part of the fingerprint"
+        );
+        assert_ne!(
+            base,
+            tlas_metal_fingerprint(&a, &rids, &[7, 7]),
+            "BLAS generation length must be part of the fingerprint"
+        );
+    }
+
+    #[test]
+    fn default_usage_flags_prefer_fast_trace_static_and_fast_build_refit_dynamic() {
+        // Static BLAS / default TLAS: PreferFastIntersection (fast Apple9 ray traversal).
+        assert_eq!(
+            tlas_usage(),
+            MTLAccelerationStructureUsage::PreferFastIntersection
+        );
+        // Dynamic BLAS default: PreferFastBuild | Refit (fast per-frame refit).
+        assert_eq!(
+            blas_refit_usage(),
+            MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild
+        );
     }
 }
 

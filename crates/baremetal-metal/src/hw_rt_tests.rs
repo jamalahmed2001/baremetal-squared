@@ -919,6 +919,60 @@ fn hw_rt_static_blas_geom_sig_dedup_skips_rebuild_on_apple9() {
 }
 
 #[test]
+fn hw_rt_tlas_identical_instance_desc_dedup_skips_rebuild_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let mut cache = metal.bvh_metal.borrow_mut();
+    cache
+        .ensure_blas(&queue, 0xD200, 1, &[geom], 0xA11CE, false, false)
+        .expect("static BLAS");
+    let instances = [identity_instance(7, 0xD200, 0.0)];
+    let tlas1 = cache
+        .ensure_tlas(&queue, 0xE200, 1, &instances)
+        .expect("first TLAS");
+    let rid1 = resource_id(tlas1.structure.gpuResourceID());
+    let built_after_first = cache.built();
+    let refit_after_first = cache.refitted();
+    assert_eq!(cache.tlas_deduped(), 0);
+    cache.flush_pending_builds();
+
+    // Same Metal instance descs + BLAS generation/RID, different content_hash (FEED_BLAS_EPOCH style):
+    // must reuse the live Metal TLAS and skip the GPU build encoder entirely.
+    let tlas2 = cache
+        .ensure_tlas(&queue, 0xE200, 99, &instances)
+        .expect("deduped TLAS");
+    let rid2 = resource_id(tlas2.structure.gpuResourceID());
+    assert_eq!(rid1, rid2, "deduped TLAS must keep the same Metal AS resource");
+    assert_eq!(cache.built(), built_after_first, "dedup must not count a fresh build");
+    assert_eq!(cache.refitted(), refit_after_first, "dedup must not count a TLAS rebuild");
+    assert_eq!(cache.tlas_deduped(), 1);
+    assert!(
+        !cache.has_pending_builds(),
+        "identical TLAS inputs must not open a GPU AS build"
+    );
+
+    // Transform change must rebuild (break-and-revert: fingerprint includes descriptor bytes).
+    let moved = [identity_instance(7, 0xD200, 1.5)];
+    let tlas3 = cache
+        .ensure_tlas(&queue, 0xE200, 100, &moved)
+        .expect("moved TLAS");
+    let rid3 = resource_id(tlas3.structure.gpuResourceID());
+    assert_ne!(rid1, rid3, "changed instance desc must allocate a new ring slot AS");
+    assert_eq!(cache.tlas_deduped(), 1);
+    assert_eq!(cache.refitted(), refit_after_first + 1);
+    assert!(cache.has_pending_builds());
+    cache.flush_pending_builds();
+}
+
+#[test]
 fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
     let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
         return;
@@ -1302,13 +1356,18 @@ fn hw_rt_five_tlas_jitter_instances_keep_allocated_size_flat_on_apple9() {
                 .expect("warmup BLAS");
         }
         // Fill every TLAS_RING slot at max instance count so steady-state never grows.
+        // Per-ring translation so Metal instance descs differ (input-fp dedup must not skip slots).
         let mut instances = Vec::with_capacity(INST_HI);
         for ring_i in 0..3u64 {
             for t in 0..TLAS_COUNT {
                 instances.clear();
                 for i in 0..INST_HI {
                     let blas = blas_vas[i % BLAS_COUNT];
-                    instances.push(identity_instance(i as u32, blas, (i % 64) as f32 * 0.01));
+                    instances.push(identity_instance(
+                        i as u32,
+                        blas,
+                        (i % 64) as f32 * 0.01 + ring_i as f32,
+                    ));
                 }
                 cache
                     .ensure_tlas(&queue, tlas_vas[t], 1 + ring_i, &instances)
