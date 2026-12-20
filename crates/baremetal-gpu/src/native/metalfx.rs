@@ -700,9 +700,6 @@ fn build_pass<B: GraphicsBackend, T>(
         compare_at_submission(constants, self::constants(root));
         constants
     };
-    if taau {
-        baremetal_metal::gfx::metalfx_upscale::note_exposure(constants.exposure);
-    }
     Some(UpscalePass {
         color,
         depth,
@@ -710,6 +707,7 @@ fn build_pass<B: GraphicsBackend, T>(
         output,
         output2,
         jitter: constants.jitter,
+        exposure: constants.exposure,
         reset: constants.reset,
         replace,
         left_out: constants.left_out,
@@ -962,9 +960,84 @@ mod tests {
         assert_eq!(pass.output, "output 0.2 true");
         assert!(pass.output2.is_none());
         assert_eq!((pass.jitter, pass.reset), ([0.25, -0.5], true));
+        assert_eq!(pass.exposure, 1.0);
         let missing =
             |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != DEPTH).then_some(());
         assert!(super::pass(constants, &none, &other, missing).is_none());
+    }
+
+    /// Two passes prepared on one thread before either is consumed keep their own exposures
+    /// (`0.5` then `2.0`), not the thread-local overwrite (`2.0` then `1.0`).
+    #[test]
+    fn two_pending_passes_retain_distinct_exposures() {
+        let root: Vec<Option<Root<Metal>>> = vec![None; 4];
+        let named = |_: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
+            Some(format!("{}.{} {write}", at.0, at.1))
+        };
+        let make = |exposure: f32| {
+            build_pass(
+                false,
+                true,
+                Constants {
+                    jitter: [0.0; 2],
+                    reset: false,
+                    left_out: false,
+                    exposure,
+                },
+                &root,
+                &root,
+                named,
+            )
+            .expect("bound")
+        };
+        let first = make(0.5);
+        let second = make(2.0);
+        assert!((first.exposure - 0.5).abs() < 1e-6, "got {}", first.exposure);
+        assert!((second.exposure - 2.0).abs() < 1e-6, "got {}", second.exposure);
+    }
+
+    /// Exposure on `UpscalePass` survives a prepare→consume handoff across threads.
+    #[test]
+    fn exposure_survives_cross_thread_handoff() {
+        let root: Vec<Option<Root<Metal>>> = vec![None; 4];
+        let named = |_: &[Option<Root<Metal>>], _: (usize, usize), _| Some(());
+        let pass = build_pass(
+            false,
+            true,
+            Constants {
+                jitter: [0.1, -0.2],
+                reset: true,
+                left_out: false,
+                exposure: 0.5,
+            },
+            &root,
+            &root,
+            named,
+        )
+        .expect("bound");
+        let got = std::thread::spawn(move || {
+            assert!((pass.exposure - 0.5).abs() < 1e-6);
+            assert_eq!(pass.jitter, [0.1, -0.2]);
+            assert!(pass.reset);
+            pass.exposure
+        })
+        .join()
+        .expect("join");
+        assert!((got - 0.5).abs() < 1e-6);
+    }
+
+    /// Camera-cut reset keeps the CBV exposure on the resolved constants (and thus on the pass).
+    #[test]
+    fn camera_cut_reset_keeps_cbv_exposure() {
+        let recorded = Constants::default();
+        let input = [1280, 720];
+        let output = [1920, 1080];
+        let cbv = pack_taau_cbv_full(input, output, 4, [0.1, -0.2], 2.0, true);
+        let mut prev = Some(3);
+        let got = resolve_taau_constants(recorded, Some(&cbv), input, output, &mut prev);
+        assert!(got.reset, "cut forces reset");
+        assert!((got.exposure - 2.0).abs() < 1e-6);
+        assert_eq!(got.jitter, [0.1, -0.2]);
     }
 
     /// `6-mfx` takes TAAU's colour, depth, motion and both 1080p UAVs from table slot 1.

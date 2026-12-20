@@ -63,12 +63,57 @@ fn exposure_f16_unit_and_rejects_garbage() {
 }
 
 #[test]
-fn note_exposure_is_consumed_once_with_safe_fallback() {
-    note_exposure(0.5);
-    assert!((take_exposure() - 0.5).abs() < 1e-6);
-    assert!((take_exposure() - 1.0).abs() < 1e-6, "second take is unit");
-    note_exposure(f32::NAN);
-    assert!((take_exposure() - 1.0).abs() < 1e-6);
+fn sanitize_exposure_rejects_garbage() {
+    assert_eq!(sanitize_exposure(0.5), 0.5);
+    assert_eq!(sanitize_exposure(2.0), 2.0);
+    assert_eq!(sanitize_exposure(0.0), 1.0);
+    assert_eq!(sanitize_exposure(-2.0), 1.0);
+    assert_eq!(sanitize_exposure(f32::NAN), 1.0);
+    assert_eq!(sanitize_exposure(f32::INFINITY), 1.0);
+}
+
+#[test]
+fn gate_required_outputs_rejects_incompatible_secondary() {
+    let want = (1920, 1080, MTLPixelFormat::RGB9E5Float);
+    assert_eq!(
+        gate_required_outputs(None, want.0, want.1, want.2),
+        RequiredOutputGate::Ready,
+        "no secondary → ready"
+    );
+    assert_eq!(
+        gate_required_outputs(
+            Some((1920, 1080, MTLPixelFormat::R32Uint)),
+            want.0,
+            want.1,
+            want.2
+        ),
+        RequiredOutputGate::Ready
+    );
+    assert_eq!(
+        gate_required_outputs(
+            Some((1280, 720, MTLPixelFormat::R32Uint)),
+            want.0,
+            want.1,
+            want.2
+        ),
+        RequiredOutputGate::Out2Incompatible
+    );
+    assert_eq!(
+        gate_required_outputs(
+            Some((1920, 1080, MTLPixelFormat::RGBA16Float)),
+            want.0,
+            want.1,
+            want.2
+        ),
+        RequiredOutputGate::Out2Incompatible
+    );
+}
+
+#[test]
+fn camera_cut_reset_and_fresh_scaler_both_force_history_reset() {
+    assert!(should_reset_history(true, false), "camera cut on pass");
+    assert!(should_reset_history(false, true), "descriptor / scaler change");
+    assert!(!should_reset_history(false, false));
 }
 
 const IN: [usize; 2] = [1280, 720];
@@ -127,6 +172,7 @@ fn pass_with(m: &Metal, depth: [usize; 2], infinite: usize) -> UpscalePass<Rc<Te
         ),
         output2: None,
         jitter: [0.25, -0.25],
+        exposure: 1.0,
         // The scaler's first frame resets its history itself.
         reset: false,
         replace: true,
@@ -280,6 +326,7 @@ fn the_titles_jitter_builds_up_the_detail() {
             output: output.clone(),
             output2: None,
             jitter: j,
+            exposure: 1.0,
             reset: n == 0,
             replace: true,
             left_out: false,
@@ -454,4 +501,43 @@ fn fidelityfx_is_left_out_only_while_metalfx_writes_the_output() {
     );
     stop();
     assert!(!running());
+}
+
+/// Incompatible secondary TAAU UAV must fall back (not report success) and bump the counter.
+#[test]
+fn incompatible_secondary_output_falls_back_and_counts() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        // CPU gate still holds without a GPU.
+        assert_eq!(
+            gate_required_outputs(
+                Some((64, 64, MTLPixelFormat::RGBA16Float)),
+                1920,
+                1080,
+                MTLPixelFormat::RGB9E5Float
+            ),
+            RequiredOutputGate::Out2Incompatible
+        );
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let mut upscale = Upscale::default();
+    let mut p = pass(&m, IN);
+    p.output2 = Some(texture(
+        &m,
+        Format::Rgba16Float,
+        [64, 64],
+        &vec![0u8; 64 * 64 * 8],
+    ));
+    let before = out2_fallback_so_far();
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    let wrote = upscale.encode(&m, &cb, &p, None).expect("gate is Ok(false)");
+    assert!(!wrote, "must not commit MetalFX replacement");
+    assert_eq!(out2_fallback_so_far(), before + 1);
+    cb.commit();
+    cb.waitUntilCompleted();
+    let out = reds(&m, &queue, &p.output);
+    assert!(
+        out.iter().all(|&r| r == 0.125),
+        "primary left untouched on fallback"
+    );
 }
