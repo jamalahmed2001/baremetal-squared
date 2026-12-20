@@ -4,8 +4,10 @@
 
 mod hitch;
 mod intervals;
+pub(crate) mod rt_queue;
 
 use self::intervals::{Totals, Tracker, Window};
+pub(crate) use self::rt_queue::RtCommitInfo;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -693,6 +695,11 @@ impl GpuSubmission {
         Self { started, submitted, commit: 0.0 }
     }
 
+    /// Same interval registration as [`Self::begin`] for the dedicated AS/RT queue.
+    pub(crate) fn begin_rt(started: Instant) -> Self {
+        Self::begin(started)
+    }
+
     pub(crate) fn execution(&self, first: f64, last: f64) {
         let execution = valid_timestamps(first, last).then(|| Window {
             start: host_nanos(first),
@@ -700,6 +707,15 @@ impl GpuSubmission {
         });
         intervals().gpu_end(self.submitted, host_clock(), execution);
     }
+}
+
+/// Host-nanosecond clock used by RT-queue records (matches GPU timestamp conversion).
+pub(crate) fn rt_host_clock_ns() -> u64 {
+    host_clock()
+}
+
+pub(crate) fn rt_host_nanos(seconds: f64) -> u64 {
+    host_nanos(seconds)
 }
 
 fn valid_timestamps(first: f64, last: f64) -> bool {

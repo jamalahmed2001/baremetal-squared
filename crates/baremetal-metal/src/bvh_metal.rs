@@ -761,6 +761,12 @@ pub struct BvhMetalCache {
     rt_residency_serial: u64,
     /// Queue pointer the pending CB was created on (flush if a different queue arrives).
     pending_queue: usize,
+    /// Producer event value waited on when the open `pending_cb` was created (0 = none).
+    pending_producer_event: u64,
+    /// BLAS builds/refits encoded into the open `pending_cb` (reset on commit).
+    pending_blas_count: u32,
+    /// TLAS builds encoded into the open `pending_cb` (reset on commit).
+    pending_tlas_count: u32,
     /// Descriptors / upload buffers retained until the pending CB is committed.
     pending_hold: Vec<Retained<AnyObject>>,
     /// Per-guest-VA 3-deep ring of reusable TLAS AS + instance descriptor buffers.
@@ -795,7 +801,16 @@ pub struct BvhMetalCache {
     tlas_misses: u64,
     fallback_reason: Option<Fallback>,
     fallback_counts: HashMap<Fallback, u64>,
+    /// Fail-closed order / signal / build error count (blocks promotion evidence).
+    order_errors: u64,
     last_summary: Option<Instant>,
+}
+
+/// Process-wide fail-closed counter for RT order/signal/build invalidations.
+static HW_RT_ORDER_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub fn hw_rt_order_error_count() -> u64 {
+    HW_RT_ORDER_ERRORS.load(Ordering::Relaxed)
 }
 
 impl Drop for BvhMetalCache {
@@ -870,6 +885,132 @@ impl BvhMetalCache {
         self.build_event.clone()
     }
 
+    pub fn order_errors(&self) -> u64 {
+        self.order_errors
+    }
+
+    /// Drop BLAS/TLAS live entries at `guest_va` so a failed rebuild cannot reuse stale geometry.
+    pub fn invalidate_guest_as(&mut self, guest_va: u64) {
+        if let Some(hash) = self.bottom_generation.remove(&guest_va) {
+            self.bottom.remove(&(guest_va, hash));
+        }
+        self.bottom_lru.remove(&guest_va);
+        self.blas_alias.remove(&guest_va);
+        self.blas_sig.remove(&guest_va);
+        self.blas_refit_pool.remove(&guest_va);
+        if let Some(hash) = self.top_generation.remove(&guest_va) {
+            self.top.remove(&(guest_va, hash));
+        }
+        self.tlas_pool.remove(&guest_va);
+        self.tlas_input_fp.remove(&guest_va);
+        if let Some(slot) = self.tlas_slots.remove(&guest_va) {
+            let idx = slot as usize;
+            if idx < self.slot_to_guest.len() && self.slot_to_guest[idx] == Some(guest_va) {
+                self.slot_to_guest[idx] = None;
+            }
+        }
+        if self.latest_top.is_some_and(|(va, _)| va == guest_va) {
+            self.latest_top = None;
+            self.ir_as_header_rid = 0;
+        }
+        self.order_errors = self.order_errors.saturating_add(1);
+        HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Signal + stamp + commit an AS command buffer into the frame-time / RT-queue trackers.
+    /// Trace-off leaves commit order identical (no handler, no IDs). Never waits to time work.
+    fn commit_rt_command_buffer(&mut self, cb: CommandBuffer, scratch_wrap: bool) {
+        let missing_event = self.build_event.is_none();
+        let consumer_event = if let Some(event) = self.build_event.as_ref() {
+            let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
+            for (buf, entries) in self.pending_compact_batches.drain(..) {
+                if !entries.is_empty() {
+                    self.inflight_compact_batches.push_back(CompactSizeBatch {
+                        signal_val: next,
+                        buf,
+                        entries,
+                    });
+                }
+            }
+            next
+        } else {
+            self.pending_compact_batches.clear();
+            0
+        };
+        let queue_id = self.pending_queue as u64;
+        let producer_event = self.pending_producer_event;
+        let blas_count = self.pending_blas_count;
+        let tlas_count = self.pending_tlas_count;
+        self.pending_producer_event = 0;
+        self.pending_blas_count = 0;
+        self.pending_tlas_count = 0;
+
+        let traced = crate::frame_time::enabled().then(|| {
+            let info = crate::frame_time::RtCommitInfo {
+                queue_id,
+                producer_event,
+                consumer_event,
+                build_serial: consumer_event,
+                blas_count,
+                tlas_count,
+                scratch_wraps: u32::from(scratch_wrap),
+                missing_event,
+            };
+            let started = Instant::now();
+            let submission = crate::frame_time::GpuSubmission::begin_rt(started);
+            let submit_id = crate::frame_time::rt_queue::begin_traced(
+                crate::frame_time::rt_host_clock_ns(),
+                info,
+            );
+            (submission, submit_id)
+        });
+        if let Some((submission, submit_id)) = traced {
+            let done = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the completed command buffer.
+                let done = unsafe { done.as_ref() };
+                let failed = done.error().is_some()
+                    || done.status() == MTLCommandBufferStatus::Error;
+                let completion_ns = crate::frame_time::rt_host_clock_ns();
+                if failed {
+                    if let Some(id) = submit_id {
+                        crate::frame_time::rt_queue::fail_traced(id, completion_ns);
+                    }
+                } else {
+                    let start = done.GPUStartTime();
+                    let end = done.GPUEndTime();
+                    crate::frame_time::completed(
+                        &submission,
+                        start,
+                        end,
+                        done.kernelStartTime(),
+                        done.kernelEndTime(),
+                    );
+                    if let Some(id) = submit_id {
+                        let start_ns = (start > 0.0).then(|| crate::frame_time::rt_host_nanos(start));
+                        let end_ns = (end > 0.0).then(|| crate::frame_time::rt_host_nanos(end));
+                        crate::frame_time::rt_queue::complete_traced(
+                            id,
+                            start_ns,
+                            end_ns,
+                            completion_ns,
+                        );
+                    }
+                }
+            });
+            // SAFETY: the block is retained by Metal until it has run.
+            unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
+        }
+
+        cb.commit();
+        static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SYNC_BUILD.get_or_init(|| {
+            std::env::var("BAREMETAL_HW_RT_SYNC_BUILD").as_deref() == Ok("1")
+        }) {
+            cb.waitUntilCompleted();
+        }
+    }
+
     /// Commit batched live AS builds (async; no `waitUntilCompleted`).
     /// Signals [`Self::build_event`] so other `MTLCommandQueue`s can GPU-wait before tracing.
     pub fn flush_pending_builds(&mut self) {
@@ -892,28 +1033,7 @@ impl BvhMetalCache {
             }
             self.pending_encoder_phase = None;
             let committed = if let Some(cb) = self.pending_cb.take() {
-                if let Some(event) = self.build_event.as_ref() {
-                    let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
-                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
-                    for (buf, entries) in self.pending_compact_batches.drain(..) {
-                        if !entries.is_empty() {
-                            self.inflight_compact_batches.push_back(CompactSizeBatch {
-                                signal_val: next,
-                                buf,
-                                entries,
-                            });
-                        }
-                    }
-                } else {
-                    self.pending_compact_batches.clear();
-                }
-                cb.commit();
-                static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *SYNC_BUILD.get_or_init(|| {
-                    std::env::var("BAREMETAL_HW_RT_SYNC_BUILD").as_deref() == Ok("1")
-                }) {
-                    cb.waitUntilCompleted();
-                }
+                self.commit_rt_command_buffer(cb, false);
                 true
             } else {
                 false
@@ -1074,28 +1194,7 @@ impl BvhMetalCache {
     fn commit_pending_cb_for_scratch_wrap(&mut self) {
         self.end_pending_as_encoder();
         if let Some(cb) = self.pending_cb.take() {
-            if let Some(event) = self.build_event.as_ref() {
-                let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
-                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
-                for (buf, entries) in self.pending_compact_batches.drain(..) {
-                    if !entries.is_empty() {
-                        self.inflight_compact_batches.push_back(CompactSizeBatch {
-                            signal_val: next,
-                            buf,
-                            entries,
-                        });
-                    }
-                }
-            } else {
-                self.pending_compact_batches.clear();
-            }
-            cb.commit();
-            static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *SYNC_BUILD.get_or_init(|| {
-                std::env::var("BAREMETAL_HW_RT_SYNC_BUILD").as_deref() == Ok("1")
-            }) {
-                cb.waitUntilCompleted();
-            }
+            self.commit_rt_command_buffer(cb, true);
         }
         self.pending_queue = 0;
         self.pending_scratch_cursor = 0;
@@ -1155,6 +1254,7 @@ impl BvhMetalCache {
                 }
             }
         }
+        self.pending_blas_count = self.pending_blas_count.saturating_add(1);
         Ok(())
     }
 
@@ -1243,14 +1343,18 @@ impl BvhMetalCache {
         }
         if self.pending_cb.is_none() {
             let cb = queue.commandBuffer().ok_or(Fallback::MetalBuildFailed)?;
+            self.pending_producer_event = 0;
             if self.pending_pre_wait > 0
                 && let Some(ev) = self.pre_build_event.as_ref()
             {
                 let val = std::mem::take(&mut self.pending_pre_wait);
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&**ev), val);
+                self.pending_producer_event = val;
             }
             self.pending_cb = Some(cb);
             self.pending_queue = q;
+            self.pending_blas_count = 0;
+            self.pending_tlas_count = 0;
         }
         Ok(self.pending_cb.as_ref().expect("pending CB just opened"))
     }
@@ -1419,6 +1523,14 @@ impl BvhMetalCache {
             encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
                 structure, desc, &scratch, offset,
             );
+        }
+        match phase {
+            AsEncoderPhase::Blas => {
+                self.pending_blas_count = self.pending_blas_count.saturating_add(1);
+            }
+            AsEncoderPhase::Tlas => {
+                self.pending_tlas_count = self.pending_tlas_count.saturating_add(1);
+            }
         }
         self.pending_hold.push(hold);
         Ok(())
@@ -1633,6 +1745,7 @@ impl BvhMetalCache {
                 );
             }
         }
+        self.pending_blas_count = self.pending_blas_count.saturating_add(1);
         self.pending_hold.push(hold);
         Ok(())
     }
@@ -2478,26 +2591,45 @@ impl crate::metal::Metal {
 
     /// Zero-stall GPU-only ordering: signal `pre_build_event` after prior work on `queue`
     /// completes so the next `build_queue` CB waits on the GPU before VF6 sanitize / BLAS build.
-    pub fn hw_rt_order_after_queue(&self, queue: &crate::metal::Queue) {
+    /// Fail-closed: event allocation or signal failure returns `Err` (caller must invalidate).
+    pub fn hw_rt_order_after_queue(
+        &self,
+        queue: &crate::metal::Queue,
+    ) -> Result<(), Fallback> {
         let mut cache = self.bvh_metal.borrow_mut();
         let ev = match cache.pre_build_event.as_ref() {
             Some(e) => e.clone(),
             None => {
                 let Some(e) = self.dev.newSharedEvent() else {
-                    return;
+                    cache.order_errors = cache.order_errors.saturating_add(1);
+                    HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    return Err(Fallback::MetalBuildFailed);
                 };
                 cache.pre_build_event = Some(e.clone());
                 e
             }
         };
         let next = cache.pre_build_serial.wrapping_add(1);
-        if queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
-            cache.pre_build_serial = next;
-            if cache.pending_cb.is_some() {
-                cache.flush_pending_builds();
-            }
-            cache.pending_pre_wait = next;
+        if !queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
+            cache.order_errors = cache.order_errors.saturating_add(1);
+            HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return Err(Fallback::MetalBuildFailed);
         }
+        cache.pre_build_serial = next;
+        if cache.pending_cb.is_some() {
+            cache.flush_pending_builds();
+        }
+        cache.pending_pre_wait = next;
+        Ok(())
+    }
+
+    /// Invalidate BLAS/TLAS output at `guest_va` after a failed order/signal/build.
+    pub fn hw_rt_invalidate_as(&self, guest_va: u64) {
+        self.bvh_metal.borrow_mut().invalidate_guest_as(guest_va);
+    }
+
+    pub fn hw_rt_order_errors(&self) -> u64 {
+        self.bvh_metal.borrow().order_errors.max(hw_rt_order_error_count())
     }
 
     /// Attach a ring slot of the dedicated RT `MTLResidencySet` (VRT1 headers + live TLASes + live BLASes)

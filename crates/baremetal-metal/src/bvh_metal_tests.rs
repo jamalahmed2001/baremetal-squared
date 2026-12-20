@@ -15,6 +15,17 @@ fn async_rt_queue_enabled_is_bool() {
     let _ = async_rt_queue_enabled();
 }
 
+#[test]
+fn invalidate_guest_as_increments_fail_closed_error_counter() {
+    let mut cache = BvhMetalCache::default();
+    let before = cache.order_errors();
+    cache.invalidate_guest_as(0xDEAD_BEEF);
+    assert_eq!(cache.order_errors(), before + 1);
+    cache.invalidate_guest_as(0xDEAD_BEEF);
+    assert_eq!(cache.order_errors(), before + 2);
+    assert!(hw_rt_order_error_count() >= before + 2);
+}
+
 fn tree() -> [u8; 256] {
     let mut bytes = [0u8; 256];
     for (offset, value) in [(0, BOTTOM_LEVEL | VERSION), (4, 3), (48, 13)] {
