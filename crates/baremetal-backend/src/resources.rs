@@ -761,6 +761,8 @@ pub struct Raster {
     pub depth_bias: (f32, f32, f32),
     /// `D3D12_RASTERIZER_DESC::ConservativeRaster` (Metal emulates via viewport offsets).
     pub conservative: bool,
+    /// `D3D12_BLEND_DESC::AlphaToCoverageEnable`, read with the blend subobject (#397).
+    pub alpha_to_coverage: bool,
 }
 
 impl Default for Raster {
@@ -771,6 +773,7 @@ impl Default for Raster {
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
             conservative: false,
+            alpha_to_coverage: false,
         }
     }
 }
