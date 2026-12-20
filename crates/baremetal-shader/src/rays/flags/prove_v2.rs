@@ -490,12 +490,13 @@ impl<'a> Cx<'a> {
                         Arg::Value(w) => match self.address(w, d, uniform, depth - 1) {
                             Some(n) if node.is_none() => node = Some(n),
                             Some(_) => return None,
-                            // A base: nothing a node test returned, and the
+                            // A base: nothing a node test returned, or `base << 8` matching the
+                            // traversal's own `image_bvh64_intersect_ray` (`base << 5`), and the
                             // wave's one where broadcast.
                             None => {
-                                if self.nodes.abs_at(w, d) != Abs::Clean
-                                    || uniform && !matches!(op, Operand::Scalar { .. })
-                                {
+                                let clean = self.nodes.abs_at(w, d) == Abs::Clean
+                                    || (!uniform && self.is_bvh64_base_shifted8(w, d));
+                                if !clean || uniform && !matches!(op, Operand::Scalar { .. }) {
                                     return None;
                                 }
                             }
@@ -530,6 +531,52 @@ impl<'a> Cx<'a> {
             }
             _ => None,
         }
+    }
+
+    /// True when `w` is `v_lshlrev_b64(_, 8, base)` (256-byte-aligned BVH base in bytes) and
+    /// `base` is the exact same low-dword SSA value fed via `v_lshlrev_b64(_, 5, base)` into
+    /// an `image_bvh64_intersect_ray` node address inside `self.region`.
+    fn is_bvh64_base_shifted8(&self, w: Value, reader: Site) -> bool {
+        let Some(&d) = self.defs.get(&w) else { return false };
+        let inst = self.inst(d);
+        if inst.name() != "v_lshlrev_b64" || inst.writes.first().map(|x| x.1) != Some(w) {
+            return false;
+        }
+        if !self.nodes.fresh_for(d, reader) {
+            return false;
+        }
+        let Some([s, x]) = plain_src(inst) else { return false };
+        if constant(s) != Some(8) {
+            return false;
+        }
+        let Some(Arg::Value(base_lo)) = arg(inst, x) else { return false };
+        self.region_insts().any(|(_, bi)| {
+            if bi.name() != "image_bvh64_intersect_ray" {
+                return false;
+            }
+            let Fields::Image { addr, .. } = &bi.fields else { return false };
+            let Some(&Operand::Vector { reg, .. }) = addr.first() else { return false };
+            let Some(addr_lo) = bi.read(Reg::V(reg)) else { return false };
+            let Some(&add_site) = self.defs.get(&addr_lo) else { return false };
+            let add_inst = self.inst(add_site);
+            if !matches!(add_inst.name(), "v_add_co_u32" | "v_add_nc_u32" | "v_add_u32") {
+                return false;
+            }
+            let Some([a, b]) = plain_src(add_inst) else { return false };
+            [a, b].into_iter().any(|op| {
+                let Some(Arg::Value(sh5)) = arg(add_inst, op) else { return false };
+                let Some(&sh5_site) = self.defs.get(&sh5) else { return false };
+                let sh5_inst = self.inst(sh5_site);
+                if sh5_inst.name() != "v_lshlrev_b64"
+                    || sh5_inst.writes.first().map(|x| x.1) != Some(sh5)
+                {
+                    return false;
+                }
+                let Some([s5, x5]) = plain_src(sh5_inst) else { return false };
+                constant(s5) == Some(5)
+                    && matches!(arg(sh5_inst, x5), Some(Arg::Value(v)) if v == base_lo)
+            })
+        })
     }
 
     /// `P` where `v`, as the instruction at `reader` reads it, is node
