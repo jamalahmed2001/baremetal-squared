@@ -3,9 +3,10 @@
 use super::*;
 use crate::bvh_decode::Mode;
 use crate::bvh_metal::{
-    ir_as_slot_header, BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom, IR_AS_HEADER_BYTES,
-    TOP_SLOTS, VRT1_HEADER_COUNT,
+    async_rt_queue_enabled, ir_as_slot_header, BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom,
+    IR_AS_HEADER_BYTES, TOP_SLOTS, VRT1_HEADER_COUNT,
 };
+use objc2::rc::Retained;
 use crate::gfx::Heap;
 use baremetal_backend::backend::{RootLayout, RootParam};
 use baremetal_backend::resources::{HeapKind, ResourceBackend};
@@ -790,6 +791,121 @@ fn hw_rt_world_tlas_keeps_highest_instance_count() {
         cache.latest_top,
         Some((0xC100, 1)),
         "USER_HW_RT_TLAS stays on the world TLAS"
+    );
+}
+
+#[test]
+fn hw_rt_async_rt_queue_early_flush_cross_queue_parity_on_apple9() {
+    // Prefer early-flush assertions when a_async_rt_queue_overlap latched the OnceLock ON.
+    let async_on = async_rt_queue_enabled();
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let build_q = metal.hw_rt_build_queue().expect("dedicated build queue");
+    let gfx_q = metal.dev.newCommandQueue().expect("graphics queue");
+    assert!(
+        !std::ptr::eq(Retained::as_ptr(&build_q), Retained::as_ptr(&gfx_q)),
+        "AS builds must use a secondary MTLCommandQueue distinct from graphics"
+    );
+
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let serial_before = metal.bvh_metal.borrow().build_serial();
+    metal
+        .hw_rt_ensure_blas(0xF300, 1, &[geom], 0x51C, false, false)
+        .expect("BLAS on build_queue");
+    let instances = [identity_instance(21, 0xF300, 0.0)];
+    metal
+        .hw_rt_ensure_tlas(0xF400, 1, &instances)
+        .expect("TLAS on build_queue");
+    if async_on {
+        assert!(
+            !metal.bvh_metal.borrow().has_pending_builds(),
+            "ASYNC_RT_QUEUE must commit the AS CB at ensure_tlas (raster overlap)"
+        );
+        assert!(
+            metal.bvh_metal.borrow().build_serial() > serial_before,
+            "early flush must signal build_event"
+        );
+    } else {
+        metal.bvh_metal.borrow_mut().flush_pending_builds();
+    }
+    let (event, val) = metal.hw_rt_sync_event().expect("build sync event");
+    assert!(val > 0, "sync serial must be non-zero after AS commit");
+
+    let (bound, children, _header, _header_va) = metal.hw_rt_tlas_bind().expect("TLAS bind");
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hw_rt_async_overlap(instance_acceleration_structure accel [[buffer(0)]],
+                                device uint *out [[buffer(1)]]) {
+    ray r;
+    r.origin = float3(0.25f, 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[0] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[1] = as_type<uint>(hit.distance);
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("hw_rt_async_overlap"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    // Trace on the graphics queue while AS completed on build_queue (MTLSharedEvent order).
+    let cb = gfx_q.commandBuffer().unwrap();
+    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), val);
+    let encoder = cb.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pso);
+    // SAFETY: bindings match the kernel.
+    unsafe {
+        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+    }
+    for child in &children {
+        encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+    }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+    let size = MTLSize {
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+    encoder.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    // SAFETY: GPU finished.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 2) };
+    assert_eq!(words[0], 21, "async overlap cross-queue must match InstanceID");
+    assert_eq!(words[1], 1.0f32.to_bits(), "RayT parity vs same-queue path");
+    println!(
+        "hw_rt async RT queue overlap: InstanceID={} RayT={} serial={val} async={}",
+        words[0],
+        f32::from_bits(words[1]),
+        async_on,
     );
 }
 
