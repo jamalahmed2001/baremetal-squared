@@ -1775,13 +1775,9 @@ fn plan_with_mode_scratch<'d, 'r>(
     if skippable != 0 {
         frame_time::count(Metric::ComputeBarriersSkippable, skippable);
     }
-    // Compute buffer-only barrier eligibility on the final post-elision waves so any wave merged
-    // by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
-    // Title / TitleBuffers / synthetic barriers narrow to Buffers when shader metadata or heap
-    // inspection proves no texture/typed cache hazard. `BAREMETAL_COMPUTE_WAVE_NARROW=1` also
-    // narrows Required barriers the same way. CRITICAL (`srt54558 #211`): owed tex writes keep
-    // full Textures scope unless Wave B is proven buffer-only (defer) or typed SRVs are proven
-    // non-aliasing via `synthetic_raw_waw_safe_despite_wave_tex` / `since_full_start`.
+    // Debt-aware Textures: flush only when `owed_tex_write` (or #211 typed aliases of prior buffer
+    // writes). Buffer-only → image/`unbounded_textures` SRV narrows to Buffers by default;
+    // `WAVE_NARROW`/`PER_TEX_TRACK`/`IMAGE_ONLY_NARROW` stay opt-in. `HeapAccess::default()` fail-closed.
     let wave_narrow = wave_narrow_active();
     let per_tex_track = per_tex_track_active();
     let why_trace = trace_compute_barrier_why();
@@ -1817,6 +1813,10 @@ fn plan_with_mode_scratch<'d, 'r>(
             let wave_reads_any_tex = active[start..end].iter().any(|(d, _)| {
                 !super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access)
             });
+            // #211: typed SRV reads after buffer writers; `unbounded_textures` alone is not Textures debt.
+            let wave_reads_typed = active[start..end]
+                .iter()
+                .any(|(d, _)| d.heap_access.reads_typed_buffers);
             let is_aliasing = active[start].1 == BarrierBefore::Aliasing;
             // Pure read-only waves on both sides (zero owed writes and zero incoming writes)
             // have no RAW, WAW, or WAR hazard — elide the redundant barrier completely.
@@ -1844,11 +1844,25 @@ fn plan_with_mode_scratch<'d, 'r>(
             let mut narrow = false;
             let mut narrowed_via_raw_waw = false;
             if start > 0 && eligible_kind {
-                // Defer owed tex debt only across truly buffer-only waves; flush on any tex read/write.
-                if !wave_tex && (!owed_tex_write || (!wave_writes_tex && !wave_reads_any_tex)) {
+                // !owed_tex_write + !typed flag: drop Textures for image/`unbounded_textures`; #211 via intervals if wave_tex.
+                if !owed_tex_write
+                    && !wave_reads_typed
+                    && (is_synthetic[start]
+                        || wave_narrow
+                        || active[start].1.is_title())
+                    && (!wave_tex
+                        || synthetic_raw_waw_safe_despite_wave_tex(
+                            &active[since_full_start..start],
+                            &active[start..end],
+                        ))
+                {
+                    narrow = true;
+                    narrowed_via_raw_waw = wave_tex;
+                } else if !wave_tex && (!owed_tex_write || (!wave_writes_tex && !wave_reads_any_tex)) {
                     narrow = true;
                 } else if !owed_tex_write
                     && wave_tex
+                    && wave_reads_typed
                     && (is_synthetic[start]
                         || wave_narrow
                         || active[start].1.is_title())
@@ -1857,7 +1871,6 @@ fn plan_with_mode_scratch<'d, 'r>(
                         &active[start..end],
                     )
                 {
-                    // Raw-buffer hazard with non-aliasing typed/texture SRVs since last Textures flush.
                     narrow = true;
                     narrowed_via_raw_waw = true;
                 } else if defer_synth != 0 && is_synthetic[start] && owed_tex_write {
@@ -2498,10 +2511,9 @@ fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) 
     if image_only_narrow_enabled() && dispatch_is_image_only_narrow(d) {
         return image_only_root_views_safe(d);
     }
-    // Raw bindless / image SRVs without typed-buffer reads cannot invent #211 aliases via
-    // `unbounded_buffers` alone (still scan any explicit ranges below for typed-buffer views).
-    let unbounded_typed = access.unbounded_buffers
-        && (access.reads_typed_buffers || !image_only_narrow_enabled());
+    // `unbounded_buffers` alone cannot invent #211 aliases without typed reads; still scan ranges
+    // below for typed/buffer-backed views. Fail closed when bindless + typed (intervals unknown).
+    let unbounded_typed = access.unbounded_buffers && access.reads_typed_buffers;
     if access.unbounded_texture_writes() || !access.ranges_complete || unbounded_typed {
         return false;
     }
@@ -6396,7 +6408,7 @@ mod tests {
             mk(&p2, &image_unbounded, true, false, false, None),
         ];
 
-        // Default OFF: image-only + unbounded + wave_tex stays full.
+        // Default OFF: buffer-backed wave_tex fails closed (#211) even under !owed_tex_write.
         FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(false)));
         let (planned_off, _) = plan_with_mode(
             &metal,
@@ -6411,10 +6423,10 @@ mod tests {
         assert_eq!(planned_off.active[1].1, Required);
         assert!(
             !planned_off.buffer_only_synthetic[1],
-            "without IMAGE_ONLY_NARROW, unbounded image-only wave_tex must stay full"
+            "buffer-backed wave_tex must stay full without IMAGE_ONLY_NARROW"
         );
 
-        // Opt-in ON: same chain narrows under !owed_tex_write.
+        // Opt-in ON: image-only + unbounded_buffers narrows under !owed_tex_write.
         FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
         let (planned_on, _) = plan_with_mode(
             &metal,
@@ -10969,5 +10981,158 @@ mod tests {
         assert_eq!(p_unk.active[1].1, Title);
         assert!(!p_unk.buffer_only_synthetic[1]);
         assert_ne!(p_unk.planned_scope[1], PlannedScope::Buffers);
+    }
+
+    #[test]
+    fn no_owed_tex_write_narrows_unbounded_textures_reader_but_tex_uav_raw_stays_full() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let buf_w = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_uav = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_srv_unbounded = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+
+        let mk = |pipe, ranges, buffer_only, writes_tex, unbound_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: if unbound_tex { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: unbound_tex,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Positive: buffer-only writer → bindless image SRV reader → Buffers (!owed_tex_write).
+        let buf_then_tex_srv = [
+            mk(&p1, &buf_w, true, false, false, None),
+            mk(&p2, &tex_srv_unbounded, false, false, true, Title),
+        ];
+        let (p_buf, _) = plan_with_mode(
+            &metal,
+            &buf_then_tex_srv,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_buf.active[1].1, Title);
+        assert!(
+            p_buf.buffer_only_synthetic[1],
+            "buffer-only writer → unbounded_textures reader must narrow without PER_TEX_TRACK"
+        );
+        assert_eq!(p_buf.planned_scope[1], PlannedScope::Buffers);
+
+        // Negative: texture UAV → same unbound image SRV → Textures (real RAW hazard).
+        let tex_uav_then_srv = [
+            mk(&p1, &tex_uav, false, true, false, None),
+            mk(&p2, &tex_srv_unbounded, false, false, true, Title),
+        ];
+        let (p_tex, _) = plan_with_mode(
+            &metal,
+            &tex_uav_then_srv,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_tex.active[1].1, Title);
+        assert!(
+            !p_tex.buffer_only_synthetic[1],
+            "texture UAV → unbounded_textures SRV must keep Textures scope"
+        );
+        assert_ne!(p_tex.planned_scope[1], PlannedScope::Buffers);
+
+        // Negative: HeapAccess::default()-like next (typed + tex writes) fails closed to Full.
+        let fail_closed = [
+            mk(&p1, &buf_w, true, false, false, None),
+            Dispatch {
+                heap_access: HeapAccess {
+                    all_stages: 0xff,
+                    all_writes: true,
+                    heap_write_mask: baremetal_backend::backend::HEAP_WRITE_BOTH,
+                    ranges: &tex_srv_unbounded,
+                    ranges_complete: true,
+                    guest_descriptors: false,
+                    buffer_only: false,
+                    writes_textures: true,
+                    reads_typed_buffers: true,
+                    unbounded_buffers: true,
+                    unbounded_textures: true,
+                    va_aliases: false,
+                    untracked_resources: false,
+                    root_cbv_reads: &[],
+                },
+                ..mk(&p2, &tex_srv_unbounded, false, true, true, Title)
+            },
+        ];
+        let (p_fc, _) = plan_with_mode(
+            &metal,
+            &fail_closed,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_fc.active[1].1, Title);
+        assert!(
+            !p_fc.buffer_only_synthetic[1],
+            "fail-closed typed+tex next must not narrow under !owed_tex_write alone"
+        );
     }
 }

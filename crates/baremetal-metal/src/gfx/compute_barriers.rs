@@ -98,9 +98,7 @@ pub(super) fn shader_metadata_allows_buffers_only_scope(
     shader_proven_no_texture_writes(prior) || shader_proven_no_texture_hazard(next)
 }
 
-/// Buffers only when (!owed tex write && !next wave needs tex/typed inval); else full.
-/// On Apple AGX, D3D12 typed buffers use the texture L1 cache (`srt54558 #211`), so even
-/// `TitleBuffers` must include `Textures` whenever the next wave may read textures/typed views.
+/// Buffers when (!wrote tex && !next tex/typed); else full. Prefer [`scoped_barrier_scope`] for debt-aware planning (#211).
 pub(super) fn wave_narrow_scope(
     _before: BarrierBefore,
     wave_wrote_textures: bool,
@@ -114,8 +112,7 @@ pub(super) fn wave_narrow_scope(
     }
 }
 
-/// Debt-aware scope: Textures-only when only tex debt is consumed; Buffers-only when only buf debt.
-/// Callers must set `owed_textures` for #211 buffer→typed aliases (not only shader tex writes).
+/// Debt-aware: Textures only when `owed_textures && next_needs_textures` (`!owed` → Buffers; set owed for #211 aliases).
 pub(super) fn scoped_barrier_scope(
     owed_buffers: bool,
     owed_textures: bool,
@@ -494,11 +491,12 @@ mod tests {
         let tex = MTLBarrierScope::Textures;
         // (owed_buf, owed_tex, next_buf, next_tex) → scope
         assert_eq!(scoped_barrier_scope(true, false, true, false), buf);
+        // !owed_tex + next samples textures → Buffers (no dirty texture L1).
         assert_eq!(scoped_barrier_scope(true, false, true, true), buf);
+        assert_eq!(scoped_barrier_scope(false, false, true, true), buf);
         assert_eq!(scoped_barrier_scope(false, true, false, true), tex);
         assert_eq!(scoped_barrier_scope(true, true, true, true), full);
-        assert_eq!(scoped_barrier_scope(false, false, true, true), buf);
-        // #211: buffer write debt counted as owed_textures when next reads typed.
+        // #211: buffer→typed alias debt counted as owed_textures.
         assert_eq!(scoped_barrier_scope(true, true, true, true), full);
         assert_eq!(scoped_barrier_scope(false, true, true, true), tex);
     }
