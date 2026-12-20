@@ -208,18 +208,225 @@ pub(crate) fn instance_translation(transform: &[[f32; 4]; 3]) -> Option<[f32; 3]
     t.iter().all(|v| v.is_finite()).then_some(t)
 }
 
-#[inline]
-fn dist_sq_to(t: [f32; 3], center: [f32; 3]) -> f32 {
-    let dx = t[0] - center[0];
-    let dy = t[1] - center[1];
-    let dz = t[2] - center[2];
-    dx * dx + dy * dy + dz * dz
-}
-
 /// World-space static BLASes use near-origin instance translation; do not radius-cull them.
 #[inline]
 fn is_near_origin_translation(t: [f32; 3]) -> bool {
     t[0].abs() < 1e-3 && t[1].abs() < 1e-3 && t[2].abs() < 1e-3
+}
+
+/// Local-space axis-aligned bounds of a BLAS (`min`, `max` over finite vertices).
+pub(crate) type LocalAabb = ([f32; 3], [f32; 3]);
+
+fn blas_local_aabb_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Option<LocalAabb>>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u64, Option<LocalAabb>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record local AABB for `blas_va` (`None` = tracked but unknown / non-finite → fail-closed keep).
+#[inline]
+pub(crate) fn cache_blas_local_aabb(blas_va: u64, bounds: Option<LocalAabb>) {
+    let mut guard = blas_local_aabb_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 65_536 {
+        guard.clear();
+    }
+    guard.insert(blas_va, bounds);
+}
+
+/// Look up a cached local AABB. Missing / `None` entry → unknown (fail-closed).
+#[inline]
+pub(crate) fn blas_local_aabb(blas_va: u64) -> Option<LocalAabb> {
+    let guard = blas_local_aabb_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(&blas_va).copied().flatten()
+}
+
+/// Conservative world AABB of a local AABB under a row-major 3×4 affine (Arvo center+extents).
+#[inline]
+pub(crate) fn transform_local_aabb(
+    local_lo: [f32; 3],
+    local_hi: [f32; 3],
+    transform: &[[f32; 4]; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let cx = 0.5 * (local_lo[0] + local_hi[0]);
+    let cy = 0.5 * (local_lo[1] + local_hi[1]);
+    let cz = 0.5 * (local_lo[2] + local_hi[2]);
+    let ex = 0.5 * (local_hi[0] - local_lo[0]);
+    let ey = 0.5 * (local_hi[1] - local_lo[1]);
+    let ez = 0.5 * (local_hi[2] - local_lo[2]);
+    let mut w_c = [0.0f32; 3];
+    let mut w_e = [0.0f32; 3];
+    for r in 0..3 {
+        w_c[r] = transform[r][0] * cx
+            + transform[r][1] * cy
+            + transform[r][2] * cz
+            + transform[r][3];
+        w_e[r] = transform[r][0].abs() * ex
+            + transform[r][1].abs() * ey
+            + transform[r][2].abs() * ez;
+    }
+    (
+        [w_c[0] - w_e[0], w_c[1] - w_e[1], w_c[2] - w_e[2]],
+        [w_c[0] + w_e[0], w_c[1] + w_e[1], w_c[2] + w_e[2]],
+    )
+}
+
+/// Squared Euclidean distance from `focus` to an AABB (`0` when inside).
+#[inline]
+pub(crate) fn aabb_dist_sq(lo: [f32; 3], hi: [f32; 3], focus: [f32; 3]) -> f32 {
+    let mut d = 0.0f32;
+    for a in 0..3 {
+        let v = if focus[a] < lo[a] {
+            lo[a] - focus[a]
+        } else if focus[a] > hi[a] {
+            focus[a] - hi[a]
+        } else {
+            0.0
+        };
+        d += v * v;
+    }
+    d
+}
+
+/// World-AABB distance² via Arvo transform; non-finite inputs → `0.0` (fail-closed).
+#[inline]
+pub(crate) fn transformed_aabb_dist_sq(
+    local_lo: [f32; 3],
+    local_hi: [f32; 3],
+    transform: &[[f32; 4]; 3],
+    focus: [f32; 3],
+) -> f32 {
+    if !local_lo
+        .iter()
+        .chain(local_hi.iter())
+        .chain(focus.iter())
+        .chain(transform.iter().flatten())
+        .all(|v| v.is_finite())
+    {
+        return 0.0;
+    }
+    let (w_lo, w_hi) = transform_local_aabb(local_lo, local_hi, transform);
+    aabb_dist_sq(w_lo, w_hi, focus)
+}
+
+/// AABB dist² for near-field sort/cull; missing bounds → `0.0` (fail-closed).
+#[inline]
+fn instance_near_field_dist_sq(inst: &LiveInstance, center: [f32; 3]) -> f32 {
+    if instance_translation(&inst.transform).is_none() {
+        return f32::INFINITY;
+    }
+    match blas_local_aabb(inst.blas_va) {
+        Some((lo, hi)) => transformed_aabb_dist_sq(lo, hi, &inst.transform, center),
+        None => 0.0,
+    }
+}
+
+#[inline]
+fn union_local_aabb(a: LocalAabb, b: LocalAabb) -> LocalAabb {
+    (
+        [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+        [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+    )
+}
+
+/// Min/max over finite float3s packed tightly (12 bytes each).
+#[inline]
+pub(crate) fn float3_bytes_aabb(bytes: &[u8]) -> Option<LocalAabb> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for chunk in bytes.chunks_exact(12) {
+        let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            continue;
+        }
+        any = true;
+        lo[0] = lo[0].min(x);
+        lo[1] = lo[1].min(y);
+        lo[2] = lo[2].min(z);
+        hi[0] = hi[0].max(x);
+        hi[1] = hi[1].max(y);
+        hi[2] = hi[2].max(z);
+    }
+    any.then_some((lo, hi))
+}
+
+/// Min/max over finite XYZ floats at `stride` bytes per vertex.
+fn strided_float3_aabb(base: *const u8, stride: usize, count: u32) -> Option<LocalAabb> {
+    if stride < 12 || count == 0 {
+        return None;
+    }
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for i in 0..count as usize {
+        // SAFETY: caller bounds-checked `base + i*stride + 12` within a readable buffer.
+        let p = unsafe { base.add(i * stride) };
+        let x = f32::from_le_bytes(unsafe { *p.cast::<[u8; 4]>() });
+        let y = f32::from_le_bytes(unsafe { *p.add(4).cast::<[u8; 4]>() });
+        let z = f32::from_le_bytes(unsafe { *p.add(8).cast::<[u8; 4]>() });
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            continue;
+        }
+        any = true;
+        lo[0] = lo[0].min(x);
+        lo[1] = lo[1].min(y);
+        lo[2] = lo[2].min(z);
+        hi[0] = hi[0].max(x);
+        hi[1] = hi[1].max(y);
+        hi[2] = hi[2].max(z);
+    }
+    any.then_some((lo, hi))
+}
+
+fn buffer_float3_aabb(
+    contents: *const u8,
+    length: usize,
+    offset: usize,
+    stride: usize,
+    count: u32,
+) -> Option<LocalAabb> {
+    if stride < 12 || count == 0 || contents.is_null() {
+        return None;
+    }
+    let last = offset
+        .checked_add((count as usize - 1).checked_mul(stride)?)?
+        .checked_add(12)?;
+    if last > length {
+        return None;
+    }
+    // SAFETY: `last <= length` and `contents` spans the Metal/host buffer.
+    let base = unsafe { contents.add(offset) };
+    strided_float3_aabb(base, stride, count)
+}
+
+fn buffer_affine_3x4(
+    contents: *const u8,
+    length: usize,
+    offset: usize,
+) -> Option<[[f32; 4]; 3]> {
+    let end = offset.checked_add(48)?;
+    if end > length || contents.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(contents.add(offset), 48) };
+    let mut m = [[0.0f32; 4]; 3];
+    for r in 0..3 {
+        for c in 0..4 {
+            let i = (r * 4 + c) * 4;
+            m[r][c] = f32::from_le_bytes(bytes[i..i + 4].try_into().ok()?);
+        }
+    }
+    m.iter().flatten().all(|v| v.is_finite()).then_some(m)
 }
 
 /// Median of a non-empty sorted slice (average of two middle values when even).
@@ -326,13 +533,7 @@ fn filter_static_dynamic_cap_indices(
         if let Some(center) = center.filter(|_| dyn_idxs.len() > dcap) {
             let mut cands: Vec<(f32, usize)> = dyn_idxs
                 .into_iter()
-                .map(|i| {
-                    let dist_sq = match instance_translation(&instances[i].transform) {
-                        Some(t) => dist_sq_to(t, center),
-                        None => f32::INFINITY,
-                    };
-                    (dist_sq, i)
-                })
+                .map(|i| (instance_near_field_dist_sq(&instances[i], center), i))
                 .collect();
             let cmp = |a: &(f32, usize), b: &(f32, usize)| {
                 a.0.partial_cmp(&b.0)
@@ -354,13 +555,7 @@ fn filter_static_dynamic_cap_indices(
             if let Some(center) = center.filter(|_| static_idxs.len() > scap) {
                 let mut cands: Vec<(f32, usize)> = static_idxs
                     .into_iter()
-                    .map(|i| {
-                        let dist_sq = match instance_translation(&instances[i].transform) {
-                            Some(t) => dist_sq_to(t, center),
-                            None => f32::INFINITY,
-                        };
-                        (dist_sq, i)
-                    })
+                    .map(|i| (instance_near_field_dist_sq(&instances[i], center), i))
                     .collect();
                 let cmp = |a: &(f32, usize), b: &(f32, usize)| {
                     a.0.partial_cmp(&b.0)
@@ -442,10 +637,7 @@ pub(crate) fn filter_near_field_indices_with_caps(
     let mut dynamic_all: Vec<(f32, usize)> = Vec::with_capacity(n);
     let mut static_all: Vec<(f32, usize)> = Vec::with_capacity(n);
     for i in 0..n {
-        let dist_sq = match instance_translation(&instances[i].transform) {
-            Some(t) => dist_sq_to(t, center),
-            None => f32::INFINITY,
-        };
+        let dist_sq = instance_near_field_dist_sq(&instances[i], center);
         if is_dynamic[i] {
             dynamic_all.push((dist_sq, i));
         } else {
@@ -505,10 +697,10 @@ pub(crate) fn filter_near_field_indices_with_caps(
         // Radius / non-finite cull emptied the set: keep the closest finite instance, else index 0.
         let mut best: Option<(f32, usize)> = None;
         for i in 0..n {
-            let dist_sq = match instance_translation(&instances[i].transform) {
-                Some(t) => dist_sq_to(t, center),
-                None => continue,
-            };
+            let dist_sq = instance_near_field_dist_sq(&instances[i], center);
+            if !dist_sq.is_finite() {
+                continue;
+            }
             if best.map(|(d, _)| dist_sq < d).unwrap_or(true) {
                 best = Some((dist_sq, i));
             }
@@ -1140,6 +1332,50 @@ fn resolve_transform(host: &MetalHost, va: u64) -> Option<(std::rc::Rc<Buffer>, 
     hit
 }
 
+fn geom_transform_affine(
+    transform: &Option<(std::rc::Rc<Buffer>, usize)>,
+) -> Option<[[f32; 4]; 3]> {
+    let (buf, off) = transform.as_ref()?;
+    let avail = buf.byte_len().saturating_sub(*off);
+    // SAFETY: `off` came from resolve; `title_base+off` spans the 3×4 transform.
+    let ptr = unsafe { buf.title_base().add(*off) };
+    buffer_affine_3x4(ptr, avail, 0)
+}
+
+fn absorb_geom_aabb(
+    acc: &mut Option<LocalAabb>,
+    raw: Option<LocalAabb>,
+    transform: &Option<(std::rc::Rc<Buffer>, usize)>,
+) {
+    let Some(raw) = raw else {
+        return;
+    };
+    let geom = match geom_transform_affine(transform) {
+        Some(m) => transform_local_aabb(raw.0, raw.1, &m),
+        None => raw,
+    };
+    *acc = Some(match *acc {
+        Some(prev) => union_local_aabb(prev, geom),
+        None => geom,
+    });
+}
+
+fn title_float3_aabb(
+    vbuf: &Buffer,
+    voff: usize,
+    stride: usize,
+    vertex_count: u32,
+    vertex_format: u32,
+) -> Option<LocalAabb> {
+    if metal_vertex_format(vertex_format) != Some(30) {
+        return None;
+    }
+    let avail = vbuf.byte_len().saturating_sub(voff);
+    // SAFETY: `voff` from resolve; vertices lie in the mapped title/Metal buffer.
+    let ptr = unsafe { vbuf.title_base().add(voff) };
+    buffer_float3_aabb(ptr, avail, 0, stride, vertex_count)
+}
+
 fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     note_blas_flags(build.flags);
     let any_supported = build.geometries.iter().any(geometry_supported);
@@ -1209,6 +1445,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     }
     let mut resolved = Vec::with_capacity(build.geometries.len());
     let mut non_empty = 0usize;
+    let mut aabb_acc: Option<LocalAabb> = None;
     for g in &build.geometries {
         let opaque = g.flags & 1 != 0;
         if !geometry_supported(g) {
@@ -1237,6 +1474,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                     } else {
                         (None, 0)
                     };
+                    // Metal-only cache hit: no CPU verts here; prior BLAS AABB entry is kept on skip.
                     non_empty += 1;
                     resolved.push(ResolvedBlasGeom::Decoded {
                         g: g.clone(),
@@ -1264,6 +1502,17 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                     resolved.push(ResolvedBlasGeom::Empty { opaque });
                     continue;
                 };
+                absorb_geom_aabb(
+                    &mut aabb_acc,
+                    title_float3_aabb(
+                        &vbuf,
+                        voff,
+                        (g.vertex_stride & 0x7fff) as usize,
+                        vertex_count,
+                        g.vertex_format,
+                    ),
+                    &transform,
+                );
                 non_empty += 1;
                 resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
                     g: g.clone(),
@@ -1327,6 +1576,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                 } else {
                     (None, 0)
                 };
+                absorb_geom_aabb(&mut aabb_acc, float3_bytes_aabb(verts), &transform);
                 non_empty += 1;
                 resolved.push(ResolvedBlasGeom::Decoded {
                     g: g.clone(),
@@ -1364,6 +1614,17 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                 resolved.push(ResolvedBlasGeom::Empty { opaque });
                 continue;
             };
+            absorb_geom_aabb(
+                &mut aabb_acc,
+                title_float3_aabb(
+                    &vbuf,
+                    voff,
+                    (g.vertex_stride & 0x7fff) as usize,
+                    vertex_count,
+                    g.vertex_format,
+                ),
+                &transform,
+            );
             non_empty += 1;
             resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
                 g: g.clone(),
@@ -1410,6 +1671,17 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         } else {
             None
         };
+        absorb_geom_aabb(
+            &mut aabb_acc,
+            title_float3_aabb(
+                &vbuf,
+                voff,
+                (g.vertex_stride & 0x7fff) as usize,
+                eff_vertex_count,
+                g.vertex_format,
+            ),
+            &transform,
+        );
         non_empty += 1;
         resolved.push(ResolvedBlasGeom::Title {
             g: g.clone(),
@@ -1528,6 +1800,10 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
             build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
         )
         .map_err(|_| ())?;
+    // Keep prior AABB when this build had no readable verts (Metal decode-cache hit / non-float3).
+    if aabb_acc.is_some() || !existing {
+        cache_blas_local_aabb(build.dest_va, aabb_acc);
+    }
     FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
     if hw_rt::vrt1_mode() {
         let flags: Vec<u8> = build
@@ -1768,11 +2044,12 @@ mod cull_far_refit_tests {
 #[cfg(test)]
 mod near_field_filter_tests {
     use super::{
+        aabb_dist_sq, blas_local_aabb, blas_local_aabb_cache, cache_blas_local_aabb,
         coordinate_wise_median, filter_near_field_indices, filter_near_field_indices_with_caps,
         fresh_small_tlas_anchor, instance_translation, near_field_reference_center,
         parse_hw_rt_anchor_small_tlas, parse_hw_rt_cull_far_refits, parse_hw_rt_dynamic_cap,
         parse_hw_rt_max_instances, parse_hw_rt_near_radius, parse_hw_rt_static_cap,
-        SMALL_TLAS_ANCHOR_MAX_AGE,
+        transform_local_aabb, transformed_aabb_dist_sq, LocalAabb, SMALL_TLAS_ANCHOR_MAX_AGE,
     };
     use baremetal_metal::bvh_metal::LiveInstance;
 
@@ -1804,6 +2081,36 @@ mod near_field_filter_tests {
             flags: 0,
             blas_va,
         }
+    }
+
+    fn live_xform(blas_va: u64, transform: [[f32; 4]; 3]) -> LiveInstance {
+        LiveInstance {
+            transform,
+            instance_id: blas_va as u32,
+            mask: 0xff,
+            contribution: 0,
+            flags: 0,
+            blas_va,
+        }
+    }
+
+    fn reset_aabb_cache() {
+        blas_local_aabb_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Degenerate local AABB at the origin → world distance equals translation distance.
+    fn seed_point_aabbs(instances: &[LiveInstance]) {
+        reset_aabb_cache();
+        for inst in instances {
+            cache_blas_local_aabb(inst.blas_va, Some(([0.0; 3], [0.0; 3])));
+        }
+    }
+
+    fn set_aabb(blas_va: u64, bounds: LocalAabb) {
+        cache_blas_local_aabb(blas_va, Some(bounds));
     }
 
     #[test]
@@ -1888,6 +2195,7 @@ mod near_field_filter_tests {
             live(2, 10.0, 0.0, 0.0),   // dynamic
             live(12, 8.0, 0.0, 0.0),   // static next
         ];
+        seed_point_aabbs(&instances);
         let is_dynamic = [false, true, false, true, false];
         let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
         assert!((center[0] - 5.0).abs() < 1e-5);
@@ -1912,6 +2220,7 @@ mod near_field_filter_tests {
             instances.push(live(1000 + i, i as f32, 0.0, 0.0));
             is_dynamic.push(false);
         }
+        seed_point_aabbs(&instances);
         let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
         // Odd count 50 → median of sorted x is average of idx 24 and 25 → 24.5
         assert!((center[0] - 24.5).abs() < 1e-3);
@@ -1950,6 +2259,7 @@ mod near_field_filter_tests {
         }
         instances.push(live(999, 0.0, 0.0, 0.0)); // static at origin
         is_dynamic.push(false);
+        seed_point_aabbs(&instances);
 
         let kept = filter_near_field_indices(&instances, &is_dynamic, 10, 0.0, None, None);
         assert_eq!(kept.len(), 10);
@@ -1969,6 +2279,7 @@ mod near_field_filter_tests {
             live(3, 1510.0, -800.0, 25.0),
             live(10, 1500.0, -800.0, 25.0),
         ];
+        seed_point_aabbs(&instances);
         let is_dynamic = [false, false, false, true];
         let kept = filter_near_field_indices(
             &instances,
@@ -1996,6 +2307,7 @@ mod near_field_filter_tests {
             live(11, 50.0, 0.0, 0.0),   // static far
             live(12, 9.0, 0.0, 0.0),    // static within 10m
         ];
+        seed_point_aabbs(&instances);
         let is_dynamic = [true, true, true, true, false, false, false];
         let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
         assert!(center[0].abs() < 2.0, "median stays near the cluster");
@@ -2012,6 +2324,7 @@ mod near_field_filter_tests {
             live(2, 200.0, 0.0, 0.0),
             live(10, 500.0, 0.0, 0.0),
         ];
+        seed_point_aabbs(&far_only);
         let is_dynamic = [true, true, false];
         let kept = filter_near_field_indices(&far_only, &is_dynamic, 0, 10.0, None, None);
         assert!(kept.contains(&0) && kept.contains(&1), "dynamic fallback keeps closest dynamics");
@@ -2021,6 +2334,7 @@ mod near_field_filter_tests {
     #[test]
     fn non_finite_and_zero_dynamic_fallback_never_empty() {
         let instances = [live_nan(1), live_nan(2), live(3, 20.0, 0.0, 0.0)];
+        seed_point_aabbs(&instances);
         let is_dynamic = [false, false, false];
         let kept = filter_near_field_indices(&instances, &is_dynamic, 1, 1.0, None, None);
         assert_eq!(kept.len(), 1);
@@ -2044,6 +2358,7 @@ mod near_field_filter_tests {
             live(3, 2.0, 0.0, 0.0),
             live(10, 0.5, 0.0, 0.0),
         ];
+        seed_point_aabbs(&instances);
         let is_dynamic = [true, true, true, false];
         // Median of dynamics at 0/1/2 → 1.0
         let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
@@ -2094,6 +2409,7 @@ mod near_field_filter_tests {
             instances.push(live(1000 + i, i as f32, 0.0, 0.0));
             is_dynamic.push(false);
         }
+        seed_point_aabbs(&instances);
         let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
         assert!((center[0] - 24.5).abs() < 1e-3);
 
@@ -2140,6 +2456,7 @@ mod near_field_filter_tests {
             instances.push(live(1000 + i, 1000.0, 0.0, 0.0));
             is_dynamic.push(true);
         }
+        seed_point_aabbs(&instances);
         // Median of 53 dynamics ≈ 0 — without anchor, heroes at 1000 are dropped.
         let median_kept =
             filter_near_field_indices(&instances, &is_dynamic, 4, 0.0, None, None);
@@ -2181,6 +2498,7 @@ mod near_field_filter_tests {
             instances.push(live(1000 + i, 1000.0, 0.0, 0.0));
             is_dynamic.push(true);
         }
+        seed_point_aabbs(&instances);
         let focus = fresh_small_tlas_anchor(
             Some(([1000.0, 0.0, 0.0], 0)),
             9,
@@ -2209,6 +2527,7 @@ mod near_field_filter_tests {
             instances.push(live(200 + i, 1000.0 + i as f32 * 0.1, 0.0, 0.0));
             is_dynamic.push(false);
         }
+        seed_point_aabbs(&instances);
         let kept = filter_near_field_indices(
             &instances,
             &is_dynamic,
@@ -2254,6 +2573,7 @@ mod near_field_filter_tests {
             instances.push(live(100 + i, 1000.0 + i as f32 * 0.5, 0.0, 0.0));
             is_dynamic.push(false);
         }
+        seed_point_aabbs(&instances);
         let kept = filter_near_field_indices_with_caps(
             &instances,
             &is_dynamic,
@@ -2266,5 +2586,199 @@ mod near_field_filter_tests {
         assert_eq!(kept, vec![0, 1, 2]);
         assert!(kept.iter().all(|&i| is_dynamic[i]));
         assert_eq!(kept.iter().filter(|&&i| !is_dynamic[i]).count(), 0);
+    }
+
+    #[test]
+    fn transformed_aabb_dist_sq_inside_is_zero() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let d = transformed_aabb_dist_sq(
+            [-10.0, -10.0, -10.0],
+            [10.0, 10.0, 10.0],
+            &identity,
+            [1.0, 2.0, 3.0],
+        );
+        assert_eq!(d, 0.0);
+        let (w_lo, w_hi) = transform_local_aabb([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0], &identity);
+        assert_eq!(w_lo, [-1.0, -2.0, -3.0]);
+        assert_eq!(w_hi, [1.0, 2.0, 3.0]);
+        assert!((aabb_dist_sq([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]) - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn large_interior_room_survives_radius_despite_far_origin() {
+        // Transform origin at x=200 (>80m from focus) but local AABB encloses the player.
+        reset_aabb_cache();
+        let focus = [0.0, 0.0, 0.0];
+        let room = live(0xA11, 200.0, 0.0, 0.0);
+        let prop = live(0xB0B, 200.0, 0.0, 0.0);
+        set_aabb(0xA11, ([-220.0, -20.0, -10.0], [20.0, 20.0, 10.0]));
+        set_aabb(0xB0B, ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+
+        let room_d = transformed_aabb_dist_sq(
+            [-220.0, -20.0, -10.0],
+            [20.0, 20.0, 10.0],
+            &room.transform,
+            focus,
+        );
+        assert_eq!(room_d, 0.0, "player inside room world AABB");
+
+        let prop_d = transformed_aabb_dist_sq(
+            [-1.0, -1.0, -1.0],
+            [1.0, 1.0, 1.0],
+            &prop.transform,
+            focus,
+        );
+        assert!(
+            (prop_d - 199.0_f32.powi(2)).abs() < 1e-2,
+            "small prop AABB ends at x=199, dist_sq≈199² got {prop_d}"
+        );
+
+        let instances = [room, prop];
+        let is_dynamic = [false, false];
+        let kept = filter_near_field_indices(
+            &instances,
+            &is_dynamic,
+            0,
+            40.0,
+            None,
+            Some(focus),
+        );
+        assert!(kept.contains(&0), "enclosing room must survive near_radius=40");
+        assert!(!kept.contains(&1), "distant small prop must be culled");
+    }
+
+    #[test]
+    fn rotated_building_corner_within_radius_survives() {
+        // R_y(90°)+T(25,0,0): local [0..80,-10..10,-30..10] → world x∈[-5,35], corner <30m.
+        reset_aabb_cache();
+        let transform = [
+            [0.0, 0.0, 1.0, 25.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+        ];
+        let local_lo = [0.0, -10.0, -30.0];
+        let local_hi = [80.0, 10.0, 10.0];
+        let (w_lo, w_hi) = transform_local_aabb(local_lo, local_hi, &transform);
+        let focus = [0.0, 0.0, 0.0];
+        let dist = aabb_dist_sq(w_lo, w_hi, focus);
+        assert!(
+            dist.sqrt() < 30.0,
+            "rotated corner should reach within 30m, dist={} w_lo={w_lo:?} w_hi={w_hi:?}",
+            dist.sqrt()
+        );
+        // Translation alone is >20m; AABB corner is closer so radius 20 still keeps it.
+        assert!(instance_translation(&transform).unwrap()[0] > 20.0);
+
+        let building = live_xform(0xC0DE, transform);
+        set_aabb(0xC0DE, (local_lo, local_hi));
+        let far = live(0xFA11, 500.0, 0.0, 0.0);
+        set_aabb(0xFA11, ([-1.0; 3], [1.0; 3]));
+        let instances = [building, far];
+        let is_dynamic = [false, false];
+        let kept = filter_near_field_indices(
+            &instances,
+            &is_dynamic,
+            0,
+            20.0,
+            None,
+            Some(focus),
+        );
+        assert!(kept.contains(&0), "rotated building AABB within 20m must survive");
+        assert!(!kept.contains(&1), "500m prop culled");
+    }
+
+    #[test]
+    fn distant_small_prop_culled_at_near_radius_40() {
+        reset_aabb_cache();
+        let prop = live(0xD15, 200.0, 0.0, 0.0);
+        set_aabb(0xD15, ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+        let d = transformed_aabb_dist_sq(
+            [-1.0, -1.0, -1.0],
+            [1.0, 1.0, 1.0],
+            &prop.transform,
+            [0.0, 0.0, 0.0],
+        );
+        assert!((d - 199.0_f32.powi(2)).abs() < 1e-2);
+
+        let hero = live(1, 0.0, 0.0, 0.0);
+        set_aabb(1, ([-0.5; 3], [0.5; 3]));
+        let instances = [hero, prop];
+        let is_dynamic = [true, false];
+        let kept = filter_near_field_indices(
+            &instances,
+            &is_dynamic,
+            0,
+            40.0,
+            None,
+            Some([0.0, 0.0, 0.0]),
+        );
+        assert!(kept.contains(&0));
+        assert!(!kept.contains(&1), "prop at ~199m must be culled at radius 40");
+    }
+
+    #[test]
+    fn missing_blas_bounds_fail_closed_kept() {
+        reset_aabb_cache();
+        // No AABB cached for either BLAS → dist_sq=0 → both survive radius cull.
+        let far_unknown = live(0xBAD, 500.0, 0.0, 0.0);
+        let near = live(1, 0.0, 0.0, 0.0);
+        assert!(blas_local_aabb(0xBAD).is_none());
+        assert!(blas_local_aabb(1).is_none());
+        let instances = [far_unknown, near];
+        let is_dynamic = [false, true];
+        let kept = filter_near_field_indices(
+            &instances,
+            &is_dynamic,
+            0,
+            40.0,
+            None,
+            Some([0.0, 0.0, 0.0]),
+        );
+        assert!(
+            kept.contains(&0),
+            "unknown/None bounds must NEVER be radius-culled"
+        );
+        assert!(kept.contains(&1));
+    }
+
+    #[test]
+    fn enclosing_room_sorts_first_under_static_cap() {
+        reset_aabb_cache();
+        let focus = [0.0, 0.0, 0.0];
+        // Room origin far but AABB encloses focus → dist_sq=0.
+        let room = live(0xA11, 200.0, 0.0, 0.0);
+        set_aabb(0xA11, ([-220.0, -20.0, -10.0], [20.0, 20.0, 10.0]));
+        // Closer origin but still outside radius box — point AABB at origin.
+        let mut instances = vec![room];
+        let mut is_dynamic = vec![false];
+        for i in 0..10u64 {
+            instances.push(live(100 + i, 30.0 + i as f32, 0.0, 0.0));
+            set_aabb(100 + i, ([0.0; 3], [0.0; 3]));
+            is_dynamic.push(false);
+        }
+        instances.push(live(1, 0.0, 0.0, 0.0));
+        set_aabb(1, ([0.0; 3], [0.0; 3]));
+        is_dynamic.push(true);
+
+        let kept = filter_near_field_indices_with_caps(
+            &instances,
+            &is_dynamic,
+            0,
+            0.0,
+            Some(3),
+            None,
+            Some(focus),
+        );
+        assert!(kept.contains(&0), "room with dist_sq=0 must be among closest statics");
+        let static_kept: Vec<usize> = kept.iter().copied().filter(|&i| !is_dynamic[i]).collect();
+        assert_eq!(static_kept.len(), 3);
+        assert!(
+            static_kept.contains(&0),
+            "enclosing room (dist_sq=0) must win under static_cap"
+        );
     }
 }
