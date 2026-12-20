@@ -2372,8 +2372,9 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
         let prepared_bake = super::packet_prep::bake::prepare(lists);
         let mut jobs = with_title_draining_kind(Metric::HoldSync, &mut prepared_sync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
-            // Skip pumping held queues here: `HoldSubmit` runs `submit_synced`/`submit_with_signals`
-            // unconditionally and pumps all queues in one coalesced pass after off-lock uploads.
+            if t.holds() {
+                t.pump();
+            }
             drain_pending_drew(t);
             take_dispatch_writes(t);
             {
