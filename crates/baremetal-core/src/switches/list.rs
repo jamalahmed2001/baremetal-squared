@@ -35,6 +35,10 @@ super::switches! {
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
+    LIFT_TSO: Enum = "default", App, Diagnostic, Value,
+        "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
+    LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

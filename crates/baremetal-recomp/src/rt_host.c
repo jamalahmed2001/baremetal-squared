@@ -14,6 +14,13 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 #endif
 
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
+static u64 write_spill_mismatches;
+void rt_write_spill_mismatch(const char *fn, int reg) {
+  u64 n = __atomic_fetch_add(&write_spill_mismatches, 1, __ATOMIC_RELAXED);
+  if (n < 8 || (n & (n - 1)) == 0)
+    fprintf(stderr, "rt: BAREMETAL_LIFT_WRITE_SPILL=check: %s missed %s%d (%llu so far)\n", fn,
+            reg < 16 ? "r" : reg < 32 ? "x" : "xh", reg % 16, (unsigned long long)n + 1);
+}
 extern __thread u64 rt_resume_va;
 void rt_trap(const char *why) {
   if (rt_resume_va) fprintf(stderr, "rt_trap: last resume address %#llx\n", (unsigned long long)rt_resume_va);

@@ -41,7 +41,18 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
 LIFT_MCPU=${BAREMETAL_LIFT_MCPU:-apple-m1}
-CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink -DRT_TSO -Wno-unused -w)
+# BAREMETAL_LIFT_TSO (#745, D1.1 / L4): strict orders every access (-DRT_TSO_ALL); relaxed makes
+# 128-bit shared accesses plain and fences only where x86 TSO requires it.
+case ${BAREMETAL_LIFT_TSO:-default} in
+  default | relaxed) TSO_DEF=-DRT_TSO ;;
+  strict) TSO_DEF=-DRT_TSO_ALL ;;
+  *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
+esac
+case ${BAREMETAL_LIFT_WRITE_SPILL:-0} in
+  0 | 1 | check) ;;
+  *) echo "BAREMETAL_LIFT_WRITE_SPILL must be 0, 1 or check" >&2; exit 2 ;;
+esac
+CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disable-machine-sink "$TSO_DEF" -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi
@@ -94,6 +105,8 @@ compiler_key=$({
   clang --version
   printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"
   if [[ -n $PGO_USE_DIGEST ]]; then printf 'pgo_use=%s\n' "$PGO_USE_DIGEST"; fi
+  if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
+  if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
 } | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT

@@ -78,6 +78,30 @@ fn cases() -> Vec<Case> {
         // Independent reads of independent writes: two readers must agree on the order of the two writes.
         lit("IRIW_W0", |a| a.mov(dword_ptr(rcx), 1)),
         lit("IRIW_W1", |a| a.mov(dword_ptr(rdx), 1)),
+        lit("VMP_W", |a| {
+            a.mov(eax, 1)?;
+            a.movd(xmm0, eax)?;
+            a.movdqu(xmmword_ptr(rcx), xmm0)?;
+            a.movdqu(xmmword_ptr(rdx), xmm0)
+        }),
+        lit("VMP_R", |a| {
+            a.movdqu(xmm0, xmmword_ptr(rdx))?;
+            a.movdqu(xmm1, xmmword_ptr(rcx))?;
+            a.movd(dword_ptr(r8), xmm0)?;
+            a.movd(dword_ptr(r8 + 4), xmm1)
+        }),
+        lit("VLD_R", |a| {
+            a.movdqu(xmm0, xmmword_ptr(rdx))?;
+            a.mov(r9d, dword_ptr(rcx))?;
+            a.movd(dword_ptr(r8), xmm0)?;
+            a.mov(dword_ptr(r8 + 4), r9d)
+        }),
+        lit("VST_W", |a| {
+            a.mov(eax, 1)?;
+            a.movd(xmm0, eax)?;
+            a.movdqu(xmmword_ptr(rcx), xmm0)?;
+            a.mov(dword_ptr(rdx), eax)
+        }),
         lit("IRIW_R0", |a| {
             a.mov(eax, dword_ptr(rcx))?;
             a.mov(r9d, dword_ptr(rdx))?;
@@ -128,6 +152,16 @@ fn cases() -> Vec<Case> {
             a.set_label(&mut l)?;
             a.mov(dword_ptr(rcx + r9 * 4), r9d)?;
             a.inc(r9)?;
+            a.cmp(r9, r8)?;
+            a.jb(l)
+        }),
+        lit("BENCH_VCOPY", |a| {
+            let mut l = a.create_label();
+            a.xor(r9d, r9d)?;
+            a.set_label(&mut l)?;
+            a.movdqu(xmm0, xmmword_ptr(rcx + r9 * 4))?;
+            a.movdqu(xmmword_ptr(rdx + r9 * 4), xmm0)?;
+            a.add(r9, 4)?;
             a.cmp(r9, r8)?;
             a.jb(l)
         }),
@@ -192,6 +226,18 @@ fn litmus_tests_and_ordering_cost() {
     }
     let iters = std::env::var("LITMUS_ITERS").unwrap_or_else(|_| "300000".into());
 
+    // Relaxed lift: 128-bit shared accesses become plain with targeted fences.
+    baremetal_recomp::set_tso_relaxed(true);
+    let (rdir, rspans) = prepare("litmus_relaxed", &all, 0);
+    baremetal_recomp::set_tso_relaxed(false);
+    write_runtime(&rdir);
+    let rrvas: String = names.iter().zip(&rspans).map(|(n, s)| format!("#define {n} {:#x}\n", s.0)).collect();
+    std::fs::write(rdir.join("rvas.h"), rrvas).unwrap();
+    for f in ["litmus_driver.c", "bench_driver.c"] {
+        std::fs::copy(fixtures.join(f), rdir.join(f)).unwrap();
+    }
+    clang_arm(&rdir, "litmus_driver.c", "lit_relaxed", &["-DRT_TSO"]);
+
     run(std::process::Command::new("clang")
         .args(["-arch", "x86_64", "-O1", "-pthread", "-I"])
         .arg(&dir)
@@ -202,18 +248,19 @@ fn litmus_tests_and_ordering_cost() {
     clang_arm(&dir, "litmus_driver.c", "lit_tso", &["-DRT_TSO"]);
     clang_arm(&dir, "litmus_driver.c", "lit_tso_all", &["-DRT_TSO_ALL"]);
 
-    let go = |bin: &str| {
-        let out = run(std::process::Command::new(dir.join(bin))
+    let go = |d: &std::path::Path, bin: &str| {
+        let out = run(std::process::Command::new(d.join(bin))
             .arg("image.bin")
             .arg(&iters)
-            .current_dir(&dir));
+            .current_dir(d));
         eprintln!("--- {bin} ({iters} iterations each)\n{out}");
         parse(&out)
     };
-    let x86 = go("lit_x86");
-    let plain = go("lit_plain");
-    let tso = go("lit_tso");
-    let tso_all = go("lit_tso_all");
+    let x86 = go(&dir, "lit_x86");
+    let plain = go(&dir, "lit_plain");
+    let tso = go(&dir, "lit_tso");
+    let tso_all = go(&dir, "lit_tso_all");
+    let relaxed = go(&rdir, "lit_relaxed");
 
     // The compiled code really differs: release stores / acquire loads only in the TSO builds.
     let asm = |flags: &[&str]| {
@@ -263,6 +310,21 @@ fn litmus_tests_and_ordering_cost() {
             );
         }
     }
+    // Relaxed lift: scalar orders preserved; VL→SL and SS→VS preserved; VL→VL not guaranteed.
+    for t in ["MP", "SB+mfence", "LB", "IRIW", "MP+vec-flag-load", "MP+vec-flag-store"] {
+        assert_eq!(
+            relaxed.get(t).copied(),
+            Some(0),
+            "relaxed: forbidden outcome of {t} observed"
+        );
+    }
+    eprintln!("relaxed lifted weak outcomes: {relaxed:?}");
+    // The relaxed unit.c must use rld128/rst128 (plain) for 128-bit accesses.
+    let unit_relaxed = std::fs::read_to_string(rdir.join("unit.c")).unwrap();
+    assert!(
+        unit_relaxed.contains("rld128(") || unit_relaxed.contains("rst128("),
+        "relaxed lift should emit rld128/rst128 in unit.c"
+    );
     eprintln!("plain lifted weak outcomes: {plain:?}");
     eprintln!(
         "store buffering (allowed on TSO): x86 {:?}, TSO build {:?}",
@@ -282,4 +344,7 @@ fn litmus_tests_and_ordering_cost() {
     bench(&[], "bench_plain");
     bench(&["-DRT_TSO"], "bench_tso");
     bench(&["-DRT_TSO_ALL"], "bench_tso_all");
+    clang_arm(&rdir, "bench_driver.c", "bench_relaxed", &["-DRT_TSO"]);
+    let out = run(std::process::Command::new(rdir.join("bench_relaxed")).arg("image.bin").current_dir(&rdir));
+    eprintln!("--- bench_relaxed\n{out}");
 }

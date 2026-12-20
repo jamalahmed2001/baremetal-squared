@@ -1649,10 +1649,10 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
             let (o, errs) = lift_core(ctx, &pruned, false);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
-                None => Ok(o),
+                None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
             }
         }
-        None => Ok(o),
+        None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
     }
 }
 
@@ -2075,6 +2075,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let has_jt = !l.jt.is_empty();
     let prologue = format_prologue(used, prologue_load, has_jt);
     let mut out = String::new();
+    let mut spans: Vec<(usize, usize, bool)> = Vec::with_capacity(n);
     let mut body_at = 0;
     if pads.is_empty() {
         let _ = writeln!(out, "{fn_attr}void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
@@ -2126,7 +2127,9 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         if has_de[k] {
             stmt = stmt.replace("/*SP_DE*/", &format_spill(spill_de[k]));
         }
+        let span_start = out.len();
         out.push_str(&stmt);
+        spans.push((span_start, out.len(), stmt.contains("sld") || stmt.contains("sst")));
     }
 
     // Falling off the end of a function is only legal after a non-returning call.
@@ -2143,6 +2146,15 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
         let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", format_spill(spill_jt));
         out.push_str(&sw);
+    }
+    if crate::tso_relaxed() && !spans.is_empty() {
+        let unknown: Vec<u64> = resume_points
+            .iter()
+            .copied()
+            .chain(entries.iter().copied())
+            .filter(|&va| va != f.begin_va)
+            .collect();
+        out = crate::tso_relaxed::relax(&out, f.ins, &spans, f.begin_va, &unknown);
     }
     if !entries.is_empty() {
         // The same body for each inner entry, entered at its label (the prologue loads every register live at any

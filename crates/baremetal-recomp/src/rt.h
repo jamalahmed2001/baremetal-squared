@@ -164,6 +164,15 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 o_st64
 #define sld128 o_ld128
 #define sst128 o_st128
+#define rld128 ld128
+#define rst128 st128
+#if defined(__aarch64__)
+#define RT_FENCE_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("dmb ishst" ::: "memory")
+#else
+#define RT_FENCE_LD() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define RT_FENCE_ST() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #define sldf o_ldf
 #define sldg o_ldg
 #define sstf o_stf
@@ -183,6 +192,10 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 st64
 #define sld128 ld128
 #define sst128 st128
+#define rld128 ld128
+#define rst128 st128
+#define RT_FENCE_LD() __asm__ volatile("" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("" ::: "memory")
 #define sldf ldf
 #define sldg ldg
 #define sstf stf
@@ -291,6 +304,9 @@ static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <=
 #define RELOADY() do { RELOAD(); \
   xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5];xh6=c->xh[6];xh7=c->xh[7]; \
   xh8=c->xh[8];xh9=c->xh[9];xh10=c->xh[10];xh11=c->xh[11];xh12=c->xh[12];xh13=c->xh[13];xh14=c->xh[14];xh15=c->xh[15]; } while (0)
+/* BAREMETAL_LIFT_WRITE_SPILL=check (#745, write_spill.rs): compares a register the function never writes before spilling it; logs a mismatch (reg 0-15 r, 16-31 x, 32-47 xh). */
+void rt_write_spill_mismatch(const char *fn, int reg);
+#define RT_WS_CHECK(reg, slot, v) do { if (memcmp(&(slot), &(v), sizeof (v))) rt_write_spill_mismatch(__func__, (reg)); (slot) = (v); } while (0)
 #define FUNC_PROLOGUE_Y() FUNC_PROLOGUE(); \
   X128 xh0=c->xh[0],xh1=c->xh[1],xh2=c->xh[2],xh3=c->xh[3],xh4=c->xh[4],xh5=c->xh[5],xh6=c->xh[6],xh7=c->xh[7], \
        xh8=c->xh[8],xh9=c->xh[9],xh10=c->xh[10],xh11=c->xh[11],xh12=c->xh[12],xh13=c->xh[13],xh14=c->xh[14],xh15=c->xh[15]

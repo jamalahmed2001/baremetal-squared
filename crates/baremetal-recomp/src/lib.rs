@@ -4,6 +4,8 @@ pub mod analyze;
 pub mod discover;
 pub mod image;
 pub mod lift;
+pub mod tso_relaxed;
+pub mod write_spill;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
@@ -421,6 +423,33 @@ fn write_if_changed(path: &std::path::Path, data: impl AsRef<[u8]>) -> std::io::
         return Ok(());
     }
     std::fs::write(path, data)
+}
+
+static TSO_RELAXED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// BAREMETAL_LIFT_TSO=relaxed (#745, L4, [`tso_relaxed`]): 128-bit shared accesses are plain, with a barrier only
+/// where x86 ordering needs one. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn tso_relaxed() -> bool {
+    match TSO_RELAXED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("BAREMETAL_LIFT_TSO").is_ok_and(|v| v == "relaxed"),
+    }
+}
+
+/// Overrides the environment for [`tso_relaxed`] in this process (the litmus test lifts the same unit both ways).
+pub fn set_tso_relaxed(on: bool) {
+    TSO_RELAXED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// BAREMETAL_LIFT_WRITE_SPILL (#745, [`write_spill`]): 1 spills only the registers the function writes; check also
+/// compares the others with the `Cpu` and logs a difference. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn write_spill() -> write_spill::Mode {
+    match std::env::var("BAREMETAL_LIFT_WRITE_SPILL").as_deref() {
+        Ok("1") => write_spill::Mode::Narrow,
+        Ok("check") => write_spill::Mode::Check,
+        _ => write_spill::Mode::Full,
+    }
 }
 
 /// Bound the recompiler's parallel work when it shares a machine with other runs.
