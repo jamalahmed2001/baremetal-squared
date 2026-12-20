@@ -1,7 +1,7 @@
 //! Scope selection and frame counts for barriers emitted by the pass encoder.
 
 use super::Order;
-use crate::backend::{BarrierBefore, Dispatch, HeapAccess};
+use crate::backend::{BarrierBefore, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use crate::resources::Pass;
@@ -71,31 +71,6 @@ pub(super) fn tex_resource_barriers_enabled() -> bool {
 #[inline]
 pub(super) fn dispatch_reads_textures_or_typed(d: &Dispatch<'_, Metal>) -> bool {
     d.heap_access.reads_typed_buffers
-}
-
-/// Fail-closed: no texture/typed UAV writes (`HeapAccess::default()` has `writes_textures = true`).
-#[inline]
-pub(super) fn shader_proven_no_texture_writes(access: &HeapAccess<'_>) -> bool {
-    !access.writes_textures && !access.unbounded_texture_writes()
-}
-
-/// Fail-closed DXIL proof: `buffer_only` and no tex UAV / tex bindless SRV / typed reads.
-/// `unbounded_buffers` alone is not a texture hazard.
-#[inline]
-pub(super) fn shader_proven_no_texture_hazard(access: &HeapAccess<'_>) -> bool {
-    access.buffer_only
-        && shader_proven_no_texture_writes(access)
-        && !access.reads_typed_buffers
-        && !access.unbounded_textures
-}
-
-/// Drop Textures scope when prior has no tex UAV writes or next is proven buffer-only.
-#[inline]
-pub(super) fn shader_metadata_allows_buffers_only_scope(
-    prior: &HeapAccess<'_>,
-    next: &HeapAccess<'_>,
-) -> bool {
-    shader_proven_no_texture_writes(prior) || shader_proven_no_texture_hazard(next)
 }
 
 /// Buffers only when (!owed tex write && !next wave needs tex/typed inval); else full.
@@ -340,57 +315,6 @@ mod tests {
         assert_eq!(verify.scope, full);
         assert!(verify.verify_diff);
         assert!(!scope(Mode::Verify, false).verify_diff);
-    }
-
-    #[test]
-    fn shader_metadata_buffers_only_scope_fail_closed() {
-        use crate::backend::HeapAccess;
-
-        let buf_only = HeapAccess {
-            all_stages: 0xff,
-            all_writes: false,
-            heap_write_mask: 0,
-            ranges: &[],
-            ranges_complete: true,
-            guest_descriptors: false,
-            buffer_only: true,
-            writes_textures: false,
-            reads_typed_buffers: false,
-            unbounded_buffers: true,
-            unbounded_textures: false,
-            va_aliases: false,
-            untracked_resources: false,
-            root_cbv_reads: &[],
-        };
-        let tex_uav = HeapAccess {
-            writes_textures: true,
-            buffer_only: false,
-            ..buf_only
-        };
-        let typed = HeapAccess {
-            reads_typed_buffers: true,
-            buffer_only: false,
-            ..buf_only
-        };
-        let tex_bindless = HeapAccess {
-            unbounded_textures: true,
-            buffer_only: false,
-            ..buf_only
-        };
-        let unknown = HeapAccess::default();
-
-        assert!(shader_proven_no_texture_writes(&buf_only));
-        assert!(shader_proven_no_texture_hazard(&buf_only));
-        assert!(shader_metadata_allows_buffers_only_scope(&buf_only, &buf_only));
-        assert!(shader_metadata_allows_buffers_only_scope(&buf_only, &tex_uav));
-        assert!(shader_metadata_allows_buffers_only_scope(&tex_uav, &buf_only));
-
-        assert!(!shader_proven_no_texture_writes(&tex_uav));
-        assert!(!shader_proven_no_texture_hazard(&typed));
-        assert!(!shader_proven_no_texture_hazard(&tex_bindless));
-        assert!(!shader_proven_no_texture_hazard(&unknown));
-        assert!(!shader_metadata_allows_buffers_only_scope(&tex_uav, &typed));
-        assert!(!shader_metadata_allows_buffers_only_scope(&unknown, &unknown));
     }
 
     #[test]

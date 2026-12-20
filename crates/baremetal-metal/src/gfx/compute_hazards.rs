@@ -843,20 +843,12 @@ fn heap_access_needs_tex_barrier_static(
     if access.unbounded_texture_writes() || access.writes_textures || range_needs_tex {
         return Some(true);
     }
-    // DXIL `buffer_only` / no tex bindless / no typed: raw_bindless buffers are not a tex hazard.
-    if super::compute_barriers::shader_proven_no_texture_hazard(access) {
-        return Some(false);
-    }
     if access.buffer_only {
         return Some(false);
     }
-    // Typed / tex-bindless with incomplete ranges or raw bindless: fail closed to Textures (#211).
-    // Pure buffer bindless (`unbounded_buffers`, `!unbounded_textures`, `!reads_typed_buffers`)
-    // must not invent a texture scope — fall through to root inspection instead.
-    let may_touch_tex_cache = access.reads_typed_buffers
-        || access.unbounded_textures
-        || access.unbounded_texture_writes();
-    if may_touch_tex_cache
+    // Image-only: incomplete ranges must not invent a Textures need (#211).
+    let image_only = heap_access_is_image_only(access);
+    if !image_only
         && (!access.ranges_complete || (access.all_stages != 0 && access.unbounded_buffers))
     {
         return Some(true);
@@ -1777,11 +1769,12 @@ fn plan_with_mode_scratch<'d, 'r>(
     }
     // Compute buffer-only barrier eligibility on the final post-elision waves so any wave merged
     // by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
-    // Title / TitleBuffers / synthetic barriers narrow to Buffers when shader metadata or heap
-    // inspection proves no texture/typed cache hazard. `BAREMETAL_COMPUTE_WAVE_NARROW=1` also
-    // narrows Required barriers the same way. CRITICAL (`srt54558 #211`): owed tex writes keep
-    // full Textures scope unless Wave B is proven buffer-only (defer) or typed SRVs are proven
-    // non-aliasing via `synthetic_raw_waw_safe_despite_wave_tex` / `since_full_start`.
+    // Under `BAREMETAL_COMPUTE_WAVE_NARROW=1`, `Title` barriers between waves with zero owed
+    // texture/typed writes and zero incoming typed/texture cache dependencies also narrow cleanly.
+    // CRITICAL (`srt54558 #211`): owed tex writes keep full Textures scope. Synthetic / TitleBuffers
+    // / wave-narrow Title barriers may still narrow when Wave B's `wave_tex` is only unrelated static
+    // textures / non-aliasing typed SRVs: every raw write since the last full Textures barrier
+    // (`since_full_start`) must not overlap Wave B's typed-buffer read intervals.
     let wave_narrow = wave_narrow_active();
     let per_tex_track = per_tex_track_active();
     let why_trace = trace_compute_barrier_why();
@@ -1813,15 +1806,12 @@ fn plan_with_mode_scratch<'d, 'r>(
             let wave_shader_tex = active[start..end].iter().any(|(d, _)| {
                 d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
             });
-            // Texture-cache use: fail closed unless DXIL proves buffer-only (raw_bindless ≠ tex).
-            let wave_reads_any_tex = active[start..end].iter().any(|(d, _)| {
-                !super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access)
-            });
+            let wave_reads_any_tex = active[start..end]
+                .iter()
+                .any(|(d, _)| !d.heap_access.buffer_only);
             let is_aliasing = active[start].1 == BarrierBefore::Aliasing;
             // Pure read-only waves on both sides (zero owed writes and zero incoming writes)
             // have no RAW, WAW, or WAR hazard — elide the redundant barrier completely.
-            // Also elide when the prior emitted barrier already covers this scope and the
-            // intervening wave added no writes (consecutive Title/synthetic same-scope dupes).
             if start > 0
                 && !is_aliasing
                 && !owed_buf_write
@@ -1834,12 +1824,9 @@ fn plan_with_mode_scratch<'d, 'r>(
                 start = end;
                 continue;
             }
-            // Title eligible like TitleBuffers: v558 title≈374 was widening to Full despite
-            // buffer-only shader metadata (`WAVE_NARROW` defaults off).
             let eligible_kind = !is_aliasing
                 && (is_synthetic[start]
                     || active[start].1 == BarrierBefore::TitleBuffers
-                    || active[start].1 == BarrierBefore::Title
                     || (wave_narrow && active[start].1.is_set()));
             let mut narrow = false;
             let mut narrowed_via_raw_waw = false;
@@ -1851,7 +1838,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     && wave_tex
                     && (is_synthetic[start]
                         || wave_narrow
-                        || active[start].1.is_title())
+                        || active[start].1 == BarrierBefore::TitleBuffers)
                     && synthetic_raw_waw_safe_despite_wave_tex(
                         &active[since_full_start..start],
                         &active[start..end],
@@ -4232,7 +4219,7 @@ mod tests {
             Some((full, true))
         );
 
-        // Title with raw-buffer hazard + read-only image SRVs (no tex UAV / typed): Buffers-only.
+        // Title barrier (`BarrierBefore::Title`) must stay full scope (`buffer_only_synthetic == false`).
         let title_barrier = [
             mk(&p1, &ro_tex_buf_write, None),
             mk(&p2, &ro_tex_buf_read, Title),
@@ -4247,14 +4234,10 @@ mod tests {
             &resolve,
         );
         assert_eq!(planned_title.active[1].1, Title);
-        assert!(
-            planned_title.buffer_only_synthetic[1],
-            "Title with no tex UAV / typed hazard must narrow to Buffers"
-        );
-        assert_eq!(planned_title.planned_scope[1], PlannedScope::Buffers);
+        assert!(!planned_title.buffer_only_synthetic[1]);
         assert_eq!(
             Metal::compute_barrier_scope(Mode::Narrow, true, false, true, planned_title.buffer_only_synthetic[1]),
-            Some((MTLBarrierScope::Buffers, false))
+            Some((full, false))
         );
 
         // Typed buffer view (slot 2) touches texture cache → full scope (`buffer_only_synthetic == false`).
@@ -5044,7 +5027,7 @@ mod tests {
         );
         assert!(planned_b.resource_barriers[1].is_none());
 
-        // (c) Title and TitleBuffers both narrow when typed SRVs are proven non-aliasing.
+        // (c) Title without wave_narrow stays full; TitleBuffers may narrow when non-aliasing.
         let title = [
             mk(&p1, &raw_write_b1, None),
             mk(&p2, &typed_b2_and_raw_b1, Title),
@@ -5060,10 +5043,9 @@ mod tests {
         );
         assert_eq!(planned_title.active[1].1, Title);
         assert!(
-            planned_title.buffer_only_synthetic[1],
-            "Title with non-aliasing typed SRV must narrow like TitleBuffers"
+            !planned_title.buffer_only_synthetic[1],
+            "Title without wave_narrow must stay full scope even with non-aliasing typed SRV"
         );
-        assert_eq!(planned_title.planned_scope[1], PlannedScope::Buffers);
 
         let title_buffers = [
             mk(&p1, &raw_write_b1, None),
@@ -10791,183 +10773,5 @@ mod tests {
             planned_verify.active[1].1, Title,
             "Verify mode must not clear Title barriers"
         );
-    }
-
-    #[test]
-    fn title_and_raw_bindless_narrow_when_shader_proves_buffer_only() {
-        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
-        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
-
-        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
-            return;
-        };
-        let (p1, p2) = make_test_pipelines(&metal);
-        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
-        let (pool, base) = metal.host_buffer(4096).unwrap();
-        // SAFETY: `base` backs `pool` for 4096 bytes.
-        let off_b = unsafe { base.add(256) };
-        metal.write_buffer(&heap, 4, &pool, base, 64);
-        metal.write_buffer(&heap, 5, &pool, off_b, 64);
-        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
-        td.unordered_access = true;
-        let tex = metal.create_texture(&td).unwrap();
-        metal.write_texture(&heap, 0, &tex, 0.0);
-        let resolve = pool_resolver(&[&pool]);
-
-        let buf_w = [HeapRange {
-            start: 4,
-            end: 5,
-            writes: true,
-            fragment: false,
-            pool_pairs: false,
-        }];
-        let buf_r = [HeapRange {
-            start: 4,
-            end: 5,
-            writes: false,
-            fragment: false,
-            pool_pairs: false,
-        }];
-        let tex_uav = [HeapRange {
-            start: 0,
-            end: 1,
-            writes: true,
-            fragment: false,
-            pool_pairs: false,
-        }];
-        let tex_srv = [HeapRange {
-            start: 0,
-            end: 1,
-            writes: false,
-            fragment: false,
-            pool_pairs: false,
-        }];
-
-        let mk = |pipe, ranges, buffer_only, writes_tex, reads_typed, unbound_buf, unbound_tex, barrier| {
-            Dispatch {
-                pipeline: pipe,
-                root: RootArgs::default(),
-                resources: Vec::new(),
-                heaps: Heaps {
-                    resource: Some(&heap),
-                    sampler: Option::None,
-                },
-                heap_access: HeapAccess {
-                    all_stages: if unbound_buf || unbound_tex { 0xff } else { 0 },
-                    all_writes: false,
-                    heap_write_mask: 0,
-                    ranges,
-                    ranges_complete: true,
-                    guest_descriptors: false,
-                    buffer_only,
-                    writes_textures: writes_tex,
-                    reads_typed_buffers: reads_typed,
-                    unbounded_buffers: unbound_buf,
-                    unbounded_textures: unbound_tex,
-                    va_aliases: false,
-                    untracked_resources: false,
-                    root_cbv_reads: &[],
-                },
-                root_heap_views: Option::None,
-                groups: [1; 3],
-                threads_per_group: [1; 3],
-                indirect: Option::None,
-                count: Option::None,
-                barrier_before: barrier,
-            }
-        };
-
-        // Positive: Title between buffer-only writers (no WAVE_NARROW) → Buffers.
-        let title_buf = [
-            mk(&p1, &buf_w, true, false, false, false, false, None),
-            mk(&p2, &buf_w, true, false, false, false, false, Title),
-        ];
-        let (p_title, _) = plan_with_mode(
-            &metal,
-            &title_buf,
-            true,
-            true,
-            DependencyMode::Off,
-            dispatch_unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(p_title.active[1].1, Title);
-        assert!(p_title.buffer_only_synthetic[1]);
-        assert_eq!(p_title.planned_scope[1], PlannedScope::Buffers);
-
-        // Positive: raw_bindless buffer reader keeps barrier but narrows (no tex/typed).
-        let raw_bl = [
-            mk(&p1, &buf_w, true, false, false, false, false, None),
-            mk(&p2, &buf_r, true, false, false, true, false, None),
-        ];
-        let (p_rb, _) = plan_with_mode(
-            &metal,
-            &raw_bl,
-            true,
-            true,
-            DependencyMode::Elide,
-            |d| d.heap_access.unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(p_rb.active[1].1, Required);
-        assert!(p_rb.buffer_only_synthetic[1]);
-        assert_eq!(p_rb.planned_scope[1], PlannedScope::Buffers);
-
-        // Negative: Title after texture UAV → texture SRV stays Full.
-        let title_tex = [
-            mk(&p1, &tex_uav, false, true, false, false, false, None),
-            mk(&p2, &tex_srv, false, false, false, false, false, Title),
-        ];
-        let (p_tex, _) = plan_with_mode(
-            &metal,
-            &title_tex,
-            true,
-            true,
-            DependencyMode::Off,
-            dispatch_unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(p_tex.active[1].1, Title);
-        assert!(!p_tex.buffer_only_synthetic[1]);
-        assert_eq!(p_tex.planned_scope[1], PlannedScope::Textures);
-
-        // Negative: raw_bindless + typed reads fail closed to Full (#211).
-        let raw_typed = [
-            mk(&p1, &buf_w, true, false, false, false, false, None),
-            mk(&p2, &buf_r, false, false, true, true, false, None),
-        ];
-        let (p_typed, _) = plan_with_mode(
-            &metal,
-            &raw_typed,
-            true,
-            true,
-            DependencyMode::Elide,
-            |d| d.heap_access.unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(p_typed.active[1].1, Required);
-        assert!(
-            !p_typed.buffer_only_synthetic[1],
-            "raw_bindless + typed must keep Textures scope"
-        );
-        assert_eq!(p_typed.planned_scope[1], PlannedScope::Full);
-
-        // Negative: missing metadata (writes_textures default-true path) fails closed.
-        let unknown = [
-            mk(&p1, &buf_w, false, true, true, true, true, None),
-            mk(&p2, &buf_r, false, true, true, true, true, Title),
-        ];
-        let (p_unk, _) = plan_with_mode(
-            &metal,
-            &unknown,
-            true,
-            true,
-            DependencyMode::Off,
-            dispatch_unbounded_buffers,
-            &resolve,
-        );
-        assert_eq!(p_unk.active[1].1, Title);
-        assert!(!p_unk.buffer_only_synthetic[1]);
-        assert_ne!(p_unk.planned_scope[1], PlannedScope::Buffers);
     }
 }
