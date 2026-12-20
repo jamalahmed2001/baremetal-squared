@@ -4538,6 +4538,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// already-held segments for heap-reading draws, deduplicating constant/parameter buffer reads
     /// and candidate heap indices across the submission so every referenced bindless texture is
     /// resident, mirrored and queued for upload before `probe_jobs` / `sync_dirty` runs (#230).
+    /// Redundant hot probes of write-watch-clean textures are skipped in `textures::probe_watch`.
     pub(crate) fn keep_heap_draw_sources<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>)
     where
         B: 'a,

@@ -1546,3 +1546,195 @@ fn download_completed_reuses_scratch_and_skips_read_texture() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+fn arm_write_watch_baseline(key: usize, t: &mut Tracked<impl ResourceBackend>) {
+    let pages: Vec<_> = (0..t.info.size.div_ceil(write_watch::HASH_CHUNK))
+        .map(|_| crate::native::content_hash::hash(&[0u8; 8]))
+        .collect();
+    let hash = t.last.unwrap_or_else(|| crate::native::content_hash::hash(&[0u8; 8]));
+    write_watch::TextureState::apply(
+        t,
+        write_watch::Comparison::baseline_only(pages),
+        hash,
+        false,
+    );
+    probe_watch::note_baseline(key, t.serial);
+}
+
+/// Unchanged backing + write-watch baseline: repeat submit probes drop to 0 reads.
+#[test]
+#[cfg(target_os = "macos")]
+fn write_watch_clean_skips_redundant_probe_reads() {
+    use write_watch::{Mode, with_test_mode};
+    with_test_mode(Mode::On, || {
+        let _ = probe_watch::take_stats();
+        let memory = [0x42u8; 256];
+        let mut t = offlock_probe_tests::fixture(&memory, 1);
+        arm_write_watch_baseline(0, t.textures.get_mut(&0).unwrap());
+
+        let (_, jobs1) = t.probe_jobs();
+        assert_eq!(jobs1.rounds[0].len(), 1, "first submit must probe");
+        t.apply_probes(read_probes(jobs1));
+        assert!(
+            probe_watch::is_clean(0, t.textures[&0].serial),
+            "clean probe must record write-watch generation"
+        );
+
+        let (_, jobs2) = t.probe_jobs();
+        assert!(
+            jobs2.rounds[0].is_empty() && jobs2.rounds[1].is_empty() && jobs2.glyphs.is_empty(),
+            "repeat submit must skip re-hash when write-watch gen is unchanged"
+        );
+        let (_changed, _dups, skipped) = probe_watch::stats();
+        assert!(skipped >= 1, "write_watch_skipped must count the drop");
+    });
+}
+
+/// A noted write clears the clean mark so the next submit re-probes and uploads.
+#[test]
+#[cfg(target_os = "macos")]
+fn write_watch_advance_immediately_reprobes() {
+    use write_watch::{Mode, with_test_mode};
+    with_test_mode(Mode::On, || {
+        let mut memory = vec![0x42u8; 256];
+        let mut t = offlock_probe_tests::fixture(&memory, 1);
+        arm_write_watch_baseline(0, t.textures.get_mut(&0).unwrap());
+        let (_, jobs1) = t.probe_jobs();
+        t.apply_probes(read_probes(jobs1));
+        assert!(probe_watch::is_clean(0, t.textures[&0].serial));
+
+        // SAFETY: fixture holds a raw pointer into `memory`; nothing else reads it meanwhile.
+        unsafe { std::ptr::write_bytes(memory.as_mut_ptr(), 0x99, memory.len()) };
+        note_texture_write(memory.as_ptr() as usize, memory.len());
+
+        let (_, jobs2) = t.probe_jobs();
+        assert_eq!(
+            jobs2.rounds[0].len(),
+            1,
+            "write-watch hit must force an immediate re-probe"
+        );
+        let results = read_probes(jobs2);
+        let dirty: Vec<_> = t.apply_probes(results).into_iter().map(|j| j.key).collect();
+        assert!(
+            dirty.contains(&0),
+            "re-probe must notice updated texels (zero stale)"
+        );
+    });
+}
+
+/// First-write / blank, movie, and glyph exceptions still probe without a write-watch bump.
+#[test]
+#[cfg(target_os = "macos")]
+fn write_watch_exceptions_still_probe_without_bump() {
+    use write_watch::{Mode, with_test_mode};
+    with_test_mode(Mode::On, || {
+        // Blank / not-yet-valid: always in blank round.
+        {
+            let memory = [0u8; 256];
+            let mut t = offlock_probe_tests::fixture(&memory, 1);
+            {
+                let tr = t.textures.get_mut(&0).unwrap();
+                tr.blank = true;
+                tr.uploads = 1;
+                tr.hot_until = 0;
+                arm_write_watch_baseline(0, tr);
+                probe_watch::mark_clean(0, tr.serial);
+            }
+            t.hot_keys.clear();
+            t.blank_keys = vec![0];
+            let (_, jobs) = t.probe_jobs();
+            assert_eq!(jobs.rounds[1].len(), 1, "blank/zeroed must still probe");
+        }
+
+        // Movie plane (≥256 KiB, single-mip 1 Bpp).
+        {
+            let plane = vec![0x42u8; 512 * 512];
+            let mut t = offlock_probe_tests::fixture(&plane, 1);
+            let layout = Layout::new(&baremetal_formats::texture::Desc {
+                dimension: Dimension::Tex2d,
+                width: 512,
+                height: 512,
+                depth: 1,
+                mips: 1,
+                element_bytes: 1,
+                block: 1,
+                samples: 1,
+                swizzle: baremetal_formats::texture::Swizzle::LINEAR,
+            })
+            .unwrap();
+            {
+                let tr = t.textures.get_mut(&0).unwrap();
+                tr.info.format = 61;
+                tr.info.width = 512;
+                tr.info.height = 512;
+                tr.info.layout = layout;
+                tr.info.size = plane.len();
+                tr.hot_until = 100;
+                arm_write_watch_baseline(0, tr);
+                probe_watch::mark_clean(0, tr.serial);
+            }
+            let (_, jobs) = t.probe_jobs();
+            assert_eq!(jobs.rounds[0].len(), 1, "movie plane must still probe");
+        }
+
+        // Glyph / dynamic UI atlas.
+        {
+            let atlas = vec![0x42u8; 64 * 1024];
+            let mut t = offlock_probe_tests::fixture(&atlas, 1);
+            let layout = Layout::new(&baremetal_formats::texture::Desc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth: 1,
+                mips: 1,
+                element_bytes: 1,
+                block: 1,
+                samples: 1,
+                swizzle: baremetal_formats::texture::Swizzle::LINEAR,
+            })
+            .unwrap();
+            {
+                let tr = t.textures.get_mut(&0).unwrap();
+                tr.info.format = 65; // A8_UNORM
+                tr.info.width = 256;
+                tr.info.height = 256;
+                tr.info.layout = layout;
+                tr.info.size = atlas.len();
+                tr.partial_rewrites = GLYPH_CACHE_REWRITES;
+                tr.uploads = 2;
+                tr.blank = false;
+                arm_write_watch_baseline(0, tr);
+                probe_watch::mark_clean(0, tr.serial);
+            }
+            t.glyph_keys = vec![0];
+            t.hot_keys = vec![0];
+            let (_, jobs) = t.probe_jobs_for_frame(9);
+            assert!(
+                !jobs.glyphs.is_empty() || !jobs.rounds[0].is_empty(),
+                "glyph/UI atlas must still probe"
+            );
+        }
+    });
+}
+
+/// Duplicate references to the same texture in one submit coalesce to a single probe.
+#[test]
+#[cfg(target_os = "macos")]
+fn duplicate_probe_candidates_coalesce_in_one_submit() {
+    use write_watch::{Mode, with_test_mode};
+    with_test_mode(Mode::Off, || {
+        let _ = probe_watch::take_stats();
+        let memory = [0x42u8; 256];
+        let mut t = offlock_probe_tests::fixture(&memory, 1);
+        t.hot_keys = vec![0, 0, 0];
+        let (_, jobs) = t.probe_jobs();
+        assert_eq!(
+            jobs.rounds[0].len(),
+            1,
+            "same key listed thrice must probe once"
+        );
+        let (_c, dups, _s) = probe_watch::stats();
+        assert!(dups >= 2, "coalesced_dups must count the duplicates");
+    });
+}

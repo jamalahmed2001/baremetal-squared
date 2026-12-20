@@ -1902,6 +1902,146 @@ fn probe_budget() -> std::time::Duration {
     })
 }
 
+/// Skip re-hash when write-watch says clean since last verified probe (`On`/`Check`; else probe).
+#[cfg(target_os = "macos")]
+mod probe_watch {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct State {
+        /// Last verified-clean probe (`key → serial`).
+        clean: FastMap<usize, u64>,
+        /// Write-watch page baseline present (`key → serial`), from `TextureState::apply`.
+        baseline: FastMap<usize, u64>,
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(State::default()))
+    }
+
+    static UNIQUE_CHANGED: AtomicU64 = AtomicU64::new(0);
+    static COALESCED_DUPS: AtomicU64 = AtomicU64::new(0);
+    static WRITE_WATCH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn stats() -> (u64, u64, u64) {
+        (
+            UNIQUE_CHANGED.load(Ordering::Relaxed),
+            COALESCED_DUPS.load(Ordering::Relaxed),
+            WRITE_WATCH_SKIPPED.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(super) fn take_stats() -> (u64, u64, u64) {
+        (
+            UNIQUE_CHANGED.swap(0, Ordering::Relaxed),
+            COALESCED_DUPS.swap(0, Ordering::Relaxed),
+            WRITE_WATCH_SKIPPED.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    pub(super) fn note_unique_changed() {
+        UNIQUE_CHANGED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_coalesced_dup() {
+        COALESCED_DUPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_write_watch_skipped() {
+        WRITE_WATCH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_baseline(key: usize, serial: u64) {
+        state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .baseline
+            .insert(key, serial);
+    }
+
+    pub(super) fn mark_clean(key: usize, serial: u64) {
+        state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clean
+            .insert(key, serial);
+    }
+
+    pub(super) fn clear(key: usize) {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.clean.remove(&key);
+        g.baseline.remove(&key);
+    }
+
+    pub(super) fn clear_keys(keys: impl IntoIterator<Item = usize>) {
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            g.clean.remove(&key);
+            // Keep baseline: a write invalidates cleanliness, not the watch itself.
+        }
+    }
+
+    pub(super) fn is_clean(key: usize, serial: u64) -> bool {
+        let g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.clean.get(&key).copied() == Some(serial)
+            && g.baseline.get(&key).copied() == Some(serial)
+    }
+
+    pub(super) fn is_movie_plane<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+        const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
+        !t.is_glyph_cache()
+            && !t.info.render_target()
+            && !t.kept_from_memory()
+            && awaits_first_write(&t.info)
+            && t.info.size >= MIN_MOVIE_PLANE_BYTES
+    }
+
+    fn watch_armed<B: ResourceBackend>(t: &Tracked<B>, key: usize) -> bool {
+        write_watch::mode() == write_watch::Mode::On
+            && state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .baseline
+                .get(&key)
+                .copied()
+                == Some(t.serial)
+    }
+
+    fn is_exception<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+        t.blank
+            || t.uploads == 0
+            || t.partial
+            || t.is_glyph_cache()
+            || t.is_blank_glyph_cache()
+            || is_movie_plane(t)
+            || (awaits_first_write(&t.info) && t.hot_until == u64::MAX)
+            || write_watch::TextureState::wants_cpu_path(t)
+    }
+
+    pub(super) fn can_skip<B: ResourceBackend>(t: &Tracked<B>, key: usize) -> bool {
+        watch_armed(t, key) && !is_exception(t) && is_clean(key, t.serial)
+    }
+
+    pub(super) fn note_probe_result<B: ResourceBackend>(
+        t: &Tracked<B>,
+        key: usize,
+        changed: bool,
+    ) {
+        if changed {
+            let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+            g.clean.remove(&key);
+            note_unique_changed();
+            return;
+        }
+        if watch_armed(t, key) && !is_exception(t) {
+            mark_clean(key, t.serial);
+        }
+    }
+}
+
 /// Time one submission spends probing hot textures, and again blank ones. Native arm64 probes
 /// `MIN_SYNC_HOT` (32) hot and blank textures plus all glyph caches well within 400 us, while
 /// the background scanner thread continues to watch the rest off the host lock.
@@ -2425,6 +2565,7 @@ fn probe_round<B: ResourceBackend>(
     let mut start = *cursor % keys.len();
     let mut idx = start;
     let mut wrapped = false;
+    let mut seen = FastSet::default();
     loop {
         if !wrapped && idx >= keys.len() {
             idx = 0;
@@ -2441,6 +2582,12 @@ fn probe_round<B: ResourceBackend>(
             idx += 1;
             continue;
         }
+        if !seen.insert(key) {
+            #[cfg(target_os = "macos")]
+            probe_watch::note_coalesced_dup();
+            idx += 1;
+            continue;
+        }
         let Some(t) = textures.get_mut(&key) else {
             remove(keys, idx, &mut start, wrapped);
             continue;
@@ -2453,6 +2600,21 @@ fn probe_round<B: ResourceBackend>(
             }
         } else if !t.blank {
             remove(keys, idx, &mut start, wrapped);
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if probe_watch::can_skip(t, key) {
+            probe_watch::note_write_watch_skipped();
+            if let Some(sync_serial) = hot_serial {
+                if t.hot_until <= sync_serial && !t.stay_hot(sync_serial) {
+                    t.hot_until = 0;
+                    remove(keys, idx, &mut start, wrapped);
+                } else {
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
+            }
             continue;
         }
         probed += 1;
@@ -2485,12 +2647,15 @@ fn apply_probe<B: ResourceBackend>(
 ) -> bool {
     if let Some(sync_serial) = hot_serial {
         if let ProbeSample::Whole(hash) = sample {
-            if t.last != Some(hash) {
+            let changed = t.last != Some(hash);
+            if changed {
                 t.skipped = 0;
                 dirty.insert(key);
             } else if t.hot_until <= sync_serial && !t.stay_hot(sync_serial) {
                 t.hot_until = 0;
             }
+            #[cfg(target_os = "macos")]
+            probe_watch::note_probe_result(t, key, changed);
             return t.hot_until == 0;
         }
         let ProbeSample::Hot(sampled) = sample else { return false };
@@ -2525,6 +2690,8 @@ fn apply_probe<B: ResourceBackend>(
         } else if t.hot_until <= sync_serial && !t.stay_hot(sync_serial) {
             t.hot_until = 0;
         }
+        #[cfg(target_os = "macos")]
+        probe_watch::note_probe_result(t, key, changed);
         t.hot_until == 0
     } else {
         let ProbeSample::Blank(written) = sample else { return false };
@@ -2532,6 +2699,8 @@ fn apply_probe<B: ResourceBackend>(
             dirty.insert(key);
             t.blank = false;
         }
+        #[cfg(target_os = "macos")]
+        probe_watch::note_probe_result(t, key, written);
         written
     }
 }
@@ -3263,7 +3432,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Another texture under this key: what is being read for the old one is not uploaded.
         t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "macos")]
-        { t.write_watch = Default::default(); }
+        {
+            t.write_watch = Default::default();
+            probe_watch::clear(owner);
+        }
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.partial, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, false, 0, 0);
         #[cfg(target_os = "macos")]
@@ -3389,6 +3561,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // it): with no object left to write it, it follows title memory again.
         let mut follow = was_sharer.filter(|&o| share && !is_placed_key(key) && is_placed_key(o));
         self.trimmed.remove(&key);
+        #[cfg(target_os = "macos")]
+        probe_watch::clear(key);
         if let Some(t) = self.textures.remove(&key) {
             self.budget.live = self.budget.live.saturating_sub(t.host_bytes);
             self.budget.alias_index.remove_owner(key);
@@ -4427,6 +4601,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let dirty = {
             let mut dirty = dirty;
             self.collect_texture_writes(&mut dirty);
+            // A write-watch hit (or scanner dirty mark) invalidates the clean-probe skip.
+            probe_watch::clear_keys(dirty.iter().copied());
             dirty
         };
         dirty
@@ -4496,29 +4672,80 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
-        let snapshot = |keys: &[usize], cursor: usize| {
-            keys.iter()
-                .cycle()
-                .skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
-                .take(keys.len())
-                .filter(|key| !glyph_visited[..glyph_count].contains(key))
-                .take(cap)
-                .filter_map(|key| {
-                    let t = self.textures.get(key)?;
-                    Some(ProbeJob {
-                        key: *key, serial: t.serial, last: t.last, uploads: t.uploads,
-                        at: t.info.memory as usize, size: t.info.size, layout: self.budget.layout_for(*key, &t.info.layout),
-                        partial: t.partial, blank: t.blank,
-                    })
-                })
-                .collect()
+        let mut cool_hot = FastSet::default();
+        let mut snapshot = |keys: &[usize], cursor: usize, hot: bool| -> Vec<ProbeJob> {
+            if keys.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut seen = FastSet::default();
+            let start = cursor % keys.len();
+            for step in 0..keys.len() {
+                if out.len() >= cap {
+                    break;
+                }
+                let key = keys[(start + step) % keys.len()];
+                if glyph_visited[..glyph_count].contains(&key) {
+                    continue;
+                }
+                if !seen.insert(key) {
+                    probe_watch::note_coalesced_dup();
+                    continue;
+                }
+                let Some(t) = self.textures.get(&key) else {
+                    continue;
+                };
+                if probe_watch::can_skip(t, key) {
+                    probe_watch::note_write_watch_skipped();
+                    if hot && t.hot_until <= serial {
+                        cool_hot.insert(key);
+                    }
+                    continue;
+                }
+                out.push(ProbeJob {
+                    key,
+                    serial: t.serial,
+                    last: t.last,
+                    uploads: t.uploads,
+                    at: t.info.memory as usize,
+                    size: t.info.size,
+                    layout: self.budget.layout_for(key, &t.info.layout),
+                    partial: t.partial,
+                    blank: t.blank,
+                });
+            }
+            out
         };
+        let hot_round = snapshot(&self.hot_keys, self.hot_cursor, true);
+        let blank_round = snapshot(&self.blank_keys, self.blank_cursor, false);
+        if !cool_hot.is_empty() {
+            let mut drop = FastSet::default();
+            for &key in &cool_hot {
+                let Some(t) = self.textures.get_mut(&key) else {
+                    drop.insert(key);
+                    continue;
+                };
+                if !t.stay_hot(serial) {
+                    t.hot_until = 0;
+                    drop.insert(key);
+                }
+            }
+            if !drop.is_empty() {
+                self.hot_keys.retain(|k| !drop.contains(k));
+                if self.hot_keys.is_empty() {
+                    self.hot_cursor = 0;
+                } else {
+                    self.hot_cursor %= self.hot_keys.len();
+                }
+            }
+        }
         let jobs = ProbeJobs {
-            memory: self.host.memory(), serial, frame, budget, glyphs,
-            rounds: [
-                snapshot(&self.hot_keys, self.hot_cursor),
-                snapshot(&self.blank_keys, self.blank_cursor),
-            ],
+            memory: self.host.memory(),
+            serial,
+            frame,
+            budget,
+            glyphs,
+            rounds: [hot_round, blank_round],
         };
         (initial, jobs)
     }
@@ -4896,6 +5123,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     hash,
                     blank,
                 );
+                probe_watch::note_baseline(key, t.serial);
                 watch(|w| {
                     if covered {
                         w.event_covered.insert(key);
@@ -5080,6 +5308,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let covered = r.comparison.filter(|_| detiled.is_ok()).is_some_and(|comparison| {
                 write_audit.compared(t.uploads > 0, comparison.covered);
                 let covered = write_watch::TextureState::apply(t, comparison, r.hash, r.blank);
+                probe_watch::note_baseline(key, t.serial);
                 watch(|w| {
                     if covered { w.event_covered.insert(key); } else { w.event_covered.remove(&key); }
                 });
@@ -5282,6 +5511,7 @@ fn apply_uploaded_metadata(
     let covered = args.comparison.filter(|_| args.detiled.is_ok()).is_some_and(|comparison| {
         write_audit.compared(t.uploads > 0, comparison.covered);
         let covered = write_watch::TextureState::apply(t, comparison, args.hash, args.blank);
+        probe_watch::note_baseline(key, t.serial);
         watch(|w| {
             if covered { w.event_covered.insert(key); } else { w.event_covered.remove(&key); }
         });
@@ -5978,7 +6208,14 @@ impl SyncCost {
         }
         if since.elapsed().as_secs() >= 1 {
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            let (unique_changed, coalesced_dups, write_watch_skipped) = probe_watch::take_stats();
+            #[cfg(not(target_os = "macos"))]
+            let (unique_changed, coalesced_dups, write_watch_skipped) = (0u64, 0u64, 0u64);
             tracing::info!(
+                unique_changed,
+                coalesced_dups,
+                write_watch_skipped,
                 "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: probes of hot {} ms and blank {} ms, reads {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases",
                 since.elapsed().as_secs_f32(), s[0], s[1], s[2], s[3], s[4], s[5], s[6] >> 20,
                 take(&HOT), s[7] / 1000, take(&WHOLE_PROBES[0]), take(&WHOLE_PROBES[1]) >> 20, s[8] / 1000, s[9] / 1000,
