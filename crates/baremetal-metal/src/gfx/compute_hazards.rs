@@ -1231,12 +1231,12 @@ impl Wave {
         {
             return None;
         }
-        // When `compute_pool_ranges.resolve` misses (non-pool / transient / untracked buffers),
-        // fall back to the exact GPU-VA interval `[gpu, gpu + len)` whenever `!access.va_aliases`,
-        // matching `RangeMemo::decode_range_uncached` instead of poisoning `HEAP_UNKNOWN`.
+        // Pool-resolve miss -> exact GPU-VA `[gpu, gpu + len)`. Host GPU addresses (guest-resolved
+        // first) stay sound under process-wide `va_aliases`: aliased title VAs share one host GPU
+        // address. Title-VA fast-path disjointness still requires `!va_aliases`.
         let resolve_or_gpu = |gpu: u64, len: u64| -> Option<std::ops::Range<u64>> {
             resolve(gpu, len).or_else(|| {
-                (!access.va_aliases && gpu != 0 && len != 0)
+                (gpu != 0 && len != 0)
                     .then(|| gpu.checked_add(len).map(|end| gpu..end))
                     .flatten()
             })
@@ -1324,13 +1324,13 @@ impl Wave {
                 keep_raw,
             );
         }
-        // Root CBVs bound directly via root descriptors are read-only pool ranges.
+        // Root CBVs: read-only pool ranges; GPU-VA fallback stays sound under `va_aliases`.
         for &(gpu, max_len) in access.root_cbv_reads {
             let span = metal
                 .compute_pool_ranges
                 .resolve_clamped(gpu, max_len)
                 .or_else(|| {
-                    (!access.va_aliases && gpu != 0 && max_len != 0)
+                    (gpu != 0 && max_len != 0)
                         .then(|| gpu.checked_add(max_len).map(|end| gpu..end))
                         .flatten()
                 })?;
@@ -9713,49 +9713,35 @@ mod tests {
             barrier_before: None,
         };
 
-        // `!va_aliases`: fallback to exact GPU-VA avoids HEAP_UNKNOWN, elides disjoint, keeps overlap.
-        let disjoint = [mk(&p1, 4, false), mk(&p2, 5, false)];
-        let mut w_no_alias = Wave::default();
-        w_no_alias.add(&metal, &disjoint[0], false, false, &miss_resolve);
-        assert_eq!(w_no_alias.unknown & HEAP_UNKNOWN, 0);
-        let (planned_dj, _) = plan_with_mode(
-            &metal,
-            &disjoint,
-            true,
-            true,
-            DependencyMode::Elide,
-            dispatch_unbounded_buffers,
-            &miss_resolve,
-        );
-        assert_eq!(planned_dj.active[1].1, None);
+        // Host GPU addresses stay sound with or without process-wide `va_aliases`: disjoint elides, overlap keeps barrier.
+        for va_aliases in [false, true] {
+            let disjoint = [mk(&p1, 4, va_aliases), mk(&p2, 5, va_aliases)];
+            let mut w = Wave::default();
+            w.add(&metal, &disjoint[0], false, false, &miss_resolve);
+            assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
+            let (planned_dj, _) = plan_with_mode(
+                &metal,
+                &disjoint,
+                true,
+                true,
+                DependencyMode::Elide,
+                dispatch_unbounded_buffers,
+                &miss_resolve,
+            );
+            assert_eq!(planned_dj.active[1].1, None);
 
-        let overlap = [mk(&p1, 4, false), mk(&p2, 4, false)];
-        let (planned_ov, _) = plan_with_mode(
-            &metal,
-            &overlap,
-            true,
-            true,
-            DependencyMode::Elide,
-            dispatch_unbounded_buffers,
-            &miss_resolve,
-        );
-        assert_eq!(planned_ov.active[1].1, Required);
-
-        // `va_aliases = true`: MUST fail closed with HEAP_UNKNOWN and keep barrier!
-        let aliased = [mk(&p1, 4, true), mk(&p2, 5, true)];
-        let mut w_alias = Wave::default();
-        w_alias.add(&metal, &aliased[0], false, false, &miss_resolve);
-        assert_ne!(w_alias.unknown & HEAP_UNKNOWN, 0);
-        let (planned_al, _) = plan_with_mode(
-            &metal,
-            &aliased,
-            true,
-            true,
-            DependencyMode::Elide,
-            dispatch_unbounded_buffers,
-            &miss_resolve,
-        );
-        assert_eq!(planned_al.active[1].1, Required);
+            let overlap = [mk(&p1, 4, va_aliases), mk(&p2, 4, va_aliases)];
+            let (planned_ov, _) = plan_with_mode(
+                &metal,
+                &overlap,
+                true,
+                true,
+                DependencyMode::Elide,
+                dispatch_unbounded_buffers,
+                &miss_resolve,
+            );
+            assert_eq!(planned_ov.active[1].1, Required);
+        }
     }
 
     #[test]
