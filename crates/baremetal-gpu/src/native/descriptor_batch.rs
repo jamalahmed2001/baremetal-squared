@@ -1355,7 +1355,8 @@ impl RemirrorSkip {
                     push_remirror_gap(&mut out, at, next.min(end));
                     at = next;
                 } else {
-                    let next = ((at + 63) & !63).min(end);
+                    let next = ((at & !63) + 64).min(end);
+                    debug_assert!(next > at);
                     push_remirror_gap(&mut out, at, next);
                     at = next;
                 }
@@ -1375,17 +1376,21 @@ fn push_remirror_gap(out: &mut Vec<(usize, usize)>, at: usize, end: usize) {
     }
 }
 
-/// Cheap 64-slot header digest over bytes 0..12 of each 32-byte descriptor (no CRC required).
+/// 64-slot full-descriptor digest over all 32 bytes of each GFX10 descriptor.
 pub(super) fn hash_block_headers(base: *const u8) -> u64 {
     const MUL: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = 0x243f_6a88_85a3_08d3u64;
     for i in 0..64usize {
         // SAFETY: caller guarantees `base..base+2048` readable.
         let p = unsafe { base.add(i * 32) };
-        let lo = unsafe { u64::from_le_bytes(p.cast::<[u8; 8]>().read_volatile()) };
-        let mid = unsafe { u32::from_le_bytes(p.add(8).cast::<[u8; 4]>().read_volatile()) };
-        h = (h.rotate_left(5) ^ lo).wrapping_mul(MUL);
-        h = (h.rotate_left(5) ^ u64::from(mid)).wrapping_mul(MUL);
+        let w0 = unsafe { u64::from_le_bytes(p.cast::<[u8; 8]>().read_volatile()) };
+        let w1 = unsafe { u64::from_le_bytes(p.add(8).cast::<[u8; 8]>().read_volatile()) };
+        let w2 = unsafe { u64::from_le_bytes(p.add(16).cast::<[u8; 8]>().read_volatile()) };
+        let w3 = unsafe { u64::from_le_bytes(p.add(24).cast::<[u8; 8]>().read_volatile()) };
+        h = (h.rotate_left(5) ^ w0).wrapping_mul(MUL);
+        h = (h.rotate_left(5) ^ w1).wrapping_mul(MUL);
+        h = (h.rotate_left(5) ^ w2).wrapping_mul(MUL);
+        h = (h.rotate_left(5) ^ w3).wrapping_mul(MUL);
     }
     h
 }
@@ -3318,5 +3323,30 @@ mod tests {
         skip.commit_block(heap, 1, hashes[1], deps);
         let gaps = skip.filter_gaps(heap, &[(0, 192)], deps, |b| Some(hashes[b]));
         assert!(gaps.is_empty());
+    }
+
+    #[test]
+    fn remirror_skip_filter_gaps_handles_aligned_short_tail_and_full_32b_digest() {
+        let deps = table_clean::Dependencies {
+            memory: 1,
+            resources: 1,
+            spans: 1,
+        };
+        let mut skip = RemirrorSkip::default();
+        let heap = 0x4 as *const ();
+        skip.commit_block(heap, 0, 0xAAAA, deps);
+        // Aligned start at 0 with len < 64 AND aligned tail 64..80 must terminate and preserve tails.
+        let gaps = skip.filter_gaps(heap, &[(0, 16), (0, 80), (64, 80)], deps, |_| Some(0xAAAA));
+        assert_eq!(gaps, vec![(0, 16), (64, 80), (64, 80)]);
+
+        // Digest must observe mutations in bytes 12..32 of a 32-byte GFX10 descriptor.
+        let mut raw = [0u8; 64 * 32];
+        let h0 = hash_block_headers(raw.as_ptr());
+        raw[16] = 0x5A;
+        let h1 = hash_block_headers(raw.as_ptr());
+        assert_ne!(h0, h1, "mutation at byte 16 must bust the 64-slot digest");
+        raw[31] = 0xA5;
+        let h2 = hash_block_headers(raw.as_ptr());
+        assert_ne!(h1, h2, "mutation at byte 31 must bust the 64-slot digest");
     }
 }
