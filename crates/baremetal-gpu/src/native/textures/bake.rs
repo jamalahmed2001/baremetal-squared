@@ -3492,10 +3492,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         continue;
                                     }
                                     let ticket = u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes"));
-                                    if let Some(&cached) = static_record_buf_cache
-                                        .get(&ticket)
-                                        .or_else(|| if has_dyn_cache { record_buf_cache.get(&ticket) } else { None })
-                                    {
+                                    // One probe: static map first, dyn only when static misses.
+                                    let cached = static_record_buf_cache.get(&ticket).copied().or_else(|| {
+                                        has_dyn_cache.then(|| record_buf_cache.get(&ticket).copied()).flatten()
+                                    });
+                                    if let Some(cached) = cached {
                                         cached_push(e - at, cached);
                                     } else {
                                         vvie_records.push((e - at, rec));

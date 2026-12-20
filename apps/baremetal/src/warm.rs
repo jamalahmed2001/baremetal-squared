@@ -842,8 +842,30 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
                 if let Some(depth) = &entry.depth {
                     name.push_str(&format!(" depth={depth:?}"));
                 }
+                // When the manifest recorded RT formats, compile with those keys so the
+                // archive matches live binds (stand-in RGBA8/D32 misses outdoor RT variants).
+                let (color, depth) = match (&entry.color, &entry.depth) {
+                    (Some(colors), Some(depth)) => {
+                        let parsed: Option<Vec<_>> = colors
+                            .iter()
+                            .map(|n| baremetal_gpu::native::offline::Offline::format_from_debug_name(n))
+                            .collect();
+                        let Some(color) = parsed else {
+                            continue;
+                        };
+                        let depth = match depth {
+                            None => Some(None),
+                            Some(n) => match baremetal_gpu::native::offline::Offline::format_from_debug_name(n) {
+                                Some(f) => Some(Some(f)),
+                                None => continue,
+                            },
+                        };
+                        (Some(color), depth)
+                    }
+                    _ => (None, None),
+                };
                 offline
-                    .graphics(&primary, pixel.as_deref(), false, &name)
+                    .graphics_with_targets(&primary, pixel.as_deref(), false, &name, color, depth)
                     .is_ok()
             }
         };
@@ -1066,6 +1088,36 @@ mesh dddddddddddddddd eeeeeeeeeeeeeeee color=[Rgba8Unorm] depth=None
         assert_eq!(
             entries.iter().filter(|e| e.kind == ManifestKind::Mesh).count(),
             2
+        );
+    }
+
+    #[test]
+    fn manifest_rt_debug_names_parse_to_live_format_keys() {
+        use baremetal_gpu::native::offline::Offline;
+        let entry = &parse_pso_manifest_entries(
+            "render aabbccddeeff0011 1122334455667788 color=[Rgba8UnormSrgb, Rgba16Float] depth=Some(D32FloatS8)\n",
+        )[0];
+        let color: Vec<_> = entry
+            .color
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|n| Offline::format_from_debug_name(n).expect(n))
+            .collect();
+        assert_eq!(color.len(), 2);
+        assert!(Offline::format_from_debug_name("Rgba8UnormSrgb").is_some());
+        assert!(Offline::format_from_debug_name("Rgba16Float").is_some());
+        assert_eq!(
+            Offline::format_from_debug_name(entry.depth.as_ref().unwrap().as_ref().unwrap())
+                .map(|f| format!("{f:?}")),
+            Some("D32FloatS8".into())
+        );
+        assert_eq!(Offline::format_from_debug_name("NotAFormat"), None);
+        // Stand-in key (RGBA8+D32) is not the recorded outdoor key.
+        assert_ne!(
+            format!("{:?}", (vec!["Rgba8Unorm"], Some("D32Float"))),
+            format!("{:?}", (color.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(), Some("D32FloatS8".to_string()))),
+            "prewarm must not archive under stand-in RT formats"
         );
     }
 

@@ -2,6 +2,7 @@
 //! and a GPU buffer at its callback. The interval tracker clips CPU and GPU spans to the
 //! same present boundaries and allows two presents for timestamps to arrive.
 
+mod hitch;
 mod intervals;
 
 use self::intervals::{Totals, Tracker, Window};
@@ -381,14 +382,14 @@ impl Metric {
 
 const N: usize = FIELDS.len();
 
-struct Counters {
+pub(crate) struct Counters {
     values: [AtomicU64; N],
     gpu_first: AtomicU64,
     gpu_last: AtomicU64,
 }
 
 impl Counters {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             values: [const { AtomicU64::new(0) }; N],
             gpu_first: AtomicU64::new(u64::MAX),
@@ -396,7 +397,7 @@ impl Counters {
         }
     }
 
-    fn add(&self, metric: Metric, value: u64) {
+    pub(crate) fn add(&self, metric: Metric, value: u64) {
         self.values[metric as usize].fetch_add(value, Relaxed);
     }
 
@@ -409,7 +410,7 @@ impl Counters {
         self.gpu_last.fetch_max(last, Relaxed);
     }
 
-    fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         let values = std::array::from_fn(|i| self.values[i].swap(0, Relaxed));
         let first = self.gpu_first.swap(u64::MAX, Relaxed);
         let last = self.gpu_last.swap(0, Relaxed);
@@ -422,8 +423,8 @@ impl Counters {
 
 static TOTAL: Counters = Counters::new();
 
-struct Snapshot {
-    values: [u64; N],
+pub(crate) struct Snapshot {
+    pub(crate) values: [u64; N],
     gpu_span: u64,
 }
 
@@ -768,6 +769,7 @@ impl fmt::Display for FrameLine<'_> {
                 write!(f, " union_phase={phase} union_settled={}", u8::from(settled))?;
             }
         }
+        write!(f, "{}", hitch::hitch_suffix(self.wall, self.snapshot))?;
         Ok(())
     }
 }
