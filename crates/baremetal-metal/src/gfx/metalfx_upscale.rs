@@ -10,7 +10,6 @@
 //! `BAREMETAL_METALFX_PROBE=1`, every 64 frames a line compares the colour going in, the output
 //! before the copy and after it; production replace / `6-mfx` skips that GPU→CPU readback.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 
@@ -19,25 +18,15 @@ use std::sync::OnceLock;
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Frames whose FidelityFX dispatches were left out but MetalFX did not write the output.
 static MISSED: AtomicU64 = AtomicU64::new(0);
+/// Frames that fell back because a required secondary output could not be produced cleanly.
+static OUT2_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// Title motion vectors are already in render pixels (`6-mfx` probe: scale `[1, 1]`).
 pub(crate) const TITLE_MOTION_SCALE: [f32; 2] = [1.0, 1.0];
 /// Title clears depth to 0 (far plane): reversed-Z for MetalFX.
 pub(crate) const TITLE_DEPTH_REVERSED: bool = true;
-
-thread_local! {
-    /// Submission-time TAAU exposure (from CBV); consumed on the next encode.
-    static PENDING_EXPOSURE: Cell<Option<f32>> = const { Cell::new(None) };
-}
-
-/// Records the TAAU CBV exposure for the next [`Upscale::encode`] (unit `1.0` if unset).
-pub fn note_exposure(exposure: f32) {
-    PENDING_EXPOSURE.set(Some(exposure));
-}
-
-fn take_exposure() -> f32 {
-    PENDING_EXPOSURE.take().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
-}
+/// Completion-owned 1×1 exposure textures kept while their command buffer may still read them.
+const EXPOSURE_RING: usize = 8;
 
 /// Whether MetalFX wrote the output last time.
 pub fn running() -> bool {
@@ -58,6 +47,15 @@ pub fn missed_so_far() -> u64 {
     MISSED.load(Relaxed)
 }
 
+/// Required secondary TAAU output could not be copied; MetalFX replacement was not committed.
+pub fn out2_fallback() {
+    OUT2_FALLBACK.fetch_add(1, Relaxed);
+}
+
+pub fn out2_fallback_so_far() -> u64 {
+    OUT2_FALLBACK.load(Relaxed)
+}
+
 use super::*;
 use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
 
@@ -66,12 +64,58 @@ type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type RawFence = Retained<ProtocolObject<dyn MTLFence>>;
 
+/// Ring of 1×1 exposure textures; a slot stays busy until its command buffer has finished.
+#[derive(Default)]
+struct ExposureRing {
+    slots: Vec<(RawTexture, Option<Cb>)>,
+    next: usize,
+}
+
+impl ExposureRing {
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy.as_ref().is_some_and(|cb| cb.status().0 >= 4) {
+                *busy = None;
+            }
+        }
+    }
+
+    /// Writes `value` into a free ring slot owned until `cb` completes; never overwrites an
+    /// in-flight texel.
+    fn acquire(
+        &mut self,
+        m: &Metal,
+        value: f32,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<RawTexture, String> {
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                write_exposure(&self.slots[idx].0, value)?;
+                self.slots[idx].1 = Some(cb.retain());
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < EXPOSURE_RING {
+            let tex = exposure_texture(m, value)?;
+            self.slots.push((tex.clone(), Some(cb.retain())));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx: exposure ring exhausted (in-flight submits)".into())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Upscale {
-    /// The scaler and its output and exposure textures; FidelityFX's output seen as RGB9E5Float
-    /// (by its address); command buffers the scaler encoded into that have not run; sizes and
-    /// formats MetalFX made no scaler for (not tried again).
-    scaler: Option<(TemporalScaler, RawTexture, RawTexture)>,
+    /// The scaler and its output texture; FidelityFX's output seen as RGB9E5Float (by its address);
+    /// command buffers the scaler encoded into that have not run; sizes and formats MetalFX made
+    /// no scaler for (not tried again). Exposure textures live in [`Self::exposure_ring`].
+    scaler: Option<(TemporalScaler, RawTexture)>,
+    exposure_ring: ExposureRing,
     view: Option<(usize, RawTexture)>,
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
@@ -112,6 +156,41 @@ pub(crate) fn out2_accepts_copy(
             && matches!(format, MTLPixelFormat::R32Uint | MTLPixelFormat::RGB9E5Float))
 }
 
+/// Why a required secondary output cannot be produced before MetalFX replacement is committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequiredOutputGate {
+    Ready,
+    /// `output2` is set but size/format cannot take MetalFX's blit.
+    Out2Incompatible,
+}
+
+/// Validates every required output before MetalFX replaces the title chain.
+/// Primary is always required (caller already holds it); secondary only when `output2` is `Some`.
+pub(crate) fn gate_required_outputs(
+    output2: Option<(usize, usize, MTLPixelFormat)>,
+    want_w: usize,
+    want_h: usize,
+    want_format: MTLPixelFormat,
+) -> RequiredOutputGate {
+    let Some((w, h, format)) = output2 else {
+        return RequiredOutputGate::Ready;
+    };
+    if out2_accepts_copy(w, h, format, want_w, want_h, want_format) {
+        RequiredOutputGate::Ready
+    } else {
+        RequiredOutputGate::Out2Incompatible
+    }
+}
+
+/// Positive finite exposure for MetalFX; `1.0` on garbage.
+pub(crate) fn sanitize_exposure(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
 impl Metal {
     /// Encodes `pass` into `cb` (no encoder open on it): `9-check`'s compare, or `9`'s upscale.
     pub(super) fn encode_upscale(
@@ -143,7 +222,7 @@ pub(super) fn unit_exposure(m: &Metal) -> Result<RawTexture, String> {
     exposure_texture(m, 1.0)
 }
 
-/// Writes `value` (finite, > 0) into a shared 1×1 R16Float exposure texture.
+/// Writes `value` (finite, > 0) into a new 1×1 R16Float exposure texture.
 pub(crate) fn exposure_texture(m: &Metal, value: f32) -> Result<RawTexture, String> {
     // SAFETY: a plain 1x1 descriptor; Metal validates it at creation.
     let td = unsafe {
@@ -166,12 +245,7 @@ pub(crate) fn exposure_texture(m: &Metal, value: f32) -> Result<RawTexture, Stri
 
 /// Half-float bits for a positive finite exposure; `1.0` on garbage.
 pub(crate) fn exposure_f16_bits(value: f32) -> u16 {
-    let v = if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        1.0
-    };
-    float_to_f16_bits(v)
+    float_to_f16_bits(sanitize_exposure(value))
 }
 
 fn float_to_f16_bits(v: f32) -> u16 {
@@ -223,6 +297,19 @@ pub(crate) fn write_exposure(
     Ok(())
 }
 
+/// RGB9E5 view of an R32Uint TAAU UAV, or a clone when formats already match.
+fn out2_copy_dest(
+    out2: &Texture,
+    want_format: MTLPixelFormat,
+) -> Option<RawTexture> {
+    match out2.tex.pixelFormat() {
+        MTLPixelFormat::R32Uint if want_format == MTLPixelFormat::RGB9E5Float => {
+            out2.tex.newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
+        }
+        _ => Some(out2.tex.clone()),
+    }
+}
+
 impl Upscale {
     fn encode(
         &mut self,
@@ -247,6 +334,26 @@ impl Upscale {
             // An exposure texture of 1, not auto exposure (#745, `unit_exposure`).
             auto_exposure: false,
         };
+        // Gate every required output before committing to MetalFX replacement.
+        let out2_dims = pass.output2.as_ref().map(|t| {
+            (t.tex.width(), t.tex.height(), t.tex.pixelFormat())
+        });
+        if gate_required_outputs(out2_dims, desc.output[0], desc.output[1], desc.output_format)
+            != RequiredOutputGate::Ready
+        {
+            out2_fallback();
+            return Ok(false);
+        }
+        let out2_dest = match &pass.output2 {
+            Some(out2) => match out2_copy_dest(out2, desc.output_format) {
+                Some(dest) => Some(dest),
+                None => {
+                    out2_fallback();
+                    return Ok(false);
+                }
+            },
+            None => None,
+        };
         self.frame += 1;
         if let Some((cb, format, crops)) = self.probe.take_if(|p| p.0.status().0 >= 4)
             && cb.status() == MTLCommandBufferStatus::Completed
@@ -254,6 +361,7 @@ impl Upscale {
             report(self.frame, format, &crops);
         }
         self.flight.retain(|cb| cb.status().0 < 4);
+        self.exposure_ring.reclaim();
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
         if made != Some(desc) {
             // Never make a scaler while the old one's work is in flight (a scaler made then
@@ -265,7 +373,7 @@ impl Upscale {
             self.scaler = None;
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
                 let output = output(m, desc.output, scaler.usage()[3], desc.output_format)?;
-                Ok((scaler, output, unit_exposure(m)?))
+                Ok((scaler, output))
             });
             self.scaler = Some(made.inspect_err(|_| self.refused_desc = Some(desc))?);
             tracing::info!(
@@ -293,8 +401,10 @@ impl Upscale {
             self.view = Some((key, view));
         }
         let target = &self.view.as_ref().expect("made above").1;
-        let (scaler, output, exposure) = self.scaler.as_ref().expect("made above");
-        write_exposure(exposure, take_exposure())?;
+        let (scaler, output) = self.scaler.as_ref().expect("made above");
+        let exposure = self
+            .exposure_ring
+            .acquire(m, sanitize_exposure(pass.exposure), cb)?;
         if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
             let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
             if let Some(order) = order {
@@ -308,7 +418,7 @@ impl Upscale {
             depth,
             motion,
             output,
-            exposure: Some(exposure),
+            exposure: Some(&exposure),
             jitter: pass.jitter,
             motion_scale: TITLE_MOTION_SCALE,
             depth_reversed: TITLE_DEPTH_REVERSED,
@@ -356,30 +466,12 @@ impl Upscale {
                     output, 0, 0, origin, size, target, 0, 0, origin,
                 );
             }
-            if let Some(out2) = &pass.output2
-                && out2_accepts_copy(
-                    out2.tex.width(),
-                    out2.tex.height(),
-                    out2.tex.pixelFormat(),
-                    desc.output[0],
-                    desc.output[1],
-                    desc.output_format,
-                )
-            {
-                let dest = match out2.tex.pixelFormat() {
-                    MTLPixelFormat::R32Uint if desc.output_format == MTLPixelFormat::RGB9E5Float => {
-                        out2.tex
-                            .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
-                    }
-                    _ => Some(out2.tex.clone()),
-                };
-                if let Some(dest) = dest {
-                    // SAFETY: size/format match `output` (checked / viewed above); TAA 1.20.
-                    unsafe {
-                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                            output, 0, 0, origin, size, &dest, 0, 0, origin,
-                        );
-                    }
+            if let Some(dest) = &out2_dest {
+                // SAFETY: size/format match `output` (gated / viewed above); TAA 1.20.
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        output, 0, 0, origin, size, dest, 0, 0, origin,
+                    );
                 }
             }
         }
