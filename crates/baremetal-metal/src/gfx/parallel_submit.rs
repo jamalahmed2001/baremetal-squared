@@ -919,10 +919,18 @@ fn encode_piece_passes<'p>(
     let mut gap_coalesced: Vec<usize> = Vec::new();
     let merge_blits = merge_blits_enabled();
     let tbdr_elide = tbdr_load_elide_enabled();
+    // O(N) dead clear-only indices (local to `range`); empty when CLEAR_FOLD is off.
+    let dead_clear_only = if clear_fold_enabled() {
+        plan_dead_clear_only(passes, range.start, range.end)
+    } else {
+        Vec::new()
+    };
     let mut cleared_colors = ClearedColorTracker::default();
     let mut side_wait: Option<u64> = None;
     let mut side_moved = false;
     let mut hoisted: Option<HoistedGates> = None;
+    // Deferred barrier_before from an elided 0-draw barrier render (ELIDE_NOOP_BARRIER_RENDER).
+    let mut pending_barrier = false;
     let mut n = range.start;
     while n < range.end {
         if gap_coalesced.iter().any(|&i| i == n) {
@@ -938,6 +946,19 @@ fn encode_piece_passes<'p>(
         {
             compute_barriers::order_before_pass(order_ref, &passes[n], &mut wave);
             folded_clears.push(c);
+            n += 1;
+            continue;
+        }
+        // Dead orphan clear: later full clear of the same attachments before any texture read.
+        if clear_fold_enabled()
+            && let Pass::Render(c) = &passes[n]
+            && is_clear_only_render(c)
+            && dead_clear_only
+                .get(n - range.start)
+                .copied()
+                .unwrap_or(false)
+        {
+            compute_barriers::order_before_pass(order_ref, &passes[n], &mut wave);
             n += 1;
             continue;
         }
@@ -977,9 +998,12 @@ fn encode_piece_passes<'p>(
         if tbdr_elide && is_prepared_ambient(ambient_passes, n) {
             cleared_colors.clear_all();
         }
+        let inherit_barrier = pending_barrier;
         let barrier_before_side = match pass {
-            Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
-            Pass::Render(rp) => rp.barrier_before || wave.has_render,
+            Pass::Compute(d) => {
+                d.first().is_some_and(|x| x.barrier_before.is_set()) || inherit_barrier
+            }
+            Pass::Render(rp) => rp.barrier_before || inherit_barrier || wave.has_render,
             Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
         };
         if barrier_before_side
@@ -987,6 +1011,14 @@ fn encode_piece_passes<'p>(
             && let Some(side) = side.as_ref()
         {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.worker.done), val);
+        }
+        // Propagate elided barrier_before onto this pass before fence-wave ordering.
+        if inherit_barrier {
+            if let Some(order) = order_ref {
+                let _ = order.barrier();
+            }
+            wave.has_render = false;
+            wave.has_tex_compute_write = false;
         }
         compute_barriers::order_before_pass(order_ref, pass, &mut wave);
         let next_in_wave = || match passes.get(n + 1).filter(|_| n + 1 < range.end) {
@@ -1001,6 +1033,7 @@ fn encode_piece_passes<'p>(
                     s.worker.min_dispatches > 0 && dispatches.len() >= s.worker.min_dispatches
                 }) && next_in_wave() =>
             {
+                pending_barrier = false;
                 if tbdr_elide && compute_dispatches_may_write_textures(dispatches) {
                     cleared_colors.clear_all();
                 }
@@ -1019,6 +1052,7 @@ fn encode_piece_passes<'p>(
                 }
             }
             Pass::Compute(dispatches) => {
+                pending_barrier = false;
                 if tbdr_elide && compute_dispatches_may_write_textures(dispatches) {
                     cleared_colors.clear_all();
                 }
@@ -1029,9 +1063,8 @@ fn encode_piece_passes<'p>(
                 encode_compute_planned_worker(shared, ctx, cb, planned, order_ref)
             }
             Pass::Render(rp) => {
-                let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                 // Elide empty non-clear renders without consuming pending folded clears.
-                if is_noop_empty_render_pass(
+                let is_noop = is_noop_empty_render_pass(
                     rp.draws.len(),
                     rp.color.iter().any(|c| c.clear.is_some()),
                     rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
@@ -1039,9 +1072,19 @@ fn encode_piece_passes<'p>(
                         .as_ref()
                         .is_some_and(|d| d.clear_stencil.is_some()),
                     false,
-                ) {
+                );
+                if is_noop && !rp.barrier_before {
+                    // Keep pending_barrier for a later real pass; no PassesRender count.
+                    Ok(())
+                } else if is_noop
+                    && should_elide_noop_barrier_render(rp, passes, n, range.end)
+                {
+                    // Defer barrier_before to the next pass; skip empty MTLRenderCommandEncoder.
+                    pending_barrier = true;
                     Ok(())
                 } else {
+                    pending_barrier = false;
+                    let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
                     let fc = take_compatible_folded_clears(&mut folded_clears, rp);
                     // Cap before a later multi_clear_fold so fold-into-draw still wins.
                     let coalesced = if fc.is_empty() && clear_fold_enabled() {
@@ -1169,6 +1212,7 @@ fn encode_piece_passes<'p>(
                 }
             }
             Pass::Blit(ops) => {
+                pending_barrier = false;
                 if tbdr_elide {
                     cleared_colors.clear_all();
                 }
@@ -1210,7 +1254,20 @@ fn encode_piece_passes<'p>(
             }
             _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
         };
-        if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+        if encoded.is_ok()
+            && matches!(pass, Pass::Render(_))
+            && !pending_barrier
+            && !matches!(
+                pass,
+                Pass::Render(rp) if is_noop_empty_render_pass(
+                    rp.draws.len(),
+                    rp.color.iter().any(|c| c.clear.is_some()),
+                    rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                    rp.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some()),
+                    false,
+                )
+            )
+        {
             wave.has_render = true;
         }
         if matches!(pass, Pass::Blit(_)) {
@@ -2466,7 +2523,48 @@ fn set_clear_fold_for_test(on: Option<bool>) {
 #[inline]
 fn elide_noop_render_pass_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_ELIDE_NOOP_RENDER_PASS").as_deref() == Ok("1"))
+    let env_on =
+        *ON.get_or_init(|| std::env::var("BAREMETAL_ELIDE_NOOP_RENDER_PASS").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = TEST_ELIDE_NOOP.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ELIDE_NOOP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_elide_noop_for_test(on: Option<bool>) {
+    TEST_ELIDE_NOOP.with(|c| c.set(on));
+}
+
+/// `BAREMETAL_ELIDE_NOOP_BARRIER_RENDER=1` (default off): elide 0-draw `barrier_before` renders when a
+/// later pass in the same slice can inherit the barrier (requires ELIDE_NOOP_RENDER_PASS).
+#[inline]
+fn elide_noop_barrier_render_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON
+        .get_or_init(|| std::env::var("BAREMETAL_ELIDE_NOOP_BARRIER_RENDER").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = ELIDE_NOOP_BARRIER_RENDER_TEST.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static ELIDE_NOOP_BARRIER_RENDER_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_elide_noop_barrier_render_for_test(on: Option<bool>) {
+    ELIDE_NOOP_BARRIER_RENDER_TEST.with(|c| c.set(on));
 }
 
 /// True when a render pass has zero draws, no color/depth/stencil clears, and no MSAA resolve.
@@ -2485,19 +2583,73 @@ pub(crate) fn is_noop_empty_render_pass(
         && !has_resolve
 }
 
-/// 0-draw non-clear pass without `barrier_before`; fold/merge/coalesce skip it (still ordered).
+/// 0-draw non-clear pass; fold/merge/coalesce skip it while `order_before_pass` still runs.
+/// With `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1`, `barrier_before` noops are skippable too.
 #[inline]
 fn is_skippable_noop_render(rp: &RenderPass<'_, Metal>) -> bool {
-    !rp.barrier_before
-        && is_noop_empty_render_pass(
-            rp.draws.len(),
-            rp.color.iter().any(|c| c.clear.is_some()),
-            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-            rp.depth
-                .as_ref()
-                .is_some_and(|d| d.clear_stencil.is_some()),
-            false, // ColorTarget has no resolve attachment today
-        )
+    if !is_noop_empty_render_pass(
+        rp.draws.len(),
+        rp.color.iter().any(|c| c.clear.is_some()),
+        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+        rp.depth
+            .as_ref()
+            .is_some_and(|d| d.clear_stencil.is_some()),
+        false, // ColorTarget has no resolve attachment today
+    ) {
+        return false;
+    }
+    !rp.barrier_before || elide_noop_render_pass_enabled()
+}
+
+/// Subsequent pass can carry or safely inherit `barrier_before` (fail-closed).
+#[inline]
+fn subsequent_pass_inherits_barrier(passes: &[Pass<'_, Metal>], idx: usize, end: usize) -> bool {
+    let Some(next) = passes.get(idx + 1).filter(|_| idx + 1 < end) else {
+        return false;
+    };
+    match next {
+        Pass::Render(_) => true,
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
+        Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+    }
+}
+
+/// Pure decision: elide a 0-draw `barrier_before` render and defer the barrier (unit-tested).
+#[inline]
+fn can_elide_noop_barrier_render(
+    flags_on: bool,
+    barrier_before: bool,
+    is_noop: bool,
+    is_last: bool,
+    subsequent_inherits: bool,
+) -> bool {
+    flags_on && barrier_before && is_noop && !is_last && subsequent_inherits
+}
+
+#[inline]
+fn should_elide_noop_barrier_render(
+    rp: &RenderPass<'_, Metal>,
+    passes: &[Pass<'_, Metal>],
+    idx: usize,
+    end: usize,
+) -> bool {
+    let flags_on = elide_noop_barrier_render_enabled() && elide_noop_render_pass_enabled();
+    let is_noop = is_noop_empty_render_pass(
+        rp.draws.len(),
+        rp.color.iter().any(|c| c.clear.is_some()),
+        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+        rp.depth
+            .as_ref()
+            .is_some_and(|d| d.clear_stencil.is_some()),
+        false,
+    );
+    can_elide_noop_barrier_render(
+        flags_on,
+        rp.barrier_before,
+        is_noop,
+        idx + 1 >= end,
+        subsequent_pass_inherits_barrier(passes, idx, end),
+    )
 }
 
 fn merge_render_passes_enabled() -> bool {
@@ -3055,10 +3207,8 @@ fn opt_cb_stores_enabled() -> bool {
 
 pub(super) fn adjacent_clear_dontcare_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1")
-            || baremetal_core::switches::METAL_STORE_ELIDE.on()
-    })
+    // Never couple to BAREMETAL_METAL_STORE_ELIDE (banned / O(N²) path).
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1"))
 }
 
 pub(super) fn adjacent_clear_color_kill_mask(
@@ -3192,6 +3342,131 @@ fn is_clear_only_render(rp: &RenderPass<'_, Metal>) -> bool {
         .as_ref()
         .is_some_and(|d| d.clear.is_some() || d.clear_stencil.is_some());
     any_color || any_depth
+}
+
+type AttId = (usize, u64, u64, u64, u64, u64, u64);
+
+/// O(N) mark clear-only passes whose every cleared attachment is overwritten by a later full
+/// clear before any texture-touching work (buffer-only compute/blit gaps are transparent).
+fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) -> Vec<bool> {
+    let n = end.saturating_sub(start);
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut need = vec![0u8; n];
+    let mut got = vec![0u8; n];
+    let mut is_co = vec![false; n];
+    // Pending uncleared clears: (att_id, kind, local_idx). kind: 0=color, 1=depth, 2=stencil.
+    let mut pending: Vec<(AttId, u8, usize)> = Vec::with_capacity(8);
+
+    let drop_id = |pending: &mut Vec<(AttId, u8, usize)>, id: AttId| {
+        pending.retain(|&(a, _, _)| a != id);
+    };
+    let prove = |pending: &mut Vec<(AttId, u8, usize)>, got: &mut [u8], id: AttId, kind: u8| {
+        if let Some(i) = pending.iter().position(|&(a, k, _)| a == id && k == kind) {
+            let (_, _, local) = pending.swap_remove(i);
+            if let Some(g) = got.get_mut(local) {
+                *g = g.saturating_add(1);
+            }
+        }
+    };
+
+    for local in 0..n {
+        match &passes[start + local] {
+            Pass::Ambient(_) | Pass::Upscale(_) | Pass::ClearColorRects { .. } => {
+                pending.clear();
+            }
+            Pass::Blit(ops) => {
+                for op in ops {
+                    let ids: [Option<AttId>; 2] = match op {
+                        BlitOp::Copy { .. } | BlitOp::Fill { .. } => [None, None],
+                        BlitOp::CopyTexture { src, dst, .. } => {
+                            [Some(attachment_key(src)), Some(attachment_key(dst))]
+                        }
+                        BlitOp::CopyBufferToTexture { dst, .. } => {
+                            [Some(attachment_key(dst)), None]
+                        }
+                        BlitOp::CopyTextureToBuffer { src, .. } => {
+                            [Some(attachment_key(src)), None]
+                        }
+                        BlitOp::CopyDepthPlane { texture, color, .. } => {
+                            [Some(attachment_key(texture)), Some(attachment_key(color))]
+                        }
+                    };
+                    for id in ids.into_iter().flatten() {
+                        drop_id(&mut pending, id);
+                    }
+                }
+            }
+            Pass::Compute(ds) => {
+                if ds
+                    .iter()
+                    .any(|d| heap_access_may_touch_textures(&d.heap_access))
+                {
+                    pending.clear();
+                }
+            }
+            Pass::Render(rp) => {
+                for c in &rp.color {
+                    let id = attachment_key(c.texture);
+                    if c.clear.is_some() {
+                        prove(&mut pending, &mut got, id, 0);
+                    } else {
+                        drop_id(&mut pending, id);
+                    }
+                }
+                if let Some(d) = &rp.depth {
+                    let id = attachment_key(d.texture);
+                    if d.clear.is_some() {
+                        prove(&mut pending, &mut got, id, 1);
+                    } else {
+                        pending.retain(|&(a, k, _)| !(a == id && k == 1));
+                    }
+                    if d.clear_stencil.is_some() {
+                        prove(&mut pending, &mut got, id, 2);
+                    } else if d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+                        pending.retain(|&(a, k, _)| !(a == id && k == 2));
+                    }
+                }
+                if rp
+                    .draws
+                    .iter()
+                    .any(|d| heap_access_may_touch_textures(&d.heap_access))
+                {
+                    pending.clear();
+                }
+                if is_clear_only_render(rp) {
+                    is_co[local] = true;
+                    let mut count = 0u8;
+                    for c in &rp.color {
+                        if c.clear.is_some() {
+                            let id = attachment_key(c.texture);
+                            pending.retain(|&(a, k, _)| !(a == id && k == 0));
+                            pending.push((id, 0, local));
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    if let Some(d) = &rp.depth {
+                        let id = attachment_key(d.texture);
+                        if d.clear.is_some() {
+                            pending.retain(|&(a, k, _)| !(a == id && k == 1));
+                            pending.push((id, 1, local));
+                            count = count.saturating_add(1);
+                        }
+                        if d.clear_stencil.is_some() {
+                            pending.retain(|&(a, k, _)| !(a == id && k == 2));
+                            pending.push((id, 2, local));
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    need[local] = count;
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|i| is_co[i] && need[i] > 0 && got[i] == need[i])
+        .collect()
 }
 
 fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
@@ -3939,7 +4214,9 @@ fn encode_render_worker(
     pre: Option<PreEncodedGates>,
     elide_clears: &[Option<[f64; 4]>; 8],
 ) -> Result<(), String> {
+    // Non-barrier noops only; barrier_before noops elide in encode_piece_passes (fail-closed).
     if elide_noop_render_pass_enabled()
+        && !rp.barrier_before
         && folded_clears.is_empty()
         && merged_tail.is_empty()
         && is_noop_empty_render_pass(
@@ -4395,6 +4672,267 @@ mod noop_render_pass_tests {
     #[test]
     fn one_draw_is_not_noop() {
         assert!(!is_noop_empty_render_pass(1, false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod elide_noop_barrier_render_tests {
+    use super::{
+        can_elide_noop_barrier_render, elide_noop_barrier_render_enabled, is_noop_empty_render_pass,
+        set_elide_noop_barrier_render_for_test,
+    };
+
+    fn plan_elisions(
+        specs: &[(bool /*barrier*/, bool /*noop_empty*/)],
+        flags_on: bool,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let end = specs.len();
+        let mut elided = vec![false; end];
+        let mut pending_after = vec![false; end];
+        let mut pending_barrier = false;
+        for i in 0..end {
+            let (barrier_before, is_noop) = specs[i];
+            let is_last = i + 1 >= end;
+            let subsequent_inherits = !is_last;
+            if can_elide_noop_barrier_render(
+                flags_on,
+                barrier_before,
+                is_noop,
+                is_last,
+                subsequent_inherits,
+            ) {
+                elided[i] = true;
+                pending_barrier = true;
+            } else if is_noop && !barrier_before {
+                // skippable noop keeps pending
+            } else {
+                pending_barrier = false;
+            }
+            pending_after[i] = pending_barrier;
+        }
+        (elided, pending_after)
+    }
+
+    #[test]
+    fn flag_off_never_elides_barrier_noop() {
+        set_elide_noop_barrier_render_for_test(Some(false));
+        assert!(!elide_noop_barrier_render_enabled());
+        assert!(!can_elide_noop_barrier_render(
+            false, true, true, false, true
+        ));
+        let (elided, pending) = plan_elisions(&[(true, true), (false, false)], false);
+        assert_eq!(elided, vec![false, false]);
+        assert_eq!(pending, vec![false, false]);
+        set_elide_noop_barrier_render_for_test(None);
+    }
+
+    #[test]
+    fn flag_on_elides_barrier_noop_and_propagates_pending() {
+        set_elide_noop_barrier_render_for_test(Some(true));
+        assert!(elide_noop_barrier_render_enabled());
+        assert!(can_elide_noop_barrier_render(
+            true, true, true, false, true
+        ));
+        let (elided, pending) = plan_elisions(&[(true, true), (false, false)], true);
+        assert_eq!(elided, vec![true, false], "elides 0-draw barrier pass");
+        assert_eq!(
+            pending,
+            vec![true, false],
+            "propagates pending_barrier onto next pass then clears"
+        );
+        set_elide_noop_barrier_render_for_test(None);
+    }
+
+    #[test]
+    fn never_elides_clears() {
+        assert!(
+            !can_elide_noop_barrier_render(true, true, false, false, true),
+            "is_noop=false (clears/draws) must not elide"
+        );
+        assert!(!is_noop_empty_render_pass(0, true, false, false, false));
+        let (elided, _) = plan_elisions(&[(true, false), (false, false)], true);
+        assert_eq!(elided, vec![false, false]);
+    }
+
+    #[test]
+    fn never_elides_last_pass() {
+        assert!(!can_elide_noop_barrier_render(
+            true, true, true, true, false
+        ));
+        let (elided, pending) = plan_elisions(&[(true, true)], true);
+        assert_eq!(elided, vec![false]);
+        assert_eq!(pending, vec![false]);
+    }
+}
+
+#[cfg(test)]
+mod dead_clear_only_tests {
+    use super::*;
+    use baremetal_backend::backend::{BarrierBefore, Dispatch, HeapAccess, Heaps, RootArgs};
+    use baremetal_backend::resources::{
+        ColorTarget, Format, Pass, RenderPass, ResourceBackend as _, TextureDesc,
+    };
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn clear_color<'a>(tex: &'a Texture, v: [f64; 4]) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: Some(v),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn buffer_only_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    #[test]
+    fn dead_orphan_clear_across_buffer_compute_is_elidable() {
+        let Ok(m) = Metal::new() else { return };
+        let t1 = rt_tex(&m);
+        let cs = {
+            let lib = m
+                .dev
+                .newLibraryWithSource_options_error(
+                    &objc2_foundation::NSString::from_str("kernel void k() {}"),
+                    None,
+                )
+                .unwrap();
+            let f = lib
+                .newFunctionWithName(&objc2_foundation::NSString::from_str("k"))
+                .unwrap();
+            crate::metal::Pipeline(
+                m.dev
+                    .newComputePipelineStateWithFunction_error(&f)
+                    .unwrap(),
+                None,
+                true,
+                false,
+                None,
+            )
+        };
+        let dispatch = Dispatch {
+            pipeline: &cs,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: buffer_only_access(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+        let clear0 = clear_color(&t1, [1.0, 0.0, 0.0, 1.0]);
+        let clear1 = clear_color(&t1, [0.0, 0.0, 1.0, 1.0]);
+        let passes = [
+            Pass::Render(clear0),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear1),
+        ];
+        let dead = plan_dead_clear_only(&passes, 0, passes.len());
+        assert_eq!(dead, vec![true, false, false]);
+    }
+
+    #[test]
+    fn tex_compute_between_clears_blocks_dead_elision() {
+        let Ok(m) = Metal::new() else { return };
+        let t1 = rt_tex(&m);
+        let cs = {
+            let lib = m
+                .dev
+                .newLibraryWithSource_options_error(
+                    &objc2_foundation::NSString::from_str("kernel void k() {}"),
+                    None,
+                )
+                .unwrap();
+            let f = lib
+                .newFunctionWithName(&objc2_foundation::NSString::from_str("k"))
+                .unwrap();
+            crate::metal::Pipeline(
+                m.dev
+                    .newComputePipelineStateWithFunction_error(&f)
+                    .unwrap(),
+                None,
+                true,
+                false,
+                None,
+            )
+        };
+        let mut access = buffer_only_access();
+        access.buffer_only = false;
+        access.writes_textures = true;
+        let dispatch = Dispatch {
+            pipeline: &cs,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: access,
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+        let clear0 = clear_color(&t1, [1.0, 0.0, 0.0, 1.0]);
+        let clear1 = clear_color(&t1, [0.0, 0.0, 1.0, 1.0]);
+        let passes = [
+            Pass::Render(clear0),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+            Pass::Render(clear1),
+        ];
+        let dead = plan_dead_clear_only(&passes, 0, passes.len());
+        assert_eq!(dead, vec![false, false, false]);
+    }
+
+    #[test]
+    fn load_between_clears_blocks_dead_elision() {
+        let Ok(m) = Metal::new() else { return };
+        let t1 = rt_tex(&m);
+        let clear0 = clear_color(&t1, [1.0, 0.0, 0.0, 1.0]);
+        let load = RenderPass {
+            color: vec![ColorTarget {
+                texture: &t1,
+                clear: None,
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let clear1 = clear_color(&t1, [0.0, 0.0, 1.0, 1.0]);
+        let passes = [Pass::Render(clear0), Pass::Render(load), Pass::Render(clear1)];
+        let dead = plan_dead_clear_only(&passes, 0, passes.len());
+        assert_eq!(dead, vec![false, false, false]);
     }
 }
 
@@ -6190,6 +6728,28 @@ mod render_pass_merge_tests {
             consumed_bar, 0,
             "noop with barrier_before must still stop the merge run"
         );
+
+        super::set_elide_noop_for_test(Some(true));
+        assert!(
+            super::is_skippable_noop_render(&barred_noop),
+            "ELIDE_NOOP=1: barrier_before empty noop is skippable (order_before_pass still runs)"
+        );
+        let mut consumed_elide = 0usize;
+        let mut merged_elide = 0usize;
+        while consumed_elide < barred_tail.len() {
+            let next = barred_tail[consumed_elide];
+            if super::is_skippable_noop_render(next) {
+                consumed_elide += 1;
+            } else if can_merge_render_passes(&first, next) {
+                merged_elide += 1;
+                consumed_elide += 1;
+            } else {
+                break;
+            }
+        }
+        super::set_elide_noop_for_test(None);
+        assert_eq!(consumed_elide, 2);
+        assert_eq!(merged_elide, 1);
     }
 
     #[test]
