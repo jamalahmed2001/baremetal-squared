@@ -38,9 +38,17 @@ static FEED_REHYD_EMPTY: AtomicU64 = AtomicU64::new(0);
 static FEED_REHYD_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_DIAG_TLAS_COUNT: AtomicU64 = AtomicU64::new(0);
 static FEED_BLAS_REFIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Cadence/cull-far skips only — distinct from Metal `refit_skipped` (proven-unchanged reuse).
+static FEED_BLAS_UNCHANGED_EPOCH_BUMPS: AtomicU64 = AtomicU64::new(0);
 static FEED_FILTER_LOGS: AtomicU64 = AtomicU64::new(0);
 static FEED_ORDER_ERRORS: AtomicU64 = AtomicU64::new(0);
 static FEED_BUILD_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Present-indexed world frame for Metal BLAS refit cadence (mirrors builder policy in glue.rs).
+static METAL_BLAS_REFIT_FRAME: AtomicU64 = AtomicU64::new(0);
+static METAL_BLAS_REFIT_LAST_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+static METAL_BLAS_REFIT_DECIDED_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+static METAL_BLAS_REFIT_SKIP_FRAME: AtomicBool = AtomicBool::new(false);
 
 fn diag_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -822,6 +830,7 @@ fn metal_blas_refit_cadence() -> u32 {
 }
 
 /// Pure Metal BLAS refit-cadence predicate (`cadence` from [`parse_metal_blas_refit_cadence`]).
+/// `frame` must be the present-indexed world frame (not a per-drain counter).
 #[inline]
 pub(crate) fn should_skip_metal_blas_refit_with(
     cadence: u32,
@@ -836,6 +845,76 @@ pub(crate) fn should_skip_metal_blas_refit_with(
         return false;
     }
     (frame - warmup) % u64::from(cadence) != 0
+}
+
+/// Advance the Metal BLAS refit world frame at most once per present index.
+pub(crate) fn note_metal_blas_refit_world_frame(present: u64) -> u64 {
+    let last = METAL_BLAS_REFIT_LAST_PRESENT.load(Ordering::Relaxed);
+    if last == present {
+        return METAL_BLAS_REFIT_FRAME.load(Ordering::Relaxed);
+    }
+    match METAL_BLAS_REFIT_LAST_PRESENT.compare_exchange(
+        last,
+        present,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => {
+            if last == u64::MAX {
+                METAL_BLAS_REFIT_FRAME.store(0, Ordering::Relaxed);
+                0
+            } else {
+                METAL_BLAS_REFIT_FRAME.fetch_add(1, Ordering::Relaxed) + 1
+            }
+        }
+        Err(_) => METAL_BLAS_REFIT_FRAME.load(Ordering::Relaxed),
+    }
+}
+
+/// Latch the all-or-nothing cadence skip bit once per present (1/2/3 drains share one decision).
+pub(crate) fn latch_metal_blas_refit_frame(present: u64, cadence: u32) -> bool {
+    if METAL_BLAS_REFIT_DECIDED_PRESENT.load(Ordering::Relaxed) == present {
+        return METAL_BLAS_REFIT_SKIP_FRAME.load(Ordering::Relaxed);
+    }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if METAL_BLAS_REFIT_DECIDED_PRESENT.load(Ordering::Relaxed) == present {
+        return METAL_BLAS_REFIT_SKIP_FRAME.load(Ordering::Relaxed);
+    }
+    let frame = note_metal_blas_refit_world_frame(present);
+    let skip = should_skip_metal_blas_refit_with(
+        cadence,
+        frame,
+        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+        true,
+    );
+    METAL_BLAS_REFIT_SKIP_FRAME.store(skip, Ordering::Relaxed);
+    METAL_BLAS_REFIT_DECIDED_PRESENT.store(present, Ordering::Relaxed);
+    skip
+}
+
+/// Pure repartition helper: identical commands across `drains_per_present` share one latched decision.
+#[cfg(test)]
+pub(crate) fn metal_blas_refit_decisions_for_present_partition(
+    cadence: u32,
+    present_world_frame: u64,
+    drains_per_present: usize,
+    existing_dynamic_per_drain: &[usize],
+) -> Vec<bool> {
+    assert_eq!(existing_dynamic_per_drain.len(), drains_per_present);
+    let skip_frame = should_skip_metal_blas_refit_with(
+        cadence,
+        present_world_frame,
+        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+        true,
+    );
+    let mut out = Vec::new();
+    for &n in existing_dynamic_per_drain {
+        for _ in 0..n {
+            out.push(skip_frame);
+        }
+    }
+    out
 }
 
 fn note_skipped_metal_blas_refit(cadence: u32, frame: u64) {
@@ -1078,6 +1157,8 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
     let rehyd_geoms = FEED_REHYD_GEOMS.load(Ordering::Relaxed);
     let blas_refitted = host.backend.hw_rt_blas_refitted();
     let blas_refit_skipped = FEED_BLAS_REFIT_SKIPPED.load(Ordering::Relaxed);
+    let blas_unchanged_skipped = host.backend.hw_rt_blas_refit_skipped();
+    let blas_unchanged_epoch_bumps = FEED_BLAS_UNCHANGED_EPOCH_BUMPS.load(Ordering::Relaxed);
     let order_errors = FEED_ORDER_ERRORS.load(Ordering::Relaxed);
     let build_errors = FEED_BUILD_ERRORS.load(Ordering::Relaxed);
     tracing::info!(
@@ -1091,6 +1172,8 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
         blas_deduped,
         blas_refitted,
         blas_refit_skipped,
+        blas_unchanged_skipped,
+        blas_unchanged_epoch_bumps,
         order_errors,
         build_errors,
         blas_recorded = blas_rec,
@@ -1112,7 +1195,7 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
         flip_non_m53,
         rehyd_empty,
         rehyd_geoms,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} blas_refit_skipped={blas_refit_skipped} order_errors={order_errors} build_errors={build_errors} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} blas_refit_skipped={blas_refit_skipped} blas_unchanged_skipped={blas_unchanged_skipped} blas_unchanged_epoch_bumps={blas_unchanged_epoch_bumps} order_errors={order_errors} build_errors={build_errors} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
     );
 }
 
@@ -1456,23 +1539,21 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         return Ok(());
     }
     // Opt-in: skip existing PERFORM_UPDATE refits on cadence / cull-far; brand-new BLASes always build.
+    // Cadence latches once per present so 1/2/3 drains in the same present share one decision.
     let cadence = metal_blas_refit_cadence();
     let existing = host.backend.hw_rt_has_blas(build.dest_va);
     let is_existing_dynamic = existing && is_update;
-    let frame = FEED_FRAMES.load(Ordering::Relaxed);
+    let present = super::glue::presents();
+    let world_frame = note_metal_blas_refit_world_frame(present);
     let skip_cadence = cadence >= 2
-        && should_skip_metal_blas_refit_with(
-            cadence,
-            frame,
-            METAL_BLAS_REFIT_DEFAULT_WARMUP,
-            is_existing_dynamic,
-        );
-    let skip_far = should_skip_far_blas_refit(build.dest_va, is_existing_dynamic, frame);
+        && is_existing_dynamic
+        && latch_metal_blas_refit_frame(present, cadence);
+    let skip_far = should_skip_far_blas_refit(build.dest_va, is_existing_dynamic, world_frame);
     if skip_cadence || skip_far {
         if skip_cadence {
-            note_skipped_metal_blas_refit(cadence, frame);
+            note_skipped_metal_blas_refit(cadence, world_frame);
         } else {
-            note_skipped_metal_blas_refit(0, frame);
+            note_skipped_metal_blas_refit(0, world_frame);
         }
         if hw_rt::vrt1_mode() {
             let flags: Vec<u8> = build
@@ -1831,6 +1912,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
             },
         })
         .collect();
+    let unchanged_before = host.backend.hw_rt_blas_refit_skipped();
     host
         .backend
         .hw_rt_ensure_blas(
@@ -1842,11 +1924,16 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
             build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
         )
         .map_err(|_| ())?;
+    let unchanged_hit = host.backend.hw_rt_blas_refit_skipped() > unchanged_before;
     // Keep prior AABB when this build had no readable verts (Metal decode-cache hit / non-float3).
     if aabb_acc.is_some() || !existing {
         cache_blas_local_aabb(build.dest_va, aabb_acc);
     }
+    // Unchanged reuse still bumps the global epoch today (TLAS fingerprint work); count misses.
     FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if unchanged_hit {
+        FEED_BLAS_UNCHANGED_EPOCH_BUMPS.fetch_add(1, Ordering::Relaxed);
+    }
     if hw_rt::vrt1_mode() {
         let flags: Vec<u8> = build
             .geometries
@@ -1987,8 +2074,8 @@ fn live_instance(i: &HwRtInstance) -> LiveInstance {
 #[cfg(test)]
 mod metal_blas_refit_cadence_tests {
     use super::{
-        parse_metal_blas_refit_cadence, should_skip_metal_blas_refit_with,
-        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+        metal_blas_refit_decisions_for_present_partition, parse_metal_blas_refit_cadence,
+        should_skip_metal_blas_refit_with, METAL_BLAS_REFIT_DEFAULT_WARMUP,
     };
 
     #[test]
@@ -2036,6 +2123,44 @@ mod metal_blas_refit_cadence_tests {
             assert!(
                 !should_skip_metal_blas_refit_with(cadence, frame, warmup, false),
                 "new BLAS must always build at frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn cadence_repartition_1_vs_2_vs_3_drains_identical_decisions() {
+        // Same present-indexed world frame: splitting N dynamic BLAS cmds across 1/2/3 drains
+        // must yield identical per-command skip decisions (no lockstep batch starvation).
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        let cadence = 2u32;
+        let total_cmds = 6usize;
+        for world_frame in [warmup, warmup + 1, warmup + 2, warmup + 7] {
+            let one = metal_blas_refit_decisions_for_present_partition(
+                cadence,
+                world_frame,
+                1,
+                &[total_cmds],
+            );
+            let two = metal_blas_refit_decisions_for_present_partition(
+                cadence,
+                world_frame,
+                2,
+                &[3, 3],
+            );
+            let three = metal_blas_refit_decisions_for_present_partition(
+                cadence,
+                world_frame,
+                3,
+                &[2, 2, 2],
+            );
+            assert_eq!(one.len(), total_cmds);
+            assert_eq!(one, two, "1 vs 2 drains must match at world_frame={world_frame}");
+            assert_eq!(one, three, "1 vs 3 drains must match at world_frame={world_frame}");
+            // Cadence-2 after warmup: even offset runs (false), odd skips (true).
+            let expect_skip = (world_frame - warmup) % 2 != 0;
+            assert!(
+                one.iter().all(|&s| s == expect_skip),
+                "all cmds in a present share one latched decision"
             );
         }
     }

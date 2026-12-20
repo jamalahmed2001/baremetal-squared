@@ -16,6 +16,65 @@ fn async_rt_queue_enabled_is_bool() {
 }
 
 #[test]
+fn blas_write_gens_break_and_revert_force_refit() {
+    use BlasDepWriteGen::{Absent, Known, Unknown};
+
+    let stable = [BlasGeomWriteGens {
+        vertex: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        index: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        transform: Absent,
+    }];
+
+    // (e) genuinely immutable verts + indices + absent transform → reuse.
+    assert!(blas_write_gens_allow_unchanged_reuse(&stable, &stable));
+
+    // (a) changing ONLY vertex write-gen forces refit.
+    let mut only_vtx = stable;
+    only_vtx[0].vertex = Known(DECODED_IMMUTABLE_WRITE_GEN + 1);
+    assert!(!blas_write_gens_allow_unchanged_reuse(&stable, &only_vtx));
+
+    // (b) changing ONLY index write-gen forces refit.
+    let mut only_idx = stable;
+    only_idx[0].index = Known(DECODED_IMMUTABLE_WRITE_GEN + 1);
+    assert!(!blas_write_gens_allow_unchanged_reuse(&stable, &only_idx));
+
+    // (c) changing ONLY transform write-gen forces refit.
+    let with_xform = [BlasGeomWriteGens {
+        vertex: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        index: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        transform: Known(7),
+    }];
+    let xform_bumped = [BlasGeomWriteGens {
+        vertex: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        index: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        transform: Known(8),
+    }];
+    assert!(blas_write_gens_allow_unchanged_reuse(&with_xform, &with_xform));
+    assert!(!blas_write_gens_allow_unchanged_reuse(&with_xform, &xform_bumped));
+
+    // (d) unknown write-gen (GPU-written / aliased) forces refit.
+    let unknown_vtx = [BlasGeomWriteGens {
+        vertex: Unknown,
+        index: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        transform: Absent,
+    }];
+    assert!(!blas_write_gens_allow_unchanged_reuse(&stable, &unknown_vtx));
+    assert!(!blas_write_gens_allow_unchanged_reuse(&unknown_vtx, &unknown_vtx));
+    let unknown_idx = [BlasGeomWriteGens {
+        vertex: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        index: Unknown,
+        transform: Absent,
+    }];
+    assert!(!blas_write_gens_allow_unchanged_reuse(&stable, &unknown_idx));
+    let unknown_xform = [BlasGeomWriteGens {
+        vertex: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        index: Known(DECODED_IMMUTABLE_WRITE_GEN),
+        transform: Unknown,
+    }];
+    assert!(!blas_write_gens_allow_unchanged_reuse(&with_xform, &unknown_xform));
+}
+
+#[test]
 fn invalidate_guest_as_increments_fail_closed_error_counter() {
     let mut cache = BvhMetalCache::default();
     let before = cache.order_errors();

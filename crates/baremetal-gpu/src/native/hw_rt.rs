@@ -374,6 +374,7 @@ pub fn is_blas_update(flags: u32) -> bool {
 }
 
 /// Fast geometry-descriptor signature (VAs, counts, formats, strides, transform) — ignores build flags.
+/// Address/count identity alone is not enough for PERFORM_UPDATE reuse; write gens are required too.
 pub fn geometry_signature<'a>(geometries: impl IntoIterator<Item = &'a HwRtGeometry>) -> u64 {
     let mut h = 0xC6A4_A793_5BD1_E995u64;
     for g in geometries {

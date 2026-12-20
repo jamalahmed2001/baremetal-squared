@@ -547,15 +547,127 @@ pub fn async_rt_queue_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_ASYNC_RT_QUEUE").as_deref() == Ok("1"))
 }
 
-/// Immutable CPU-decoded uploads only — safe PERFORM_UPDATE skip when hash/sig match live.
+/// Write-generation of one BLAS geometry dependency (vertices, indices, or transforms).
+///
+/// `Unknown` fails closed: unchanged PERFORM_UPDATE reuse is forbidden. Title / GPU-written /
+/// aliased ranges that lack a tracked generation must use [`BlasDepWriteGen::Unknown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlasDepWriteGen {
+    /// No buffer for this dependency (e.g. non-indexed geometry, no Transform3x4).
+    Absent,
+    /// Proven generation (decoded immutable upload, or host-tracked CPU write gen).
+    Known(u64),
+    /// Present but untracked — remap, alias, GPU write, or missing tracker.
+    #[default]
+    Unknown,
+}
+
+/// Per-geometry write generations for the three BLAS inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BlasGeomWriteGens {
+    pub vertex: BlasDepWriteGen,
+    pub index: BlasDepWriteGen,
+    pub transform: BlasDepWriteGen,
+}
+
+/// Stable generation stamped on CPU-decoded immutable uploads (never rewritten in place).
+pub const DECODED_IMMUTABLE_WRITE_GEN: u64 = 1;
+
+/// Fail-closed write-gen compare: any `Unknown`, length mismatch, or Absent↔Known flip refuses reuse.
+#[inline]
+pub fn blas_write_gens_allow_unchanged_reuse(
+    previous: &[BlasGeomWriteGens],
+    next: &[BlasGeomWriteGens],
+) -> bool {
+    if previous.len() != next.len() || next.is_empty() {
+        return false;
+    }
+    previous.iter().zip(next.iter()).all(|(p, n)| {
+        dep_write_gen_unchanged(p.vertex, n.vertex)
+            && dep_write_gen_unchanged(p.index, n.index)
+            && dep_write_gen_unchanged(p.transform, n.transform)
+    })
+}
+
+#[inline]
+fn dep_write_gen_unchanged(prev: BlasDepWriteGen, next: BlasDepWriteGen) -> bool {
+    match (prev, next) {
+        (_, BlasDepWriteGen::Unknown) | (BlasDepWriteGen::Unknown, _) => false,
+        (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent) => true,
+        (BlasDepWriteGen::Known(a), BlasDepWriteGen::Known(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Infer write gens from buffer identity: decoded uploads are [`Known`]; title/other are [`Unknown`].
+pub(crate) fn infer_geom_write_gens(
+    cache: &BvhMetalCache,
+    g: &LiveTriangleGeom<'_>,
+) -> BlasGeomWriteGens {
+    let vertex = if g.vertex_count == 0 {
+        BlasDepWriteGen::Absent
+    } else if cache.is_decoded_vertex_buf(g.vertex) {
+        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
+    } else {
+        BlasDepWriteGen::Unknown
+    };
+    let index = if g.index_count < 3 || g.index.is_none() {
+        BlasDepWriteGen::Absent
+    } else if g
+        .index
+        .as_ref()
+        .is_some_and(|(b, _)| cache.is_decoded_index_buf(b))
+    {
+        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
+    } else {
+        BlasDepWriteGen::Unknown
+    };
+    let transform = if g.transform.is_none() {
+        BlasDepWriteGen::Absent
+    } else {
+        // Transform3x4 is always a title buffer today — no write tracker → fail closed.
+        BlasDepWriteGen::Unknown
+    };
+    BlasGeomWriteGens {
+        vertex,
+        index,
+        transform,
+    }
+}
+
+/// True when every geom dependency is Absent or Known (no Unknown title/GPU/alias inputs).
 pub(crate) fn geometries_are_immutable_decoded(
     cache: &BvhMetalCache,
     geometries: &[LiveTriangleGeom<'_>],
 ) -> bool {
-    !geometries.is_empty()
-        && geometries
-            .iter()
-            .all(|g| g.vertex_count == 0 || cache.is_decoded_vertex_buf(g.vertex))
+    if geometries.is_empty() {
+        return false;
+    }
+    let gens: Vec<BlasGeomWriteGens> = geometries
+        .iter()
+        .map(|g| infer_geom_write_gens(cache, g))
+        .collect();
+    // Self-compare: Unknown≠Unknown under fail-closed rules, so this rejects any untracked dep.
+    blas_write_gens_allow_unchanged_reuse(&gens, &gens)
+}
+
+/// Proven-unchanged: prior write gens match and every dependency is still Absent/Known.
+pub(crate) fn geometries_proven_unchanged(
+    cache: &BvhMetalCache,
+    geometries: &[LiveTriangleGeom<'_>],
+    previous_gens: Option<&[BlasGeomWriteGens]>,
+) -> bool {
+    let Some(prev) = previous_gens else {
+        return false;
+    };
+    if geometries.is_empty() {
+        return false;
+    }
+    let next: Vec<BlasGeomWriteGens> = geometries
+        .iter()
+        .map(|g| infer_geom_write_gens(cache, g))
+        .collect();
+    blas_write_gens_allow_unchanged_reuse(prev, &next)
 }
 
 /// Fingerprint of normalized Metal TLAS inputs (instance descriptors + child RIDs + BLAS gens).
@@ -724,6 +836,10 @@ pub struct BvhMetalCache {
     decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>)>,
     /// O(1) set of live `decoded_uploads` vertex MTLBuffer pointers for `is_decoded_vertex_buf`.
     decoded_vertex_ptrs: HashSet<usize>,
+    /// O(1) set of decoded index MTLBuffer pointers (paired uploads + meshlet-only).
+    decoded_index_ptrs: HashSet<usize>,
+    /// Last proven write gens per BLAS guest VA (unchanged PERFORM_UPDATE reuse).
+    blas_write_gens: HashMap<u64, Vec<BlasGeomWriteGens>>,
     /// Cached meshlet-only index uploads + `used` vertex count (`max_idx + 1`), bounded.
     decoded_index_uploads: HashMap<u64, (SharedBuffer, u32)>,
     /// Per-dynamic-VA 4-deep ring of refit destination BLASes (zero in-flight read/refit race).
@@ -897,6 +1013,7 @@ impl BvhMetalCache {
         self.bottom_lru.remove(&guest_va);
         self.blas_alias.remove(&guest_va);
         self.blas_sig.remove(&guest_va);
+        self.blas_write_gens.remove(&guest_va);
         self.blas_refit_pool.remove(&guest_va);
         if let Some(hash) = self.top_generation.remove(&guest_va) {
             self.top.remove(&(guest_va, hash));
@@ -1434,6 +1551,12 @@ impl BvhMetalCache {
         self.decoded_vertex_ptrs.contains(&ptr)
     }
 
+    /// Whether `buf` is a CPU-decoded index upload (paired or meshlet-only).
+    fn is_decoded_index_buf(&self, buf: &ProtocolObject<dyn MTLBuffer>) -> bool {
+        let ptr = std::ptr::from_ref(buf) as *const () as usize;
+        self.decoded_index_ptrs.contains(&ptr)
+    }
+
     /// Upload Xbox-decoded Float3 vertices (+ optional u16 indices); cached by `sig`.
     pub fn ensure_decoded_upload(
         &mut self,
@@ -1451,6 +1574,13 @@ impl BvhMetalCache {
         if self.decoded_uploads.len() >= MAX_DECODED_UPLOADS {
             self.decoded_uploads.clear();
             self.decoded_vertex_ptrs.clear();
+            self.decoded_index_ptrs.clear();
+            // Re-seed meshlet index ptrs after the paired-upload clear.
+            for (ibuf, _) in self.decoded_index_uploads.values() {
+                let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(ibuf.as_ref())
+                    as *const () as usize;
+                self.decoded_index_ptrs.insert(iptr);
+            }
         }
         let vbuf = upload_bytes(dev, vertices)?;
         let ibuf = match indices {
@@ -1459,6 +1589,10 @@ impl BvhMetalCache {
         };
         let vptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(vbuf.as_ref()) as *const () as usize;
         self.decoded_vertex_ptrs.insert(vptr);
+        if let Some(ref i) = ibuf {
+            let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(i.as_ref()) as *const () as usize;
+            self.decoded_index_ptrs.insert(iptr);
+        }
         self.decoded_uploads
             .insert(sig, (vbuf.clone(), ibuf.clone()));
         Ok((vbuf, ibuf))
@@ -1480,8 +1614,19 @@ impl BvhMetalCache {
         }
         if self.decoded_index_uploads.len() >= MAX_DECODED_INDEX_UPLOADS {
             self.decoded_index_uploads.clear();
+            // Drop meshlet ptrs; keep paired-upload index ptrs from decoded_uploads.
+            self.decoded_index_ptrs.clear();
+            for (_, ibuf) in self.decoded_uploads.values() {
+                if let Some(i) = ibuf {
+                    let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(i.as_ref())
+                        as *const () as usize;
+                    self.decoded_index_ptrs.insert(iptr);
+                }
+            }
         }
         let ibuf = upload_bytes(dev, indices)?;
+        let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(ibuf.as_ref()) as *const () as usize;
+        self.decoded_index_ptrs.insert(iptr);
         self.decoded_index_uploads.insert(sig, (ibuf.clone(), used));
         Ok(ibuf)
     }
@@ -2179,12 +2324,21 @@ impl BvhMetalCache {
                 .get(&(guest_va, live_hash))
                 .expect("live sig hit"));
         }
-        // Unchanged immutable decoded PERFORM_UPDATE: skip GPU sanitize/refit (keeps RID → TLAS dedup).
+        let next_write_gens: Vec<BlasGeomWriteGens> = geometries
+            .iter()
+            .map(|g| infer_geom_write_gens(self, g))
+            .collect();
+        // Unchanged proven deps: skip GPU sanitize/refit (keeps RID → TLAS dedup).
+        // Requires identity + write gens for verts/indices/transforms; Unknown fails closed.
         if is_update
             && self.blas_sig.get(&guest_va) == Some(&geom_sig)
             && self.bottom_generation.get(&guest_va) == Some(&content_hash)
             && self.bottom.contains_key(&key)
-            && geometries_are_immutable_decoded(self, geometries)
+            && geometries_proven_unchanged(
+                self,
+                geometries,
+                self.blas_write_gens.get(&guest_va).map(|v| v.as_slice()),
+            )
         {
             self.refit_skipped = self.refit_skipped.wrapping_add(1);
             self.cached = self.cached.wrapping_add(1);
@@ -2205,6 +2359,7 @@ impl BvhMetalCache {
             clear_stale_blas_alias(&mut self.blas_alias, guest_va);
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
+            self.blas_write_gens.insert(guest_va, next_write_gens);
             self.bottom.insert(key, updated);
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("just inserted"));
@@ -2224,6 +2379,7 @@ impl BvhMetalCache {
         self.evict_blas_if_needed();
         self.built += 1;
         self.blas_sig.insert(guest_va, geom_sig);
+        self.blas_write_gens.insert(guest_va, next_write_gens);
         self.bottom.insert(key, Rc::new(bvh));
         self.touch_blas(guest_va);
         Ok(self.bottom.get(&key).expect("just inserted"))
@@ -2390,6 +2546,7 @@ impl BvhMetalCache {
             self.bottom_lru.remove(&old_va);
             self.blas_alias.remove(&old_va);
             self.blas_sig.remove(&old_va);
+            self.blas_write_gens.remove(&old_va);
             self.blas_refit_pool.remove(&old_va);
         }
     }
