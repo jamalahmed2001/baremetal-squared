@@ -224,6 +224,34 @@ fn a_requested_dump_writes_the_generated_picture_and_its_neighbours() {
     assert_eq!(rgb_centre(&next), square_x(3) as f32 + 8.0);
 }
 
+/// HDR / EDR colour: MetalFX keeps RGBA16Float through the interpolator (no demotion to 8-bit).
+#[test]
+fn rgba16_float_hdr_format_is_preserved_by_the_interpolator() {
+    let Some((m, q)) = gpu() else { return };
+    let mut fi = FrameInterp::new(Mode::Check);
+    let start = Instant::now();
+    // SAFETY: plain sizes; Metal validates them at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA16Float,
+            SIZE[0],
+            SIZE[1],
+            false,
+        )
+    };
+    td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+    let frame = m.dev.newTextureWithDescriptor(&td).unwrap();
+    for n in 0..3 {
+        fi.real_frame(&m.dev, &q, &frame, start + ms(100 * n));
+    }
+    finish(&q);
+    let out = fi.output().expect("an RGBA16Float output");
+    assert_eq!(out.pixelFormat(), MTLPixelFormat::RGBA16Float);
+    assert_eq!((out.width(), out.height()), (SIZE[0], SIZE[1]));
+    let c = fi.counters();
+    assert_eq!((c.failed, c.encodes), (0, 2), "{c:?}");
+}
+
 #[test]
 fn eight_and_ten_bit_pixels_become_rgb() {
     let px = [10u8, 20, 30, 255];
