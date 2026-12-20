@@ -167,8 +167,7 @@ impl Check {
                 exposure: self.exposure.as_deref(),
                 jitter: [jx * pass.jitter[0], jy * pass.jitter[1]],
                 motion_scale,
-                // The title clears depth to 0, the far plane (#745, E1.1).
-                depth_reversed: true,
+                depth_reversed: super::metalfx_upscale::TITLE_DEPTH_REVERSED,
                 reset,
                 fence,
             };

@@ -8,7 +8,8 @@
 //!
 //! FidelityFX binds (#745): main `a5c970cce63a623f` colour 1.3, depth 1.2, motion 1.1; output
 //! `39ef10815cb825a0` UAV 0.2; constants root CBV 3 (jitter +0x18, reset +0x48). TAAU binds
-//! (`6-mfx`, probe): `c77856cbc8c1e306` colour 1.7, depth 1.4, motion 1.10, UAV 1.17 and 1.20.
+//! (`6-mfx`, probe): `c77856cbc8c1e306` colour 1.7, depth 1.4, motion 1.10, UAV 1.17 and 1.20;
+//! CBV `(1, 22)` 208 bytes (jitter words 12–13, exposure 31, cut 46, frame 47).
 
 use super::glue::MetalList;
 use super::list::{Cmd, NativeHeap, Root};
@@ -36,17 +37,44 @@ const TAAU_DEPTH: (usize, usize) = (1, 4);
 const TAAU_MOTION: (usize, usize) = (1, 10);
 const TAAU_OUT1: (usize, usize) = (1, 17);
 const TAAU_OUT2: (usize, usize) = (1, 20);
-/// TAAU constants CBV: table slot 1 entry 22 (`s5+0x2c0`).
+/// TAAU constants CBV: table slot 1 entry 22 (`s5+0x2c0`), 208 bytes.
 const TAAU_CBV: (usize, usize) = (1, 22);
+/// Bytes needed to cover word[47] (frame counter) in the TAAU CBV.
+const TAAU_CBV_LEN: usize = 192;
+/// Subpixel jitter (`jitterOffsetX/Y`) in render pixels: words[12], words[13].
+const TAAU_JITTER_WORDS: [usize; 2] = [12, 13];
+/// Camera-cut / disocclusion flag (u32); 0 in a steady-state probe frame.
+const TAAU_CUT_WORD: usize = 46;
+/// Pre-exposure multiplier; 1.0 leaves colour unchanged (probe word[31]).
+const TAAU_EXPOSURE_WORD: usize = 31;
+/// Word index of the monotonic frame counter in the TAAU CBV.
+const TAAU_FRAME_WORD: usize = 47;
+/// Reject jitter outside this absolute range (pixels); MetalFX expects ~±0.5.
+const TAAU_JITTER_MAX: f32 = 4.0;
+/// Bounded submission-time probe lines under `6-mfx-probe`.
+const TAAU_PROBE_FRAMES: usize = 5;
 /// The root slot of the upscaler's constants (#745).
 const CONSTANTS: usize = 3;
 
 /// One frame's upscaler constants, and whether FidelityFX's chain was left out that frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Constants {
     pub jitter: [f32; 2],
     pub reset: bool,
     pub left_out: bool,
+    /// Multiplier for MetalFX's 1×1 exposure texture; `1.0` leaves colour as it is.
+    pub exposure: f32,
+}
+
+impl Default for Constants {
+    fn default() -> Self {
+        Self {
+            jitter: [0.0; 2],
+            reset: false,
+            left_out: false,
+            exposure: 1.0,
+        }
+    }
 }
 
 /// Reads the constants: the jitter at +0x18 and the reset flag at +0x48 (#745).
@@ -56,6 +84,7 @@ fn decode(bytes: &[u8; 0x4c]) -> Constants {
         jitter: [f32::from_bits(word(0x18)), f32::from_bits(word(0x1c))],
         reset: word(0x48) != 0,
         left_out: false,
+        exposure: 1.0,
     }
 }
 
@@ -68,6 +97,8 @@ pub(crate) enum Mode {
     Replace,
     /// `6-mfx`: MetalFX replaces the title's TAAU chain.
     Taau,
+    /// `6-mfx-check`: compare MetalFX with the title's TAAU; picture unchanged.
+    TaauCheck,
 }
 
 pub(crate) fn mode(spec: &str) -> Option<Mode> {
@@ -75,6 +106,7 @@ pub(crate) fn mode(spec: &str) -> Option<Mode> {
         "9-check" => Some(Mode::Check),
         "9" => Some(Mode::Replace),
         "6-mfx" => Some(Mode::Taau),
+        "6-mfx-check" => Some(Mode::TaauCheck),
         _ => None,
     }
 }
@@ -85,11 +117,16 @@ fn asked() -> Option<Mode> {
 }
 
 pub(super) fn on() -> bool {
-    asked().is_some()
+    // `6-mfx-probe` is not a replace mode, but submission still reads the TAAU CBV to log it.
+    asked().is_some() || probe()
 }
 
 fn replaces() -> bool {
     matches!(asked(), Some(Mode::Replace | Mode::Taau))
+}
+
+fn is_taau() -> bool {
+    matches!(asked(), Some(Mode::Taau | Mode::TaauCheck)) || (probe() && asked().is_none())
 }
 
 fn probe() -> bool {
@@ -192,7 +229,7 @@ pub(super) fn takes_lock(l: &MetalList) -> bool {
     };
     let taau = matches!(shader.hash.as_str(), TAAU_PRE | TAAU);
     (on() && in_chain(&shader.hash))
-        || (asked() == Some(Mode::Taau) && taau)
+        || (is_taau() && taau)
         || (probe() && probe_n(&shader.hash).is_some_and(|n| n.load(Relaxed) < 3))
 }
 
@@ -236,17 +273,15 @@ fn constants<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<Constants> 
     super::safe_read(*address as *const u8, &mut bytes).then(|| decode(&bytes))
 }
 
-/// TAAU constants CBV at table `(1, 22)`: VIEWS record, else raw heap V#; jitter unset until laid out.
-fn taau_jitter<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> [f32; 2] {
+/// Guest address of the TAAU constants CBV at table `(1, 22)`, if bound and readable.
+fn taau_cbv_addr<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<u64> {
     let Some(Some(Root::Table(heap, start))) = root.get(TAAU_CBV.0) else {
-        return [0.0, 0.0];
+        return None;
     };
     if heap.kind != HeapKind::Resource {
-        return [0.0, 0.0];
+        return None;
     }
-    let Some(i) = start.checked_add(TAAU_CBV.1).filter(|&i| i < heap.count) else {
-        return [0.0, 0.0];
-    };
+    let i = start.checked_add(TAAU_CBV.1).filter(|&i| i < heap.count)?;
     let handle = heap.start + i as u64 * heap.meta.step;
     let mut addr = 0u64;
     crate::descriptor::with_view(handle, |view| {
@@ -264,12 +299,175 @@ fn taau_jitter<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> [f32; 2] {
             }
         }
     }
-    let mut probe = [0u8; 8];
-    if addr == 0 || !super::safe_read(addr as *const u8, &mut probe) {
-        return [0.0, 0.0];
-    }
-    // CBV readable; TAAU jitter field offsets not verified yet.
+    (addr != 0).then_some(addr)
+}
+
+/// TAAU CBV bytes at submission (or recording); `None` if unbound or unreadable.
+fn read_taau_cbv<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> Option<[u8; TAAU_CBV_LEN]> {
+    let addr = taau_cbv_addr(root)?;
+    let mut bytes = [0u8; TAAU_CBV_LEN];
+    super::safe_read(addr as *const u8, &mut bytes).then_some(bytes)
+}
+
+/// Recording-time: CBV readability only; submission re-reads and decodes fields.
+fn taau_jitter<B: GraphicsBackend>(root: &[Option<Root<B>>]) -> [f32; 2] {
+    let _ = read_taau_cbv(root);
     [0.0, 0.0]
+}
+
+/// `words[i]` as f32 equals `want` pixels (header signature for input/output sizes).
+fn taau_dim_word(words: &[u32], i: usize, want: u32) -> bool {
+    let Some(&bits) = words.get(i) else {
+        return false;
+    };
+    let v = f32::from_bits(bits);
+    v.is_finite() && v > 0.0 && v.round() as u32 == want
+}
+
+/// Header signature: words[0..1] = input wh, words[4..5] = output wh (f32 pixel sizes).
+pub(crate) fn taau_cbv_header_ok(words: &[u32], input: [u32; 2], output: [u32; 2]) -> bool {
+    taau_dim_word(words, 0, input[0])
+        && taau_dim_word(words, 1, input[1])
+        && taau_dim_word(words, 4, output[0])
+        && taau_dim_word(words, 5, output[1])
+}
+
+/// Jitter from words[12..13]: finite and within [`TAAU_JITTER_MAX`], else `[0, 0]`.
+pub(crate) fn decode_taau_jitter(words: &[u32]) -> [f32; 2] {
+    let j = |i: usize| words.get(i).copied().map(f32::from_bits).unwrap_or(0.0);
+    let [jx, jy] = [j(TAAU_JITTER_WORDS[0]), j(TAAU_JITTER_WORDS[1])];
+    if jx.is_finite() && jy.is_finite() && jx.abs() <= TAAU_JITTER_MAX && jy.abs() <= TAAU_JITTER_MAX
+    {
+        [jx, jy]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+/// Exposure from word[31]: positive finite, else `1.0`.
+pub(crate) fn decode_taau_exposure(words: &[u32]) -> f32 {
+    let v = words
+        .get(TAAU_EXPOSURE_WORD)
+        .copied()
+        .map(f32::from_bits)
+        .unwrap_or(1.0);
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        1.0
+    }
+}
+
+/// Explicit cut / disocclusion flag at word[46].
+pub(crate) fn decode_taau_cut(words: &[u32]) -> bool {
+    words.get(TAAU_CUT_WORD).copied().is_some_and(|w| w != 0)
+}
+
+/// Submission-time TAAU CBV: header must match dims; bad/stale → safe reset and zero jitter.
+pub(crate) fn resolve_taau_constants(
+    recorded: Constants,
+    cbv: Option<&[u8]>,
+    input: [u32; 2],
+    output: [u32; 2],
+    prev_frame: &mut Option<u32>,
+) -> Constants {
+    let safe = |reset: bool| Constants {
+        jitter: [0.0, 0.0],
+        reset,
+        left_out: recorded.left_out,
+        exposure: 1.0,
+    };
+    let Some(bytes) = cbv.filter(|b| b.len() >= TAAU_CBV_LEN) else {
+        return safe(prev_frame.is_none() || recorded.reset);
+    };
+    let mut words = [0u32; TAAU_CBV_LEN / 4];
+    for (i, w) in words.iter_mut().enumerate() {
+        let at = i * 4;
+        *w = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    }
+    probe_taau_submission(&words);
+    if input[0] == 0 || input[1] == 0 || output[0] == 0 || output[1] == 0 {
+        return safe(prev_frame.is_none() || recorded.reset);
+    }
+    if !taau_cbv_header_ok(&words, input, output) {
+        return safe(true);
+    }
+    let frame = words[TAAU_FRAME_WORD];
+    let cut = decode_taau_cut(&words);
+    let reset = match *prev_frame {
+        None => true,
+        Some(prev) if frame != prev.wrapping_add(1) => true,
+        Some(_) => recorded.reset || cut,
+    };
+    *prev_frame = Some(frame);
+    Constants {
+        jitter: decode_taau_jitter(&words),
+        reset,
+        left_out: recorded.left_out,
+        exposure: decode_taau_exposure(&words),
+    }
+}
+
+fn probe_taau_submission(words: &[u32]) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if !probe() {
+        return;
+    }
+    let n = N.fetch_add(1, Relaxed);
+    if n >= TAAU_PROBE_FRAMES {
+        return;
+    }
+    let mid: String = (12..=26)
+        .filter_map(|i| words.get(i).copied())
+        .map(|u| format!("{u:#x}/{} ", f32::from_bits(u)))
+        .collect();
+    let frame = words.get(TAAU_FRAME_WORD).copied();
+    tracing::info!(
+        n,
+        words_12_26 = %mid,
+        word_47 = ?frame,
+        "6-mfx-probe submission cbv"
+    );
+}
+
+thread_local! {
+    /// Last accepted TAAU CBV frame counter (submission); `None` before the first valid header.
+    static TAAU_PREV_FRAME: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Colour / output sizes from a resource table entry, for CBV header checks.
+fn root_texture_wh<B: GraphicsBackend>(
+    root: &[Option<Root<B>>],
+    at: (usize, usize),
+) -> Option<[u32; 2]> {
+    use crate::descriptor::View;
+    let Some(Some(Root::Table(heap, start))) = root.get(at.0) else {
+        return None;
+    };
+    if heap.kind != HeapKind::Resource {
+        return None;
+    }
+    let i = start.checked_add(at.1).filter(|&i| i < heap.count)?;
+    let handle = heap.start + i as u64 * heap.meta.step;
+    let mut wh = None;
+    crate::descriptor::with_view(handle, |view| {
+        match view {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => {
+                if let Some(info) = crate::resource::is_resource(*r as _)
+                    .then(|| crate::resource::texture_info(*r as _))
+                    .flatten()
+                {
+                    wh = Some([info.width, info.height]);
+                }
+            }
+            Some(View::Placed(_, res, _)) if res[0] > 1 => {
+                wh = Some([res[4], res[6]]);
+            }
+            _ => {}
+        }
+    });
+    wh
 }
 
 /// After a dispatch was recorded in `l` (or left out, [`skip`]): keeps the main pass's root, and
@@ -284,14 +482,16 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return;
     };
-    if asked() == Some(Mode::Taau) {
+    if is_taau() {
         if shader.hash == TAAU {
             let root = l.list.compute_args().to_vec();
+            let _ = taau_jitter(&root); // recording-time readability only; jitter stays zero
             l.list.cmds.push(Cmd::Upscale {
                 constants: Constants {
-                    jitter: taau_jitter(&root),
+                    jitter: [0.0, 0.0],
                     reset: false,
                     left_out,
+                    exposure: 1.0,
                 },
                 inputs: root.clone(),
                 root,
@@ -425,7 +625,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
 ) -> Option<UpscalePass<T>> {
     build_pass(
-        asked() == Some(Mode::Taau),
+        is_taau(),
         replaces(),
         constants,
         inputs,
@@ -442,6 +642,18 @@ fn build_pass<B: GraphicsBackend, T>(
     root: &[Option<Root<B>>],
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
 ) -> Option<UpscalePass<T>> {
+    // `6-mfx-probe`: submission-time CBV log only; do not encode MetalFX.
+    if taau && probe() && asked().is_none() {
+        if let Some(bytes) = read_taau_cbv(root) {
+            let mut words = [0u32; TAAU_CBV_LEN / 4];
+            for (i, w) in words.iter_mut().enumerate() {
+                let at = i * 4;
+                *w = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+            }
+            probe_taau_submission(&words);
+        }
+        return None;
+    }
     let [color, depth, motion] = if taau {
         [TAAU_COLOR, TAAU_DEPTH, TAAU_MOTION]
     } else {
@@ -465,8 +677,23 @@ fn build_pass<B: GraphicsBackend, T>(
         baremetal_metal::gfx::metalfx_upscale::stop();
         return None;
     };
-    if !taau {
+    let constants = if taau {
+        let input = root_texture_wh(inputs, TAAU_COLOR).unwrap_or([0, 0]);
+        let out = root_texture_wh(root, TAAU_OUT1).unwrap_or([0, 0]);
+        let cbv = read_taau_cbv(root);
+        TAAU_PREV_FRAME.with(|prev| {
+            let mut p = prev.get();
+            let resolved =
+                resolve_taau_constants(constants, cbv.as_ref().map(|b| b.as_slice()), input, out, &mut p);
+            prev.set(p);
+            resolved
+        })
+    } else {
         compare_at_submission(constants, self::constants(root));
+        constants
+    };
+    if taau {
+        baremetal_metal::gfx::metalfx_upscale::note_exposure(constants.exposure);
     }
     Some(UpscalePass {
         color,
@@ -484,6 +711,13 @@ fn build_pass<B: GraphicsBackend, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Recording-time root walk stays zero; submission decodes the CBV.
+    #[test]
+    fn recording_time_taau_jitter_is_zero_without_a_bound_cbv() {
+        assert_eq!(taau_jitter::<Metal>(&[]), [0.0, 0.0]);
+        assert_eq!(taau_jitter::<Metal>(&[None, None]), [0.0, 0.0]);
+    }
 
     /// The constants of the first output pass of a run (#745): no jitter (-0.0) and a reset.
     #[test]
@@ -510,6 +744,7 @@ mod tests {
                 jitter: [-0.0, -0.0],
                 reset: true,
                 left_out: false,
+                exposure: 1.0,
             }
         );
         // A later frame: the R2 jitter (0.2451, 0.4302) and no reset.
@@ -522,6 +757,7 @@ mod tests {
                 jitter: [0.2451, 0.4302],
                 reset: false,
                 left_out: false,
+                exposure: 1.0,
             }
         );
     }
@@ -639,9 +875,20 @@ mod tests {
         assert_eq!(mode(" 9 "), Some(Mode::Replace));
         assert_eq!(mode("6-mfx"), Some(Mode::Taau));
         assert_eq!(mode(" 6-mfx "), Some(Mode::Taau));
+        assert_eq!(mode("6-mfx-check"), Some(Mode::TaauCheck));
+        assert_eq!(mode(" 6-mfx-check "), Some(Mode::TaauCheck));
+        // Flag-off `6` (and other kinds) must not select a MetalFX mode.
         for other in ["7", "6", "6-mfx-probe", "8", "9check", "99", ""] {
             assert_eq!(mode(other), None, "{other}");
         }
+    }
+
+    /// `BAREMETAL_UPSCALER=6` is not MetalFX: skip/after stay inert (parity with unset).
+    #[test]
+    fn flag_off_six_is_not_a_metalfx_mode() {
+        assert_eq!(mode("6"), None);
+        assert_eq!(mode(" 6 "), None);
+        assert!(!matches!(mode("6"), Some(Mode::Taau | Mode::TaauCheck | Mode::Replace | Mode::Check)));
     }
 
     #[test]
@@ -688,6 +935,7 @@ mod tests {
             jitter: [0.25, -0.5],
             reset: true,
             left_out: false,
+            exposure: 1.0,
         };
         let none: Vec<Option<Root<Metal>>> = vec![None; 4];
         let named = |root: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
@@ -718,20 +966,228 @@ mod tests {
             jitter: [0.0, 0.0],
             reset: false,
             left_out: true,
+            exposure: 1.0,
         };
         let root: Vec<Option<Root<Metal>>> = vec![None; 4];
         let named = |_: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
             Some(format!("{}.{} {write}", at.0, at.1))
         };
+        TAAU_PREV_FRAME.set(None);
         let pass = build_pass(true, true, constants, &root, &root, named).expect("all bound");
         assert_eq!(pass.color, "1.7 false");
         assert_eq!(pass.depth, "1.4 false");
         assert_eq!(pass.motion, "1.10 false");
         assert_eq!(pass.output, "1.17 true");
         assert_eq!(pass.output2.as_deref(), Some("1.20 true"));
-        assert!(pass.replace && pass.left_out && !pass.reset);
+        // No readable CBV / first submission → reset (history must not start on garbage).
+        assert!(pass.replace && pass.left_out && pass.reset);
         let miss_out2 =
             |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != TAAU_OUT2).then_some(());
         assert!(build_pass(true, true, constants, &root, &root, miss_out2).is_none());
+    }
+
+    fn put_f(bytes: &mut [u8], i: usize, v: f32) {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+
+    fn put_u(bytes: &mut [u8], i: usize, v: u32) {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn pack_taau_cbv(input: [u32; 2], output: [u32; 2], frame: u32) -> [u8; TAAU_CBV_LEN] {
+        pack_taau_cbv_full(input, output, frame, [0.0, 0.0], 1.0, false)
+    }
+
+    fn pack_taau_cbv_full(
+        input: [u32; 2],
+        output: [u32; 2],
+        frame: u32,
+        jitter: [f32; 2],
+        exposure: f32,
+        cut: bool,
+    ) -> [u8; TAAU_CBV_LEN] {
+        let mut bytes = [0u8; TAAU_CBV_LEN];
+        put_f(&mut bytes, 0, input[0] as f32);
+        put_f(&mut bytes, 1, input[1] as f32);
+        put_f(&mut bytes, 2, 1.0 / input[0] as f32);
+        put_f(&mut bytes, 3, 1.0 / input[1] as f32);
+        put_f(&mut bytes, 4, output[0] as f32);
+        put_f(&mut bytes, 5, output[1] as f32);
+        put_f(&mut bytes, 6, 1.0 / output[0] as f32);
+        put_f(&mut bytes, 7, 1.0 / output[1] as f32);
+        put_f(&mut bytes, TAAU_JITTER_WORDS[0], jitter[0]);
+        put_f(&mut bytes, TAAU_JITTER_WORDS[1], jitter[1]);
+        put_f(&mut bytes, TAAU_EXPOSURE_WORD, exposure);
+        put_u(&mut bytes, TAAU_CUT_WORD, u32::from(cut));
+        put_u(&mut bytes, TAAU_FRAME_WORD, frame);
+        bytes
+    }
+
+    /// Submission-time CBV with a matching header supplies real jitter / exposure.
+    #[test]
+    fn submission_cbv_reads_jitter_exposure_and_keeps_history() {
+        let recorded = Constants {
+            jitter: [1.0, 2.0],
+            reset: false,
+            left_out: true,
+            exposure: 0.5,
+        };
+        let input = [1280, 720];
+        let output = [1920, 1080];
+        let cbv = pack_taau_cbv_full(input, output, 10, [-0.017456, -0.005219], 0.9, false);
+        let mut prev = Some(9);
+        let got = resolve_taau_constants(recorded, Some(&cbv), input, output, &mut prev);
+        assert_eq!(got.jitter, [-0.017456, -0.005219]);
+        assert!((got.exposure - 0.9).abs() < 1e-6);
+        assert!(!got.reset, "monotonic frame 9→10 keeps history");
+        assert!(got.left_out);
+        assert_eq!(prev, Some(10));
+    }
+
+    /// Cut flag at word[46] forces reset even when the frame counter is monotonic.
+    #[test]
+    fn submission_cbv_cut_flag_forces_reset() {
+        let recorded = Constants::default();
+        let input = [960, 540];
+        let output = [1920, 1080];
+        let cbv = pack_taau_cbv_full(input, output, 4, [0.1, -0.2], 1.0, true);
+        let mut prev = Some(3);
+        let got = resolve_taau_constants(recorded, Some(&cbv), input, output, &mut prev);
+        assert!(got.reset);
+        assert_eq!(got.jitter, [0.1, -0.2]);
+        assert_eq!(prev, Some(4));
+    }
+
+    /// NaN / out-of-range jitter and non-positive exposure fall back safely.
+    #[test]
+    fn taau_jitter_and_exposure_reject_garbage() {
+        let mut words = [0u32; TAAU_CBV_LEN / 4];
+        words[TAAU_JITTER_WORDS[0]] = f32::NAN.to_bits();
+        words[TAAU_JITTER_WORDS[1]] = 0.25f32.to_bits();
+        assert_eq!(decode_taau_jitter(&words), [0.0, 0.0]);
+        words[TAAU_JITTER_WORDS[0]] = 8.0f32.to_bits(); // > TAAU_JITTER_MAX
+        words[TAAU_JITTER_WORDS[1]] = (-0.1f32).to_bits();
+        assert_eq!(decode_taau_jitter(&words), [0.0, 0.0]);
+        words[TAAU_JITTER_WORDS[0]] = 0.25f32.to_bits();
+        assert_eq!(decode_taau_jitter(&words), [0.25, -0.1]);
+        words[TAAU_EXPOSURE_WORD] = 0.0f32.to_bits();
+        assert_eq!(decode_taau_exposure(&words), 1.0);
+        words[TAAU_EXPOSURE_WORD] = (-1.0f32).to_bits();
+        assert_eq!(decode_taau_exposure(&words), 1.0);
+        words[TAAU_EXPOSURE_WORD] = f32::INFINITY.to_bits();
+        assert_eq!(decode_taau_exposure(&words), 1.0);
+        words[TAAU_EXPOSURE_WORD] = 1.25f32.to_bits();
+        assert_eq!(decode_taau_exposure(&words), 1.25);
+        assert!(!decode_taau_cut(&words));
+        words[TAAU_CUT_WORD] = 1;
+        assert!(decode_taau_cut(&words));
+    }
+
+    /// Uninitialized / mismatched header is rejected: safe default, no NaN/garbage into MetalFX.
+    #[test]
+    fn mismatched_cbv_header_is_rejected_safe_default() {
+        let recorded = Constants {
+            jitter: [f32::NAN, f32::INFINITY],
+            reset: false,
+            left_out: false,
+            exposure: 2.0,
+        };
+        let input = [1280, 720];
+        let output = [1920, 1080];
+        // Wrong sizes in the header (stale recording-time garbage).
+        let bad = pack_taau_cbv([64, 64], [128, 128], 3);
+        let mut prev = Some(2);
+        let got = resolve_taau_constants(recorded, Some(&bad), input, output, &mut prev);
+        assert_eq!(got.jitter, [0.0, 0.0]);
+        assert_eq!(got.exposure, 1.0);
+        assert!(got.reset);
+        assert!(got.jitter.iter().all(|v| v.is_finite()));
+        assert_eq!(prev, Some(2), "rejected header must not advance the frame cursor");
+        // All-zero / uninitialized buffer.
+        let zero = [0u8; TAAU_CBV_LEN];
+        let got = resolve_taau_constants(recorded, Some(&zero), input, output, &mut prev);
+        assert_eq!(got.jitter, [0.0, 0.0]);
+        assert!(got.reset);
+    }
+
+    /// Unreadable CBV falls back to safe zeros / unit exposure without NaNs.
+    #[test]
+    fn unreadable_cbv_falls_back_to_recording_constants() {
+        let recorded = Constants {
+            jitter: [0.0, 0.0],
+            reset: false,
+            left_out: true,
+            exposure: 1.0,
+        };
+        let mut prev = Some(5);
+        let got = resolve_taau_constants(recorded, None, [1280, 720], [1920, 1080], &mut prev);
+        assert_eq!(got, recorded);
+        let mut first = None;
+        let got = resolve_taau_constants(recorded, None, [1280, 720], [1920, 1080], &mut first);
+        assert!(got.reset, "first frame still resets when CBV is unreadable");
+    }
+
+    /// First accepted frame and non-monotonic / jumped counters force reset=true.
+    #[test]
+    fn first_frame_and_frame_counter_jumps_force_reset() {
+        let recorded = Constants::default();
+        let input = [1280, 720];
+        let output = [1920, 1080];
+        let mut prev = None;
+        let c0 = resolve_taau_constants(
+            recorded,
+            Some(&pack_taau_cbv(input, output, 0)),
+            input,
+            output,
+            &mut prev,
+        );
+        assert!(c0.reset);
+        assert_eq!(prev, Some(0));
+        let c1 = resolve_taau_constants(
+            recorded,
+            Some(&pack_taau_cbv(input, output, 1)),
+            input,
+            output,
+            &mut prev,
+        );
+        assert!(!c1.reset);
+        // Jump 1→5.
+        let jump = resolve_taau_constants(
+            recorded,
+            Some(&pack_taau_cbv(input, output, 5)),
+            input,
+            output,
+            &mut prev,
+        );
+        assert!(jump.reset);
+        assert_eq!(prev, Some(5));
+        // Non-monotonic 5→4.
+        let back = resolve_taau_constants(
+            recorded,
+            Some(&pack_taau_cbv(input, output, 4)),
+            input,
+            output,
+            &mut prev,
+        );
+        assert!(back.reset);
+        assert_eq!(prev, Some(4));
+    }
+
+    /// Positive control: matching header accepts; negative: NaN dim word rejects.
+    #[test]
+    fn taau_cbv_header_positive_and_negative_controls() {
+        let input = [1280, 720];
+        let output = [1920, 1080];
+        let good = pack_taau_cbv(input, output, 1);
+        let mut words = [0u32; TAAU_CBV_LEN / 4];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = u32::from_le_bytes(good[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        assert!(taau_cbv_header_ok(&words, input, output));
+        words[0] = f32::NAN.to_bits();
+        assert!(!taau_cbv_header_ok(&words, input, output));
+        words[0] = (input[0] as f32).to_bits();
+        words[4] = f32::INFINITY.to_bits();
+        assert!(!taau_cbv_header_ok(&words, input, output));
     }
 }
