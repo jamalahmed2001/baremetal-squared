@@ -2021,8 +2021,41 @@ mod probe_watch {
             || write_watch::TextureState::wants_cpu_path(t)
     }
 
+    pub(super) struct SnapshotGuard<'a> {
+        guard: Option<std::sync::MutexGuard<'a, State>>,
+    }
+
+    /// Lock `probe_watch` state at most once per snapshot round (zero locks when `Mode != On`).
+    pub(super) fn snapshot_guard() -> SnapshotGuard<'static> {
+        let guard = if write_watch::mode() == write_watch::Mode::On {
+            Some(state().lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
+        SnapshotGuard { guard }
+    }
+
+    impl SnapshotGuard<'_> {
+        #[inline]
+        pub(super) fn can_skip<B: ResourceBackend>(&self, t: &Tracked<B>, key: usize) -> bool {
+            let Some(g) = self.guard.as_ref() else {
+                return false;
+            };
+            if is_exception(t) {
+                return false;
+            }
+            g.baseline.get(&key).copied() == Some(t.serial)
+                && g.clean.get(&key).copied() == Some(t.serial)
+        }
+    }
+
     pub(super) fn can_skip<B: ResourceBackend>(t: &Tracked<B>, key: usize) -> bool {
-        watch_armed(t, key) && !is_exception(t) && is_clean(key, t.serial)
+        if write_watch::mode() != write_watch::Mode::On || is_exception(t) {
+            return false;
+        }
+        let g = state().lock().unwrap_or_else(|e| e.into_inner());
+        g.baseline.get(&key).copied() == Some(t.serial)
+            && g.clean.get(&key).copied() == Some(t.serial)
     }
 
     pub(super) fn note_probe_result<B: ResourceBackend>(
@@ -4673,6 +4706,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
         let mut cool_hot = FastSet::default();
+        let watch_guard = probe_watch::snapshot_guard();
         let mut snapshot = |keys: &[usize], cursor: usize, hot: bool| -> Vec<ProbeJob> {
             if keys.is_empty() {
                 return Vec::new();
@@ -4695,7 +4729,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(t) = self.textures.get(&key) else {
                     continue;
                 };
-                if probe_watch::can_skip(t, key) {
+                if watch_guard.can_skip(t, key) {
                     probe_watch::note_write_watch_skipped();
                     if hot && t.hot_until <= serial {
                         cool_hot.insert(key);

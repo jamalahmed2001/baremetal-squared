@@ -22,6 +22,7 @@ mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 pub(crate) mod compute_hazards;
+pub(crate) mod copy_back;
 pub(crate) mod frame_pace;
 pub(crate) use frame_pace::current_in_flight;
 pub use frame_pace::{
@@ -7287,14 +7288,8 @@ impl Metal {
         ops: &[BlitOp<'_, Metal>],
         order: Ordering<'_>,
     ) -> Result<(), String> {
-        let nonzero = |op: &BlitOp<'_, Metal>| match op {
-            BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
-            BlitOp::CopyTexture { size, .. } => !size.contains(&0),
-            BlitOp::CopyBufferToTexture { len, size, .. }
-            | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
-            BlitOp::CopyDepthPlane { size, row_pitch, .. } => !size.contains(&0) && *row_pitch > 0,
-        };
-        if !ops.iter().any(nonzero) {
+        let work = copy_back::blit_ops_needing_encoder(ops);
+        if work == 0 {
             return Ok(());
         }
         #[cfg(test)]
@@ -7307,8 +7302,7 @@ impl Metal {
             self.test_encode_counts.set((c, b + 1));
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let n = ops.iter().filter(|o| nonzero(o)).count();
-            s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
+            s.blit(crate::pass_timing::key("blit", "ops", work, &[]))
         });
         encode_blit_core(
             &self.dev,
@@ -7357,19 +7351,12 @@ fn encode_blit_core(
     mut on_fill: impl FnMut((&Buffer, *const u8), usize, usize, u8),
     on_label: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
 ) -> Result<(), String> {
-    let nonzero = |op: &BlitOp<'_, Metal>| match op {
-        BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
-        BlitOp::CopyTexture { size, .. } => !size.contains(&0),
-        BlitOp::CopyBufferToTexture { len, size, .. }
-        | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
-        BlitOp::CopyDepthPlane { size, row_pitch, .. } => !size.contains(&0) && *row_pitch > 0,
-    };
-    if !ops.iter().any(nonzero) {
+    if copy_back::blit_ops_needing_encoder(ops) == 0 {
         return Ok(());
     }
     let depth_scratch = ops
         .iter()
-        .filter(|op| nonzero(op))
+        .filter(|op| copy_back::blit_op_encodes_work(op))
         .filter_map(|op| match op {
             BlitOp::CopyDepthPlane { size, row_pitch, .. } => {
                 Some(row_pitch.saturating_mul(size[1]))
@@ -7463,7 +7450,7 @@ fn encode_blit_core(
         };
         (slice_bytes % align == 0).then_some((buf_off, row_bytes, slice_bytes))
     };
-    for op in ops.iter().filter(|op| nonzero(op)) {
+    for op in ops.iter().filter(|op| copy_back::blit_op_encodes_work(op)) {
         match op {
             BlitOp::Copy { src, dst, len } => {
                 // SAFETY: both ranges lie inside live buffers (the caller resolved them).
