@@ -1273,6 +1273,10 @@ pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     scratch: Vec<u8>,
     readable_heaps: HashMap<u64, bool>,
     reval_tlb: MapCache,
+    /// Per-submit `changed_since` memo reused across held segments (avoids `HashMap::default`).
+    pool_since: HashMap<u64, Option<Vec<(usize, usize)>>>,
+    /// Same-frame warm-key list reused across submits.
+    warm_keys: Vec<usize>,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
@@ -1284,6 +1288,8 @@ impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
             scratch: Vec::with_capacity(CBV_BYTES),
             readable_heaps: HashMap::default(),
             reval_tlb: MapCache::default(),
+            pool_since: HashMap::default(),
+            warm_keys: Vec::with_capacity(8),
         }
     }
 }
@@ -4759,11 +4765,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let skip_same_frame = held_reval_once_a_frame() && !verify && !probe && cur_frame != 0;
         let mut cache = std::mem::take(&mut self.held_scanned);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
-        let mut pool_since = HashMap::default();
+        rs.pool_since.clear();
         // Same-frame absorb after first validation — borrow segments, no Rc clone.
         if skip_same_frame {
             let mut all_warm = true;
-            let mut warm_keys = Vec::with_capacity(8);
+            rs.warm_keys.clear();
             for list in self.held.segments() {
                 if !list.has_heap_work() {
                     continue;
@@ -4773,17 +4779,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     e.6.hash_mode == hash_mode
                         && serial.saturating_sub(e.1) <= age
                         && e.6.validated_frame.get() == cur_frame
-                        && held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since)
+                        && held_pool_gen_ok(
+                            &self.host.memory(),
+                            &e.4,
+                            &e.6,
+                            pool_gen,
+                            &mut rs.pool_since,
+                        )
                 });
                 if !warm {
                     all_warm = false;
                     break;
                 }
-                warm_keys.push(key);
+                rs.warm_keys.push(key);
             }
             if all_warm {
                 let mut skipped = 0u64;
-                for key in warm_keys {
+                for &key in &rs.warm_keys {
                     if let Some(e) = cache.get(&key) {
                         e.6.pool_gen.set(pool_gen);
                         skipped += 1;
@@ -4792,6 +4804,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 self.held_scanned = cache;
                 rs.held.clear();
+                rs.warm_keys.clear();
                 self.held_reval_scratch = rs;
                 #[cfg(target_os = "macos")]
                 {
@@ -4807,7 +4820,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         rs.held.extend(self.held.segments().cloned());
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
-        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb } = &mut rs;
+        let HeldRevalScratch {
+            held,
+            hashed,
+            records_hashed,
+            scratch,
+            readable_heaps,
+            reval_tlb,
+            pool_since,
+            ..
+        } = &mut rs;
         hashed.clear();
         records_hashed.clear();
         readable_heaps.clear();
@@ -4837,7 +4859,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 records_hashed,
                 reval_tlb,
                 readable_heaps,
-                &mut pool_since,
+                pool_since,
             );
         }
         for (n, list) in held.iter().enumerate() {
@@ -4863,7 +4885,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 e.6.hash_mode == hash_mode && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if !held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, &mut pool_since) {
+                    if !held_pool_gen_ok(&self.host.memory(), &e.4, &e.6, pool_gen, pool_since) {
                         changed += 1;
                         None
                     } else if skip_same_frame && e.6.validated_frame.get() == cur_frame {
