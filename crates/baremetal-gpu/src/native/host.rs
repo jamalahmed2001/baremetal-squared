@@ -4946,7 +4946,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 false,
             )
         });
-        if super::offlock_prep::checking() {
+        if super::offlock_prep::unlock_checking() {
             let serial = self.select_changed_indices_serial(heap, indices, records, dependencies);
             if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
                 tracing::warn!(
@@ -7028,7 +7028,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None
                 };
                 #[cfg(target_os = "macos")]
-                let offlock_prep = super::offlock_prep::enabled();
+                let offlock_prep = super::offlock_prep::unlock_enabled();
                 #[cfg(not(target_os = "macos"))]
                 let offlock_prep = false;
                 if offlock_prep {
