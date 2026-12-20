@@ -4990,9 +4990,11 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     let left = frame_left();
     // The first lookup already admitted this pipeline's preparation under the frame's budget.
     if !is_bake && !resuming_mesh && left.is_zero()
-        && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
+        && let Some((stages, graphics)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
+        // Capture first-demand before deferral so transition misses still land in the manifest.
+        note_pso_manifest_demand(key, targets, rect, one, &stages, graphics.as_ref());
         defer_translations(stages.iter().map(|(_, shader)| shader));
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
@@ -5025,7 +5027,9 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         t.pipelines.insert(key, made.clone());
     }
     if matches!(made, Pipe::Compute(_) | Pipe::Render(..)) {
-        note_pso_manifest_pipeline(key, targets);
+        if let Some((stages, graphics)) = crate::pipeline::native_stages(key as This) {
+            note_pso_manifest_demand(key, targets, rect, one, &stages, graphics.as_ref());
+        }
     }
     made
 }
@@ -5926,6 +5930,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
     {
+        note_pso_manifest_compute(key);
         put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
@@ -6857,6 +6862,7 @@ fn with_compute_dispatch(
             // Opt-in cold defer, or the usual past-budget put-off: never block the render thread
             // on a large office/cutscene compute translation while WASAPI keeps playing.
             if should_defer_cold_compute(false, shader.size, presents()) || frame_left().is_zero() {
+                note_pso_manifest_compute(l.pipeline);
                 put_off_cold_compute(kind, &shader);
                 Pipe::Refused(why::PUT_OFF_TRANSLATION)
             } else {
@@ -6902,76 +6908,120 @@ enum ComputeCold {
     Wait(baremetal_metal::metal::RenderCompileWait),
 }
 
-/// `BAREMETAL_PSO_MANIFEST=<path>`: append runtime-made pipeline shader hashes for the next warm.
-fn pso_manifest_path() -> Option<std::path::PathBuf> {
-    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let v = std::env::var("BAREMETAL_PSO_MANIFEST").ok()?;
-        let v = v.trim();
-        if v.is_empty() || v == "0" {
-            return None;
-        }
-        Some(std::path::PathBuf::from(v))
-    })
-    .clone()
-}
-
-fn note_pso_manifest_line(line: String) {
-    let Some(path) = pso_manifest_path() else {
-        return;
-    };
-    static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let set = seen.get_or_insert_with(Default::default);
-    if !set.insert(line.clone()) {
-        return;
-    }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
+/// `BAREMETAL_PSO_MANIFEST=<path>`: append first-demand / successful pipeline keys for the next warm.
 fn note_pso_manifest_compute(key: usize) {
-    if pso_manifest_path().is_none() {
-        return;
-    }
     let Some(shader) = crate::pipeline::compute_shader(key as This) else {
         return;
     };
-    note_pso_manifest_line(format!("compute {}", shader.hash));
+    super::pipeline_manifest::note_compute_demand(shader.hash.clone());
 }
 
-fn note_pso_manifest_pipeline(key: usize, targets: &TargetFormats) {
-    if pso_manifest_path().is_none() {
-        return;
-    }
-    let Some((stages, _)) = crate::pipeline::native_stages(key as This) else {
-        return;
-    };
-    if stages.is_empty() {
+fn note_pso_manifest_demand(
+    _key: usize,
+    targets: &TargetFormats,
+    rect: bool,
+    one: bool,
+    stages: &[(&'static str, Arc<crate::pipeline::Shader>)],
+    graphics: Option<&super::state::Graphics>,
+) {
+    if !super::pipeline_manifest::manifest_enabled() || stages.is_empty() {
         return;
     }
     let kind = if stages.iter().any(|(s, _)| *s == "mesh") {
-        "mesh"
+        super::pipeline_manifest::ManifestKind::Mesh
     } else if stages.iter().any(|(s, _)| *s == "compute") {
-        "compute"
+        super::pipeline_manifest::ManifestKind::Compute
     } else {
-        "render"
+        super::pipeline_manifest::ManifestKind::Render
     };
-    let hashes = stages
-        .iter()
-        .map(|(_, s)| s.hash.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut line = format!("{kind} {hashes}");
-    if !targets.color.is_empty() || targets.depth.is_some() {
-        line.push_str(&format!(" color={:?} depth={:?}", targets.color, targets.depth));
+    if kind == super::pipeline_manifest::ManifestKind::Compute {
+        if let Some((_, s)) = stages.iter().find(|(r, _)| *r == "compute") {
+            super::pipeline_manifest::note_compute_demand(s.hash.clone());
+        }
+        return;
     }
-    note_pso_manifest_line(line);
+    let Some(graphics) = graphics else {
+        // No graphics state: still record stage roles + targets as an exact-enough demand line.
+        let stage_refs: Vec<_> = stages
+            .iter()
+            .map(|(role, s)| super::pipeline_manifest::StageRef {
+                role: (*role).into(),
+                hash: s.hash.clone(),
+            })
+            .collect();
+        let key = super::pipeline_manifest::PipelineManifestKey {
+            exactness: super::pipeline_manifest::ManifestExactness::ExactV2,
+            kind,
+            stages: stage_refs,
+            color: Some(targets.color.clone()),
+            depth: Some(targets.depth),
+            rect,
+            one_rect: rect && one,
+            graphics: None,
+        };
+        super::pipeline_manifest::note_manifest_line(key.to_line());
+        return;
+    };
+    let stage_refs: Vec<_> = stages
+        .iter()
+        .map(|(role, s)| super::pipeline_manifest::StageRef {
+            role: (*role).into(),
+            hash: s.hash.clone(),
+        })
+        .collect();
+    super::pipeline_manifest::note_graphics_demand(kind, stage_refs, graphics, targets, rect, one);
+}
+
+/// Pure helper for tests: a deferred graphics lookup must emit a first-demand manifest line.
+#[cfg(test)]
+fn first_demand_line_before_deferral(
+    stages: &[(&str, &str)],
+    graphics: &super::state::Graphics,
+    targets: &TargetFormats,
+    rect: bool,
+    one: bool,
+) -> String {
+    let kind = if stages.iter().any(|(s, _)| *s == "mesh") {
+        super::pipeline_manifest::ManifestKind::Mesh
+    } else {
+        super::pipeline_manifest::ManifestKind::Render
+    };
+    let stage_refs: Vec<_> = stages
+        .iter()
+        .map(|(role, hash)| super::pipeline_manifest::StageRef {
+            role: (*role).into(),
+            hash: (*hash).into(),
+        })
+        .collect();
+    super::pipeline_manifest::PipelineManifestKey::from_live(
+        kind, stage_refs, graphics, targets, rect, one,
+    )
+    .to_line()
+}
+
+#[test]
+fn deferred_graphics_request_captures_first_demand_manifest_before_return() {
+    let g = super::state::Graphics::default().with_targets(
+        vec![baremetal_backend::resources::Format::Rgba8Unorm],
+        Some(baremetal_backend::resources::Format::D32Float),
+    );
+    let targets = TargetFormats {
+        color: vec![baremetal_backend::resources::Format::Rgba8Unorm],
+        depth: Some(baremetal_backend::resources::Format::D32Float),
+    };
+    let line = first_demand_line_before_deferral(
+        &[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", "bbbbbbbbbbbbbbbb")],
+        &g,
+        &targets,
+        false,
+        false,
+    );
+    assert!(line.starts_with("v2 render"), "{line}");
+    assert!(line.contains("stages=vertex:aaaaaaaaaaaaaaaa,pixel:bbbbbbbbbbbbbbbb"), "{line}");
+    assert!(line.contains("exact=1"), "{line}");
+    let parsed = super::pipeline_manifest::parse_manifest_line(&line).expect("v2 line");
+    assert_eq!(parsed.exactness, super::pipeline_manifest::ManifestExactness::ExactV2);
+    assert!(parsed.requires_pixel());
 }
 
 #[test]
