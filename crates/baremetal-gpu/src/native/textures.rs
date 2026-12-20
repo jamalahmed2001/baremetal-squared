@@ -4248,7 +4248,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// must still probe per submission so planes rewritten in place between submissions are not read
     /// mid-decode or a frame late (which tears a frame into horizontal bands from different frames).
     #[cfg(target_os = "macos")]
-    fn has_active_movie_plane(&self) -> bool {
+    pub(crate) fn has_active_movie_plane(&self) -> bool {
         const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
         self.hot_keys.iter().any(|k| {
             self.textures.get(k).is_some_and(|t| {

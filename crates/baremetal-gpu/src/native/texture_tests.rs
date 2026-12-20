@@ -6566,3 +6566,36 @@ fn make_for_heap_read_reregisters_placed_texture_dropped_from_host() {
     assert!(now, "mirror_index must recover placed slot instead of staying shown_now=false");
     assert_eq!(t.host.entry_mirror_status(&heap, 12, Some(key)).1, "mir=ok");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn make_for_heap_read_realizes_placed_texture_with_unmapped_leading_mips() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    // Place a 512x512 multi-mip BC7 texture at a VA whose mip 0 at `base` is NOT mapped yet,
+    // while its coarse mip tail near the end IS mapped in `pool` (streamed shoreline/terrain).
+    let base = pool.va(0).wrapping_sub(64 * 1024);
+    let res = crate::resource::test_texture_at(base, (512, 512), 10, 98, Swizzle::SW_64KB_D.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    let info = crate::resource::placed_info(base, &words).expect("valid BC7 placed info");
+    assert!(info.size > 64 * 1024, "texture must extend into mapped pool tail");
+    assert!(t.host.memory().resolve(base, 1).is_none(), "leading mip 0 at base is unmapped");
+    assert!(
+        t.host.memory().first_pool_in(base, info.size as u64).is_some(),
+        "coarse mip tail overlaps mapped pool"
+    );
+
+    let key = placed_srv(base, &words, at + 14 * 32);
+    assert!(t.host.texture_at(key).is_none());
+    t.make_for_heap_read(key, Some((base, words)));
+    assert!(
+        t.host.texture_at(key).is_some(),
+        "make_for_heap_read must realize sparse placed texture via first_pool_in"
+    );
+    let now = t.host.mirror_index(&heap, 14) && heap.shows_at(14) == Some(key);
+    assert!(now, "sparse placed texture must mirror to mir=ok instead of staying shown_now=false");
+    assert_eq!(t.host.entry_mirror_status(&heap, 14, Some(key)).1, "mir=ok");
+}

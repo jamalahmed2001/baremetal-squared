@@ -11,7 +11,7 @@ use crate::frame_time::{Metric, Timer};
 use crate::gfx::{Encoding, Texture};
 use crate::resources::{PresentBackend};
 use crate::present_defer::{Deferred, Delivery, Inbox, Request, Spares};
-pub use crate::present_interp::{dump_next_generated, generated_shown};
+pub use crate::present_interp::{dump_next_generated, generated_shown, set_movie_plane_active};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::msg_send;

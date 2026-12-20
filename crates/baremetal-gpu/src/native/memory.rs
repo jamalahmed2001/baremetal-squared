@@ -552,29 +552,30 @@ impl PoolTable {
 
     /// Whether any byte in `[addr, addr + len)` is currently mapped in a pool.
     pub fn any_mapped(&self, addr: u64, len: u64) -> bool {
-        let Ok(addr) = usize::try_from(addr) else {
-            return false;
-        };
-        let Ok(len) = usize::try_from(len) else {
-            return false;
-        };
-        let Some(end) = addr.checked_add(len) else {
-            return false;
-        };
+        self.first_pool_in(addr, len).is_some()
+    }
+
+    /// Pool id of the first mapped page overlapping `[addr, addr + len)`, if any.
+    /// Used for sparse/streamed placed textures whose leading mips at `addr` are unmapped
+    /// while their coarse mip tail is already mapped in a pool.
+    pub fn first_pool_in(&self, addr: u64, len: u64) -> Option<usize> {
+        let addr = usize::try_from(addr).ok()?;
+        let len = usize::try_from(len).ok()?;
+        let end = addr.checked_add(len)?;
         if len == 0 {
-            return false;
+            return None;
         }
         let g = self.read();
-        if g.maps
-            .range(..addr)
-            .next_back()
-            .is_some_and(|(&a, m)| a + m.len > addr && g.pools.contains_key(&m.pool))
+        if let Some((&a, m)) = g.maps.range(..addr).next_back()
+            && a + m.len > addr
+            && g.pools.contains_key(&m.pool)
         {
-            return true;
+            return Some(m.pool);
         }
         g.maps
             .range(addr..end)
-            .any(|(_, m)| g.pools.contains_key(&m.pool))
+            .find(|(_, m)| g.pools.contains_key(&m.pool))
+            .map(|(_, m)| m.pool)
     }
 
     /// Resolves the contiguous mapped prefix of `[addr, addr + len)`: returns
@@ -2136,8 +2137,13 @@ mod signature_timing {
 
         assert_eq!(t.pool_ranges(0x10_0000, 0), vec![]);
         assert!(!t.any_mapped(0x10_0000, 0));
+        assert_eq!(t.first_pool_in(0x10_0000, 0), None);
         assert!(!t.any_mapped((0x10_0000 + 2 * PAGE) as u64, PAGE as u64));
+        assert_eq!(t.first_pool_in((0x10_0000 + 2 * PAGE) as u64, PAGE as u64), None);
         assert!(t.any_mapped((0x10_0000 + 2 * PAGE) as u64, (PAGE + 1) as u64));
+        // Unmapped leading page followed by mapped tail in pool 2 resolves pool 2.
+        assert_eq!(t.first_pool_in((0x10_0000 + 2 * PAGE) as u64, (PAGE + 1) as u64), Some(2));
+        assert_eq!(t.first_pool_in(0x10_0000, PAGE as u64), Some(1));
 
         assert_eq!(
             t.pool_ranges((0x10_0000 + 0x1000) as u64, (4 * PAGE - 0x1000) as u64),

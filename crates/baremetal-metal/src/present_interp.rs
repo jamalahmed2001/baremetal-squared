@@ -47,6 +47,19 @@ const FORMATS: [MTLPixelFormat; 7] = [
 /// surface took `on` from the switch ([`generated_shown`]).
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOVIE_PLANE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Automatically bypass frame interpolation while a movie/video plane is decoding on the CPU
+/// (prevents intro splash stuttering and optical-flow warping on video frames).
+pub fn set_movie_plane_active(active: bool) {
+    MOVIE_PLANE_ACTIVE.store(active, Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn movie_plane_active() -> bool {
+    MOVIE_PLANE_ACTIVE.load(Relaxed)
+}
 
 /// Generated pictures put on screen so far, or `None` when no surface is in `on` (the title
 /// then says real frames only, as before). Lock-free: the window's main thread reads it.
@@ -132,6 +145,10 @@ impl FrameInterp {
         src: &ProtocolObject<dyn MTLTexture>,
         now: Instant,
     ) -> Option<Duration> {
+        if MOVIE_PLANE_ACTIVE.load(Relaxed) {
+            self.pair.reset();
+            return None;
+        }
         let picture = Picture {
             size: [src.width(), src.height()],
             format: src.pixelFormat().0,
@@ -536,6 +553,21 @@ fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: 
         c.deferred,
         c.failed,
     )
+}
+
+#[cfg(test)]
+mod movie_bypass_tests {
+    use super::{movie_plane_active, set_movie_plane_active};
+
+    #[test]
+    fn movie_plane_active_flag_toggles_cleanly() {
+        set_movie_plane_active(false);
+        assert!(!movie_plane_active());
+        set_movie_plane_active(true);
+        assert!(movie_plane_active());
+        set_movie_plane_active(false);
+        assert!(!movie_plane_active());
+    }
 }
 
 #[cfg(test)]

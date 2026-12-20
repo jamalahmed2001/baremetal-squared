@@ -6228,7 +6228,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     return;
                 };
-                let Some((pool, _)) = self.host.memory().resolve(address, 1) else {
+                let pools = self.host.memory();
+                let Some(pool_id) = pools
+                    .resolve(address, 1)
+                    .map(|(p, _)| p.id)
+                    .or_else(|| pools.first_pool_in(address, info.size as u64))
+                else {
                     if self.pending.contains_key(&key) {
                         self.realize(key);
                     }
@@ -6236,7 +6241,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 };
                 // Released with its pool like any placement, unless another owns the address now
                 // (then it goes as a covered copy once no heap-indexed draw names it).
-                let owner = *self.placed.entry(address).or_insert((key, pool.id));
+                let owner = *self.placed.entry(address).or_insert((key, pool_id));
                 self.placed_reach = self.placed_reach.max(info.size as u64);
                 if owner.0 != key {
                     self.covered.insert(key, owner.0);

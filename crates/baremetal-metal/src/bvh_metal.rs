@@ -792,6 +792,9 @@ pub struct BvhMetalCache {
     bottom_generation: HashMap<u64, u64>,
     /// Guest VA → last TLAS-reference generation (LRU; higher = more recent).
     bottom_lru: HashMap<u64, u64>,
+    /// Live TLAS guest VA → BLAS VAs (and alias roots) referenced by its current instances;
+    /// protected from BLAS eviction so active scene geometry is never dropped.
+    tlas_blas_refs: HashMap<u64, Vec<u64>>,
     /// Monotonic tick bumped on every TLAS reference / ensure touch.
     blas_touch_gen: u64,
     /// Compact/copy/rehydrate aliases: `dst → root` (chains resolve to the root VA).
@@ -1274,9 +1277,11 @@ impl BvhMetalCache {
             self.tlas_pool.remove(&va);
             self.tlas_slots.remove(&va);
             self.tlas_input_fp.remove(&va);
+            self.tlas_blas_refs.remove(&va);
         }
         self.tlas_pool.retain(|va, _| keep.contains_key(va));
         self.top.retain(|(va, _), _| keep.contains_key(va));
+        self.tlas_blas_refs.retain(|va, _| keep.contains_key(va));
         self.tlas_input_fp.retain(|va, _| keep.contains_key(va));
     }
 
@@ -2416,7 +2421,7 @@ impl BvhMetalCache {
             };
             let _ = self.assign_tlas_slot(guest_va, rid);
             self.consider_latest_tlas(key, n);
-            self.touch_tlas_blas_refs(instances);
+            self.touch_tlas_blas_refs(guest_va, instances);
             return Ok(self.top.get(&key).expect("contains"));
         }
 
@@ -2471,7 +2476,7 @@ impl BvhMetalCache {
                     self.tlas_resolve_scratch = resolved;
                     self.tlas_deduped = self.tlas_deduped.wrapping_add(1);
                     self.cached = self.cached.wrapping_add(1);
-                    self.touch_tlas_blas_refs(instances);
+                    self.touch_tlas_blas_refs(guest_va, instances);
                     self.set_latest_tlas(guest_va, content_hash, clone);
                     return Ok(self.top.get(&key).expect("just remapped"));
                 }
@@ -2506,15 +2511,24 @@ impl BvhMetalCache {
         } else {
             self.refitted += 1;
         }
-        self.touch_tlas_blas_refs(instances);
+        self.touch_tlas_blas_refs(guest_va, instances);
         self.set_latest_tlas(guest_va, content_hash, tlas);
         Ok(self.top.get(&key).expect("just inserted"))
     }
 
-    fn touch_tlas_blas_refs(&mut self, instances: &[LiveInstance]) {
+    fn touch_tlas_blas_refs(&mut self, tlas_va: u64, instances: &[LiveInstance]) {
+        let mut refs = self.tlas_blas_refs.remove(&tlas_va).unwrap_or_default();
+        refs.clear();
+        refs.reserve(instances.len());
         for inst in instances {
             self.touch_blas(inst.blas_va);
+            refs.push(inst.blas_va);
+            let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
+            if root != inst.blas_va {
+                refs.push(root);
+            }
         }
+        self.tlas_blas_refs.insert(tlas_va, refs);
     }
 
     fn touch_blas(&mut self, guest_va: u64) {
@@ -2527,7 +2541,8 @@ impl BvhMetalCache {
         }
     }
 
-    /// Evict least-recently-referenced-by-TLAS BLASes in batches (avoiding O(N) per-build scans).
+    /// Evict least-recently-referenced-by-TLAS BLASes in batches (avoiding O(N) per-build scans),
+    /// never dropping BLASes currently referenced by any live TLAS.
     fn evict_blas_if_needed(&mut self) {
         let cap = max_live_blas();
         if self.bottom.len() < cap {
@@ -2540,26 +2555,18 @@ impl BvhMetalCache {
         if self.bottom.len() < cap {
             return;
         }
-        // Batch-evict the oldest ~6.25% in one linear pass so subsequent builds stay O(1).
-        let target = cap.saturating_sub((cap / 16).max(64));
-        let drop_count = self.bottom.len().saturating_sub(target);
-        if drop_count == 0 {
-            return;
+        let mut protected: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for refs in self.tlas_blas_refs.values() {
+            protected.extend(refs.iter().copied());
         }
-        let mut candidates: Vec<(u64, u64)> = self
-            .bottom_generation
-            .keys()
-            .copied()
-            .map(|va| (self.bottom_lru.get(&va).copied().unwrap_or(0), va))
-            .collect();
-        let k = drop_count.min(candidates.len());
-        if k == 0 {
-            return;
-        }
-        if k < candidates.len() {
-            candidates.select_nth_unstable_by_key(k, |&(tick, _)| tick);
-        }
-        for &(_, old_va) in &candidates[..k] {
+        let victims = select_blas_eviction_victims(
+            &self.bottom_generation,
+            &self.bottom_lru,
+            &protected,
+            self.bottom.len(),
+            cap,
+        );
+        for old_va in victims {
             if let Some(hash) = self.bottom_generation.remove(&old_va) {
                 self.bottom.remove(&(old_va, hash));
             }
@@ -4742,13 +4749,85 @@ mod a_rt_scratch_per_job {
     }
 }
 
+/// Select the oldest ~6.25% LRU BLAS VAs to evict in one O(N) pass, strictly excluding any VA
+/// currently referenced by a live TLAS (`protected`).
+fn select_blas_eviction_victims(
+    bottom_generation: &HashMap<u64, u64>,
+    bottom_lru: &HashMap<u64, u64>,
+    protected: &std::collections::HashSet<u64>,
+    live_count: usize,
+    cap: usize,
+) -> Vec<u64> {
+    if live_count < cap {
+        return Vec::new();
+    }
+    let target = cap.saturating_sub((cap / 16).max(64));
+    let drop_count = live_count.saturating_sub(target);
+    if drop_count == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(u64, u64)> = bottom_generation
+        .keys()
+        .copied()
+        .filter(|va| !protected.contains(va))
+        .map(|va| (bottom_lru.get(&va).copied().unwrap_or(0), va))
+        .collect();
+    let k = drop_count.min(candidates.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    if k < candidates.len() {
+        candidates.select_nth_unstable_by_key(k, |&(tick, _)| tick);
+    }
+    candidates[..k].iter().map(|&(_, va)| va).collect()
+}
+
 #[cfg(test)]
 mod blas_alias_tests {
     use super::{
         MAX_LIVE_BLAS_DEFAULT, MAX_LIVE_BLAS_MAX, MAX_LIVE_BLAS_MIN, clear_stale_blas_alias,
         parse_max_live_blas, record_blas_alias, resolve_blas_alias_root,
+        select_blas_eviction_victims,
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn evict_blas_25k_never_drops_active_tlas_refs_and_bounds_pool() {
+        let cap = 16_384usize;
+        let mut gens: HashMap<u64, u64> = HashMap::with_capacity(cap);
+        let mut lru: HashMap<u64, u64> = HashMap::with_capacity(cap);
+        // 2,500 active scene BLASes (e.g. shoreline/boat geometry) registered early with low ticks.
+        let mut protected: HashSet<u64> = HashSet::with_capacity(2_500);
+        for i in 0..2_500u64 {
+            let va = 0x1000_0000 + i * 0x1000;
+            gens.insert(va, i + 1);
+            lru.insert(va, i + 1);
+            protected.insert(va);
+        }
+        // Stream 26,000 total BLAS registrations past the 16,384 cap.
+        for i in 2_500..26_000u64 {
+            let va = 0x1000_0000 + i * 0x1000;
+            if gens.len() >= cap {
+                let victims = select_blas_eviction_victims(&gens, &lru, &protected, gens.len(), cap);
+                assert!(!victims.is_empty(), "batch eviction must free headroom at cap");
+                for old_va in victims {
+                    assert!(
+                        !protected.contains(&old_va),
+                        "active TLAS BLAS {old_va:#x} must never be evicted"
+                    );
+                    gens.remove(&old_va);
+                    lru.remove(&old_va);
+                }
+                assert!(gens.len() < cap, "pool must remain bounded below cap");
+            }
+            gens.insert(va, i + 1);
+            lru.insert(va, i + 1);
+        }
+        for &va in &protected {
+            assert!(gens.contains_key(&va), "active TLAS BLAS {va:#x} survived 26k stream");
+        }
+        assert!(gens.len() <= cap);
+    }
 
     #[test]
     fn max_live_blas_defaults_to_32768_and_clamps_override() {
