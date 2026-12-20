@@ -724,8 +724,7 @@ pub(crate) fn plan_scratch_offset(cursor: usize, needed: usize, cap: usize) -> (
     }
 }
 
-/// `BAREMETAL_HW_RT_FORCE_OPAQUE=1`: mark TLAS instances Opaque when the guest left both
-/// Opaque and NonOpaque unset, so Apple9 HW RT skips non-opaque triangle callbacks (default OFF).
+/// `BAREMETAL_HW_RT_FORCE_OPAQUE=1`: sets Opaque only when guest left both flags unset (default OFF); does not clear NonOpaque — use `FAR_OPAQUE_RADIUS`/`STATIC_OPAQUE` for that.
 fn hw_rt_force_opaque() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_FORCE_OPAQUE").as_deref() == Ok("1"))
@@ -4226,6 +4225,15 @@ mod hw_rt_force_opaque {
         let opaque_bits = MTLAccelerationStructureInstanceOptions::Opaque.bits() as u8;
         let already = map_live_instance_options(opaque_bits, true);
         assert!(already.contains(MTLAccelerationStructureInstanceOptions::Opaque));
+
+        // Feed-side FAR/STATIC opacity clears NonOpaque then sets Opaque (0x4); Metal must honour it.
+        assert_eq!(opaque_bits, 0x4);
+        assert_eq!(non_opaque_bits, 0x8);
+        let feed_forced = map_live_instance_options(0x4, false);
+        assert!(feed_forced.contains(MTLAccelerationStructureInstanceOptions::Opaque));
+        assert!(!feed_forced.contains(MTLAccelerationStructureInstanceOptions::NonOpaque));
+        let both_cleared_to_opaque = map_live_instance_options(0x4, false); // after (flags & !0x8) | 0x4
+        assert!(both_cleared_to_opaque.contains(MTLAccelerationStructureInstanceOptions::Opaque));
     }
 
     /// Prove Apple9 accepts `Refit | PreferFastIntersection` on a live BLAS build.

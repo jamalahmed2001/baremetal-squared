@@ -78,6 +78,29 @@ pub(crate) fn parse_hw_rt_near_radius(value: Option<&str>) -> f32 {
     }
 }
 
+/// `BAREMETAL_HW_RT_FAR_OPAQUE_RADIUS`: 0/unset = off; R>0 ForceOpaque beyond R m of a known anchor.
+#[inline]
+pub(crate) fn parse_hw_rt_far_opaque_radius(value: Option<&str>) -> f32 {
+    parse_hw_rt_near_radius(value)
+}
+
+/// `BAREMETAL_HW_RT_STATIC_OPAQUE=1`: ForceOpaque on static TLAS only (default off).
+#[inline]
+pub(crate) fn parse_hw_rt_static_opaque(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE (Metal low-nibble 1:1).
+pub(crate) const INSTANCE_FLAG_FORCE_OPAQUE: u8 = 0x4;
+/// D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE.
+pub(crate) const INSTANCE_FLAG_FORCE_NON_OPAQUE: u8 = 0x8;
+
+/// Set ForceOpaque and clear ForceNonOpaque (Apple9 skips any-hit).
+#[inline]
+pub(crate) fn mark_instance_force_opaque(flags: u8) -> u8 {
+    (flags & !INSTANCE_FLAG_FORCE_NON_OPAQUE) | INSTANCE_FLAG_FORCE_OPAQUE
+}
+
 /// `BAREMETAL_HW_RT_CULL_FAR_REFITS`: 0/unset = off; `1` skips far dynamic BLAS refits.
 #[inline]
 pub(crate) fn parse_hw_rt_cull_far_refits(value: Option<&str>) -> bool {
@@ -184,6 +207,24 @@ fn hw_rt_near_radius() -> f32 {
     static R: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *R.get_or_init(|| {
         parse_hw_rt_near_radius(std::env::var("BAREMETAL_HW_RT_NEAR_RADIUS").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_far_opaque_radius() -> f32 {
+    static R: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        parse_hw_rt_far_opaque_radius(
+            std::env::var("BAREMETAL_HW_RT_FAR_OPAQUE_RADIUS").ok().as_deref(),
+        )
+    })
+}
+
+#[inline]
+fn hw_rt_static_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hw_rt_static_opaque(std::env::var("BAREMETAL_HW_RT_STATIC_OPAQUE").ok().as_deref())
     })
 }
 
@@ -437,6 +478,68 @@ fn buffer_affine_3x4(
         }
     }
     m.iter().flatten().all(|v| v.is_finite()).then_some(m)
+}
+
+#[inline]
+fn dist_sq_to(t: [f32; 3], center: [f32; 3]) -> f32 {
+    let dx = t[0] - center[0];
+    let dy = t[1] - center[1];
+    let dz = t[2] - center[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Opt-in opacity tiers: R=0/static off = no-op; far needs a known anchor; near flags untouched.
+pub(crate) fn apply_opacity_tiers(
+    instances: &mut [LiveInstance],
+    is_dynamic: &[bool],
+    far_opaque_radius: f32,
+    static_opaque: bool,
+    anchor: Option<[f32; 3]>,
+) {
+    let far_on = far_opaque_radius > 0.0 && far_opaque_radius.is_finite();
+    if !far_on && !static_opaque {
+        return;
+    }
+    let n = instances.len();
+    let radius_sq = if far_on {
+        far_opaque_radius * far_opaque_radius
+    } else {
+        0.0
+    };
+    for i in 0..n {
+        let mut mark = false;
+        if static_opaque && is_dynamic.get(i).is_some_and(|d| !*d) {
+            mark = true;
+        }
+        if far_on {
+            if let Some(center) = anchor {
+                if let Some(t) = instance_translation(&instances[i].transform) {
+                    if dist_sq_to(t, center) > radius_sq {
+                        mark = true;
+                    }
+                }
+            }
+        }
+        if mark {
+            instances[i].flags = mark_instance_force_opaque(instances[i].flags);
+        }
+    }
+}
+
+/// [`apply_opacity_tiers`] plus sync guest/VRT1 flags on `resolved`.
+pub(crate) fn apply_opacity_tiers_paired(
+    live: &mut [LiveInstance],
+    resolved: &mut [hw_rt::HwRtInstance],
+    is_dynamic: &[bool],
+    far_opaque_radius: f32,
+    static_opaque: bool,
+    anchor: Option<[f32; 3]>,
+) {
+    apply_opacity_tiers(live, is_dynamic, far_opaque_radius, static_opaque, anchor);
+    let n = live.len().min(resolved.len());
+    for i in 0..n {
+        resolved[i].flags = live[i].flags;
+    }
 }
 
 /// Median of a non-empty sorted slice (average of two middle values when even).
@@ -1956,21 +2059,25 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
     let near_radius = hw_rt_near_radius();
     let static_cap = hw_rt_static_cap();
     let dynamic_cap = hw_rt_dynamic_cap();
+    let far_opaque_radius = hw_rt_far_opaque_radius();
+    let static_opaque = hw_rt_static_opaque();
     let filtering =
         max_instances > 0 || near_radius > 0.0 || static_cap.is_some() || dynamic_cap.is_some();
+    let opacity_tiering = far_opaque_radius > 0.0 || static_opaque;
+    let need_dynamic = filtering || opacity_tiering;
 
     let mut missed = 0u64;
     let mut present = 0u64;
     // Keep 1:1 ordinal alignment with `publish_vrt1_tlas`; `build_live_tlas`
     // emits masked-out dummy descriptors for any unresolved BLAS.
     let mut live = Vec::with_capacity(resolved.len());
-    let mut is_dynamic = if filtering {
+    let mut is_dynamic = if need_dynamic {
         Vec::with_capacity(resolved.len())
     } else {
         Vec::new()
     };
     for i in &resolved {
-        if filtering {
+        if need_dynamic {
             match host.backend.hw_rt_blas_is_dynamic(i.blas_va) {
                 Some(d) => {
                     present += 1;
@@ -2012,16 +2119,17 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
         }
     }
 
-    let (live, resolved) = if filtering {
-        let focus = if live.len() > 4 && anchor_small_tlas_enabled() {
-            let feed = hw_rt_feed_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            fresh_small_tlas_anchor(feed.small_tlas_anchor, frame, SMALL_TLAS_ANCHOR_MAX_AGE)
-        } else {
-            None
-        };
-        let anchored = focus.is_some();
+    let player_anchor = if live.len() > 4 && anchor_small_tlas_enabled() {
+        let feed = hw_rt_feed_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        fresh_small_tlas_anchor(feed.small_tlas_anchor, frame, SMALL_TLAS_ANCHOR_MAX_AGE)
+    } else {
+        None
+    };
+
+    let (mut live, mut resolved, is_dynamic) = if filtering {
+        let anchored = player_anchor.is_some();
         let kept = filter_near_field_indices_with_caps(
             &live,
             &is_dynamic,
@@ -2029,20 +2137,32 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
             near_radius,
             static_cap,
             dynamic_cap,
-            focus,
+            player_anchor,
         );
         let dynamic_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
         let static_kept = kept.len().saturating_sub(dynamic_kept);
         note_near_field_filter(kept.len(), live.len(), dynamic_kept, static_kept, anchored);
         let live_f: Vec<LiveInstance> = kept.iter().map(|&i| live[i]).collect();
         let resolved_f: Vec<HwRtInstance> = kept.iter().map(|&i| resolved[i]).collect();
+        let dyn_f: Vec<bool> = kept.iter().map(|&i| is_dynamic[i]).collect();
         if hw_rt_cull_far_refits() {
             update_kept_near_field_blas_keys(live_f.iter().map(|i| i.blas_va));
         }
-        (live_f, resolved_f)
+        (live_f, resolved_f, dyn_f)
     } else {
-        (live, resolved)
+        (live, resolved, is_dynamic)
     };
+
+    if opacity_tiering {
+        apply_opacity_tiers_paired(
+            &mut live,
+            &mut resolved,
+            &is_dynamic,
+            far_opaque_radius,
+            static_opaque,
+            player_anchor,
+        );
+    }
 
     if hw_rt::vrt1_mode() {
         let _ = host.backend.hw_rt_ensure_vrt1_slots();
@@ -3030,5 +3150,209 @@ mod fail_closed_order_build_tests {
             published.contains(&0xCC),
             "unrelated VA must stay live"
         );
+    }
+}
+
+#[cfg(test)]
+mod opacity_tier_tests {
+    use super::{
+        apply_opacity_tiers, mark_instance_force_opaque, parse_hw_rt_far_opaque_radius,
+        parse_hw_rt_static_opaque, INSTANCE_FLAG_FORCE_NON_OPAQUE, INSTANCE_FLAG_FORCE_OPAQUE,
+    };
+    use baremetal_metal::bvh_metal::LiveInstance;
+
+    fn live_flags(blas_va: u64, tx: f32, flags: u8) -> LiveInstance {
+        LiveInstance {
+            transform: [
+                [1.0, 0.0, 0.0, tx],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: blas_va as u32,
+            mask: 0xff,
+            contribution: 0,
+            flags,
+            blas_va,
+        }
+    }
+
+    #[test]
+    fn parse_far_opaque_and_static_default_off() {
+        assert_eq!(parse_hw_rt_far_opaque_radius(None), 0.0);
+        assert_eq!(parse_hw_rt_far_opaque_radius(Some("")), 0.0);
+        assert_eq!(parse_hw_rt_far_opaque_radius(Some("0")), 0.0);
+        assert_eq!(parse_hw_rt_far_opaque_radius(Some("-5")), 0.0);
+        assert_eq!(parse_hw_rt_far_opaque_radius(Some("20")), 20.0);
+        assert_eq!(parse_hw_rt_far_opaque_radius(Some("15.5")), 15.5);
+        assert!(!parse_hw_rt_static_opaque(None));
+        assert!(!parse_hw_rt_static_opaque(Some("")));
+        assert!(!parse_hw_rt_static_opaque(Some("0")));
+        assert!(parse_hw_rt_static_opaque(Some("1")));
+    }
+
+    #[test]
+    fn mark_force_opaque_clears_non_opaque() {
+        assert_eq!(mark_instance_force_opaque(0), INSTANCE_FLAG_FORCE_OPAQUE);
+        assert_eq!(
+            mark_instance_force_opaque(INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            INSTANCE_FLAG_FORCE_OPAQUE
+        );
+        assert_eq!(
+            mark_instance_force_opaque(INSTANCE_FLAG_FORCE_OPAQUE | INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            INSTANCE_FLAG_FORCE_OPAQUE
+        );
+        // Preserve unrelated low bits (cull disable / triangle winding).
+        assert_eq!(mark_instance_force_opaque(0x3 | INSTANCE_FLAG_FORCE_NON_OPAQUE), 0x3 | INSTANCE_FLAG_FORCE_OPAQUE);
+    }
+
+    #[test]
+    fn radius_zero_and_static_off_are_exact_noop() {
+        let mut instances = [
+            live_flags(1, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            live_flags(2, 100.0, 0),
+            live_flags(3, 200.0, INSTANCE_FLAG_FORCE_OPAQUE | INSTANCE_FLAG_FORCE_NON_OPAQUE),
+        ];
+        let before: Vec<u8> = instances.iter().map(|i| i.flags).collect();
+        let is_dynamic = [true, false, true];
+        apply_opacity_tiers(&mut instances, &is_dynamic, 0.0, false, Some([0.0; 3]));
+        assert_eq!(
+            instances.iter().map(|i| i.flags).collect::<Vec<_>>(),
+            before
+        );
+        apply_opacity_tiers(&mut instances, &is_dynamic, 0.0, false, None);
+        assert_eq!(
+            instances.iter().map(|i| i.flags).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn near_instances_keep_exact_original_flags_including_non_opaque() {
+        let mut instances = [
+            live_flags(1, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // near dynamic (beard)
+            live_flags(2, 10.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // near dynamic
+            live_flags(3, 19.9, 0x3 | INSTANCE_FLAG_FORCE_NON_OPAQUE), // just inside R=20
+            live_flags(4, 50.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // far dynamic foliage
+            live_flags(5, 5.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // near static (untouched by far alone)
+        ];
+        let orig_near = [
+            instances[0].flags,
+            instances[1].flags,
+            instances[2].flags,
+            instances[4].flags,
+        ];
+        let is_dynamic = [true, true, true, true, false];
+        apply_opacity_tiers(
+            &mut instances,
+            &is_dynamic,
+            20.0,
+            false,
+            Some([0.0, 0.0, 0.0]),
+        );
+        assert_eq!(instances[0].flags, orig_near[0]);
+        assert_eq!(instances[1].flags, orig_near[1]);
+        assert_eq!(instances[2].flags, orig_near[2]);
+        assert_eq!(instances[4].flags, orig_near[3]);
+        assert_eq!(instances[3].flags, INSTANCE_FLAG_FORCE_OPAQUE);
+    }
+
+    #[test]
+    fn far_instances_become_opaque_when_anchored() {
+        let mut instances = [
+            live_flags(1, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            live_flags(2, 100.0, INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            live_flags(3, 100.0, 0),
+        ];
+        let is_dynamic = [true, true, false];
+        apply_opacity_tiers(
+            &mut instances,
+            &is_dynamic,
+            15.0,
+            false,
+            Some([0.0, 0.0, 0.0]),
+        );
+        assert_eq!(instances[0].flags, INSTANCE_FLAG_FORCE_NON_OPAQUE);
+        assert_eq!(instances[1].flags, INSTANCE_FLAG_FORCE_OPAQUE);
+        assert_eq!(instances[2].flags, INSTANCE_FLAG_FORCE_OPAQUE);
+    }
+
+    #[test]
+    fn unanchored_far_radius_does_not_flip_flags() {
+        let mut instances = [
+            live_flags(1, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            live_flags(2, 500.0, INSTANCE_FLAG_FORCE_NON_OPAQUE),
+            live_flags(3, 500.0, 0),
+        ];
+        let before: Vec<u8> = instances.iter().map(|i| i.flags).collect();
+        let is_dynamic = [true, true, false];
+        apply_opacity_tiers(&mut instances, &is_dynamic, 20.0, false, None);
+        assert_eq!(
+            instances.iter().map(|i| i.flags).collect::<Vec<_>>(),
+            before,
+            "no anchor => far rule must be conservative no-op"
+        );
+    }
+
+    #[test]
+    fn static_opaque_marks_only_statics_leaves_dynamics() {
+        let mut instances = [
+            live_flags(1, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // dynamic near
+            live_flags(2, 100.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // dynamic far foliage
+            live_flags(3, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // static near wall
+            live_flags(4, 200.0, 0), // static far
+        ];
+        let is_dynamic = [true, true, false, false];
+        apply_opacity_tiers(&mut instances, &is_dynamic, 0.0, true, None);
+        assert_eq!(instances[0].flags, INSTANCE_FLAG_FORCE_NON_OPAQUE);
+        assert_eq!(instances[1].flags, INSTANCE_FLAG_FORCE_NON_OPAQUE);
+        assert_eq!(instances[2].flags, INSTANCE_FLAG_FORCE_OPAQUE);
+        assert_eq!(instances[3].flags, INSTANCE_FLAG_FORCE_OPAQUE);
+    }
+
+    #[test]
+    fn combine_static_opaque_and_far_radius() {
+        let mut instances = [
+            live_flags(1, 0.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // near dynamic character
+            live_flags(2, 80.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // far dynamic foliage
+            live_flags(3, 5.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // near static (static rule)
+            live_flags(4, 80.0, INSTANCE_FLAG_FORCE_NON_OPAQUE), // far static (both rules)
+        ];
+        let is_dynamic = [true, true, false, false];
+        apply_opacity_tiers(
+            &mut instances,
+            &is_dynamic,
+            20.0,
+            true,
+            Some([0.0, 0.0, 0.0]),
+        );
+        assert_eq!(instances[0].flags, INSTANCE_FLAG_FORCE_NON_OPAQUE, "near dynamic untouched");
+        assert_eq!(instances[1].flags, INSTANCE_FLAG_FORCE_OPAQUE, "far dynamic via radius");
+        assert_eq!(instances[2].flags, INSTANCE_FLAG_FORCE_OPAQUE, "near static via STATIC_OPAQUE");
+        assert_eq!(instances[3].flags, INSTANCE_FLAG_FORCE_OPAQUE, "far static via either rule");
+    }
+
+    #[test]
+    fn non_finite_translation_stays_untouched_under_far_rule() {
+        let mut instances = [LiveInstance {
+            transform: [
+                [1.0, 0.0, 0.0, f32::NAN],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: 1,
+            mask: 0xff,
+            contribution: 0,
+            flags: INSTANCE_FLAG_FORCE_NON_OPAQUE,
+            blas_va: 1,
+        }];
+        let is_dynamic = [true];
+        apply_opacity_tiers(
+            &mut instances,
+            &is_dynamic,
+            10.0,
+            false,
+            Some([0.0, 0.0, 0.0]),
+        );
+        assert_eq!(instances[0].flags, INSTANCE_FLAG_FORCE_NON_OPAQUE);
     }
 }
