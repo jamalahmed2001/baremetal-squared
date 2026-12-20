@@ -559,7 +559,8 @@ fn converge(m: &Metal, q: &Queue, sign: [f32; 2]) -> (f32, TemporalScaler, Frame
 /// MetalFX's jitter is minus the sample's offset from the pixel centre, in render pixels with y
 /// down, on both axes: a render sampled at `(x + 0.5 + j.x, y + 0.5 + j.y)` is told `-j`. With that
 /// sign the detail between the render pixels builds up over the frames; with either axis the
-/// other way round it does not. This is the convention the title's jitter is mapped onto (#745).
+/// other way round it does not. Title FidelityFX / TAAU CBVs already store this sign — wire them
+/// through without a second negation (#745).
 #[test]
 fn the_jitter_is_minus_the_sample_offset() {
     let Some((m, q)) = gpu() else { return };

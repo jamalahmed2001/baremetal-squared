@@ -12,6 +12,40 @@ fn first_frame_after_create_or_resize_forces_reset() {
 }
 
 #[test]
+fn probe_crops_off_unless_env_is_one() {
+    assert!(!probe_crops_from_env(None));
+    assert!(!probe_crops_from_env(Some("")));
+    assert!(!probe_crops_from_env(Some("0")));
+    assert!(!probe_crops_from_env(Some("true")));
+    assert!(!probe_crops_from_env(Some("yes")));
+    assert!(probe_crops_from_env(Some("1")));
+    assert!(probe_crops_from_env(Some(" 1 ")));
+}
+
+#[test]
+fn out2_accepts_copy_requires_matching_size_and_format() {
+    let fmt = MTLPixelFormat::RGBA16Float;
+    assert!(out2_accepts_copy(1920, 1080, fmt, 1920, 1080, fmt));
+    assert!(!out2_accepts_copy(1280, 720, fmt, 1920, 1080, fmt));
+    assert!(!out2_accepts_copy(
+        1920,
+        1080,
+        MTLPixelFormat::RGB9E5Float,
+        1920,
+        1080,
+        fmt
+    ));
+    assert!(out2_accepts_copy(
+        1920,
+        1080,
+        MTLPixelFormat::R32Uint,
+        1920,
+        1080,
+        MTLPixelFormat::RGB9E5Float
+    ));
+}
+
+#[test]
 fn title_motion_scale_and_reversed_depth_match_probe() {
     assert_eq!(TITLE_MOTION_SCALE, [1.0, 1.0]);
     assert!(TITLE_DEPTH_REVERSED);
@@ -308,6 +342,84 @@ fn infinite_colour_texels_do_not_black_out_the_picture() {
         "{grey} of {} texels are the picture",
         out.len()
     );
+}
+
+/// Replace-mode encode reuses one `MTLFence` across frames when `Order` is present, and does not
+/// queue 64-frame probe crops unless `BAREMETAL_METALFX_PROBE=1`.
+#[test]
+fn fence_is_reused_and_probe_stays_off_in_replace_mode() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let mut upscale = Upscale::default();
+    assert!(upscale.fence.is_none());
+    assert!(upscale.probe.is_none());
+    for n in 0..3 {
+        let order = Order::new(&m.dev, false);
+        let cb = queue.0.commandBuffer().expect("command buffer");
+        upscale
+            .encode(&m, &cb, &pass(&m, IN), Some(&order))
+            .expect("MetalFX runs");
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(upscale.fence.is_some(), "frame {n}: fence kept");
+        assert!(upscale.probe.is_none(), "frame {n}: probe off without env");
+    }
+    let first = Retained::as_ptr(upscale.fence.as_ref().unwrap()) as usize;
+    let order = Order::new(&m.dev, false);
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    upscale
+        .encode(&m, &cb, &pass(&m, IN), Some(&order))
+        .expect("MetalFX runs");
+    cb.commit();
+    cb.waitUntilCompleted();
+    let again = Retained::as_ptr(upscale.fence.as_ref().unwrap()) as usize;
+    assert_eq!(first, again, "same fence object across frames");
+    // Force the 64-frame probe slot without the env: still skipped.
+    upscale.frame = 63;
+    let order = Order::new(&m.dev, false);
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    upscale
+        .encode(&m, &cb, &pass(&m, IN), Some(&order))
+        .expect("MetalFX runs");
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(upscale.frame, 64);
+    assert!(
+        upscale.probe.is_none(),
+        "frame 64 still skips crops when probe env is off"
+    );
+}
+
+/// `6-mfx` companion UAV (1.20) receives MetalFX's output when size/format match OUT1.
+#[test]
+fn taau_out2_receives_metalfx_copy_when_formats_match() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let mut upscale = Upscale::default();
+    let mut p = pass(&m, IN);
+    let out2 = texture(
+        &m,
+        Format::R32Uint,
+        OUT,
+        &grey9e5(0.0).to_le_bytes().repeat(OUT[0] * OUT[1]),
+    );
+    p.output2 = Some(out2.clone());
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    upscale.encode(&m, &cb, &p, None).expect("MetalFX runs");
+    cb.commit();
+    cb.waitUntilCompleted();
+    let out = reds(&m, &queue, &p.output);
+    let out2_reds = reds(&m, &queue, &out2);
+    let off = out2_reds
+        .iter()
+        .zip(&out)
+        .filter(|(a, b)| (*a - *b).abs() > 0.01)
+        .count();
+    assert_eq!(off, 0, "OUT2 matches OUT1 after MetalFX copy");
 }
 
 /// The native host leaves FidelityFX's dispatches out only while MetalFX writes the output: a

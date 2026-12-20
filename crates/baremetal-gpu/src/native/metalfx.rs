@@ -42,6 +42,8 @@ const TAAU_CBV: (usize, usize) = (1, 22);
 /// Bytes needed to cover word[47] (frame counter) in the TAAU CBV.
 const TAAU_CBV_LEN: usize = 192;
 /// Subpixel jitter (`jitterOffsetX/Y`) in render pixels: words[12], words[13].
+/// Same MetalFX convention as FidelityFX (+0x18): minus the sample offset from the pixel centre
+/// (y down). Pass through as-is — do not negate again in `metalfx_temporal`.
 const TAAU_JITTER_WORDS: [usize; 2] = [12, 13];
 /// Camera-cut / disocclusion flag (u32); 0 in a steady-state probe frame.
 const TAAU_CUT_WORD: usize = 46;
@@ -333,15 +335,21 @@ pub(crate) fn taau_cbv_header_ok(words: &[u32], input: [u32; 2], output: [u32; 2
 }
 
 /// Jitter from words[12..13]: finite and within [`TAAU_JITTER_MAX`], else `[0, 0]`.
+/// Values are already MetalFX jitter offsets in render pixels (not NDC, not sample offsets).
 pub(crate) fn decode_taau_jitter(words: &[u32]) -> [f32; 2] {
     let j = |i: usize| words.get(i).copied().map(f32::from_bits).unwrap_or(0.0);
     let [jx, jy] = [j(TAAU_JITTER_WORDS[0]), j(TAAU_JITTER_WORDS[1])];
     if jx.is_finite() && jy.is_finite() && jx.abs() <= TAAU_JITTER_MAX && jy.abs() <= TAAU_JITTER_MAX
     {
-        [jx, jy]
+        map_taau_jitter_to_metalfx([jx, jy])
     } else {
         [0.0, 0.0]
     }
+}
+
+/// Title TAAU `jitterOffset` → MetalFX: identity (CBV already holds minus the sample offset).
+pub(crate) fn map_taau_jitter_to_metalfx(jitter: [f32; 2]) -> [f32; 2] {
+    jitter
 }
 
 /// Exposure from word[31]: positive finite, else `1.0`.
@@ -1189,5 +1197,46 @@ mod tests {
         words[0] = (input[0] as f32).to_bits();
         words[4] = f32::INFINITY.to_bits();
         assert!(!taau_cbv_header_ok(&words, input, output));
+    }
+
+    /// TAAU words[12..13] are MetalFX offsets in render pixels: pass-through, no second negation.
+    #[test]
+    fn taau_jitter_is_metalfx_offsets_not_negated_again() {
+        let j = [-0.017_456, -0.005_219];
+        assert_eq!(map_taau_jitter_to_metalfx(j), j);
+        assert_eq!(map_taau_jitter_to_metalfx([0.25, -0.5]), [0.25, -0.5]);
+        // Bounds: typical R2 ±0.5; reject beyond TAAU_JITTER_MAX.
+        let mut words = [0u32; TAAU_CBV_LEN / 4];
+        words[TAAU_JITTER_WORDS[0]] = (-0.49f32).to_bits();
+        words[TAAU_JITTER_WORDS[1]] = 0.49f32.to_bits();
+        assert_eq!(decode_taau_jitter(&words), [-0.49, 0.49]);
+        words[TAAU_JITTER_WORDS[0]] = 4.1f32.to_bits();
+        assert_eq!(decode_taau_jitter(&words), [0.0, 0.0]);
+        // Not NDC: values stay in pixel units (magnitude << 1 for subpixel), never scaled by 2.
+        let cbv = pack_taau_cbv_full([1280, 720], [1920, 1080], 2, j, 1.0, false);
+        let mut prev = Some(1);
+        let got = resolve_taau_constants(Constants::default(), Some(&cbv), [1280, 720], [1920, 1080], &mut prev);
+        assert_eq!(got.jitter, j);
+    }
+
+    /// `6-mfx` requires both TAA history UAVs (1.17 and 1.20); MetalFX copies into each.
+    #[test]
+    fn taau_out2_is_required_and_wired_as_companion_output() {
+        assert_eq!(TAAU_OUT1, (1, 17));
+        assert_eq!(TAAU_OUT2, (1, 20));
+        let constants = Constants {
+            left_out: true,
+            ..Constants::default()
+        };
+        let root: Vec<Option<Root<Metal>>> = vec![None; 4];
+        let named = |_: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
+            Some(format!("{}.{} {write}", at.0, at.1))
+        };
+        TAAU_PREV_FRAME.set(None);
+        let pass = build_pass(true, true, constants, &root, &root, named).expect("both UAVs");
+        assert_eq!(pass.output, "1.17 true");
+        assert_eq!(pass.output2.as_deref(), Some("1.20 true"));
+        let miss = |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != TAAU_OUT2).then_some(());
+        assert!(build_pass(true, true, constants, &root, &root, miss).is_none());
     }
 }

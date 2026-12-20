@@ -297,7 +297,7 @@ pub(super) fn words<T>(b: &RawBuffer) -> &[T] {
 }
 
 /// The value of half-float bits.
-fn half(h: u16) -> f32 {
+pub(super) fn half(h: u16) -> f32 {
     let (exp, man) = ((h >> 10) & 0x1f, f32::from(h & 0x3ff));
     let v = match exp {
         0 => man * 2f32.powi(-24),
