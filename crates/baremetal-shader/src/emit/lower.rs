@@ -338,11 +338,12 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     if parts.st.lockstep {
         return lower_program_with(parts, guessed, Flow::Host, keep, options);
     }
-    // `BAREMETAL_NO_CONSOLE_FLOW=1`: upstream's lowering alone, never our console-flow one (a GPU
-    // value test, `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it
-    // can compute wrong lane values). The switch is part of the translation cache key.
+    // `BAREMETAL_NO_CONSOLE_FLOW=1` or `Options::no_console_flow`: upstream's lowering alone,
+    // never our console-flow one (a GPU value test,
+    // `a_wave64_mask_joined_with_data_takes_each_lanes_bit_on_the_gpu`, shows it can compute
+    // wrong lane values). The switch is part of the translation cache key.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
+    if options.no_console_flow || *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
         return wide_loops::lower_host(parts, guessed, keep, options);
     }
     let eligible = console::eligible(parts);
@@ -23012,8 +23013,25 @@ impl<'a> Lower<'a> {
                 };
                 let known = self.x.st.other.get(&arg).copied();
                 let agrees = |m| uniform || !self.mask_differs_on_edge(b, &phi.args, n, m);
+                // Loop-header mask phis land in `st.other` (join sees forward edges only). A dead
+                // Val::I32 data phi must not win via lane_bit on console_cf / number paths.
+                let live_other = known.filter(|&m| {
+                    agrees(m)
+                        && !self.x.st.bools.support(m).iter().any(|a| {
+                            matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Quad(_))
+                        })
+                });
                 let x = match (mask, self.vals.get(&arg)) {
                     (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                    // Prefer the live tracked mask over a dead i32 data phi (both Flow::Console
+                    // and Flow::Host number paths). Leave other Val::I32 refusals intact so
+                    // host-lanes data_joins retries still run.
+                    (None, Some(&Val::I32(_)))
+                        if let Some(m) = live_other
+                            && (self.console_cf || number) =>
+                    {
+                        self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
+                    }
                     // Console flow: every lane arrives by the wave's edge, so data on it is the
                     // console's mask as a number, and the lane takes its own bit: of the low
                     // dword below lane 32, above that of the high dword, which the join of the

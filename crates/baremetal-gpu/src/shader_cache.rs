@@ -352,6 +352,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         particle_local_waves: false,
         // Multi-wave lowerings are for a 32-lane host only.
         no_if_convert: false,
+        no_console_flow: false,
         no_sync_loops: false,
         no_comm_waves: false,
         // An A/B of the native host's barrier forms (#323).

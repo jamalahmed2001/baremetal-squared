@@ -302,6 +302,8 @@ mod rcp_fast_tests;
 mod agx_fp16_sat_tests;
 #[cfg(test)]
 mod conservative_hiz_tests;
+#[cfg(test)]
+mod shadow_tile_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -912,6 +914,9 @@ pub struct Options {
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
+    /// Use only host-wave lowering (`Flow::Host`), never console control flow.
+    /// Mirrors `BAREMETAL_NO_CONSOLE_FLOW` for per-translation tests and hosts.
+    pub no_console_flow: bool,
     /// The form of group barriers that fence both LDS and UAVs ([`BarrierFence`]).
     pub barrier_fence: BarrierFence,
     /// Disable the noncommunicating multi-wave loop fallback (round 2).
@@ -1047,6 +1052,7 @@ impl Default for Options {
             quad_sample_mask: false,
             frame_seconds_at: None,
             no_if_convert: false,
+            no_console_flow: false,
             barrier_fence: BarrierFence::Translator,
             no_sync_loops: false,
             no_comm_waves: false,
