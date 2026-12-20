@@ -662,6 +662,8 @@ pub fn blend_factor(f: u32) -> BlendFactor {
         17 => BlendFactor::InvSrc1Color,
         18 => BlendFactor::Src1Alpha,
         19 => BlendFactor::InvSrc1Alpha,
+        20 => BlendFactor::AlphaFactor,
+        21 => BlendFactor::InvAlphaFactor,
         _ => BlendFactor::One,
     }
 }
@@ -1171,6 +1173,27 @@ mod tests {
         // SAFETY: whole rasterizer subobject without pointers.
         unsafe { g.read(10, s.as_ptr()) };
         assert!(g.raster().conservative);
+    }
+
+    #[test]
+    fn alpha_factor_blend_maps_d3d12_and_cb_blend_registers() {
+        // D3D12_BLEND_ALPHA_FACTOR (20) and D3D12_BLEND_INV_ALPHA_FACTOR (21) map to
+        // BlendFactor::{AlphaFactor, InvAlphaFactor} instead of falling back to One.
+        assert_eq!(blend_factor(20), BlendFactor::AlphaFactor);
+        assert_eq!(blend_factor(21), BlendFactor::InvAlphaFactor);
+        // AMD CB_BLEND_CONTROL hardware factors 19 and 20 (separate alpha on, enable on, DISABLE_ROP3 on).
+        let reg = (1u32 << 31)
+            | (1u32 << 30)
+            | (1u32 << 29)
+            | 19u32
+            | (20u32 << 8)
+            | (19u32 << 16)
+            | (20u32 << 24);
+        let b = cb_blend(reg).expect("valid CB_BLEND_CONTROL");
+        assert_eq!(blend_factor(b.src), BlendFactor::AlphaFactor);
+        assert_eq!(blend_factor(b.dst), BlendFactor::InvAlphaFactor);
+        assert_eq!(blend_factor(b.src_alpha), BlendFactor::AlphaFactor);
+        assert_eq!(blend_factor(b.dst_alpha), BlendFactor::InvAlphaFactor);
     }
 
     #[test]
