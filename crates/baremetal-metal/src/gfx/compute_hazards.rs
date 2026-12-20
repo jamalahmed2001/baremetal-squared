@@ -1929,7 +1929,8 @@ fn plan_with_mode_scratch<'d, 'r>(
             start = end;
         }
     }
-    let resource_barriers = resolve_resource_barriers(&active, &buffer_only_synthetic);
+    let resource_barriers =
+        resolve_resource_barriers(&active, &buffer_only_synthetic, &planned_scope);
     PlannedPass {
         active,
         buffer_only_synthetic,
@@ -2743,11 +2744,13 @@ fn collect_dispatch_root_tex_writes(d: &Dispatch<'_, Metal>, out: &mut Vec<Res>)
     })
 }
 
+/// When `tex_only_scope` (`PlannedScope::Textures`), list only owed MTLTexture UAVs (+ views).
 fn resolve_tex_resource_barrier(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     last_scope_barrier_start: usize,
     ws: usize,
     end: usize,
+    tex_only_scope: bool,
 ) -> Option<Vec<Res>> {
     let prior = &active[last_scope_barrier_start..ws];
     let next = &active[ws..end];
@@ -2769,6 +2772,10 @@ fn resolve_tex_resource_barrier(
         .iter()
         .any(|&(d, _)| d.heap_access.reads_typed_buffers);
     let raw_to_typed = owed_tex_roots.is_empty() && !owed_typed_write && next_reads_typed;
+    // Textures-only scope never covers raw→typed (#211 buffer→texture L1); fail closed.
+    if tex_only_scope && raw_to_typed {
+        return None;
+    }
     if owed_tex_roots.is_empty() && !owed_typed_write && !raw_to_typed {
         return None;
     }
@@ -2776,7 +2783,7 @@ fn resolve_tex_resource_barrier(
     // if any prior dispatch has untracked root buffers or non-exact ranges, include all bounded
     // `next` typed-buffer read views conservatively.
     let mut prior_writes = IntervalSet::default();
-    let mut prior_writes_exact = next_reads_typed;
+    let mut prior_writes_exact = next_reads_typed && !tex_only_scope;
     if prior_writes_exact {
         for &(d, _) in prior {
             if d.heap_access.untracked_resources || !collect_write_intervals(d, &mut prior_writes) {
@@ -2790,7 +2797,7 @@ fn resolve_tex_resource_barrier(
     }
     let mut res = Vec::with_capacity(4);
     for &(d, _) in prior {
-        if !collect_dispatch_buffers(d, true, &mut res) {
+        if !tex_only_scope && !collect_dispatch_buffers(d, true, &mut res) {
             return None;
         }
         if !collect_dispatch_root_tex_writes(d, &mut res) {
@@ -2815,7 +2822,7 @@ fn resolve_tex_resource_barrier(
         {
             return None;
         }
-        if !collect_dispatch_buffers(d, true, &mut res) {
+        if !tex_only_scope && !collect_dispatch_buffers(d, true, &mut res) {
             return None;
         }
         if !collect_dispatch_root_tex_writes(d, &mut res) {
@@ -2841,6 +2848,7 @@ fn resolve_tex_resource_barrier(
 fn resolve_resource_barriers(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     buffer_only_synthetic: &[bool],
+    planned_scope: &[PlannedScope],
 ) -> Vec<Option<Vec<Res>>> {
     let mut out = vec![None; active.len()];
     let buf_res = resource_barriers_enabled();
@@ -2870,9 +2878,14 @@ fn resolve_resource_barriers(
         }
         if !buffer_only_synthetic[ws] {
             if tex_res {
-                if let Some(resources) =
-                    resolve_tex_resource_barrier(active, last_scope_barrier_start, ws, end)
-                {
+                let tex_only_scope = planned_scope.get(ws) == Some(&PlannedScope::Textures);
+                if let Some(resources) = resolve_tex_resource_barrier(
+                    active,
+                    last_scope_barrier_start,
+                    ws,
+                    end,
+                    tex_only_scope,
+                ) {
                     // Listed resources cover every write since last_scope → debt cleared.
                     out[ws] = Some(resources);
                     last_scope_barrier_start = ws;
@@ -10010,6 +10023,37 @@ mod tests {
         );
         assert_eq!(planned_tex.active[1].1, Title);
         assert_eq!(planned_tex.planned_scope[1], PlannedScope::Textures);
+
+        // Textures-only scope + TEX_RESOURCE: list the owed root MTLTexture (not every write buffer).
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        let (planned_tex_res, _) = plan_with_mode(
+            &metal,
+            &tex_only_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+        let tex_res = planned_tex_res.resource_barriers[1]
+            .as_ref()
+            .expect("Textures-only Title must emit memoryBarrierWithResources for owed UAV");
+        let root_ptr = match root_texture_identity(&heap, 0) {
+            SlotTexId::KnownRoot(p) => p,
+            other => panic!("expected KnownRoot, got {other:?}"),
+        };
+        assert!(
+            tex_res
+                .iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == root_ptr),
+            "resource list must contain the owed root texture"
+        );
+        assert!(
+            tex_res.len() <= 4,
+            "Textures-only resource barrier must stay tiny (got {})",
+            tex_res.len()
+        );
 
         // 4. Texture-only writer -> buffer writer (potential buffer WAR): keeps PlannedScope::Full!
         let tex_then_buf_write = [
