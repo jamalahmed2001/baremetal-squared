@@ -6,11 +6,13 @@
 //! If anything fails, the output is left as it was and the host's encoder order is still kept.
 //! The native host leaves FidelityFX's own dispatches out only while MetalFX writes the output
 //! ([`running`], #745), so a frame MetalFX does not write keeps FidelityFX's; only a frame already
-//! recorded when MetalFX stops keeps last frame's composited output (counted, [`missed`]). Every
-//! 64 frames a line compares the colour going in, the output before the copy and after it.
+//! recorded when MetalFX stops keeps last frame's composited output (counted, [`missed`]). With
+//! `BAREMETAL_METALFX_PROBE=1`, every 64 frames a line compares the colour going in, the output
+//! before the copy and after it; production replace / `6-mfx` skips that GPU→CPU readback.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
 
 /// Whether MetalFX wrote the output last time: the native host leaves FidelityFX's dispatches out
 /// only then.
@@ -62,6 +64,7 @@ use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
 type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type RawFence = Retained<ProtocolObject<dyn MTLFence>>;
 
 #[derive(Default)]
 pub(crate) struct Upscale {
@@ -73,11 +76,40 @@ pub(crate) struct Upscale {
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
     refused: bool,
-    /// Every 64 frames, centre crops of the colour, the output before the copy (FidelityFX's, or
-    /// with its dispatches left out last frame's composited output), MetalFX's output and the
-    /// output after the copy, read once their command buffer has run.
+    /// Reused across frames on the same queue (avoids `newFence` every encode).
+    fence: Option<RawFence>,
+    /// Opt-in (`BAREMETAL_METALFX_PROBE=1`) centre crops every 64 frames.
     frame: u64,
-    probe: Option<(Cb, [RawBuffer; 4])>,
+    probe: Option<(Cb, MTLPixelFormat, [RawBuffer; 4])>,
+}
+
+/// `BAREMETAL_METALFX_PROBE=1` enables the 64-frame GPU→CPU crop readback in replace / `6-mfx`.
+pub(crate) fn probe_crops_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| probe_crops_from_env(std::env::var("BAREMETAL_METALFX_PROBE").ok().as_deref()))
+}
+
+/// Parses the probe env value: only an explicit `1` turns crops on.
+pub(crate) fn probe_crops_from_env(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+/// Whether the title's second TAAU UAV can take a blit of MetalFX's output.
+/// `R32Uint` matches `RGB9E5Float` (same 32-bit texels; copy goes through a format view).
+pub(crate) fn out2_accepts_copy(
+    width: usize,
+    height: usize,
+    format: MTLPixelFormat,
+    want_w: usize,
+    want_h: usize,
+    want_format: MTLPixelFormat,
+) -> bool {
+    if width != want_w || height != want_h {
+        return false;
+    }
+    format == want_format
+        || (want_format == MTLPixelFormat::RGB9E5Float
+            && matches!(format, MTLPixelFormat::R32Uint | MTLPixelFormat::RGB9E5Float))
 }
 
 impl Metal {
@@ -216,10 +248,10 @@ impl Upscale {
             auto_exposure: false,
         };
         self.frame += 1;
-        if let Some((cb, crops)) = self.probe.take_if(|p| p.0.status().0 >= 4)
+        if let Some((cb, format, crops)) = self.probe.take_if(|p| p.0.status().0 >= 4)
             && cb.status() == MTLCommandBufferStatus::Completed
         {
-            report(self.frame, &crops);
+            report(self.frame, format, &crops);
         }
         self.flight.retain(|cb| cb.status().0 < 4);
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
@@ -242,6 +274,12 @@ impl Upscale {
             );
         }
         let fresh = made != Some(desc);
+        // One fence reused across frames; gate blit only when `Order` must be waited on first.
+        let use_gate = order.is_some();
+        if use_gate && self.fence.is_none() {
+            self.fence = Some(m.dev.newFence().ok_or("no fence")?);
+        }
+        let fence = self.fence.clone();
         // FidelityFX's output seen in MetalFX's format (the host binds it as R32Uint over the same
         // memory), for the copy; made once per output texture.
         let key = Retained::as_ptr(fsr) as usize;
@@ -257,17 +295,14 @@ impl Upscale {
         let target = &self.view.as_ref().expect("made above").1;
         let (scaler, output, exposure) = self.scaler.as_ref().expect("made above");
         write_exposure(exposure, take_exposure())?;
-        // Metal orders MetalFX's write of the (tracked) output before the copy's read. The fence
-        // covers what Metal does not track: the gate waits for the encoders before (`Order`) and
-        // opens it; the closing blit waits for it, copies, and updates `Order`, whose next wave
-        // then waits for it. MetalFX itself encodes into this same `cb` (no extra command buffer).
-        let fence = m.dev.newFence().ok_or("no fence")?;
-        let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
-        if let Some(order) = order {
-            order.wait_blit(&gate);
+        if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
+            let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
+            if let Some(order) = order {
+                order.wait_blit(&gate);
+            }
+            gate.updateFence(fence);
+            gate.end();
         }
-        gate.updateFence(&fence);
-        gate.end();
         let frame = TemporalFrame {
             color,
             depth,
@@ -278,14 +313,16 @@ impl Upscale {
             motion_scale: TITLE_MOTION_SCALE,
             depth_reversed: TITLE_DEPTH_REVERSED,
             reset: should_reset_history(pass.reset, fresh),
-            fence: Some(&fence),
+            fence: fence.as_deref().filter(|_| use_gate),
         };
         let encoded = scaler.encode(cb, &frame);
         self.flight.push(cb.retain());
         let Some(blit) = cb.blitCommandEncoder().map(Encoding::new) else {
             // Without a blit, a compute encoder still orders what follows after MetalFX.
             if let (Some(order), Some(e)) = (order, cb.computeCommandEncoder()) {
-                e.waitForFence(&fence);
+                if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
+                    e.waitForFence(fence);
+                }
                 order.update_compute(&e);
                 order.barrier();
                 e.endEncoding();
@@ -294,11 +331,16 @@ impl Upscale {
                 .and(Err("no blit encoder for the copy".into()))
                 .map(|()| false);
         };
-        blit.waitForFence(&fence);
+        if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
+            blit.waitForFence(fence);
+        }
         if let Some(order) = order {
             order.wait_blit(&blit);
         }
-        let probe = encoded.is_ok() && self.frame.is_multiple_of(64) && self.probe.is_none();
+        let probe = encoded.is_ok()
+            && probe_crops_enabled()
+            && self.frame.is_multiple_of(64)
+            && self.probe.is_none();
         let crops = |t: &RawTexture| probe.then(|| super::metalfx_check::crop(m, &blit, t));
         let before = [crops(color), crops(target), crops(output)];
         if encoded.is_ok() {
@@ -314,17 +356,35 @@ impl Upscale {
                     output, 0, 0, origin, size, target, 0, 0, origin,
                 );
             }
-            if let Some(out2) = &pass.output2 {
-                // SAFETY: same size/format as `target`; the title's second 1080p UAV (`6-mfx`).
-                unsafe {
-                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        output, 0, 0, origin, size, &out2.tex, 0, 0, origin,
-                    );
+            if let Some(out2) = &pass.output2
+                && out2_accepts_copy(
+                    out2.tex.width(),
+                    out2.tex.height(),
+                    out2.tex.pixelFormat(),
+                    desc.output[0],
+                    desc.output[1],
+                    desc.output_format,
+                )
+            {
+                let dest = match out2.tex.pixelFormat() {
+                    MTLPixelFormat::R32Uint if desc.output_format == MTLPixelFormat::RGB9E5Float => {
+                        out2.tex
+                            .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
+                    }
+                    _ => Some(out2.tex.clone()),
+                };
+                if let Some(dest) = dest {
+                    // SAFETY: size/format match `output` (checked / viewed above); TAA 1.20.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            output, 0, 0, origin, size, &dest, 0, 0, origin,
+                        );
+                    }
                 }
             }
         }
         if let ([Some(Ok(c)), Some(Ok(f)), Some(Ok(o))], Some(Ok(a))) = (before, crops(target)) {
-            self.probe = Some((cb.retain(), [c, f, o, a]));
+            self.probe = Some((cb.retain(), desc.output_format, [c, f, o, a]));
         }
         if let Some(order) = order {
             order.update_blit(&blit);
@@ -335,24 +395,38 @@ impl Upscale {
     }
 }
 
-/// Logs the colour's non-finite texels, and the mean colour and black share of FidelityFX's
-/// output, MetalFX's and the title's after the copy: what `9` gives post-processing against what
-/// FidelityFX did.
-fn report(frame: u64, crops: &[RawBuffer; 4]) {
+/// Logs the colour's non-finite texels, and the mean colour and black share of FidelityFX's /
+/// TAAU's output, MetalFX's and the title's after the copy (`BAREMETAL_METALFX_PROBE=1` only).
+fn report(frame: u64, format: MTLPixelFormat, crops: &[RawBuffer; 4]) {
     let colour = super::metalfx_check::words::<u16>(&crops[0]);
     let non_finite = colour
         .chunks_exact(4)
         .filter(|p| p[..3].iter().any(|&h| h & 0x7c00 == 0x7c00));
     let non_finite = non_finite.count();
     let summary = |b: &RawBuffer| {
-        let texels = super::metalfx_check::words::<u32>(b);
-        let (mut sum, mut black) = ([0f64; 3], 0usize);
-        for &t in texels {
-            let c = super::metalfx_check::rgb9e5(t);
-            (0..3).for_each(|i| sum[i] += f64::from(c[i]));
-            black += usize::from(c == [0.0; 3]);
+        let (mut sum, mut black, mut n) = ([0f64; 3], 0usize, 0usize);
+        if format == MTLPixelFormat::RGBA16Float {
+            for p in super::metalfx_check::words::<u16>(b).chunks_exact(4) {
+                let c = [
+                    super::metalfx_check::half(p[0]),
+                    super::metalfx_check::half(p[1]),
+                    super::metalfx_check::half(p[2]),
+                ];
+                if c.iter().all(|v| v.is_finite()) {
+                    (0..3).for_each(|i| sum[i] += f64::from(c[i]));
+                }
+                black += usize::from(c == [0.0; 3]);
+                n += 1;
+            }
+        } else {
+            for &t in super::metalfx_check::words::<u32>(b) {
+                let c = super::metalfx_check::rgb9e5(t);
+                (0..3).for_each(|i| sum[i] += f64::from(c[i]));
+                black += usize::from(c == [0.0; 3]);
+                n += 1;
+            }
         }
-        let n = texels.len().max(1) as f64;
+        let n = n.max(1) as f64;
         (sum.map(|s| (s / n) as f32), (black as f64 / n) as f32)
     };
     let [fsr, metalfx, after] = [&crops[1], &crops[2], &crops[3]].map(summary);

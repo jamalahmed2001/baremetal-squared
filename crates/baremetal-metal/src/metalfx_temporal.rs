@@ -44,9 +44,9 @@ pub struct TemporalFrame<'a> {
     /// A 1x1 R16Float texture whose red channel is the exposure MetalFX multiplies the colour by.
     /// Needed unless the scaler was made with auto exposure, which ignores it.
     pub exposure: Option<&'a ProtocolObject<dyn MTLTexture>>,
-    /// MetalFX's jitter, in render pixels: minus the offset from the pixel centre the colour was
-    /// sampled at, y down (the tests measure it). How the title's own jitter maps onto it is
-    /// settled where it is wired (#745).
+    /// MetalFX's jitter, in render pixels: minus the sample offset from the pixel centre, y down
+    /// (`the_jitter_is_minus_the_sample_offset`). Title FidelityFX / TAAU CBVs already store that
+    /// sign: callers pass them through (no second negation).
     pub jitter: [f32; 2],
     /// Multiplies the motion texture's values into render pixels; per Apple's header they point
     /// from this frame's position to last frame's. Not measured yet (#745).
