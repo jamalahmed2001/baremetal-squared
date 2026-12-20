@@ -970,6 +970,7 @@ pub(crate) fn try_compile_conservative_dilate(
         // SAFETY: `targetless_sample_count` is a device-supported sample count (1 or 4).
         unsafe { pd.setRasterSampleCount(targetless_sample_count) };
     }
+    pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
     // Check stencil pixel format consistency if depth is D32FloatS8.
     let _ = Format::D32FloatS8;
 

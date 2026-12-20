@@ -6135,6 +6135,8 @@ impl crate::metal::Compiler {
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
         }
+        // The blend description's AlphaToCoverageEnable, carried by the backend's `Raster` (#397).
+        pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
         let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
@@ -10107,6 +10109,8 @@ impl crate::metal::Compiler {
             pd.setDepthAttachmentPixelFormat(pixel_format(f));
             if has_stencil { pd.setStencilAttachmentPixelFormat(pixel_format(f)); }
         }
+        // The blend description's AlphaToCoverageEnable, carried by the backend's `Raster` (#397).
+        pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
         let key = mesh_crash_key(d, ms, self.msc.target_key());
