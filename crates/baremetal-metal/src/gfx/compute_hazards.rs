@@ -1231,12 +1231,12 @@ impl Wave {
         {
             return None;
         }
-        // When `compute_pool_ranges.resolve` misses (non-pool / transient / untracked buffers),
-        // fall back to the exact GPU-VA interval `[gpu, gpu + len)` whenever `!access.va_aliases`,
-        // matching `RangeMemo::decode_range_uncached` instead of poisoning `HEAP_UNKNOWN`.
+        // Pool-resolve miss → exact GPU-VA `[gpu, gpu+len)`. Host GPU addresses (guest-resolved
+        // first) stay sound under `va_aliases`: aliased title VAs share one GPU address. Title-VA
+        // fast path still requires `!va_aliases`.
         let resolve_or_gpu = |gpu: u64, len: u64| -> Option<std::ops::Range<u64>> {
             resolve(gpu, len).or_else(|| {
-                (!access.va_aliases && gpu != 0 && len != 0)
+                (gpu != 0 && len != 0)
                     .then(|| gpu.checked_add(len).map(|end| gpu..end))
                     .flatten()
             })
@@ -1324,13 +1324,13 @@ impl Wave {
                 keep_raw,
             );
         }
-        // Root CBVs bound directly via root descriptors are read-only pool ranges.
+        // Root CBVs: read-only pool ranges; GPU-VA fallback sound under `va_aliases` (see above).
         for &(gpu, max_len) in access.root_cbv_reads {
             let span = metal
                 .compute_pool_ranges
                 .resolve_clamped(gpu, max_len)
                 .or_else(|| {
-                    (!access.va_aliases && gpu != 0 && max_len != 0)
+                    (gpu != 0 && max_len != 0)
                         .then(|| gpu.checked_add(max_len).map(|end| gpu..end))
                         .flatten()
                 })?;
@@ -9676,49 +9676,297 @@ mod tests {
             barrier_before: None,
         };
 
-        // `!va_aliases`: fallback to exact GPU-VA avoids HEAP_UNKNOWN, elides disjoint, keeps overlap.
-        let disjoint = [mk(&p1, 4, false), mk(&p2, 5, false)];
-        let mut w_no_alias = Wave::default();
-        w_no_alias.add(&metal, &disjoint[0], false, false, &miss_resolve);
-        assert_eq!(w_no_alias.unknown & HEAP_UNKNOWN, 0);
-        let (planned_dj, _) = plan_with_mode(
-            &metal,
-            &disjoint,
-            true,
-            true,
-            DependencyMode::Elide,
-            dispatch_unbounded_buffers,
-            &miss_resolve,
-        );
-        assert_eq!(planned_dj.active[1].1, None);
+        // Host GPU addresses: fallback avoids HEAP_UNKNOWN with or without process-wide va_aliases.
+        for va_aliases in [false, true] {
+            let disjoint = [mk(&p1, 4, va_aliases), mk(&p2, 5, va_aliases)];
+            let mut w = Wave::default();
+            w.add(&metal, &disjoint[0], false, false, &miss_resolve);
+            assert_eq!(
+                w.unknown & HEAP_UNKNOWN,
+                0,
+                "va_aliases={va_aliases}: GPU-VA fallback must not poison HEAP_UNKNOWN"
+            );
+            let (planned_dj, _) = plan_with_mode(
+                &metal,
+                &disjoint,
+                true,
+                true,
+                DependencyMode::Elide,
+                dispatch_unbounded_buffers,
+                &miss_resolve,
+            );
+            assert_eq!(
+                planned_dj.active[1].1,
+                None,
+                "va_aliases={va_aliases}: disjoint GPU-VA must elide"
+            );
 
-        let overlap = [mk(&p1, 4, false), mk(&p2, 4, false)];
-        let (planned_ov, _) = plan_with_mode(
-            &metal,
-            &overlap,
-            true,
-            true,
-            DependencyMode::Elide,
-            dispatch_unbounded_buffers,
-            &miss_resolve,
-        );
-        assert_eq!(planned_ov.active[1].1, Required);
+            let overlap = [mk(&p1, 4, va_aliases), mk(&p2, 4, va_aliases)];
+            let (planned_ov, _) = plan_with_mode(
+                &metal,
+                &overlap,
+                true,
+                true,
+                DependencyMode::Elide,
+                dispatch_unbounded_buffers,
+                &miss_resolve,
+            );
+            assert_eq!(
+                planned_ov.active[1].1,
+                Required,
+                "va_aliases={va_aliases}: overlapping GPU-VA must keep barrier"
+            );
+        }
+    }
 
-        // `va_aliases = true`: MUST fail closed with HEAP_UNKNOWN and keep barrier!
-        let aliased = [mk(&p1, 4, true), mk(&p2, 5, true)];
-        let mut w_alias = Wave::default();
-        w_alias.add(&metal, &aliased[0], false, false, &miss_resolve);
-        assert_ne!(w_alias.unknown & HEAP_UNKNOWN, 0);
-        let (planned_al, _) = plan_with_mode(
+    #[test]
+    fn process_wide_va_aliases_do_not_poison_buffer_only_gpu_va_narrowing() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `base` backs `pool` for 4096 bytes.
+        let off_b = unsafe { base.add(256) };
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        metal.write_buffer(&heap, 5, &pool, off_b, 64);
+        // Same physical bytes via a second descriptor: true buffer VA alias in GPU-VA space.
+        metal.write_buffer(&heap, 6, &pool, base, 64);
+        let resolve = pool_resolver(&[&pool]);
+        let miss = |_: u64, _: u64| Option::None;
+
+        let range = |slot, writes| {
+            [HeapRange {
+                start: slot,
+                end: slot + 1,
+                writes,
+                fragment: false,
+                pool_pairs: false,
+            }]
+        };
+        let r4w = range(4, true);
+        let r5r = range(5, false);
+        let r6r = range(6, false);
+        let r4r = range(4, false);
+        let mk = |pipe, ranges, va_aliases, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Texture-only placed aliases elsewhere stamp process-wide va_aliases=true; buffer-only
+        // TitleBuffers with disjoint GPU-VA must still narrow to Buffers (not Full).
+        let dj = [
+            mk(&p1, &r4w, true, None),
+            mk(&p2, &r5r, true, BarrierBefore::TitleBuffers),
+        ];
+        let (p_dj, _) = plan_with_mode(
             &metal,
-            &aliased,
+            &dj,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_dj.planned_scope[1], PlannedScope::Buffers);
+
+        // RAW: write slot 4, read overlapping slot 6 (same GPU bytes) keeps the barrier under aliases.
+        let raw = [
+            mk(&p1, &r4w, true, None),
+            mk(&p2, &r6r, true, BarrierBefore::TitleBuffers),
+        ];
+        let (p_raw, _) = plan_with_mode(
+            &metal,
+            &raw,
             true,
             true,
             DependencyMode::Elide,
             dispatch_unbounded_buffers,
-            &miss_resolve,
+            &miss,
         );
-        assert_eq!(planned_al.active[1].1, Required);
+        assert!(
+            p_raw.active[1].1.is_set(),
+            "true buffer GPU-VA alias RAW must keep barrier, got {:?}",
+            p_raw.active[1].1
+        );
+        assert_eq!(p_raw.planned_scope[1], PlannedScope::Buffers);
+
+        // WAW / WAR under va_aliases keep the barrier.
+        let waw = [
+            mk(&p1, &r4w, true, None),
+            mk(&p2, &r4w, true, BarrierBefore::TitleBuffers),
+        ];
+        let (p_waw, _) = plan_with_mode(
+            &metal,
+            &waw,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &miss,
+        );
+        assert!(
+            p_waw.active[1].1.is_set(),
+            "WAW under va_aliases must keep barrier, got {:?}",
+            p_waw.active[1].1
+        );
+
+        let war = [
+            mk(&p1, &r4r, true, None),
+            mk(&p2, &r4w, true, BarrierBefore::TitleBuffers),
+        ];
+        let (p_war, _) = plan_with_mode(
+            &metal,
+            &war,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &miss,
+        );
+        assert!(
+            p_war.active[1].1.is_set(),
+            "WAR under va_aliases must keep barrier, got {:?}",
+            p_war.active[1].1
+        );
+
+        // Aliasing barrier never narrows.
+        let alias = [
+            mk(&p1, &r4w, true, None),
+            mk(&p2, &r5r, true, BarrierBefore::Aliasing),
+        ];
+        let (p_al, _) = plan_with_mode(
+            &metal,
+            &alias,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_al.planned_scope[1], PlannedScope::Full);
+    }
+
+    #[test]
+    fn title_va_fast_path_still_fail_closed_when_va_aliases() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (dummy_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let addr_a = 0x10_0000_0000u64;
+        let entries = [
+            GuestCompactEntry {
+                index: 0,
+                v: buffer_words(addr_a, 0, 64, buffer_dword3(true)),
+            },
+            GuestCompactEntry {
+                index: 1,
+                v: buffer_words(addr_a + 64, 0, 64, buffer_dword3(true)),
+            },
+        ];
+        heap.guest
+            .stage_entries_compact(&entries, 2, &dummy_table.buf, 8, 16);
+        heap.guest.set_va_aliases(true);
+
+        let r0 = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let r1 = [HeapRange {
+            start: 1,
+            end: 2,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: true,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: true,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Some(Vec::new()),
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        // Adjacent title VAs with zeroed page table: title-VA fast path disabled under aliases,
+        // unresolved guest slots must fail closed (keep barrier), never elide as "disjoint".
+        let chain = [mk(&p1, &r0), mk(&p2, &r1)];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &|_, _| Option::None,
+        );
+        assert_eq!(
+            planned.active[1].1,
+            Required,
+            "title-VA under va_aliases with unresolved guest slots must keep barrier"
+        );
     }
 
     #[test]
