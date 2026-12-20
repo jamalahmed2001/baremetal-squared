@@ -375,6 +375,102 @@ pub(crate) struct EnsureMemo {
     shown: Option<(usize, u64)>,
 }
 
+/// Generation-stamped dirty-set skip for `sync_named` / `ensure_sources` (no `mprotect`).
+#[derive(Default)]
+pub(crate) struct SyncNamedDirty {
+    /// Heap start → (pool_gen, rv_epoch, mirrored_ver, images_ver, indices_fp, dirty slots).
+    heaps: HashMap<u64, SyncNamedStamp>,
+    hits: u64,
+}
+
+#[derive(Default)]
+struct SyncNamedStamp {
+    pool_gen: u64,
+    rv_epoch: u64,
+    mirrored_ver: u64,
+    images_ver: u64,
+    indices_fp: u64,
+    dirty: HashSet<usize>,
+}
+
+impl SyncNamedDirty {
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub(crate) fn mark_dirty(&mut self, heap: u64, index: usize) {
+        self.heaps.entry(heap).or_default().dirty.insert(index);
+    }
+
+    pub(crate) fn mark_all_dirty(&mut self, heap: u64) {
+        if let Some(s) = self.heaps.get_mut(&heap) {
+            s.indices_fp = s.indices_fp.wrapping_add(1);
+            s.dirty.clear();
+        }
+    }
+
+    fn indices_fp(indices: &[usize]) -> u64 {
+        const MUL: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = 0x243f_6a88_85a3_08d3u64;
+        h = (h.rotate_left(5) ^ indices.len() as u64).wrapping_mul(MUL);
+        for &i in indices {
+            h = (h.rotate_left(5) ^ i as u64).wrapping_mul(MUL);
+        }
+        h
+    }
+
+    /// Returns indices that still need ensure. Empty means the whole set can be skipped.
+    pub(crate) fn filter_indices(
+        &mut self,
+        heap: u64,
+        indices: &[usize],
+        pool_gen: u64,
+        rv_epoch: u64,
+        mirrored_ver: u64,
+        images_ver: u64,
+    ) -> Option<Vec<usize>> {
+        let fp = Self::indices_fp(indices);
+        let Some(s) = self.heaps.get_mut(&heap) else {
+            return None;
+        };
+        if s.pool_gen != pool_gen
+            || s.rv_epoch != rv_epoch
+            || s.mirrored_ver != mirrored_ver
+            || s.images_ver != images_ver
+            || s.indices_fp != fp
+        {
+            return None;
+        }
+        if s.dirty.is_empty() {
+            self.hits = self.hits.saturating_add(1);
+            return Some(Vec::new());
+        }
+        let out: Vec<usize> = indices.iter().copied().filter(|i| s.dirty.contains(i)).collect();
+        if out.is_empty() {
+            self.hits = self.hits.saturating_add(1);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn commit(
+        &mut self,
+        heap: u64,
+        indices: &[usize],
+        pool_gen: u64,
+        rv_epoch: u64,
+        mirrored_ver: u64,
+        images_ver: u64,
+    ) {
+        let s = self.heaps.entry(heap).or_default();
+        s.pool_gen = pool_gen;
+        s.rv_epoch = rv_epoch;
+        s.mirrored_ver = mirrored_ver;
+        s.images_ver = images_ver;
+        s.indices_fp = Self::indices_fp(indices);
+        s.dirty.clear();
+    }
+}
+
 /// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct Sources {
@@ -1273,6 +1369,7 @@ pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     scratch: Vec<u8>,
     readable_heaps: HashMap<u64, bool>,
     reval_tlb: MapCache,
+    pub(crate) sync_named_dirty: SyncNamedDirty,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
@@ -1284,6 +1381,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
             scratch: Vec::with_capacity(CBV_BYTES),
             readable_heaps: HashMap::default(),
             reval_tlb: MapCache::default(),
+            sync_named_dirty: SyncNamedDirty::default(),
         }
     }
 }
@@ -4807,7 +4905,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         rs.held.extend(self.held.segments().cloned());
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
-        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps, reval_tlb } = &mut rs;
+        let HeldRevalScratch {
+            held,
+            hashed,
+            records_hashed,
+            scratch,
+            readable_heaps,
+            reval_tlb,
+            sync_named_dirty: _,
+        } = &mut rs;
         hashed.clear();
         records_hashed.clear();
         readable_heaps.clear();
@@ -5872,6 +5978,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
         let object_epoch = crate::resource::object_epoch();
         let rv_epoch_now = self.host.resources_epoch();
+        let pool_gen = self.host.memory().generation();
         let has_covered = !self.covered.is_empty();
         let cold_heap_evict = self.cold_heap_evict;
         let mut slow = std::mem::take(&mut self.ensure_slow_scratch);
@@ -5879,11 +5986,30 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut touch_covered = std::mem::take(&mut self.budget.ensure_touch_scratch);
         touch_covered.clear();
 
+        let (images_ver_now, mirrored_ver_now) = {
+            let images = heap.images.borrow();
+            let mirrored = heap.mirrored.borrow();
+            (images.of.version(), mirrored.version())
+        };
+        let all_indices = indices;
+        let dirty_subset = self.held_reval_scratch.sync_named_dirty.filter_indices(
+            heap.start,
+            all_indices,
+            pool_gen,
+            rv_epoch_now,
+            mirrored_ver_now,
+            images_ver_now,
+        );
+        if let Some(ref v) = dirty_subset
+            && v.is_empty()
+        {
+            return found;
+        }
+        let indices: &[usize] = dirty_subset.as_deref().unwrap_or(all_indices);
+
         {
             let images = heap.images.borrow();
             let mirrored = heap.mirrored.borrow();
-            let images_ver_now = images.of.version();
-            let mirrored_ver_now = mirrored.version();
             let mut images_cur = images.of.cursor();
             let mut mirrored_cur = mirrored.cursor();
             let dense = self.ensure_dense.entry(heap.start).or_default();
@@ -6181,6 +6307,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 "heap-indexed draws and the textures their constants name (BAREMETAL_BAKE_SOURCES)"
             );
         }
+        self.held_reval_scratch.sync_named_dirty.commit(
+            heap.start,
+            all_indices,
+            pool_gen,
+            rv_epoch_now,
+            mirrored_ver_now,
+            images_ver_now,
+        );
         found
     }
 
@@ -6620,6 +6754,52 @@ mod tests {
         /// Runs between the decode of the collected misses and their make pass in
         /// [`Title::ensure_sources_with_fast`]: a test stands in for the title rewriting a slot there.
         pub(super) static AFTER_MISS_DECODE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn sync_named_dirty_skips_clean_set_and_busts_on_slot_or_gen() {
+        let mut dirty = SyncNamedDirty::default();
+        let indices = [1usize, 5, 9, 40];
+        dirty.commit(0x1000, &indices, 3, 4, 5, 6);
+        assert_eq!(
+            dirty.filter_indices(0x1000, &indices, 3, 4, 5, 6),
+            Some(vec![]),
+            "unchanged generation-stamped set must skip"
+        );
+        assert_eq!(dirty.hits(), 1);
+
+        // Pool remap / resource epoch must force a full re-check.
+        assert_eq!(dirty.filter_indices(0x1000, &indices, 99, 4, 5, 6), None);
+        assert_eq!(dirty.filter_indices(0x1000, &indices, 3, 99, 5, 6), None);
+
+        dirty.commit(0x1000, &indices, 3, 4, 5, 6);
+        dirty.mark_dirty(0x1000, 9);
+        assert_eq!(
+            dirty.filter_indices(0x1000, &indices, 3, 4, 5, 6),
+            Some(vec![9]),
+            "dirty slot must remain visible"
+        );
+        dirty.commit(0x1000, &indices, 3, 4, 5, 6);
+        dirty.mark_all_dirty(0x1000);
+        assert_eq!(
+            dirty.filter_indices(0x1000, &indices, 3, 4, 5, 6),
+            None,
+            "mark_all_dirty must invalidate the stamp"
+        );
+    }
+
+    #[test]
+    fn sync_named_dirty_break_and_revert_observes_texture_mutation() {
+        let mut dirty = SyncNamedDirty::default();
+        let indices = [0usize, 1, 2];
+        dirty.commit(7, &indices, 1, 1, 1, 1);
+        assert_eq!(dirty.filter_indices(7, &indices, 1, 1, 1, 1), Some(vec![]));
+        // Texture mutation → mark dirty slot 1 (as register/replace would).
+        dirty.mark_dirty(7, 1);
+        let need = dirty.filter_indices(7, &indices, 1, 1, 1, 1).expect("stamp still valid");
+        assert_eq!(need, vec![1], "mutated slot must be re-ensured");
+        dirty.commit(7, &indices, 1, 1, 2, 1); // mirrored_ver bumped after remirror
+        assert_eq!(dirty.filter_indices(7, &indices, 1, 1, 2, 1), Some(vec![]));
     }
 
     /// `ENSURE_FAST=verify` (#31, #97): a slot read as a non-texture and rewritten by the title to a

@@ -1225,6 +1225,171 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 }
 
+/// Generation-stamped 64-slot dirty-range skip for remirror (no `mprotect`).
+#[derive(Default)]
+pub(super) struct RemirrorSkip {
+    heaps: baremetal_core::fast_hash::HashMap<*const (), HeapBlocks>,
+    hits: u64,
+}
+
+struct HeapBlocks {
+    blocks: Vec<BlockSkip>,
+}
+
+#[derive(Clone, Copy)]
+struct BlockSkip {
+    hash: u64,
+    deps: table_clean::Dependencies,
+    dirty: bool,
+}
+
+impl Default for BlockSkip {
+    fn default() -> Self {
+        Self {
+            hash: 0,
+            deps: table_clean::Dependencies {
+                memory: 0,
+                resources: 0,
+                spans: 0,
+            },
+            dirty: true,
+        }
+    }
+}
+
+impl RemirrorSkip {
+    pub(super) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    fn heap_mut(&mut self, heap: *const (), blocks: usize) -> &mut HeapBlocks {
+        self.heaps.entry(heap).or_insert_with(|| HeapBlocks {
+            blocks: vec![BlockSkip::default(); blocks.max(1)],
+        })
+    }
+
+    pub(super) fn commit_block(
+        &mut self,
+        heap: *const (),
+        block: usize,
+        hash: u64,
+        deps: table_clean::Dependencies,
+    ) {
+        let h = self.heap_mut(heap, block + 1);
+        if h.blocks.len() <= block {
+            h.blocks.resize(block + 1, BlockSkip::default());
+        }
+        h.blocks[block] = BlockSkip {
+            hash,
+            deps,
+            dirty: false,
+        };
+    }
+
+    pub(super) fn mark_dirty(&mut self, heap: *const (), slot: usize) {
+        let block = slot >> 6;
+        let Some(h) = self.heaps.get_mut(&heap) else {
+            return;
+        };
+        if let Some(b) = h.blocks.get_mut(block) {
+            b.dirty = true;
+        }
+    }
+
+    pub(super) fn mark_range_dirty(&mut self, heap: *const (), first: usize, end: usize) {
+        if end <= first {
+            return;
+        }
+        let Some(h) = self.heaps.get_mut(&heap) else {
+            return;
+        };
+        let lo = first >> 6;
+        let hi = (end - 1) >> 6;
+        for b in lo..=hi {
+            if let Some(block) = h.blocks.get_mut(b) {
+                block.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn block_is_skippable(
+        &mut self,
+        heap: *const (),
+        block: usize,
+        live_hash: u64,
+        deps: table_clean::Dependencies,
+    ) -> bool {
+        let Some(h) = self.heaps.get(&heap) else {
+            return false;
+        };
+        let Some(b) = h.blocks.get(block) else {
+            return false;
+        };
+        if b.dirty || b.deps != deps || b.hash != live_hash {
+            return false;
+        }
+        self.hits = self.hits.saturating_add(1);
+        true
+    }
+
+    pub(super) fn filter_gaps(
+        &mut self,
+        heap: *const (),
+        gaps: &[(usize, usize)],
+        deps: table_clean::Dependencies,
+        mut live_hash: impl FnMut(usize) -> Option<u64>,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(mut at, end) in gaps {
+            while at < end {
+                let aligned = (at & 63) == 0 && at + 64 <= end;
+                if aligned {
+                    let block = at >> 6;
+                    if let Some(h) = live_hash(block)
+                        && self.block_is_skippable(heap, block, h, deps)
+                    {
+                        at += 64;
+                        continue;
+                    }
+                    let next = at + 64;
+                    push_remirror_gap(&mut out, at, next.min(end));
+                    at = next;
+                } else {
+                    let next = ((at + 63) & !63).min(end);
+                    push_remirror_gap(&mut out, at, next);
+                    at = next;
+                }
+            }
+        }
+        out
+    }
+}
+
+fn push_remirror_gap(out: &mut Vec<(usize, usize)>, at: usize, end: usize) {
+    if at >= end {
+        return;
+    }
+    match out.last_mut() {
+        Some(last) if last.1 == at => last.1 = end,
+        _ => out.push((at, end)),
+    }
+}
+
+/// Cheap 64-slot header digest over bytes 0..12 of each 32-byte descriptor (no CRC required).
+pub(super) fn hash_block_headers(base: *const u8) -> u64 {
+    const MUL: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = 0x243f_6a88_85a3_08d3u64;
+    for i in 0..64usize {
+        // SAFETY: caller guarantees `base..base+2048` readable.
+        let p = unsafe { base.add(i * 32) };
+        let lo = unsafe { u64::from_le_bytes(p.cast::<[u8; 8]>().read_volatile()) };
+        let mid = unsafe { u32::from_le_bytes(p.add(8).cast::<[u8; 4]>().read_volatile()) };
+        h = (h.rotate_left(5) ^ lo).wrapping_mul(MUL);
+        h = (h.rotate_left(5) ^ u64::from(mid)).wrapping_mul(MUL);
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3063,4 +3228,95 @@ mod tests {
         let _ = slots;
     }
 
+    #[test]
+    fn remirror_skip_digests_skip_unchanged_blocks_and_bust_on_mutation() {
+        let deps = table_clean::Dependencies {
+            memory: 1,
+            resources: 2,
+            spans: 3,
+        };
+        let mut skip = RemirrorSkip::default();
+        let heap = 0x1 as *const ();
+        // Commit two clean 64-slot blocks.
+        skip.commit_block(heap, 0, 0x1111, deps);
+        skip.commit_block(heap, 1, 0x2222, deps);
+        assert!(skip.block_is_skippable(heap, 0, 0x1111, deps));
+        assert!(skip.block_is_skippable(heap, 1, 0x2222, deps));
+        assert_eq!(skip.hits(), 2);
+
+        // Guest store changes block 1 hash → must not skip.
+        assert!(!skip.block_is_skippable(heap, 1, 0x9999, deps));
+        // Block 0 still skips.
+        assert!(skip.block_is_skippable(heap, 0, 0x1111, deps));
+
+        // Deps bump (remap / resource epoch / spans_replaced) busts all skips.
+        let bumped = table_clean::Dependencies {
+            memory: 2,
+            ..deps
+        };
+        assert!(!skip.block_is_skippable(heap, 0, 0x1111, bumped));
+
+        // Explicit dirty mark (descriptor write / invalidate) busts that block.
+        skip.commit_block(heap, 0, 0x1111, deps);
+        skip.mark_dirty(heap, 10);
+        assert!(!skip.block_is_skippable(heap, 0, 0x1111, deps));
+        assert!(skip.block_is_skippable(heap, 1, 0x2222, deps));
+    }
+
+    #[test]
+    fn remirror_skip_filter_gaps_drops_only_clean_aligned_blocks() {
+        let deps = table_clean::Dependencies {
+            memory: 1,
+            resources: 1,
+            spans: 1,
+        };
+        let mut skip = RemirrorSkip::default();
+        let heap = 0x2 as *const ();
+        skip.commit_block(heap, 0, 0xAAAA, deps);
+        skip.commit_block(heap, 1, 0xBBBB, deps);
+        // Gap covers 0..128 (two blocks). Live digest of both matches → empty gaps.
+        let gaps = skip.filter_gaps(
+            heap,
+            &[(0, 128)],
+            deps,
+            |block| Some(if block == 0 { 0xAAAA } else { 0xBBBB }),
+        );
+        assert!(gaps.is_empty(), "unchanged blocks must be dropped from the remirror scan");
+
+        // Mutate block 1 only → gap becomes 64..128.
+        let gaps = skip.filter_gaps(
+            heap,
+            &[(0, 128)],
+            deps,
+            |block| Some(if block == 0 { 0xAAAA } else { 0xDEAD }),
+        );
+        assert_eq!(gaps, vec![(64, 128)]);
+    }
+
+    #[test]
+    fn remirror_skip_break_and_revert_observes_every_descriptor_write() {
+        let deps = table_clean::Dependencies {
+            memory: 4,
+            resources: 5,
+            spans: 6,
+        };
+        let mut skip = RemirrorSkip::default();
+        let heap = 0x3 as *const ();
+        let mut hashes = [0x10u64, 0x20, 0x30];
+        for (b, &h) in hashes.iter().enumerate() {
+            skip.commit_block(heap, b, h, deps);
+        }
+        // Simulated guest write to slot 70 (block 1).
+        hashes[1] ^= 0xFF;
+        skip.mark_dirty(heap, 70);
+        let gaps = skip.filter_gaps(heap, &[(0, 192)], deps, |b| Some(hashes[b]));
+        assert!(
+            gaps.iter().any(|&(a, e)| a <= 70 && 70 < e),
+            "descriptor write at slot 70 must remain in a remirror gap: {gaps:?}"
+        );
+        // Re-commit after remirror observes the write.
+        skip.commit_block(heap, 1, hashes[1], deps);
+        let gaps = skip.filter_gaps(heap, &[(0, 192)], deps, |b| Some(hashes[b]));
+        assert!(gaps.is_empty());
+    }
 }
