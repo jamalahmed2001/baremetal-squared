@@ -2767,17 +2767,22 @@ impl crate::metal::Metal {
             }
         };
         let next = cache.pre_build_serial.wrapping_add(1);
-        if !queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
-            cache.order_errors = cache.order_errors.saturating_add(1);
-            HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
-            return Err(Fallback::MetalBuildFailed);
+        match queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
+            crate::metal::SignalEventOutcome::Signaled => {
+                cache.pre_build_serial = next;
+                if cache.pending_cb.is_some() {
+                    cache.flush_pending_builds();
+                }
+                cache.pending_pre_wait = next;
+                Ok(())
+            }
+            crate::metal::SignalEventOutcome::AlreadyIdle => Ok(()),
+            crate::metal::SignalEventOutcome::Failed => {
+                cache.order_errors = cache.order_errors.saturating_add(1);
+                HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+                Err(Fallback::MetalBuildFailed)
+            }
         }
-        cache.pre_build_serial = next;
-        if cache.pending_cb.is_some() {
-            cache.flush_pending_builds();
-        }
-        cache.pending_pre_wait = next;
-        Ok(())
     }
 
     /// Invalidate BLAS/TLAS output at `guest_va` after a failed order/signal/build.

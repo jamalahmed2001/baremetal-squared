@@ -532,14 +532,28 @@ impl Queue {
             }
         });
     }
+}
 
+/// Outcome of [`Queue::signal_event_gpu`]: distinguishes an already-idle queue (no wait needed)
+/// from a real command-buffer allocation failure (which callers must treat as fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalEventOutcome {
+    /// A signal command buffer was committed for `(event, val)`; wait on `val`.
+    Signaled,
+    /// All prior work on the queue has already completed on the GPU; no wait needed.
+    AlreadyIdle,
+    /// Metal could not allocate a command buffer to signal the event; fail closed.
+    Failed,
+}
+
+impl Queue {
     /// GPU-only ordering barrier (zero CPU stall): signal `(event, val)` after all work already
-    /// committed to this queue completes on the GPU. Returns `true` if a signal CB was committed.
+    /// committed to this queue completes on the GPU.
     pub fn signal_event_gpu(
         &self,
         event: &ProtocolObject<dyn MTLSharedEvent>,
         val: u64,
-    ) -> bool {
+    ) -> SignalEventOutcome {
         let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
         objc2::rc::autoreleasepool(|_| {
             crate::gfx::async_encode::drain();
@@ -549,7 +563,7 @@ impl Queue {
                     && let Some(qf) = self.7.borrow().clone()
                 {
                     let Some(cb) = self.0.commandBuffer() else {
-                        return false;
+                        return SignalEventOutcome::Failed;
                     };
                     let pending = self.pending_event_seq();
                     if pending > 0 && self.2.signaledValue() < pending {
@@ -563,25 +577,25 @@ impl Queue {
                     self.clear_last_enc_render();
                     cb.encodeSignalEvent_value(ev, val);
                     cb.commit();
-                    return true;
+                    return SignalEventOutcome::Signaled;
                 }
                 let target = self.3.get();
                 if target == 0 || self.2.signaledValue() >= target {
-                    return false;
+                    return SignalEventOutcome::AlreadyIdle;
                 }
                 if let Some(cb) = self.0.commandBuffer() {
                     cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
                     cb.encodeSignalEvent_value(ev, val);
                     cb.commit();
-                    return true;
+                    return SignalEventOutcome::Signaled;
                 }
-                false
+                SignalEventOutcome::Failed
             } else if let Some(cb) = self.0.commandBuffer() {
                 cb.encodeSignalEvent_value(ev, val);
                 cb.commit();
-                true
+                SignalEventOutcome::Signaled
             } else {
-                false
+                SignalEventOutcome::Failed
             }
         })
     }
@@ -2293,8 +2307,9 @@ mod tests {
         let _ = q.queue_fence(&m.dev).expect("queue fence");
         q.set_fence_started(true);
         let ev = crate::gfx::track_event(m.dev.newSharedEvent().expect("shared event"));
-        assert!(
+        assert_eq!(
             q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 1),
+            SignalEventOutcome::Signaled,
             "fence-started path must commit a signal CB"
         );
         let start = std::time::Instant::now();
