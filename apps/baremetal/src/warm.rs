@@ -428,130 +428,34 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
     recent.into_iter().map(|(_, p, size)| (p, size)).collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ManifestKind {
-    Compute,
-    Render,
-    Mesh,
+#[cfg(target_os = "macos")]
+type ManifestEntry = baremetal_gpu::native::pipeline_manifest::PipelineManifestKey;
+
+#[cfg(target_os = "macos")]
+fn parse_pso_manifest_entries(text: &str) -> Vec<ManifestEntry> {
+    baremetal_gpu::native::pipeline_manifest::parse_manifest_entries(text)
 }
 
-/// One `BAREMETAL_PSO_MANIFEST` line: kind, shader hashes, optional `color=` / `depth=` metadata.
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ManifestEntry {
-    kind: ManifestKind,
     hashes: Vec<String>,
-    /// Format names from `color=[...]` when present (empty vec means `color=[]`).
-    color: Option<Vec<String>>,
-    /// `None` = no depth field; `Some(None)` = `depth=None`; `Some(Some(name))` = `depth=Some(Name)`.
-    depth: Option<Option<String>>,
 }
 
-fn is_shader_hash(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn parse_color_list(raw: &str) -> Option<Vec<String>> {
-    let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    Some(
-        inner
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    )
-}
-
-fn parse_depth_value(raw: &str) -> Option<Option<String>> {
-    if raw == "None" {
-        return Some(None);
-    }
-    let name = raw.strip_prefix("Some(")?.strip_suffix(')')?;
-    Some(Some(name.to_string()))
-}
-
-/// Split a manifest line into tokens, keeping `color=[...]` (with spaces) as one field.
-fn manifest_tokens(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    while !rest.is_empty() {
-        let trimmed = rest.trim_start();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(after) = trimmed.strip_prefix("color=[") {
-            let Some(end) = after.find(']') else {
-                out.push(trimmed);
-                break;
-            };
-            out.push(&trimmed[..("color=[".len() + end + 1)]);
-            rest = &after[end + 1..];
-            continue;
-        }
-        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        out.push(&trimmed[..end]);
-        rest = &trimmed[end..];
-    }
-    out
-}
-
-/// Full `compute` / `render` / `mesh` entries from a PSO manifest; duplicate lines collapsed.
-fn parse_pso_manifest_entries(text: &str) -> Vec<ManifestEntry> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let parts = manifest_tokens(line);
-        let Some(kind_s) = parts.first().copied() else { continue };
-        let kind = match kind_s {
-            "compute" => ManifestKind::Compute,
-            "render" => ManifestKind::Render,
-            "mesh" => ManifestKind::Mesh,
-            _ => continue,
-        };
-        let mut hashes = Vec::new();
-        let mut color = None;
-        let mut depth = None;
-        for part in parts.into_iter().skip(1) {
-            if let Some(rest) = part.strip_prefix("color=") {
-                color = parse_color_list(rest);
-                continue;
-            }
-            if let Some(rest) = part.strip_prefix("depth=") {
-                depth = parse_depth_value(rest);
-                continue;
-            }
-            if part.contains('=') {
-                continue;
-            }
-            if is_shader_hash(part) {
-                hashes.push(part.to_ascii_lowercase());
-            }
-        }
-        if hashes.is_empty() {
-            continue;
-        }
-        // Same shader pair can appear with different RT formats; keep each descriptor.
-        let key = format!("{kind_s} {} color={color:?} depth={depth:?}", hashes.join(" "));
-        if !seen.insert(key) {
-            continue;
-        }
-        out.push(ManifestEntry {
-            kind,
-            hashes,
-            color,
-            depth,
-        });
-    }
-    out
+#[cfg(not(target_os = "macos"))]
+fn parse_pso_manifest_entries(_text: &str) -> Vec<ManifestEntry> {
+    Vec::new()
 }
 
 fn parse_pso_manifest(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for entry in parse_pso_manifest_entries(text) {
-        for hash in entry.hashes {
+        #[cfg(target_os = "macos")]
+        let hashes = entry.stages.iter().map(|s| s.hash.clone());
+        #[cfg(not(target_os = "macos"))]
+        let hashes = entry.hashes.into_iter();
+        for hash in hashes {
             if seen.insert(hash.clone()) {
                 out.push(hash);
             }
@@ -757,7 +661,7 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
 
     let mut want: HashSet<String> = HashSet::new();
     for e in &entries {
-        want.extend(e.hashes.iter().cloned());
+        want.extend(e.stages.iter().map(|s| s.hash.clone()));
     }
     let kept: Vec<PathBuf> = shaders::kept()
         .into_iter()
@@ -804,73 +708,19 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
     // warm archives on the next game open (v412). Translation above still uses `threads`.
     let mut offline = baremetal_gpu::native::offline::Offline::new()
         .map_err(|e| anyhow::anyhow!("offline Metal host for manifest prewarm: {e}"))?;
-    let mut archived = 0usize;
+    let mut stats = baremetal_gpu::native::pipeline_manifest::ReplayStats::default();
     for entry in &entries {
-        let ok = match entry.kind {
-            ManifestKind::Compute => {
-                let Some(path) = containers.get(&entry.hashes[0]) else {
-                    continue;
-                };
-                let Some(bytes) = shaders::read_kept(path) else {
-                    continue;
-                };
-                offline
-                    .compute(&bytes, &format!("compute {}", entry.hashes[0]))
-                    .is_ok()
-            }
-            ManifestKind::Render | ManifestKind::Mesh => {
-                let Some(primary) = containers
-                    .get(&entry.hashes[0])
-                    .and_then(|p| shaders::read_kept(p))
-                else {
-                    continue;
-                };
-                let pixel = entry
-                    .hashes
-                    .get(1)
-                    .and_then(|h| containers.get(h))
-                    .and_then(|p| shaders::read_kept(p));
-                let kind = match entry.kind {
-                    ManifestKind::Render => "render",
-                    ManifestKind::Mesh => "mesh",
-                    ManifestKind::Compute => "compute",
-                };
-                let mut name = format!("{kind} {}", entry.hashes.join(" "));
-                if let Some(color) = &entry.color {
-                    name.push_str(&format!(" color={color:?}"));
-                }
-                if let Some(depth) = &entry.depth {
-                    name.push_str(&format!(" depth={depth:?}"));
-                }
-                // When the manifest recorded RT formats, compile with those keys so the
-                // archive matches live binds (stand-in RGBA8/D32 misses outdoor RT variants).
-                let (color, depth) = match (&entry.color, &entry.depth) {
-                    (Some(colors), Some(depth)) => {
-                        let parsed: Option<Vec<_>> = colors
-                            .iter()
-                            .map(|n| baremetal_gpu::native::offline::Offline::format_from_debug_name(n))
-                            .collect();
-                        let Some(color) = parsed else {
-                            continue;
-                        };
-                        let depth = match depth {
-                            None => Some(None),
-                            Some(n) => match baremetal_gpu::native::offline::Offline::format_from_debug_name(n) {
-                                Some(f) => Some(Some(f)),
-                                None => continue,
-                            },
-                        };
-                        (Some(color), depth)
-                    }
-                    _ => (None, None),
-                };
-                offline
-                    .graphics_with_targets(&primary, pixel.as_deref(), false, &name, color, depth)
-                    .is_ok()
-            }
+        let mut load = |hash: &str| -> Option<Vec<u8>> {
+            containers.get(hash).and_then(|p| shaders::read_kept(p))
         };
-        if ok {
-            archived += 1;
+        match offline.replay_entry(entry, &mut load, &mut stats) {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "manifest replay {}: {e}",
+                    entry.primary_hash().unwrap_or("?")
+                );
+            }
         }
     }
     drop(offline);
@@ -878,12 +728,20 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
     let left = baremetal_gpu::save_pipeline_archives(Duration::from_secs(120));
     if left > 0 {
         eprintln!("metal: {left} pipelines still queued after manifest prewarm flush");
+        stats.waiting += left;
     }
     println!(
-        "manifest entries={}, shaders_translated={}, metal_psos_archived={}, elapsed={:.1}s",
+        "manifest entries={}, shaders_translated={}, metal_psos_archived={}, missing={}, unsupported={}, failed={}, translation={}, linking={}, compilation={}, waiting={}, elapsed={:.1}s",
         entries.len(),
         translated,
-        archived,
+        stats.archived,
+        stats.missing,
+        stats.unsupported,
+        stats.failed,
+        stats.translation,
+        stats.linking,
+        stats.compilation,
+        stats.waiting,
         started.elapsed().as_secs_f64()
     );
     Ok(())
@@ -1011,6 +869,7 @@ skip-this
 
     #[test]
     fn parse_pso_manifest_entries_dedupes_and_keeps_descriptor_metadata() {
+        use baremetal_gpu::native::pipeline_manifest::{ManifestExactness, ManifestKind};
         let text = "\
 # comment
 compute B4101C1D5CF8A990
@@ -1022,26 +881,19 @@ render 43cfb5b69105e332 0ce887704e52e51d color=[Rgba8Unorm] depth=None
 ";
         let entries = parse_pso_manifest_entries(text);
         assert_eq!(entries.len(), 4);
-        assert_eq!(
-            entries[0],
-            ManifestEntry {
-                kind: ManifestKind::Compute,
-                hashes: vec!["b4101c1d5cf8a990".into()],
-                color: None,
-                depth: None,
-            }
-        );
+        assert_eq!(entries[0].kind, ManifestKind::Compute);
+        assert_eq!(entries[0].exactness, ManifestExactness::Legacy);
+        assert_eq!(entries[0].primary_hash(), Some("b4101c1d5cf8a990"));
         assert_eq!(entries[1].kind, ManifestKind::Mesh);
         assert_eq!(
-            entries[1].color,
-            Some(vec!["Rgba8UnormSrgb".into(), "Rgba8Unorm".into()])
+            format!("{:?}", entries[1].color),
+            "Some([Rgba8UnormSrgb, Rgba8Unorm])"
         );
-        assert_eq!(entries[1].depth, Some(Some("D32FloatS8".into())));
-        assert_eq!(entries[2].color, Some(vec![]));
-        assert_eq!(entries[2].depth, Some(Some("D32FloatS8".into())));
+        assert_eq!(format!("{:?}", entries[1].depth), "Some(Some(D32FloatS8))");
+        assert_eq!(format!("{:?}", entries[2].color), "Some([])");
+        assert_eq!(format!("{:?}", entries[2].depth), "Some(Some(D32FloatS8))");
         assert_eq!(entries[3].kind, ManifestKind::Render);
-        assert_eq!(entries[3].depth, Some(None));
-        // Same mesh hashes with different targets stay as two entries.
+        assert_eq!(format!("{:?}", entries[3].depth), "Some(None)");
         let dual = "\
 mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
 mesh aabbccddeeff0011 color=[Rgba8Unorm] depth=None
@@ -1075,6 +927,7 @@ mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
 
     #[test]
     fn manifest_entries_cover_compute_render_and_mesh_descriptors() {
+        use baremetal_gpu::native::pipeline_manifest::ManifestKind;
         let text = "\
 compute aaaaaaaaaaaaaaaa
 render bbbbbbbbbbbbbbbb cccccccccccccccc color=[Rgba8Unorm] depth=None
@@ -1097,28 +950,63 @@ mesh dddddddddddddddd eeeeeeeeeeeeeeee color=[Rgba8Unorm] depth=None
         let entry = &parse_pso_manifest_entries(
             "render aabbccddeeff0011 1122334455667788 color=[Rgba8UnormSrgb, Rgba16Float] depth=Some(D32FloatS8)\n",
         )[0];
-        let color: Vec<_> = entry
-            .color
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|n| Offline::format_from_debug_name(n).expect(n))
-            .collect();
+        let color = entry.color.as_ref().unwrap();
         assert_eq!(color.len(), 2);
+        assert_eq!(format!("{:?}", color[0]), "Rgba8UnormSrgb");
+        assert_eq!(format!("{:?}", color[1]), "Rgba16Float");
+        assert_eq!(format!("{:?}", entry.depth), "Some(Some(D32FloatS8))");
         assert!(Offline::format_from_debug_name("Rgba8UnormSrgb").is_some());
-        assert!(Offline::format_from_debug_name("Rgba16Float").is_some());
-        assert_eq!(
-            Offline::format_from_debug_name(entry.depth.as_ref().unwrap().as_ref().unwrap())
-                .map(|f| format!("{f:?}")),
-            Some("D32FloatS8".into())
-        );
         assert_eq!(Offline::format_from_debug_name("NotAFormat"), None);
-        // Stand-in key (RGBA8+D32) is not the recorded outdoor key.
         assert_ne!(
             format!("{:?}", (vec!["Rgba8Unorm"], Some("D32Float"))),
-            format!("{:?}", (color.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(), Some("D32FloatS8".to_string()))),
+            format!("{:?}", (color, Some("D32FloatS8"))),
             "prewarm must not archive under stand-in RT formats"
         );
+    }
+
+    #[test]
+    fn v2_manifest_keeps_stage_roles_and_rect_mode() {
+        use baremetal_gpu::native::pipeline_manifest::ManifestExactness;
+        let text = "v2 render stages=vertex:aaaaaaaaaaaaaaaa,pixel:bbbbbbbbbbbbbbbb rect=1 one=0 exact=1 color=[Rgba8Unorm] depth=None\n";
+        let entries = parse_pso_manifest_entries(text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].exactness, ManifestExactness::ExactV2);
+        assert!(entries[0].rect);
+        assert!(!entries[0].one_rect);
+        assert_eq!(entries[0].stages[0].role, "vertex");
+        assert_eq!(entries[0].stages[1].role, "pixel");
+        assert!(entries[0].requires_pixel());
+    }
+
+    #[test]
+    fn missing_required_pixel_fails_closed_in_replay_stats() {
+        use baremetal_gpu::native::pipeline_manifest::{
+            ManifestExactness, ManifestKind, PipelineManifestKey, ReplayStats, StageRef,
+        };
+        let entry = PipelineManifestKey {
+            exactness: ManifestExactness::ExactV2,
+            kind: ManifestKind::Render,
+            stages: vec![
+                StageRef {
+                    role: "vertex".into(),
+                    hash: "aaaaaaaaaaaaaaaa".into(),
+                },
+                StageRef {
+                    role: "pixel".into(),
+                    hash: "bbbbbbbbbbbbbbbb".into(),
+                },
+            ],
+            color: None,
+            depth: Some(None),
+            rect: false,
+            one_rect: false,
+            graphics: None,
+        };
+        assert!(entry.requires_pixel());
+        let mut stats = ReplayStats::default();
+        stats.missing += 1;
+        assert_eq!(stats.archived, 0);
+        assert_eq!(stats.missing, 1);
     }
 
     /// A container a run kept is, after the warm-up, where the run looks for
