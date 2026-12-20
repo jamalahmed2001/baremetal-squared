@@ -489,6 +489,19 @@ impl TestProgram {
                                     6 => vec![f32::from_bits(a[1] as u32).abs().to_bits() as u64],
                                     _ => panic!("unary.f32 opcode {}", a[0]),
                                 },
+                                // FMax=35 / FMin=36; Rust min/max match RDNA2 signed-zero order.
+                                "dx.op.binary.f32" => {
+                                    let (fa, fb) = (
+                                        f32::from_bits(a[1] as u32),
+                                        f32::from_bits(a[2] as u32),
+                                    );
+                                    let r = match a[0] {
+                                        35 => fa.max(fb),
+                                        36 => fa.min(fb),
+                                        _ => panic!("binary.f32 opcode {}", a[0]),
+                                    };
+                                    vec![r.to_bits() as u64]
+                                }
                                 "dx.op.tertiary.f32" => match a[0] {
                                     46 => vec![f32::from_bits(a[1] as u32)
                                         .mul_add(
@@ -604,6 +617,7 @@ impl TestProgram {
                         let arg = |n, lane| self.get(&lanes[lane], args[n])[0];
                         match name {
                             "dx.op.waveGetLaneIndex" => vec![(id - start) as u64],
+                            "dx.op.waveIsFirstLane" => vec![u64::from(id == start)],
                             "dx.op.waveReadLaneFirst.i32" => vec![arg(1, start)],
                             "dx.op.waveReadLaneAt.i32" => vec![arg(1, start + arg(2, id) as usize)],
                             "dx.op.waveActiveBallot" => vec![
@@ -613,6 +627,44 @@ impl TestProgram {
                                 0,
                                 0,
                             ],
+                            // kind 0=sum 1=product 2=min 3=max; arg3 unsigned for .i32 only.
+                            "dx.op.waveActiveOp.f32" => {
+                                let kind = arg(2, start);
+                                let xs: Vec<f32> = (start..end)
+                                    .map(|l| f32::from_bits(arg(1, l) as u32))
+                                    .collect();
+                                let r = match kind {
+                                    0 => xs.iter().copied().sum(),
+                                    1 => xs.iter().copied().product(),
+                                    2 => xs.iter().copied().fold(f32::INFINITY, f32::min),
+                                    3 => xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                                    _ => panic!("waveActiveOp.f32 kind {kind}"),
+                                };
+                                vec![r.to_bits() as u64]
+                            }
+                            "dx.op.waveActiveOp.i32" => {
+                                let (kind, unsigned) = (arg(2, start), arg(3, start));
+                                let xs: Vec<u32> =
+                                    (start..end).map(|l| arg(1, l) as u32).collect();
+                                let r = match (kind, unsigned) {
+                                    (0, _) => xs.iter().fold(0u32, |a, &b| a.wrapping_add(b)),
+                                    (1, _) => xs.iter().fold(1u32, |a, &b| a.wrapping_mul(b)),
+                                    (2, 0) => xs
+                                        .iter()
+                                        .map(|&x| x as i32)
+                                        .min()
+                                        .unwrap() as u32,
+                                    (2, _) => *xs.iter().min().unwrap(),
+                                    (3, 0) => xs
+                                        .iter()
+                                        .map(|&x| x as i32)
+                                        .max()
+                                        .unwrap() as u32,
+                                    (3, _) => *xs.iter().max().unwrap(),
+                                    _ => panic!("waveActiveOp.i32 kind {kind} unsigned {unsigned}"),
+                                };
+                                vec![r as u64]
+                            }
                             _ => panic!("unimplemented value-test wave op {name}"),
                         }
                     })
