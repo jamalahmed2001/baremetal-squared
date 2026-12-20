@@ -518,6 +518,15 @@ impl Lower<'_> {
         {
             return Ok(None);
         }
+        // A VGPR with one value in every active lane under the same EXEC needs no exchange.
+        if self.x.st.guards[self.cur_ir][self.here].is_none() {
+            if let Some((Reg::V(_), src_v)) = source {
+                let rfl_exec = inst.read(Reg::S(crate::ir::EXEC));
+                if self.one_value_vgpr(src_v, rfl_exec) {
+                    return Ok(None);
+                }
+            }
+        }
         if !split {
             let lane = self.lockstep_first_lane(inst)?;
             return Ok(Some(self.wide_read_lane(a, lane)?));
@@ -531,6 +540,88 @@ impl Lower<'_> {
         self.exchange_site(self.cur_ir)?;
         let lane = self.lockstep_first_lane(inst)?;
         Ok(Some(self.wide_read_lane(a, lane)?))
+    }
+
+    /// Whether VGPR `v` has one value in every lane active under `exec` (no mode-setting, plain VALU only).
+    fn one_value_vgpr(&self, v: crate::ir::Value, exec: Option<crate::ir::Value>) -> bool {
+        use crate::gfx10::Fields;
+        if self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let n = i.name();
+            n.starts_with("s_setreg")
+                || n.starts_with("s_round_mode")
+                || n.starts_with("s_denorm_mode")
+        }) {
+            return false;
+        }
+        self.one_value_inner(crate::ir::Reg::V(0), v, exec, &mut std::collections::HashSet::new(), 0)
+    }
+
+    fn one_value_inner(
+        &self,
+        reg: crate::ir::Reg,
+        v: crate::ir::Value,
+        exec: Option<crate::ir::Value>,
+        seen: &mut std::collections::HashSet<crate::ir::Value>,
+        depth: u32,
+    ) -> bool {
+        use crate::gfx10::Fields;
+        use crate::ir::{EXEC, Reg, VCC};
+        if depth > 48 || !seen.insert(v) {
+            return depth <= 48;
+        }
+        if !self.def_block.contains_key(&v) {
+            return matches!(reg, Reg::S(_));
+        }
+        if let Some(inst) = self.def_inst(v) {
+            match &inst.fields {
+                Fields::Valu(f) => {
+                    if exec.is_some() && inst.read(Reg::S(EXEC)) != exec {
+                        return false;
+                    }
+                    let n = inst.name();
+                    if f.dpp.is_some()
+                        || n.starts_with("v_mbcnt")
+                        || n.starts_with("v_cmp")
+                        || n.starts_with("v_readlane")
+                        || n.starts_with("v_writelane")
+                        || n.starts_with("v_permlane")
+                        || n.starts_with("v_interp")
+                    {
+                        return false;
+                    }
+                    inst.reads.iter().all(|&(r, rv)| {
+                        if matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                            return true;
+                        }
+                        if matches!(r, Reg::S(c) if c == VCC || c == VCC + 1) {
+                            return false;
+                        }
+                        self.one_value_inner(r, rv, exec, seen, depth + 1)
+                    })
+                }
+                Fields::Smem { .. } => {
+                    let Some(&b) = self.def_block.get(&v) else { return false };
+                    b == 0
+                        && inst
+                            .reads
+                            .iter()
+                            .all(|&(r, rv)| self.one_value_inner(r, rv, exec, seen, depth + 1))
+                }
+                Fields::Sop { .. } => inst
+                    .reads
+                    .iter()
+                    .all(|&(r, rv)| self.one_value_inner(r, rv, exec, seen, depth + 1)),
+                _ => false,
+            }
+        } else {
+            let Some(&b) = self.def_block.get(&v) else { return false };
+            let Some(phi) = self.x.p.blocks[b].phis.iter().find(|ph| ph.value == v) else {
+                return false;
+            };
+            phi.args
+                .iter()
+                .all(|&a| self.one_value_inner(phi.reg, a, exec, seen, depth + 1))
+        }
     }
 
     /// Whether `v`, what `reg` holds where the block being lowered reads it, is provably the same

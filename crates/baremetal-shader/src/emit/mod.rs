@@ -973,6 +973,8 @@ pub struct Options {
     /// (#376; after TaynanGT/Vice-Tay 5e588e8). Off by default; the native host sets it from
     /// `BAREMETAL_PAIRED_WAVES=1`.
     pub paired_waves: bool,
+    /// Run proven wave64 compute as 32-lane host waves (`lower/native32.rs`). Also on with bit 262144.
+    pub native_wave32: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -1067,6 +1069,7 @@ impl Default for Options {
             wave32_host: false,
             particle_local_waves: false,
             paired_waves: false,
+            native_wave32: false,
             zero_copy_memory: false,
             native_f16: false,
             rcp_fast: false,

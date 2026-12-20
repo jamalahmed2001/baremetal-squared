@@ -42,6 +42,7 @@ mod early_depth;
 mod early_depth_tests;
 mod fast_float;
 mod shader_opt;
+mod native32;
 mod builder;
 /// Stub for MetalX's `fp_zero_test` opt lever (kept off for bit-exact float semantics).
 pub(super) fn fp_zero_test() -> bool {
@@ -331,6 +332,8 @@ enum Flow {
     Host,
     Console,
     SplitLdsRetry,
+    /// [`Flow::Host`] for a wave64 program `native32.rs` proved: no retry with the console's lanes.
+    Native32,
 }
 
 pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&KeptOutputs>, options: super::Options) -> Result<Lowered, ShaderError> {
@@ -345,6 +348,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if options.no_console_flow || *OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_CONSOLE_FLOW")) {
         return wide_loops::lower_host(parts, guessed, keep, options);
+    }
+    if let Some(lowered) = native32::lower(parts, guessed, keep, options) {
+        return Ok(lowered);
     }
     let eligible = console::eligible(parts);
     // `BAREMETAL_TRACE_CONSOLE_FLOW=1`: one line on stderr for each program lowered with the
@@ -434,13 +440,14 @@ fn lower_program_with(
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host), options.particle_local_waves);
+        let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host | Flow::Native32), options.particle_local_waves);
         lower.wave_joins.clone_from(&wave_joins);
         lower.data_joins.clone_from(&data_joins);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
+        lower.native32 = matches!(flow, Flow::Native32);
         lower.shadow_occlusion = options.shadow_occlusion;
         lower.hw_rt = options.hw_rt && !lower.paired;
         if lower.hw_rt {
@@ -484,7 +491,7 @@ fn lower_program_with(
             Err(Stop::Fail(ShaderError::Unsupported {
                 what: "an opaque lane mask" | "a constant lane mask" | FIRST_LANE_ACROSS_HALVES,
                 ..
-            })) if !console && parts.native.stage == HwStage::Cs => {
+            })) if !console && parts.native.stage == HwStage::Cs && !matches!(flow, Flow::Native32) => {
                 console = true;
                 // Joins the first try gave up on for a first lane read have one now.
                 bad.retain(|_, why| *why != FIRST_LANE_ACROSS_HALVES);
@@ -965,6 +972,8 @@ struct Lower<'a> {
     uses_hw_rt: bool,
     lds_bounds: bool,
     lds_first_init: bool,
+    /// Lowered for `native32.rs`: each 32-lane host wave is a wave of its own.
+    native32: bool,
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
@@ -1181,6 +1190,70 @@ pub(crate) fn debug_id_colour(code: &[u8]) -> [u8; 3] {
     let h = code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     let [r, g, b, _] = h.to_le_bytes();
     [r, g, b]
+}
+
+/// Whether a compute program reads other lanes or lane masks as numbers (console-forced lanes).
+fn reads_console_lanes(x: &Parts, cs: &crate::native::ComputeIo) -> bool {
+    let insts = || x.p.blocks.iter().flat_map(|b| &b.insts);
+    let compute_sample_quad = x.wave32_host
+        && matches!(cs.threads, [8, 4 | 8, 1] | [4, 4, 2])
+        && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o"));
+    compute_sample_quad
+        || insts().any(|i| {
+            let n = i.name();
+            n.starts_with("ds_swizzle")
+                || n.contains("permute")
+                || n.starts_with("v_permlane")
+                || n.starts_with("v_mbcnt")
+                || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                // One atomic per console wave; addresses by console lane.
+                || matches!(n, "ds_append" | "ds_consume")
+                || n.contains("addtid")
+                || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+                || reads_mask_as_data(x.st, i)
+                // A select read only through a join would take 0 there (nothing to retry on).
+                || selects_by_lane_set(x.st, i, x.native.wave64)
+        })
+        || {
+            // Masks held as numbers or constant lane sets: the lane
+            // tests its own bit by its console lane.
+            let whens = x.st.exits.iter().filter_map(|e| match *e {
+                LaneExit::Branch { when, .. } => Some(when),
+                _ => None,
+            });
+            let mut all: Vec<Bool> =
+                x.st.guards
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .chain(whens)
+                    .collect();
+            all.sort_unstable();
+            all.dedup();
+            all.into_iter().any(|g| {
+                x.st.bools
+                    .support(g)
+                    .iter()
+                    .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
+            })
+        }
+}
+
+/// The bodies of the loops lanes can leave at different passes, by each block's RPO index.
+fn lane_loops(p: &Program, st: &Structured, rpo: &[usize]) -> Vec<Set<usize>> {
+    wide_loops::natural_loops(p, rpo)
+        .into_values()
+        .filter(|body| {
+            body.iter().any(|&b| match st.exits[b] {
+                LaneExit::Branch { when, taken, not_taken } => {
+                    (!body.contains(&taken) || !body.contains(&not_taken))
+                        && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
+                }
+                _ => false,
+            })
+        })
+        .collect()
 }
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
@@ -1648,52 +1721,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
-            // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
-            let compute_sample_quad = x.wave32_host
-                && matches!(cs.threads, [8, 4 | 8, 1] | [4, 4, 2])
-                && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o"));
-            console_lanes = console || console_cf || compute_sample_quad
-                || insts().any(|i| {
-                    let n = i.name();
-                    n.starts_with("ds_swizzle")
-                        || n.contains("permute")
-                        || n.starts_with("v_permlane")
-                        || n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        // One atomic per console wave; addresses by console lane.
-                        || matches!(n, "ds_append" | "ds_consume")
-                        || n.contains("addtid")
-                        || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-                        || reads_mask_as_data(x.st, i)
-                        // A select read only through a join would take 0 there (nothing to retry on).
-                        || selects_by_lane_set(x.st, i, x.native.wave64)
-                })
-                || {
-                    // Masks held as numbers or constant lane sets: the lane
-                    // tests its own bit by its console lane.
-                    let whens = x.st.exits.iter().filter_map(|e| match *e {
-                        LaneExit::Branch { when, .. } => Some(when),
-                        _ => None,
-                    });
-                    let mut all: Vec<Bool> =
-                        x.st.guards
-                            .iter()
-                            .flatten()
-                            .flatten()
-                            .copied()
-                            .chain(whens)
-                            .collect();
-                    all.sort_unstable();
-                    all.dedup();
-                    all.into_iter().any(|g| {
-                        x.st.bools
-                            .support(g)
-                            .iter()
-                            .any(|a| matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Constant(_)))
-                    })
-                };
+            console_lanes = console || console_cf || reads_console_lanes(x, &cs);
             let wave = if x.native.wave64 { 64 } else { 32 };
             let lanes = cs.threads.iter().product::<u32>();
             let one_wave = lanes <= wave;
@@ -1939,6 +1967,7 @@ impl<'a> Lower<'a> {
             barrier_fence: BarrierFence::Translator,
             lds_bounds: false,
             lds_first_init: false,
+            native32: false,
             shadow_occlusion: false,
             hw_rt: false,
             hw_rt_sites: HashSet::new(),
@@ -4639,21 +4668,7 @@ impl<'a> Lower<'a> {
     /// from its header back to the sources of its back edges) with a per-lane branch out of it,
     /// one whose condition is not uniform (an EXEC or VCC test).
     fn lane_loops(&self) -> &Vec<Set<usize>> {
-        self.lane_loops.get_or_init(|| {
-            let (p, st) = (self.x.p, self.x.st);
-            wide_loops::natural_loops(p, &self.rpo)
-                .into_values()
-                .filter(|body| {
-                    body.iter().any(|&b| match st.exits[b] {
-                        LaneExit::Branch { when, taken, not_taken } => {
-                            (!body.contains(&taken) || !body.contains(&not_taken))
-                                && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
-                        }
-                        _ => false,
-                    })
-                })
-                .collect()
-        })
+        self.lane_loops.get_or_init(|| lane_loops(self.x.p, self.x.st, &self.rpo))
     }
 
     /// Both dwords of the lane mask joined by phi `i` of block `b` (`lo`, its low dword's
@@ -22730,7 +22745,7 @@ impl<'a> Lower<'a> {
                 && self.x.wave32_host
                 && !self.x.st.lockstep
                 && self.x.native.stage == HwStage::Cs
-                && !self.x.native.wave64
+                && (!self.x.native.wave64 || self.native32)
                 && !PER_LANE_SCALAR_JOINS.get()
                 && phi.args.iter().all(|a| {
                     !self.x.st.masks.contains_key(a) && !self.x.st.highs.contains_key(a)

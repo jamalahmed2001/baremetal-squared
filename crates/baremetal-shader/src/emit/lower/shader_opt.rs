@@ -20,6 +20,10 @@
 //!   586, with 1.5% more branches; the two hottest 8x8 programs of a world frame lose 56 of each.
 //! - **1024, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **131072, adjacent LDS reads** (#901 / #745 B3.3): share one barrier between consecutive
+//!   plain 32-bit LDS reads in split console-flow lowering.
+//! - **262144, native wave32** (#942 / #745 C3.1): a wave64 compute program proven not to need
+//!   64-lane waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
 //!
 //! Bits 64 and 128 read the same bytes and lanes as the lowering without the switch; only the
 //! number of operations changes. Bit 512 picks between two existing translations of the same
@@ -64,6 +68,10 @@ pub(super) const FAST_MATH: u32 = 2048;
 pub(super) const FAST_FLUSH: u32 = 4096;
 /// Correct signed zero once for dynamic `v_min3_f32`/`v_max3_f32` (bit-exact).
 pub(super) const MIN_MAX3: u32 = 8192;
+/// Use one barrier for adjacent plain LDS reads in split console flow.
+pub(super) const ADJACENT_LDS_READS: u32 = 131072;
+/// Run proven wave64 compute as 32-lane waves (`native32.rs`).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

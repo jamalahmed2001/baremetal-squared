@@ -71,6 +71,18 @@ impl Module {
     /// by its `FMax`/`FMin`. Returns whether one was replaced.
     pub(super) fn zero_sign(&mut self) -> bool {
         let mut any = false;
+        let late = super::EXT_FOLD
+            | super::FOLD
+            | super::REUSE
+            | super::MEM_FWD
+            | super::BARRIERS
+            | super::LOADS;
+        for _ in 0..3 {
+            if !self.merge(late) {
+                break;
+            }
+            any = true;
+        }
         // A replaced fixup makes its `FMax` a direct operand of other minimums and maximums,
         // whose facts can then improve.
         for _ in 0..4 {
@@ -502,6 +514,40 @@ mod tests {
         });
         assert_eq!(selects.count(), 0);
         m.write();
+    }
+
+    #[test]
+    fn zero_sign_late_ext_fold_cancels_add_of_sub() {
+        // EXT_FOLD identity `(x - y) + y => x`, not in base FOLD; ZERO_SIGN runs it late.
+        let build = || {
+            let mut k = kit();
+            let (x, y) = (k.load(0), k.load(1));
+            let i32t = k.m.int(32);
+            let (xi, yi) = (
+                k.m.cast(k.b, Cast::Bitcast, x, i32t),
+                k.m.cast(k.b, Cast::Bitcast, y, i32t),
+            );
+            let d = k.m.bin(k.b, Bin::Sub, xi, yi);
+            let back = k.m.bin(k.b, Bin::Add, d, yi);
+            let f32t = k.m.float();
+            let out = k.m.cast(k.b, Cast::Bitcast, back, f32t);
+            k.store(out);
+            k.m.terminate(k.b, Term::Ret);
+            k.m
+        };
+        let mut with = build();
+        with.optimise(ZERO_SIGN | DEAD | FOLD | REUSE);
+        let mut without = build();
+        without.optimise(DEAD | FOLD | REUSE);
+        let bins = |m: &Module| {
+            m.blocks[0]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Add | Bin::Sub, ..)))
+                .count()
+        };
+        assert!(bins(&with) < bins(&without), "late EXT_FOLD must cancel the add/sub pair");
+        with.write();
     }
 
     #[test]
