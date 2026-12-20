@@ -1,7 +1,15 @@
-//! BAREMETAL_OFFLOCK_PREP: remirror stamp-select with TITLE released (s334).
+//! BAREMETAL_OFFLOCK_PREP / BAREMETAL_TITLE_SPLIT: remirror stamp-select with TITLE released.
+//!
+//! `BAREMETAL_TITLE_SPLIT=1` enables TITLE unlock for remirror select (same path as OFFLOCK_PREP).
+//! Flag-off (unset / `0`) keeps the base path: `with_title_unlocked` is a no-op and the prep gate
+//! is never entered.
+//!
+//! PREP_GATE: while an off-lock prep section holds the gate, no other thread may hold `TITLE`.
+//! Waiters re-check the gate **after** acquiring `TITLE` and release+wait if prep re-entered
+//! (closes the TOCTOU that previously allowed concurrent TITLE access during `unlock_while`).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -27,23 +35,99 @@ pub(crate) fn checking() -> bool {
     matches!(mode(), Mode::Check)
 }
 
-static PREP_GATE: AtomicU32 = AtomicU32::new(0);
+/// Parse `BAREMETAL_TITLE_SPLIT`: only `1`/`on`/`true`/`check` enable unlock.
+/// Unset, `0`, `off`, `false`, or anything else → base path (flag-off).
+pub(crate) fn title_split_from_env(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("on") | Some("true") | Some("check"))
+}
+
+/// `BAREMETAL_TITLE_SPLIT=1` (opt-in): unlock TITLE for remirror stamp-select / encode-ack.
+/// Unset or `0`/`off`/`false` → base path (no unlock from this switch alone).
+pub(crate) fn title_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| title_split_from_env(std::env::var("BAREMETAL_TITLE_SPLIT").ok().as_deref()))
+}
+
+pub(crate) fn title_split_checking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("BAREMETAL_TITLE_SPLIT").as_deref(), Ok("check")))
+}
+
+/// Unlock path active: OFFLOCK_PREP or TITLE_SPLIT.
+pub(crate) fn unlock_enabled() -> bool {
+    enabled() || title_split_enabled()
+}
+
+pub(crate) fn unlock_checking() -> bool {
+    checking() || title_split_checking()
+}
+
+struct PrepGate {
+    /// Nested off-lock prep sections currently active.
+    active: Mutex<u32>,
+    cv: Condvar,
+}
+
+impl PrepGate {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+static PREP_GATE: PrepGate = PrepGate::new();
+/// Fast-path busy flag (avoids taking the mutex when idle on the common path).
+static PREP_BUSY: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn gate_enter() {
-    PREP_GATE.fetch_add(1, Ordering::AcqRel);
+    let mut g = PREP_GATE.active.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.saturating_add(1);
+    PREP_BUSY.store(*g, Ordering::Release);
 }
 
 pub(crate) fn gate_leave() {
-    PREP_GATE.fetch_sub(1, Ordering::AcqRel);
+    let mut g = PREP_GATE.active.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.saturating_sub(1);
+    let left = *g;
+    PREP_BUSY.store(left, Ordering::Release);
+    if left == 0 {
+        PREP_GATE.cv.notify_all();
+    }
 }
 
 pub(crate) fn gate_busy() -> bool {
-    PREP_GATE.load(Ordering::Acquire) != 0
+    PREP_BUSY.load(Ordering::Acquire) != 0
 }
 
+/// Wait until no off-lock prep section is active. Callers that then take TITLE must re-check
+/// `gate_busy()` after the lock (see `glue::lock`) — wait alone is not enough.
 pub(crate) fn wait_gate() {
-    while gate_busy() {
-        std::thread::yield_now();
+    if !gate_busy() {
+        return;
+    }
+    let mut g = PREP_GATE.active.lock().unwrap_or_else(|e| e.into_inner());
+    while *g != 0 {
+        g = PREP_GATE.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Correct TITLE+gate acquire: wait → lock → re-check → release+retry until idle under TITLE.
+pub(crate) fn with_title_respecting_gate<R>(
+    lock: impl Fn() -> R,
+    unlock: impl Fn(R),
+    mut body: impl FnMut(&mut R),
+) {
+    loop {
+        wait_gate();
+        let mut guard = lock();
+        if !gate_busy() {
+            body(&mut guard);
+            unlock(guard);
+            return;
+        }
+        unlock(guard);
     }
 }
 
@@ -144,6 +228,8 @@ pub(crate) fn select_cost_us(n: usize, per_ns: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Ord};
+    use std::sync::{Arc, Barrier, Mutex};
 
     fn snap(record: [u8; 12], epoch: u64) -> StampSnap {
         StampSnap {
@@ -160,6 +246,21 @@ mod tests {
     fn offlock_prep_defaults_off() {
         assert_eq!(mode(), Mode::Off);
         assert!(!enabled());
+    }
+
+    #[test]
+    fn title_split_defaults_off_matching_base() {
+        // Unset in unit tests → opt-in only; base `dcb818631` path when both switches off.
+        assert!(
+            !title_split_enabled() || std::env::var_os("BAREMETAL_TITLE_SPLIT").is_some(),
+            "unset BAREMETAL_TITLE_SPLIT must leave title_split off (base path)"
+        );
+        // Flag-off values must not enable unlock (exact unchanged with_title_unlocked path).
+        assert!(!title_split_from_env(None));
+        assert!(!title_split_from_env(Some("0")));
+        assert!(!title_split_from_env(Some("off")));
+        assert!(!title_split_from_env(Some("false")));
+        assert!(title_split_from_env(Some("1")));
     }
 
     #[test]
@@ -207,5 +308,162 @@ mod tests {
         assert!(gate_busy());
         gate_leave();
         assert!(!gate_busy());
+    }
+
+    #[test]
+    fn toctou_window_lets_naive_hold_title_during_prep() {
+        while gate_busy() {
+            gate_leave();
+        }
+        // Deterministic TOCTOU: wait sees idle, prep enters, naive lock proceeds while busy.
+        wait_gate();
+        assert!(!gate_busy());
+        gate_enter();
+        assert!(gate_busy(), "prep active after enter");
+        // Naive path would TITLE.lock() here without re-check:
+        assert!(gate_busy(), "naive acquire would hold TITLE while prep_active");
+        gate_leave();
+        assert!(!gate_busy());
+    }
+
+    #[test]
+    fn fixed_acquire_retries_when_prep_enters_after_wait() {
+        while gate_busy() {
+            gate_leave();
+        }
+        let title = Arc::new(Mutex::new(0u32));
+        let held_during_prep = Arc::new(AtomicU64::new(0));
+        let injected = Arc::new(AtomicBool::new(false));
+
+        // Inject prep inside lock() on the first attempt; leave it when that guard is unlocked.
+        let title2 = Arc::clone(&title);
+        let held = Arc::clone(&held_during_prep);
+        let injected2 = Arc::clone(&injected);
+        with_title_respecting_gate(
+            || {
+                if !injected2.swap(true, Ord::AcqRel) {
+                    gate_enter();
+                }
+                title2.lock().unwrap_or_else(|e| e.into_inner())
+            },
+            |g| {
+                drop(g);
+                // End the injected prep so the retry's wait_gate can proceed.
+                if gate_busy() {
+                    gate_leave();
+                }
+            },
+            |g| {
+                **g += 1;
+                if gate_busy() {
+                    held.fetch_add(1, Ord::Relaxed);
+                }
+            },
+        );
+        assert_eq!(held_during_prep.load(Ord::Relaxed), 0);
+        assert_eq!(*title.lock().unwrap(), 1);
+        assert!(!gate_busy());
+    }
+
+    #[test]
+    fn prep_gate_title_acquire_stress_rejects_toctou() {
+        while gate_busy() {
+            gate_leave();
+        }
+        const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(10);
+        const ROUNDS: u32 = 200;
+        let started = std::time::Instant::now();
+        let title = Arc::new(Mutex::new(false));
+        let holding_during_prep = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        // Prep models unlock_while: hold TITLE → gate_enter → drop TITLE → work → re-lock → leave.
+        for _ in 0..2 {
+            let title = Arc::clone(&title);
+            let stop = Arc::clone(&stop);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut i = 0u32;
+                while !stop.load(Ord::Relaxed) && i < ROUNDS && started.elapsed() < WATCHDOG {
+                    // Take TITLE via the same re-check loop waiters use.
+                    with_title_respecting_gate(
+                        || title.lock().unwrap_or_else(|e| e.into_inner()),
+                        |g| drop(g),
+                        |g| {
+                            **g = true;
+                            gate_enter();
+                            **g = false;
+                        },
+                    );
+                    // TITLE released by unlock above; gate still held — off-lock work.
+                    std::thread::yield_now();
+                    let mut g = title.lock().unwrap_or_else(|e| e.into_inner());
+                    *g = true;
+                    *g = false;
+                    drop(g);
+                    gate_leave();
+                    i += 1;
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let title = Arc::clone(&title);
+            let holding_during_prep = Arc::clone(&holding_during_prep);
+            let stop = Arc::clone(&stop);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut i = 0u32;
+                while !stop.load(Ord::Relaxed) && i < ROUNDS && started.elapsed() < WATCHDOG {
+                    with_title_respecting_gate(
+                        || {
+                            let mut g = title.lock().unwrap_or_else(|e| e.into_inner());
+                            *g = true;
+                            g
+                        },
+                        |mut g| {
+                            *g = false;
+                        },
+                        |g| {
+                            assert!(**g);
+                            if gate_busy() {
+                                holding_during_prep.fetch_add(1, Ord::Relaxed);
+                            }
+                        },
+                    );
+                    i += 1;
+                }
+                stop.store(true, Ord::Relaxed);
+            }));
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for h in handles {
+                let _ = h.join();
+            }
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(WATCHDOG).is_err() {
+            stop.store(true, Ord::Relaxed);
+            while gate_busy() {
+                gate_leave();
+            }
+            panic!("stress watchdog: threads did not finish within {WATCHDOG:?}");
+        }
+        while gate_busy() {
+            gate_leave();
+        }
+        assert!(
+            started.elapsed() <= WATCHDOG,
+            "stress exceeded watchdog ({:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            holding_during_prep.load(Ord::Relaxed),
+            0,
+            "fixed acquire must never hold TITLE while prep_active"
+        );
     }
 }

@@ -45,6 +45,27 @@ CFLAGS_BASE=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$LIFT_MCPU" -mllvm -disabl
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS_BASE+=(-DRT_NEON_HELPERS); fi
+LDFLAGS_EXTRA=()
+PGO_USE_DIGEST=
+# Opt-in PGO generate: flag-off leaves CFLAGS/compiler_key identical to today.
+if [[ -n ${BAREMETAL_LIFT_PGO_GEN:-} ]]; then
+  mkdir -p "$BAREMETAL_LIFT_PGO_GEN"
+  PGO_GEN_FLAG="-fprofile-instr-generate=${BAREMETAL_LIFT_PGO_GEN}/lift-%p-%m.profraw"
+  CFLAGS_BASE+=("$PGO_GEN_FLAG")
+  LDFLAGS_EXTRA+=("$PGO_GEN_FLAG")
+fi
+# Opt-in PGO use: compile flags + profdata content digest in compiler_key (path alone is not enough).
+if [[ -n ${BAREMETAL_LIFT_PGO_USE:-} ]]; then
+  [[ -f $BAREMETAL_LIFT_PGO_USE ]] || { echo "BAREMETAL_LIFT_PGO_USE is not a file: $BAREMETAL_LIFT_PGO_USE" >&2; exit 2; }
+  CFLAGS_BASE+=("-fprofile-instr-use=$BAREMETAL_LIFT_PGO_USE" -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
+  PGO_USE_DIGEST=$(shasum -a 256 "$BAREMETAL_LIFT_PGO_USE" | awk '{print $1}')
+fi
+# Opt-in ThinLTO: compile + link; LTO object cache keeps incremental relinks cheap.
+if [[ ${BAREMETAL_LIFT_LTO:-} == thin ]]; then
+  mkdir -p "$LIFT/.lto-cache"
+  CFLAGS_BASE+=(-flto=thin)
+  LDFLAGS_EXTRA+=(-flto=thin "-Wl,-cache_path_lto,$LIFT/.lto-cache")
+fi
 # Re-enable LLVM MI scheduling for normal TUs; fall back to false only on giant TUs (>4 MiB) to bound compile time.
 MISCHED_MAX_BYTES=4194304
 CFLAGS=("${CFLAGS_BASE[@]}" -mllvm -enable-misched=true)
@@ -69,7 +90,11 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version
+  printf '%s\n' "${CFLAGS[@]}" "misched_max=$MISCHED_MAX_BYTES"
+  if [[ -n $PGO_USE_DIGEST ]]; then printf 'pgo_use=%s\n' "$PGO_USE_DIGEST"; fi
+} | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
@@ -112,7 +137,7 @@ done
 log "runtime"
 cp "$runtime/rt_host.c" "$LIFT/rt/rt_host.c"
 cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
-clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
+clang "${CFLAGS[@]}" ${LDFLAGS_EXTRA[@]+"${LDFLAGS_EXTRA[@]}"} -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
 log "compile with $JOBS jobs"
 export CF_BASE="${CFLAGS_BASE[*]}"
@@ -149,7 +174,7 @@ for stem in "${stems[@]}"; do
   objects=()
   for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do objects+=("${c%.c}.o"); done
   log "link $stem"
-  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
+  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup ${LDFLAGS_EXTRA[@]+"${LDFLAGS_EXTRA[@]}"} "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
 printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 lift_settings > "$LIFT/.settings"
