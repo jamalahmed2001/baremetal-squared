@@ -1416,6 +1416,53 @@ pub(super) enum PlannedScope {
     Full,
 }
 
+/// Exclusive post-plan barrier reason (one per barrier slot; counted at encode when emitted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PostPlanReason {
+    #[default]
+    None,
+    Elided,
+    Buffer,
+    Textures,
+    FullUnknownHeap,
+    FullRawBindless,
+    FullTexUnknown,
+    FullAliasing,
+    FullOther,
+}
+
+impl PostPlanReason {
+    #[inline]
+    pub(super) fn metric(self) -> Option<Metric> {
+        Some(match self {
+            Self::None => return None,
+            Self::Elided => Metric::PostPlanBarrierElided,
+            Self::Buffer => Metric::PostPlanBarrierBuffer,
+            Self::Textures => Metric::PostPlanBarrierTextures,
+            Self::FullUnknownHeap => Metric::PostPlanBarrierFullUnknownHeap,
+            Self::FullRawBindless => Metric::PostPlanBarrierFullRawBindless,
+            Self::FullTexUnknown => Metric::PostPlanBarrierFullTexUnknown,
+            Self::FullAliasing => Metric::PostPlanBarrierFullAliasing,
+            Self::FullOther => Metric::PostPlanBarrierFullOther,
+        })
+    }
+}
+
+/// Count one exclusive post-plan barrier at encode time. `used_resource` upgrades to resource.
+#[inline]
+pub(super) fn count_post_plan_emitted(reason: PostPlanReason, used_resource: bool) {
+    if !frame_time::enabled() {
+        return;
+    }
+    if used_resource {
+        frame_time::count(Metric::PostPlanBarrierResource, 1);
+        return;
+    }
+    if let Some(metric) = reason.metric() {
+        frame_time::count(metric, 1);
+    }
+}
+
 pub(super) struct PlannedPass<'d, 'r> {
     pub(super) active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
     /// Parallel to `active`: `true` when `active[i].1` is a synthetic buffer-only hazard barrier
@@ -1424,6 +1471,8 @@ pub(super) struct PlannedPass<'d, 'r> {
     pub(super) buffer_only_synthetic: Vec<bool>,
     /// Parallel to `active`: exact barrier scope decided by `plan_with_mode_scratch`.
     pub(super) planned_scope: Vec<PlannedScope>,
+    /// Parallel to `active`: exclusive post-plan reason for coordinator barrier accounting.
+    pub(super) post_plan_reason: Vec<PostPlanReason>,
     /// Parallel to `active`: exact `MTLBuffer` list for synthetic buffer-only barriers when
     /// `BAREMETAL_COMPUTE_RESOURCE_BARRIERS` resolves ≤32 known buffers (`srt54558 #252`).
     pub(super) resource_barriers: Vec<Option<Vec<Res>>>,
@@ -1439,16 +1488,19 @@ impl<'d, 'r> PlannedPass<'d, 'r> {
         active: Vec<(&'d Dispatch<'r, Metal>, BarrierBefore)>,
         buffer_only_synthetic: Vec<bool>,
         planned_scope: Vec<PlannedScope>,
+        post_plan_reason: Vec<PostPlanReason>,
         resource_barriers: Vec<Option<Vec<Res>>>,
     ) -> Self {
         let n = active.len();
         debug_assert_eq!(buffer_only_synthetic.len(), n);
         debug_assert_eq!(planned_scope.len(), n);
+        debug_assert_eq!(post_plan_reason.len(), n);
         debug_assert_eq!(resource_barriers.len(), n);
         Self {
             active,
             buffer_only_synthetic,
             planned_scope,
+            post_plan_reason,
             resource_barriers,
             title_dep_planned: true,
         }
@@ -1766,6 +1818,8 @@ fn plan_with_mode_scratch<'d, 'r>(
     };
     if skippable != 0 {
         frame_time::count(Metric::ComputeBarriersSkippable, skippable);
+        // Title-dep / exact-hazard drops never reach encode; count them as exclusive elided here.
+        frame_time::count(Metric::PostPlanBarrierElided, skippable);
     }
     // Compute buffer-only barrier eligibility on the final post-elision waves so any wave merged
     // by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
@@ -1782,6 +1836,16 @@ fn plan_with_mode_scratch<'d, 'r>(
     let mut planned_scope = active
         .iter()
         .map(|(_, b)| if b.is_set() { PlannedScope::Full } else { PlannedScope::None })
+        .collect::<Vec<_>>();
+    let mut post_plan_reason = active
+        .iter()
+        .map(|(_, b)| {
+            if b.is_set() {
+                PostPlanReason::FullOther
+            } else {
+                PostPlanReason::None
+            }
+        })
         .collect::<Vec<_>>();
     if buffer_barriers && !active.is_empty() {
         let mut owed_buf_write = false;
@@ -1821,6 +1885,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             {
                 active[start].1 = BarrierBefore::None;
                 planned_scope[start] = PlannedScope::None;
+                post_plan_reason[start] = PostPlanReason::Elided;
                 start = end;
                 continue;
             }
@@ -1862,6 +1927,23 @@ fn plan_with_mode_scratch<'d, 'r>(
                         narrow = true;
                         narrowed_via_raw_waw = wave_tex;
                     }
+                } else if defer_synth >= 2
+                    && active[start].1 == BarrierBefore::TitleBuffers
+                    && owed_tex_write
+                    && !owed_tex_unknown
+                    && active[start..end].iter().all(|&(d, _)| {
+                        dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d)
+                    })
+                    && per_tex_next_wave_disjoint(
+                        &owed_tex_roots,
+                        owed_typed_write,
+                        &active[start..end],
+                        allow_heap_placed,
+                        why_trace,
+                    )
+                {
+                    narrow = true;
+                    narrowed_via_raw_waw = wave_tex;
                 }
                 if !narrow && per_tex_track && owed_tex_write {
                     if owed_tex_unknown {
@@ -1896,13 +1978,21 @@ fn plan_with_mode_scratch<'d, 'r>(
             if narrow {
                 buffer_only_synthetic[start] = true;
                 planned_scope[start] = PlannedScope::Buffers;
+                post_plan_reason[start] = PostPlanReason::Buffer;
                 owed_buf_write = false;
             } else if start > 0 {
                 if !is_aliasing && !owed_buf_write && !wave_writes_buf && (owed_tex_write || wave_writes_tex) {
                     // No owed or incoming buffer writes: Textures-only suffices (zero buffer RAW/WAW/WAR).
                     planned_scope[start] = PlannedScope::Textures;
+                    post_plan_reason[start] = PostPlanReason::Textures;
                 } else {
                     planned_scope[start] = PlannedScope::Full;
+                    post_plan_reason[start] = full_post_plan_reason(
+                        is_aliasing,
+                        owed_tex_unknown,
+                        &active[since_full_start..start],
+                        &active[start..end],
+                    );
                     owed_buf_write = false;
                 }
                 // Textures or Full barrier clears any owed texture/typed write debt.
@@ -1916,7 +2006,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             owed_buf_write |= wave_writes_buf;
             owed_tex_write |= wave_writes_tex;
             owed_tex_from_shader |= wave_shader_tex;
-            if per_tex_track {
+            if per_tex_track || defer_synth >= 2 {
                 accumulate_owed_tex_roots(
                     &active[start..end],
                     &mut owed_tex_roots,
@@ -1934,9 +2024,53 @@ fn plan_with_mode_scratch<'d, 'r>(
         active,
         buffer_only_synthetic,
         planned_scope,
+        post_plan_reason,
         resource_barriers,
         title_dep_planned: enabled,
     }
+}
+
+fn full_post_plan_reason(
+    is_aliasing: bool,
+    owed_tex_unknown: bool,
+    prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+) -> PostPlanReason {
+    if is_aliasing {
+        return PostPlanReason::FullAliasing;
+    }
+    if owed_tex_unknown {
+        return PostPlanReason::FullTexUnknown;
+    }
+    let unknown = |wave: &[(&Dispatch<'_, Metal>, BarrierBefore)]| {
+        wave.iter().any(|(d, _)| {
+            d.heap_access.untracked_resources
+                || !d.heap_access.ranges_complete
+                || d.heap_access.va_aliases
+        })
+    };
+    if unknown(prev_wave) || unknown(next_wave) {
+        return PostPlanReason::FullUnknownHeap;
+    }
+    let raw_bindless = |wave: &[(&Dispatch<'_, Metal>, BarrierBefore)]| {
+        wave.iter()
+            .any(|(d, _)| d.heap_access.unbounded_buffers && !d.heap_access.unbounded_buffer_writes())
+    };
+    let writes_buf = |wave: &[(&Dispatch<'_, Metal>, BarrierBefore)]| {
+        wave.iter().any(|(d, _)| {
+            d.heap_access.unbounded_buffer_writes()
+                || d.heap_access.ranges.iter().any(|r| r.writes)
+                || d.root_heap_views
+                    .as_deref()
+                    .is_some_and(|roots| roots.iter().any(|&(_, w)| w))
+        })
+    };
+    if (raw_bindless(prev_wave) && writes_buf(next_wave))
+        || (raw_bindless(next_wave) && writes_buf(prev_wave))
+    {
+        return PostPlanReason::FullRawBindless;
+    }
+    PostPlanReason::FullOther
 }
 
 /// Whether `d` may write buffer memory (raw buffer UAV, typed buffer UAV, buffer-backed texture
@@ -2118,8 +2252,8 @@ fn accumulate_owed_tex_roots(
         if !(d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()) {
             continue;
         }
-        // `untracked_resources` is strictly buffer-only (root `View::Srv`/`View::Uav` +
-        // `lock_words` in `host.rs`), so it never introduces unknown texture writes.
+        // `untracked_resources` is strictly buffer-only (root `View::Uav` + `lock_words` in
+        // `host.rs`); read-only root `View::Srv` uses `root_cbv_reads` instead.
         // Note: `all_stages != 0` only means unbounded *reads* (`host.rs:855-866` still pushes
         // every bounded write range whenever `!all_writes && ranges_complete`).
         if d.heap_access.unbounded_texture_writes() || !d.heap_access.ranges_complete {
@@ -2561,8 +2695,8 @@ fn collect_dispatch_buffers(
     out: &mut Vec<Res>,
 ) -> bool {
     let access = d.heap_access;
-    // Every `host.rs` site that sets `untracked_resources = true` (root `View::Srv`/`View::Uav`
-    // and `lock_words`) pushes the backing `MTLBuffer` into `d.resources`, which we insert below.
+    // Sites that set `untracked_resources = true` (root `View::Uav` and `lock_words`) push the
+    // backing `MTLBuffer` into `d.resources`. Read-only root `View::Srv` uses `root_cbv_reads`.
     // Fail closed only if `untracked_resources` is set with an empty `d.resources`.
     if (access.untracked_resources && d.resources.is_empty())
         || access.unbounded_buffer_writes()
@@ -10773,5 +10907,448 @@ mod tests {
             planned_verify.active[1].1, Title,
             "Verify mode must not clear Title barriers"
         );
+    }
+
+    #[test]
+    fn root_srv_read_only_enables_textures_scope_while_preserving_raw_hazard() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let region_a = crate::mem::Region::new(0x1_0000, Option::None).unwrap();
+        let region_b = crate::mem::Region::new(0x1_0000, Option::None).unwrap();
+        let pool_a = metal.wrap_title_memory(region_a.ptr, 0x1_0000).unwrap();
+        let pool_b = metal.wrap_title_memory(region_b.ptr, 0x1_0000).unwrap();
+        metal.write_buffer(&heap, 4, &pool_a, pool_a.base, 64);
+        metal.write_buffer(&heap, 5, &pool_b, pool_b.base, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+
+        let gpu_a = metal.gpu_address(&pool_a, pool_a.base);
+        let root_srv_a = [(gpu_a, u64::MAX)];
+        let root_srv_non_pool = [(0xdead_0000u64, u64::MAX)];
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
+
+        let tex_write = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let tex_read = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let buf_write_a = [
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let buf_write_b = [
+            HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false },
+        ];
+
+        let mk = |pipe, ranges, writes_tex, root_reads, resources, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources,
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: root_reads,
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Texture-only writer with read-only root SRV -> texture reader gets PlannedScope::Textures.
+        let tex_only_with_srv = [
+            mk(&p1, &tex_write, true, &root_srv_a, vec![&pool_a], None),
+            mk(&p2, &tex_read, false, &[], Vec::new(), Title),
+        ];
+        let (planned_tex, _) = plan_with_mode(
+            &metal,
+            &tex_only_with_srv,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            planned_tex.planned_scope[1],
+            PlannedScope::Textures,
+            "read-only root SRV must not force dispatch_has_buf_writes and kill PlannedScope::Textures"
+        );
+
+        // 2. Real RAW hazard against pool-tracked root SRV keeps Title; disjoint pool elides;
+        //    non-pool root SRV fails closed to HEAP_UNKNOWN and keeps Title.
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        let raw_same_pool = [
+            mk(&p1, &buf_write_a, false, &[], Vec::new(), None),
+            mk(&p2, &tex_read, false, &root_srv_a, vec![&pool_a], Title),
+        ];
+        let disjoint_pool = [
+            mk(&p1, &buf_write_b, false, &[], Vec::new(), None),
+            mk(&p2, &tex_read, false, &root_srv_a, vec![&pool_a], Title),
+        ];
+        let non_pool_srv = [
+            mk(&p1, &buf_write_b, false, &[], Vec::new(), None),
+            mk(&p2, &tex_read, false, &root_srv_non_pool, vec![&pool_a], Title),
+        ];
+        let (p_raw, _) = plan_with_mode(
+            &metal, &raw_same_pool, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        let (p_dj, _) = plan_with_mode(
+            &metal, &disjoint_pool, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        let (p_np, _) = plan_with_mode(
+            &metal, &non_pool_srv, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+
+        assert_eq!(p_raw.active[1].1, Title, "overlapping pool write -> root SRV must keep Title");
+        assert_eq!(p_dj.active[1].1, None, "disjoint pool write -> root SRV may elide Title");
+        assert_eq!(p_np.active[1].1, Title, "non-pool root SRV must fail closed and keep Title");
+    }
+
+    #[test]
+    fn defer_synth_2_defers_owed_tex_across_image_only_title_buffers() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        let tex2 = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        metal.write_texture(&heap, 1, &tex2, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let t1_uav_buf = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let t2_srv_buf = [
+            HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let t1_srv_buf = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let t2_uav_buf = [
+            HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+
+        let mk = |pipe, ranges, writes_tex, reads_typed, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Positive case: defer_synth == 2 (with per_tex_track explicitly off) defers owed Tex1
+        // across TitleBuffers to image-only disjoint Tex2 SRV, then flushes Full on later Tex1 SRV.
+        let defer_chain = [
+            mk(&p1, &t1_uav_buf, true, false, None),
+            mk(&p2, &t2_srv_buf, false, false, BarrierBefore::TitleBuffers),
+            mk(&p1, &t1_srv_buf, false, false, Title),
+        ];
+        // Negative controls: same-root Tex1 read, typed-buffer read, texture write.
+        let same_root_chain = [
+            mk(&p1, &t1_uav_buf, true, false, None),
+            mk(&p2, &t1_srv_buf, false, false, BarrierBefore::TitleBuffers),
+        ];
+        let typed_read_chain = [
+            mk(&p1, &t1_uav_buf, true, false, None),
+            mk(&p2, &t2_srv_buf, false, true, BarrierBefore::TitleBuffers),
+        ];
+        let writes_tex_chain = [
+            mk(&p1, &t1_uav_buf, true, false, None),
+            mk(&p2, &t2_uav_buf, true, false, BarrierBefore::TitleBuffers),
+        ];
+
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(false)));
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(2)));
+        let (p_defer, _) = plan_with_mode(
+            &metal, &defer_chain, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        let (p_same, _) = plan_with_mode(
+            &metal, &same_root_chain, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        let (p_typed, _) = plan_with_mode(
+            &metal, &typed_read_chain, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        let (p_wtex, _) = plan_with_mode(
+            &metal, &writes_tex_chain, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(1)));
+        let (p_mode1, _) = plan_with_mode(
+            &metal, &defer_chain, true, true, DependencyMode::Off, dispatch_unbounded_buffers, &resolve,
+        );
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+
+        assert!(
+            p_defer.buffer_only_synthetic[1],
+            "defer_synth=2 must defer owed_tex_write across image-only disjoint TitleBuffers"
+        );
+        assert_eq!(p_defer.planned_scope[1], PlannedScope::Buffers);
+        // Wave1's Buffers barrier already flushed buffer RAW; the later Title only needs a
+        // Textures flush for the deferred Tex1 root (not Full).
+        assert!(
+            !p_defer.buffer_only_synthetic[2]
+                && p_defer.planned_scope[2] == PlannedScope::Textures,
+            "deferred owed Tex1 debt must still flush Textures on the later Title reading Tex1"
+        );
+        assert_eq!(p_defer.post_plan_reason[2], PostPlanReason::Textures);
+        assert!(
+            !p_same.buffer_only_synthetic[1] && p_same.planned_scope[1] == PlannedScope::Full,
+            "same-root Tex1 read across TitleBuffers must stay Full"
+        );
+        assert!(
+            !p_typed.buffer_only_synthetic[1] && p_typed.planned_scope[1] == PlannedScope::Full,
+            "reads_typed_buffers across TitleBuffers must stay Full"
+        );
+        assert!(
+            !p_wtex.buffer_only_synthetic[1] && p_wtex.planned_scope[1] == PlannedScope::Full,
+            "writes_textures across TitleBuffers must stay Full"
+        );
+        assert!(
+            !p_mode1.buffer_only_synthetic[1] && p_mode1.planned_scope[1] == PlannedScope::Full,
+            "defer_synth=1 must not defer TitleBuffers"
+        );
+    }
+
+    #[test]
+    fn post_plan_reason_is_exclusive_for_elided_buffer_textures_and_full() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        metal.write_buffer(&heap, 5, &pool, base.wrapping_add(256), 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let tex_write = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_read = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let buf_write_b = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+
+        let mk = |pipe, ranges, writes_tex: bool, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: !writes_tex,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Textures-only: tex write -> tex read Title.
+        let tex_chain = [
+            mk(&p1, &tex_write, true, None),
+            mk(&p2, &tex_read, false, Title),
+        ];
+        let (p_tex, _) = plan_with_mode(
+            &metal,
+            &tex_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_tex.planned_scope[1], PlannedScope::Textures);
+        assert_eq!(p_tex.post_plan_reason[1], PostPlanReason::Textures);
+
+        // Buffer narrow: buf write -> buf read synthetic/TitleBuffers.
+        let buf_chain = [
+            mk(&p1, &buf_write, false, None),
+            mk(&p2, &buf_read, false, BarrierBefore::TitleBuffers),
+        ];
+        let (p_buf, _) = plan_with_mode(
+            &metal,
+            &buf_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_buf.planned_scope[1], PlannedScope::Buffers);
+        assert_eq!(p_buf.post_plan_reason[1], PostPlanReason::Buffer);
+
+        // Full RAW: overlapping buffer write -> read Title.
+        let raw_chain = [
+            mk(&p1, &buf_write, false, None),
+            mk(&p2, &buf_read, false, Title),
+        ];
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(false)));
+        let (p_raw, _) = plan_with_mode(
+            &metal,
+            &raw_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+        assert_eq!(p_raw.planned_scope[1], PlannedScope::Full);
+        assert_ne!(p_raw.post_plan_reason[1], PostPlanReason::None);
+        assert_ne!(p_raw.post_plan_reason[1], PostPlanReason::Elided);
+        assert_ne!(p_raw.post_plan_reason[1], PostPlanReason::Buffer);
+
+        // Elide: disjoint buffer write -> read under DEP_BARRIERS=Elide.
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        let dj_chain = [
+            mk(&p1, &buf_write_b, false, None),
+            mk(&p2, &buf_read, false, Title),
+        ];
+        let (p_dj, _) = plan_with_mode(
+            &metal,
+            &dj_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+        assert_eq!(p_dj.active[1].1, None);
+        assert_eq!(p_dj.planned_scope[1], PlannedScope::None);
+        // Title-dep elision is counted via skippable → PostPlanBarrierElided; slot stays None.
+        assert_eq!(p_dj.post_plan_reason[1], PostPlanReason::None);
+
+        // Aliasing never narrows.
+        let alias_chain = [
+            mk(&p1, &buf_write, false, None),
+            mk(&p2, &buf_read, false, BarrierBefore::Aliasing),
+        ];
+        let (p_al, _) = plan_with_mode(
+            &metal,
+            &alias_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_al.planned_scope[1], PlannedScope::Full);
+        assert_eq!(p_al.post_plan_reason[1], PostPlanReason::FullAliasing);
+
+        // count_post_plan_emitted is a no-op when frame_time is off (zero overhead path).
+        count_post_plan_emitted(PostPlanReason::FullOther, false);
+        count_post_plan_emitted(PostPlanReason::Buffer, true);
     }
 }

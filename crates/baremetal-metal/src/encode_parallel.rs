@@ -28,7 +28,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLDepthStencilState, MTLDevice, MTLFence,
-    MTLRenderCommandEncoder, MTLRenderStages, MTLResourceOptions, MTLResourceUsage, MTLSharedEvent,
+    MTLRenderCommandEncoder, MTLRenderStages, MTLResource, MTLResourceOptions, MTLResourceUsage,
+    MTLSharedEvent,
 };
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -609,6 +610,44 @@ pub(crate) fn attach_error_signal_handler(
     unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
 }
 
+fn gate_output_barrier(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    output: &ProtocolObject<dyn MTLBuffer>,
+    scoped: bool,
+) {
+    if scoped {
+        let resource = NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(output));
+        // SAFETY: the encoder consumes one pointer to a live buffer from this array.
+        unsafe { e.memoryBarrierWithResources_count(NonNull::from(&resource), 1) };
+    } else {
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+}
+
+/// `BAREMETAL_COMPUTE_GATE_OUTPUT_BARRIER=1` (default off): post-gate barrier is
+/// `memoryBarrierWithResources` on the gate args buffer only (scope falls back when stats are on).
+fn compute_gate_output_barrier_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_on) = TEST_COMPUTE_GATE_OUTPUT_BARRIER.with(|c| c.get()) {
+        return override_on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_COMPUTE_GATE_OUTPUT_BARRIER").as_deref() == Ok("1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPUTE_GATE_OUTPUT_BARRIER: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_compute_gate_output_barrier_for_test(on: Option<bool>) {
+    TEST_COMPUTE_GATE_OUTPUT_BARRIER.with(|c| c.set(on));
+}
+
 /// Encodes a batch of indirect draw/dispatch gate records into `e` using the provided scratch and
 /// ring buffer (shared by serial and parallel encode paths).
 #[allow(clippy::too_many_arguments)]
@@ -710,9 +749,10 @@ pub(crate) fn encode_gates_core(
     frame_time::count(Metric::Dispatches, 1);
     on_gate_dispatch();
     if post_barrier {
-        let res = NonNull::from(ProtocolObject::from_ref(out));
-        // SAFETY: `out` is a live buffer resource holding only this dispatch's gate output words.
-        unsafe { e.memoryBarrierWithResources_count(NonNull::from(&res), 1) };
+        // The compute gate only writes its private argument buffer (when `gate_stats` is off).
+        // The input dependency remains the wave barrier before this batch. Render gates keep
+        // their scope.
+        gate_output_barrier(e, out, pre_scope.is_none() && gate_stats.is_none());
     }
     Ok(())
 }
@@ -777,7 +817,11 @@ pub(crate) fn encode_gate_core(
     e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
     frame_time::count(Metric::Dispatches, 1);
     on_gate_dispatch();
-    e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    gate_output_barrier(
+        e,
+        out,
+        gate_stats.is_none() && compute_gate_output_barrier_enabled(),
+    );
     Ok(())
 }
 

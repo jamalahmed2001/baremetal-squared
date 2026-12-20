@@ -18,6 +18,8 @@ pub mod encode_worker;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+#[cfg(test)]
+mod gate_barrier_tests;
 mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
@@ -8672,7 +8674,7 @@ impl Metal {
         if rp.draws.iter().any(|d| d.pipeline.uses_hw_rt) {
             self.encode_hw_rt_build_wait(cb);
         }
-        let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
+        let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true, true)? else {
             return Ok(());
         };
         let (gates, records) = collect_render_gate_records(rp);

@@ -7537,10 +7537,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         made
                     };
                     bufs.push(buf);
-                    if kind == super::list::View::Cbv {
-                        root_cbv_reads.push((gpu, 65536));
-                    } else {
-                        p.untracked_resources = true;
+                    match kind {
+                        super::list::View::Cbv => root_cbv_reads.push((gpu, 65536)),
+                        // Root SRVs are read-only; `u64::MAX` clamps to remaining pool bytes in
+                        // `PoolRanges::resolve_clamped` and fails closed on non-pool buffers
+                        // without setting `untracked_resources` (which implies buffer writes).
+                        super::list::View::Srv => root_cbv_reads.push((gpu, u64::MAX)),
+                        super::list::View::Uav => p.untracked_resources = true,
                     }
                     args = args.address(gpu);
                 }
@@ -7587,11 +7590,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     let (buf, gpu) = self.root_buffer(*a)?;
                     bufs.push(buf);
-                    if kind == super::list::View::Cbv {
+                    match kind {
                         // D3D12 root CBVs span at most 64 KiB of constant data (clamped to pool bounds).
-                        root_cbv_reads.push((gpu, 65536));
-                    } else {
-                        p.untracked_resources = true;
+                        super::list::View::Cbv => root_cbv_reads.push((gpu, 65536)),
+                        // Root SRVs are read-only; `u64::MAX` clamps to remaining pool bytes in
+                        // `PoolRanges::resolve_clamped` and fails closed on non-pool buffers
+                        // without setting `untracked_resources` (which implies buffer writes).
+                        super::list::View::Srv => root_cbv_reads.push((gpu, u64::MAX)),
+                        super::list::View::Uav => p.untracked_resources = true,
                     }
                     args = args.address(gpu);
                 }
@@ -9364,10 +9370,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let (_, gpu) = buf_gpus.get(a).ok_or(())?;
             out_keys.push(*a);
-            if kind == super::list::View::Cbv {
-                out_cbv.push((*gpu, 65536));
-            } else {
-                *untracked = true;
+            match kind {
+                super::list::View::Cbv => out_cbv.push((*gpu, 65536)),
+                super::list::View::Srv => out_cbv.push((*gpu, u64::MAX)),
+                super::list::View::Uav => *untracked = true,
             }
             Self::parallel_prep_append_gpu(args, *gpu);
         }
@@ -14719,6 +14725,72 @@ mod tests {
             epoch_before,
             "pair_epoch must invalidate"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_srv_tracks_read_only_range_without_setting_untracked_resources() {
+        use super::super::list::View;
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        for memo_on in [false, true] {
+            let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+            h.args_memo_on = memo_on;
+            let pool = PoolInfo {
+                id: 1,
+                base: 0x1000_0000,
+                len: 0x10_0000,
+                memory_entry: None,
+            };
+            let va: u64 = 0x7000_0000;
+            h.memory().mapped(va as usize, 0x1_0000, &pool, 0);
+            let root = [Some(Root::View(va))];
+
+            let run = |kind: View| {
+                let b = Binding {
+                    views: vec![(0, kind)],
+                    ..Binding::default()
+                };
+                let mut p = empty_prep();
+                let mut bufs = Vec::new();
+                let mut cbv = Vec::new();
+                h.translated_args(
+                    &root,
+                    &b,
+                    None,
+                    [u32::MAX; 3],
+                    None,
+                    &mut p,
+                    &mut bufs,
+                    &mut cbv,
+                    None,
+                )
+                .unwrap();
+                (p.untracked_resources, cbv, bufs.len())
+            };
+
+            let (cbv_untracked, cbv_reads, cbv_bufs) = run(View::Cbv);
+            assert!(!cbv_untracked, "memo={memo_on}: View::Cbv must not set untracked_resources");
+            assert_eq!(cbv_reads.len(), 1);
+            assert_eq!(cbv_reads[0].1, 65536);
+            assert_eq!(cbv_bufs, 1);
+
+            let (srv_untracked, srv_reads, srv_bufs) = run(View::Srv);
+            assert!(
+                !srv_untracked,
+                "memo={memo_on}: read-only View::Srv must not set untracked_resources"
+            );
+            assert_eq!(srv_reads, vec![(cbv_reads[0].0, u64::MAX)]);
+            assert_eq!(srv_bufs, 1);
+
+            let (uav_untracked, uav_reads, uav_bufs) = run(View::Uav);
+            assert!(
+                uav_untracked,
+                "memo={memo_on}: writable View::Uav must set untracked_resources"
+            );
+            assert!(uav_reads.is_empty());
+            assert_eq!(uav_bufs, 1);
+        }
     }
 
     #[cfg(target_os = "macos")]

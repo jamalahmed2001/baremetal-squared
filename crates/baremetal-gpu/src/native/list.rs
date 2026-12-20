@@ -1547,9 +1547,14 @@ struct DxilInfo {
     bake_buf_masks: Option<[u64; 16]>,
 }
 
-/// DXIL `ResourceKind` 1..=9 are textures/samplers; everything else (incl. unknown) is buffer-like.
+/// DXIL `ResourceKind` 1..=9 are textures; 14 (Sampler) and 16 (RTAccelerationStructure) are
+/// read-only non-aliasing descriptors; everything else (incl. unknown) is buffer-like.
 const fn dxil_texture_kind(kind: u32) -> bool {
     matches!(kind, 1..=9)
+}
+
+const fn dxil_non_aliasing_kind(kind: u32) -> bool {
+    matches!(kind, 14 | 16)
 }
 
 /// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` for:
@@ -1645,7 +1650,7 @@ fn scan_dxil_info(
 ) -> Option<DxilInfo> {
     use baremetal_shader::RootType;
     use baremetal_shader::emit::{
-        HEAP_VIEWS, MEMORY_SPACE, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE,
+        HEAP_VIEWS, MEMORY_SPACE, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE, USER_HW_RT_TLAS,
     };
 
     #[derive(Clone, Copy)]
@@ -1691,6 +1696,7 @@ fn scan_dxil_info(
         other_kind: bool,
         has_texture: bool,
         has_buffer: bool,
+        has_non_aliasing: bool,
         unknown_props: bool,
     }
 
@@ -2145,13 +2151,19 @@ fn scan_dxil_info(
                                                                 handle.other_kind = true;
                                                             }
                                                         }
-                                                        Some(14) => {
-                                                            handle.has_buffer = true;
-                                                            if !is_uav {
+                                                        Some(k) if dxil_non_aliasing_kind(k) && !is_uav => {
+                                                            handle.has_non_aliasing = true;
+                                                            if k == 14 {
                                                                 handle.texture_or_sampler = true;
                                                             } else {
                                                                 handle.other_kind = true;
                                                             }
+                                                        }
+                                                        Some(k) if dxil_non_aliasing_kind(k) => {
+                                                            handle.unknown_props = true;
+                                                            handle.has_texture = true;
+                                                            handle.has_buffer = true;
+                                                            handle.other_kind = true;
                                                         }
                                                         Some(_) => {
                                                             handle.has_buffer = true;
@@ -2215,6 +2227,7 @@ fn scan_dxil_info(
                                                             typed_buffer: false,
                                                             has_texture: false,
                                                             has_buffer: false,
+                                                            has_non_aliasing: false,
                                                             unknown_props: false,
                                                         });
                                                     }
@@ -2232,6 +2245,7 @@ fn scan_dxil_info(
                                                             typed_buffer: true,
                                                             has_texture: true,
                                                             has_buffer: true,
+                                                            has_non_aliasing: false,
                                                             unknown_props: true,
                                                         });
                                                     }
@@ -2406,12 +2420,20 @@ fn scan_dxil_info(
                                         && eval_const(b, 0, value_base, const_int, inst_base, nodes) == Some(1))
                                         || (eval_const(a, 0, value_base, const_int, inst_base, nodes) == Some(1)
                                             && matches!(node_b, Some(Node::PairIndex)));
+                                    let is_tlas_plus_const = !writes
+                                        && ((matches!(node_a, Some(Node::UserDword(USER_HW_RT_TLAS)))
+                                            && eval_const(b, 0, value_base, const_int, inst_base, nodes)
+                                                .is_some_and(|k| k <= 16))
+                                            || (eval_const(a, 0, value_base, const_int, inst_base, nodes)
+                                                .is_some_and(|k| k <= 16)
+                                                && matches!(node_b, Some(Node::UserDword(USER_HW_RT_TLAS)))));
                                     if is_pair_plus_one {
                                         out.push(StageHeapElem::Pairs { writes });
                                     }
-                                    is_pair_plus_one
+                                    is_pair_plus_one || is_tlas_plus_const
                                 }
                                 Node::UserDword(ud_idx) => {
+                                    let is_tlas = !writes && ud_idx == USER_HW_RT_TLAS;
                                     let is_root_pair = user_data.iter().any(|u| {
                                         u.index == ud_idx
                                             && u.root == RootType::Descriptor
@@ -2420,7 +2442,7 @@ fn scan_dxil_info(
                                     if is_root_pair {
                                         out.push(StageHeapElem::RootPair { dword: ud_idx, writes });
                                     }
-                                    is_root_pair
+                                    is_root_pair || is_tlas
                                 }
                                 Node::LShr(addr, shift)
                                     if eval_const(shift, 0, value_base, const_int, inst_base, nodes) == Some(5) =>
@@ -2665,6 +2687,18 @@ fn scan_dxil_info(
                                             break;
                                         }
                                     }
+                                }
+                            } else if handle.annotated
+                                && !handle.unknown_props
+                                && !handle.has_texture
+                                && !handle.has_buffer
+                                && handle.has_non_aliasing
+                                && !writes
+                            {
+                                // Sampler (kind 14) and RTAccelerationStructure (kind 16) SRVs
+                                // never alias buffer or texture heap writes.
+                                if may_be_bake_buf {
+                                    bake_buf_unbounded = true;
                                 }
                             } else {
                                 stage_unbounded = true;
@@ -4979,5 +5013,22 @@ mod title_view_cost {
         assert_eq!(l.state.draw.blend_factor, [0.25, 0.5, 0.75, 1.0], "cut keeps live state");
         l.reset();
         assert_eq!(l.state.draw.blend_factor, [1.0; 4], "reset restores D3D12 default ones");
+    }
+
+    #[test]
+    fn dxil_non_aliasing_kinds_exclude_sampler_and_rtas_from_buffers_and_textures() {
+        use super::{dxil_non_aliasing_kind, dxil_texture_kind};
+        for k in 1..=9 {
+            assert!(dxil_texture_kind(k));
+            assert!(!dxil_non_aliasing_kind(k));
+        }
+        for k in [14, 16] {
+            assert!(!dxil_texture_kind(k), "kind {k} is not a texture");
+            assert!(dxil_non_aliasing_kind(k), "kind {k} must be non-aliasing");
+        }
+        for k in [0, 10, 11, 12, 13, 15, 17, 18] {
+            assert!(!dxil_texture_kind(k));
+            assert!(!dxil_non_aliasing_kind(k), "kind {k} must remain buffer-like / conservative");
+        }
     }
 }

@@ -404,6 +404,7 @@ struct OwnedPlan {
     active: Vec<(usize, BarrierBefore)>,
     buffer_only_synthetic: Vec<bool>,
     planned_scope: Vec<compute_hazards::PlannedScope>,
+    post_plan_reason: Vec<compute_hazards::PostPlanReason>,
     resource_barriers: SliceRange,
 }
 
@@ -1121,6 +1122,7 @@ impl OwnedPassBundle {
                             active,
                             buffer_only_synthetic: p.buffer_only_synthetic.clone(),
                             planned_scope: p.planned_scope.clone(),
+                            post_plan_reason: p.post_plan_reason.clone(),
                             resource_barriers,
                         }
                     });
@@ -1591,6 +1593,7 @@ impl OwnedPassBundle {
                         .collect(),
                     buffer_only_synthetic: p.buffer_only_synthetic.clone(),
                     planned_scope: p.planned_scope.clone(),
+                    post_plan_reason: p.post_plan_reason.clone(),
                     resource_barriers: self.rebuild_resource_barriers(p),
                     title_dep_planned: true,
                 })
@@ -2922,6 +2925,11 @@ mod tests {
                 compute_hazards::PlannedScope::None,
                 compute_hazards::PlannedScope::Buffers,
                 compute_hazards::PlannedScope::None,
+            ],
+            post_plan_reason: vec![
+                compute_hazards::PostPlanReason::None,
+                compute_hazards::PostPlanReason::Buffer,
+                compute_hazards::PostPlanReason::None,
             ],
             resource_barriers: vec![None, Some(vec![r0.clone(), r1.clone()]), None],
             title_dep_planned: true,
