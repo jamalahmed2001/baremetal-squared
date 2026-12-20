@@ -216,6 +216,12 @@ fn dist_sq_to(t: [f32; 3], center: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
+/// World-space static BLASes use near-origin instance translation; do not radius-cull them.
+#[inline]
+fn is_near_origin_translation(t: [f32; 3]) -> bool {
+    t[0].abs() < 1e-3 && t[1].abs() < 1e-3 && t[2].abs() < 1e-3
+}
+
 /// Median of a non-empty sorted slice (average of two middle values when even).
 #[inline]
 pub(crate) fn median_of_sorted(sorted: &[f32]) -> f32 {
@@ -466,7 +472,12 @@ pub(crate) fn filter_near_field_indices_with_caps(
     };
     let mut static_cands: Vec<(f32, usize)> = static_all
         .into_iter()
-        .filter(|(d, _)| *d <= radius_sq)
+        .filter(|(d, i)| {
+            match instance_translation(&instances[*i].transform) {
+                Some(t) if is_near_origin_translation(t) => true,
+                _ => *d <= radius_sq,
+            }
+        })
         .collect();
 
     let mut kept = if unlimited_max {
@@ -1947,6 +1958,30 @@ mod near_field_filter_tests {
         assert_eq!(static_kept, 1);
         assert_eq!(dyn_kept, 9, "7 reserved + 2 leftover from unused static slots");
         assert!(kept.contains(&20), "the lone static must be kept");
+    }
+
+    #[test]
+    fn world_space_static_near_origin_survives_radius_cull() {
+        let focus = [1500.0, -800.0, 25.0];
+        let instances = [
+            live(1, 0.0, 0.0, 0.0),
+            live(2, 2000.0, -800.0, 25.0),
+            live(3, 1510.0, -800.0, 25.0),
+            live(10, 1500.0, -800.0, 25.0),
+        ];
+        let is_dynamic = [false, false, false, true];
+        let kept = filter_near_field_indices(
+            &instances,
+            &is_dynamic,
+            0,
+            40.0,
+            None,
+            Some(focus),
+        );
+        assert!(kept.contains(&0), "world-space static at [0,0,0] kept");
+        assert!(!kept.contains(&1), "distant placed static culled");
+        assert!(kept.contains(&2), "nearby placed static kept");
+        assert!(kept.contains(&3), "dynamic at focus kept");
     }
 
     #[test]
