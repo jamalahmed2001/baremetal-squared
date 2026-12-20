@@ -425,9 +425,9 @@ impl<B: GraphicsBackend> PrepArena<B> {
     }
 }
 
-/// Number of persistent worker slabs for parallel prep (`BAREMETAL_PARALLEL_PREP`).
-/// Matches `textures::SYNC_THREADS` (6-way helper partitioning).
-pub(super) const PARALLEL_PREP_WORKERS: usize = 6;
+/// Max persistent worker slabs for parallel prep (`BAREMETAL_PARALLEL_PREP`).
+/// Runtime active parts scale with `available_parallelism` (8 on ≥10-core Apple Silicon).
+pub(super) const PARALLEL_PREP_WORKERS: usize = 8;
 
 /// Flat buffers for one parallel-prep worker part. Cleared with `.clear()` retaining capacity.
 #[derive(Default)]
