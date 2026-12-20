@@ -3,6 +3,18 @@ use crate::bvh_decode::{self, BOTTOM_LEVEL, Mode, Snapshot, VERSION, decode_bott
 
 const INVALID: u32 = u32::MAX;
 
+#[test]
+fn geometries_are_immutable_decoded_requires_decoded_uploads() {
+    let cache = BvhMetalCache::default();
+    assert!(!geometries_are_immutable_decoded(&cache, &[]));
+}
+
+#[test]
+fn async_rt_queue_enabled_is_bool() {
+    // Value depends on process OnceLock (a_async_rt_queue_overlap may latch ON).
+    let _ = async_rt_queue_enabled();
+}
+
 fn tree() -> [u8; 256] {
     let mut bytes = [0u8; 256];
     for (offset, value) in [(0, BOTTOM_LEVEL | VERSION), (4, 3), (48, 13)] {

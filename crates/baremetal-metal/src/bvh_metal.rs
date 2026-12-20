@@ -541,6 +541,23 @@ fn tlas_input_dedup_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_TLAS_DEDUP").as_deref() != Ok("0"))
 }
 
+/// `BAREMETAL_ASYNC_RT_QUEUE=1`: early-commit AS batches on `build_queue` for raster overlap.
+pub fn async_rt_queue_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ASYNC_RT_QUEUE").as_deref() == Ok("1"))
+}
+
+/// Immutable CPU-decoded uploads only — safe PERFORM_UPDATE skip when hash/sig match live.
+pub(crate) fn geometries_are_immutable_decoded(
+    cache: &BvhMetalCache,
+    geometries: &[LiveTriangleGeom<'_>],
+) -> bool {
+    !geometries.is_empty()
+        && geometries
+            .iter()
+            .all(|g| g.vertex_count == 0 || cache.is_decoded_vertex_buf(g.vertex))
+}
+
 /// Fingerprint of normalized Metal TLAS inputs (instance descriptors + child RIDs + BLAS gens).
 /// Child resource ids catch PERFORM_UPDATE ring-slot BLAS swaps that keep the same content hash.
 pub(crate) fn tlas_metal_fingerprint(
@@ -762,6 +779,8 @@ pub struct BvhMetalCache {
     tlas_deduped: u64,
     /// In-place BLAS refits / rebuilds that reused an existing `MTLAccelerationStructure`.
     refitted: u64,
+    /// PERFORM_UPDATE skipped: immutable decoded verts + matching content hash / geom_sig.
+    refit_skipped: u64,
     /// Two-phase async static BLAS compaction: size queries encoded into the open `pending_cb`.
     pending_compact_batches: Vec<(SharedBuffer, Vec<PendingCompactSize>)>,
     /// Size-query batches committed on `build_queue`, ready once `build_event >= signal_val`.
@@ -812,6 +831,11 @@ impl BvhMetalCache {
 
     pub fn refitted(&self) -> u64 {
         self.refitted
+    }
+
+    /// PERFORM_UPDATE calls that skipped GPU refit (immutable decoded geometry, unchanged hash).
+    pub fn refit_skipped(&self) -> u64 {
+        self.refit_skipped
     }
 
     pub fn compacted(&self) -> u64 {
@@ -2042,6 +2066,18 @@ impl BvhMetalCache {
                 .get(&(guest_va, live_hash))
                 .expect("live sig hit"));
         }
+        // Unchanged immutable decoded PERFORM_UPDATE: skip GPU sanitize/refit (keeps RID → TLAS dedup).
+        if is_update
+            && self.blas_sig.get(&guest_va) == Some(&geom_sig)
+            && self.bottom_generation.get(&guest_va) == Some(&content_hash)
+            && self.bottom.contains_key(&key)
+            && geometries_are_immutable_decoded(self, geometries)
+        {
+            self.refit_skipped = self.refit_skipped.wrapping_add(1);
+            self.cached = self.cached.wrapping_add(1);
+            self.touch_blas(guest_va);
+            return Ok(self.bottom.get(&key).expect("unchanged decoded hit"));
+        }
         // PERFORM_UPDATE: refit/rebuild into a 4-deep ring slot (never mutating an in-flight BLAS).
         if is_update
             && let Some(&live_hash) = self.bottom_generation.get(&guest_va)
@@ -2402,7 +2438,8 @@ pub fn live_enabled() -> bool {
 }
 
 impl crate::metal::Metal {
-    fn hw_rt_build_queue(&self) -> Result<Retained<CommandQueue>, Fallback> {
+    /// Dedicated secondary AS `MTLCommandQueue` (signals [`Self::hw_rt_sync_event`] for RTGI).
+    pub(crate) fn hw_rt_build_queue(&self) -> Result<Retained<CommandQueue>, Fallback> {
         let mut cache = self.bvh_metal.borrow_mut();
         if cache.build_event.is_none() {
             cache.build_event = Some(
@@ -2414,7 +2451,13 @@ impl crate::metal::Metal {
         if let Some(q) = cache.build_queue.as_ref() {
             return Ok(q.clone());
         }
-        let q = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        // Match graphics queues: 256 CB slots so early async flushes never stall the ring.
+        const QUEUE_MAX_COMMAND_BUFFERS: usize = 256;
+        let q = self
+            .dev
+            .newCommandQueueWithMaxCommandBufferCount(QUEUE_MAX_COMMAND_BUFFERS)
+            .or_else(|| self.dev.newCommandQueue())
+            .ok_or(Fallback::MetalBuildFailed)?;
         cache.build_queue = Some(q.clone());
         Ok(q)
     }
@@ -2684,10 +2727,20 @@ impl crate::metal::Metal {
         instances: &[LiveInstance],
     ) -> Result<(), Fallback> {
         let queue = self.hw_rt_build_queue()?;
-        self.bvh_metal
-            .borrow_mut()
-            .ensure_tlas(&queue, guest_va, content_hash, instances)
-            .map(|_| ())
+        {
+            let mut cache = self.bvh_metal.borrow_mut();
+            cache.ensure_tlas(&queue, guest_va, content_hash, instances)?;
+            // Opt-in: commit now so build_queue runs AS while the graphics queue rasters.
+            if async_rt_queue_enabled() {
+                cache.flush_pending_builds();
+            }
+        }
+        Ok(())
+    }
+
+    /// In-process count of unchanged immutable-decoded PERFORM_UPDATE skips.
+    pub fn hw_rt_blas_refit_skipped(&self) -> u64 {
+        self.bvh_metal.borrow().refit_skipped()
     }
 
     /// Allocate the nine-slot VRT1 IR header table (slot 0 = empty TLAS).
@@ -3027,6 +3080,7 @@ fn prepare_sanitized_overrides(
 ) -> Result<Vec<Option<SanitizedGeom>>, Fallback> {
     let mode = sanitize::mode();
     let mut overrides: Vec<Option<SanitizedGeom>> = (0..geometries.len()).map(|_| None).collect();
+    // Skip already-finite CPU-decoded uploads (no sanitize compute / scratch).
     let any_need = geometries
         .iter()
         .any(|g| needs_vf6_sanitize(g) && !cache.is_decoded_vertex_buf(g.vertex));
@@ -4440,6 +4494,207 @@ mod blas_alias_tests {
             "aliases that pointed at B retarget to prior root A"
         );
         assert_eq!(resolve_blas_alias_root(&aliases, C), A);
+    }
+}
+
+// Sorts before other HW-RT GPU tests so ASYNC_RT OnceLock locks ON for this process.
+#[cfg(test)]
+mod a_async_rt_queue_overlap {
+    use super::*;
+
+    #[test]
+    fn async_rt_queue_env_parses_opt_in() {
+        // SAFETY: test-only process-global env; latch OnceLocks before any ensure_blas.
+        unsafe {
+            std::env::set_var("BAREMETAL_ASYNC_RT_QUEUE", "1");
+            // a_rt_scratch_per_job also needs this latched ON (runs after this module).
+            std::env::set_var("BAREMETAL_METAL_RT_SCRATCH_PER_JOB", "1");
+        }
+        assert!(
+            async_rt_queue_enabled(),
+            "BAREMETAL_ASYNC_RT_QUEUE=1 must enable early AS commit"
+        );
+        assert!(
+            rt_scratch_per_job_enabled(),
+            "scratch-per-job OnceLock must latch ON for later GPU tests"
+        );
+    }
+
+    #[test]
+    fn immutable_decoded_perform_update_skips_refit_and_keeps_ray_hits() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+
+        let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let idx: [u16; 3] = [0, 1, 2];
+        let vert_bytes = bytemuck_bytes(&verts);
+        let idx_bytes = bytemuck_bytes(&idx);
+        let (vbuf, ibuf) = metal
+            .bvh_metal
+            .borrow_mut()
+            .ensure_decoded_upload(&dev, 0xDEC0DE, vert_bytes, Some(idx_bytes))
+            .expect("decoded upload");
+
+        let geom = LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: MTL_FLOAT3,
+            index: Some((&*ibuf.as_ref().expect("indices"), 0)),
+            index_stride: 2,
+            index_count: 3,
+            transform: None,
+            opaque: true,
+        };
+
+        let rid_before = {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let bvh = cache
+                .ensure_blas(&queue, 0xA100, 7, &[geom], 0x51C, false, true)
+                .expect("seed ALLOW_UPDATE BLAS");
+            let rid = resource_id_public(bvh.structure.gpuResourceID());
+            cache.flush_pending_builds();
+            rid
+        };
+
+        let (rid_after, skipped, refitted) = {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let before_skip = cache.refit_skipped();
+            let before_refit = cache.refitted();
+            let geom = LiveTriangleGeom {
+                vertex: &vbuf,
+                vertex_offset: 0,
+                vertex_stride: 12,
+                vertex_count: 3,
+                vertex_format: MTL_FLOAT3,
+                index: Some((&*ibuf.as_ref().expect("indices"), 0)),
+                index_stride: 2,
+                index_count: 3,
+                transform: None,
+                opaque: true,
+            };
+            // Same content_hash + geom_sig + immutable decoded verts → skip GPU refit.
+            let bvh = cache
+                .ensure_blas(&queue, 0xA100, 7, &[geom], 0x51C, true, true)
+                .expect("unchanged decoded PERFORM_UPDATE");
+            let rid = resource_id_public(bvh.structure.gpuResourceID());
+            (
+                rid,
+                cache.refit_skipped() - before_skip,
+                cache.refitted() - before_refit,
+            )
+        };
+        assert_eq!(rid_after, rid_before, "skip must keep the same BLAS resource id");
+        assert_eq!(skipped, 1, "unchanged decoded PERFORM_UPDATE must count as refit_skipped");
+        assert_eq!(refitted, 0, "must not rotate the refit ring");
+
+        let instances = [LiveInstance {
+            blas_va: 0xA100,
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: 42,
+            mask: 0xFF,
+            contribution: 0,
+            flags: 0,
+        }];
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            cache
+                .ensure_tlas(&queue, 0xA200, 1, &instances)
+                .expect("TLAS");
+            cache.flush_pending_builds();
+        }
+
+        let (bound, children) = {
+            let cache = metal.bvh_metal.borrow();
+            let key = cache.latest_top.expect("latest");
+            let tlas = cache.top.get(&key).expect("tlas");
+            (tlas.structure.clone(), tlas.children.clone())
+        };
+        let shader = NSString::from_str(
+            r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
+                       device uint *out [[buffer(1)]]) {
+    ray r;
+    r.origin = float3(0.25f, 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[0] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[1] = as_type<uint>(hit.distance);
+}
+"#,
+        );
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(&shader, None)
+            .unwrap();
+        let function = lib
+            .newFunctionWithName(&NSString::from_str("skip_probe"))
+            .unwrap();
+        let pso = metal
+            .dev
+            .newComputePipelineStateWithFunction_error(&function)
+            .unwrap();
+        let out = metal
+            .dev
+            .newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        if let Some((event, value)) = metal.hw_rt_sync_event() {
+            if value > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
+            }
+        }
+        let encoder = cb.computeCommandEncoder().unwrap();
+        encoder.setComputePipelineState(&pso);
+        // SAFETY: bindings match the kernel.
+        unsafe {
+            encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+            encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+        }
+        for child in &children {
+            encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+        }
+        encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+        let size = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+        encoder.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+        // SAFETY: GPU finished.
+        let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 2) };
+        assert_eq!(words[0], 42, "skipped-refit BLAS must still ray-hit");
+        assert_eq!(words[1], 1.0f32.to_bits(), "RayT parity");
+    }
+
+    fn bytemuck_bytes<T: Copy>(v: &[T]) -> &[u8] {
+        // SAFETY: T is Copy POD used only for test vertex/index uploads.
+        unsafe {
+            std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
+        }
     }
 }
 
