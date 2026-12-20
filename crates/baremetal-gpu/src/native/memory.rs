@@ -372,9 +372,9 @@ impl PoolTable {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether any two title virtual address ranges currently alias the same physical pool page.
-    /// Lock-free atomic read: when `false`, disjoint title VA spans are guaranteed to refer to
-    /// disjoint physical pool memory.
+    /// Process-wide: true if any two title VAs currently share a physical pool page.
+    /// When false, disjoint title VA spans are disjoint in pool memory. When true, title-VA
+    /// hazard decoding must fail closed; host GPU addresses remain sound for overlap checks.
     #[inline]
     pub fn has_va_aliases(&self) -> bool {
         self.has_va_aliases.load(Ordering::Acquire)

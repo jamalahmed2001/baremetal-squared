@@ -131,8 +131,8 @@ pub struct HeapAccess<'a> {
     /// Whether any unbounded stage in `all_stages` may access texture descriptors (false when
     /// only buffer descriptors are bindless-indexed and texture SRVs are statically bounded).
     pub unbounded_textures: bool,
-    /// Whether the title's pool table currently has any VA aliases (two title VAs mapping the
-    /// same physical pool page).
+    /// Process-wide `PoolTable::has_va_aliases`: any two title VAs share a pool page. Disables
+    /// title-VA fast-path disjointness only; resolved host GPU addresses stay sound.
     pub va_aliases: bool,
     /// Whether `Dispatch::resources` contains any writable or untracked root buffer (as opposed to
     /// immutable host tables like `memory_table`/`view_strides`/`view_addresses` or tracked root

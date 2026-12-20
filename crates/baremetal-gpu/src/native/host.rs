@@ -11530,6 +11530,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let track_hazards = baremetal_metal::gfx::track_compute_hazards();
         #[cfg(not(target_os = "macos"))]
         let track_hazards = false;
+        // Process-wide flag (any placed/transient alias anywhere). Stamped on every dispatch;
+        // metal uses it only to disable title-VA fast-path disjointness, not GPU-VA intervals.
         let va_aliases = self.memory.has_va_aliases();
         let guest_descriptors = self.guest_mode == PrepMode::On;
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.

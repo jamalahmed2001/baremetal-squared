@@ -334,7 +334,10 @@ metrics! {
     PostPlanBarrierBuffer => ("post_plan_barrier_buffer", Count),
     PostPlanBarrierTextures => ("post_plan_barrier_textures", Count),
     PostPlanBarrierResource => ("post_plan_barrier_resource", Count),
-    PostPlanBarrierFullUnknownHeap => ("post_plan_barrier_full_unknown_heap", Count),
+    // Exclusive split of the former post_plan_barrier_full_unknown_heap bucket.
+    PostPlanBarrierFullUntracked => ("post_plan_barrier_full_untracked", Count),
+    PostPlanBarrierFullIncompleteRanges => ("post_plan_barrier_full_incomplete_ranges", Count),
+    PostPlanBarrierFullVaAliases => ("post_plan_barrier_full_va_aliases", Count),
     PostPlanBarrierFullRawBindless => ("post_plan_barrier_full_raw_bindless_buf", Count),
     PostPlanBarrierFullTexUnknown => ("post_plan_barrier_full_tex_unknown", Count),
     PostPlanBarrierFullAliasing => ("post_plan_barrier_full_aliasing", Count),
