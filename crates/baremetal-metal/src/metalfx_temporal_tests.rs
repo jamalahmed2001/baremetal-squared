@@ -233,12 +233,28 @@ impl Frame {
             output: &self.output,
             exposure: Some(&self.exposure),
             jitter,
-            motion_scale: [1.0, 1.0],
-            depth_reversed: true,
+            motion_scale: crate::gfx::metalfx_upscale::TITLE_MOTION_SCALE,
+            depth_reversed: crate::gfx::metalfx_upscale::TITLE_DEPTH_REVERSED,
             reset,
             fence: None,
         }
     }
+}
+
+/// Title path: motion scale `[1,1]` and reversed-Z (depth clear 0 = far).
+#[test]
+fn title_motion_scale_is_identity_and_depth_is_reversed() {
+    assert_eq!(crate::gfx::metalfx_upscale::TITLE_MOTION_SCALE, [1.0, 1.0]);
+    assert!(crate::gfx::metalfx_upscale::TITLE_DEPTH_REVERSED);
+    let Some((m, q)) = gpu() else {
+        return;
+    };
+    let f = frame(&m, &q, |_, _| [0.5, 0.5, 0.5]);
+    let inputs = f.inputs([0.1, -0.2], true);
+    assert_eq!(inputs.motion_scale, [1.0, 1.0]);
+    assert!(inputs.depth_reversed);
+    assert_eq!(inputs.jitter, [0.1, -0.2]);
+    assert!(inputs.reset);
 }
 
 /// Frame `n`'s sub-pixel offset in [-0.5, 0.5): the wrapped R2 sequence, the title's own kind of

@@ -9,6 +9,7 @@
 //! recorded when MetalFX stops keeps last frame's composited output (counted, [`missed`]). Every
 //! 64 frames a line compares the colour going in, the output before the copy and after it.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Whether MetalFX wrote the output last time: the native host leaves FidelityFX's dispatches out
@@ -16,6 +17,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Frames whose FidelityFX dispatches were left out but MetalFX did not write the output.
 static MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Title motion vectors are already in render pixels (`6-mfx` probe: scale `[1, 1]`).
+pub(crate) const TITLE_MOTION_SCALE: [f32; 2] = [1.0, 1.0];
+/// Title clears depth to 0 (far plane): reversed-Z for MetalFX.
+pub(crate) const TITLE_DEPTH_REVERSED: bool = true;
+
+thread_local! {
+    /// Submission-time TAAU exposure (from CBV); consumed on the next encode.
+    static PENDING_EXPOSURE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Records the TAAU CBV exposure for the next [`Upscale::encode`] (unit `1.0` if unset).
+pub fn note_exposure(exposure: f32) {
+    PENDING_EXPOSURE.set(Some(exposure));
+}
+
+fn take_exposure() -> f32 {
+    PENDING_EXPOSURE.take().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+}
 
 /// Whether MetalFX wrote the output last time.
 pub fn running() -> bool {
@@ -85,10 +105,14 @@ impl Metal {
     }
 }
 
-/// A 1x1 R16Float exposure of 1. MetalFX's auto exposure wrote an all-zero output on a frame
-/// whose colour held any +Inf texel, which the title's colour does at times (#745); an exposure
-/// texture does not. 1 leaves the colour as it is; FidelityFX's own exposure is not read yet.
+/// A 1x1 R16Float exposure texture. MetalFX's auto exposure wrote an all-zero output on a frame
+/// whose colour held any +Inf texel (#745); an exposure texture does not.
 pub(super) fn unit_exposure(m: &Metal) -> Result<RawTexture, String> {
+    exposure_texture(m, 1.0)
+}
+
+/// Writes `value` (finite, > 0) into a shared 1×1 R16Float exposure texture.
+pub(crate) fn exposure_texture(m: &Metal, value: f32) -> Result<RawTexture, String> {
     // SAFETY: a plain 1x1 descriptor; Metal validates it at creation.
     let td = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -104,7 +128,49 @@ pub(super) fn unit_exposure(m: &Metal) -> Result<RawTexture, String> {
         .dev
         .newTextureWithDescriptor(&td)
         .ok_or("no exposure texture")?;
-    let one = 0x3c00u16;
+    write_exposure(&t, value)?;
+    Ok(t)
+}
+
+/// Half-float bits for a positive finite exposure; `1.0` on garbage.
+pub(crate) fn exposure_f16_bits(value: f32) -> u16 {
+    let v = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    };
+    float_to_f16_bits(v)
+}
+
+fn float_to_f16_bits(v: f32) -> u16 {
+    // IEEE754 binary16 from f32 (round-to-nearest-even), enough for MetalFX's exposure texel.
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mut exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mut mant = bits & 0x7f_ffff;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    // Round mantissa from 23 to 10 bits.
+    mant += 0x1000;
+    if mant & 0x80_0000 != 0 {
+        mant = 0;
+        exp += 1;
+        if exp >= 31 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
+pub(crate) fn write_exposure(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    value: f32,
+) -> Result<(), String> {
+    let half = exposure_f16_bits(value);
     let region = MTLRegion {
         origin: MTLOrigin { x: 0, y: 0, z: 0 },
         size: MTLSize {
@@ -115,9 +181,14 @@ pub(super) fn unit_exposure(m: &Metal) -> Result<RawTexture, String> {
     };
     // SAFETY: two bytes, one R16Float texel, into a shared 1x1 texture.
     unsafe {
-        t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&one).cast(), 2);
+        tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            region,
+            0,
+            NonNull::from(&half).cast(),
+            2,
+        );
     }
-    Ok(t)
+    Ok(())
 }
 
 impl Upscale {
@@ -185,10 +256,11 @@ impl Upscale {
         }
         let target = &self.view.as_ref().expect("made above").1;
         let (scaler, output, exposure) = self.scaler.as_ref().expect("made above");
+        write_exposure(exposure, take_exposure())?;
         // Metal orders MetalFX's write of the (tracked) output before the copy's read. The fence
         // covers what Metal does not track: the gate waits for the encoders before (`Order`) and
         // opens it; the closing blit waits for it, copies, and updates `Order`, whose next wave
-        // then waits for it.
+        // then waits for it. MetalFX itself encodes into this same `cb` (no extra command buffer).
         let fence = m.dev.newFence().ok_or("no fence")?;
         let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
         if let Some(order) = order {
@@ -203,10 +275,9 @@ impl Upscale {
             output,
             exposure: Some(exposure),
             jitter: pass.jitter,
-            motion_scale: [1.0, 1.0],
-            // The title clears depth to 0, the far plane (#745, E1.1).
-            depth_reversed: true,
-            reset: pass.reset || fresh,
+            motion_scale: TITLE_MOTION_SCALE,
+            depth_reversed: TITLE_DEPTH_REVERSED,
+            reset: should_reset_history(pass.reset, fresh),
             fence: Some(&fence),
         };
         let encoded = scaler.encode(cb, &frame);
@@ -293,6 +364,11 @@ fn report(frame: u64, crops: &[RawBuffer; 4]) {
         ?after,
         "metalfx: colour's non-finite texels; mean RGB and black share of the outputs"
     );
+}
+
+/// History reset: pass-level reset (CBV / frame jump) or a freshly created/resized scaler.
+pub(crate) fn should_reset_history(pass_reset: bool, scaler_fresh: bool) -> bool {
+    pass_reset || scaler_fresh
 }
 
 /// MetalFX's output: private, `format`, `usage`.

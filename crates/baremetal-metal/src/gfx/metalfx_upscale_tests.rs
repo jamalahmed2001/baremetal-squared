@@ -3,6 +3,40 @@
 use super::*;
 use crate::backend::ComputeBackend;
 
+#[test]
+fn first_frame_after_create_or_resize_forces_reset() {
+    assert!(should_reset_history(false, true), "fresh scaler");
+    assert!(should_reset_history(true, false), "pass reset");
+    assert!(should_reset_history(true, true));
+    assert!(!should_reset_history(false, false), "steady frame keeps history");
+}
+
+#[test]
+fn title_motion_scale_and_reversed_depth_match_probe() {
+    assert_eq!(TITLE_MOTION_SCALE, [1.0, 1.0]);
+    assert!(TITLE_DEPTH_REVERSED);
+}
+
+#[test]
+fn exposure_f16_unit_and_rejects_garbage() {
+    assert_eq!(exposure_f16_bits(1.0), 0x3c00);
+    assert_eq!(exposure_f16_bits(0.0), 0x3c00, "non-positive → unit");
+    assert_eq!(exposure_f16_bits(-2.0), 0x3c00);
+    assert_eq!(exposure_f16_bits(f32::NAN), 0x3c00);
+    assert_eq!(exposure_f16_bits(f32::INFINITY), 0x3c00);
+    // Positive control: 0.5 is a finite half (exact in binary16).
+    assert_eq!(exposure_f16_bits(0.5), 0x3800);
+}
+
+#[test]
+fn note_exposure_is_consumed_once_with_safe_fallback() {
+    note_exposure(0.5);
+    assert!((take_exposure() - 0.5).abs() < 1e-6);
+    assert!((take_exposure() - 1.0).abs() < 1e-6, "second take is unit");
+    note_exposure(f32::NAN);
+    assert!((take_exposure() - 1.0).abs() < 1e-6);
+}
+
 const IN: [usize; 2] = [1280, 720];
 const OUT: [usize; 2] = [1920, 1080];
 
