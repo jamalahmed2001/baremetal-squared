@@ -39,6 +39,8 @@ static FEED_REHYD_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_DIAG_TLAS_COUNT: AtomicU64 = AtomicU64::new(0);
 static FEED_BLAS_REFIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static FEED_FILTER_LOGS: AtomicU64 = AtomicU64::new(0);
+static FEED_ORDER_ERRORS: AtomicU64 = AtomicU64::new(0);
+static FEED_BUILD_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 fn diag_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -927,6 +929,30 @@ fn hw_rt_empty_scene() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_EMPTY_SCENE").as_deref() == Ok("1"))
 }
 
+/// Dest VAs that must be invalidated when cross-queue ordering fails (fail-closed).
+pub(crate) fn order_failure_dest_vas(commands: &[HwRtCommand]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        match cmd {
+            HwRtCommand::Blas(b) => out.push(b.dest_va),
+            HwRtCommand::Tlas(t) => out.push(t.dest_va),
+            HwRtCommand::Copy { dst, .. } => out.push(*dst),
+        }
+    }
+    out
+}
+
+/// Fail-closed: a failed build must drop any prior published VA (never keep stale geometry).
+pub(crate) fn apply_build_outcome(published: &mut std::collections::HashSet<u64>, dest: u64, ok: bool) -> bool {
+    if ok {
+        published.insert(dest);
+        false
+    } else {
+        published.remove(&dest);
+        true
+    }
+}
+
 /// Apply per-list ordered HW-RT batches right at their command-list position: waits for
 /// preceding work on `queue` (skinning & instance-transform compute shaders) before reading
 /// vertices/transforms and building/refitting Metal BLASes & TLASes.
@@ -961,8 +987,13 @@ pub(crate) fn drain_batches_on_host(
         });
         if cpu_wait {
             q.wait_idle();
-        } else {
-            host.backend.hw_rt_order_after_queue(q);
+        } else if host.backend.hw_rt_order_after_queue(q).is_err() {
+            FEED_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+            for va in order_failure_dest_vas(&commands) {
+                host.backend.hw_rt_invalidate_as(va);
+            }
+            maybe_log_feed(host, 0);
+            return;
         }
     }
     drain_commands(host, commands);
@@ -994,11 +1025,18 @@ fn drain_commands(host: &MetalHost, pending: Vec<HwRtCommand>) {
     for cmd in pending {
         match cmd {
             HwRtCommand::Blas(b) => {
-                let _ = feed_blas(host, &b);
+                if feed_blas(host, &b).is_err() {
+                    FEED_BUILD_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    host.backend.hw_rt_invalidate_as(b.dest_va);
+                }
             }
             HwRtCommand::Tlas(t) => {
-                if let Ok(n) = feed_tlas(host, &t) {
-                    drained_instances = drained_instances.saturating_add(n);
+                match feed_tlas(host, &t) {
+                    Ok(n) => drained_instances = drained_instances.saturating_add(n),
+                    Err(()) => {
+                        FEED_BUILD_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        host.backend.hw_rt_invalidate_as(t.dest_va);
+                    }
                 }
             }
             HwRtCommand::Copy { dst, src, .. } => {
@@ -1040,6 +1078,8 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
     let rehyd_geoms = FEED_REHYD_GEOMS.load(Ordering::Relaxed);
     let blas_refitted = host.backend.hw_rt_blas_refitted();
     let blas_refit_skipped = FEED_BLAS_REFIT_SKIPPED.load(Ordering::Relaxed);
+    let order_errors = FEED_ORDER_ERRORS.load(Ordering::Relaxed);
+    let build_errors = FEED_BUILD_ERRORS.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
@@ -1051,6 +1091,8 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
         blas_deduped,
         blas_refitted,
         blas_refit_skipped,
+        order_errors,
+        build_errors,
         blas_recorded = blas_rec,
         tlas_recorded = tlas_rec,
         allow_update,
@@ -1070,7 +1112,7 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
         flip_non_m53,
         rehyd_empty,
         rehyd_geoms,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} blas_refit_skipped={blas_refit_skipped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} blas_refit_skipped={blas_refit_skipped} order_errors={order_errors} build_errors={build_errors} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
     );
 }
 
@@ -2779,6 +2821,89 @@ mod near_field_filter_tests {
         assert!(
             static_kept.contains(&0),
             "enclosing room (dist_sq=0) must win under static_cap"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fail_closed_order_build_tests {
+    use super::{apply_build_outcome, order_failure_dest_vas};
+    use crate::native::hw_rt::{HwRtBlasBuild, HwRtCommand, HwRtTlasBuild};
+    use std::collections::HashSet;
+
+    fn empty_blas(dest_va: u64) -> HwRtCommand {
+        HwRtCommand::Blas(HwRtBlasBuild {
+            dest_va,
+            source_va: 0,
+            scratch_va: 0,
+            flags: 0,
+            geometries: Vec::new(),
+            postbuild: Vec::new(),
+            rehydrate: false,
+        })
+    }
+
+    fn empty_tlas(dest_va: u64) -> HwRtCommand {
+        HwRtCommand::Tlas(HwRtTlasBuild {
+            dest_va,
+            source_va: 0,
+            scratch_va: 0,
+            flags: 0,
+            instances: Vec::new(),
+            instance_descs_va: 0,
+            instance_count: 0,
+            instance_layout: 0,
+            postbuild: Vec::new(),
+            rehydrate: false,
+        })
+    }
+
+    #[test]
+    fn order_failure_lists_every_batch_dest_for_invalidation() {
+        let cmds = [
+            empty_blas(0xA),
+            empty_tlas(0xB),
+            HwRtCommand::Copy {
+                dst: 0xC,
+                src: 0xD,
+                mode: 0,
+            },
+        ];
+        assert_eq!(order_failure_dest_vas(&cmds), vec![0xA, 0xB, 0xC]);
+    }
+
+    #[test]
+    fn failed_build_invalidates_prior_published_geometry() {
+        let mut published = HashSet::from([0x111u64, 0x222]);
+        assert!(
+            !apply_build_outcome(&mut published, 0x111, true),
+            "success must not report invalidate"
+        );
+        assert!(published.contains(&0x111));
+        assert!(
+            apply_build_outcome(&mut published, 0x111, false),
+            "failure must invalidate"
+        );
+        assert!(
+            !published.contains(&0x111),
+            "stale geometry must not remain published after failed rebuild"
+        );
+        assert!(published.contains(&0x222));
+    }
+
+    #[test]
+    fn failed_event_or_signal_blocks_reuse_of_batch_dests() {
+        // Order failure → every dest dropped from the published set (fail-closed).
+        let mut published = HashSet::from([0xAAu64, 0xBBu64, 0xCCu64]);
+        let cmds = [empty_blas(0xAA), empty_tlas(0xBB)];
+        for va in order_failure_dest_vas(&cmds) {
+            assert!(apply_build_outcome(&mut published, va, false));
+        }
+        assert!(!published.contains(&0xAA));
+        assert!(!published.contains(&0xBB));
+        assert!(
+            published.contains(&0xCC),
+            "unrelated VA must stay live"
         );
     }
 }
