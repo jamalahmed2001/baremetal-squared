@@ -96,6 +96,8 @@ const APPEND_ALIGNED: u32 = u32::MAX;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graphics {
     independent: bool,
+    /// `D3D12_BLEND_DESC::AlphaToCoverageEnable`, word 0 of the blend subobject (#397).
+    alpha_to_coverage: bool,
     blend: [TargetBlend; 8],
     fill: u32,
     cull: u32,
@@ -139,6 +141,7 @@ impl Default for Graphics {
     fn default() -> Self {
         Graphics {
             independent: false,
+            alpha_to_coverage: false,
             blend: [TargetBlend::default(); 8],
             fill: 3,
             cull: 3,
@@ -187,6 +190,7 @@ impl Graphics {
             match kind {
                 // D3D12_BLEND_DESC: alpha to coverage, independent blend, 8 targets of 10 words.
                 8 => {
+                    self.alpha_to_coverage = word(data, 0) != 0;
                     self.independent = word(data, 4) != 0;
                     for (i, t) in self.blend.iter_mut().enumerate() {
                         let w = |k: usize| word(data, 8 + i * 40 + k * 4);
@@ -639,6 +643,8 @@ impl Graphics {
             depth_clip: self.depth_clip,
             depth_bias: (self.bias.0 as f32, self.bias.2, self.bias.1),
             conservative: self.conservative,
+            alpha_to_coverage: self.alpha_to_coverage
+                && baremetal_core::switch_on!(baremetal_core::switches::ALPHA_TO_COVERAGE),
         }
     }
 }

@@ -175,6 +175,8 @@ super::switches! {
         "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command";
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
+    ALPHA_TO_COVERAGE: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "Pipelines take the blend's AlphaToCoverageEnable into Metal; 0 turns it off (#397, expires 7 days after merge)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,

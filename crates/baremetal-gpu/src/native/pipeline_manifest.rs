@@ -756,6 +756,9 @@ fn encode_raster(cull: Cull, r: &Raster) -> String {
     for f in [r.depth_bias.0, r.depth_bias.1, r.depth_bias.2] {
         bytes.extend_from_slice(&f.to_bits().to_le_bytes());
     }
+    if r.alpha_to_coverage {
+        bytes.push(1);
+    }
     hex_encode(&bytes)
 }
 
@@ -782,6 +785,7 @@ fn decode_raster(hex_s: &str) -> Option<(Cull, Raster)> {
             depth_clip,
             depth_bias: (f(5)?, f(9)?, f(13)?),
             conservative,
+            alpha_to_coverage: bytes.get(17).is_some_and(|&b| b != 0),
         },
     ))
 }

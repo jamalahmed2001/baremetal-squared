@@ -843,12 +843,19 @@ fn heap_access_needs_tex_barrier_static(
     if access.unbounded_texture_writes() || access.writes_textures || range_needs_tex {
         return Some(true);
     }
+    // DXIL `buffer_only` / no tex bindless / no typed: raw_bindless buffers are not a tex hazard.
+    if super::compute_barriers::shader_proven_no_texture_hazard(access) {
+        return Some(false);
+    }
     if access.buffer_only {
         return Some(false);
     }
-    // Image-only: incomplete ranges must not invent a Textures need (#211).
-    let image_only = heap_access_is_image_only(access);
-    if !image_only
+    // Pure buffer bindless (`unbounded_buffers`, `!unbounded_textures`, `!reads_typed_buffers`)
+    // must not invent a texture scope — fall through to root inspection instead.
+    let may_touch_tex_cache = access.reads_typed_buffers
+        || access.unbounded_textures
+        || access.unbounded_texture_writes();
+    if may_touch_tex_cache
         && (!access.ranges_complete || (access.all_stages != 0 && access.unbounded_buffers))
     {
         return Some(true);
