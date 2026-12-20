@@ -65,13 +65,15 @@ fn async_cb_batch_enabled() -> bool {
     env_on
 }
 
-/// `BAREMETAL_ASYNC_CB_COALESCE=1`: hold open batch CBs longer (no min-inflight flush,
-/// 8 ms idle window, 160-pass cap) and allow same-queue fence signal→wait chains to stay in
-/// one CB so consecutive non-CPU-blocking submits merge toward ≤10 CBs/frame.
+/// `BAREMETAL_CB_COALESCE=1` (umbrella) or `BAREMETAL_ASYNC_CB_COALESCE=1`: hold open batch CBs
+/// longer and allow same-queue fence signal→wait chains to stay in one CB.
 fn async_cb_coalesce_enabled() -> bool {
     #[cfg(test)]
     if let Some(override_on) = TEST_ASYNC_CB_COALESCE.with(|c| c.get()) {
         return override_on;
+    }
+    if crate::gfx::cb_coalesce_enabled() {
+        return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_ASYNC_CB_COALESCE").ok().as_deref() == Some("1"))
@@ -88,11 +90,21 @@ fn open_batch_must_commit_before_job(
     has_initial_waits: bool,
     coalesce: bool,
 ) -> bool {
-    if passes_encoded + passes_len > max_passes || last_signal_seq != wait_seq {
-        return true;
-    }
-    // COALESCE=1: same-CB signal→wait is valid; CPU wait/drain still Flush. Non-coalesce keeps split.
-    !coalesce && has_initial_waits && has_external_signal
+    crate::gfx::cb_coalesce_must_commit(
+        &crate::gfx::CbCoalesceJob {
+            passes_encoded,
+            passes_len,
+            max_passes,
+            last_signal_seq,
+            wait_seq,
+            has_external_signal,
+            has_initial_waits,
+            has_present: false,
+            has_cross_queue_wait: false,
+            has_hw_rt_boundary: false,
+        },
+        coalesce,
+    )
 }
 
 /// `(max_passes, wait_us, min_inflight)` defaults for `BAREMETAL_ASYNC_CB_BATCH` (± coalesce).

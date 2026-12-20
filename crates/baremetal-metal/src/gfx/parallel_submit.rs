@@ -117,11 +117,58 @@ fn max_passes_per_cb() -> usize {
 thread_local! {
     static MAX_PASSES_PER_CB_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static TEST_CB_COALESCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 fn set_max_passes_per_cb_for_test(v: Option<usize>) {
     MAX_PASSES_PER_CB_TEST.with(|c| c.set(v));
+}
+
+/// Inputs for whether an open CB may append another same-queue job (`BAREMETAL_CB_COALESCE`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CbCoalesceJob {
+    pub passes_encoded: usize,
+    pub passes_len: usize,
+    pub max_passes: usize,
+    pub last_signal_seq: u64,
+    pub wait_seq: u64,
+    pub has_external_signal: bool,
+    pub has_initial_waits: bool,
+    /// Present / drawable flush always ends the CB.
+    pub has_present: bool,
+    /// Wait on an event another queue signals (cross-queue) — never coalesce across.
+    pub has_cross_queue_wait: bool,
+    /// HW-RT / AS build↔trace fence boundary — keep 100% intact (naive coalesce broke here).
+    pub has_hw_rt_boundary: bool,
+}
+
+/// `BAREMETAL_CB_COALESCE=1`: opt-in same-queue CB append for consecutive non-blocking submits.
+pub(crate) fn cb_coalesce_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_on) = TEST_CB_COALESCE.with(|c| c.get()) {
+        return override_on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CB_COALESCE").ok().as_deref() == Some("1"))
+}
+
+#[cfg(test)]
+pub(crate) fn set_cb_coalesce_for_test(on: Option<bool>) {
+    TEST_CB_COALESCE.with(|c| c.set(on));
+}
+
+/// Commit-before-append: flag-off matches historical signal→wait splits; flag-on keeps
+/// same-queue chains in one CB while hard-stopping on present / cross-queue / HW-RT / watchdog.
+pub(crate) fn cb_coalesce_must_commit(job: &CbCoalesceJob, coalesce: bool) -> bool {
+    if job.has_present || job.has_cross_queue_wait || job.has_hw_rt_boundary {
+        return true;
+    }
+    if job.passes_encoded + job.passes_len > job.max_passes || job.last_signal_seq != job.wait_seq {
+        return true;
+    }
+    // COALESCE=1: same-CB signal→wait is valid; CPU wait/drain still Flush. Non-coalesce keeps split.
+    !coalesce && job.has_initial_waits && job.has_external_signal
 }
 
 /// Exclusive end of the atomic run at `start` (clear-fold or mergeable render run).
@@ -2572,11 +2619,12 @@ fn set_merge_same_targets_for_test(on: Option<bool>) {
     MERGE_SAME_TARGETS_TEST.with(|c| c.set(on));
 }
 
-/// `BAREMETAL_MERGE_BLITS` (default OFF; opt-in `"1"`): consecutive non-ambient `Pass::Blit`s share
-/// one `MTLBlitCommandEncoder` instead of opening/closing an encoder per pass.
-/// Kept opt-in because merging blits across consecutive passes caused GPU command-buffer timeouts
-/// (`kIOGPUCommandBufferCallbackErrorTimeout` code 2) in world runs.
+/// `BAREMETAL_MERGE_BLITS=1` or `BAREMETAL_CB_COALESCE=1`: consecutive non-ambient `Pass::Blit`s
+/// share one `MTLBlitCommandEncoder`. MERGE_BLITS stays opt-in alone (timeouts in early world runs).
 fn merge_blits_enabled() -> bool {
+    if cb_coalesce_enabled() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() == Ok("1"))
 }
@@ -4102,12 +4150,29 @@ fn encode_render_worker(
             MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh,
         );
     }
+    // Patch HW-RT roots once per batch; one SentRender spans head+tails (skip redundant binds).
     let patched_head = bind_render_rt_vrt1(&e, &rp.draws, shared.rt_vrt1);
-    encode_render_draws_slice(
+    let patched_tails: Vec<_> = merged_tail
+        .iter()
+        .map(|tail| bind_render_rt_vrt1(&e, &tail.draws, shared.rt_vrt1))
+        .collect();
+    let head_draws = patched_head.as_deref().unwrap_or(&rp.draws);
+    let head_gated = gated_slice(head_record_base, head_record_count);
+    let tail_batches: Vec<_> = merged_tail
+        .iter()
+        .zip(tail_gate_slices.iter())
+        .zip(patched_tails.iter())
+        .map(|((tail, (t_gates, record_base, record_count)), patched)| {
+            (
+                patched.as_deref().unwrap_or(&tail.draws),
+                t_gates.as_slice(),
+                gated_slice(*record_base, *record_count),
+            )
+        })
+        .collect();
+    encode_render_draws_merged(
         &e,
-        patched_head.as_deref().unwrap_or(&rp.draws),
-        &head_gates,
-        gated_slice(head_record_base, head_record_count),
+        std::iter::once((head_draws, head_gates.as_slice(), head_gated)).chain(tail_batches),
         shared.default_depth,
         rt_size,
         targetless,
@@ -4117,30 +4182,160 @@ fn encode_render_worker(
         |_| {},
         || ctx.use_resource_count += 1,
     )?;
-    for (tail, (t_gates, record_base, record_count)) in
-        merged_tail.iter().zip(tail_gate_slices.iter())
-    {
-        let patched_tail = bind_render_rt_vrt1(&e, &tail.draws, shared.rt_vrt1);
-        encode_render_draws_slice(
-            &e,
-            patched_tail.as_deref().unwrap_or(&tail.draws),
-            t_gates,
-            gated_slice(*record_base, *record_count),
-            shared.default_depth,
-            rt_size,
-            targetless,
-            shared.set_on_queue,
-            shared.dedup,
-            None,
-            |_| {},
-            || ctx.use_resource_count += 1,
-        )?;
-    }
     if let Some(o) = order {
         o.update_render(&e);
     }
     e.end();
     Ok(())
+}
+
+#[cfg(test)]
+mod cb_coalesce_tests {
+    use super::{
+        cb_coalesce_enabled, cb_coalesce_must_commit, set_cb_coalesce_for_test, CbCoalesceJob,
+    };
+
+    fn job(coalesce_fields: impl FnOnce(&mut CbCoalesceJob)) -> CbCoalesceJob {
+        let mut j = CbCoalesceJob {
+            passes_encoded: 4,
+            passes_len: 2,
+            max_passes: 160,
+            last_signal_seq: 3,
+            wait_seq: 3,
+            has_external_signal: true,
+            has_initial_waits: true,
+            has_present: false,
+            has_cross_queue_wait: false,
+            has_hw_rt_boundary: false,
+        };
+        coalesce_fields(&mut j);
+        j
+    }
+
+    #[test]
+    fn flag_off_splits_external_signal_wait_flag_on_keeps() {
+        let j = job(|_| {});
+        assert!(
+            cb_coalesce_must_commit(&j, false),
+            "flag-off: external signal+wait must split (zero-overhead parity)"
+        );
+        assert!(
+            !cb_coalesce_must_commit(&j, true),
+            "flag-on: same-queue signal→wait stays in one CB"
+        );
+    }
+
+    #[test]
+    fn never_coalesce_across_present_cross_queue_or_hw_rt() {
+        for (label, mutate) in [
+            (
+                "present",
+                (|j: &mut CbCoalesceJob| j.has_present = true) as fn(&mut CbCoalesceJob),
+            ),
+            (
+                "cross_queue",
+                |j: &mut CbCoalesceJob| j.has_cross_queue_wait = true,
+            ),
+            (
+                "hw_rt",
+                |j: &mut CbCoalesceJob| j.has_hw_rt_boundary = true,
+            ),
+        ] {
+            let j = job(mutate);
+            assert!(
+                cb_coalesce_must_commit(&j, true),
+                "{label}: COALESCE must still commit"
+            );
+            assert!(
+                cb_coalesce_must_commit(&j, false),
+                "{label}: flag-off also commits"
+            );
+        }
+    }
+
+    #[test]
+    fn watchdog_pass_cap_and_seq_gap_force_commit() {
+        let over = job(|j| {
+            j.passes_encoded = 155;
+            j.passes_len = 10;
+        });
+        assert!(cb_coalesce_must_commit(&over, true));
+        let gap = job(|j| j.wait_seq = 4);
+        assert!(cb_coalesce_must_commit(&gap, true));
+        let ok = job(|j| {
+            j.passes_encoded = 150;
+            j.passes_len = 6;
+        });
+        assert!(!cb_coalesce_must_commit(&ok, true));
+    }
+
+    #[test]
+    fn coalesce_simulates_25_signaled_submits_as_one_cb() {
+        let max_passes = 160;
+        let mut passes_encoded = 0usize;
+        let mut last_signal_seq = 0u64;
+        let mut commits = 0u32;
+        for i in 1..=25u32 {
+            let j = CbCoalesceJob {
+                passes_encoded,
+                passes_len: 2,
+                max_passes,
+                last_signal_seq,
+                wait_seq: last_signal_seq,
+                has_external_signal: passes_encoded > 0,
+                has_initial_waits: i > 1,
+                has_present: false,
+                has_cross_queue_wait: false,
+                has_hw_rt_boundary: false,
+            };
+            if cb_coalesce_must_commit(&j, true) {
+                commits += 1;
+                passes_encoded = 0;
+            }
+            passes_encoded += 2;
+            last_signal_seq = u64::from(i);
+        }
+        commits += 1; // final Flush
+        assert!(commits <= 2, "25 submits under COALESCE → ≤2 CBs, got {commits}");
+
+        passes_encoded = 0;
+        last_signal_seq = 0;
+        commits = 0;
+        for i in 1..=25u32 {
+            let j = CbCoalesceJob {
+                passes_encoded,
+                passes_len: 2,
+                max_passes,
+                last_signal_seq,
+                wait_seq: last_signal_seq,
+                has_external_signal: passes_encoded > 0,
+                has_initial_waits: i > 1,
+                has_present: false,
+                has_cross_queue_wait: false,
+                has_hw_rt_boundary: false,
+            };
+            if cb_coalesce_must_commit(&j, false) {
+                commits += 1;
+                passes_encoded = 0;
+            }
+            passes_encoded += 2;
+            last_signal_seq = u64::from(i);
+        }
+        commits += 1;
+        assert!(
+            commits >= 20,
+            "flag-off must keep ~one CB per submit, got {commits}"
+        );
+    }
+
+    #[test]
+    fn test_override_toggles_enabled_without_env() {
+        set_cb_coalesce_for_test(Some(true));
+        assert!(cb_coalesce_enabled());
+        set_cb_coalesce_for_test(Some(false));
+        assert!(!cb_coalesce_enabled());
+        set_cb_coalesce_for_test(None);
+    }
 }
 
 #[cfg(test)]

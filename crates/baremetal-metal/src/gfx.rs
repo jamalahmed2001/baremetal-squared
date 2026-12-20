@@ -22,6 +22,7 @@ mod compute_barriers;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 pub(crate) mod compute_hazards;
+pub(crate) mod copy_back;
 pub(crate) mod frame_pace;
 pub(crate) use frame_pace::current_in_flight;
 pub use frame_pace::{
@@ -34,6 +35,7 @@ mod heap_batch;
 pub use heap_batch::HeapWriteBatch;
 mod parallel_submit;
 mod store_elide;
+pub(crate) use parallel_submit::{cb_coalesce_enabled, cb_coalesce_must_commit, CbCoalesceJob};
 use parallel_submit::{
     ComputeGateOp, collect_render_gate_records, encode_compute_dispatches_into,
     finish_gate_compute_fence, prepare_render_pass_desc,
@@ -7285,14 +7287,8 @@ impl Metal {
         ops: &[BlitOp<'_, Metal>],
         order: Ordering<'_>,
     ) -> Result<(), String> {
-        let nonzero = |op: &BlitOp<'_, Metal>| match op {
-            BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
-            BlitOp::CopyTexture { size, .. } => !size.contains(&0),
-            BlitOp::CopyBufferToTexture { len, size, .. }
-            | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
-            BlitOp::CopyDepthPlane { size, row_pitch, .. } => !size.contains(&0) && *row_pitch > 0,
-        };
-        if !ops.iter().any(nonzero) {
+        let work = copy_back::blit_ops_needing_encoder(ops);
+        if work == 0 {
             return Ok(());
         }
         #[cfg(test)]
@@ -7305,8 +7301,7 @@ impl Metal {
             self.test_encode_counts.set((c, b + 1));
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let n = ops.iter().filter(|o| nonzero(o)).count();
-            s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
+            s.blit(crate::pass_timing::key("blit", "ops", work, &[]))
         });
         encode_blit_core(
             &self.dev,
@@ -7355,19 +7350,13 @@ fn encode_blit_core(
     mut on_fill: impl FnMut((&Buffer, *const u8), usize, usize, u8),
     on_label: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
 ) -> Result<(), String> {
-    let nonzero = |op: &BlitOp<'_, Metal>| match op {
-        BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
-        BlitOp::CopyTexture { size, .. } => !size.contains(&0),
-        BlitOp::CopyBufferToTexture { len, size, .. }
-        | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
-        BlitOp::CopyDepthPlane { size, row_pitch, .. } => !size.contains(&0) && *row_pitch > 0,
-    };
-    if !ops.iter().any(nonzero) {
+    // Shared no-op copies elided; zero-len / empty texture regions skipped (copy_back).
+    if copy_back::blit_ops_needing_encoder(ops) == 0 {
         return Ok(());
     }
     let depth_scratch = ops
         .iter()
-        .filter(|op| nonzero(op))
+        .filter(|op| copy_back::blit_op_encodes_work(op))
         .filter_map(|op| match op {
             BlitOp::CopyDepthPlane { size, row_pitch, .. } => {
                 Some(row_pitch.saturating_mul(size[1]))
@@ -7461,7 +7450,7 @@ fn encode_blit_core(
         };
         (slice_bytes % align == 0).then_some((buf_off, row_bytes, slice_bytes))
     };
-    for op in ops.iter().filter(|op| nonzero(op)) {
+    for op in ops.iter().filter(|op| copy_back::blit_op_encodes_work(op)) {
         match op {
             BlitOp::Copy { src, dst, len } => {
                 // SAFETY: both ranges lie inside live buffers (the caller resolved them).
@@ -9439,6 +9428,24 @@ fn conservative_repeat(
     sent.viewport = Some(base);
 }
 
+/// One render-encoder draw session: keeps PSO/viewport/buffer binds across merged pass tails.
+struct RenderDrawSession {
+    sent: SentRender,
+    use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
+}
+
+impl RenderDrawSession {
+    fn new(dedup: bool) -> Self {
+        Self {
+            sent: SentRender {
+                held: Held::new(dedup),
+                ..Default::default()
+            },
+            use_scratch: Vec::new(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_render_draws_slice(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -9451,8 +9458,80 @@ pub(crate) fn encode_render_draws_slice(
     set_on_queue: bool,
     dedup: bool,
     metal: Option<&Metal>,
+    on_heaps: impl FnMut(&Heaps<'_, Metal>),
+    on_use_resource: impl FnMut(),
+) -> Result<(), String> {
+    let mut session = RenderDrawSession::new(dedup);
+    encode_render_draws_into(
+        e,
+        draws,
+        gates,
+        gated,
+        default_depth,
+        rt_size,
+        targetless,
+        set_on_queue,
+        metal,
+        on_heaps,
+        on_use_resource,
+        &mut session,
+    )
+}
+
+/// Encode head + merged tails on one encoder, reusing PSO/cull/viewport/buffer state across batches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_render_draws_merged<'a>(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    batches: impl IntoIterator<
+        Item = (
+            &'a [Draw<'a, Metal>],
+            &'a [Option<usize>],
+            Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+        ),
+    >,
+    default_depth: &ProtocolObject<dyn MTLDepthStencilState>,
+    rt_size: (usize, usize),
+    targetless: bool,
+    set_on_queue: bool,
+    dedup: bool,
+    metal: Option<&Metal>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
+) -> Result<(), String> {
+    let mut session = RenderDrawSession::new(dedup);
+    for (draws, gates, gated) in batches {
+        encode_render_draws_into(
+            e,
+            draws,
+            gates,
+            gated,
+            default_depth,
+            rt_size,
+            targetless,
+            set_on_queue,
+            metal,
+            &mut on_heaps,
+            &mut on_use_resource,
+            &mut session,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_render_draws_into(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    draws: &[Draw<'_, Metal>],
+    gates: &[Option<usize>],
+    gated: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+    default_depth: &ProtocolObject<dyn MTLDepthStencilState>,
+    rt_size: (usize, usize),
+    targetless: bool,
+    set_on_queue: bool,
+    metal: Option<&Metal>,
+    mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
+    mut on_use_resource: impl FnMut(),
+    session: &mut RenderDrawSession,
 ) -> Result<(), String> {
     let mut names = |b: &Buffer| -> bool {
         let needed = !(set_on_queue && b.is_resident());
@@ -9461,12 +9540,8 @@ pub(crate) fn encode_render_draws_slice(
         }
         needed
     };
-    let mut sent = SentRender {
-        held: Held::new(dedup),
-        ..Default::default()
-    };
-    // Hoisted: one `useResources:count:usage:stages:` per draw when len > 1 (no per-draw alloc).
-    let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
+    let sent = &mut session.sent;
+    let use_scratch = &mut session.use_scratch;
     for (k, d) in draws.iter().enumerate() {
         let first = match (d.pipeline.mesh.is_some(), d.call) {
             (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
@@ -9662,7 +9737,7 @@ pub(crate) fn encode_render_draws_slice(
         if set_if_changed(&mut sent.scissor, scissor) {
             e.setScissorRect(scissor);
         }
-        bind_root_render_into(e, d, &mut sent, metal, dilate_plan.is_some());
+        bind_root_render_into(e, d, sent, metal, dilate_plan.is_some());
         let producer = if dilate_plan.is_some() {
             MTLRenderStages::Object
         } else {
@@ -9677,7 +9752,7 @@ pub(crate) fn encode_render_draws_slice(
                 use_scratch.push(NonNull::from(r));
             }
         }
-        use_render_resources_batched(e, &mut use_scratch, res_usage, res_stages);
+        use_render_resources_batched(e, &mut *use_scratch, res_usage, res_stages);
         if let Some((dilate, plan, ib_buf)) = dilate_plan {
             if let Some(b) = ib_buf
                 && names(b)
@@ -9763,9 +9838,9 @@ pub(crate) fn encode_render_draws_slice(
                     frame_time::count(Metric::Draws, 1);
                 }
             };
-            emit_mesh(e, &mut sent, false);
+            emit_mesh(e, sent, false);
             let reset = !m.more.is_empty();
-            conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
+            conservative_repeat(e, sent, viewport, d.pipeline, |e, sent| {
                 emit_mesh(e, sent, reset)
             });
             continue;
@@ -9788,7 +9863,7 @@ pub(crate) fn encode_render_draws_slice(
         }
         use_render_resources_batched(
             e,
-            &mut use_scratch,
+            &mut *use_scratch,
             MTLResourceUsage::Read,
             MTLRenderStages::Vertex,
         );
@@ -9859,9 +9934,9 @@ pub(crate) fn encode_render_draws_slice(
                 frame_time::count(Metric::Draws, 1);
                 Ok(())
             };
-            emit_indirect(e, &mut sent)?;
+            emit_indirect(e, sent)?;
             let mut err = None;
-            conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
+            conservative_repeat(e, sent, viewport, d.pipeline, |e, sent| {
                 if err.is_none() {
                     if let Err(e) = emit_indirect(e, sent) {
                         err = Some(e);
@@ -9902,7 +9977,7 @@ pub(crate) fn encode_render_draws_slice(
                 }
                 dp[..4].copy_from_slice(&args);
                 ib = 0;
-                set_draw_bytes(e, &mut sent, &dp, ib);
+                set_draw_bytes(e, sent, &dp, ib);
                 let emit_arrays = |e: &ProtocolObject<dyn MTLRenderCommandEncoder>| {
                     // SAFETY: arguments are plain counts.
                     unsafe {
@@ -9917,7 +9992,7 @@ pub(crate) fn encode_render_draws_slice(
                     frame_time::count(Metric::Draws, 1);
                 };
                 emit_arrays(e);
-                conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, _| emit_arrays(e));
+                conservative_repeat(e, sent, viewport, d.pipeline, |e, _| emit_arrays(e));
             }
             DrawCall::Rects | DrawCall::InstancedRect => {
                 unreachable!("an indirect-only call, and so empty here")
@@ -9955,7 +10030,7 @@ pub(crate) fn encode_render_draws_slice(
                     first_instance,
                 ];
                 ib = if wide { 2 } else { 1 };
-                set_draw_bytes(e, &mut sent, &dp, ib);
+                set_draw_bytes(e, sent, &dp, ib);
                 if names(b) {
                     let r = ProtocolObject::from_ref(&*b.buf);
                     if sent
@@ -9986,7 +10061,7 @@ pub(crate) fn encode_render_draws_slice(
                     frame_time::count(Metric::Draws, 1);
                 };
                 emit_indexed(e);
-                conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, _| emit_indexed(e));
+                conservative_repeat(e, sent, viewport, d.pipeline, |e, _| emit_indexed(e));
             }
         }
     }
@@ -10889,6 +10964,34 @@ mod render_target_tests {
         let mut off = SentRender::default();
         assert!(off.held.args_changed(0, &[1]) && off.held.args_changed(0, &[1]));
         assert!(off.vertex_changed(1, (0x10, 0)) && off.vertex_changed(1, (0x10, 0)));
+    }
+
+    #[test]
+    fn merged_draw_session_keeps_pso_viewport_across_batches() {
+        // One session across two "passes" must not re-send identical PSO/cull/viewport.
+        let mut session = RenderDrawSession::new(true);
+        assert!(set_if_changed(
+            &mut session.sent.pso,
+            0xABCDusize
+        ));
+        assert!(!set_if_changed(&mut session.sent.pso, 0xABCD));
+        assert!(set_if_changed(&mut session.sent.cull, MTLCullMode::Back));
+        assert!(!set_if_changed(&mut session.sent.cull, MTLCullMode::Back));
+        let vp = MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: 64.0,
+            height: 64.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        assert!(set_if_changed(&mut session.sent.viewport, vp));
+        assert!(!set_if_changed(&mut session.sent.viewport, vp));
+        assert!(session.sent.vertex_changed(0, (0x10, 0)));
+        assert!(
+            !session.sent.vertex_changed(0, (0x10, 0)),
+            "merged tails must skip identical vertex binds"
+        );
     }
 
     #[test]
