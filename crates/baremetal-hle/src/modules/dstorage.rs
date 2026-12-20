@@ -362,9 +362,24 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 
 /// The title polls this in a tight loop and never reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
+    thread_local! {
+        static CONSECUTIVE_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
     let pending = status_result(this, index) == E_PENDING;
     if pending {
-        std::hint::spin_loop();
+        let streak = CONSECUTIVE_PENDING.with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        });
+        if streak <= 64 {
+            std::hint::spin_loop();
+        } else if streak <= 512 {
+            std::thread::yield_now();
+        } else {
+            // Back off 50us so tight status-array spin loops stop starving dstorage workers.
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
         // Debugging: log at most once every 5 s of wall time (never per-5000 tight spin polls,
         // which starved the dstorage scheduler mutex and flooded logs once lifted calls got fast).
         static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -386,6 +401,8 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
                 log_pending(this, index, n);
             }
         }
+    } else {
+        CONSECUTIVE_PENDING.with(|c| c.set(0));
     }
     !pending
 }

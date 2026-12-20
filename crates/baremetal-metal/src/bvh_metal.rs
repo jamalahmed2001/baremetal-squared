@@ -19,7 +19,7 @@ use std::time::Instant;
 /// 8,192 live entries late in a run (`missed_blas` thrashing); 16,384 (~3.2 MiB host metadata,
 /// compacted exact-sized static ASes) covers the full working set with `BAREMETAL_MAX_LIVE_BLAS`
 /// override for tuning.
-const MAX_LIVE_BLAS_DEFAULT: usize = 16384;
+const MAX_LIVE_BLAS_DEFAULT: usize = 32768;
 const MAX_LIVE_BLAS_MIN: usize = 1024;
 const MAX_LIVE_BLAS_MAX: usize = 65536;
 
@@ -2527,18 +2527,39 @@ impl BvhMetalCache {
         }
     }
 
-    /// Evict least-recently-referenced-by-TLAS BLASes (not FIFO of static world geometry).
+    /// Evict least-recently-referenced-by-TLAS BLASes in batches (avoiding O(N) per-build scans).
     fn evict_blas_if_needed(&mut self) {
         let cap = max_live_blas();
-        while self.bottom.len() >= cap {
-            let victim = self
-                .bottom_generation
-                .keys()
-                .copied()
-                .min_by_key(|va| self.bottom_lru.get(va).copied().unwrap_or(0));
-            let Some(old_va) = victim else {
-                break;
-            };
+        if self.bottom.len() < cap {
+            return;
+        }
+        // First drop stale old-generation `(va, old_hash)` entries no longer tracked as current.
+        let gens = &self.bottom_generation;
+        self.bottom
+            .retain(|&(va, hash), _| gens.get(&va).copied() == Some(hash));
+        if self.bottom.len() < cap {
+            return;
+        }
+        // Batch-evict the oldest ~6.25% in one linear pass so subsequent builds stay O(1).
+        let target = cap.saturating_sub((cap / 16).max(64));
+        let drop_count = self.bottom.len().saturating_sub(target);
+        if drop_count == 0 {
+            return;
+        }
+        let mut candidates: Vec<(u64, u64)> = self
+            .bottom_generation
+            .keys()
+            .copied()
+            .map(|va| (self.bottom_lru.get(&va).copied().unwrap_or(0), va))
+            .collect();
+        let k = drop_count.min(candidates.len());
+        if k == 0 {
+            return;
+        }
+        if k < candidates.len() {
+            candidates.select_nth_unstable_by_key(k, |&(tick, _)| tick);
+        }
+        for &(_, old_va) in &candidates[..k] {
             if let Some(hash) = self.bottom_generation.remove(&old_va) {
                 self.bottom.remove(&(old_va, hash));
             }
@@ -4730,11 +4751,11 @@ mod blas_alias_tests {
     use std::collections::HashMap;
 
     #[test]
-    fn max_live_blas_defaults_to_16384_and_clamps_override() {
-        assert_eq!(MAX_LIVE_BLAS_DEFAULT, 16384);
-        assert_eq!(parse_max_live_blas(None), 16384);
-        assert_eq!(parse_max_live_blas(Some("")), 16384);
-        assert_eq!(parse_max_live_blas(Some("bad")), 16384);
+    fn max_live_blas_defaults_to_32768_and_clamps_override() {
+        assert_eq!(MAX_LIVE_BLAS_DEFAULT, 32768);
+        assert_eq!(parse_max_live_blas(None), 32768);
+        assert_eq!(parse_max_live_blas(Some("")), 32768);
+        assert_eq!(parse_max_live_blas(Some("bad")), 32768);
         assert_eq!(parse_max_live_blas(Some("24576")), 24576);
         assert_eq!(parse_max_live_blas(Some("1")), MAX_LIVE_BLAS_MIN);
         assert_eq!(parse_max_live_blas(Some("999999")), MAX_LIVE_BLAS_MAX);
