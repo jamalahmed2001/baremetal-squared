@@ -1075,6 +1075,45 @@ mod tests {
         }
     }
 
+    /// guess_from ignores DB_ALPHA_TO_MASK / sample-mask words near CB_BLEND0.
+    #[test]
+    fn guess_from_does_not_decode_alpha_to_mask_or_sample_mask() {
+        let at = 0xd0 / 4;
+        let mut image = vec![0u32; at + 24];
+        image[1] = 4;
+        image[at..at + 8].copy_from_slice(&[
+            0xe501_0504, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000,
+            0x8000_0000, 0x8000_0000,
+        ]);
+        image[at + 8] = 0xffff_ffff;
+        image[at - 12] = 0x0020_1a42;
+        image[at - 6] = 0x0020_02e7;
+        image[at - 5] = 0x0003_0030;
+        image[at - 4] = 0x0180_ff00;
+        image[at - 3] = 0x0180_ff00;
+        image[at - 1] = 0x0000_000f;
+        for back in [0x38, 0x3c, 0x40, 0x44, 0x48] {
+            image[at - back / 4] = 0xdead_beef;
+        }
+        let g = Graphics::guess_from(&image);
+        assert!(g.independent);
+        assert_eq!(
+            g.blend[0],
+            TargetBlend {
+                enable: true,
+                src: 5,
+                dst: 6,
+                op: 1,
+                src_alpha: 2,
+                dst_alpha: 6,
+                op_alpha: 1,
+                mask: 0xf
+            }
+        );
+        assert_eq!((g.depth_enable, g.depth_write, g.depth_func), (true, true, 7));
+        let _ = g.raster();
+    }
+
     #[test]
     fn unknown_color_format_is_propagated() {
         // This value is not a known DXGI format.

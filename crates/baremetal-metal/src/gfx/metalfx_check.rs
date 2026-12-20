@@ -65,9 +65,9 @@ pub(crate) struct Check {
     fitted: [Option<[f32; 2]>; 2],
     /// Frames since the last compare whose history was dropped.
     resets: u32,
-    /// A compare's command buffer, generation and copies: FidelityFX's, the motion vectors',
-    /// then each candidate's.
-    pending: Option<(Cb, u64, Vec<RawBuffer>)>,
+    /// A compare's command buffer, generation, reference format and copies: reference output,
+    /// the motion vectors, then each candidate's.
+    pending: Option<(Cb, u64, MTLPixelFormat, Vec<RawBuffer>)>,
     refused: bool,
 }
 
@@ -109,11 +109,11 @@ impl Check {
             auto_exposure: false,
         };
         self.frame += 1;
-        if let Some((done, made, copies)) = self.pending.take_if(|p| p.0.status().0 >= 4)
+        if let Some((done, made, ref_format, copies)) = self.pending.take_if(|p| p.0.status().0 >= 4)
             && done.status() == MTLCommandBufferStatus::Completed
             && made == self.generation
         {
-            self.report(&copies);
+            self.report(ref_format, &copies);
         }
         self.flight.retain(|cb| cb.status().0 < 4);
         if self.desc != Some(desc) {
@@ -196,7 +196,9 @@ impl Check {
         }
         blit.end();
         match copied {
-            Ok(copies) if compare => self.pending = Some((cb.retain(), self.generation, copies)),
+            Ok(copies) if compare => {
+                self.pending = Some((cb.retain(), self.generation, fsr.pixelFormat(), copies))
+            }
             Ok(_) => {}
             Err(error) => return Err(error),
         }
@@ -205,12 +207,15 @@ impl Check {
 
     /// Compares a finished copy and logs it; after each of the first two [`PHASES`] keeps the
     /// closest candidate's jitter, then its motion.
-    fn report(&mut self, copies: &[RawBuffer]) {
-        let fsr = words::<u32>(&copies[0]);
+    fn report(&mut self, ref_format: MTLPixelFormat, copies: &[RawBuffer]) {
         let mut nans = 0;
         let means: Vec<f64> = (self.mappings.iter_mut().zip(&copies[2..]))
             .map(|((_, score), copy)| {
-                let (mean, nan) = difference(fsr, words::<u16>(copy));
+                let (mean, nan) = if ref_format == MTLPixelFormat::RGBA16Float {
+                    difference_rgba16f(words::<u16>(&copies[0]), words::<u16>(copy))
+                } else {
+                    difference(words::<u32>(&copies[0]), words::<u16>(copy))
+                };
                 nans += nan;
                 *score = (score.0 + mean, score.1 + 1);
                 mean
@@ -298,7 +303,7 @@ pub(super) fn words<T>(b: &RawBuffer) -> &[T] {
 }
 
 /// The value of half-float bits.
-fn half(h: u16) -> f32 {
+pub(super) fn half(h: u16) -> f32 {
     let (exp, man) = ((h >> 10) & 0x1f, f32::from(h & 0x3ff));
     let v = match exp {
         0 => man * 2f32.powi(-24),
@@ -325,6 +330,26 @@ fn difference(fsr: &[u32], metalfx: &[u16]) -> (f64, u32) {
         let (f, m) = (rgb9e5(f), [half(m[0]), half(m[1]), half(m[2])]);
         if m.iter().any(|v| !v.is_finite()) {
             nans += 1;
+            continue;
+        }
+        sum += (0..3).map(|c| (tone(f[c]) - tone(m[c])).abs()).sum::<f64>() / 3.0;
+        n += 1;
+    }
+    (sum / n.max(1) as f64, nans)
+}
+
+/// Like [`difference`], when the title's reference output is RGBA16Float (`6-mfx-check` TAAU).
+fn difference_rgba16f(reference: &[u16], metalfx: &[u16]) -> (f64, u32) {
+    let tone = |x: f32| f64::from(x.max(0.0) / (1.0 + x.max(0.0)));
+    let (mut sum, mut n, mut nans) = (0.0, 0u64, 0);
+    for (f, m) in reference.chunks_exact(4).zip(metalfx.chunks_exact(4)) {
+        let f = [half(f[0]), half(f[1]), half(f[2])];
+        let m = [half(m[0]), half(m[1]), half(m[2])];
+        if m.iter().any(|v| !v.is_finite()) {
+            nans += 1;
+            continue;
+        }
+        if f.iter().any(|v| !v.is_finite()) {
             continue;
         }
         sum += (0..3).map(|c| (tone(f[c]) - tone(m[c])).abs()).sum::<f64>() / 3.0;

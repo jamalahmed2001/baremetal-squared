@@ -199,4 +199,14 @@ mod tests {
         assert_eq!(d.color_state()[1].blend, d.color_state()[0].blend);
         assert_eq!(graphics_state_for(&g, vec![], None).depth_format(), Ok(None));
     }
+
+    /// Tag 3 (sample mask) is ignored on derived 0x1b8 records.
+    #[test]
+    fn sample_mask_record_tag_is_skipped() {
+        let mut g = Graphics::default();
+        apply(&mut g, &blend([1, 0, 5, 6, 1, 2, 6, 1, 4, 15]));
+        let before = g.clone();
+        assert_eq!(apply(&mut g, &record(3, &[0xffff_ffff])), [3]);
+        assert_eq!(g, before);
+    }
 }

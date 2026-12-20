@@ -276,6 +276,103 @@ fn infinite_colour_texels_do_not_black_out_the_picture() {
     );
 }
 
+fn reds_at(m: &Metal, queue: &crate::metal::Queue, t: &Texture, [w, h]: [usize; 2]) -> Vec<f32> {
+    let len = w * h * 4;
+    let buffer = m
+        .dev
+        .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+        .expect("buffer");
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    let blit = Encoding::new(cb.blitCommandEncoder().expect("blit"));
+    // SAFETY: the buffer holds the whole texture.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+            &t.tex, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 },
+            &buffer, 0, w * 4, len,
+        );
+    }
+    blit.end();
+    cb.commit();
+    cb.waitUntilCompleted();
+    // SAFETY: a completed shared buffer of `len` bytes.
+    let words =
+        unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u32>(), len / 4) };
+    words.iter().map(|&w| red(w)).collect()
+}
+
+/// Mismatched output2 is not blitted; primary MetalFX output stays valid.
+#[test]
+fn mismatched_out2_is_skipped_and_primary_output_stays_valid() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let mut upscale = Upscale::default();
+    let mut p = pass(&m, IN);
+    let out2_size = [OUT[0] / 2, OUT[1] / 2];
+    p.output2 = Some(texture(
+        &m,
+        Format::R32Uint,
+        out2_size,
+        &grey9e5(0.0).to_le_bytes().repeat(out2_size[0] * out2_size[1]),
+    ));
+    let cb = queue.0.commandBuffer().expect("command buffer");
+    upscale.encode(&m, &cb, &p, None).expect("MetalFX runs");
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    let out = reds(&m, &queue, &p.output);
+    assert!(
+        out.iter().all(|&r| (r - 0.5).abs() <= 0.01),
+        "primary output must stay MetalFX's 0.5"
+    );
+    let out2 = reds_at(&m, &queue, p.output2.as_ref().unwrap(), out2_size);
+    assert!(
+        out2.iter().all(|&r| r == 0.0),
+        "mismatched out2 must keep its prior zeros"
+    );
+}
+
+/// In-flight resize returns Ok(false) and keeps FidelityFX on the resized frame.
+#[test]
+fn in_flight_resize_keeps_current_frame_without_panic() {
+    let Some(m) = crate::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let queue = m.create_queue().expect("queue");
+    let mut upscale = Upscale::default();
+    let first = pass(&m, IN);
+    let cb1 = queue.0.commandBuffer().expect("command buffer");
+    upscale.encode(&m, &cb1, &first, None).expect("first frame");
+    let mut second = pass(&m, IN);
+    let alt = [960usize, 540];
+    second.output = texture(
+        &m,
+        Format::R32Uint,
+        alt,
+        &grey9e5(0.125).to_le_bytes().repeat(alt[0] * alt[1]),
+    );
+    let cb2 = queue.0.commandBuffer().expect("command buffer");
+    // cb1 still sits in `flight` (not completed), so a desc change must not rebuild.
+    assert_eq!(upscale.encode(&m, &cb2, &second, None), Ok(false));
+    cb1.commit();
+    cb2.commit();
+    cb1.waitUntilCompleted();
+    cb2.waitUntilCompleted();
+    assert_eq!(cb1.status(), MTLCommandBufferStatus::Completed, "{:?}", cb1.error());
+    assert_eq!(cb2.status(), MTLCommandBufferStatus::Completed, "{:?}", cb2.error());
+    let out1 = reds(&m, &queue, &first.output);
+    assert!(
+        out1.iter().all(|&r| (r - 0.5).abs() <= 0.01),
+        "first frame must still receive MetalFX"
+    );
+    let out2 = reds_at(&m, &queue, &second.output, alt);
+    assert!(
+        out2.iter().all(|&r| r == 0.125),
+        "resized frame must keep FidelityFX's 0.125 fallback"
+    );
+}
+
 /// The native host leaves FidelityFX's dispatches out only while MetalFX writes the output: a
 /// frame MetalFX writes sets that, a frame it refuses clears it, and a refused frame whose
 /// FidelityFX dispatches were left out is counted.

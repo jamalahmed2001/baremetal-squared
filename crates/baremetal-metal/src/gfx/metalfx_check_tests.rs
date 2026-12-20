@@ -34,6 +34,14 @@ fn the_difference_is_tone_mapped_and_leaves_nans_and_infinities_out() {
         (mean - (0.0 + (0.5 - 1.0 / 3.0)) / 2.0).abs() < 1e-6,
         "{mean}"
     );
+    // Same comparison when the reference output is RGBA16Float (`6-mfx-check`).
+    let reference = [
+        0x3800, 0x3800, 0x3800, 0x3c00, 0x3800, 0x3800, 0x3800, 0x3c00, 0x3400, 0x3400, 0x3400,
+        0x3c00, 0x3400, 0x3400, 0x3400, 0x3c00,
+    ];
+    let (mean16, nans16) = difference_rgba16f(&reference, &metalfx);
+    assert_eq!(nans16, 2);
+    assert!((mean16 - mean).abs() < 1e-6, "{mean16} vs {mean}");
 }
 
 #[test]

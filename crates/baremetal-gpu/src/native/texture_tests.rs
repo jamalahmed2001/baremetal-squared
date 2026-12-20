@@ -2056,6 +2056,128 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     }
 }
 
+/// Water UAV write → fence → copyback → sample: alias reuse, stale generation, and partial refuse.
+#[test]
+fn water_uav_copyback_covers_alias_stale_and_partial() {
+    if super::host().is_none() {
+        return;
+    }
+    use crate::native::textures::BackMode;
+    use baremetal_platform::mem::{Protect, protect};
+    let float_fill = include_bytes!("../../../baremetal-metal/tests/fixtures/tex_fill.dxil");
+    // Water-shaped height map (256² R32_FLOAT) under Water copy-back mode.
+    const W: u32 = 256;
+    let mut t = Title::new(baremetal_metal::metal::Metal::new().unwrap(), Default::default());
+    let mem = Alias::new((1024 << 10).max(page_size())).unwrap();
+    let pool_info = PoolInfo { id: 9141, base: mem.primary as usize, len: mem.len, memory_entry: None };
+    t.host.memory().pool_created(&pool_info);
+    t.host.memory().mapped(mem.alias as usize, mem.len, &pool_info, 0);
+    let pool = Pool { mem, release: Some((t.host.memory(), pool_info.clone())) };
+    t.back.set_mode(&t.host, BackMode::Water);
+
+    let res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 41, Swizzle::SW_64KB_D_X.0, 4);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![0u8; info.size]);
+    let slots = vec![0u32; 8 * 8];
+    let handle = slots.as_ptr() as u64;
+    let uav = [41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
+    t.texture_created(key, info.clone());
+    assert!(t.realize(key), "owner realize");
+
+    // Alias reuse at the same GPU VA.
+    let alias_res = crate::resource::test_texture_at(pool.va(0), (u64::from(W), W), 1, 41, Swizzle::SW_64KB_D_X.0, 4);
+    let alias_info = crate::resource::texture_info(alias_res).unwrap();
+    let alias_key = alias_res as usize;
+    t.texture_created(alias_key, alias_info);
+    assert!(t.realize(alias_key), "alias realize");
+    assert!(
+        std::rc::Rc::ptr_eq(
+            t.texture_of(key).as_ref().unwrap(),
+            t.texture_of(alias_key).as_ref().unwrap()
+        ),
+        "alias must reuse the owner host texture"
+    );
+
+    let heap = t.host.heap(HeapKind::Resource, handle, 8).unwrap();
+    let pso = t.host.compute_pipeline(float_fill, [8, 8, 1]).unwrap();
+    let dispatch = || {
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(W / 8, W / 8, 1).unwrap();
+        list
+    };
+    let (queue, fence) = (3usize, 31usize);
+    t.ensure_queue(queue).unwrap();
+
+    // Stale generation: remap while the first write is in flight.
+    let (copied, checks) = (t.stats.copied_back, t.stats.copy_back_checks);
+    t.submit(queue, vec![(dispatch(), vec![])]);
+    t.signal_queue(queue, fence, 0, 1);
+    let pools = t.host.memory();
+    pools.unmapped(pool.mem.alias as usize, pool.mem.len);
+    pools.mapped(pool.mem.alias as usize, pool.mem.len, &pool_info, 0);
+    let start = std::time::Instant::now();
+    while !t.try_wait(fence, 0, 1) {
+        assert!(start.elapsed().as_secs() < 10, "stale dispatch did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(t.stats.copy_back_checks, checks, "stale mapping must not be checked for write");
+    assert_eq!(t.stats.copied_back, copied, "stale mapping must not be written");
+
+    // Fresh write → fence → copyback → sample.
+    t.submit(queue, vec![(dispatch(), vec![])]);
+    t.signal_queue(queue, fence, 0, 2);
+    let start = std::time::Instant::now();
+    while !t.try_wait(fence, 0, 2) {
+        assert!(start.elapsed().as_secs() < 10, "nonzero dispatch did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(t.stats.copied_back, copied + 1, "nonzero copyback counted");
+    let mut out = vec![0u8; info.size];
+    assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
+    let row = W as usize * info.layout.desc.element_bytes as usize;
+    let mut linear = vec![0u8; row * W as usize];
+    let pitch = linear.len();
+    info.layout.detile(&out, 0, 0, &mut linear, row, pitch).unwrap();
+    let first = f32::from_le_bytes(linear[..4].try_into().unwrap());
+    assert!((first - 0.0).abs() < 1e-6, "sample first texel x/255 == 0, got {first}");
+    // Alias samples the same host texture the UAV wrote.
+    let mut alias_texels = vec![0u8; (W * W * 4) as usize];
+    let alias_tex = t.texture_of(alias_key).expect("alias host texture");
+    t.host.backend.read_texture(&alias_tex, 0, 0, &mut alias_texels, W as usize * 4, 0);
+    let alias_first = f32::from_le_bytes(alias_texels[..4].try_into().unwrap());
+    assert!((alias_first - first).abs() < 1e-6, "alias sample must match owner");
+
+    // Partial: NO_ACCESS page → copyback refuses (must not fill holes with zero).
+    let page = page_size();
+    // SAFETY: one page inside the water texture mapping; restored below.
+    unsafe { protect(pool.mem.alias.add(page), page, Protect::NO_ACCESS).unwrap() };
+    let before_partial = t.stats.copied_back;
+    t.submit(queue, vec![(dispatch(), vec![])]);
+    t.signal_queue(queue, fence, 0, 3);
+    let start = std::time::Instant::now();
+    while !t.try_wait(fence, 0, 3) {
+        assert!(start.elapsed().as_secs() < 10, "partial dispatch did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        t.stats.copied_back, before_partial,
+        "partial title mapping must refuse copyback"
+    );
+    // SAFETY: restore the page before release.
+    unsafe { protect(pool.mem.alias.add(page), page, Protect::READ_WRITE).unwrap() };
+
+    t.host.drop_heap(handle);
+    t.host.forget_resource(alias_key);
+    t.texture_released(alias_key);
+    t.host.forget_resource(key);
+    t.texture_released(key);
+}
+
 /// With copy-back off (the default), what a compute dispatch writes stays in the host texture:
 /// title memory keeps its bytes.
 #[test]

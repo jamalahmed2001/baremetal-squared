@@ -1545,4 +1545,39 @@ fn download_completed_reuses_scratch_and_skips_read_texture() {
             );
         }
     }
+
+    // Same scratch, previously nonzero, reused for an all-zero download.
+    {
+        let w = 256u32;
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: w,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D_X,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let want = vec![0u8; layout.size as usize];
+        let info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 41,
+            width: w,
+            height: w,
+            depth_or_layers: 1,
+            flags: UNORDERED_ACCESS,
+            size: want.len(),
+            layout,
+            memory: std::ptr::null(),
+        };
+        let tex = metal.create_texture(&info.desc().unwrap()).unwrap();
+        upload(&metal, &tex, &info, &want).unwrap();
+        let mut got = vec![0xffu8; want.len()];
+        download_completed(&metal, &tex, &info, &mut got, &mut linear_scratch).unwrap();
+        assert!(got.iter().all(|&b| b == 0), "zeros must clear prior nonzero scratch");
+        assert_eq!(linear_scratch.as_ptr() as usize, ptr_after_first);
+    }
 }
