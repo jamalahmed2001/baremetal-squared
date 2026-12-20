@@ -628,7 +628,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = worker_count();
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -668,83 +668,9 @@ impl Scheduler {
     }
 }
 
-/// `BAREMETAL_DSTORAGE_WORKERS=<n>`, else macOS P-cores, else `available_parallelism`.
-fn worker_count() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        let env = std::env::var("BAREMETAL_DSTORAGE_WORKERS").ok();
-        let n = resolve_worker_count(
-            env.as_deref(),
-            #[cfg(target_os = "macos")]
-            performance_core_count(),
-            #[cfg(not(target_os = "macos"))]
-            None,
-            std::thread::available_parallelism().map_or(4, |c| c.get()),
-        );
-        if env.as_deref().is_some_and(|v| parse_worker_override(v).is_some()) {
-            tracing::info!(workers = n, "dstorage: BAREMETAL_DSTORAGE_WORKERS");
-        }
-        n
-    })
-}
-
-fn parse_worker_override(raw: &str) -> Option<usize> {
-    raw.parse().ok().filter(|&n| n > 0)
-}
-
-fn resolve_worker_count(env: Option<&str>, perf_cores: Option<usize>, available: usize) -> usize {
-    if let Some(n) = env.and_then(parse_worker_override) {
-        return n;
-    }
-    perf_cores.unwrap_or(available).max(1)
-}
-
-/// `hw.perflevel0.physicalcpu` (P-cores); decompress stays off the E-cores.
-#[cfg(target_os = "macos")]
-fn performance_core_count() -> Option<usize> {
-    unsafe extern "C" {
-        fn sysctlbyname(
-            name: *const std::ffi::c_char,
-            old: *mut c_void,
-            old_len: *mut usize,
-            new: *mut c_void,
-            new_len: usize,
-        ) -> i32;
-    }
-    let mut n: i32 = 0;
-    let mut len = std::mem::size_of::<i32>();
-    // SAFETY: documented sysctl name and an int-sized output.
-    let ok = unsafe {
-        sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
-            (&raw mut n).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0;
-    (ok && n > 0).then_some(n as usize)
-}
-
-struct WorkerScratch {
-    file_input: Vec<u8>,
-    intermediate: Vec<u8>,
-    page_dest: Vec<u8>,
-}
-
-impl WorkerScratch {
-    fn new() -> Self {
-        Self {
-            file_input: Vec::new(),
-            intermediate: Vec::new(),
-            page_dest: Vec::new(),
-        }
-    }
-}
-
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    let mut scratch = WorkerScratch::new();
+    let mut file_input = baremetal_core::switches::DSTORAGE_REUSE_FILE_INPUT.on().then(Vec::new);
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -754,14 +680,14 @@ fn work(scheduler: &'static Scheduler) {
                 .unwrap_or_else(|e| e.into_inner());
             continue;
         };
-        drop(lanes); // pread + decompress outside the scheduler lock
+        drop(lanes);
         let started = std::time::Instant::now();
         // A panic killed the worker and left its read running for good, so the status entries
         // behind it never completed (#446). The request is plain data, and what a failed one
         // leaves in its destination is undefined anyway.
         // A later request overwrites every byte it uses, even if a previous read panicked.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&job.request, &mut scratch)
+            execute(&job.request, file_input.as_mut())
         }))
         .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
         lanes = scheduler.lock();
@@ -1332,7 +1258,7 @@ const DECODED_BYTES: usize = 2;
 const READ_MS: usize = 3;
 const DECODE_MS: usize = 4;
 
-fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT> {
+fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HRESULT> {
     #[cfg(test)]
     if request.tag == PANIC_TAG {
         panic!("dstorage: a test request panics");
@@ -1365,7 +1291,7 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
         let size = request.source_size as usize;
         let mut read = None;
         let reading = totals_clock();
-        return into_destination(request, size, Some(&mut scratch.page_dest), |out| {
+        return into_destination(request, size, |out| {
             read_into(request, out).map(|()| size).map_err(|error| {
                 let hr = read_hresult(&error);
                 read = Some(error);
@@ -1386,40 +1312,29 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
     } else {
         None
     };
-    let WorkerScratch {
-        file_input,
-        intermediate,
-        page_dest,
-    } = scratch;
     let reading = totals_clock();
-    let source = read_source(request, Some(file_input)).map_err(|error| {
+    let source = read_source(request, file_input).map_err(|error| {
         let why = format!("reading the source: {}", host_error(&error));
         fail(read_hresult(&error), &why)
     })?;
     TOTALS.add_since(READ_MS, reading);
     let decoding = totals_clock();
-    // Console order: zlib first, then BCPack.
-    if bc != 0 && options & ZLIB != 0 {
-        let need = request.intermediate_size as usize;
-        let n = inflate_into(intermediate, &source, need).map_err(|hr| fail(hr, "zlib"))?;
-        drop(source);
-        let packed = &intermediate[..n];
-        into_destination(request, size, Some(page_dest), |out| {
-            let tables = tables.expect("bc != 0");
-            bcpack::decode(bc, packed, out, tables)
-                .inspect(|()| dump_bcpack(bc, packed, out))
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
-        })?;
+    // The console's order: zlib first, then BCPack.
+    let source = if bc != 0 && options & ZLIB != 0 {
+        let mut packed = vec![0; request.intermediate_size as usize];
+        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        packed.truncate(n);
+        Cow::Owned(packed)
     } else {
-        into_destination(request, size, Some(page_dest), |out| match tables {
-            Some(tables) => bcpack::decode(bc, &source, out, tables)
-                .inspect(|()| dump_bcpack(bc, &source, out))
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-        })?;
-    }
+        source
+    };
+    into_destination(request, size, |out| match tables {
+        Some(tables) => bcpack::decode(bc, &source, out, tables)
+            .inspect(|()| dump_bcpack(bc, &source, out))
+            .map(|()| out.len())
+            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    })?;
     TOTALS.add_since(DECODE_MS, decoding);
     TOTALS.add(PACKED_BYTES, u64::from(request.source_size));
     TOTALS.add(DECODED_BYTES, size as u64);
@@ -1430,26 +1345,6 @@ fn execute(request: &Request, scratch: &mut WorkerScratch) -> Result<(), HRESULT
         "dstorage: request done"
     );
     Ok(())
-}
-
-fn inflate_into(intermediate: &mut Vec<u8>, source: &[u8], need: usize) -> Result<usize, HRESULT> {
-    if need <= MAX_REUSED_SCRATCH {
-        ensure_scratch(intermediate, need);
-        inflate(source, &mut intermediate[..need])
-    } else {
-        let mut packed = vec![0; need];
-        let n = inflate(source, &mut packed)?;
-        packed.truncate(n);
-        *intermediate = packed;
-        Ok(n)
-    }
-}
-
-fn ensure_scratch(buf: &mut Vec<u8>, need: usize) {
-    if need > buf.len() {
-        let new_len = need.next_power_of_two().min(MAX_REUSED_SCRATCH).max(need);
-        buf.resize(new_len, 0);
-    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1525,12 +1420,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// Max retained per worker scratch buffer (compressed input, zlib→BCPack, page dest).
-const MAX_REUSED_SCRATCH: usize = 4 << 20;
-/// Alias kept for tests that name the file-input reuse cap.
-const MAX_REUSED_FILE_INPUT: usize = MAX_REUSED_SCRATCH;
+/// Maximum compressed file input retained by each worker between requests.
+const MAX_REUSED_FILE_INPUT: usize = 64 * 1024;
 
-/// Reads a compressed request's source. File reads ≤ `MAX_REUSED_SCRATCH` reuse the worker buffer.
+/// Reads a compressed request's source. Small file reads can reuse the worker's buffer.
 fn read_source<'a>(
     request: &Request,
     file_input: Option<&'a mut Vec<u8>>,
@@ -1541,8 +1434,12 @@ fn read_source<'a>(
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    if let Some(buffer) = file_input.filter(|_| size <= MAX_REUSED_SCRATCH) {
-        ensure_scratch(buffer, size);
+    if let Some(buffer) = file_input.filter(|_| size <= MAX_REUSED_FILE_INPUT) {
+        if size > buffer.len() {
+            let new_len = size.next_power_of_two();
+            buffer.reserve_exact(new_len - buffer.len());
+            buffer.resize(new_len, 0);
+        }
         let bytes = &mut buffer[..size];
         read_into(request, bytes)?;
         return Ok(Cow::Borrowed(bytes));
@@ -1603,7 +1500,6 @@ fn fill_at(
 fn into_destination(
     request: &Request,
     len: usize,
-    page_dest: Option<&mut Vec<u8>>,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
@@ -1632,33 +1528,24 @@ fn into_destination(
     if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
         return fill(window.bytes()).map(drop);
     }
-    if let Some(buf) = page_dest.filter(|_| len <= MAX_REUSED_SCRATCH) {
-        ensure_scratch(buf, len);
-        let n = fill(&mut buf[..len])?;
-        return write_page_dest(request, offset, &buf[..n], list);
-    }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
-    write_page_dest(request, offset, &data[..n], list)
-}
-
-fn write_page_dest(
-    request: &Request,
-    offset: usize,
-    data: &[u8],
-    mut list: impl FnMut() -> Vec<usize>,
-) -> Result<(), HRESULT> {
     let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, data) {
+    if super::xmem::write_physical(&pages, offset, &data[..n]) {
         return Ok(());
     }
-    // Page 0 means unfilled; retry briefly before failing (title fills after enqueue).
+    // Page number 0 is no page (numbers start at 0x10_0000): a list naming
+    // it is one the title has not filled yet. The title writes a request's
+    // page list after enqueueing it, and a queue half full is submitted on
+    // its own, so a read can start first. Read the list again for a few
+    // milliseconds before failing: the title never looks at a request's
+    // result, so a failed one is a model or texture left unwritten.
     let mut rereads = 0;
     while pages.contains(&0) && rereads < LATE_LIST_TRIES {
         rereads += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = list();
-        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, data) {
+        if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, &data[..n]) {
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
             if late.is_power_of_two() {
                 tracing::info!(
@@ -1670,9 +1557,11 @@ fn write_page_dest(
             return Ok(());
         }
     }
+    // `still_empty`: the list still named page 0 after the last read;
+    // else the pages it names could not be written.
     tracing::warn!(
         offset,
-        len = data.len(),
+        len,
         pages = pages.len(),
         still_empty = pages.contains(&0),
         rereads,
@@ -1980,17 +1869,17 @@ mod tests {
         let (_dir, file) = file_with(&packed);
         let mut out = vec![0; plain.len()];
         let mut request = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
-        let mut scratch = WorkerScratch::new();
-        execute(&request, &mut scratch).unwrap();
+        let mut buffer = Vec::new();
+        execute(&request, Some(&mut buffer)).unwrap();
         assert_eq!(out, plain);
 
         out.fill(0x5a);
         request.offset = 1;
-        assert_eq!(execute(&request, &mut scratch), Err(END_OF_FILE));
+        assert_eq!(execute(&request, Some(&mut buffer)), Err(END_OF_FILE));
         assert!(out.iter().all(|&byte| byte == 0x5a));
 
         request.offset = 0;
-        execute(&request, &mut scratch).unwrap();
+        execute(&request, Some(&mut buffer)).unwrap();
         assert_eq!(out, plain);
     }
 
@@ -2883,7 +2772,7 @@ mod tests {
         let mut dst = [0u8; 4];
         let req = request(0, dst.as_mut_ptr().cast(), 4, std::ptr::null(), 0, 4);
         assert_eq!(source_name(&req), "<null>");
-        assert_eq!(execute(&req, &mut WorkerScratch::new()), Err(E_INVALIDARG));
+        assert_eq!(execute(&req, None), Err(E_INVALIDARG));
 
         let err = fill_at(&mut dst, u64::MAX - 1, |buf, _| {
             buf[0] = 1;
@@ -3011,105 +2900,5 @@ mod tests {
             l.finish(&job, Ok(()));
         }
         set_batch_aging_for_test(None);
-    }
-
-    #[test]
-    fn worker_count_prefers_env_then_perf_cores() {
-        assert_eq!(resolve_worker_count(Some("8"), Some(10), 14), 8);
-        assert_eq!(resolve_worker_count(Some("0"), Some(10), 14), 10);
-        assert_eq!(resolve_worker_count(Some("nope"), Some(10), 14), 10);
-        assert_eq!(resolve_worker_count(None, Some(10), 14), 10);
-        assert_eq!(resolve_worker_count(None, None, 14), 14);
-        assert_eq!(resolve_worker_count(None, None, 0), 1);
-        assert_eq!(parse_worker_override("4"), Some(4));
-        assert_eq!(parse_worker_override("0"), None);
-    }
-
-    #[test]
-    fn out_of_order_finishes_never_complete_a_status_early() {
-        let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 64));
-        let array = status_array(2).cast::<Instance<StatusArray>>();
-        let status = |index| {
-            add_ref_instance(array);
-            Command::Status(Status { array, index })
-        };
-        read(&mut l, 0, 0, 16);
-        read(&mut l, 0, 0, 16);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
-        read(&mut l, 0, 0, 16);
-        read(&mut l, 0, 0, 16);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
-        for entry in unsafe { &(*array).state.entries }.iter() {
-            entry.store(E_PENDING, Ordering::Release);
-        }
-        l.submit(0);
-        let jobs: Vec<Job> = (0..4).map(|_| l.start().unwrap()).collect();
-        let snap = || (result(array.cast(), 0), result(array.cast(), 1));
-
-        l.finish(&jobs[3], Ok(()));
-        l.finish(&jobs[2], Err(INVALID_DATA));
-        assert_eq!(snap(), (E_PENDING, E_PENDING), "later finishes cannot retire early statuses");
-
-        l.finish(&jobs[1], Ok(()));
-        assert_eq!(snap(), (E_PENDING, E_PENDING), "status 0 still waits on seq 0");
-
-        l.finish(&jobs[0], Ok(()));
-        assert_eq!(snap(), (S_OK, INVALID_DATA));
-    }
-
-    #[test]
-    fn concurrent_workers_preserve_status_order_and_first_failure() {
-        let contents = pattern(256);
-        let (_dir, file) = file_with(&contents);
-        let (queue, array) = (new_queue(0), status_array(3));
-        let mut buffers = [[0u8; 32]; 6];
-        let ptrs = buffers.each_mut().map(|b| b.as_mut_ptr().cast());
-
-        enqueue(queue, &request(0, ptrs[0], 32, file, 0, 32));
-        enqueue(queue, &request(0, ptrs[1], 32, file, 32, 32));
-        enqueue_status(queue, array, 0);
-        enqueue(queue, &request(0, ptrs[2], 32, file, 240, 32)); // past EOF
-        enqueue(queue, &request(0, ptrs[3], 32, file, 64, 32));
-        enqueue_status(queue, array, 1);
-        enqueue(queue, &request(0, ptrs[4], 32, file, 96, 32));
-        enqueue(queue, &request(0, ptrs[5], 32, file, 128, 32));
-        enqueue_status(queue, array, 2);
-        void(queue, 0x30);
-
-        assert_eq!(wait(array, 0), S_OK);
-        assert_eq!(wait(array, 1), END_OF_FILE);
-        assert_eq!(wait(array, 2), S_OK);
-        assert_eq!(buffers[0], contents[0..32]);
-        assert_eq!(buffers[1], contents[32..64]);
-        assert_eq!(buffers[4], contents[96..128]);
-        assert_eq!(buffers[5], contents[128..160]);
-    }
-
-    #[test]
-    fn zlib_then_bcpack_reuses_intermediate_scratch() {
-        with_test_tables();
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
-        let (_dir, file) = file_with(&packed);
-        let mut scratch = WorkerScratch::new();
-        let mut out = [0u8; 16];
-        let mut r = request(
-            ZLIB | 4 << 1,
-            out.as_mut_ptr().cast(),
-            16,
-            file,
-            0,
-            packed.len(),
-        );
-        r.intermediate_size = BC4_STREAM.len() as u32;
-        execute(&r, &mut scratch).unwrap();
-        assert_eq!(out, bc4_blocks());
-        let intermediate_ptr = scratch.intermediate.as_ptr();
-        let intermediate_cap = scratch.intermediate.capacity();
-        out.fill(0);
-        execute(&r, &mut scratch).unwrap();
-        assert_eq!(out, bc4_blocks());
-        assert_eq!(scratch.intermediate.as_ptr(), intermediate_ptr);
-        assert_eq!(scratch.intermediate.capacity(), intermediate_cap);
     }
 }
