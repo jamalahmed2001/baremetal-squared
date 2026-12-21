@@ -211,6 +211,65 @@ mod metal {
         })
     }
 
+    /// Pure pre-lock readiness predicate: returns `true` (safe to skip taking `TITLE` for
+    /// `timer_pump`) ONLY when `heads` is `Some(waits)` with at least one wait and every
+    /// `(fence, target)` still has `completed(fence) < target`.
+    pub(in crate::native) fn can_skip_timer_pump_with<F>(
+        heads: Option<&[(F, u64)]>,
+        mut completed: impl FnMut(&F) -> u64,
+    ) -> bool {
+        let Some(waits) = heads else {
+            return false;
+        };
+        !waits.is_empty() && waits.iter().all(|(f, target)| completed(f) < *target)
+    }
+
+    struct TimerPumpSnapshot {
+        device: SyncDevice,
+        heads: Option<Vec<(Fence, u64)>>,
+    }
+
+    static TIMER_PUMP_WAIT: OnceLock<Mutex<TimerPumpSnapshot>> = OnceLock::new();
+
+    /// Installs the always-on Metal `SyncDevice` handle used by [`timer_pump_all_fences_pending`]
+    /// (independent of `BAREMETAL_FENCE_OFFLOCK`).
+    pub(in crate::native) fn install_timer_pump_probe(title: &MetalTitle) {
+        TIMER_PUMP_WAIT.get_or_init(|| {
+            Mutex::new(TimerPumpSnapshot {
+                device: title.host.backend.shared_sync_device(),
+                heads: None,
+            })
+        });
+    }
+
+    /// Publishes the held queue-head fence snapshot right before releasing `TITLE`. Stores `None`
+    /// (fail-closed: always take `TITLE`) if any `ValueWait`, `Unmade`, `holds_fills`, `ghosts`,
+    /// `hold_limit`, or lowerable committed signal is present.
+    pub(in crate::native) fn publish_timer_pump_heads(title: Option<&MetalTitle>) {
+        let Some(slot) = TIMER_PUMP_WAIT.get() else {
+            return;
+        };
+        let heads = title.and_then(|t| {
+            t.held_fence_wait_heads().map(|waits| {
+                waits
+                    .into_iter()
+                    .map(|(f, target)| ((*f).clone(), target))
+                    .collect()
+            })
+        });
+        lock(slot).heads = heads;
+    }
+
+    /// True ONLY when every non-empty held queue head is a pure `FenceWait` whose Metal fence has
+    /// not yet reached its target value (and no fills/unmade/value-waits exist).
+    pub(in crate::native) fn timer_pump_all_fences_pending() -> bool {
+        let Some(slot) = TIMER_PUMP_WAIT.get() else {
+            return false;
+        };
+        let snap = lock(slot);
+        can_skip_timer_pump_with(snap.heads.as_deref(), |f| snap.device.completed(f))
+    }
+
     #[cfg(test)]
     #[test]
     fn fence_obligations_gate_reads_and_signals() {
