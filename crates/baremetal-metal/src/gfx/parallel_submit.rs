@@ -1898,6 +1898,19 @@ fn emit_barrier_before_dispatch(idx: usize, barrier_before: bool, skip_leading: 
     barrier_before && !(skip_leading && idx == 0)
 }
 
+/// Whether `encode_compute_dispatches_into_ex` may substitute `memoryBarrierWithResources` for a
+/// scope barrier. When narrowing is explicitly off (`Mode::Off && !wave_narrow`) or in
+/// `Mode::Verify` (which must emit full `Buffers | Textures` scope), `RESOURCE_BARRIERS=1` must
+/// never silently downgrade full scope barriers to buffer-only resource barriers.
+#[inline]
+fn allow_compute_resource_barrier(
+    mode: compute_barriers::Mode,
+    wave_narrow: bool,
+    barriers_enabled: bool,
+) -> bool {
+    barriers_enabled && (wave_narrow || matches!(mode, compute_barriers::Mode::Narrow))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -2079,22 +2092,24 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                 )
             };
             if emit_barrier && let Some((scope, _)) = override_scope {
-                used_resource_barrier = planned
-                    .resource_barriers
-                    .get(idx)
-                    .and_then(|o| o.as_deref())
-                    .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                used_resource_barrier = allow_compute_resource_barrier(mode, wave_narrow, barriers_enabled)
+                    && planned
+                        .resource_barriers
+                        .get(idx)
+                        .and_then(|o| o.as_deref())
+                        .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
                 if !used_resource_barrier {
                     e.memoryBarrierWithScope(scope);
                 }
             }
         } else if !(wave_narrow && barriers_enabled) {
             if emit_barrier {
-                used_resource_barrier = planned
-                    .resource_barriers
-                    .get(idx)
-                    .and_then(|o| o.as_deref())
-                    .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                used_resource_barrier = allow_compute_resource_barrier(mode, wave_narrow, barriers_enabled)
+                    && planned
+                        .resource_barriers
+                        .get(idx)
+                        .and_then(|o| o.as_deref())
+                        .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
                 if !used_resource_barrier {
                     barriers.encode(e, barrier_before);
                 }
@@ -4883,6 +4898,31 @@ mod tests {
         e.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
+    }
+
+    #[test]
+    fn resource_barriers_do_not_bypass_narrow_mode_off_or_verify() {
+        use compute_barriers::Mode;
+        assert!(
+            !allow_compute_resource_barrier(Mode::Off, false, true),
+            "Mode::Off + !wave_narrow must emit full Buffers|Textures scope, not buffer-only resource barriers"
+        );
+        assert!(
+            !allow_compute_resource_barrier(Mode::Verify, false, true),
+            "Mode::Verify + !wave_narrow must emit full Buffers|Textures scope"
+        );
+        assert!(
+            !allow_compute_resource_barrier(Mode::Narrow, true, false),
+            "barriers disabled must never allow resource barriers"
+        );
+        assert!(
+            allow_compute_resource_barrier(Mode::Narrow, false, true),
+            "Mode::Narrow + barriers_enabled allows resource barriers"
+        );
+        assert!(
+            allow_compute_resource_barrier(Mode::Off, true, true),
+            "explicit wave_narrow + barriers_enabled allows resource barriers"
+        );
     }
 
     #[test]
