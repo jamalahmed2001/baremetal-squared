@@ -1513,6 +1513,35 @@ fn read_buffer(memory: &PoolTable, buf: &mut Vec<u8>, addr: u64, max_len: usize,
     }
 }
 
+/// Snapshot of `(frame, seg_hash, heap_epoch, textures_epoch)` under which a held segment's
+/// cached [`HeapFound`] was both absorbed and cleanly ensured by [`Title::finish_heap_draw_scan`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct HeldEnsuredStamp {
+    frame: u64,
+    seg_hash: u64,
+    heap_epoch: u64,
+    textures_epoch: u64,
+}
+
+#[inline]
+fn held_seg_hash(serial: u64, fp: u64) -> u64 {
+    fp ^ serial.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn held_found_heap_epoch<B: PresentBackend + DescriptorBackend>(found: &HeapFound<B>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for (heap, ..) in found {
+        mix(heap.start);
+        mix(heap.images.borrow().of.version());
+        mix(heap.mirrored.borrow().version());
+    }
+    h
+}
+
 /// What besides the buffers decides what a held segment's scan finds
 /// (`BAREMETAL_BAKE_HELD_ONCE`): the table records it read (heap, first entry, end, hash) and the
 /// texture-index words it read (address, the word, `None` if unreadable).
@@ -1526,6 +1555,9 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     /// Last presented frame (`crate::frame::current()`) at which this held segment was freshly
     /// scanned or revalidated (`BAREMETAL_HELD_REVAL_ONCE_A_FRAME`, default ON).
     validated_frame: std::cell::Cell<u64>,
+    /// Last `(frame, seg_hash, heap_epoch, textures_epoch)` at which this held segment's cached
+    /// `HeapFound` was absorbed and cleanly ensured (`finish_heap_draw_scan`).
+    ensured: std::cell::Cell<Option<HeldEnsuredStamp>>,
 }
 
 /// Same 64 KiB page overlap test as `host.rs::refresh_spans`'s `pool_touched`.
@@ -1707,7 +1739,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0) };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0), ensured: std::cell::Cell::new(None) };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -2707,6 +2739,9 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// Reused across `ensure_sources_with_fast` Off/Verify calls (avoids per-heap `Vec::new`).
     ensure_misses: Vec<(usize, bool)>,
     ensure_miss_records: Vec<[u8; 12]>,
+    /// Held-segment keys absorbed into this scan; stamped with [`HeldEnsuredStamp`] once
+    /// [`Title::finish_heap_draw_scan`] ensures them cleanly.
+    held_ensured_candidates: Vec<usize>,
     seen_tables_mru: [Option<SeenTableMruKey>; 8],
     seen_tables_mru_sbuf: [u64; 8],
     seen_tables_mru_cursor: u8,
@@ -2779,6 +2814,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             since: None,
             ensure_misses: Vec::new(),
             ensure_miss_records: Vec::new(),
+            held_ensured_candidates: Vec::new(),
             seen_tables_mru: [None; 8],
             seen_tables_mru_sbuf: [0; 8],
             seen_tables_mru_cursor: 0,
@@ -2844,6 +2880,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
+        self.held_ensured_candidates.clear();
         self.seen_tables_mru = [None; 8];
         self.seen_tables_mru_sbuf = [0; 8];
         self.seen_tables_mru_cursor = 0;
@@ -2893,6 +2930,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
+        self.held_ensured_candidates.clear();
         self.seen_tables_mru = [None; 8];
         self.seen_tables_mru_sbuf = [0; 8];
         self.seen_tables_mru_cursor = 0;
@@ -4490,6 +4528,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.shared_table_dedup = Some(dedup);
     }
 
+    fn held_textures_epoch(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.host.resources_epoch());
+        mix(self.host.texture_give_ups());
+        mix(crate::resource::object_epoch());
+        mix(self.stats.detiles);
+        mix(self.unloaded.len() as u64);
+        mix(self.textures.len() as u64);
+        mix(self.covered.len() as u64);
+        h
+    }
+
     pub(crate) fn finish_heap_draw_scan(&mut self, mut scan: HeapDrawScan<B>) {
         let Some(since) = scan.since else {
             self.restore_bake_scan_scratch(scan);
@@ -4502,6 +4556,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut miss_records = std::mem::take(&mut scan.ensure_miss_records);
         misses.clear();
         miss_records.clear();
+        let mut all_ensured_clean = true;
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
         for (part, work) in [(&mut scan.draws, Work::Draws), (&mut scan.dispatches, Work::Dispatches)] {
             for slot in &mut part.heaps {
@@ -4515,7 +4570,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if slot.indices.len() > 1 && !slot.indices.is_sorted() {
                     slot.indices.sort_unstable();
                 }
-                self.ensure_heap_draw_sources_into(
+                let ensured = self.ensure_heap_draw_sources_into(
                     &heap,
                     &slot.indices,
                     &slot.pipeline,
@@ -4524,9 +4579,34 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     &mut misses,
                     &mut miss_records,
                 );
+                if ensured.still_null != 0 || ensured.not_uploaded != 0 {
+                    all_ensured_clean = false;
+                }
                 slot.indices.clear();
                 slot.draws = 0;
             }
+        }
+        let cur_frame = crate::frame::current();
+        if all_ensured_clean
+            && cur_frame != 0
+            && !self.cold_heap_evict
+            && !scan.held_ensured_candidates.is_empty()
+        {
+            let textures_epoch = self.held_textures_epoch();
+            for key in scan.held_ensured_candidates.drain(..) {
+                if let Some(e) = self.held_scanned.get(&key)
+                    && e.6.validated_frame.get() == cur_frame
+                {
+                    e.6.ensured.set(Some(HeldEnsuredStamp {
+                        frame: cur_frame,
+                        seg_hash: held_seg_hash(e.1, e.3),
+                        heap_epoch: held_found_heap_epoch(&e.2),
+                        textures_epoch,
+                    }));
+                }
+            }
+        } else {
+            scan.held_ensured_candidates.clear();
         }
         scan.ensure_misses = misses;
         scan.ensure_miss_records = miss_records;
@@ -4802,11 +4882,27 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     rs.held.push(Rc::clone(list));
                 }
             }
+            let dedup_ensured = all_warm && !self.cold_heap_evict;
+            let textures_epoch = dedup_ensured.then(|| self.held_textures_epoch());
             for &key in &rs.warm_keys {
                 if let Some(e) = cache.get(&key) {
                     e.6.pool_gen.set(pool_gen);
                     skipped += 1;
+                    if let Some(tex_ep) = textures_epoch
+                        && e.6.ensured.get()
+                            == Some(HeldEnsuredStamp {
+                                frame: cur_frame,
+                                seg_hash: held_seg_hash(e.1, e.3),
+                                heap_epoch: held_found_heap_epoch(&e.2),
+                                textures_epoch: tex_ep,
+                            })
+                    {
+                        continue;
+                    }
                     scan.absorb(self, &e.2);
+                    if !self.cold_heap_evict {
+                        scan.held_ensured_candidates.push(key);
+                    }
                 }
             }
             rs.warm_keys.clear();
@@ -4929,6 +5025,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if let Some(found) = hit {
                 skipped += 1;
                 scan.absorb(self, found);
+                if skip_same_frame && !self.cold_heap_evict {
+                    scan.held_ensured_candidates.push(key);
+                }
                 if verify {
                     let (fresh, _, fresh_bufs, _) =
                         self.fresh_found(&mut sub, list, hash_mode);
@@ -4956,6 +5055,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.fresh_found(&mut sub, list, hash_mode);
             scan.absorb(self, &found);
             cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+            if skip_same_frame && !self.cold_heap_evict {
+                scan.held_ensured_candidates.push(key);
+            }
         }
         std::mem::swap(&mut scan.static_record_buf_cache, &mut sub.static_record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
@@ -5029,6 +5131,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             hash_mode,
             pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(crate::frame::current()),
+            ensured: std::cell::Cell::new(None),
         });
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
@@ -5430,6 +5533,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             hash_mode: HeldHashMode::Legacy,
             pool_gen: std::cell::Cell::new(self.host.memory().generation()),
             validated_frame: std::cell::Cell::new(0),
+            ensured: std::cell::Cell::new(None),
         });
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
@@ -7097,6 +7201,7 @@ mod tests {
             hash_mode: HeldHashMode::Fast,
             pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
+            ensured: std::cell::Cell::new(None),
         });
         held_scan.visit_draw(
             &title,
@@ -7115,6 +7220,7 @@ mod tests {
             hash_mode: HeldHashMode::Fast,
             pool_gen: std::cell::Cell::new(0),
             validated_frame: std::cell::Cell::new(0),
+            ensured: std::cell::Cell::new(None),
         });
         held_scan.visit_draw(
             &title,
@@ -8429,5 +8535,151 @@ mod tests {
         assert_eq!(stats, (0, 3, 0));
 
         drop((buf_a, buf_b, buf_c, views));
+    }
+
+    /// A warm held segment absorbed and ensured once in `cur_frame` skips duplicate `scan.absorb`
+    /// on subsequent submits in the same frame when `all_warm == true`, and re-absorbs immediately
+    /// when `cur_frame` advances or any texture/heap state epoch changes.
+    #[test]
+    fn warm_held_segment_skips_duplicate_absorb_within_same_frame_and_fails_closed() {
+        use crate::native::list::View as ListView;
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        if !held_reval_once_a_frame() {
+            return;
+        }
+        let advance_frame = || {
+            let mut token = 0u64;
+            let _ = crate::frame::wait(
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                2, // TOKEN_ON_TIMEOUT
+                &mut token,
+            );
+            crate::frame::current()
+        };
+        let frame1 = if crate::frame::current() == 0 {
+            advance_frame()
+        } else {
+            crate::frame::current()
+        };
+        assert_ne!(frame1, 0);
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut buf_a = [0u32; 1024];
+        buf_a[1023] = 3;
+        let va_a = 0x50000usize;
+        let pool = PoolInfo {
+            id: 21,
+            base: buf_a.as_mut_ptr() as usize,
+            len: std::mem::size_of::<[u32; 1024]>(),
+            memory_entry: None,
+        };
+        mem.mapped(va_a, pool.len, &pool, 0);
+
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = [0u32; 8 * 8];
+        let heap = t.host.heap(HeapKind::Resource, views.as_mut_ptr() as u64, 8).unwrap();
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            heap: true,
+            views: vec![(1, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.set_graphics_root_view(1, va_a as u64);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        let seg_a = Rc::new(list);
+        t.held.push(1, Item::Segment(seg_a, Vec::new()));
+
+        let run_submit = |t: &mut Title<Recording>| {
+            t.sync_serial += 1;
+            let mut scan = HeapDrawScan::new_fast(mem.clone(), true);
+            let stats = t.scan_held_in_stats(&mut scan, Some(false), None, HeldHashMode::Legacy);
+            let mut absorbed = scan.found().0;
+            absorbed.sort_unstable();
+            t.finish_heap_draw_scan(scan);
+            (absorbed, stats)
+        };
+
+        // Submit 1 in frame1: freshly scanned, absorbed, and cleanly ensured.
+        let (absorbed, stats) = run_submit(&mut t);
+        assert_eq!(absorbed, vec![3]);
+        assert_eq!(stats, (1, 0, 0));
+
+        // Submit 2 in same frame1 with unchanged epochs: all_warm skips duplicate absorb.
+        let (absorbed, stats) = run_submit(&mut t);
+        assert!(
+            absorbed.is_empty(),
+            "already-ensured warm held segment must skip duplicate scan.absorb in same frame"
+        );
+        assert_eq!(stats, (0, 1, 0));
+
+        // Texture state change (upload counter / eviction / resources_epoch) fails closed.
+        t.stats.detiles = t.stats.detiles.wrapping_add(1);
+        let (absorbed, stats) = run_submit(&mut t);
+        assert_eq!(
+            absorbed,
+            vec![3],
+            "texture upload epoch bump must force immediate re-absorb"
+        );
+        assert_eq!(stats, (0, 1, 0));
+
+        // Re-settled after re-ensure -> skips again in same frame.
+        let (absorbed, _) = run_submit(&mut t);
+        assert!(absorbed.is_empty());
+
+        // Host texture eviction/give-up fails closed immediately.
+        t.host.evict_texture(0x9999);
+        let (absorbed, _) = run_submit(&mut t);
+        assert_eq!(
+            absorbed,
+            vec![3],
+            "texture eviction must force immediate re-absorb"
+        );
+
+        // Re-settled -> skips again.
+        let (absorbed, _) = run_submit(&mut t);
+        assert!(absorbed.is_empty());
+
+        // Heap image-table version change fails closed immediately.
+        heap.images.borrow_mut().of.insert(0, 0xBAD0);
+        let (absorbed, _) = run_submit(&mut t);
+        assert_eq!(
+            absorbed,
+            vec![3],
+            "heap image-table version change must force immediate re-absorb"
+        );
+
+        // Re-settled -> skips again.
+        let (absorbed, _) = run_submit(&mut t);
+        assert!(absorbed.is_empty());
+
+        // Advancing `cur_frame` fails closed and re-absorbs immediately.
+        let frame2 = advance_frame();
+        assert_ne!(frame2, frame1);
+        let (absorbed, stats) = run_submit(&mut t);
+        assert_eq!(
+            absorbed,
+            vec![3],
+            "frame advance must force immediate re-absorb"
+        );
+        assert_eq!(stats, (0, 1, 1));
+
+        // Second submit in frame2 skips again.
+        let (absorbed, stats) = run_submit(&mut t);
+        assert!(absorbed.is_empty());
+        assert_eq!(stats, (0, 1, 0));
+
+        drop((buf_a, views));
     }
 }
