@@ -2983,6 +2983,24 @@ fn resolve_tex_resource_barrier(
     Some(res)
 }
 
+/// Advance separate buffer/texture resource-barrier debt windows so a buffer-only barrier
+/// never clears pending texture writes and a textures-only barrier never clears pending buffer writes.
+#[inline]
+fn advance_resource_barrier_starts(
+    ws: usize,
+    clears_buffers: bool,
+    clears_textures: bool,
+    last_buf_barrier_start: &mut usize,
+    last_tex_barrier_start: &mut usize,
+) {
+    if clears_buffers {
+        *last_buf_barrier_start = ws;
+    }
+    if clears_textures {
+        *last_tex_barrier_start = ws;
+    }
+}
+
 fn resolve_resource_barriers(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     buffer_only_synthetic: &[bool],
@@ -3004,8 +3022,10 @@ fn resolve_resource_barriers(
         }
         start = end;
     }
-    // Collect writes since the last scope-wide (or complete per-resource) barrier.
-    let mut last_scope_barrier_start = 0usize;
+    // Track buffer and texture write debt windows separately: a buffer-only barrier never
+    // synchronizes textures, and a textures-only barrier never synchronizes buffers.
+    let mut last_buf_barrier_start = 0usize;
+    let mut last_tex_barrier_start = 0usize;
     for (wi, &ws) in wave_starts.iter().enumerate() {
         if wi == 0 {
             continue;
@@ -3015,31 +3035,54 @@ fn resolve_resource_barriers(
             end += 1;
         }
         if !buffer_only_synthetic[ws] {
+            let tex_only_scope = planned_scope.get(ws) == Some(&PlannedScope::Textures);
             if tex_res {
-                let tex_only_scope = planned_scope.get(ws) == Some(&PlannedScope::Textures);
+                let collect_start = if tex_only_scope {
+                    last_tex_barrier_start
+                } else {
+                    last_buf_barrier_start.min(last_tex_barrier_start)
+                };
                 if let Some(resources) = resolve_tex_resource_barrier(
                     active,
-                    last_scope_barrier_start,
+                    collect_start,
                     ws,
                     end,
                     tex_only_scope,
                 ) {
-                    // Listed resources cover every write since last_scope → debt cleared.
                     out[ws] = Some(resources);
-                    last_scope_barrier_start = ws;
+                    advance_resource_barrier_starts(
+                        ws,
+                        !tex_only_scope,
+                        true,
+                        &mut last_buf_barrier_start,
+                        &mut last_tex_barrier_start,
+                    );
                     continue;
                 }
             }
-            last_scope_barrier_start = ws;
+            advance_resource_barrier_starts(
+                ws,
+                !tex_only_scope,
+                true,
+                &mut last_buf_barrier_start,
+                &mut last_tex_barrier_start,
+            );
             continue;
         }
         if !buf_res {
+            advance_resource_barrier_starts(
+                ws,
+                true,
+                false,
+                &mut last_buf_barrier_start,
+                &mut last_tex_barrier_start,
+            );
             continue;
         }
         // buffer_only_synthetic already encodes #211 soundness (including non-aliasing typed SRVs).
         let mut bufs = Vec::with_capacity(4);
         let mut ok = true;
-        for &(d, _) in &active[last_scope_barrier_start..ws] {
+        for &(d, _) in &active[last_buf_barrier_start..ws] {
             if !collect_dispatch_buffers(d, true, &mut bufs) {
                 ok = false;
                 break;
@@ -3054,13 +3097,16 @@ fn resolve_resource_barriers(
             }
         }
         if ok && !bufs.is_empty() && bufs.len() <= RESOURCE_BARRIER_MAX {
-            // Listed buffers cover every write since last_scope → debt cleared (same as tex path).
             out[ws] = Some(bufs);
-            last_scope_barrier_start = ws;
-        } else {
-            // Unknown / >32 → scope barrier; subsequent waves restart collection from here.
-            last_scope_barrier_start = ws;
         }
+        // Buffer-only resource or scope barrier clears buffer debt only; texture debt remains open.
+        advance_resource_barrier_starts(
+            ws,
+            true,
+            false,
+            &mut last_buf_barrier_start,
+            &mut last_tex_barrier_start,
+        );
     }
     out
 }
@@ -9743,6 +9789,20 @@ mod tests {
         w_inc.add(&metal, &mk(false), false, false, &resolve);
         FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.set(Option::None));
         assert_ne!(w_inc.unknown & HEAP_UNKNOWN, 0);
+    }
+
+    #[test]
+    fn resource_barrier_debt_windows_stay_separate_between_buffers_and_textures() {
+        let (mut last_buf, mut last_tex) = (0usize, 0usize);
+        // Buffer-only barrier at wave 3 clears buffer debt only; texture debt stays at 0.
+        advance_resource_barrier_starts(3, true, false, &mut last_buf, &mut last_tex);
+        assert_eq!((last_buf, last_tex), (3, 0));
+        // Textures-only barrier at wave 5 clears texture debt only; buffer debt stays at 3.
+        advance_resource_barrier_starts(5, false, true, &mut last_buf, &mut last_tex);
+        assert_eq!((last_buf, last_tex), (3, 5));
+        // Full scope barrier at wave 8 clears both domains.
+        advance_resource_barrier_starts(8, true, true, &mut last_buf, &mut last_tex);
+        assert_eq!((last_buf, last_tex), (8, 8));
     }
 
     #[test]

@@ -2924,11 +2924,18 @@ fn tbdr_after_render_encoded(
     }
 }
 
-/// True when any draw may write a buffer UAV (fail-closed: `HeapAccess::default` is all-writes).
+/// Pure fail-closed UAV-write predicate for a draw's descriptor-heap access.
+#[inline]
+fn heap_access_may_write_uav(access: &HeapAccess<'_>) -> bool {
+    !access.ranges_complete
+        || access.all_writes
+        || access.ranges.iter().any(|r| r.writes)
+}
+
+/// True when any draw may write a buffer UAV (fail-closed: `HeapAccess::default` is all-writes,
+/// and incomplete range lists cannot prove the draw UAV-free).
 fn render_pass_writes_uav(rp: &RenderPass<'_, Metal>) -> bool {
-    rp.draws.iter().any(|d| {
-        d.heap_access.all_writes || d.heap_access.ranges.iter().any(|r| r.writes)
-    })
+    rp.draws.iter().any(|d| heap_access_may_write_uav(&d.heap_access))
 }
 
 /// Exclusive end of a consecutive `Pass::Render` run starting at `start` that may share one
@@ -6859,6 +6866,23 @@ mod render_pass_merge_tests {
         let mut d = arrays_draw(pipe, indirect, None);
         d.heap_access = heap_access;
         d
+    }
+
+    #[test]
+    fn heap_access_may_write_uav_fails_closed_when_ranges_incomplete() {
+        let clean = no_uav_access();
+        assert!(!super::heap_access_may_write_uav(&clean));
+
+        let incomplete = HeapAccess {
+            all_writes: false,
+            ranges_complete: false,
+            ranges: &[],
+            ..clean
+        };
+        assert!(
+            super::heap_access_may_write_uav(&incomplete),
+            "incomplete descriptor ranges must fail closed as potential UAV writes"
+        );
     }
 
     #[test]
