@@ -2449,6 +2449,8 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
             jobs.retain(|j| keys.insert(j.key));
         }
         if let Some(probes) = probes {
+            // Reclaim any finished detached upload round so the kept helpers are free for probes.
+            super::textures::join_uploads();
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
             drop(timer);
