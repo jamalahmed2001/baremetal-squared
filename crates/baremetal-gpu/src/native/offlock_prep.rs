@@ -180,6 +180,36 @@ pub(crate) fn select_changed_with_foreign(
     skip_foreign: impl Fn(usize, &[u8; 12]) -> bool,
 ) -> Vec<usize> {
     let mut out = Vec::new();
+    select_changed_with_foreign_into(
+        indices,
+        records,
+        stamps,
+        pending,
+        memory,
+        epoch,
+        versions,
+        epoch_drift_ok,
+        skip_foreign,
+        &mut out,
+    );
+    out
+}
+
+/// Allocation-free [`select_changed_with_foreign`] writing selected slot positions into `out`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_changed_with_foreign_into(
+    indices: &[usize],
+    records: &[[u8; 12]],
+    stamps: &[Option<StampSnap>],
+    pending: &[(usize, [u8; 12], u64, u64)],
+    memory: u64,
+    epoch: u64,
+    versions: &baremetal_core::fast_hash::HashMap<usize, u64>,
+    epoch_drift_ok: bool,
+    skip_foreign: impl Fn(usize, &[u8; 12]) -> bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
     let monotonic = indices.windows(2).all(|w| w[0] < w[1])
         && pending.windows(2).all(|w| w[0].0 < w[1].0);
     let mut p_cur = 0usize;
@@ -219,7 +249,6 @@ pub(crate) fn select_changed_with_foreign(
             out.push(i);
         }
     }
-    out
 }
 
 fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {

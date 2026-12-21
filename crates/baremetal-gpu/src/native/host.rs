@@ -562,6 +562,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     stale_spans_scratch: RefCell<Vec<(usize, usize)>>,
     /// Reused by [`Self::refresh_spans`] for the heap list clone.
     refresh_heaps_scratch: RefCell<Vec<Rc<NativeHeap<B>>>>,
+    /// Reused by [`Self::select_changed_offlock_into`] across table scans (avoids per-table allocs).
+    #[cfg(target_os = "macos")]
+    offlock_select_scratch: RefCell<OfflockSelectScratch>,
     /// Calls of [`Self::execute`] so far.
     pub(super) submissions: std::cell::Cell<u64>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
@@ -1164,6 +1167,20 @@ fn cleared_zero_non_view_skip(
         return false;
     }
     record_tag(record) != baremetal_backend::guest_descriptor::VIEW_TAG
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct OfflockSelectScratch {
+    indices: Vec<usize>,
+    records: Vec<[u8; 12]>,
+    guest_present: Vec<bool>,
+    stamps: Vec<Option<super::offlock_prep::StampSnap>>,
+    foreign_skip_eligible: Vec<bool>,
+    cleared_zero_eligible: Vec<bool>,
+    pending: Vec<(usize, [u8; 12], u64, u64)>,
+    versions: baremetal_core::fast_hash::HashMap<usize, u64>,
+    changed: Vec<usize>,
 }
 
 /// Open-addressed negative cache of foreign/empty 12-byte keys (no HashMap; `VIEW_TAG` and direct
@@ -1874,6 +1891,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             spans_looked: std::cell::Cell::new(u64::MAX),
             stale_spans_scratch: RefCell::default(),
             refresh_heaps_scratch: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            offlock_select_scratch: RefCell::default(),
             submissions: std::cell::Cell::new(0),
             unset_roots: std::cell::Cell::new(0),
             no_targets: std::cell::Cell::new(0),
@@ -5030,17 +5049,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         out
     }
 
-    /// Snapshot stamps under TITLE, release TITLE for pure select, optionally check vs locked.
+    /// Snapshot stamps under TITLE, release TITLE for volatile heap reads + pure select using
+    /// recycled `scratch` buffers, optionally check vs locked.
     #[cfg(target_os = "macos")]
-    fn select_changed_offlock(
+    fn select_changed_offlock_into(
         &self,
         heap: &NativeHeap<B>,
-        indices: &[usize],
-        records: &[[u8; 12]],
-        guest_present: &[bool],
+        scratch: &mut OfflockSelectScratch,
+        volatile_read: Option<(u64, usize, bool)>,
         dependencies: table_clean::Dependencies,
-    ) -> Option<Vec<usize>> {
-        use super::offlock_prep::{StampSnap, select_changed_with_foreign};
+    ) {
+        use super::offlock_prep::{StampSnap, select_changed_with_foreign_into};
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(
@@ -5050,21 +5069,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let memory = dependencies.memory;
         let epoch = dependencies.resources;
-        let monotonic = indices.windows(2).all(|w| w[0] < w[1]);
+        let n = scratch.indices.len();
+        let monotonic = scratch.indices.windows(2).all(|w| w[0] < w[1]);
         let guest_heap = self.guest_heap(heap);
         let cz_skip = cleared_zero_skip_enabled();
-        let (stamps, foreign_skip_eligible, cleared_zero_eligible): (
-            Vec<Option<StampSnap>>,
-            Vec<bool>,
-            Vec<bool>,
-        ) = {
+        scratch.stamps.clear();
+        scratch.foreign_skip_eligible.clear();
+        scratch.cleared_zero_eligible.clear();
+        scratch.stamps.reserve(n);
+        scratch.foreign_skip_eligible.reserve(n);
+        scratch.cleared_zero_eligible.reserve(n);
+        {
             let mirrored = heap.mirrored.borrow();
             let guest_state = guest_heap.then(|| heap.guest.borrow());
-            let mut out = Vec::with_capacity(indices.len());
-            let mut skip_ok = Vec::with_capacity(indices.len());
-            let mut cz_ok = Vec::with_capacity(indices.len());
             let mut cur = monotonic.then(|| mirrored.cursor());
-            for (i, &index) in indices.iter().enumerate() {
+            for &index in &scratch.indices {
                 let stamp = match cur.as_mut() {
                     Some(c) => c.get(index),
                     None => mirrored.get(&index),
@@ -5078,90 +5097,138 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     epoch: s.epoch.get(),
                 });
                 let eligible = snap.is_none()
-                    && !guest_present[i]
                     && !heap.slot_has_views(index)
                     && guest_state
                         .as_deref()
                         .is_none_or(|g| !g.has_any_at(index));
                 let is_cz = eligible && cz_skip && heap.is_cleared_zero(index);
-                out.push(snap);
-                skip_ok.push(eligible);
-                cz_ok.push(is_cz);
+                scratch.stamps.push(snap);
+                scratch.foreign_skip_eligible.push(eligible);
+                scratch.cleared_zero_eligible.push(is_cz);
             }
-            (out, skip_ok, cz_ok)
-        };
-        let pending: Vec<(usize, [u8; 12], u64, u64)> = {
+        }
+        scratch.pending.clear();
+        {
             let p = heap.pending_mirror.borrow();
-            if p.is_empty() {
-                Vec::new()
-            } else {
-                indices
-                    .iter()
-                    .filter_map(|&index| {
-                        p.get(&index)
-                            .map(|&(rec, mem, res)| (index, rec, mem, res))
-                    })
-                    .collect()
+            if !p.is_empty() {
+                for &index in &scratch.indices {
+                    if let Some(&(rec, mem, res)) = p.get(&index) {
+                        scratch.pending.push((index, rec, mem, res));
+                    }
+                }
             }
-        };
-        // Only look up `resource_version(key)` for stamps that `select_changed` will actually
-        // consult `versions` on (avoids allocating/populating a HashMap under TITLE when epoch matches).
-        let mut versions = baremetal_core::fast_hash::HashMap::default();
-        for (snap, record) in stamps.iter().zip(records.iter()) {
+        }
+        // Only look up `resource_version(key)` for stamps that `select_changed` may consult
+        // `versions` on (zero lookups when `snap.epoch == epoch`).
+        scratch.versions.clear();
+        for (i, snap) in scratch.stamps.iter().enumerate() {
             let Some(snap) = snap else { continue };
             if snap.fixed_null
                 || snap.direct_pool
                 || snap.memory != memory
                 || snap.epoch == epoch
-                || &snap.record != record
+                || (volatile_read.is_none() && scratch.records.get(i) != Some(&snap.record))
             {
                 continue;
             }
             if let Some((key, _)) = snap.resources {
-                versions.entry(key).or_insert_with(|| self.resource_version(key));
+                scratch
+                    .versions
+                    .entry(key)
+                    .or_insert_with(|| self.resource_version(key));
             }
         }
         let heap_count = heap.count;
-        let offlock = {
+        {
             let foreign_miss = self.foreign_miss.borrow();
             super::glue::with_title_unlocked(|| {
-                select_changed_with_foreign(
-                    indices,
-                    records,
-                    &stamps,
-                    &pending,
+                if let Some((heap_start, heap_step, read_guest)) = volatile_read {
+                    scratch.records.clear();
+                    scratch.guest_present.clear();
+                    scratch.records.reserve(n);
+                    scratch.guest_present.reserve(n);
+                    let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+                    for &index in &scratch.indices {
+                        if read_guest {
+                            let ptr = (heap_start + index as u64 * 32) as *const u8;
+                            // SAFETY: caller verified `records_readable(heap)` and `index < heap.count`;
+                            // `PREP_GATE` holds off heap release while `TITLE` is unlocked.
+                            let head = unsafe { read_volatile_16(ptr) };
+                            let rec = record_from_head16(&head);
+                            let is_guest = head[..4] == view_tag && head[12..16] != [0; 4];
+                            scratch.records.push(rec);
+                            scratch.guest_present.push(is_guest);
+                        } else {
+                            let handle = heap_start + index as u64 * heap_step as u64;
+                            scratch.records.push(record_at(handle));
+                            scratch.guest_present.push(false);
+                        }
+                    }
+                }
+                let guest_present = &scratch.guest_present;
+                let foreign_skip_eligible = &scratch.foreign_skip_eligible;
+                let cleared_zero_eligible = &scratch.cleared_zero_eligible;
+                select_changed_with_foreign_into(
+                    &scratch.indices,
+                    &scratch.records,
+                    &scratch.stamps,
+                    &scratch.pending,
                     memory,
                     epoch,
-                    &versions,
+                    &scratch.versions,
                     false,
                     |i, record| {
-                        foreign_skip_eligible[i]
+                        !guest_present[i]
+                            && foreign_skip_eligible[i]
                             && (is_freelist_slot(record, heap_count)
                                 || (cleared_zero_eligible[i]
                                     && ForeignMissCache::is_cacheable(record))
                                 || foreign_miss.contains(record))
                     },
-                )
-            })
-        };
+                    &mut scratch.changed,
+                );
+            });
+        }
         if super::offlock_prep::unlock_checking() {
             let serial = self.select_changed_indices_serial(
                 heap,
-                indices,
-                records,
-                guest_present,
+                &scratch.indices,
+                &scratch.records,
+                &scratch.guest_present,
                 dependencies,
             );
-            if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
+            if !super::offlock_prep::check_sets_equal(&scratch.changed, &serial) {
                 tracing::warn!(
-                    offlock = offlock.len(),
+                    offlock = scratch.changed.len(),
                     serial = serial.len(),
                     "BAREMETAL_OFFLOCK_PREP=check: remirror select mismatch; using locked select"
                 );
-                return Some(serial);
+                scratch.changed = serial;
             }
         }
-        Some(offlock)
+    }
+
+    /// Snapshot stamps under TITLE, release TITLE for pure select, optionally check vs locked.
+    #[cfg(all(test, target_os = "macos"))]
+    fn select_changed_offlock(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        guest_present: &[bool],
+        dependencies: table_clean::Dependencies,
+    ) -> Option<Vec<usize>> {
+        let mut scratch = self.offlock_select_scratch.take();
+        scratch.indices.clear();
+        scratch.indices.extend_from_slice(indices);
+        scratch.records.clear();
+        scratch.records.extend_from_slice(records);
+        scratch.guest_present.clear();
+        scratch.guest_present.extend_from_slice(guest_present);
+        self.select_changed_offlock_into(heap, &mut scratch, None, dependencies);
+        let out = scratch.changed.clone();
+        self.offlock_select_scratch.replace(scratch);
+        Some(out)
     }
 
     /// Shared with the ordered path. Stamps, pending attempts, and view records use the
@@ -7301,51 +7368,51 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 #[cfg(not(target_os = "macos"))]
                 let offlock_prep = false;
                 if offlock_prep {
-                    // s334: stamp-select on owned snaps with TITLE released; classify only hits.
-                    let indices: Vec<usize> = if let Some(batch) = batch.as_ref()
-                        && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
-                    {
-                        let all = batch.ordered_slots(table.1, ordered);
-                        let lo = all.partition_point(|&i| i < *at);
-                        let hi = all.partition_point(|&i| i < end);
-                        all[lo..hi].to_vec()
-                    } else {
-                        (*at..end).collect()
-                    };
-                    let mut records: Vec<[u8; 12]> = Vec::with_capacity(indices.len());
-                    let mut guest_present: Vec<bool> = Vec::with_capacity(indices.len());
-                    for &i in &indices {
-                        let (rec, _, guest) = record_of(i);
-                        records.push(rec);
-                        guest_present.push(guest.is_some());
-                    }
                     #[cfg(target_os = "macos")]
-                    let changed = self
-                        .select_changed_offlock(h, &indices, &records, &guest_present, dependencies)
-                        .unwrap_or_else(|| {
-                            self.select_changed_indices_serial(
-                                h,
-                                &indices,
-                                &records,
-                                &guest_present,
-                                dependencies,
-                            )
-                        });
-                    #[cfg(not(target_os = "macos"))]
-                    let changed: Vec<usize> = {
-                        let _ = (&records, &guest_present);
-                        (0..indices.len()).collect()
-                    };
-                    let hit_indices = changed.iter().map(|&i| indices[i]);
-                    self.classify_changes(
-                        h,
-                        hit_indices,
-                        dependencies,
-                        &mut quick,
-                        Some(&mut cached_hits),
-                        saved,
-                        record_of,
-                    );
+                    {
+                        // s334: recycle scratch Vecs and read volatile heap records + select with
+                        // TITLE released (`PREP_GATE` guarantees heap liveness while unlocked).
+                        let mut scratch = self.offlock_select_scratch.take();
+                        scratch.indices.clear();
+                        if let Some(batch) = batch.as_ref()
+                            && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
+                        {
+                            let all = batch.ordered_slots(table.1, ordered);
+                            let lo = all.partition_point(|&i| i < *at);
+                            let hi = all.partition_point(|&i| i < end);
+                            scratch.indices.extend_from_slice(&all[lo..hi]);
+                        } else {
+                            scratch.indices.extend(*at..end);
+                        }
+                        let offlock_volatile =
+                            loads && scratch.indices.iter().all(|&i| i < h.count);
+                        if !offlock_volatile {
+                            scratch.records.clear();
+                            scratch.guest_present.clear();
+                            for &i in &scratch.indices {
+                                let (rec, _, guest) = record_of(i);
+                                scratch.records.push(rec);
+                                scratch.guest_present.push(guest.is_some());
+                            }
+                        }
+                        self.select_changed_offlock_into(
+                            h,
+                            &mut scratch,
+                            offlock_volatile.then_some((h.start, step, guest_heap)),
+                            dependencies,
+                        );
+                        let hit_indices = scratch.changed.iter().map(|&i| scratch.indices[i]);
+                        self.classify_changes(
+                            h,
+                            hit_indices,
+                            dependencies,
+                            &mut quick,
+                            Some(&mut cached_hits),
+                            saved,
+                            record_of,
+                        );
+                        self.offlock_select_scratch.replace(scratch);
+                    }
                 } else if let Some(batch) = batch.as_ref()
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
@@ -12436,6 +12503,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn holds_fills(&self) -> bool {
         !self.held_fills.borrow().is_empty()
     }
+
+    #[cfg(test)]
+    pub(super) fn push_test_held_fill(&self, fence: Rc<B::Fence>, value: u64) {
+        self.held_fills.borrow_mut().push_back(HeldFills {
+            waits: vec![(fence, value)],
+            fills: vec![(0, 4, 1)],
+        });
+    }
 }
 
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
@@ -15361,6 +15436,106 @@ mod tests {
         let serial = h.select_changed_indices_serial(&heap, &indices, &records, &guest_present, deps);
         assert_eq!(offlock, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(serial, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn select_changed_offlock_reuses_scratch_and_reads_volatile_offlock_bit_identical() {
+        const N: usize = 16;
+        let mut slots = vec![0u32; N * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
+        // Slot 0: zero/empty -> skipped.
+        // Slot 1: freelist sentinel (`u32::MAX`) -> skipped.
+        slots[8] = u32::MAX;
+        // Slot 2: known foreign cached in ForeignMissCache -> skipped.
+        slots[2 * 8] = 0xDEAD_BEEF;
+        slots[2 * 8 + 1] = 0x1122_3344;
+        let mut foreign = [0u8; 12];
+        foreign[..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        foreign[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        h.note_foreign_miss(&foreign);
+        // Slot 3: plain VIEW_TAG -> selected.
+        slots[3 * 8] = view_tag;
+        slots[3 * 8 + 1] = 7;
+        // Slot 4: direct guest header (VIEW_TAG + nonzero check dword at +12) -> selected.
+        slots[4 * 8] = view_tag;
+        slots[4 * 8 + 1] = crate::descriptor::DIRECT_GUEST_INDEX;
+        slots[4 * 8 + 3] = 0xABCD_1234;
+        // Slot 5: known foreign with `slot_has_views == true` -> selected.
+        slots[5 * 8] = 0xDEAD_BEEF;
+        slots[5 * 8 + 1] = 0x1122_3344;
+        heap.mark_slot_has_view(5);
+        // Slot 6: stamped slot overwritten by known foreign -> selected.
+        slots[6 * 8] = 0xDEAD_BEEF;
+        slots[6 * 8 + 1] = 0x1122_3344;
+        let mut view_rec = [0u8; 12];
+        view_rec[..4].copy_from_slice(&view_tag.to_le_bytes());
+        view_rec[4..8].copy_from_slice(&7u32.to_le_bytes());
+        heap.mirrored.borrow_mut().insert(
+            6,
+            MirrorStamp::new(view_rec, h.memory.generation(), h.resources_epoch.get(), false, false, false, None),
+        );
+        // Slot 7: unknown foreign (not in ForeignMissCache, not cleared_zero) -> selected.
+        slots[7 * 8] = 0xCAFE_BABE;
+        heap.clear_cleared_zero(7);
+
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+
+        let mut run_volatile = |guest_heap: bool| {
+            let mut scratch = h.offlock_select_scratch.take();
+            scratch.indices.clear();
+            scratch.indices.extend(0..N);
+            h.select_changed_offlock_into(&heap, &mut scratch, Some((start, 32, guest_heap)), deps);
+            let serial = h.select_changed_indices_serial(
+                &heap,
+                &scratch.indices,
+                &scratch.records,
+                &scratch.guest_present,
+                deps,
+            );
+            assert_eq!(scratch.changed, serial, "volatile offlock select must match serial bit-for-bit");
+            let changed = scratch.changed.clone();
+            let ptrs = (
+                scratch.indices.as_ptr() as usize,
+                scratch.records.as_ptr() as usize,
+                scratch.guest_present.as_ptr() as usize,
+                scratch.stamps.as_ptr() as usize,
+                scratch.changed.as_ptr() as usize,
+            );
+            let caps = (
+                scratch.indices.capacity(),
+                scratch.records.capacity(),
+                scratch.guest_present.capacity(),
+                scratch.stamps.capacity(),
+                scratch.changed.capacity(),
+            );
+            h.offlock_select_scratch.replace(scratch);
+            (changed, ptrs, caps)
+        };
+
+        let (first, ptrs1, caps1) = run_volatile(true);
+        assert_eq!(first, vec![3, 4, 5, 6, 7]);
+        assert!(caps1.0 >= N && caps1.1 >= N && caps1.2 >= N && caps1.3 >= N && caps1.4 >= 5);
+
+        // Second call reuses the exact same scratch allocations without reallocating.
+        let (second, ptrs2, caps2) = run_volatile(true);
+        assert_eq!(second, first);
+        assert_eq!(ptrs2, ptrs1, "scratch Vec allocations must be reused across calls");
+        assert_eq!(caps2, caps1);
+
+        // Non-guest heap volatile path (`record_at`) also matches serial bit-for-bit.
+        let (non_guest, _, _) = run_volatile(false);
+        assert_eq!(non_guest, vec![3, 4, 5, 6, 7]);
+        let _ = slots;
     }
 
     /// Epoch-only bumps revalidate resource stamps in place; a real key version change still emits.
