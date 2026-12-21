@@ -5023,40 +5023,69 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::offlock_prep::checking() { "check" } else { "1" }
             );
         });
+        let memory = dependencies.memory;
+        let epoch = dependencies.resources;
+        let monotonic = indices.windows(2).all(|w| w[0] < w[1]);
         let stamps: Vec<Option<StampSnap>> = {
             let mirrored = heap.mirrored.borrow();
-            indices
-                .iter()
-                .map(|&index| {
-                    mirrored.get(&index).map(|s| StampSnap {
+            let mut out = Vec::with_capacity(indices.len());
+            if monotonic {
+                let mut cur = mirrored.cursor();
+                for &index in indices {
+                    out.push(cur.get(index).map(|s| StampSnap {
                         record: s.record,
                         memory: s.memory,
                         fixed_null: s.fixed_null(),
                         direct_pool: s.is_direct_pool(),
                         resources: s.resources(),
                         epoch: s.epoch.get(),
-                    })
-                })
-                .collect()
+                    }));
+                }
+            } else {
+                for &index in indices {
+                    out.push(mirrored.get(&index).map(|s| StampSnap {
+                        record: s.record,
+                        memory: s.memory,
+                        fixed_null: s.fixed_null(),
+                        direct_pool: s.is_direct_pool(),
+                        resources: s.resources(),
+                        epoch: s.epoch.get(),
+                    }));
+                }
+            }
+            out
         };
         let pending: Vec<(usize, [u8; 12], u64, u64)> = {
             let p = heap.pending_mirror.borrow();
-            indices
-                .iter()
-                .filter_map(|&index| {
-                    p.get(&index)
-                        .map(|&(rec, mem, res)| (index, rec, mem, res))
-                })
-                .collect()
+            if p.is_empty() {
+                Vec::new()
+            } else {
+                indices
+                    .iter()
+                    .filter_map(|&index| {
+                        p.get(&index)
+                            .map(|&(rec, mem, res)| (index, rec, mem, res))
+                    })
+                    .collect()
+            }
         };
+        // Only look up `resource_version(key)` for stamps that `select_changed` will actually
+        // consult `versions` on (avoids allocating/populating a HashMap under TITLE when epoch matches).
         let mut versions = baremetal_core::fast_hash::HashMap::default();
-        for snap in stamps.iter().flatten() {
+        for (snap, record) in stamps.iter().zip(records.iter()) {
+            let Some(snap) = snap else { continue };
+            if snap.fixed_null
+                || snap.direct_pool
+                || snap.memory != memory
+                || snap.epoch == epoch
+                || &snap.record != record
+            {
+                continue;
+            }
             if let Some((key, _)) = snap.resources {
-                versions.insert(key, self.resource_version(key));
+                versions.entry(key).or_insert_with(|| self.resource_version(key));
             }
         }
-        let memory = dependencies.memory;
-        let epoch = dependencies.resources;
         let offlock = super::glue::with_title_unlocked(|| {
             select_changed(
                 indices,
