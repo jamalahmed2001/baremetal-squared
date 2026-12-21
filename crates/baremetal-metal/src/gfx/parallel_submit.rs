@@ -2654,22 +2654,22 @@ pub(crate) fn is_noop_empty_render_pass(
         && !has_resolve
 }
 
-/// 0-draw non-clear pass; fold/merge/coalesce skip it while `order_before_pass` still runs.
-/// With `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1`, `barrier_before` noops are skippable too.
+/// 0-draw non-clear pass without `barrier_before`; fold/merge/coalesce skip it while
+/// `order_before_pass` still runs. Passes with `barrier_before` must stop merge/coalesce
+/// lookaheads so their barrier fires strictly after the preceding pass (`encode_piece_passes`
+/// elides them in order via `should_elide_noop_barrier_render` + `pending_barrier`).
 #[inline]
 fn is_skippable_noop_render(rp: &RenderPass<'_, Metal>) -> bool {
-    if !is_noop_empty_render_pass(
-        rp.draws.len(),
-        rp.color.iter().any(|c| c.clear.is_some()),
-        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-        rp.depth
-            .as_ref()
-            .is_some_and(|d| d.clear_stencil.is_some()),
-        false, // ColorTarget has no resolve attachment today
-    ) {
-        return false;
-    }
-    !rp.barrier_before || elide_noop_render_pass_enabled()
+    !rp.barrier_before
+        && is_noop_empty_render_pass(
+            rp.draws.len(),
+            rp.color.iter().any(|c| c.clear.is_some()),
+            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+            rp.depth
+                .as_ref()
+                .is_some_and(|d| d.clear_stencil.is_some()),
+            false, // ColorTarget has no resolve attachment today
+        )
 }
 
 /// Subsequent pass can carry or safely inherit `barrier_before` (fail-closed).
@@ -6978,8 +6978,8 @@ mod render_pass_merge_tests {
 
         super::set_elide_noop_for_test(Some(true));
         assert!(
-            super::is_skippable_noop_render(&barred_noop),
-            "ELIDE_NOOP=1: barrier_before empty noop is skippable (order_before_pass still runs)"
+            !super::is_skippable_noop_render(&barred_noop),
+            "ELIDE_NOOP=1 must never skip barrier_before noop inside render-merge lookahead"
         );
         let mut consumed_elide = 0usize;
         let mut merged_elide = 0usize;
@@ -6995,8 +6995,120 @@ mod render_pass_merge_tests {
             }
         }
         super::set_elide_noop_for_test(None);
-        assert_eq!(consumed_elide, 2);
-        assert_eq!(merged_elide, 1);
+        assert_eq!(consumed_elide, 0);
+        assert_eq!(merged_elide, 0);
+    }
+
+    #[test]
+    fn barrier_noop_render_fires_after_preceding_render_not_before() {
+        use baremetal_backend::backend::{BarrierBefore, Dispatch};
+
+        let Ok(m) = Metal::new() else { return };
+        let tex = rt_tex(&m);
+        let pipe = test_pipe(&m);
+        let cs_lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str("kernel void k() {}"), None)
+            .unwrap();
+        let cs_fn = cs_lib.newFunctionWithName(&NSString::from_str("k")).unwrap();
+        let cs = crate::metal::Pipeline(
+            m.dev.newComputePipelineStateWithFunction_error(&cs_fn).unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+        let dispatch = Dispatch {
+            pipeline: &cs,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: no_uav_access(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+
+        super::set_elide_noop_for_test(Some(true));
+        super::set_elide_noop_barrier_render_for_test(Some(true));
+
+        for next_is_compute in [false, true] {
+            let r0 = color_pass(&tex, vec![arrays_draw(&pipe, None, None)], None, false);
+            let noop = color_pass(&tex, Vec::new(), None, true);
+            let passes = if next_is_compute {
+                vec![
+                    Pass::Render(r0),
+                    Pass::Render(noop),
+                    Pass::Compute(std::slice::from_ref(&dispatch)),
+                ]
+            } else {
+                let r1 = color_pass(&tex, vec![arrays_draw(&pipe, None, None)], None, false);
+                vec![Pass::Render(r0), Pass::Render(noop), Pass::Render(r1)]
+            };
+
+            // 1. Render-merge lookahead at R0 (index 0) must NOT consume NOOP(barrier_before=true).
+            let mut consumed = 1usize;
+            if let Pass::Render(rp0) = &passes[0] {
+                while consumed < passes.len() {
+                    match &passes[consumed] {
+                        Pass::Render(next) if super::is_skippable_noop_render(next) => {
+                            consumed += 1;
+                        }
+                        Pass::Render(next) if can_merge_render_passes(rp0, next) => {
+                            consumed += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            assert_eq!(
+                consumed, 1,
+                "R0 merge lookahead must stop before barrier_before noop (next_is_compute={next_is_compute})"
+            );
+
+            // 2. Wave-mode Order: R0 encodes first (pushes fence into curr_wave); then NOOP at
+            //    index 1 fires order_before_pass, moving R0's fence strictly into prev_wave so
+            //    R1/C1 at index 2 waits on R0.
+            let order = super::Order::new(&m.dev, true);
+            let mut wave = super::compute_barriers::WaveState::default();
+            super::compute_barriers::order_before_pass(Some(&order), &passes[0], &mut wave);
+            order
+                .curr_wave
+                .borrow_mut()
+                .push(m.dev.newFence().expect("fence"));
+            wave.has_render = true;
+            assert!(order.prev_wave.borrow().is_empty());
+            assert_eq!(order.curr_wave.borrow().len(), 1);
+
+            super::compute_barriers::order_before_pass(Some(&order), &passes[1], &mut wave);
+            assert_eq!(
+                order.prev_wave.borrow().len(),
+                1,
+                "NOOP barrier_before must move R0 fence into prev_wave (next_is_compute={next_is_compute})"
+            );
+            assert!(order.curr_wave.borrow().is_empty());
+            if let Pass::Render(rp_noop) = &passes[1] {
+                assert!(
+                    super::should_elide_noop_barrier_render(rp_noop, &passes, 1, passes.len()),
+                    "in-order barrier noop remains eligible for deferred pending_barrier elision"
+                );
+            }
+
+            // Inherited barrier before index 2 keeps R0's fence in prev_wave (curr_wave is empty).
+            let _ = order.barrier();
+            super::compute_barriers::order_before_pass(Some(&order), &passes[2], &mut wave);
+            assert_eq!(
+                order.prev_wave.borrow().len(),
+                1,
+                "R1/C1 must still wait on R0's fence in prev_wave (next_is_compute={next_is_compute})"
+            );
+        }
+
+        super::set_elide_noop_for_test(None);
+        super::set_elide_noop_barrier_render_for_test(None);
     }
 
     #[test]
