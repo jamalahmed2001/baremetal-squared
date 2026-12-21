@@ -233,6 +233,57 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// True when a Metal Shader Converter failure reports an unsupported 64-bit atomic IR op
+/// (e.g. `dx.op.atomicBinOp.i64` on pixel shaders, where Apple's converter rejects the op
+/// even on Apple8+ hardware that advertises 64-bit image atomics).
+pub fn is_unsupported_atomic64_error(err: &str) -> bool {
+    err.contains("dx.op.atomicBinOp.i64") || err.contains("dx.op.atomicCompareExchange.i64")
+}
+
+/// Re-translate `container` with `atomic_locks: true` (uses hardware ROV `read_modify_write64`
+/// for own-pixel PS atomics, or 32-bit lock words otherwise). Cached under its own `Options` key.
+pub fn translate_with_atomic_locks(container: &[u8]) -> Result<HostShader, String> {
+    translate_cached(container, Options { atomic_locks: true, ..options() })
+}
+
+/// Integer-target pixel translation with `atomic_locks: true` (own cache key).
+pub fn translate_targets_with_atomic_locks(container: &[u8], integer: u8) -> Result<HostShader, String> {
+    translate_cached(
+        container,
+        Options { atomic_locks: true, integer_targets: integer, ..options() },
+    )
+}
+
+/// Thread-count compute translation with `atomic_locks: true` (own cache key).
+pub fn translate_threads_with_atomic_locks(container: &[u8]) -> Result<HostShader, String> {
+    translate_cached(
+        container,
+        Options { atomic_locks: true, thread_counts: true, ..options() },
+    )
+}
+
+thread_local! {
+    static ATOMIC_LOCKS_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` allowing `shader.view_marks` (per-texel lock words) during a converter-aware
+/// `atomic_locks: true` fallback when global `options().atomic_locks` is false.
+pub fn with_atomic_locks_retry<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ATOMIC_LOCKS_RETRY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ATOMIC_LOCKS_RETRY.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn allow_atomic_locks_retry() -> bool {
+    ATOMIC_LOCKS_RETRY.with(std::cell::Cell::get)
+}
+
 /// A translation and whether it came from a valid cache entry. A repaired entry is a miss.
 pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, String>, bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -460,8 +511,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
-    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
-    if shader.view_marks && !options().atomic_locks {
+    // words, which it binds (`Binding::atomic_locks`) when the locks are on (globally or via
+    // converter-aware per-shader fallback).
+    if shader.view_marks && !options().atomic_locks && !allow_atomic_locks_retry() {
         return Some("needs write marks");
     }
     None
@@ -539,6 +591,21 @@ impl ShaderStats {
     /// All refusals.
     pub fn refusals(&self) -> u64 {
         self.refused.iter().map(|r| r.1).sum::<u64>() + self.mesh_over_limit + self.refused_past_cap
+    }
+
+    /// True if `what` currently has a recorded conversion refusal for an unsupported 64-bit atomic.
+    pub fn has_atomic64_refusal(&self, what: &str) -> bool {
+        let prefix = format!("{what}: ");
+        self.refused
+            .iter()
+            .any(|(k, _)| k.starts_with(&prefix) && is_unsupported_atomic64_error(k))
+    }
+
+    /// Removes recorded unsupported-atomic64 refusal(s) for `what` after a successful fallback compile.
+    pub fn clear_atomic64_refusal(&mut self, what: &str) {
+        let prefix = format!("{what}: ");
+        self.refused
+            .retain(|(k, _)| !(k.starts_with(&prefix) && is_unsupported_atomic64_error(k)));
     }
 
     fn mesh_limit(&mut self, shader: &str, bytes: u32) {

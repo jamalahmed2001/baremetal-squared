@@ -6126,6 +6126,26 @@ fn make_host_pipe(
         None => match find("compute") {
             Some(cs) => {
                 let made = t.compute_pipe(cs, &name);
+                let made = if matches!(made, Pipe::Refused(why::CONVERSION))
+                    && !super::shaders::options().atomic_locks
+                    && t.shaders.has_atomic64_refusal(&name)
+                    && let Some((_, src)) = stages.iter().find(|s| s.0 == "compute")
+                    && let Ok(cs_al) = src.native_with_atomic_locks()
+                {
+                    let prev_wait = t.compile_wait;
+                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    let retried = super::shaders::with_atomic_locks_retry(|| t.compute_pipe(&cs_al, &name));
+                    t.compile_wait = prev_wait;
+                    if matches!(retried, Pipe::Compute(_)) {
+                        t.shaders.clear_atomic64_refusal(&name);
+                        tracing::info!(shader = %name, "converter-aware atomic64 fallback compiled");
+                        retried
+                    } else {
+                        made
+                    }
+                } else {
+                    made
+                };
                 if matches!(made, Pipe::Refused(why::CONVERSION))
                     && baremetal_shader::emit::f16_packed_enabled()
                     && let Some((_, src)) = stages.iter().find(|s| s.0 == "compute")
@@ -6156,6 +6176,46 @@ fn make_host_pipe(
         Some(g) => match find("vertex") {
             Some(vs) => {
                 let made = t.render_pipe(vs, find("pixel"), &g, &name);
+                let made = if matches!(made, Pipe::Refused(why::CONVERSION))
+                    && !super::shaders::options().atomic_locks
+                    && t.shaders.has_atomic64_refusal(&name)
+                {
+                    let ps_al = stages.iter().find(|s| s.0 == "pixel").and_then(|(_, s)| {
+                        if integer != 0 {
+                            s.translate_targets_with_atomic_locks(integer).ok()
+                        } else {
+                            s.native_with_atomic_locks().ok()
+                        }
+                    });
+                    let vs_al = stages
+                        .iter()
+                        .find(|s| s.0 == "vertex")
+                        .and_then(|(_, s)| s.native_with_atomic_locks().ok());
+                    if ps_al.is_some() || vs_al.is_some() {
+                        let prev_wait = t.compile_wait;
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        let retried = super::shaders::with_atomic_locks_retry(|| {
+                            t.render_pipe(
+                                vs_al.as_deref().unwrap_or(vs),
+                                ps_al.as_deref().or_else(|| find("pixel")),
+                                &g,
+                                &name,
+                            )
+                        });
+                        t.compile_wait = prev_wait;
+                        if matches!(retried, Pipe::Render(_, _)) {
+                            t.shaders.clear_atomic64_refusal(&name);
+                            tracing::info!(shader = %name, "converter-aware atomic64 fallback compiled");
+                            retried
+                        } else {
+                            made
+                        }
+                    } else {
+                        made
+                    }
+                } else {
+                    made
+                };
                 if matches!(made, Pipe::Refused(why::CONVERSION))
                     && baremetal_shader::emit::f16_packed_enabled()
                 {

@@ -2452,7 +2452,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         if let Some(h) = &heaps.0 {
                             prep_heap(h);
                         }
-                        if binding.as_deref().is_some_and(|b| b.atomic_locks) {
+                        if binding.as_deref().is_some_and(|b| {
+                            b.atomic_locks || b.ps.as_ref().is_some_and(|ps| ps.atomic_locks)
+                        }) {
                             needs_locks = true;
                         }
                         for r in root {

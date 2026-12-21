@@ -82,6 +82,9 @@ pub(crate) struct Shader {
     /// F16_PACKED-off retry; filled only on MSC refusal, never via the f16_packed=1 disk cache.
     #[cfg(target_os = "macos")]
     native_no_f16: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
+    /// Converter-aware `atomic_locks: true` retry; filled only when MSC refuses `atomic*.i64`.
+    #[cfg(target_os = "macos")]
+    native_atomic_locks: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
     /// Its translation for rectangle lists (guessed vertex shaders; made at the first such draw).
     #[cfg(target_os = "macos")]
     rect: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
@@ -335,6 +338,8 @@ impl Shader {
             native: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             native_no_f16: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            native_atomic_locks: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             rect: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
@@ -785,6 +790,26 @@ impl Shader {
                 .map(Arc::new)
                 .map_err(|e| e.to_string())
         })
+    }
+
+    /// Converter-aware `atomic_locks: true` translation (ROV for own-pixel PS, lock words otherwise);
+    /// disk-cached under its own `Options` key and memoized in `native_atomic_locks`.
+    pub(crate) fn native_with_atomic_locks(&self) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        self.native_atomic_locks
+            .get_or_init(|| {
+                let bytes = self.container_again()?;
+                crate::native::shaders::translate_with_atomic_locks(&bytes).map(Arc::new)
+            })
+            .clone()
+    }
+
+    /// Integer-target pixel translation with `atomic_locks: true` (own disk-cache key).
+    pub(crate) fn translate_targets_with_atomic_locks(
+        &self,
+        integer: u8,
+    ) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        let bytes = self.container_again()?;
+        crate::native::shaders::translate_targets_with_atomic_locks(&bytes, integer).map(Arc::new)
     }
 
     /// Whether [`Self::translate_targets`] would find its translation on disk.

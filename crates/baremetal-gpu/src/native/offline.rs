@@ -235,7 +235,42 @@ impl Offline {
             }
             _ => ps,
         };
-        self.finish_graphics(vs, ps, key.one_rect, name, g)
+        let final_int = g
+            .color_formats()
+            .ok()
+            .map_or(integer, |c| shaders::integer_targets(&c));
+        match self.finish_graphics(vs.clone(), ps.clone(), key.one_rect, name, g.clone()) {
+            Ok(ok) => Ok(ok),
+            Err(err)
+                if !shaders::options().atomic_locks
+                    && shaders::is_unsupported_atomic64_error(&err) =>
+            {
+                let vs_al = if key.rect {
+                    vs
+                } else {
+                    shaders::translate_with_atomic_locks(vertex).unwrap_or(vs)
+                };
+                let ps_al = match pixel {
+                    Some(p) => {
+                        let t = if final_int != 0 {
+                            shaders::translate_targets_with_atomic_locks(p, final_int)
+                        } else {
+                            shaders::translate_with_atomic_locks(p)
+                        };
+                        Some(t.map_err(|e| format!("translation: {e}"))?)
+                    }
+                    None => ps,
+                };
+                let res = shaders::with_atomic_locks_retry(|| {
+                    self.finish_graphics(vs_al, ps_al, key.one_rect, name, g)
+                });
+                if res.is_ok() {
+                    self.title.shaders.clear_atomic64_refusal(name);
+                }
+                res
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Exact v2/legacy mesh replay: link and fit `(mesh, pixel)` via the live linked-shader cache
@@ -340,7 +375,28 @@ impl Offline {
         .map_err(|e| format!("translation: {e}"))?;
         match self.title.compute_pipe(&cs, name) {
             Pipe::Compute(pso) => Ok(format!("threads {:?}", pso.threads)),
-            _ => Err(self.refusal(name)),
+            _ => {
+                let err = self.refusal(name);
+                if !shaders::options().atomic_locks
+                    && shaders::is_unsupported_atomic64_error(&err)
+                {
+                    let cs_al = if threads {
+                        shaders::translate_threads_with_atomic_locks(container)
+                    } else {
+                        shaders::translate_with_atomic_locks(container)
+                    }
+                    .map_err(|e| format!("translation: {e}"))?;
+                    let retried = shaders::with_atomic_locks_retry(|| {
+                        self.title.compute_pipe(&cs_al, name)
+                    });
+                    if let Pipe::Compute(pso) = retried {
+                        self.title.shaders.clear_atomic64_refusal(name);
+                        return Ok(format!("threads {:?}", pso.threads));
+                    }
+                    return Err(self.refusal(name));
+                }
+                Err(err)
+            }
         }
     }
 

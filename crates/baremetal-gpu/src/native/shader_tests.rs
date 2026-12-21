@@ -100,6 +100,28 @@ fn a_shader_with_lock_words_binds_them_after_its_view_addresses() {
 }
 
 #[test]
+fn unsupported_atomic64_error_matches_msc_refusal_and_retry_allows_lock_words() {
+    assert!(shaders::is_unsupported_atomic64_error(
+        "conversion: IRError code 7: IR contains unsupported instruction: \"dx.op.atomicBinOp.i64\"."
+    ));
+    assert!(shaders::is_unsupported_atomic64_error(
+        "conversion: IRError code 7: IR contains unsupported instruction: \"dx.op.atomicCompareExchange.i64\"."
+    ));
+    assert!(!shaders::is_unsupported_atomic64_error(
+        "conversion: IRError code 7: IR contains unsupported instruction: \"dx.op.atomicBinOp.i32\"."
+    ));
+
+    let mut s = host_shader(HwStage::Ps, read("tests/affine.dxil"));
+    s.view_marks = true;
+    // Inside converter-aware fallback, `view_marks` (lock words) is permitted even when global
+    // `options().atomic_locks` is off; outside, the default guard is restored.
+    assert!(shaders::with_atomic_locks_retry(|| shaders::unsupported(&s, true)).is_none());
+    if !shaders::options().atomic_locks {
+        assert_eq!(shaders::unsupported(&s, true), Some("needs write marks"));
+    }
+}
+
+#[test]
 fn group_sizes_come_from_the_converted_container() {
     assert_eq!(shaders::threads_of(&read("tests/affine.dxil")), Some([64, 1, 1]));
     assert_eq!(shaders::threads_of(b"junk"), None);
