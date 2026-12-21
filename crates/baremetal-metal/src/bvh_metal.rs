@@ -424,6 +424,11 @@ pub struct MetalTlas {
     pub children: Vec<AccelerationStructure>,
 }
 
+/// Cadence (in frames) for trimming idle `blas_refit_pool` historical ring slots.
+const REFIT_TRIM_CADENCE: u64 = 64;
+/// Idle window (in frames since last refit) before releasing a ring's 3 inactive historical slots.
+const REFIT_IDLE_FRAMES: u64 = 120;
+
 /// 4-deep ring of reusable refit-destination BLASes for one dynamic guest VA so
 /// `build_queue` refits never mutate a BLAS still read by an in-flight RTGI frame.
 #[derive(Default)]
@@ -432,6 +437,8 @@ struct BlasRefitRing {
     i: usize,
     /// Cached Metal AS sizes for this VA: `(layout_hash, as_size, refit_scratch, build_scratch)`.
     sizes_cache: Option<(u64, usize, usize, usize)>,
+    /// Monotonic `BvhMetalCache::frame_tick` of the most recent refit on this VA.
+    last_refit_frame: u64,
 }
 
 impl BlasRefitRing {
@@ -846,6 +853,10 @@ pub struct BvhMetalCache {
     decoded_index_uploads: HashMap<u64, (SharedBuffer, u32)>,
     /// Per-dynamic-VA 4-deep ring of refit destination BLASes (zero in-flight read/refit race).
     blas_refit_pool: HashMap<u64, BlasRefitRing>,
+    /// Monotonic frame counter incremented by [`Self::advance_frame`] for idle refit-ring trimming.
+    frame_tick: u64,
+    /// Last observed `crate::metal::frame_epoch()` so `flush_pending_builds` advances once per frame.
+    last_seen_frame_epoch: u64,
     /// VF6 GPU sanitize (lazy; None when off or kernels unavailable).
     sanitize: Option<SanitizePass>,
     sanitize_init: bool,
@@ -1210,8 +1221,70 @@ impl BvhMetalCache {
             {
                 pass.advance_ring();
             }
+            let epoch = crate::metal::frame_epoch();
+            if epoch != self.last_seen_frame_epoch {
+                self.last_seen_frame_epoch = epoch;
+                self.advance_frame();
+            }
             self.drain_retired_as();
         });
+    }
+
+    /// Advance the cache's frame tick and periodically trim idle BLAS refit rings
+    /// (every [`REFIT_TRIM_CADENCE`] frames) via completion-safe [`Self::retire_as`].
+    pub(crate) fn advance_frame(&mut self) {
+        self.frame_tick = self.frame_tick.saturating_add(1);
+        if self.frame_tick % REFIT_TRIM_CADENCE == 0 {
+            self.trim_idle_refit_rings();
+        }
+    }
+
+    /// Release inactive historical slots in `blas_refit_pool` rings idle for `>= REFIT_IDLE_FRAMES`
+    /// and drop orphaned entries absent from `bottom_generation`. Every released AS is routed
+    /// through [`Self::retire_as`] so it stays alive until both AS and graphics queues complete.
+    fn trim_idle_refit_rings(&mut self) -> usize {
+        if self.blas_refit_pool.is_empty() {
+            return 0;
+        }
+        let now = self.frame_tick;
+        let mut to_retire: Vec<AccelerationStructure> = Vec::new();
+        let mut orphan_vas: Vec<u64> = Vec::new();
+        for (&va, ring) in &mut self.blas_refit_pool {
+            let Some(&hash) = self.bottom_generation.get(&va) else {
+                orphan_vas.push(va);
+                continue;
+            };
+            if now.saturating_sub(ring.last_refit_frame) < REFIT_IDLE_FRAMES {
+                continue;
+            }
+            let active_ptr = self
+                .bottom
+                .get(&(va, hash))
+                .map(|bvh| Retained::as_ptr(&bvh.structure) as usize);
+            for slot in &mut ring.structures {
+                if let Some(s) = slot.as_ref()
+                    && Some(Retained::as_ptr(s) as usize) != active_ptr
+                    && let Some(inactive) = slot.take()
+                {
+                    to_retire.push(inactive);
+                }
+            }
+            if active_ptr.is_none() {
+                orphan_vas.push(va);
+            }
+        }
+        for va in orphan_vas {
+            if let Some(ring) = self.blas_refit_pool.remove(&va) {
+                for s in ring.structures.into_iter().flatten() {
+                    to_retire.push(s);
+                }
+            }
+        }
+        let retired = to_retire.len();
+        for s in to_retire {
+            self.retire_as(s);
+        }
+        retired
     }
 
     fn note_fallback(&mut self, reason: Fallback) {
@@ -3845,8 +3918,10 @@ fn update_live_blas(
         cache.blas_refit_pool.entry(guest_va).or_default().sizes_cache = Some(entry);
         (entry.1, entry.2.max(1), entry.3.max(1))
     };
+    let refit_frame = cache.frame_tick;
     let (slot, reused) = {
         let ring = cache.blas_refit_pool.entry(guest_va).or_default();
+        ring.last_refit_frame = refit_frame;
         let slot = ring.next_slot();
         let s = ring.structures[slot]
             .as_ref()
@@ -5296,6 +5371,147 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
         let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 2) };
         assert_eq!(words[0], 42, "skipped-refit BLAS must still ray-hit");
         assert_eq!(words[1], 1.0f32.to_bits(), "RayT parity");
+    }
+
+    #[test]
+    fn idle_blas_refit_rings_retire_inactive_slots_while_keeping_active_and_recent_rings() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+
+        let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let idx: [u16; 3] = [0, 1, 2];
+        // Title-like shared buffers (not `decoded_uploads`) so every `PERFORM_UPDATE` refits into the 4-slot ring.
+        let vbuf = upload_bytes(&dev, bytemuck_bytes(&verts)).expect("vbuf");
+        let ibuf = upload_bytes(&dev, bytemuck_bytes(&idx)).expect("ibuf");
+        let geoms = [LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: MTL_FLOAT3,
+            index: Some((&ibuf, 0)),
+            index_stride: 2,
+            index_count: 3,
+            transform: None,
+            opaque: true,
+        }];
+
+        const VA_IDLE: u64 = 0xB100;
+        const VA_ACTIVE: u64 = 0xB200;
+        const VA_ORPHAN: u64 = 0xB300;
+
+        let mut cache = metal.bvh_metal.borrow_mut();
+        for va in [VA_IDLE, VA_ACTIVE, VA_ORPHAN] {
+            let _ = cache
+                .ensure_blas(&queue, va, 1, &geoms, 0x111, false, true)
+                .expect("seed ALLOW_UPDATE");
+            for step in 2..=5u64 {
+                let _ = cache
+                    .ensure_blas(&queue, va, step, &geoms, 0x111, true, true)
+                    .expect("refit into ring slot");
+            }
+        }
+        cache.flush_pending_builds();
+        // Reset test-local tick after flush (immune to global FRAME_EPOCH from prior tests).
+        cache.frame_tick = 0;
+        for ring in cache.blas_refit_pool.values_mut() {
+            ring.last_refit_frame = 0;
+        }
+
+        let slot_count = |c: &BvhMetalCache, va: u64| -> usize {
+            c.blas_refit_pool
+                .get(&va)
+                .map_or(0, |r| r.structures.iter().flatten().count())
+        };
+        assert_eq!(slot_count(&cache, VA_IDLE), TLAS_RING);
+        assert_eq!(slot_count(&cache, VA_ACTIVE), TLAS_RING);
+        assert_eq!(slot_count(&cache, VA_ORPHAN), TLAS_RING);
+
+        let idle_active_ptr = Retained::as_ptr(
+            &cache
+                .bottom
+                .get(&(VA_IDLE, 5))
+                .expect("active idle BLAS")
+                .structure,
+        ) as usize;
+
+        // Simulate an orphaned refit ring whose VA was dropped from `bottom_generation`.
+        cache.bottom_generation.remove(&VA_ORPHAN);
+        cache.bottom.remove(&(VA_ORPHAN, 5));
+
+        // Advance 100 frames (crosses cadence tick 64 where idle age 64 < 120):
+        // orphan ring is removed + retired; both live rings stay at 4 slots.
+        let retired_before_orphan = cache.retired_as.len();
+        for _ in 0..100 {
+            cache.advance_frame();
+        }
+        assert!(
+            !cache.blas_refit_pool.contains_key(&VA_ORPHAN),
+            "orphaned refit ring must be removed on trim cadence"
+        );
+        assert_eq!(
+            cache.retired_as.len(),
+            retired_before_orphan + TLAS_RING,
+            "all 4 orphan ring slots must route through completion-safe retired_as"
+        );
+        assert_eq!(slot_count(&cache, VA_IDLE), TLAS_RING);
+        assert_eq!(slot_count(&cache, VA_ACTIVE), TLAS_RING);
+
+        // Refresh VA_ACTIVE at frame 100 so at tick 128 its idle age is 28 (< 120).
+        let _ = cache
+            .ensure_blas(&queue, VA_ACTIVE, 6, &geoms, 0x111, true, true)
+            .expect("refresh active BLAS");
+        assert_eq!(
+            cache.blas_refit_pool[&VA_ACTIVE].last_refit_frame,
+            100
+        );
+
+        // Advance 28 frames to tick 128 (2 * REFIT_TRIM_CADENCE):
+        // VA_IDLE (idle 128 >= 120) retires its 3 inactive slots via retired_as and keeps its active AS.
+        // VA_ACTIVE (idle 28 < 120) keeps all 4 slots untouched.
+        let retired_before_idle = cache.retired_as.len();
+        for _ in 0..28 {
+            cache.advance_frame();
+        }
+        assert_eq!(
+            cache.retired_as.len(),
+            retired_before_idle + (TLAS_RING - 1),
+            "idle ring must retire exactly 3 inactive historical slots via retired_as"
+        );
+        assert_eq!(
+            slot_count(&cache, VA_IDLE),
+            1,
+            "idle ring must retain only the 1 active bottom AS slot"
+        );
+        let kept_ptr = cache.blas_refit_pool[&VA_IDLE]
+            .structures
+            .iter()
+            .flatten()
+            .next()
+            .map(|s| Retained::as_ptr(s) as usize)
+            .expect("kept active slot");
+        assert_eq!(
+            kept_ptr, idle_active_ptr,
+            "kept ring slot must be the exact active bottom AS"
+        );
+        assert_eq!(
+            Retained::as_ptr(&cache.bottom[&(VA_IDLE, 5)].structure) as usize,
+            idle_active_ptr,
+            "active bottom BLAS entry must remain intact"
+        );
+        assert_eq!(
+            slot_count(&cache, VA_ACTIVE),
+            TLAS_RING,
+            "active ring (<120 frames idle) must keep all 4 slots untouched"
+        );
+        cache.flush_pending_builds();
     }
 
     fn bytemuck_bytes<T: Copy>(v: &[T]) -> &[u8] {
