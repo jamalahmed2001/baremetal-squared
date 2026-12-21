@@ -103,7 +103,7 @@ impl TitleGuard {
         self.guard = Some(guard);
         CURRENT_TITLE_GUARD.with(|c| c.set(std::ptr::from_mut(self)));
         self.drain_retired();
-        self.drain_resources();
+        // Do not drain `RESOURCE_HANDOFF` mid-call: callers (e.g. `Heap::commit_set_mode` -> `async_encode::drain`) may hold `RefCell` borrows into `Heap.dense`.
         super::offlock_prep::gate_leave();
         r
     }

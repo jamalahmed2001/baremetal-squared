@@ -7211,7 +7211,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None
                 };
                 #[cfg(target_os = "macos")]
-                let offlock_prep = super::offlock_prep::unlock_enabled();
+                let offlock_prep = super::offlock_prep::unlock_enabled()
+                    && (end.saturating_sub(*at) >= 128 || super::offlock_prep::unlock_checking());
                 #[cfg(not(target_os = "macos"))]
                 let offlock_prep = false;
                 if offlock_prep {
