@@ -185,6 +185,17 @@ fn same_pipe_wave_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPE_WAVE").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_COMPUTE_SYNTH_RAW_WAR_ONLY=1` (default off): keep all title barriers, fail-closed
+/// unknown barriers, and synthetic RAW/WAR hazards, while skipping pure synthetic WAW-only
+/// overlaps where the title issued no D3D12 UAV barrier.
+#[inline]
+fn synth_raw_war_only_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_COMPUTE_SYNTH_RAW_WAR_ONLY").as_deref() == Ok("1")
+    })
+}
+
 /// `BAREMETAL_TRACE_SYNTH_PAIRS=1` (default off): count/log synthetic barrier pair classifications.
 #[inline]
 fn trace_synth_pairs_enabled() -> bool {
@@ -516,6 +527,7 @@ impl Access {
 #[derive(Clone, Default)]
 struct IntervalSet {
     writes: Vec<(u64, u64)>,
+    reads: Vec<(u64, u64)>,
     all: Vec<(u64, u64)>,
     /// True while unsorted items have been pushed since the last [`Self::normalize`].
     dirty: bool,
@@ -621,6 +633,7 @@ impl IntervalSet {
     #[inline]
     fn clear(&mut self) {
         self.writes.clear();
+        self.reads.clear();
         self.all.clear();
         self.dirty = false;
     }
@@ -633,6 +646,8 @@ impl IntervalSet {
         self.all.push((start, end));
         if writes {
             self.writes.push((start, end));
+        } else {
+            self.reads.push((start, end));
         }
         self.dirty = true;
     }
@@ -645,6 +660,8 @@ impl IntervalSet {
         self.all.extend_from_slice(intervals);
         if writes {
             self.writes.extend_from_slice(intervals);
+        } else {
+            self.reads.extend_from_slice(intervals);
         }
         self.dirty = true;
     }
@@ -656,6 +673,7 @@ impl IntervalSet {
         }
         coalesce_sorted(&mut self.all);
         coalesce_sorted(&mut self.writes);
+        coalesce_sorted(&mut self.reads);
         self.dirty = false;
     }
 
@@ -666,6 +684,16 @@ impl IntervalSet {
         }
         any_overlap_sorted(&self.writes, &next.all)
             || any_overlap_sorted(&self.all, &next.writes)
+    }
+
+    /// True only for Read-After-Write or Write-After-Read overlaps (skips pure WAW-only).
+    fn conflicts_raw_war(&self, next: &Self) -> bool {
+        debug_assert!(!self.dirty && !next.dirty);
+        if self.all.is_empty() || next.all.is_empty() {
+            return false;
+        }
+        any_overlap_sorted(&self.writes, &next.reads)
+            || any_overlap_sorted(&self.reads, &next.writes)
     }
 
     fn extend_from_set(&mut self, other: &Self, scratch: &mut Vec<(u64, u64)>) {
@@ -680,6 +708,10 @@ impl IntervalSet {
         if !other.writes.is_empty() && !is_subset_sorted(&self.writes, &other.writes) {
             merge_sorted_coalesced(scratch, &self.writes, &other.writes);
             std::mem::swap(&mut self.writes, scratch);
+        }
+        if !other.reads.is_empty() && !is_subset_sorted(&self.reads, &other.reads) {
+            merge_sorted_coalesced(scratch, &self.reads, &other.reads);
+            std::mem::swap(&mut self.reads, scratch);
         }
     }
 }
@@ -1607,6 +1639,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     let depgraph = *DEPGRAPH.get_or_init(|| baremetal_core::switches::COMPUTE_DEPGRAPH.on())
         && !(baremetal_core::switch_on!(baremetal_core::switches::HAZARD_UNTRACKED) && buffer_barriers);
     let same_pipe_wave = same_pipe_free && same_pipe_wave_enabled();
+    let synth_raw_war_only = synth_raw_war_only_enabled();
     let trace_pairs = trace_synth_pairs_enabled();
     let mut wave_by_pipe: Vec<(usize, IntervalSet)> = Vec::new();
     for d in dispatches {
@@ -1649,7 +1682,12 @@ fn plan_with_mode_scratch<'d, 'r>(
             // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
             // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
             // `same_pipe_wave`: elide when every conflicting prior in the wave shares `d_pipe`.
-            if !barrier && !depgraph && wave.conflicts_with(next) {
+            let has_conflict = if synth_raw_war_only {
+                wave.conflicts_raw_war(next)
+            } else {
+                wave.conflicts_with(next)
+            };
+            if !barrier && !depgraph && has_conflict {
                 if same_pipe {
                     if trace_pairs {
                         record_synth_pair_and_maybe_log(1);
@@ -10105,6 +10143,31 @@ mod tests {
         );
         assert_eq!(planned_al.active[1].1, BarrierBefore::Aliasing);
         assert_eq!(planned_al.planned_scope[1], PlannedScope::Full);
+    }
+
+    #[test]
+    fn interval_set_raw_war_only_keeps_raw_and_war_skips_pure_waw() {
+        let mut w1 = IntervalSet::default();
+        w1.push(100, 200, true);
+        w1.normalize();
+
+        let mut w2_same_write = IntervalSet::default();
+        w2_same_write.push(100, 200, true);
+        w2_same_write.normalize();
+
+        let mut r2_same = IntervalSet::default();
+        r2_same.push(150, 250, false);
+        r2_same.normalize();
+
+        // Full conflict catches WAW, RAW, and WAR.
+        assert!(w1.conflicts_with(&w2_same_write));
+        assert!(w1.conflicts_with(&r2_same));
+        assert!(r2_same.conflicts_with(&w1));
+
+        // RAW/WAR-only skips pure WAW, while preserving RAW and WAR.
+        assert!(!w1.conflicts_raw_war(&w2_same_write));
+        assert!(w1.conflicts_raw_war(&r2_same));
+        assert!(r2_same.conflicts_raw_war(&w1));
     }
 
     #[test]
