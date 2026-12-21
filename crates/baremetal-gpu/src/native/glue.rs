@@ -1399,8 +1399,9 @@ fn refresh(t: &mut MetalTitle) {
     let pumped = refresh_should_pump(t);
     if pumped {
         let _pump = Timer::new(Metric::TimerPump);
+        let seq = super::timer_wake::completion_seq();
         t.pump();
-        super::timer_wake::note_pump();
+        super::timer_wake::note_pump(seq);
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
@@ -6187,10 +6188,14 @@ fn make_host_pipe(
                             s.native_with_atomic_locks().ok()
                         }
                     });
-                    let vs_al = stages
-                        .iter()
-                        .find(|s| s.0 == "vertex")
-                        .and_then(|(_, s)| s.native_with_atomic_locks().ok());
+                    let vs_al = if rect {
+                        None
+                    } else {
+                        stages
+                            .iter()
+                            .find(|s| s.0 == "vertex")
+                            .and_then(|(_, s)| s.native_with_atomic_locks().ok())
+                    };
                     if ps_al.is_some() || vs_al.is_some() {
                         let prev_wait = t.compile_wait;
                         t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));

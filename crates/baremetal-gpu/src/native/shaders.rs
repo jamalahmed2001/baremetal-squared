@@ -585,6 +585,9 @@ pub struct ShaderStats {
     /// Mesh pipelines made of a program drawn in several passes to fit Metal's mesh output
     /// limit (`baremetal_shader::emit::MeshSplit`).
     pub mesh_split: u64,
+    /// Most recent `(shader, reason)` refusal (unbounded by the 256-entry detail cap so
+    /// converter-aware fallbacks always see their own immediate refusal).
+    last_refusal: Option<(String, String)>,
 }
 
 impl ShaderStats {
@@ -595,6 +598,13 @@ impl ShaderStats {
 
     /// True if `what` currently has a recorded conversion refusal for an unsupported 64-bit atomic.
     pub fn has_atomic64_refusal(&self, what: &str) -> bool {
+        if self
+            .last_refusal
+            .as_ref()
+            .is_some_and(|(w, r)| w == what && is_unsupported_atomic64_error(r))
+        {
+            return true;
+        }
         let prefix = format!("{what}: ");
         self.refused
             .iter()
@@ -603,9 +613,20 @@ impl ShaderStats {
 
     /// Removes recorded unsupported-atomic64 refusal(s) for `what` after a successful fallback compile.
     pub fn clear_atomic64_refusal(&mut self, what: &str) {
+        if self
+            .last_refusal
+            .as_ref()
+            .is_some_and(|(w, r)| w == what && is_unsupported_atomic64_error(r))
+        {
+            self.last_refusal = None;
+        }
         let prefix = format!("{what}: ");
+        let before = self.refused.len();
         self.refused
             .retain(|(k, _)| !(k.starts_with(&prefix) && is_unsupported_atomic64_error(k)));
+        if self.refused.len() == before && self.refused_past_cap > 0 {
+            self.refused_past_cap -= 1;
+        }
     }
 
     fn mesh_limit(&mut self, shader: &str, bytes: u32) {
@@ -617,6 +638,7 @@ impl ShaderStats {
     }
 
     fn refuse(&mut self, what: &str, reason: String) {
+        self.last_refusal = Some((what.to_owned(), reason.clone()));
         let key = format!("{what}: {reason}");
         let listed = self.refused.len() < 256;
         match self.refused.iter_mut().find(|r| r.0 == key) {

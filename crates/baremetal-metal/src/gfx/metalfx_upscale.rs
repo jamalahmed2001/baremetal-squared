@@ -129,8 +129,8 @@ pub(crate) struct Upscale {
     probe: Option<(Cb, MTLPixelFormat, [RawBuffer; 4])>,
     /// Lazy-compiled sanitize kernel; `None` until first `encode`, `Some(Err)` on failure.
     sanitize_pipeline: Option<Result<PipelineState, String>>,
-    /// Cached sanitize input texture; rebuilt when the descriptor changes.
-    sanitize_tex: Option<(TemporalDesc, RawTexture)>,
+    /// Completion-owned ring of private sanitize textures (no cross-frame WAR across in-flight CBs).
+    sanitize_ring: SanitizeRing,
 }
 
 /// `BAREMETAL_METALFX_PROBE=1` enables the 64-frame GPU→CPU crop readback in replace / `6-mfx`.
@@ -316,8 +316,74 @@ fn out2_copy_dest(
     }
 }
 
+const SANITIZE_RING: usize = 4;
+
+/// Completion-owned ring of private sanitize textures (prevents cross-frame WAR across in-flight CBs).
+#[derive(Default)]
+struct SanitizeRing {
+    desc: Option<TemporalDesc>,
+    slots: Vec<(RawTexture, Option<Cb>)>,
+    next: usize,
+}
+
+impl SanitizeRing {
+    fn clear(&mut self) {
+        self.desc = None;
+        self.slots.clear();
+        self.next = 0;
+    }
+
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy.as_ref().is_some_and(|cb| cb.status().0 >= 4) {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        m: &Metal,
+        desc: &TemporalDesc,
+        usage: MTLTextureUsage,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<RawTexture, String> {
+        if self.desc.as_ref() != Some(desc) {
+            self.clear();
+            self.desc = Some(*desc);
+        }
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                self.slots[idx].1 = Some(cb.retain());
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < SANITIZE_RING {
+            let tex = alloc_sanitize_tex(m, desc.input, desc.color, usage)?;
+            self.slots.push((tex.clone(), Some(cb.retain())));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx: sanitize ring exhausted (in-flight submits)".into())
+    }
+}
+
 const SANITIZE_MSL: &str = r#"#include <metal_stdlib>
 using namespace metal;
+// Bitwise IEEE-754 check: immune to fast-math folding away isnan()/isinf().
+static inline float sanitize_channel(float v) {
+    uint bits = as_type<uint>(v);
+    uint mag = bits & 0x7fffffffu;
+    // Negative (including -0/-Inf/-NaN) or NaN (exp==0xff && mant!=0) -> 0.0f
+    if ((bits & 0x80000000u) != 0u || mag > 0x7f800000u) return 0.0f;
+    // +Inf (mag==0x7f800000) or > max finite RGB9E5 (65408.0f, 0x477f8000) -> 65408.0f
+    if (mag >= 0x477f8000u) return 65408.0f;
+    return v;
+}
 kernel void sanitize_color(
     texture2d<float, access::read>  src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
@@ -325,12 +391,12 @@ kernel void sanitize_color(
 ) {
     if (gid.x >= src.get_width() || gid.y >= src.get_height()) return;
     float4 c = src.read(gid);
-    const float kMax = 65408.0f;
-    c.r = isnan(c.r)||c.r<0.f ? 0.f : isinf(c.r)||c.r>kMax ? kMax : c.r;
-    c.g = isnan(c.g)||c.g<0.f ? 0.f : isinf(c.g)||c.g>kMax ? kMax : c.g;
-    c.b = isnan(c.b)||c.b<0.f ? 0.f : isinf(c.b)||c.b>kMax ? kMax : c.b;
-    c.a = isnan(c.a)||c.a<0.f ? 0.f : isinf(c.a)||c.a>kMax ? kMax : c.a;
-    dst.write(c, gid);
+    dst.write(float4(
+        sanitize_channel(c.r),
+        sanitize_channel(c.g),
+        sanitize_channel(c.b),
+        sanitize_channel(c.a)
+    ), gid);
 }"#;
 
 /// `BAREMETAL_METALFX_SANITIZE=0` disables the color sanitize pre-pass; default is on.
@@ -345,11 +411,18 @@ fn sanitize_enabled() -> bool {
     })
 }
 
-/// CPU reference for the per-channel sanitize rule: NaN/negative→0, +Inf/> 65408→65408.
+/// CPU reference for the bitwise IEEE-754 sanitize rule (matches `SANITIZE_MSL` bit-for-bit).
 #[cfg(test)]
 pub(crate) fn sanitize_rgb9e5_channel(v: f32) -> f32 {
-    const K: f32 = 65408.0;
-    if v.is_nan() || v < 0.0 { 0.0 } else if v.is_infinite() || v > K { K } else { v }
+    let bits = v.to_bits();
+    let mag = bits & 0x7fff_ffff;
+    if (bits & 0x8000_0000) != 0 || mag > 0x7f80_0000 {
+        0.0
+    } else if mag >= 0x477f_8000 {
+        65408.0
+    } else {
+        v
+    }
 }
 
 /// (threadgroupsPerGrid, threadsPerThreadgroup) for a 16×16 sanitize dispatch over `w×h`.
@@ -358,12 +431,8 @@ pub(crate) fn sanitize_threadgroup_grid(w: usize, h: usize) -> ([usize; 3], [usi
 }
 
 fn compile_sanitize_pipeline(dev: &ProtocolObject<dyn MTLDevice>) -> Result<PipelineState, String> {
-    let options = MTLCompileOptions::new();
-    // Fast-math optimizes away `isnan`/`isinf` in MSL; keep strict IEEE checks for sanitization.
-    #[allow(deprecated)]
-    options.setFastMathEnabled(false);
     let lib = dev
-        .newLibraryWithSource_options_error(&NSString::from_str(SANITIZE_MSL), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(SANITIZE_MSL), None)
         .map_err(|e| e.localizedDescription().to_string())?;
     let func = lib
         .newFunctionWithName(&NSString::from_str("sanitize_color"))
@@ -400,7 +469,7 @@ fn try_sanitize_color(
     fence: Option<&ProtocolObject<dyn MTLFence>>,
     order: Option<&Order<'_>>,
     pipeline_cache: &mut Option<Result<PipelineState, String>>,
-    texture_cache: &mut Option<(TemporalDesc, RawTexture)>,
+    sanitize_ring: &mut SanitizeRing,
 ) -> Option<RawTexture> {
     if !sanitize_enabled() {
         return None;
@@ -413,18 +482,15 @@ fn try_sanitize_color(
             WARNED.call_once(|| tracing::warn!(%e, "metalfx: sanitize compile failed; raw color"));
         })
         .ok()?;
-    if texture_cache.as_ref().is_none_or(|(d, _)| d != desc) {
-        let usage = MTLTextureUsage::ShaderWrite | scaler.usage()[0];
-        match alloc_sanitize_tex(m, desc.input, desc.color, usage) {
-            Ok(t) => *texture_cache = Some((*desc, t)),
-            Err(e) => {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| tracing::warn!(%e, "metalfx: sanitize texture alloc failed"));
-                return None;
-            }
+    let usage = MTLTextureUsage::ShaderWrite | scaler.usage()[0];
+    let sc = match sanitize_ring.acquire(m, desc, usage, cb) {
+        Ok(t) => t,
+        Err(e) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!(%e, "metalfx: sanitize texture acquire failed"));
+            return None;
         }
-    }
-    let sc = texture_cache.as_ref().unwrap().1.clone();
+    };
     let raw_enc = cb.computeCommandEncoder()?;
     let enc = Encoding::new(raw_enc);
     if use_gate {
@@ -497,6 +563,7 @@ impl Upscale {
         }
         self.flight.retain(|cb| cb.status().0 < 4);
         self.exposure_ring.reclaim();
+        self.sanitize_ring.reclaim();
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
         if made != Some(desc) {
             // Never make a scaler while the old one's work is in flight (a scaler made then
@@ -506,7 +573,7 @@ impl Upscale {
                 return Ok(false);
             }
             self.scaler = None;
-            self.sanitize_tex = None;
+            self.sanitize_ring.clear();
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
                 let output = output(m, desc.output, scaler.usage()[3], desc.output_format)?;
                 Ok((scaler, output))
@@ -544,7 +611,7 @@ impl Upscale {
         let sanitized = try_sanitize_color(
             m, &desc, scaler, color, cb,
             use_gate, fence.as_deref(), order,
-            &mut self.sanitize_pipeline, &mut self.sanitize_tex,
+            &mut self.sanitize_pipeline, &mut self.sanitize_ring,
         );
         if sanitized.is_none() {
             if let (true, Some(fence)) = (use_gate, fence.as_deref()) {

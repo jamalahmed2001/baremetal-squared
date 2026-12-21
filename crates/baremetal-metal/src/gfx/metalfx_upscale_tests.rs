@@ -16,7 +16,10 @@ fn parse_metalfx_sanitize_enabled() {
 
 #[test]
 fn sanitize_rgb9e5_channel_clamps_correctly() {
+    assert_eq!(65408.0f32.to_bits(), 0x477f_8000, "MSL bit constant matches 65408.0f");
     assert_eq!(sanitize_rgb9e5_channel(f32::NAN), 0.0, "NaN → 0");
+    assert_eq!(sanitize_rgb9e5_channel(-f32::NAN), 0.0, "-NaN → 0");
+    assert_eq!(sanitize_rgb9e5_channel(f32::NEG_INFINITY), 0.0, "-Inf → 0");
     assert_eq!(sanitize_rgb9e5_channel(-1.0), 0.0, "negative → 0");
     assert_eq!(sanitize_rgb9e5_channel(f32::INFINITY), 65408.0, "+Inf → max");
     assert_eq!(sanitize_rgb9e5_channel(100_000.0), 65408.0, "over max → max");

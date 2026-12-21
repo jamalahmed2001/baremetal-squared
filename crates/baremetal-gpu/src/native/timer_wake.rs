@@ -159,12 +159,18 @@ pub(super) fn pump_coalesce_skip() -> bool {
     current_ns().saturating_sub(last_ns) < 2_000_000
 }
 
-/// Publishes the pump timestamp and seq so the pre-lock skip can suppress redundant TITLE grabs.
-pub(super) fn note_pump() {
+/// Snapshot of the current Metal completion sequence (take BEFORE `pump()` so completions
+/// arriving during `pump()` are never falsely marked as already handled).
+pub(super) fn completion_seq() -> u64 {
+    COMPLETION_SEQ.load(Ordering::Acquire)
+}
+
+/// Publishes the pre-pump completion `seq` and timestamp so the pre-lock skip suppresses
+/// redundant TITLE grabs without masking completions that arrived during `pump()`.
+pub(super) fn note_pump(seq: u64) {
     if !coalesce_pump() {
         return;
     }
-    let seq = COMPLETION_SEQ.load(Ordering::Acquire);
     PUMP_LAST_NS.store(current_ns(), Ordering::Relaxed);
     PUMP_NOTED_SEQ.store(seq, Ordering::Release);
 }
@@ -255,9 +261,16 @@ fn pump_coalesce_skip_lifecycle() {
     COMPLETION_SEQ.fetch_add(1, Ordering::SeqCst);
     assert!(!pump_coalesce_skip(), "new completion must unblock pre-lock skip");
 
-    // After noting the new pump the skip re-arms.
-    note_pump();
+    // After noting the pre-pump seq the skip re-arms.
+    let seq = completion_seq();
+    note_pump(seq);
     assert!(pump_coalesce_skip(), "note_pump must re-arm the skip");
+
+    // Completion arriving during pump (after pre-pump snapshot) must NOT be masked.
+    let before = completion_seq();
+    COMPLETION_SEQ.fetch_add(1, Ordering::SeqCst);
+    note_pump(before);
+    assert!(!pump_coalesce_skip(), "in-flight completion during pump must still trigger next pump");
 }
 
 #[test]
