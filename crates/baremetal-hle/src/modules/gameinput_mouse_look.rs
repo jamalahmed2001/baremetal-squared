@@ -1,6 +1,6 @@
 //! Map relative window mouse input to the stand-in gamepad (#611).
 
-use super::{LEFT_SHOULDER, MOUSE_LEFT, MOUSE_RIGHT, PadState, RIGHT_SHOULDER};
+use super::{LEFT_SHOULDER, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT, PadState, RIGHT_SHOULDER, RIGHT_STICK};
 
 #[derive(Default)]
 pub(super) struct MouseLook {
@@ -30,7 +30,7 @@ impl MouseLook {
     }
 
     pub(super) fn press(&mut self, buttons: u32) {
-        self.pressed |= buttons & (MOUSE_LEFT | MOUSE_RIGHT);
+        self.pressed |= buttons & (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE);
     }
 
     pub(super) fn scroll(&mut self, dy: f64) {
@@ -43,6 +43,10 @@ impl MouseLook {
 
     /// Take one title sample. Keep a brief click even if it went up before the poll.
     pub(super) fn sample(&mut self, held: u32, sensitivity: f64) -> PadState {
+        self.sample_with(held, sensitivity, super::pc_keymap_on())
+    }
+
+    pub(super) fn sample_with(&mut self, held: u32, sensitivity: f64, pc_keymap: bool) -> PadState {
         let dx = std::mem::take(&mut self.dx);
         let dy = std::mem::take(&mut self.dy);
         let buttons = held | std::mem::take(&mut self.pressed);
@@ -50,10 +54,23 @@ impl MouseLook {
         let wheel = self.wheel & !self.last_wheel;
         self.wheel &= !wheel;
         self.last_wheel = wheel;
+        let (left_trigger, right_trigger, extra_buttons) = if pc_keymap {
+            (
+                f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
+                f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
+                if buttons & MOUSE_MIDDLE != 0 { RIGHT_STICK } else { 0 },
+            )
+        } else {
+            (
+                f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
+                f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
+                0,
+            )
+        };
         PadState {
-            buttons: wheel,
-            left_trigger: f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
-            right_trigger: f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
+            buttons: wheel | extra_buttons,
+            left_trigger,
+            right_trigger,
             right_x: (dx * sensitivity).clamp(-1.0, 1.0) as f32,
             right_y: (-dy * sensitivity).clamp(-1.0, 1.0) as f32,
             ..PadState::default()
@@ -108,5 +125,23 @@ mod tests {
         assert_eq!(mouse.sample(0, 0.025).buttons, LEFT_SHOULDER);
         mouse.scroll(-1.0);
         assert_eq!(mouse.sample(0, 0.025).buttons, RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn pc_keymap_maps_left_click_to_rt_right_click_to_lt_and_middle_to_r3() {
+        let mut mouse = MouseLook::new();
+        let pad_left = mouse.sample_with(MOUSE_LEFT, 0.025, true);
+        assert_eq!((pad_left.left_trigger, pad_left.right_trigger, pad_left.buttons), (0.0, 1.0, 0));
+
+        let pad_right = mouse.sample_with(MOUSE_RIGHT, 0.025, true);
+        assert_eq!((pad_right.left_trigger, pad_right.right_trigger, pad_right.buttons), (1.0, 0.0, 0));
+
+        mouse.press(MOUSE_MIDDLE);
+        let pad_mid = mouse.sample_with(0, 0.025, true);
+        assert_eq!(pad_mid.buttons, RIGHT_STICK);
+
+        // Classic layout remains unchanged (Left -> LT, Right -> RT, Middle -> 0).
+        let classic = mouse.sample_with(MOUSE_LEFT | MOUSE_MIDDLE, 0.025, false);
+        assert_eq!((classic.left_trigger, classic.right_trigger, classic.buttons), (1.0, 0.0, 0));
     }
 }

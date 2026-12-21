@@ -101,6 +101,57 @@ const FALLBACK_BUTTONS: [(u8, u32); 16] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// GTA-style PC keyboard layout (`BAREMETAL_KEYMAP=pc`):
+/// Move WASD, Look Mouse (IJKL backup), Shoot/Gas Left-Click (C backup),
+/// Aim/Brake Right-Click (Z backup), Sprint/Confirm Shift/Enter (A),
+/// Jump/Climb Space/X (X), Enter Vehicle F/Y (Y), Reload/Back R/Backspace (B),
+/// Weapon Wheel Tab (LB), Cover/Handbrake Q/E (RB), Stealth/Horn Ctrl (L3),
+/// Look Behind Middle-Click/H (R3), Pause Esc/P (Menu), Camera V (View), D-Pad Arrows.
+const PC_FALLBACK_BUTTONS: [(u8, u32); 22] = [
+    (0x1B, MENU),           // Esc
+    (b'P', MENU),           // P
+    (b'V', VIEW),           // V
+    (0xA0, A),              // Left Shift
+    (0xA1, A),              // Right Shift
+    (0x0D, A),              // Enter
+    (b'R', B),              // R
+    (0x08, B),              // Backspace
+    (0x20, X),              // Space
+    (b'X', X),              // X
+    (b'F', Y),              // F
+    (b'Y', Y),              // Y
+    (0x26, UP),             // arrows
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (0x09, LEFT_SHOULDER),  // Tab (LB)
+    (b'Q', RIGHT_SHOULDER), // Q (RB)
+    (b'E', RIGHT_SHOULDER), // E (RB)
+    (0xA2, LEFT_STICK),     // Left Ctrl (L3)
+    (0xA3, LEFT_STICK),     // Right Ctrl (L3)
+    (b'H', RIGHT_STICK),    // H (R3)
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keymap {
+    Classic,
+    Pc,
+}
+
+fn keymap_from_env(value: Option<&str>) -> Keymap {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("pc")) {
+        Keymap::Pc
+    } else {
+        Keymap::Classic
+    }
+}
+
+pub(super) fn pc_keymap_on() -> bool {
+    static MODE: std::sync::OnceLock<Keymap> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| keymap_from_env(std::env::var("BAREMETAL_KEYMAP").ok().as_deref()))
+        == Keymap::Pc
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -164,6 +215,10 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_with(keys, pc_keymap_on())
+}
+
+fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -171,8 +226,13 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let table: &[(u8, u32)] = if pc {
+        &PC_FALLBACK_BUTTONS
+    } else {
+        &FALLBACK_BUTTONS
+    };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: table
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
@@ -205,7 +265,7 @@ fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
     }
-    let extra = fallback(scripted);
+    let extra = fallback_with(scripted, false);
     if let Some(pad) = pads.iter_mut().flatten().next() {
         *pad = merge_pad(*pad, extra);
     }
@@ -2153,6 +2213,15 @@ mod tests {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         release_live_keys();
         release_live_pad();
+        let pad = fallback_with(&held(vec![0xA0, 0x20, b'F', b'R', 0x09, b'Q', 0xA2, 0x1B]), true);
+        assert_eq!(
+            pad.buttons,
+            A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU
+        );
+        assert_eq!(keymap_from_env(Some("pc")), Keymap::Pc);
+        assert_eq!(keymap_from_env(Some("PC")), Keymap::Pc);
+        assert_eq!(keymap_from_env(None), Keymap::Classic);
+        assert_eq!(keymap_from_env(Some("classic")), Keymap::Classic);
         let pad_of = |scripted: Vec<u8>| fallback(&held(scripted));
         set_live_key(b'W', true);
         set_live_key(0x20, true); // Space
