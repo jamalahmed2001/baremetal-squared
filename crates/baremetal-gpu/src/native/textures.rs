@@ -3523,12 +3523,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn copy_level(&mut self, key: usize, mip: usize) -> Option<usize> {
         self.realize(key);
+        self.copy_level_after_texture(key, mip).0
+    }
+
+    /// Like [`Self::copy_level`] when `key` was just resolved via [`Self::texture_of`], returning
+    /// `(host_level, remade)` so callers reuse the `Rc<B::Texture>` unless `full_levels` replaced
+    /// the host texture.
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_level_after_texture(&mut self, key: usize, mip: usize) -> (Option<usize>, bool) {
         let dropped = self.host.dropped_count(key);
         if let Some(level) = mip.checked_sub(dropped) {
-            return Some(level);
+            return (Some(level), false);
         }
         if self.full_levels(key) {
-            return Some(mip);
+            return (Some(mip), true);
         }
         let n = LEVEL_COPIES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 16 || n.is_power_of_two() {
@@ -3536,7 +3544,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let described = self.textures.get(&owner).map(|t| (t.info.format, t.info.width, t.info.height, t.info.layout.mips.len(), t.gpu_written));
             tracing::warn!(key = format!("{key:#x}"), mip, dropped, ?described, skipped = n + 1, "skipped a GPU copy into a missing mip level: the host texture could not be remade with every level");
         }
-        None
+        (None, false)
     }
 
     /// Placed copy `key` goes back to following title memory: the GPU wrote it through a
