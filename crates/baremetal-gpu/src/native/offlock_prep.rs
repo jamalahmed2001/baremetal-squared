@@ -152,6 +152,33 @@ pub(crate) fn select_changed(
     versions: &baremetal_core::fast_hash::HashMap<usize, u64>,
     epoch_drift_ok: bool,
 ) -> Vec<usize> {
+    select_changed_with_foreign(
+        indices,
+        records,
+        stamps,
+        pending,
+        memory,
+        epoch,
+        versions,
+        epoch_drift_ok,
+        |_, _| false,
+    )
+}
+
+/// [`select_changed`] with an optional caller-supplied predicate for skipping known-foreign or
+/// already-cleared un-stamped slots (`stamps[i].is_none()`) without taking `TITLE`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_changed_with_foreign(
+    indices: &[usize],
+    records: &[[u8; 12]],
+    stamps: &[Option<StampSnap>],
+    pending: &[(usize, [u8; 12], u64, u64)],
+    memory: u64,
+    epoch: u64,
+    versions: &baremetal_core::fast_hash::HashMap<usize, u64>,
+    epoch_drift_ok: bool,
+    skip_foreign: impl Fn(usize, &[u8; 12]) -> bool,
+) -> Vec<usize> {
     let mut out = Vec::new();
     let monotonic = indices.windows(2).all(|w| w[0] < w[1])
         && pending.windows(2).all(|w| w[0].0 < w[1].0);
@@ -172,7 +199,7 @@ pub(crate) fn select_changed(
                         epoch_drift_ok,
                     )
             }
-            None => same_record(record, &[0; 12]),
+            None => same_record(record, &[0; 12]) || skip_foreign(i, record),
         };
         let pending_hit = if monotonic {
             while p_cur < pending.len() && pending[p_cur].0 < index {
