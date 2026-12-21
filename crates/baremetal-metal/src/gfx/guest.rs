@@ -164,6 +164,18 @@ impl HeapState {
         self.has_active.get()
     }
 
+    #[inline]
+    pub(super) fn is_active_slot(&self, index: usize) -> bool {
+        if !self.has_active.get() {
+            return false;
+        }
+        let state = self.state.borrow();
+        state
+            .active
+            .get(index >> 6)
+            .is_some_and(|&word| (word & (1u64 << (index & 63))) != 0)
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(super) fn has_va_aliases(&self) -> bool {
