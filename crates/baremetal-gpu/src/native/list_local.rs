@@ -1829,10 +1829,10 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             }
         }
     }
-    t.finish_heap_draw_scan(scan);
-    if !skip_held {
-        keep_held_draw_sources(t);
+    if !skip_held && should_scan_held(t) {
+        t.scan_held(&mut scan);
     }
+    t.finish_heap_draw_scan(scan);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1846,9 +1846,11 @@ struct HeldSkipFinger {
 #[cfg(test)]
 pub(in crate::native) static KEEP_HELD_SCAN_RUNS: AtomicU64 = AtomicU64::new(0);
 
-/// Held-segment bake scan + finish (lists are handled separately by the caller).
-pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
-    use super::textures::bake::{FastMode, held_reval_once_a_frame, scan_fast_mode};
+fn should_scan_held(t: &MetalTitle) -> bool {
+    use super::textures::bake::held_reval_once_a_frame;
+    if t.held.is_empty() {
+        return false;
+    }
     if held_reval_once_a_frame() {
         static LAST: Mutex<HeldSkipFinger> = Mutex::new(HeldSkipFinger {
             frame: u64::MAX,
@@ -1864,12 +1866,21 @@ pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
         };
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if current.frame != 0 && *last == current {
-            return;
+            return false;
         }
         *last = current;
     }
     #[cfg(test)]
     KEEP_HELD_SCAN_RUNS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Held-segment bake scan + finish (used when lists were already handled off-lock by packet_prep).
+pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
+    use super::textures::bake::{FastMode, scan_fast_mode};
+    if !should_scan_held(t) {
+        return;
+    }
     let fast_mode = scan_fast_mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
     t.scan_held(&mut scan);
@@ -5296,6 +5307,144 @@ mod tests {
             );
 
             drop(views);
+        })
+        .expect("title");
+    }
+
+    /// Merging `lists` + `held` into a single `HeapDrawScan` take/finish produces bit-identical
+    /// ensured indices and `held_scanned` cache state vs scanning and finishing them separately.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn merged_single_scan_matches_separate_list_and_held_scans() {
+        use crate::hold::Item;
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+
+        glue::with_title(|t| {
+            let prev_held = std::mem::take(&mut t.held);
+            let prev_scanned = std::mem::take(&mut t.held_scanned);
+
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let bindless = Rc::new(ComputePso {
+                binding: Some(Binding {
+                    name: "merged_single_scan".into(),
+                    heap: true,
+                    ..Default::default()
+                }),
+                ..Rc::into_inner(
+                    t.host
+                        .compute_pipeline(&dxil, [64, 1, 1])
+                        .expect("compute pipeline"),
+                )
+                .expect("unique compute pso")
+            });
+
+            // Submitted list names slots 11 and 22.
+            let mut ml = MetalList::default();
+            ml.list.set_heaps(Some(&heap), None);
+            ml.list.set_compute_pipeline(&bindless);
+            ml.list.set_compute_root_constants(0, &[11, 22]);
+            ml.list.dispatch(1, 1, 1).expect("list dispatch");
+            let refs: [&MetalList; 1] = [&ml];
+            let lists = glue::Lists::Owned(&refs);
+
+            // Held segment names overlapping slot 22 and distinct slot 33.
+            let mut held_list = NativeList::default();
+            held_list.set_heaps(Some(&heap), None);
+            held_list.set_compute_pipeline(&bindless);
+            held_list.set_compute_root_constants(0, &[22, 33]);
+            held_list.dispatch(1, 1, 1).expect("held dispatch");
+            let held_rc = Rc::new(held_list);
+            let held_key = Rc::as_ptr(&held_rc) as usize;
+            t.held.push(0x5CA1, Item::Segment(Rc::clone(&held_rc), Vec::new()));
+
+            let held_cache_summary = |t: &MetalTitle| -> (Vec<usize>, u64) {
+                let e = t.held_scanned.get(&held_key).expect("held segment cached");
+                let mut ix: Vec<usize> = e
+                    .2
+                    .iter()
+                    .flat_map(|(_, indices, ..)| indices.iter().copied())
+                    .collect();
+                ix.sort_unstable();
+                ix.dedup();
+                (ix, e.3)
+            };
+
+            // 1) Reference: two separate scan take/finish passes (lists, then held).
+            let mut scan_lists = t.take_bake_scan_scratch(true);
+            scan_heap_draw_sources(t, &lists, &mut scan_lists, None);
+            let found_lists = scan_lists.found_sorted_by_work();
+            t.finish_heap_draw_scan(scan_lists);
+
+            let mut scan_held_only = t.take_bake_scan_scratch(true);
+            t.scan_held(&mut scan_held_only);
+            let found_held = scan_held_only.found_sorted_by_work();
+            t.finish_heap_draw_scan(scan_held_only);
+
+            let sep_held_state = held_cache_summary(t);
+            assert_eq!(sep_held_state.0, vec![22, 33]);
+            let mut expected_union: Vec<usize> = found_lists[1]
+                .iter()
+                .chain(found_held[1].iter())
+                .flat_map(|(_, ix)| ix.iter().copied())
+                .collect();
+            expected_union.sort_unstable();
+            expected_union.dedup();
+            assert_eq!(expected_union, vec![11, 22, 33]);
+
+            // 2) Merged single scan: one take -> lists -> held -> one finish.
+            t.held_scanned.clear();
+            let mut merged = t.take_bake_scan_scratch(true);
+            scan_heap_draw_sources(t, &lists, &mut merged, None);
+            t.scan_held(&mut merged);
+            let found_merged = merged.found_sorted_by_work();
+            t.finish_heap_draw_scan(merged);
+
+            let mut merged_union: Vec<usize> = found_merged[1]
+                .iter()
+                .flat_map(|(_, ix)| ix.iter().copied())
+                .collect();
+            merged_union.sort_unstable();
+            merged_union.dedup();
+            assert_eq!(
+                merged_union, expected_union,
+                "merged single scan must find the exact deduplicated union of list and held slots"
+            );
+            assert_eq!(
+                held_cache_summary(t),
+                sep_held_state,
+                "merged single scan must leave identical held_scanned cache state"
+            );
+
+            // 3) End-to-end `keep_heap_draw_sources_for_lists` uses the merged path and caches held.
+            t.held_scanned.clear();
+            // Advance `resources_epoch` with zero leftover state so `HeldSkipFinger` is strictly fresh.
+            t.host.register_buffer(0xDEAD_5CA1, 0x1000, 64);
+            t.host.release_resource(0xDEAD_5CA1);
+            let runs_before = KEEP_HELD_SCAN_RUNS.load(Ordering::Relaxed);
+            keep_heap_draw_sources_for_lists(t, &lists);
+            assert_eq!(
+                KEEP_HELD_SCAN_RUNS.load(Ordering::Relaxed).saturating_sub(runs_before),
+                1,
+                "keep_heap_draw_sources_for_lists must run held scan inside the merged pass"
+            );
+            assert_eq!(held_cache_summary(t), sep_held_state);
+            assert!(
+                t.bake_scan_scratch.is_some(),
+                "merged pass must restore bake_scan_scratch once cleanly"
+            );
+
+            t.held = prev_held;
+            t.held_scanned = prev_scanned;
+            drop((held_rc, views));
         })
         .expect("title");
     }
