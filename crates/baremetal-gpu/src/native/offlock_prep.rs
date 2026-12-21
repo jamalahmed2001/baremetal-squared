@@ -153,6 +153,9 @@ pub(crate) fn select_changed(
     epoch_drift_ok: bool,
 ) -> Vec<usize> {
     let mut out = Vec::new();
+    let monotonic = indices.windows(2).all(|w| w[0] < w[1])
+        && pending.windows(2).all(|w| w[0].0 < w[1].0);
+    let mut p_cur = 0usize;
     for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
         let current = match &stamps[i] {
             Some(snap) => {
@@ -171,9 +174,20 @@ pub(crate) fn select_changed(
             }
             None => same_record(record, &[0; 12]),
         };
-        let pending_hit = pending.iter().any(|(idx, rec, mem, res)| {
-            *idx == index && rec == record && *mem == memory && *res == epoch
-        });
+        let pending_hit = if monotonic {
+            while p_cur < pending.len() && pending[p_cur].0 < index {
+                p_cur += 1;
+            }
+            pending
+                .get(p_cur)
+                .is_some_and(|(idx, rec, mem, res)| {
+                    *idx == index && rec == record && *mem == memory && *res == epoch
+                })
+        } else {
+            pending.iter().any(|(idx, rec, mem, res)| {
+                *idx == index && rec == record && *mem == memory && *res == epoch
+            })
+        };
         if !current && !pending_hit {
             out.push(i);
         }
