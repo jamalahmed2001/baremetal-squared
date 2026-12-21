@@ -28,31 +28,56 @@ pub(crate) fn frame_epoch() -> u64 {
     FRAME_EPOCH.load(Ordering::Relaxed)
 }
 
+struct AliveState {
+    alive: std::cell::Cell<bool>,
+    /// Monotonic flag: set `true` once any child `MTLTexture` view (`parentTexture().is_some()`)
+    /// is created on this root texture. Lets `resolve_tex_resource_barrier` prove a root texture
+    /// has no bindless child SRV views whose AGX view-cache would miss a root resource barrier.
+    has_child_views: AtomicBool,
+}
+
 /// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
 /// Dropping the owning resource marks it dead and bumps `EVICTED_GEN` so heaps reclaim it.
 #[derive(Clone)]
-pub(crate) struct Alive(std::rc::Rc<std::cell::Cell<bool>>);
+pub(crate) struct Alive(std::rc::Rc<AliveState>);
 
 impl Alive {
     pub(crate) fn new() -> Self {
-        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+        Self(std::rc::Rc::new(AliveState {
+            alive: std::cell::Cell::new(true),
+            has_child_views: AtomicBool::new(false),
+        }))
     }
 
     /// Inert token for transient snapshots/scratch objects never tracked in a descriptor heap:
-    /// `mark_dead()` sees `false` and never increments `EVICTED_GEN`.
+    /// `mark_dead()` sees `false` and never increments `EVICTED_GEN`. Fails closed on
+    /// `has_child_views` so untracked objects never claim to be childless.
     pub(crate) fn inert() -> Self {
-        Self(std::rc::Rc::new(std::cell::Cell::new(false)))
+        Self(std::rc::Rc::new(AliveState {
+            alive: std::cell::Cell::new(false),
+            has_child_views: AtomicBool::new(true),
+        }))
     }
 
     #[inline]
     pub(crate) fn is_alive(&self) -> bool {
-        self.0.get()
+        self.0.alive.get()
     }
 
     pub(crate) fn mark_dead(&self) {
-        if self.0.replace(false) {
+        if self.0.alive.replace(false) {
             EVICTED_GEN.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[inline]
+    pub(crate) fn mark_has_child_views(&self) {
+        self.0.has_child_views.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn has_child_views(&self) -> bool {
+        self.0.has_child_views.load(Ordering::Acquire)
     }
 }
 

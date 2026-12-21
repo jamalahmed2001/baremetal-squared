@@ -796,6 +796,7 @@ pub(crate) fn run_parallel_render_slices(
     default_depth: &ProtocolObject<dyn MTLDepthStencilState>,
     rt_size: (usize, usize),
     targetless: bool,
+    targetless_1x: bool,
     set_on_queue: bool,
     dedup: bool,
 ) -> (u64, Option<String>) {
@@ -834,6 +835,7 @@ pub(crate) fn run_parallel_render_slices(
                     default_depth.get(),
                     rt_size,
                     targetless,
+                    targetless_1x,
                     set_on_queue,
                     dedup,
                     None,
@@ -862,6 +864,7 @@ pub(crate) fn run_parallel_render_slices(
             default_depth.get(),
             rt_size,
             targetless,
+            targetless_1x,
             set_on_queue,
             dedup,
             None,

@@ -314,6 +314,7 @@ impl Metal {
         }
         let workers = crate::encode_parallel::worker_count(rp.draws.len());
         let slices = crate::encode_parallel::plan_draw_slices(rp.draws.len(), workers);
+        let targetless_1x = targetless && desc.defaultRasterSampleCount() == 1;
         if slices.len() < 2 {
             let e = Encoding(
                 cb.renderCommandEncoderWithDescriptor(desc)
@@ -336,6 +337,7 @@ impl Metal {
                 &self.default_depth,
                 rt_size,
                 targetless,
+                targetless_1x,
                 set_on_queue,
                 encode_dedup(),
                 Some(self),
@@ -395,6 +397,7 @@ impl Metal {
                 &self.default_depth,
                 rt_size,
                 targetless,
+                targetless_1x,
                 set_on_queue,
                 encode_dedup(),
             )
@@ -2364,6 +2367,16 @@ pub(super) fn prepare_render_pass_desc(
     rp: &RenderPass<'_, Metal>,
     log_targetless: bool,
 ) -> Result<Option<(Retained<MTLRenderPassDescriptor>, (usize, usize), bool)>, String> {
+    prepare_render_pass_desc_with_tail(dev, rp, &[], log_targetless)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn prepare_render_pass_desc_with_tail(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    rp: &RenderPass<'_, Metal>,
+    merged_tail: &[&RenderPass<'_, Metal>],
+    log_targetless: bool,
+) -> Result<Option<(Retained<MTLRenderPassDescriptor>, (usize, usize), bool)>, String> {
     let mut samples = None;
     let mut rt_size = (usize::MAX, usize::MAX);
     for t in rp
@@ -2384,6 +2397,7 @@ pub(super) fn prepare_render_pass_desc(
         rt_size = (rt_size.0.min(t.width()), rt_size.1.min(t.height()));
     }
     let targetless = rp.color.is_empty() && rp.depth.is_none();
+    let mut targetless_sample_count = 1usize;
     if targetless {
         const LARGEST: f32 = 16384.0;
         let extent = rp
@@ -2412,6 +2426,7 @@ pub(super) fn prepare_render_pass_desc(
             return Ok(None);
         };
         rt_size = extent;
+        targetless_sample_count = targetless_pass_sample_count(dev, rp, merged_tail, rt_size);
         if log_targetless {
             static RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2420,7 +2435,7 @@ pub(super) fn prepare_render_pass_desc(
                     "metal: passes without render targets so far: {n} (this one {}x{}, {} samples, {} draws)",
                     extent.0,
                     extent.1,
-                    targetless_samples(dev),
+                    targetless_sample_count,
                     rp.draws.len()
                 );
             }
@@ -2443,7 +2458,7 @@ pub(super) fn prepare_render_pass_desc(
     desc.setRenderTargetWidth(rt_size.0);
     desc.setRenderTargetHeight(rt_size.1);
     if targetless {
-        desc.setDefaultRasterSampleCount(targetless_samples(dev));
+        desc.setDefaultRasterSampleCount(targetless_sample_count);
     }
     static DISCARD_DONTCARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let discard_on = *DISCARD_DONTCARE
@@ -4529,9 +4544,12 @@ fn encode_render_worker(
     {
         return Ok(());
     }
-    let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
+    let Some((desc, rt_size, targetless)) =
+        prepare_render_pass_desc_with_tail(shared.dev, rp, merged_tail, false)?
+    else {
         return Ok(());
     };
+    let targetless_1x = targetless && desc.defaultRasterSampleCount() == 1;
     for clear in folded_clears {
         apply_folded_clear(&desc, clear, rp);
     }
@@ -4642,6 +4660,7 @@ fn encode_render_worker(
         shared.default_depth,
         rt_size,
         targetless,
+        targetless_1x,
         shared.set_on_queue,
         shared.dedup,
         None,
@@ -4660,6 +4679,7 @@ fn encode_render_worker(
             shared.default_depth,
             rt_size,
             targetless,
+            targetless_1x,
             shared.set_on_queue,
             shared.dedup,
             None,
