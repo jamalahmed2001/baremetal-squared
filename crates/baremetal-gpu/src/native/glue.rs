@@ -266,6 +266,7 @@ impl Drop for TitleGuard {
             if let Some(t) = guard.as_ref() {
                 t.0.publish_fence_access();
             }
+            super::fence_access::publish_timer_pump_heads(guard.as_ref().map(|t| &t.0));
             let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
             TIMER_PENDING.store(pending, Ordering::Release);
             if let Some(t) = guard.as_ref() {
@@ -1263,6 +1264,7 @@ fn with_title_untraced<R>(
                 title.set_texture_budget(budget);
                 title.handles.hw_rt_drain = super::hw_rt_feed::drain_batches_on_host;
                 fence_access::install(&mut title);
+                fence_access::install_timer_pump_probe(&title);
                 super::list_local::reset_all();
                 *guard = Some(Shared(title, TitleDeferScratch::default()));
                 TITLE_READY.store(true, Ordering::Release);
@@ -1327,6 +1329,7 @@ fn start_timer() {
                     && !TIMER_FENCE_WAIT.load(Ordering::Acquire)
                     && !timer_fence_sync_due()
                     && (!TIMER_PUMP_NEEDED.load(Ordering::Acquire)
+                        || super::fence_access::timer_pump_all_fences_pending()
                         || (super::timer_wake::coalesce_pump()
                             && super::timer_wake::SubmitHandoff::imminent()))
                 {

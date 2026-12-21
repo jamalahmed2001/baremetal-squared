@@ -466,6 +466,27 @@ impl<S> Held<S> {
         })
     }
 
+    /// Returns every non-empty queue head's `(token, target)` ONLY when every non-empty queue
+    /// head is a pure [`Item::FenceWait`]. Returns `None` when empty or when any queue head is a
+    /// `Segment` (`ValueWait`), `Signal`, or `Present` (fail-closed: caller must take `TITLE`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pure_fence_wait_heads(&self) -> Option<Vec<(usize, u64)>> {
+        if self.queues.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.queues.len());
+        for (_, items) in &self.queues {
+            let Some((item, _, _)) = items.front() else {
+                continue;
+            };
+            match *item {
+                Item::FenceWait(token, value) => out.push((token, value)),
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Whether no queue holds anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.queues.is_empty()

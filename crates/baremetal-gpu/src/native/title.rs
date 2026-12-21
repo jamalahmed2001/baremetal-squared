@@ -1430,6 +1430,38 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.held.has_polling_head() || !self.unmade.waits.is_empty() || self.host.holds_fills()
     }
 
+    /// Snapshot of held queue-head `(fence, target)` pairs ONLY when every non-empty held queue
+    /// head is a pure `FenceWait` backed by a live backend fence, with no `holds_fills`, no
+    /// `unmade` signals/waits, no `ghosts`, no `hold_limit`, and no already-committed producer
+    /// signal eligible for GPU wait lowering. Returns `None` otherwise (fail-closed).
+    #[cfg(target_os = "macos")]
+    pub(super) fn held_fence_wait_heads(&self) -> Option<Vec<(Rc<B::Fence>, u64)>> {
+        if self.host.holds_fills()
+            || self.hold_limit.is_some()
+            || !self.unmade.signals.is_empty()
+            || !self.unmade.waits.is_empty()
+            || !self.ghosts.is_empty()
+            || self.unmade.has_ghost_value()
+        {
+            return None;
+        }
+        let heads = self.held.pure_fence_wait_heads()?;
+        let lower = self.lower.borrow();
+        let mut out = Vec::with_capacity(heads.len());
+        for (token, target) in heads {
+            let (_, fence) = self.waiting.get(&token)?;
+            if lower
+                .committed_signals
+                .get(&(Rc::as_ptr(fence) as usize))
+                .is_some_and(|sig| sig.value >= target)
+            {
+                return None;
+            }
+            out.push((Rc::clone(fence), target));
+        }
+        Some(out)
+    }
+
     /// A timer pass may publish fences without running a queue pump. Failed
     /// submissions' held fills and explicit wait timeouts keep their cadence.
     #[cfg(target_os = "macos")]
@@ -2795,6 +2827,82 @@ mod timer_cpu_tests {
         assert!(t.timer_should_pump(false), "no reason to defer after the submit");
         t.hold_limit = Some(std::time::Duration::ZERO);
         assert!(t.timer_should_pump(true), "keep the explicit hold timeout");
+    }
+
+    #[test]
+    fn timer_pump_prelock_fence_readiness_skips_only_when_all_heads_pending_and_never_starves() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        let can_skip = |t: &Title<Recording>| {
+            let heads = t.held_fence_wait_heads();
+            super::super::fence_access::can_skip_timer_pump_with(heads.as_deref(), |f| {
+                t.host.backend.completed(f)
+            })
+        };
+
+        // Empty held queues -> fail-closed (`None`, `can_skip == false`).
+        assert!(t.held_fence_wait_heads().is_none());
+        assert!(!can_skip(&t));
+
+        // Two queues blocked on pending FenceWaits -> safe to skip TITLE (`can_skip == true`).
+        let f1 = t.fence(10, 0).unwrap();
+        let f2 = t.fence(11, 0).unwrap();
+        t.wait_queue(1, 10, 0, 5);
+        t.wait_queue(2, 11, 0, 3);
+        assert_eq!(t.held_fence_wait_heads().as_ref().map(Vec::len), Some(2));
+        assert!(can_skip(&t), "all-pending FenceWait heads may skip TITLE pre-lock");
+
+        // The instant ONE fence reaches its target, `can_skip` flips to false immediately.
+        t.host.backend.signal(&f1, 5);
+        assert!(
+            !can_skip(&t),
+            "ready FenceWait head must never skip TITLE (prevents 976bef946 starvation)"
+        );
+        t.pump();
+        // Queue 1 drained; queue 2 still waits on f2 (0 < 3) -> safe to skip again.
+        assert_eq!(t.held_fence_wait_heads().as_ref().map(Vec::len), Some(1));
+        assert!(can_skip(&t));
+
+        // Any ValueWait (`Item::Segment` head) forces fail-closed (`None`, `can_skip == false`).
+        t.held.push(
+            3,
+            Item::Segment(
+                Rc::new(NativeList::default()),
+                vec![ValueWait {
+                    address: 0x1000,
+                    bytes: 4,
+                    comparison: 3,
+                    reference: 1,
+                    mask: u64::MAX,
+                }],
+            ),
+        );
+        assert!(t.held_fence_wait_heads().is_none());
+        assert!(!can_skip(&t), "ValueWait head must never skip TITLE");
+
+        // Restore pure FenceWait state on queue 2 by clearing queue 3 via fresh Title.
+        let mut t2 = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t2.hold_limit = None;
+        let f3 = t2.fence(20, 0).unwrap();
+        t2.wait_queue(1, 20, 0, 4);
+        assert!(can_skip(&t2));
+
+        // `holds_fills == true` forces fail-closed (`can_skip == false`).
+        t2.host.push_test_held_fill(Rc::clone(&f3), 4);
+        assert!(t2.host.holds_fills());
+        assert!(t2.held_fence_wait_heads().is_none());
+        assert!(!can_skip(&t2), "holds_fills must never skip TITLE");
+
+        // Any `Unmade` wait/signal forces fail-closed (`can_skip == false`).
+        let mut t3 = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t3.hold_limit = None;
+        t3.wait_queue(1, 30, 0, 4);
+        assert!(can_skip(&t3));
+        t3.host.backend.refuse_fences.set(true);
+        t3.wait_queue(2, 31, 0, 2);
+        assert!(t3.held_fence_wait_heads().is_none());
+        assert!(!can_skip(&t3), "Unmade wait must never skip TITLE");
+        let _ = f2;
     }
 
     /// A queue wait for a fence nothing signals holds its queue until `hold_limit`, then goes
