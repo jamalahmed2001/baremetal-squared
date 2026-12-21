@@ -3771,6 +3771,9 @@ impl ResourceBackend for Metal {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let words = [0, t.gpu_id, min_lod.to_bits() as u64];
         let has_view = t.meta.is_buffer || t.meta.has_parent;
+        if t.meta.has_parent && !t.alive.has_child_views() {
+            t.alive.mark_has_child_views();
+        }
         if let Some(dense_cell) = &heap.dense {
             assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
             if heap.guest.has_active() {
@@ -4214,6 +4217,10 @@ impl ResourceBackend for Metal {
         frame_time::count(Metric::ViewMade, 1);
         let gpu_id = resource_id(tex.gpuResourceID());
         let can_write = tex.usage().contains(MTLTextureUsage::ShaderWrite);
+        let has_parent = !t.meta.is_buffer && tex.parentTexture().is_some();
+        if has_parent {
+            t.alive.mark_has_child_views();
+        }
         let meta = TextureMeta {
             ty,
             mtl_format: format,
@@ -4223,7 +4230,7 @@ impl ResourceBackend for Metal {
             mip_levels: levels.length,
             sample_count: t.meta.sample_count,
             is_buffer: t.meta.is_buffer,
-            has_parent: !t.meta.is_buffer && tex.parentTexture().is_some(),
+            has_parent,
         };
         if views.0.len() >= TEXTURE_VIEWS {
             let (ref mut hot, ref mut cold) = *views;
@@ -8842,6 +8849,7 @@ impl Metal {
                 },
             );
         }
+        let targetless_1x = targetless && desc.defaultRasterSampleCount() == 1;
         encode_render_draws_slice(
             &e,
             &rp.draws,
@@ -8850,6 +8858,7 @@ impl Metal {
             &self.default_depth,
             rt_size,
             targetless,
+            targetless_1x,
             set_on_queue,
             encode_dedup(),
             Some(self),
@@ -9493,6 +9502,145 @@ fn conservative_repeat(
     sent.viewport = Some(base);
 }
 
+type PlannedDilate<'a> = (
+    &'a crate::conservative_dilate::ConservativeDilate,
+    crate::conservative_dilate::DilateDispatch,
+    Option<&'a Buffer>,
+);
+
+fn plan_draw_dilate<'a>(
+    d: &'a Draw<'_, Metal>,
+    vp_w: f64,
+    vp_h: f64,
+) -> Result<PlannedDilate<'a>, crate::conservative_dilate::DilateFallbackReason> {
+    use crate::conservative_dilate::DilateFallbackReason;
+    let Some(dilate) = d.pipeline.conservative_dilate.as_ref() else {
+        return Err(DilateFallbackReason::NoPipeline);
+    };
+    if !conservative_dilate_enabled() {
+        return Err(DilateFallbackReason::NoPipeline);
+    }
+    if d.indirect.is_some() {
+        return Err(DilateFallbackReason::Indirect);
+    }
+    if !conservative_viewport_ok(vp_w, vp_h, conservative_max_dim()) {
+        return Err(DilateFallbackReason::ViewportDim);
+    }
+    let planned = match d.call {
+        DrawCall::Arrays {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        } => crate::conservative_dilate::plan_dispatch(
+            dilate.vertex_output_size,
+            dilate.max_prims_per_mesh_tg,
+            d.topology,
+            false,
+            false,
+            0,
+            vertex_count,
+            instance_count,
+            first_vertex,
+            0,
+            first_instance,
+        )
+        .map(|plan| (dilate, plan, None)),
+        DrawCall::Indexed {
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            first_instance,
+            wide,
+        } => d.index_buffer.and_then(|(b, title)| {
+            let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
+            crate::conservative_dilate::plan_dispatch(
+                dilate.vertex_output_size,
+                dilate.max_prims_per_mesh_tg,
+                d.topology,
+                true,
+                wide,
+                ib_addr,
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+            )
+            .map(|plan| (dilate, plan, Some(b)))
+        }),
+        _ => None,
+    };
+    planned.ok_or(DilateFallbackReason::IndexedStripOrUnsupported)
+}
+
+/// Computes `defaultRasterSampleCount` for a targetless render pass (+ any merged tail passes).
+/// Uses the exact same active-draw and `plan_draw_dilate` predicate as `encode_render_draws_slice`
+/// so `1` is returned iff every active draw binds a 1×-compiled `dilate.pso_1x`.
+fn targetless_pass_sample_count(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    rp: &RenderPass<'_, Metal>,
+    merged_tail: &[&RenderPass<'_, Metal>],
+    rt_size: (usize, usize),
+) -> usize {
+    let base = targetless_samples(dev);
+    let dilate_on = conservative_dilate_enabled();
+    let dilate_1x_on = crate::conservative_dilate::conservative_dilate_1x_enabled();
+    if base <= 1 || !dilate_on || !dilate_1x_on {
+        return base;
+    }
+    let mut checks = Vec::new();
+    for pass in std::iter::once(rp).chain(merged_tail.iter().copied()) {
+        for d in &pass.draws {
+            let stage_ok = matches!(
+                (d.pipeline.mesh.is_some(), d.call),
+                (true, DrawCall::Mesh { .. })
+                    | (
+                        false,
+                        DrawCall::Arrays { .. }
+                            | DrawCall::Indexed { .. }
+                            | DrawCall::Rects
+                            | DrawCall::InstancedRect,
+                    )
+            );
+            if !stage_ok
+                || (d.indirect.is_none() && empty_draw(&d.call))
+                || !d.pipeline.targetless
+                || d.pipeline.cull.is_none()
+            {
+                continue;
+            }
+            let (vp_w, vp_h) = match d.state.viewport {
+                Some(v) if v.width <= 0.0 || v.height <= 0.0 => continue,
+                Some(v) => (v.width as f64, v.height as f64),
+                None => (rt_size.0 as f64, rt_size.1 as f64),
+            };
+            if let Some([l, t, r, b]) = d.state.scissor {
+                let [l, t, r, b] = clamped_scissor([l, t, r, b], rt_size);
+                if r <= l || b <= t {
+                    continue;
+                }
+            } else if rt_size.0 == 0 || rt_size.1 == 0 {
+                continue;
+            }
+            let (has_dilate_pso_1x, reads_coverage) = d
+                .pipeline
+                .conservative_dilate
+                .as_ref()
+                .map_or((false, true), |dil| (dil.pso_1x.is_some(), dil.reads_coverage));
+            let dilate_plan_ok = d.pipeline.mesh.is_none() && plan_draw_dilate(d, vp_w, vp_h).is_ok();
+            checks.push(crate::conservative_dilate::TargetlessDrawDilateCheck {
+                has_dilate_pso_1x,
+                reads_coverage,
+                indirect: d.indirect.is_some(),
+                dilate_plan_ok,
+            });
+        }
+    }
+    crate::conservative_dilate::dilate_1x_sample_count(base, dilate_on, dilate_1x_on, &checks)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_render_draws_slice(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -9502,6 +9650,7 @@ pub(crate) fn encode_render_draws_slice(
     default_depth: &ProtocolObject<dyn MTLDepthStencilState>,
     rt_size: (usize, usize),
     targetless: bool,
+    targetless_1x: bool,
     set_on_queue: bool,
     dedup: bool,
     metal: Option<&Metal>,
@@ -9600,63 +9749,32 @@ pub(crate) fn encode_render_draws_slice(
         if scissor.width == 0 || scissor.height == 0 {
             continue;
         }
-        let dilate_plan = if let Some(dilate) = d.pipeline.conservative_dilate.as_ref()
-            && conservative_dilate_enabled()
-            && d.indirect.is_none()
-            && conservative_viewport_ok(viewport.width, viewport.height, conservative_max_dim())
-        {
-            match d.call {
-                DrawCall::Arrays {
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    first_instance,
-                } => crate::conservative_dilate::plan_dispatch(
-                    dilate.vertex_output_size,
-                    dilate.max_prims_per_mesh_tg,
-                    d.topology,
-                    false,
-                    false,
-                    0,
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    0,
-                    first_instance,
-                )
-                .map(|plan| (dilate, plan, None)),
-                DrawCall::Indexed {
-                    index_count,
-                    instance_count,
-                    first_index,
-                    base_vertex,
-                    first_instance,
-                    wide,
-                } => d.index_buffer.and_then(|(b, title)| {
-                    let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
-                    crate::conservative_dilate::plan_dispatch(
-                        dilate.vertex_output_size,
-                        dilate.max_prims_per_mesh_tg,
-                        d.topology,
-                        true,
-                        wide,
-                        ib_addr,
-                        index_count,
-                        instance_count,
-                        first_index,
-                        base_vertex,
-                        first_instance,
-                    )
-                    .map(|plan| (dilate, plan, Some(b)))
-                }),
-                _ => None,
+        let dilate_res = plan_draw_dilate(d, viewport.width, viewport.height);
+        if targetless && conservative_dilate_enabled() && uses_conservative_emulation(d.pipeline) {
+            match &dilate_res {
+                Ok(_) => crate::conservative_dilate::record_targetless_dilate_hit(
+                    viewport.width,
+                    viewport.height,
+                    if targetless_1x { 1 } else { 4 },
+                ),
+                Err(reason) => crate::conservative_dilate::record_targetless_dilate_fallback(
+                    *reason,
+                    viewport.width,
+                    viewport.height,
+                ),
             }
-        } else {
-            None
+        }
+        let dilate_plan = dilate_res.ok();
+        let active_pso = match dilate_plan.as_ref() {
+            Some((dilate, _, _)) => {
+                if targetless_1x {
+                    dilate.pso_1x.as_ref().unwrap_or(&dilate.pso)
+                } else {
+                    &dilate.pso
+                }
+            }
+            None => &d.pipeline.pso,
         };
-        let active_pso = dilate_plan
-            .as_ref()
-            .map_or(&d.pipeline.pso, |(dilate, _, _)| &dilate.pso);
         if set_if_changed(&mut sent.pso, Retained::as_ptr(active_pso) as *const u8 as usize) {
             e.setRenderPipelineState(active_pso);
         }

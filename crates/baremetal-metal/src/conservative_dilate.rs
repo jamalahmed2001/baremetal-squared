@@ -30,7 +30,145 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
+
+#[cfg(test)]
+std::thread_local! {
+    static DILATE_1X_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_conservative_dilate_1x_for_test(on: Option<bool>) {
+    DILATE_1X_OVERRIDE.with(|c| c.set(on));
+}
+
+/// Opt-in `BAREMETAL_CONSERVATIVE_DILATE_1X=1` (default OFF): drop targetless render pass
+/// `defaultRasterSampleCount` from `4` to `1` when every active draw in the pass hits 1× `dilate`
+/// without `SV_Coverage` / `SV_SampleIndex` / fallback.
+pub(crate) fn conservative_dilate_1x_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DILATE_1X_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CONSERVATIVE_DILATE_1X").as_deref() == Ok("1"))
+}
+
+/// Why a conservative targetless draw fell back from 1× `dilate` to multi-draw `conservative_repeat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DilateFallbackReason {
+    NoPipeline,
+    Indirect,
+    ViewportDim,
+    IndexedStripOrUnsupported,
+}
+
+/// One-shot diagnostic on the first targetless conservative draw that hits 1× `dilate`.
+pub(crate) fn record_targetless_dilate_hit(width: f64, height: f64, sample_count: usize) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            "conservative dilate: first targetless draw hit 1x dilate ({width:.0}x{height:.0}, sample_count={sample_count})"
+        );
+    });
+}
+
+/// One-shot diagnostic on the first targetless conservative draw that falls back to `conservative_repeat`.
+pub(crate) fn record_targetless_dilate_fallback(
+    reason: DilateFallbackReason,
+    width: f64,
+    height: f64,
+) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            "conservative dilate: first targetless draw fell back to conservative_repeat (reason={reason:?}, {width:.0}x{height:.0})"
+        );
+    });
+}
+
+/// Checks whether a DXBC `ISG1`/`OSG1` signature part contains any of `forbidden_sv` `D3D_NAME`
+/// system values. Returns `true` (fail closed) on malformed/truncated signature data.
+fn sig_part_has_system_value(part: &[u8], forbidden_sv: &[u32]) -> bool {
+    let Some(count_bytes) = part.get(..4) else {
+        return true;
+    };
+    let Some(off_bytes) = part.get(4..8) else {
+        return true;
+    };
+    let count = u32::from_le_bytes(count_bytes.try_into().unwrap()) as usize;
+    let off = u32::from_le_bytes(off_bytes.try_into().unwrap()) as usize;
+    let Some(rows_end) = count.checked_mul(32).and_then(|n| off.checked_add(n)) else {
+        return true;
+    };
+    if count > 256 || rows_end > part.len() {
+        return true;
+    }
+    for i in 0..count {
+        let row = &part[off + i * 32..off + (i + 1) * 32];
+        let sv = u32::from_le_bytes(row[12..16].try_into().unwrap());
+        if forbidden_sv.contains(&sv) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a pixel shader may depend on MSAA sample coverage (`SV_Coverage` = 66,
+/// `SV_InnerCoverage` = 70, `SV_SampleIndex` = 10, `alpha_to_coverage`, or unreadable DXBC `ISG1`/`OSG1`).
+/// Fails closed (`true`) whenever DXIL cannot be parsed cleanly.
+pub(crate) fn ps_reads_coverage_or_sample(ps_dxil: Option<&[u8]>, alpha_to_coverage: bool) -> bool {
+    if alpha_to_coverage {
+        return true;
+    }
+    let Some(dxil) = ps_dxil else {
+        return false;
+    };
+    let Some(isg1) = crate::msc::dxbc_part(dxil, b"ISG1") else {
+        return true;
+    };
+    if sig_part_has_system_value(isg1, &[10, 66, 70]) {
+        return true;
+    }
+    if let Some(osg1) = crate::msc::dxbc_part(dxil, b"OSG1")
+        && sig_part_has_system_value(osg1, &[66])
+    {
+        return true;
+    }
+    false
+}
+
+/// Per-draw eligibility summary for [`dilate_1x_sample_count`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetlessDrawDilateCheck {
+    pub has_dilate_pso_1x: bool,
+    pub reads_coverage: bool,
+    pub indirect: bool,
+    pub dilate_plan_ok: bool,
+}
+
+/// Chooses the `defaultRasterSampleCount` for a targetless render pass.
+/// Returns `1` iff `BAREMETAL_CONSERVATIVE_RASTER=dilate` and `BAREMETAL_CONSERVATIVE_DILATE_1X=1`
+/// are both active, there is at least one active draw, and every active draw hits 1× `dilate` with
+/// a compiled `pso_1x` and no `SV_Coverage` / indirect / fallback. Fails closed to `base_samples`.
+pub(crate) fn dilate_1x_sample_count(
+    base_samples: usize,
+    dilate_enabled: bool,
+    dilate_1x_enabled: bool,
+    active_draws: &[TargetlessDrawDilateCheck],
+) -> usize {
+    if base_samples <= 1 || !dilate_enabled || !dilate_1x_enabled || active_draws.is_empty() {
+        return base_samples;
+    }
+    if active_draws
+        .iter()
+        .all(|d| d.has_dilate_pso_1x && !d.reads_coverage && !d.indirect && d.dilate_plan_ok)
+    {
+        1
+    } else {
+        base_samples
+    }
+}
 
 /// Byte layout of MSC's `%payload_struct_t = { i32, i32, i32, i32, i32, [16236 x i8] }`.
 pub(crate) const PAYLOAD_HEADER_BYTES: usize = 20;
@@ -112,6 +250,10 @@ impl DilateUniforms {
 #[derive(Clone)]
 pub(crate) struct ConservativeDilate {
     pub(crate) pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Optional 1×-sample companion PSO for targetless passes when `BAREMETAL_CONSERVATIVE_DILATE_1X=1`
+    /// and every active draw in the pass hits 1× `dilate` without `SV_Coverage`/fallback.
+    pub(crate) pso_1x: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pub(crate) reads_coverage: bool,
     pub(crate) vertex_output_size: u32,
     pub(crate) max_prims_per_mesh_tg: u32,
 }
@@ -966,7 +1108,9 @@ pub(crate) fn try_compile_conservative_dilate(
     pd.setMaxTotalThreadsPerObjectThreadgroup(MAX_OBJECT_THREADS_PER_TG as usize);
     pd.setMaxTotalThreadsPerMeshThreadgroup(MAX_PRIMS_PER_MESH_TG as usize);
     configure_attachments(&pd);
-    if d.color.is_empty() && d.depth.is_none() {
+    let targetless = d.color.is_empty() && d.depth.is_none();
+    let reads_coverage = ps_reads_coverage_or_sample(d.ps, d.raster.alpha_to_coverage);
+    if targetless {
         // SAFETY: `targetless_sample_count` is a device-supported sample count (1 or 4).
         unsafe { pd.setRasterSampleCount(targetless_sample_count) };
     }
@@ -989,8 +1133,36 @@ pub(crate) fn try_compile_conservative_dilate(
         }
     };
 
+    let pso_1x = if targetless
+        && targetless_sample_count > 1
+        && conservative_dilate_1x_enabled()
+        && !reads_coverage
+    {
+        // SAFETY: sample count 1 is always device-supported.
+        unsafe { pd.setRasterSampleCount(1) };
+        match dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+            &pd,
+            MTLPipelineOption::None,
+            None,
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(
+                    "conservative dilate: 1x companion mesh PSO build failed (failing closed to {}x): {}",
+                    targetless_sample_count,
+                    e.localizedDescription()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     Some(ConservativeDilate {
         pso,
+        pso_1x,
+        reads_coverage,
         vertex_output_size: layout.stride,
         max_prims_per_mesh_tg: MAX_PRIMS_PER_MESH_TG,
     })
@@ -2105,5 +2277,101 @@ mod tests {
             pipe.conservative_dilate.is_none(),
             "stage-in VS must fail closed (conservative_dilate = None) to 4-corner conservative_repeat"
         );
+    }
+
+    #[test]
+    fn dilate_1x_sample_count_gates_on_flag_and_fails_closed_on_any_fallback_or_coverage() {
+        let ok_draw = TargetlessDrawDilateCheck {
+            has_dilate_pso_1x: true,
+            reads_coverage: false,
+            indirect: false,
+            dilate_plan_ok: true,
+        };
+        // Positive control: flag ON + dilate ON + every draw hits 1x dilate -> 1.
+        assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, ok_draw]), 1);
+        // Flag OFF -> fails closed to 4.
+        assert_eq!(dilate_1x_sample_count(4, true, false, &[ok_draw]), 4);
+        // Dilate mode OFF -> fails closed to 4.
+        assert_eq!(dilate_1x_sample_count(4, false, true, &[ok_draw]), 4);
+        // Empty pass -> fails closed to 4.
+        assert_eq!(dilate_1x_sample_count(4, true, true, &[]), 4);
+        // Any indirect draw -> fails closed to 4.
+        let indirect_draw = TargetlessDrawDilateCheck { indirect: true, ..ok_draw };
+        assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, indirect_draw]), 4);
+        // Any non-dilate / fallback draw -> fails closed to 4.
+        let fallback_draw = TargetlessDrawDilateCheck { dilate_plan_ok: false, ..ok_draw };
+        assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, fallback_draw]), 4);
+        // Any SV_Coverage draw -> fails closed to 4.
+        let cov_draw = TargetlessDrawDilateCheck { reads_coverage: true, ..ok_draw };
+        assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, cov_draw]), 4);
+        // Missing 1x companion PSO -> fails closed to 4.
+        let no_pso_1x = TargetlessDrawDilateCheck { has_dilate_pso_1x: false, ..ok_draw };
+        assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, no_pso_1x]), 4);
+        // Device already at 1x -> stays 1.
+        assert_eq!(dilate_1x_sample_count(1, false, false, &[]), 1);
+
+        // Thread-local switch helper round-trip.
+        set_conservative_dilate_1x_for_test(Some(true));
+        assert!(conservative_dilate_1x_enabled());
+        set_conservative_dilate_1x_for_test(Some(false));
+        assert!(!conservative_dilate_1x_enabled());
+        set_conservative_dilate_1x_for_test(None);
+    }
+
+    #[test]
+    fn ps_reads_coverage_or_sample_detects_sv_coverage_and_fails_closed() {
+        let mk_sig = |sys_values: &[u32]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend((sys_values.len() as u32).to_le_bytes());
+            out.extend(8u32.to_le_bytes());
+            for &sv in sys_values {
+                let mut row = [0u8; 32];
+                row[12..16].copy_from_slice(&sv.to_le_bytes());
+                out.extend(row);
+            }
+            out
+        };
+        let mk_dxbc = |parts: &[(&[u8; 4], &[u8])]| -> Vec<u8> {
+            let header_len = 32 + parts.len() * 4;
+            let mut out = vec![0u8; header_len];
+            out[..4].copy_from_slice(b"DXBC");
+            out[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+            for (i, (fourcc, data)) in parts.iter().enumerate() {
+                let off = out.len() as u32;
+                out[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&off.to_le_bytes());
+                out.extend(*fourcc);
+                out.extend((data.len() as u32).to_le_bytes());
+                out.extend(*data);
+            }
+            let total = out.len() as u32;
+            out[24..28].copy_from_slice(&total.to_le_bytes());
+            out
+        };
+
+        // Clean PS: SV_Position (1) + generic TEXCOORD (0) in ISG1, empty OSG1.
+        let clean_isg = mk_sig(&[1, 0]);
+        let empty_osg = mk_sig(&[]);
+        let clean_dxbc = mk_dxbc(&[(b"ISG1", &clean_isg), (b"OSG1", &empty_osg)]);
+        assert!(!ps_reads_coverage_or_sample(Some(&clean_dxbc), false));
+        assert!(!ps_reads_coverage_or_sample(None, false));
+        // alpha_to_coverage forces true.
+        assert!(ps_reads_coverage_or_sample(Some(&clean_dxbc), true));
+        // SV_Coverage (66), SV_SampleIndex (10), SV_InnerCoverage (70) in ISG1 -> true.
+        for sv in [10u32, 66, 70] {
+            let isg = mk_sig(&[1, sv]);
+            let dxbc = mk_dxbc(&[(b"ISG1", &isg), (b"OSG1", &empty_osg)]);
+            assert!(
+                ps_reads_coverage_or_sample(Some(&dxbc), false),
+                "ISG1 system_value {sv} must be detected"
+            );
+        }
+        // SV_Coverage (66) in OSG1 -> true.
+        let cov_osg = mk_sig(&[66]);
+        let osg_dxbc = mk_dxbc(&[(b"ISG1", &clean_isg), (b"OSG1", &cov_osg)]);
+        assert!(ps_reads_coverage_or_sample(Some(&osg_dxbc), false));
+        // Unreadable / missing ISG1 -> fail closed (true).
+        assert!(ps_reads_coverage_or_sample(Some(b"NOT_DXBC"), false));
+        let no_isg = mk_dxbc(&[(b"OSG1", &empty_osg)]);
+        assert!(ps_reads_coverage_or_sample(Some(&no_isg), false));
     }
 }

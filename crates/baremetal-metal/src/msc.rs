@@ -1419,7 +1419,7 @@ fn msc_stage_flags_enabled() -> bool {
 }
 
 /// Part `name` of a DXBC container, or `None` if unreadable or absent.
-fn dxbc_part<'a>(dxil: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn dxbc_part<'a>(dxil: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     if dxil.len() < 36 || dxil.get(..4)? != b"DXBC" {
         return None;
     }
