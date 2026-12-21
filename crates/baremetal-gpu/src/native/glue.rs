@@ -1328,8 +1328,7 @@ fn start_timer() {
                     && !timer_fence_sync_due()
                     && (!TIMER_PUMP_NEEDED.load(Ordering::Acquire)
                         || (super::timer_wake::coalesce_pump()
-                            && (super::timer_wake::SubmitHandoff::imminent()
-                                || super::timer_wake::pump_coalesce_skip())))
+                            && super::timer_wake::SubmitHandoff::imminent()))
                 {
                     frame_time::count(Metric::TimerSkipped, 1);
                     continue;
@@ -1399,9 +1398,7 @@ fn refresh(t: &mut MetalTitle) {
     let pumped = refresh_should_pump(t);
     if pumped {
         let _pump = Timer::new(Metric::TimerPump);
-        let seq = super::timer_wake::completion_seq();
         t.pump();
-        super::timer_wake::note_pump(seq);
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
