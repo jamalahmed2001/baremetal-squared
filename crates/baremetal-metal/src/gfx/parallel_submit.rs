@@ -2670,7 +2670,8 @@ fn subsequent_pass_inherits_barrier(passes: &[Pass<'_, Metal>], idx: usize, end:
     match next {
         Pass::Render(_) => true,
         Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
-        Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+        // `pending_barrier` → `inherit_barrier` in encode loop carries the deferred barrier to any non-empty compute pass.
+        Pass::Compute(d) => !d.is_empty(),
     }
 }
 
@@ -4829,6 +4830,174 @@ mod elide_noop_barrier_render_tests {
         let (elided, pending) = plan_elisions(&[(true, true)], true);
         assert_eq!(elided, vec![false]);
         assert_eq!(pending, vec![false]);
+    }
+}
+
+#[cfg(test)]
+mod subsequent_pass_inherits_barrier_tests {
+    use super::*;
+    use baremetal_backend::backend::{BarrierBefore, Dispatch, HeapAccess, Heaps, RootArgs};
+    use baremetal_backend::resources::{ColorTarget, Format, Pass, RenderPass, ResourceBackend as _, TextureDesc};
+
+    fn buffer_only_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn make_cs(m: &Metal) -> crate::metal::Pipeline {
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str("kernel void k() {}"),
+                None,
+            )
+            .unwrap();
+        let f = lib
+            .newFunctionWithName(&objc2_foundation::NSString::from_str("k"))
+            .unwrap();
+        crate::metal::Pipeline(
+            m.dev.newComputePipelineStateWithFunction_error(&f).unwrap(),
+            None,
+            true,
+            false,
+            None,
+        )
+    }
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn noop_barrier_render(tex: &Texture) -> RenderPass<'_, Metal> {
+        RenderPass {
+            color: vec![ColorTarget { texture: tex, clear: None }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: true,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn clear_barrier_render(tex: &Texture) -> RenderPass<'_, Metal> {
+        RenderPass {
+            color: vec![ColorTarget { texture: tex, clear: Some([0.0; 4]) }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: true,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn compute_without_barrier_before_allows_elision() {
+        let Ok(m) = Metal::new() else { return };
+        let cs = make_cs(&m);
+        let rt = rt_tex(&m);
+        let dispatch = Dispatch {
+            pipeline: &cs,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: buffer_only_access(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+        let noop_rp = noop_barrier_render(&rt);
+        let passes = [
+            Pass::Render(noop_rp),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+        ];
+        assert!(
+            subsequent_pass_inherits_barrier(&passes, 0, 2),
+            "compute without barrier_before must allow barrier inheritance via pending_barrier"
+        );
+        set_elide_noop_for_test(Some(true));
+        set_elide_noop_barrier_render_for_test(Some(true));
+        if let Pass::Render(rp) = &passes[0] {
+            assert!(
+                should_elide_noop_barrier_render(rp, &passes, 0, 2),
+                "0-draw barrier render before barrier-less compute must be elided"
+            );
+        }
+        set_elide_noop_for_test(None);
+        set_elide_noop_barrier_render_for_test(None);
+    }
+
+    // Negative: clear pass must never be elided regardless of subsequent pass.
+    #[test]
+    fn clear_barrier_render_not_elided() {
+        let Ok(m) = Metal::new() else { return };
+        let cs = make_cs(&m);
+        let rt = rt_tex(&m);
+        let dispatch = Dispatch {
+            pipeline: &cs,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: buffer_only_access(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+        let clear_rp = clear_barrier_render(&rt);
+        let passes = [
+            Pass::Render(clear_rp),
+            Pass::Compute(std::slice::from_ref(&dispatch)),
+        ];
+        set_elide_noop_for_test(Some(true));
+        set_elide_noop_barrier_render_for_test(Some(true));
+        if let Pass::Render(rp) = &passes[0] {
+            assert!(
+                !should_elide_noop_barrier_render(rp, &passes, 0, 2),
+                "clear pass must never be elided"
+            );
+        }
+        set_elide_noop_for_test(None);
+        set_elide_noop_barrier_render_for_test(None);
+    }
+
+    // Negative: last 0-draw barrier render must not be elided — no subsequent pass to inherit.
+    #[test]
+    fn last_barrier_render_not_elided() {
+        let Ok(m) = Metal::new() else { return };
+        let rt = rt_tex(&m);
+        let noop_rp = noop_barrier_render(&rt);
+        let passes = [Pass::Render(noop_rp)];
+        set_elide_noop_for_test(Some(true));
+        set_elide_noop_barrier_render_for_test(Some(true));
+        if let Pass::Render(rp) = &passes[0] {
+            assert!(
+                !should_elide_noop_barrier_render(rp, &passes, 0, 1),
+                "last barrier render must not be elided: no subsequent pass to inherit"
+            );
+        }
+        set_elide_noop_for_test(None);
+        set_elide_noop_barrier_render_for_test(None);
     }
 }
 

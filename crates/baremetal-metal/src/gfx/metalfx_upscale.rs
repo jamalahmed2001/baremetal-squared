@@ -346,6 +346,7 @@ fn sanitize_enabled() -> bool {
 }
 
 /// CPU reference for the per-channel sanitize rule: NaN/negative→0, +Inf/> 65408→65408.
+#[cfg(test)]
 pub(crate) fn sanitize_rgb9e5_channel(v: f32) -> f32 {
     const K: f32 = 65408.0;
     if v.is_nan() || v < 0.0 { 0.0 } else if v.is_infinite() || v > K { K } else { v }
