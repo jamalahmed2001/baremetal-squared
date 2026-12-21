@@ -145,6 +145,53 @@ fn invalidate_guest_as_increments_fail_closed_error_counter() {
     assert!(hw_rt_order_error_count() >= before + 2);
 }
 
+#[test]
+fn publish_fresh_blas_at_cap_never_self_evicts_or_orphans_bottom_entry() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    if !metal.dev.supportsRaytracing() {
+        return;
+    }
+    let Some(structure) = metal.dev.newAccelerationStructureWithSize(256) else {
+        return;
+    };
+    let make_bvh = || {
+        Rc::new(MetalBvh {
+            structure: structure.clone(),
+            primitive_nodes: Vec::new(),
+            bounds: ([0.0; 3], [0.0; 3]),
+            root: 0,
+            refittable: false,
+        })
+    };
+    const CAP: usize = 64;
+    let mut cache = BvhMetalCache::default();
+    for i in 0..CAP as u64 {
+        let va = 0x1000_0000 + i * 0x1000;
+        cache.publish_fresh_blas_with_cap(va, i + 1, i + 1, Vec::new(), make_bvh(), CAP);
+    }
+    assert_eq!(cache.bottom.len(), CAP);
+    assert_eq!(cache.bottom_generation.len(), CAP);
+
+    // Crossing `CAP` triggers batch eviction: the brand-new static BLAS must remain resolvable
+    // (`has_blas == true`) with zero orphaned entries in `bottom`.
+    const FRESH_VA: u64 = 0x2000_0000;
+    const FRESH_HASH: u64 = 0xCAFE_BABE;
+    cache.publish_fresh_blas_with_cap(FRESH_VA, FRESH_HASH, 42, Vec::new(), make_bvh(), CAP);
+    assert!(
+        cache.has_blas(FRESH_VA),
+        "newly built static BLAS at cap must not self-evict from bottom_generation"
+    );
+    assert_eq!(cache.blas_hash(FRESH_VA), Some(FRESH_HASH));
+    assert_eq!(
+        cache.bottom.len(),
+        cache.bottom_generation.len(),
+        "bottom and bottom_generation must remain 1:1 with no orphaned MetalBvh"
+    );
+    assert!(cache.bottom.len() <= CAP);
+}
+
 fn tree() -> [u8; 256] {
     let mut bytes = [0u8; 256];
     for (offset, value) in [(0, BOTTOM_LEVEL | VERSION), (4, 3), (48, 13)] {
