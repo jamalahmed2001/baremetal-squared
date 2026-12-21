@@ -239,6 +239,34 @@ impl Offline {
             .color_formats()
             .ok()
             .map_or(integer, |c| shaders::integer_targets(&c));
+        let vs_needs_al = shaders::needs_atomic_locks_for_msc(&vs);
+        let ps_needs_al = ps.as_ref().is_some_and(shaders::needs_atomic_locks_for_msc);
+        if vs_needs_al || ps_needs_al {
+            let vs_al = if vs_needs_al {
+                if key.rect {
+                    shaders::translate_rect_with_atomic_locks(vertex)
+                } else {
+                    shaders::translate_with_atomic_locks(vertex)
+                }
+                .map_err(|e| format!("translation: {e}"))?
+            } else {
+                vs
+            };
+            let ps_al = match (pixel, ps_needs_al) {
+                (Some(p), true) => {
+                    let t = if final_int != 0 {
+                        shaders::translate_targets_with_atomic_locks(p, final_int)
+                    } else {
+                        shaders::translate_with_atomic_locks(p)
+                    };
+                    Some(t.map_err(|e| format!("translation: {e}"))?)
+                }
+                _ => ps,
+            };
+            return shaders::with_atomic_locks_retry(|| {
+                self.finish_graphics(vs_al, ps_al, key.one_rect, name, g)
+            });
+        }
         match self.finish_graphics(vs.clone(), ps.clone(), key.one_rect, name, g.clone()) {
             Ok(ok) => Ok(ok),
             Err(err)
@@ -246,7 +274,7 @@ impl Offline {
                     && shaders::is_unsupported_atomic64_error(&err) =>
             {
                 let vs_al = if key.rect {
-                    vs
+                    shaders::translate_rect_with_atomic_locks(vertex).unwrap_or(vs)
                 } else {
                     shaders::translate_with_atomic_locks(vertex).unwrap_or(vs)
                 };
@@ -285,13 +313,20 @@ impl Offline {
         if key.requires_pixel() && pixel.is_none() {
             return Err("missing: required pixel stage".into());
         }
-        let fitted =
+        let mut fitted =
             crate::pipeline::link_cached(mesh, pixel).map_err(|e| format!("translation: {e}"))?;
+        let proactive_al = fitted.passes.iter().any(shaders::needs_atomic_locks_for_msc)
+            || fitted
+                .pixel
+                .as_ref()
+                .is_some_and(shaders::needs_atomic_locks_for_msc);
+        if proactive_al {
+            fitted = crate::pipeline::link_cached_with_atomic_locks(mesh, pixel)
+                .map_err(|e| format!("translation: {e}"))?;
+        }
         let Some(first) = fitted.passes.first() else {
             return Err("translation: linked mesh produced no passes".into());
         };
-        let more: Vec<&baremetal_shader::emit::HostShader> =
-            fitted.passes[1..].iter().collect();
         let mut g = match &key.graphics {
             Some(state) => state.restore(),
             None => synthesize_from_dxil(
@@ -307,20 +342,60 @@ impl Offline {
         let ps_hash = key
             .pixel_hash()
             .and_then(|h| u64::from_str_radix(h, 16).ok());
-        match self.title.render_pipe_passes_with_ps_hash(
-            first,
-            &more,
-            fitted.pixel.as_ref(),
-            &g,
-            name,
-            ps_hash,
-        ) {
-            Pipe::Render(_, _) => Ok(format!(
-                "mesh {} pass{}",
-                fitted.passes.len(),
-                if fitted.passes.len() == 1 { "" } else { "es" },
-            )),
-            _ => Err(self.refusal(name)),
+        let run = |this: &mut Self,
+                   f: &baremetal_shader::emit::FittedMesh,
+                   al: bool|
+         -> Result<String, String> {
+            let Some(first) = f.passes.first() else {
+                return Err("translation: linked mesh produced no passes".into());
+            };
+            let more: Vec<&baremetal_shader::emit::HostShader> = f.passes[1..].iter().collect();
+            let pipe = if al {
+                shaders::with_atomic_locks_retry(|| {
+                    this.title.render_pipe_passes_with_ps_hash(
+                        first,
+                        &more,
+                        f.pixel.as_ref(),
+                        &g,
+                        name,
+                        ps_hash,
+                    )
+                })
+            } else {
+                this.title.render_pipe_passes_with_ps_hash(
+                    first,
+                    &more,
+                    f.pixel.as_ref(),
+                    &g,
+                    name,
+                    ps_hash,
+                )
+            };
+            match pipe {
+                Pipe::Render(_, _) => Ok(format!(
+                    "mesh {} pass{}",
+                    f.passes.len(),
+                    if f.passes.len() == 1 { "" } else { "es" },
+                )),
+                _ => Err(this.refusal(name)),
+            }
+        };
+        match run(self, &fitted, proactive_al) {
+            Ok(ok) => Ok(ok),
+            Err(err)
+                if !proactive_al
+                    && !shaders::options().atomic_locks
+                    && shaders::is_unsupported_atomic64_error(&err) =>
+            {
+                let fitted_al = crate::pipeline::link_cached_with_atomic_locks(mesh, pixel)
+                    .map_err(|e| format!("translation: {e}"))?;
+                let res = run(self, &fitted_al, true);
+                if res.is_ok() {
+                    self.title.shaders.clear_atomic64_refusal(name);
+                }
+                res
+            }
+            Err(err) => Err(err),
         }
     }
 

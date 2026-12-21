@@ -461,11 +461,33 @@ pub(crate) fn link_cached(
     crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options))
 }
 
+/// Links `(mesh, pixel)` through [`crate::linked_cache`] with `atomic_locks: true` (own cache key).
+#[cfg(target_os = "macos")]
+pub(crate) fn link_cached_with_atomic_locks(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> Result<baremetal_shader::emit::FittedMesh, String> {
+    let options = baremetal_shader::emit::Options {
+        atomic_locks: true,
+        ..linked_options(pixel)
+    };
+    let fit = crate::native::shaders::mesh_fit();
+    let settings = linked_settings(&options, fit);
+    crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options))
+}
+
 #[cfg(target_os = "macos")]
 type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
 
 #[cfg(target_os = "macos")]
 fn linked_slots() -> &'static LinkedMap {
+    static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// In-memory cache for [`Shader::native_linked_with_atomic_locks`] (backed by disk `linked_cache`).
+#[cfg(target_os = "macos")]
+fn linked_atomic_locks_slots() -> &'static LinkedMap {
     static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
     SLOTS.get_or_init(Default::default)
 }
@@ -551,6 +573,52 @@ impl Shader {
                 ),
             }
             Ok(linked)
+        })
+        .clone()
+    }
+
+    /// Whether [`Self::native_linked_with_atomic_locks`] is already in memory.
+    pub(crate) fn linked_atomic_locks_in_memory(&self, pixel: Option<&Shader>) -> bool {
+        linked_atomic_locks_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.linked_key(pixel))
+            .is_some_and(|slot| slot.get().is_some())
+    }
+
+    /// Whether [`Self::native_linked_with_atomic_locks`] already has the result in memory or on disk.
+    pub(crate) fn linked_atomic_locks_ready(&self, pixel: Option<&Shader>) -> bool {
+        if self.linked_atomic_locks_in_memory(pixel) {
+            return true;
+        }
+        let Ok(mesh) = self.container_again() else { return false };
+        let ps = match pixel.map(Shader::container_again).transpose() {
+            Ok(ps) => ps,
+            Err(_) => return false,
+        };
+        let options = baremetal_shader::emit::Options {
+            atomic_locks: true,
+            ..linked_options(ps.as_deref())
+        };
+        let settings = linked_settings(&options, crate::native::shaders::mesh_fit());
+        crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
+    }
+
+    /// Link with `atomic_locks: true`, persisted through [`crate::linked_cache`] under its own key.
+    pub(crate) fn native_linked_with_atomic_locks(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
+        let key = self.linked_key(pixel);
+        let slot = Arc::clone(
+            linked_atomic_locks_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        );
+        slot.get_or_init(|| {
+            let mesh = self.container_again()?;
+            let ps = pixel.map(Shader::container_again).transpose()?;
+            let fitted = link_cached_with_atomic_locks(&mesh, ps.as_deref())?;
+            Ok(Linked::from_fitted(fitted))
         })
         .clone()
     }
@@ -792,6 +860,16 @@ impl Shader {
         })
     }
 
+    /// Whether [`Self::native_with_atomic_locks`] is already populated in memory.
+    pub(crate) fn atomic_locks_ready(&self) -> bool {
+        self.native_atomic_locks.get().is_some()
+    }
+
+    /// Whether [`Self::native_with_atomic_locks`] would find its translation on disk.
+    pub(crate) fn atomic_locks_cached(&self) -> bool {
+        self.container_again().is_ok_and(|c| crate::native::shaders::atomic_locks_cached(&c))
+    }
+
     /// Converter-aware `atomic_locks: true` translation (ROV for own-pixel PS, lock words otherwise);
     /// disk-cached under its own `Options` key and memoized in `native_atomic_locks`.
     pub(crate) fn native_with_atomic_locks(&self) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
@@ -803,6 +881,17 @@ impl Shader {
             .clone()
     }
 
+    /// Rectangle-list vertex translation with `atomic_locks: true` (own disk-cache key).
+    pub(crate) fn translate_rect_with_atomic_locks(&self) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        let bytes = self.container_again()?;
+        crate::native::shaders::translate_rect_with_atomic_locks(&bytes).map(Arc::new)
+    }
+
+    /// Whether [`Self::translate_rect_with_atomic_locks`] would find its translation on disk.
+    pub(crate) fn rect_atomic_locks_cached(&self) -> bool {
+        self.container_again().is_ok_and(|c| crate::native::shaders::rect_atomic_locks_cached(&c))
+    }
+
     /// Integer-target pixel translation with `atomic_locks: true` (own disk-cache key).
     pub(crate) fn translate_targets_with_atomic_locks(
         &self,
@@ -810,6 +899,20 @@ impl Shader {
     ) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
         let bytes = self.container_again()?;
         crate::native::shaders::translate_targets_with_atomic_locks(&bytes, integer).map(Arc::new)
+    }
+
+    /// Whether [`Self::translate_targets_with_atomic_locks`] would find its translation on disk.
+    pub(crate) fn targets_atomic_locks_cached(&self, integer: u8) -> bool {
+        self.container_again()
+            .is_ok_and(|c| crate::native::shaders::targets_atomic_locks_cached(&c, integer))
+    }
+
+    /// Thread-count compute translation with `atomic_locks: true` (own disk-cache key).
+    pub(crate) fn translate_threads_with_atomic_locks(
+        &self,
+    ) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        let bytes = self.container_again()?;
+        crate::native::shaders::translate_threads_with_atomic_locks(&bytes).map(Arc::new)
     }
 
     /// Whether [`Self::translate_targets`] would find its translation on disk.

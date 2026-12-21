@@ -233,6 +233,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// `D3D_SHADER_FEATURE_ATOMIC_INT64_ON_TYPED_RESOURCE` bit in DXIL `SFI0` (`shader.rs`).
+const SFI0_ATOMIC64_TYPED: u64 = 0x40_0000;
+
 /// True when a Metal Shader Converter failure reports an unsupported 64-bit atomic IR op
 /// (e.g. `dx.op.atomicBinOp.i64` on pixel shaders, where Apple's converter rejects the op
 /// even on Apple8+ hardware that advertises 64-bit image atomics).
@@ -240,10 +243,39 @@ pub fn is_unsupported_atomic64_error(err: &str) -> bool {
     err.contains("dx.op.atomicBinOp.i64") || err.contains("dx.op.atomicCompareExchange.i64")
 }
 
+/// True when a DXIL container's `SFI0` feature flags declare 64-bit typed-resource atomics
+/// (`dx.op.atomicBinOp.i64` / `dx.op.atomicCompareExchange.i64`).
+pub fn dxil_uses_atomic64_typed(dxil: &[u8]) -> bool {
+    let Ok(container) = baremetal_shader::Container::parse(dxil) else {
+        return false;
+    };
+    let Some(part) = container.part(baremetal_shader::FourCC::SFI0) else {
+        return false;
+    };
+    let Ok(bytes) = <[u8; 8]>::try_from(part.data.get(..8).unwrap_or_default()) else {
+        return false;
+    };
+    (u64::from_le_bytes(bytes) & SFI0_ATOMIC64_TYPED) != 0
+}
+
+/// True when a translated non-compute shader emits 64-bit typed-resource atomics that Apple's
+/// Metal Shader Converter rejects in graphics stages (`IRError code 7: dx.op.atomic*.i64`),
+/// so both prewarm and live lookup should proactively select the `atomic_locks: true` variant.
+pub fn needs_atomic_locks_for_msc(shader: &HostShader) -> bool {
+    !options().atomic_locks
+        && shader.stage != baremetal_shader::HwStage::Cs
+        && dxil_uses_atomic64_typed(&shader.dxil)
+}
+
 /// Re-translate `container` with `atomic_locks: true` (uses hardware ROV `read_modify_write64`
 /// for own-pixel PS atomics, or 32-bit lock words otherwise). Cached under its own `Options` key.
 pub fn translate_with_atomic_locks(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { atomic_locks: true, ..options() })
+}
+
+/// Rectangle-list vertex translation with `atomic_locks: true` (own cache key).
+pub fn translate_rect_with_atomic_locks(container: &[u8]) -> Result<HostShader, String> {
+    translate_cached(container, Options { atomic_locks: true, rect_list: true, ..options() })
 }
 
 /// Integer-target pixel translation with `atomic_locks: true` (own cache key).
@@ -260,6 +292,42 @@ pub fn translate_threads_with_atomic_locks(container: &[u8]) -> Result<HostShade
         container,
         Options { atomic_locks: true, thread_counts: true, ..options() },
     )
+}
+
+/// Whether [`translate_with_atomic_locks`]'s translation is in the disk cache already.
+pub fn atomic_locks_cached(container: &[u8]) -> bool {
+    let o = Options { atomic_locks: true, ..options() };
+    #[cfg(target_os = "macos")]
+    return cached_with(container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (container, o);
+        false
+    }
+}
+
+/// Whether [`translate_rect_with_atomic_locks`]'s translation is in the disk cache already.
+pub fn rect_atomic_locks_cached(container: &[u8]) -> bool {
+    let o = Options { atomic_locks: true, rect_list: true, ..options() };
+    #[cfg(target_os = "macos")]
+    return cached_with(container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (container, o);
+        false
+    }
+}
+
+/// Whether [`translate_targets_with_atomic_locks`]'s translation is in the disk cache already.
+pub fn targets_atomic_locks_cached(container: &[u8], integer: u8) -> bool {
+    let o = Options { atomic_locks: true, integer_targets: integer, ..options() };
+    #[cfg(target_os = "macos")]
+    return cached_with(container, o);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (container, o);
+        false
+    }
 }
 
 thread_local! {
@@ -708,6 +776,18 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
     }
 }
 
+/// Whether `made` may be stored in `Libraries` (never cache put-off work or retriable atomic64 refusals).
+pub(crate) fn should_cache_pipe<B: GraphicsBackend>(
+    made: &Pipe<B>,
+    put_off_changed: bool,
+    retriable_atomic64: bool,
+) -> bool {
+    if put_off_changed || retriable_atomic64 {
+        return false;
+    }
+    !matches!(made, Pipe::Refused(reason) if why::is_put_off(reason))
+}
+
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
@@ -729,7 +809,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
         }
-        if self.shaders.put_off == put_off {
+        let retriable_atomic64 = matches!(made, Pipe::Refused(why::CONVERSION))
+            && !options().atomic_locks
+            && self.shaders.has_atomic64_refusal(name);
+        if should_cache_pipe(&made, self.shaders.put_off != put_off, retriable_atomic64) {
             self.libraries.compute.insert(key, made.clone());
         }
         made
@@ -876,7 +959,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
         }
-        if self.shaders.put_off == put_off {
+        let retriable_atomic64 = matches!(
+            made,
+            Pipe::Refused(why::CONVERSION) | Pipe::MeshRefused(MeshRefusal::ConversionFailed)
+        ) && !options().atomic_locks
+            && self.shaders.has_atomic64_refusal(name);
+        if should_cache_pipe(&made, self.shaders.put_off != put_off, retriable_atomic64) {
             self.libraries.render.insert(key, made.clone());
         }
         made
@@ -1025,7 +1113,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let wait = self.compile_wait;
         #[cfg(target_os = "macos")]
-        let wait = {
+        let wait = if allow_atomic_locks_retry() {
+            wait
+        } else {
             // Console states can leave topology unspecified until the draw. Keep a screen-like
             // vertex pass on the ordinary budget in either case.
             const UNDEFINED: u32 = 0;
