@@ -280,13 +280,31 @@ fn builder_container(bytes: &[u8]) -> (bool, bool) {
 
 /// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
 #[cfg(target_os = "macos")]
+static FIRST_BINDS: Mutex<Option<crate::prewarm::FirstBinds>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
 fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> R {
-    static LIST: Mutex<Option<crate::prewarm::FirstBinds>> = Mutex::new(None);
-    let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = FIRST_BINDS.lock().unwrap_or_else(|e| e.into_inner());
     f(list.get_or_insert_with(|| {
         let text = crate::shader_cache::first_binds_file().and_then(|p| std::fs::read_to_string(p).ok());
         crate::prewarm::FirstBinds::parse(text.as_deref().unwrap_or(""))
     }))
+}
+
+/// Persists any trailing first-bind hashes not yet written by the periodic `WRITE_EVERY` batch.
+#[cfg(target_os = "macos")]
+pub fn flush_first_binds() {
+    let Some(path) = crate::shader_cache::first_binds_file() else {
+        return;
+    };
+    let text = FIRST_BINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(crate::prewarm::FirstBinds::flush);
+    if let Some(text) = text {
+        crate::prewarm::write(path, &text);
+    }
 }
 
 impl Shader {

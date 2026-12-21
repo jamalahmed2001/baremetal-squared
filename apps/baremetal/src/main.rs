@@ -206,6 +206,7 @@ fn save_pipelines_before_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         log_run_totals();
+        baremetal_gpu::pipeline::flush_first_binds();
         save_pipelines_now();
     });
 }

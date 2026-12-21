@@ -244,13 +244,31 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
     (result, !translated.load(Ordering::Relaxed))
 }
 
+/// Disk-cache settings key for `container` under `o` (after per-shader option adjustments).
+#[cfg(target_os = "macos")]
+fn cache_settings_key(container: &[u8], o: Options) -> String {
+    let o = fenced_options(container, super::exposure::configure(container, o));
+    cache_settings_key_for(&o)
+}
+
+#[cfg(target_os = "macos")]
+fn cache_settings_key_for(o: &Options) -> String {
+    if o.hw_rt {
+        format!("{o:?} {}", hw_rt_cache_tag())
+    } else {
+        format!("{o:?}")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cached_with(container: &[u8], o: Options) -> bool {
+    crate::shader_cache::native_present(container, &cache_settings_key(container, o))
+}
+
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_present(
-        container,
-        &format!("{:?}", fenced_options(container, super::exposure::configure(container, options()))),
-    );
+    return cached_with(container, options());
     #[cfg(not(target_os = "macos"))]
     {
         let _ = container;
@@ -327,11 +345,7 @@ fn translate_cached_on_miss(
     };
     #[cfg(target_os = "macos")]
     {
-        let key = if o.hw_rt {
-            format!("{o:?} {}", hw_rt_cache_tag())
-        } else {
-            format!("{o:?}")
-        };
+        let key = cache_settings_key_for(&o);
         return crate::shader_cache::native_shader(container, &key, translate);
     }
     #[cfg(not(target_os = "macos"))]
@@ -360,10 +374,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_present(
-        container,
-        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
-    );
+    return cached_with(container, o);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -380,10 +391,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_present(
-        container,
-        &format!("{:?}", fenced_options(container, super::exposure::configure(container, o))),
-    );
+    return cached_with(container, o);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (container, o);
@@ -1058,6 +1066,76 @@ mod tests {
                 RootParam::Srv { register: SAMPLER_WORDS_REG, space: MEMORY_SPACE },
                 RootParam::Uav { register: VIEW_WRITES, space: MEMORY_SPACE },
             ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_matches_translate_cached_on_miss_when_hw_rt_enabled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const CHILD_ENV: &str = "BAREMETAL_TEST_HW_RT_CACHED_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::shaders::tests::cached_matches_translate_cached_on_miss_when_hw_rt_enabled",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("BAREMETAL_HW_RT", "vrt1")
+                .env_remove("BAREMETAL_NO_SHADER_CACHE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::shader_cache::use_native_cache(dir.path().to_path_buf())
+            .expect("native shader cache opens in tempdir");
+        assert!(super::hw_rt(), "BAREMETAL_HW_RT=vrt1 must enable hw_rt()");
+        assert_eq!(super::hw_rt_cache_tag(), "hw_rt=vrt1");
+        assert!(super::options().hw_rt);
+
+        let container = b"hw-rt-cache-key-parity-test-container";
+        assert!(
+            super::cache_settings_key(container, super::options()).ends_with(" hw_rt=vrt1"),
+            "cache_settings_key must include hw_rt_cache_tag when hw_rt is enabled"
+        );
+        assert!(!super::cached(container));
+        assert!(!super::extra_cached(container, false, 1, [0; 32], None));
+        assert!(!super::targets_cached(container, 1));
+
+        let missed = AtomicBool::new(false);
+        let _ = super::translate_cached_on_miss(container, super::options(), || {
+            missed.store(true, Ordering::Relaxed);
+        });
+        assert!(missed.load(Ordering::Relaxed), "first translation must miss");
+        assert!(
+            super::cached(container),
+            "cached() must hit the entry written by translate_cached_on_miss() under hw_rt"
+        );
+
+        let _ = super::translate_cached_on_miss(container, super::options(), || {
+            panic!("second translation must hit cache under hw_rt");
+        });
+
+        let _ = super::translate_extra(container, false, 1, [0; 32], None);
+        assert!(
+            super::extra_cached(container, false, 1, [0; 32], None),
+            "extra_cached() must match translate_extra() under hw_rt"
+        );
+
+        let _ = super::translate_targets(container, 1);
+        assert!(
+            super::targets_cached(container, 1),
+            "targets_cached() must match translate_targets() under hw_rt"
         );
     }
 }

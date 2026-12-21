@@ -185,6 +185,14 @@ impl FirstBinds {
         if self.order.len() < self.written + WRITE_EVERY {
             return None;
         }
+        self.flush()
+    }
+
+    /// The text to write if any new binds arrived since the last write, marking them written.
+    pub(crate) fn flush(&mut self) -> Option<String> {
+        if self.order.len() <= self.written {
+            return None;
+        }
         self.written = self.order.len();
         Some(self.order.iter().map(|h| format!("{h}\n")).collect())
     }
@@ -434,6 +442,23 @@ mod tests {
         write(&path, &text);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn flush_writes_tail_entries_under_write_every_and_is_noop_when_clean() {
+        let mut list = FirstBinds::parse("00000000000000aa\n");
+        assert_eq!(list.flush(), None, "parsed entries are already written");
+        for n in 0..5 {
+            assert!(list.add(&format!("{n:016x}")));
+        }
+        assert_eq!(list.due(), None, "below WRITE_EVERY does not trigger periodic due()");
+        let text = list.flush().expect("flush writes tail entries under WRITE_EVERY");
+        assert_eq!(
+            text,
+            "00000000000000aa\n0000000000000000\n0000000000000001\n0000000000000002\n0000000000000003\n0000000000000004\n"
+        );
+        assert_eq!(list.flush(), None, "second flush is a no-op when already flushed");
+        assert_eq!(list.due(), None);
     }
 
     #[test]
