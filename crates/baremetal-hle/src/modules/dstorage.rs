@@ -360,18 +360,51 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
+/// Minimum wait duration after submission before warning that a polled status is still pending.
+const PENDING_WARN_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tracks consecutive pending polls for the same `(array_ptr, index)` entry.
+/// Switching to a different entry resets the streak to 1 so polling multiple
+/// distinct entries in a loop does not falsely accumulate backoff across entries.
+fn next_pending_streak(cell: &std::cell::Cell<((usize, u32), u32)>, key: (usize, u32)) -> u32 {
+    let (prev_key, prev_streak) = cell.get();
+    let next = if prev_key == key {
+        prev_streak.saturating_add(1)
+    } else {
+        1
+    };
+    cell.set((key, next));
+    next
+}
+
+fn reset_pending_streak(cell: &std::cell::Cell<((usize, u32), u32)>, key: (usize, u32)) {
+    cell.set((key, 0));
+}
+
+fn should_warn_pending(wait: Option<std::time::Duration>) -> bool {
+    wait.is_some_and(|d| d >= PENDING_WARN_DELAY)
+}
+
+fn pending_status_wait(lanes: &Lanes, array: Array, index: u32) -> Option<std::time::Duration> {
+    lanes
+        .lanes
+        .values()
+        .flat_map(|l| l.statuses.values())
+        .filter(|s| std::ptr::eq(s.array, array) && s.index == index)
+        .filter_map(|s| s.submitted_at.map(|t| t.elapsed()))
+        .max()
+}
+
 /// The title polls this in a tight loop and never reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     thread_local! {
-        static CONSECUTIVE_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static CONSECUTIVE_PENDING: std::cell::Cell<((usize, u32), u32)> =
+            const { std::cell::Cell::new(((0, 0), 0)) };
     }
+    let key = (this as usize, index);
     let pending = status_result(this, index) == E_PENDING;
     if pending {
-        let streak = CONSECUTIVE_PENDING.with(|c| {
-            let next = c.get().saturating_add(1);
-            c.set(next);
-            next
-        });
+        let streak = CONSECUTIVE_PENDING.with(|c| next_pending_streak(c, key));
         if streak <= 64 {
             std::hint::spin_loop();
         } else if streak <= 512 {
@@ -380,8 +413,8 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
             // Back off 50us so tight status-array spin loops stop starving dstorage workers.
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
-        // Debugging: log at most once every 5 s of wall time (never per-5000 tight spin polls,
-        // which starved the dstorage scheduler mutex and flooded logs once lifted calls got fast).
+        // Debugging: log at most once every 5 s of wall time and only when this status entry has
+        // waited >= 2 s since submission (never on fresh entries after 65,536 global polls).
         static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
         if (n & 0xFFFF) == 0 {
@@ -393,25 +426,41 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
                 .elapsed()
                 .as_millis() as u64;
             let last = LAST_LOG_MS.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(last) >= 5_000
-                && LAST_LOG_MS
-                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                log_pending(this, index, n);
+            if now_ms.saturating_sub(last) >= 5_000 {
+                log_pending(this, index, n, &LAST_LOG_MS, last, now_ms);
             }
         }
     } else {
-        CONSECUTIVE_PENDING.with(|c| c.set(0));
+        CONSECUTIVE_PENDING.with(|c| reset_pending_streak(c, key));
     }
     !pending
 }
 
-/// Logs the state of every lane (the scheduler's queue) for a status entry still pending.
+/// Logs the state of every lane (the scheduler's queue) when a polled status entry has waited
+/// at least [`PENDING_WARN_DELAY`] since submission.
 #[inline(never)]
-fn log_pending(this: Array, index: u32, polls: u64) {
+fn log_pending(
+    this: Array,
+    index: u32,
+    polls: u64,
+    last_log_ms: &AtomicU64,
+    last: u64,
+    now_ms: u64,
+) {
     let Some(s) = scheduler() else { return };
     let lanes = s.lock();
+    let Some(wait) = pending_status_wait(&lanes, this, index) else {
+        return;
+    };
+    if !should_warn_pending(Some(wait)) {
+        return;
+    }
+    if last_log_ms
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
     let state: Vec<String> = lanes
         .lanes
         .iter()
@@ -430,7 +479,16 @@ fn log_pending(this: Array, index: u32, polls: u64) {
         })
         .collect();
     let running = running_reads(&lanes);
-    tracing::warn!(array = ?this, index, polls, staged = lanes.staged, ?state, ?running, "dstorage: a status entry is still pending");
+    tracing::warn!(
+        array = ?this,
+        index,
+        polls,
+        wait_s = format_args!("{:.1}", wait.as_secs_f64()),
+        staged = lanes.staged,
+        ?state,
+        ?running,
+        "dstorage: a status entry is still pending"
+    );
 }
 
 /// The reads running longest (at most 8), oldest first: for how long, on which worker, and what
@@ -909,6 +967,7 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
+        let submitted_at = std::time::Instant::now();
         for (seq, command) in sequenced {
             let hold = !explicit
                 && match &command {
@@ -926,7 +985,8 @@ impl Lanes {
                 Command::Read(request) => {
                     lane.reads.insert(seq, request);
                 }
-                Command::Status(status) => {
+                Command::Status(mut status) => {
+                    status.submitted_at.get_or_insert(submitted_at);
                     lane.statuses.insert(seq, status);
                 }
             }
@@ -1106,6 +1166,7 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
+    submitted_at: Option<std::time::Instant>,
 }
 
 impl Drop for Status {
@@ -1115,6 +1176,14 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn new(array: Array, index: u32) -> Self {
+        Self {
+            array,
+            index,
+            submitted_at: None,
+        }
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -1140,7 +1209,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(Status::new(array, index)));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -2058,7 +2127,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2120,7 +2189,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         // SAFETY: an array we created.
         for entry in unsafe { &(*array).state.entries }.iter() {
@@ -2519,7 +2588,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status::new(array, 0)));
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2545,7 +2614,7 @@ mod tests {
             add_ref_instance(array);
             // SAFETY: an array we created.
             unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
 
         // Batch 1 auto-submits: a page read (seq 0) and status 0 (seq 2) are held, while plain
@@ -2817,7 +2886,7 @@ mod tests {
                 .get_mut(&id)
                 .unwrap()
                 .unsubmitted
-                .push(Command::Status(Status { array, index: 0 }));
+                .push(Command::Status(Status::new(array, 0)));
             l.submit(id);
             arrays.push(array);
         }
@@ -2853,7 +2922,7 @@ mod tests {
                 .get_mut(&id)
                 .unwrap()
                 .unsubmitted
-                .push(Command::Status(Status { array, index: 0 }));
+                .push(Command::Status(Status::new(array, 0)));
             l.submit(id);
             array
         };
@@ -2905,7 +2974,7 @@ mod tests {
                 .get_mut(&1)
                 .unwrap()
                 .unsubmitted
-                .push(Command::Status(Status { array, index: 0 }));
+                .push(Command::Status(Status::new(array, 0)));
             l.submit(1);
         }
         for i in 0..=MAX_BATCH_BYPASS {
@@ -2917,5 +2986,77 @@ mod tests {
             l.finish(&job, Ok(()));
         }
         set_batch_aging_for_test(None);
+    }
+
+    #[test]
+    fn pending_backoff_resets_across_distinct_array_and_index_entries() {
+        let state = std::cell::Cell::new(((0usize, 0u32), 0u32));
+        let (arr_a, arr_b) = (0x1000usize, 0x2000usize);
+
+        // Same (array, index) accumulates monotonically.
+        for expected in 1..=600u32 {
+            assert_eq!(next_pending_streak(&state, (arr_a, 0)), expected);
+        }
+
+        // Switching index on the same array resets streak to 1.
+        assert_eq!(next_pending_streak(&state, (arr_a, 1)), 1);
+        assert_eq!(next_pending_streak(&state, (arr_a, 1)), 2);
+
+        // Switching array pointer with the same index resets streak to 1.
+        assert_eq!(next_pending_streak(&state, (arr_b, 1)), 1);
+
+        // Alternating distinct entries in a loop never accumulates past 1 (never sleeps 50us).
+        for _ in 0..1000 {
+            assert_eq!(next_pending_streak(&state, (arr_a, 0)), 1);
+            assert_eq!(next_pending_streak(&state, (arr_a, 1)), 1);
+            assert_eq!(next_pending_streak(&state, (arr_b, 0)), 1);
+        }
+
+        // Completing an entry clears its streak.
+        assert_eq!(next_pending_streak(&state, (arr_a, 0)), 1);
+        assert_eq!(next_pending_streak(&state, (arr_a, 0)), 2);
+        reset_pending_streak(&state, (arr_a, 0));
+        assert_eq!(next_pending_streak(&state, (arr_a, 0)), 1);
+    }
+
+    #[test]
+    fn pending_warning_gates_on_per_status_wait_duration() {
+        assert!(!should_warn_pending(None));
+        assert!(!should_warn_pending(Some(std::time::Duration::ZERO)));
+        assert!(!should_warn_pending(Some(std::time::Duration::from_millis(1999))));
+        assert!(should_warn_pending(Some(std::time::Duration::from_secs(2))));
+        assert!(should_warn_pending(Some(std::time::Duration::from_secs(5))));
+
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16);
+        add_ref_instance(array);
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status::new(array, 0)));
+        // Unsubmitted status has no submitted_at timestamp -> no warning.
+        assert!(pending_status_wait(&l, array, 0).is_none());
+
+        l.submit(0);
+        // Freshly submitted status has elapsed < 2s -> warning suppressed.
+        let fresh = pending_status_wait(&l, array, 0);
+        assert!(fresh.is_some());
+        assert!(!should_warn_pending(fresh));
+
+        // Backdate submitted_at by 3s -> warning fires.
+        if let Some(old) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3)) {
+            for s in l.lanes.get_mut(&0).unwrap().statuses.values_mut() {
+                s.submitted_at = Some(old);
+            }
+            let aged = pending_status_wait(&l, array, 0);
+            assert!(should_warn_pending(aged));
+        }
+
+        // Clean up status array reference held by the test.
+        l.lanes.get_mut(&0).unwrap().statuses.clear();
+        release(array);
     }
 }
