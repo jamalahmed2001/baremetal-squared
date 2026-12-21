@@ -195,6 +195,56 @@ fn split_pass_chunks_for_watchdog(
     chunks
 }
 
+/// Per-chunk HW-RT wait/residency plan for ordered multi-CB submissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkHwRtSync {
+    /// Chunk has no HW-RT consumers: no AS build wait and no RT residency set needed.
+    None,
+    /// First chunk on the queue that consumes HW-RT: wait on AS build event and attach RT residency set.
+    WaitAndUseResidency,
+    /// Later chunk on the same ordered queue that consumes HW-RT: prior chunk already waited on the AS build event,
+    /// so only attach the RT residency set for this CB.
+    UseResidencyOnly,
+}
+
+fn pass_uses_hw_rt(pass: &Pass<'_, Metal>) -> bool {
+    match pass {
+        Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
+        Pass::Render(rp) => rp.draws.iter().any(|x| x.pipeline.uses_hw_rt),
+        _ => false,
+    }
+}
+
+fn plan_chunk_hw_rt_sync(
+    passes: &[Pass<'_, Metal>],
+    chunks: &[std::ops::Range<usize>],
+) -> Vec<ChunkHwRtSync> {
+    plan_chunk_hw_rt_sync_flags(
+        chunks
+            .iter()
+            .map(|r| passes[r.clone()].iter().any(pass_uses_hw_rt)),
+    )
+}
+
+fn plan_chunk_hw_rt_sync_flags(
+    chunk_has_hw_rt: impl IntoIterator<Item = bool>,
+) -> Vec<ChunkHwRtSync> {
+    let mut seen_first = false;
+    chunk_has_hw_rt
+        .into_iter()
+        .map(|has_rt| {
+            if !has_rt {
+                ChunkHwRtSync::None
+            } else if !seen_first {
+                seen_first = true;
+                ChunkHwRtSync::WaitAndUseResidency
+            } else {
+                ChunkHwRtSync::UseResidencyOnly
+            }
+        })
+        .collect()
+}
+
 /// Full-span range when the cap is off/fits; otherwise watchdog split ranges.
 fn watchdog_submit_chunk_ranges(
     passes: &[Pass<'_, Metal>],
@@ -622,12 +672,21 @@ impl Metal {
                 }
             }
         }
-        for cb in &cbs {
+        let chunk_rt_sync = if rt_bind.is_some() {
+            plan_chunk_hw_rt_sync(work.passes, chunks)
+        } else {
+            vec![ChunkHwRtSync::None; num_chunks]
+        };
+        for (cb, sync) in cbs.iter().zip(chunk_rt_sync) {
             for set in &sets {
                 cb.useResidencySet(set);
             }
-            if rt_bind.is_some() {
-                self.encode_hw_rt_build_wait(cb);
+            match sync {
+                ChunkHwRtSync::None => {}
+                ChunkHwRtSync::WaitAndUseResidency => self.encode_hw_rt_build_wait(cb),
+                ChunkHwRtSync::UseResidencyOnly => {
+                    let _ = self.hw_rt_use_residency_set(cb);
+                }
             }
         }
         // Reserve monotonic flight serials BEFORE `encode_guest` so `encode_guest`'s `work_mark()`
@@ -1031,7 +1090,8 @@ fn encode_piece_passes<'p>(
             Pass::Compute(dispatches)
                 if side.as_ref().is_some_and(|s| {
                     s.worker.min_dispatches > 0 && dispatches.len() >= s.worker.min_dispatches
-                }) && next_in_wave() =>
+                }) && !dispatches.iter().any(|x| x.pipeline.3)
+                    && next_in_wave() =>
             {
                 pending_barrier = false;
                 if tbdr_elide && compute_dispatches_may_write_textures(dispatches) {
@@ -7585,6 +7645,36 @@ mod watchdog_cb_chunk_tests {
         let passes: [Pass<'_, Metal>; 0] = [];
         assert!(split_pass_chunks_for_watchdog(&passes, 4).is_empty());
         assert_eq!(watchdog_submit_chunk_ranges(&passes, 4), vec![0..0]);
+    }
+}
+
+#[cfg(test)]
+mod hw_rt_chunk_sync_tests {
+    use super::{ChunkHwRtSync, plan_chunk_hw_rt_sync_flags};
+
+    #[test]
+    fn hw_rt_build_wait_placed_only_on_first_hw_rt_consumer_chunk() {
+        assert_eq!(
+            plan_chunk_hw_rt_sync_flags([false, true, true]),
+            vec![
+                ChunkHwRtSync::None,
+                ChunkHwRtSync::WaitAndUseResidency,
+                ChunkHwRtSync::UseResidencyOnly,
+            ]
+        );
+        assert_eq!(
+            plan_chunk_hw_rt_sync_flags([true, false, true]),
+            vec![
+                ChunkHwRtSync::WaitAndUseResidency,
+                ChunkHwRtSync::None,
+                ChunkHwRtSync::UseResidencyOnly,
+            ]
+        );
+        assert_eq!(
+            plan_chunk_hw_rt_sync_flags([false, false]),
+            vec![ChunkHwRtSync::None, ChunkHwRtSync::None]
+        );
+        assert!(plan_chunk_hw_rt_sync_flags([false; 0]).is_empty());
     }
 }
 
