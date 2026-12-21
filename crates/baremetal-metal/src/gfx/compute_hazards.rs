@@ -185,14 +185,15 @@ fn same_pipe_wave_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPE_WAVE").as_deref() == Ok("1"))
 }
 
-/// `BAREMETAL_COMPUTE_SYNTH_RAW_WAR_ONLY=1` (default off): keep all title barriers, fail-closed
-/// unknown barriers, and synthetic RAW/WAR hazards, while skipping pure synthetic WAW-only
-/// overlaps where the title issued no D3D12 UAV barrier.
+/// `BAREMETAL_COMPUTE_SYNTH_WAW_BUFFERS_ONLY=1` (default off): keep every synthetic buffer WAW
+/// barrier (preserving cross-pipeline RMW/histogram ordering like clear -> atomic-add), while
+/// narrowing pure-WAW synthetic barriers to `Buffers` scope when `!wave_reads_typed` so they do
+/// not flush the GPU L1 texture cache (`owed_tex_write` stays pending for the next title barrier).
 #[inline]
-fn synth_raw_war_only_enabled() -> bool {
+fn synth_waw_buffers_only_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("BAREMETAL_COMPUTE_SYNTH_RAW_WAR_ONLY").as_deref() == Ok("1")
+        std::env::var("BAREMETAL_COMPUTE_SYNTH_WAW_BUFFERS_ONLY").as_deref() == Ok("1")
     })
 }
 
@@ -1639,7 +1640,8 @@ fn plan_with_mode_scratch<'d, 'r>(
     let depgraph = *DEPGRAPH.get_or_init(|| baremetal_core::switches::COMPUTE_DEPGRAPH.on())
         && !(baremetal_core::switch_on!(baremetal_core::switches::HAZARD_UNTRACKED) && buffer_barriers);
     let same_pipe_wave = same_pipe_free && same_pipe_wave_enabled();
-    let synth_raw_war_only = synth_raw_war_only_enabled();
+    let synth_waw_buffers_only = synth_waw_buffers_only_enabled();
+    let mut is_synthetic_waw_only: Vec<bool> = Vec::with_capacity(dispatches.len());
     let trace_pairs = trace_synth_pairs_enabled();
     let mut wave_by_pipe: Vec<(usize, IntervalSet)> = Vec::new();
     for d in dispatches {
@@ -1653,6 +1655,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         let mut range_needs_tex = false;
         let mut range_writes_tex = false;
         let mut synthetic_conflict = false;
+        let mut synthetic_waw_only = false;
         if buffer_barriers {
             next.clear();
             if trace {
@@ -1682,12 +1685,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
             // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
             // `same_pipe_wave`: elide when every conflicting prior in the wave shares `d_pipe`.
-            let has_conflict = if synth_raw_war_only {
-                wave.conflicts_raw_war(next)
-            } else {
-                wave.conflicts_with(next)
-            };
-            if !barrier && !depgraph && has_conflict {
+            if !barrier && !depgraph && wave.conflicts_with(next) {
                 if same_pipe {
                     if trace_pairs {
                         record_synth_pair_and_maybe_log(1);
@@ -1704,6 +1702,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     } else {
                         barrier = true;
                         synthetic_conflict = true;
+                        synthetic_waw_only = synth_waw_buffers_only && !wave.conflicts_raw_war(next);
                         if trace_pairs {
                             record_synth_pair_and_maybe_log(3);
                         }
@@ -1755,7 +1754,9 @@ fn plan_with_mode_scratch<'d, 'r>(
         }
         previous_unknown = unknown;
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
-        is_synthetic.push(synthetic_conflict && before.is_set() && !recorded.is_set());
+        let is_synth = synthetic_conflict && before.is_set() && !recorded.is_set();
+        is_synthetic.push(is_synth);
+        is_synthetic_waw_only.push(is_synth && synthetic_waw_only);
         // Image-only unknown still barriers via `unknown`, but must not block Buffers-only (#211).
         let needs_tex = !buffer_barriers
             || dispatch_needs_tex_barrier(d, range_needs_tex)
@@ -1909,6 +1910,13 @@ fn plan_with_mode_scratch<'d, 'r>(
                 {
                     narrow = true;
                     narrowed_via_raw_waw = true;
+                } else if synth_waw_buffers_only
+                    && is_synthetic_waw_only[start]
+                    && !wave_reads_typed
+                {
+                    // Pure buffer-WAW synthetic barrier: keep the Buffers barrier (e.g. histogram
+                    // clear -> atomic-add), while leaving `owed_tex_write` for the next title barrier.
+                    narrow = true;
                 } else if defer_synth != 0 && is_synthetic[start] && owed_tex_write {
                     if !wave_tex
                         || synthetic_raw_waw_safe_despite_wave_tex(
