@@ -4252,7 +4252,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
         self.hot_keys.iter().any(|k| {
             self.textures.get(k).is_some_and(|t| {
-                t.hot_until > self.sync_serial
+                // `u64::MAX` means awaiting first rewrite (`uploads == 1`), not an actively decoded movie plane.
+                t.hot_until != u64::MAX
+                    && t.hot_until > self.sync_serial
                     && !t.is_glyph_cache()
                     && !t.info.render_target()
                     && !t.kept_from_memory()

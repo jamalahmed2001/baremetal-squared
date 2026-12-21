@@ -458,9 +458,18 @@ fn probes_once_a_frame_keeps_per_submission_probes_while_movie_plane_is_hot() {
         tr.info.format = 61;
         tr.hot_until = t.sync_serial;
     }
+    // Static 1-mip textures awaiting their first rewrite (`hot_until == u64::MAX`) are NOT active movie planes.
+    {
+        let tr = t.textures.get_mut(&0).unwrap();
+        tr.info.format = 61;
+        tr.hot_until = u64::MAX;
+    }
     assert!(!t.has_active_movie_plane());
-    assert!(t.take_probe_round(9));
-    assert!(!t.take_probe_round(9));
+    assert!(t.take_probe_round(10));
+    assert!(
+        !t.take_probe_round(10),
+        "u64::MAX awaiting-first-write texture must not disable PROBE_ONCE_A_FRAME"
+    );
 }
 
 #[test]
