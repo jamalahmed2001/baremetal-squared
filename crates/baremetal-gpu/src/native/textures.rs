@@ -2191,11 +2191,7 @@ unsafe fn copy_volatile(src: *const u8, out: &mut [u8]) {
     }
 }
 
-/// Reads multiple small `sample_len`-byte probe windows at `offsets` relative to `at` under a
-/// single `PoolTable` linear-mapping lock when `[at, at + size)` lies contiguously in one pool.
-/// Returns `false` (without calling `seen`) when the range is scattered or outside pools so the
-/// caller falls back cleanly to per-sample `read_plain` / `safe_read`.
-#[cfg(target_os = "macos")]
+#[cfg(test)]
 fn read_plain_samples(
     mem: &PoolTable,
     at: usize,
@@ -2205,33 +2201,20 @@ fn read_plain_samples(
     scratch: &mut [u8],
     mut seen: impl FnMut(&[u8]) -> std::ops::ControlFlow<()>,
 ) -> bool {
-    if size == 0 || offsets.is_empty() {
-        return true;
-    }
-    let mut visited = 0usize;
-    let ok = mem.with_linear_mapping(at as u64, size as u64, |pool, base, _| {
-        if pool.base == 0 {
-            return false;
-        }
+    mem.with_linear_mapping(at as u64, size as u64, |_, src, _| {
         for &off in offsets {
-            let n = sample_len.min(size - off).min(scratch.len());
-            // SAFETY: `off + n <= size` and `base..base + size` is held stable in one live pool
-            // mapping while `with_linear_mapping` holds the `PoolTable` lock.
-            unsafe { copy_volatile(base.add(off), &mut scratch[..n]) };
-            visited += 1;
+            let n = sample_len.min(size.saturating_sub(off));
+            if n == 0 {
+                continue;
+            }
+            // SAFETY: `with_linear_mapping` guarantees `[src, src + size)` is valid and `off + n <= size`.
+            unsafe { copy_volatile(src.add(off), &mut scratch[..n]) };
             if seen(&scratch[..n]).is_break() {
                 break;
             }
         }
-        true
-    }) == Some(true);
-    if ok && visited > 0 {
-        baremetal_metal::frame_time::count(
-            baremetal_metal::frame_time::Metric::PlainReads,
-            visited as u64,
-        );
-    }
-    ok
+    })
+    .is_some()
 }
 
 /// Whether `PROBE_SAMPLE` bytes in the middle (or in the coarsest mips of a mipmapped texture
@@ -2284,8 +2267,8 @@ fn probe_nonzero(
         && let Some(mem) = memory
     {
         let mut found = false;
-        if read_plain_samples(mem, at, size, &offsets[..count], PROBE_SAMPLE, scratch, |b| {
-            if !is_all_zero(b) {
+        if mem.read_probe_samples(at, size, &offsets[..count], PROBE_SAMPLE, scratch, |bytes, _| {
+            if bytes.is_some_and(|b| !is_all_zero(b)) {
                 found = true;
                 std::ops::ControlFlow::Break(())
             } else {
@@ -2375,8 +2358,14 @@ fn probe_read(
     #[cfg(target_os = "macos")]
     if plain
         && let Some(mem) = memory
-        && read_plain_samples(mem, at, size, &offsets[..count], PROBE_SAMPLE, scratch, |b| {
-            seen(b);
+        && mem.read_probe_samples(at, size, &offsets[..count], PROBE_SAMPLE, scratch, |bytes, n| {
+            match bytes {
+                Some(b) => seen(b),
+                None => {
+                    static ZEROS: [u8; PROBE_SAMPLE] = [0u8; PROBE_SAMPLE];
+                    seen(&ZEROS[..n]);
+                }
+            }
             std::ops::ControlFlow::Continue(())
         })
     {
@@ -6026,6 +6015,93 @@ fn blank_probe_jobs_caps_snapshot_and_uses_probe_budget() {
         "must not dump PROBE_JOBS blank reads every submit"
     );
     assert_eq!(snap.budget, probe_budget(), "must honor PROBE_BUDGET_US");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn probe_nonzero_and_probe_hash_use_scatter_pool_and_fail_closed_for_non_pool() {
+    use super::memory::{PoolInfo, PoolObserver as _};
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    const SIZE: usize = 0x1_0000; // 64 KiB (> PROBE_PAGES * PROBE_SAMPLE = 2048)
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 128,
+        height: 128,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+
+    // Partially-mapped multi-pool GPU texture at an unmapped fake title VA (cannot succeed via safe_read):
+    // [0x0000..0x8000) unmapped sparse hole, [0x8000..0xC000) pool 1 (0x3C), [0xC000..0x10000) pool 2 (0x5E).
+    let p1_mem = vec![0x3Cu8; 0x4000];
+    let p2_mem = vec![0x5Eu8; 0x4000];
+    let table = PoolTable::default();
+    let p1 = PoolInfo { id: 1, base: p1_mem.as_ptr() as usize, len: p1_mem.len(), memory_entry: None };
+    let p2 = PoolInfo { id: 2, base: p2_mem.as_ptr() as usize, len: p2_mem.len(), memory_entry: None };
+    table.pool_created(&p1);
+    table.pool_created(&p2);
+    let va = 0x7100_0000usize;
+    table.mapped(va + 0x8000, 0x4000, &p1, 0);
+    table.mapped(va + 0xC000, 0x4000, &p2, 0);
+
+    let mut scratch = Vec::new();
+    assert!(
+        probe_nonzero(Some(&table), va, SIZE, &layout, &mut scratch),
+        "partially-mapped multi-pool GPU texture must probe nonzero via userspace PoolTable"
+    );
+
+    // Reference buffer with identical bytes (zeros for unmapped hole, 0x3C for pool 1, 0x5E for pool 2).
+    let mut expected_buf = vec![0u8; SIZE];
+    expected_buf[0x8000..0xC000].fill(0x3C);
+    expected_buf[0xC000..SIZE].fill(0x5E);
+    let got_hash = probe_hash(Some(&table), va, SIZE, Some(&layout), false, true, &mut scratch);
+    let expected_hash = probe_hash(
+        None,
+        expected_buf.as_ptr() as usize,
+        SIZE,
+        Some(&layout),
+        false,
+        false,
+        &mut scratch,
+    );
+    assert_eq!(
+        got_hash, expected_hash,
+        "partial multi-pool probe_hash must match reference bit-for-bit without safe_read"
+    );
+
+    // Non-pool readable host buffer: MUST fail closed to safe_read and read exact bytes.
+    let mut host_buf = vec![0u8; SIZE];
+    host_buf[0x8000..0x8100].fill(0x77);
+    assert!(
+        probe_nonzero(Some(&table), host_buf.as_ptr() as usize, SIZE, &layout, &mut scratch),
+        "non-pool readable host memory must fail closed to safe_read"
+    );
+    let host_via_table = probe_hash(
+        Some(&table),
+        host_buf.as_ptr() as usize,
+        SIZE,
+        Some(&layout),
+        false,
+        false,
+        &mut scratch,
+    );
+    let host_direct = probe_hash(
+        None,
+        host_buf.as_ptr() as usize,
+        SIZE,
+        Some(&layout),
+        false,
+        false,
+        &mut scratch,
+    );
+    assert_eq!(host_via_table, host_direct);
+    let _ = (p1_mem, p2_mem, expected_buf, host_buf);
 }
 #[cfg(target_os = "macos")]
 struct ProbeJob {

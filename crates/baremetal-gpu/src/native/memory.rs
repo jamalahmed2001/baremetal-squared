@@ -1270,6 +1270,189 @@ impl PoolTable {
         true
     }
 
+    /// Reads multiple small `sample_len`-byte probe windows at `offsets` relative to `addr` under
+    /// a single [`Self::read`] lock, handling single-pool, multi-pool scatter-mapped, and
+    /// partially-mapped (unmapped sparse/streaming top-mip) title GPU textures without kernel
+    /// syscalls.
+    ///
+    /// Fail-closed soundness invariant: returns `false` (without calling `seen`) whenever
+    /// `[addr, addr + size)` has zero overlapping live pool mappings or any overlapping pool lacks
+    /// a valid host `base` (`pool.base == 0` / out-of-bounds offset), so non-pool readable host
+    /// memory always falls back to [`super::safe_read`]. When `[addr, addr + size)` overlaps at
+    /// least one live pool mapping, unmapped sample windows inside that GPU texture reservation
+    /// invoke `seen(None, n)` with zero syscalls; mapped/partial windows invoke
+    /// `seen(Some(&scratch[..n]), n)`.
+    pub fn read_probe_samples(
+        &self,
+        addr: usize,
+        size: usize,
+        offsets: &[usize],
+        sample_len: usize,
+        scratch: &mut [u8],
+        mut seen: impl FnMut(Option<&[u8]>, usize) -> std::ops::ControlFlow<()>,
+    ) -> bool {
+        if size == 0 || offsets.is_empty() {
+            return true;
+        }
+        if scratch.is_empty() || offsets.iter().any(|&off| off >= size) {
+            return false;
+        }
+        let Some(end) = addr.checked_add(size) else {
+            return false;
+        };
+        let count_hits = |_visited: usize| {
+            #[cfg(target_os = "macos")]
+            if _visited > 0 {
+                baremetal_metal::frame_time::count(
+                    baremetal_metal::frame_time::Metric::PlainReads,
+                    _visited as u64,
+                );
+            }
+        };
+        let g = self.read();
+        // Fast path: entire `[addr, end)` lives in one contiguous pool mapping.
+        if let Some((&at, m)) = g.maps.range(..=addr).next_back()
+            && m.len > 0
+            && addr >= at
+            && end <= at.saturating_add(m.len)
+            && let Some(pool) = g.pools.get(&m.pool)
+            && pool.base != 0
+            && m.offset
+                .checked_add(addr - at)
+                .and_then(|o| o.checked_add(size))
+                .is_some_and(|e| e <= pool.len)
+        {
+            let base = pool.base + m.offset + (addr - at);
+            let mut visited = 0usize;
+            for &off in offsets {
+                let n = sample_len.min(size - off).min(scratch.len());
+                // SAFETY: `base + off..+n` sits inside the validated live pool mapping held under `g`.
+                unsafe { copy_volatile((base + off) as *const u8, &mut scratch[..n]) };
+                visited += 1;
+                if seen(Some(&scratch[..n]), n).is_break() {
+                    break;
+                }
+            }
+            count_hits(visited);
+            return true;
+        }
+        // Fail-closed check: `[addr, end)` must overlap at least one live pool mapping and every
+        // overlapping pool must have a valid host backing range.
+        let before = g
+            .maps
+            .range(..addr)
+            .next_back()
+            .filter(|&(&a, m)| a.saturating_add(m.len) > addr);
+        let mut any_pool = false;
+        for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
+            let Some(pool) = (m.len > 0).then(|| g.pools.get(&m.pool)).flatten() else {
+                continue;
+            };
+            let start = addr.max(a);
+            let stop = end.min(a.saturating_add(m.len));
+            if start >= stop {
+                continue;
+            }
+            let rel = start - a;
+            let seg_len = stop - start;
+            if pool.base == 0
+                || m.offset
+                    .checked_add(rel)
+                    .and_then(|o| o.checked_add(seg_len))
+                    .is_none_or(|e| e > pool.len)
+            {
+                return false;
+            }
+            any_pool = true;
+        }
+        if !any_pool {
+            return false;
+        }
+        // Multi-pool or partially-mapped GPU texture: read mapped spans via `copy_volatile`,
+        // zero-fill partial unmapped gaps, and report fully unmapped windows as `None` (0 syscalls).
+        let mut visited = 0usize;
+        let mut cached: Option<(usize, usize, usize)> = None;
+        for &off in offsets {
+            let sample_addr = addr + off;
+            let n = sample_len.min(size - off).min(scratch.len());
+            let sample_end = sample_addr + n;
+            if let Some((c_at, c_end, c_base)) = cached
+                && sample_addr >= c_at
+                && sample_end <= c_end
+            {
+                // SAFETY: `[sample_addr, sample_end)` lies in the cached validated mapping under `g`.
+                unsafe { copy_volatile((c_base + (sample_addr - c_at)) as *const u8, &mut scratch[..n]) };
+                visited += 1;
+                if seen(Some(&scratch[..n]), n).is_break() {
+                    break;
+                }
+                continue;
+            }
+            if let Some((&a, m)) = g.maps.range(..=sample_addr).next_back()
+                && m.len > 0
+                && sample_addr >= a
+                && sample_end <= a.saturating_add(m.len)
+                && let Some(pool) = g.pools.get(&m.pool)
+                && pool.base != 0
+            {
+                let c_base = pool.base + m.offset;
+                cached = Some((a, a.saturating_add(m.len), c_base));
+                // SAFETY: validated above and held stable under `g`.
+                unsafe { copy_volatile((c_base + (sample_addr - a)) as *const u8, &mut scratch[..n]) };
+                visited += 1;
+                if seen(Some(&scratch[..n]), n).is_break() {
+                    break;
+                }
+                continue;
+            }
+            let s_before = g
+                .maps
+                .range(..sample_addr)
+                .next_back()
+                .filter(|&(&a, m)| a.saturating_add(m.len) > sample_addr);
+            let mut cur = sample_addr;
+            let mut any_in_sample = false;
+            for (&a, m) in s_before.into_iter().chain(g.maps.range(sample_addr..sample_end)) {
+                let Some(pool) = (m.len > 0).then(|| g.pools.get(&m.pool)).flatten() else {
+                    continue;
+                };
+                let start = sample_addr.max(a).max(cur);
+                let stop = sample_end.min(a.saturating_add(m.len));
+                if start >= stop {
+                    continue;
+                }
+                if cur < start {
+                    scratch[cur - sample_addr..start - sample_addr].fill(0);
+                }
+                let rel = start - a;
+                let seg_len = stop - start;
+                // SAFETY: every overlapping pool mapping in `[addr, end)` was bounds-checked above.
+                unsafe {
+                    copy_volatile(
+                        (pool.base + m.offset + rel) as *const u8,
+                        &mut scratch[start - sample_addr..stop - sample_addr],
+                    );
+                }
+                visited += 1;
+                any_in_sample = true;
+                cur = stop;
+            }
+            let flow = if any_in_sample {
+                if cur < sample_end {
+                    scratch[cur - sample_addr..n].fill(0);
+                }
+                seen(Some(&scratch[..n]), n)
+            } else {
+                seen(None, n)
+            };
+            if flow.is_break() {
+                break;
+            }
+        }
+        count_hits(visited);
+        true
+    }
+
     /// [`Self::read_plain`] of any length without holding the table's lock while copying
     /// (`BAREMETAL_POOL_READS=1`): title threads that map and unmap memory never wait for it.
     ///
@@ -2650,6 +2833,81 @@ mod plain_read_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod plain_read_cost {
     use super::*;
+
+    #[test]
+    fn read_probe_samples_handles_partial_and_multi_pool_and_fails_closed_for_non_pool() {
+        let mut p1_mem = vec![0u8; 0x2000];
+        let mut p2_mem = vec![0u8; 0x2000];
+        p1_mem[0x000..0x100].fill(0xA1);
+        p1_mem[0xF80..0x1000].fill(0xB2);
+        p2_mem[0x000..0x080].fill(0xC3);
+        p2_mem[0x400..0x500].fill(0xD4);
+        p2_mem[0xF80..0x1000].fill(0xE5);
+
+        let t = PoolTable::default();
+        let p1 = PoolInfo {
+            id: 1,
+            base: p1_mem.as_ptr() as usize,
+            len: p1_mem.len(),
+            memory_entry: None,
+        };
+        let p2 = PoolInfo {
+            id: 2,
+            base: p2_mem.as_ptr() as usize,
+            len: p2_mem.len(),
+            memory_entry: None,
+        };
+        t.pool_created(&p1);
+        t.pool_created(&p2);
+        // Virtual texture at 0x7000_0000..0x7000_4000:
+        //   [0x0000..0x1000) unmapped top mip (sparse hole)
+        //   [0x1000..0x2000) mapped to p1[0..0x1000)
+        //   [0x2000..0x3000) mapped to p2[0..0x1000) (multi-pool boundary at 0x2000)
+        //   [0x3000..0x4000) unmapped tail gap
+        let va = 0x7000_0000usize;
+        t.mapped(va + 0x1000, 0x1000, &p1, 0);
+        t.mapped(va + 0x2000, 0x1000, &p2, 0);
+
+        // Offsets: unmapped top mip, p1 start, cross-pool boundary (p1 end + p2 start), p2 body,
+        // partial-end straddling mapped->unmapped, fully unmapped tail.
+        let offsets = [0x0100, 0x1000, 0x1F80, 0x2400, 0x2F80, 0x3200];
+        let mut scratch = [0u8; 256];
+        let mut got: Vec<(Option<Vec<u8>>, usize)> = Vec::new();
+        let handled = t.read_probe_samples(va, 0x4000, &offsets, 256, &mut scratch, |bytes, n| {
+            got.push((bytes.map(|b| b.to_vec()), n));
+            std::ops::ControlFlow::Continue(())
+        });
+        assert!(handled, "partially-mapped multi-pool GPU texture must be handled in userspace");
+        assert_eq!(got.len(), 6);
+        assert_eq!(got[0], (None, 256), "unmapped top mip returns None with 0 syscalls");
+        assert_eq!(got[1], (Some(vec![0xA1; 256]), 256));
+        let mut boundary = vec![0xB2; 128];
+        boundary.extend(std::iter::repeat_n(0xC3, 128));
+        assert_eq!(got[2], (Some(boundary), 256), "cross-pool boundary copies both pools");
+        assert_eq!(got[3], (Some(vec![0xD4; 256]), 256));
+        let mut partial_end = vec![0xE5; 128];
+        partial_end.extend(std::iter::repeat_n(0x00, 128));
+        assert_eq!(got[4], (Some(partial_end), 256), "mapped->unmapped straddle copies mapped prefix and zeroes gap");
+        assert_eq!(got[5], (None, 256), "unmapped tail returns None with 0 syscalls");
+
+        // Non-pool host address: MUST return false without invoking `seen` so caller falls back to safe_read.
+        let non_pool = vec![0x5Au8; 0x2000];
+        let mut called = false;
+        let handled_non_pool = t.read_probe_samples(
+            non_pool.as_ptr() as usize,
+            non_pool.len(),
+            &[0, 0x400],
+            256,
+            &mut scratch,
+            |_, _| {
+                called = true;
+                std::ops::ControlFlow::Continue(())
+            },
+        );
+        assert!(!handled_non_pool, "non-pool host memory must fail closed to safe_read");
+        assert!(!called, "seen must not be invoked when failing closed");
+        let _ = (p1_mem, p2_mem, non_pool);
+    }
 
     #[test]
     #[ignore = "a timing, run by hand"]
