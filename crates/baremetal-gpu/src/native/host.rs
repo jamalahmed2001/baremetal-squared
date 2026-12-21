@@ -5847,7 +5847,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     }
                 };
-                if super::textures::helpers::run(&work) {
+                // Under `BAREMETAL_OFFLOCK_PREP=1` / `BAREMETAL_TITLE_SPLIT=1`, release `TITLE`
+                // under `PREP_GATE` while the 6 persistent workers read volatile heap records,
+                // revalidate stamps atomically, and pre-resolve `mirror_cache` hits. When neither
+                // switch is on, `with_title_unlocked` calls `helpers::run` inline with zero overhead.
+                let ran_parallel = super::glue::with_title_unlocked(|| {
+                    super::textures::helpers::run(&work)
+                });
+                if ran_parallel {
                     if any_guest_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     }
@@ -7258,11 +7265,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && (end.saturating_sub(*at) >= 128 || super::offlock_prep::unlock_checking());
                 #[cfg(not(target_os = "macos"))]
                 let offlock_prep = false;
-                if offlock_prep {
+                let ordered_batch = batch.as_ref().and_then(|b| {
+                    self.clean_tables
+                        .ordered_slots(table, dependencies)
+                        .map(|ord| (b, ord))
+                });
+                #[cfg(target_os = "macos")]
+                let use_parallel_tiled_guest = super::offlock_prep::prefer_parallel_tiled_guest(
+                    super::offlock_prep::unlock_checking(),
+                    loads,
+                    guest_heap,
+                    end <= h.count,
+                    ordered_batch.is_some(),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let use_parallel_tiled_guest =
+                    loads && guest_heap && end <= h.count && ordered_batch.is_none();
+                if use_parallel_tiled_guest {
+                    // Restores 6-thread `classify_changes_tiled_guest` + worker `pre_cached`
+                    // `mirror_cache` lookups even when `OFFLOCK_PREP=1` / `TITLE_SPLIT=1` is on
+                    // (`classify_changes_tiled_guest_with` unlocks TITLE under `PREP_GATE`).
+                    self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved, fast);
+                } else if offlock_prep {
                     // s334: stamp-select on owned snaps with TITLE released; classify only hits.
-                    let indices: Vec<usize> = if let Some(batch) = batch.as_ref()
-                        && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
-                    {
+                    let indices: Vec<usize> = if let Some((batch, ordered)) = ordered_batch {
                         let all = batch.ordered_slots(table.1, ordered);
                         let lo = all.partition_point(|&i| i < *at);
                         let hi = all.partition_point(|&i| i < end);
@@ -7290,15 +7316,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         saved,
                         record_of,
                     );
-                } else if let Some(batch) = batch.as_ref()
-                    && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
-                {
+                } else if let Some((batch, ordered)) = ordered_batch {
                     let all = batch.ordered_slots(table.1, ordered);
                     let lo = all.partition_point(|&i| i < *at);
                     let hi = all.partition_point(|&i| i < end);
                     self.classify_changes(h, all[lo..hi].iter().copied(), dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
-                } else if loads && guest_heap && end <= h.count {
-                    self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved, fast);
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 }
@@ -13803,6 +13825,248 @@ mod tests {
         );
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
+            assert_eq!(i_a, i_b);
+            assert_eq!(r_a, r_b);
+            assert_eq!(tag(k_a), tag(k_b), "slot {i_a} kind mismatch");
+            if let (Quick::Cached(a), Quick::Cached(b)) = (k_a, k_b) {
+                assert!(Rc::ptr_eq(&hits_par[*a as usize], &hits_ser[*b as usize]));
+            }
+        }
+        let _ = slots;
+    }
+
+    /// Under `BAREMETAL_OFFLOCK_PREP=1` / `BAREMETAL_TITLE_SPLIT=1`, the restored 6-thread
+    /// parallel `classify_changes_tiled_guest` path (with `TITLE` unlocked under `PREP_GATE`)
+    /// produces bit-identical classifications and `CachedMirror` hits vs serial `select_changed`
+    /// + `classify_changes` across a 1024-slot multi-tile guest heap.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn offlock_prep_parallel_tiled_guest_matches_serial_bit_for_bit() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use super::super::offlock_prep::{prefer_parallel_tiled_guest, with_unlock_for_test};
+        use mirror_cache::PrepMode;
+
+        // Routing predicate truth table.
+        assert!(prefer_parallel_tiled_guest(false, true, true, true, false));
+        assert!(!prefer_parallel_tiled_guest(true, true, true, true, false));
+        assert!(!prefer_parallel_tiled_guest(false, false, true, true, false));
+        assert!(!prefer_parallel_tiled_guest(false, true, false, true, false));
+        assert!(!prefer_parallel_tiled_guest(false, true, true, false, false));
+        assert!(!prefer_parallel_tiled_guest(false, true, true, true, true));
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::Off);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        h.memory.mapped(
+            0x7100_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3100_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 1024;
+        let mut slots = vec![0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let tex_key = 0xCAFE_0001usize;
+        h.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            start,
+        );
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&binding));
+        let cached_rec = record_at(start);
+        assert!(h.mirror_cache.borrow().contains_key(&cached_rec));
+
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+
+        for i in 0..N {
+            let at = start + (i as u64) * 32;
+            match i % 6 {
+                0 => {
+                    // Cached SRV (worker-side `pre_cached` lookup).
+                    // SAFETY: `slots` backs `heap` for the duration of this test.
+                    unsafe {
+                        (at as *mut [u8; 12]).write_unaligned(cached_rec);
+                    }
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                1 => {
+                    // Foreign non-view bytes.
+                    slots[i * 8] = 0xDEAD_BEEF;
+                    slots[i * 8 + 1] = 7;
+                    heap.mirrored.borrow_mut().remove(&i);
+                    heap.clear_cleared_zero(i);
+                }
+                2 => {
+                    // Fresh CBV (Quick::Buffer).
+                    record(
+                        at,
+                        View::Constant(0x7100_0000 + ((i % 200) as u64) * 256, 256),
+                    );
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                3 => {
+                    // Fresh uncached SRV (Quick::General).
+                    let other = 0xCAFE_1000 + i;
+                    let t = h
+                        .backend
+                        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+                        .unwrap();
+                    h.register_texture(other, &Rc::new(t));
+                    let mut d = [0u32; 10];
+                    (d[0], d[1], d[5]) = (28, 4, 1);
+                    crate::descriptor::create_srv(
+                        std::ptr::null(),
+                        other as crate::object::This,
+                        &d,
+                        at,
+                    );
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                4 => {
+                    // Stale stamp over zeroed bytes (Nothing::Empty).
+                    slots[i * 8..i * 8 + 8].fill(0);
+                    heap.mirrored.borrow_mut().insert(
+                        i,
+                        MirrorStamp::new(
+                            [0x11; 12],
+                            deps.memory,
+                            deps.resources,
+                            false,
+                            false,
+                            false,
+                            None,
+                        ),
+                    );
+                }
+                _ => {
+                    // Unchanged current stamp (must be skipped).
+                    // SAFETY: `slots` backs `heap` for the duration of this test.
+                    unsafe {
+                        (at as *mut [u8; 12]).write_unaligned(cached_rec);
+                    }
+                    heap.mirrored.borrow_mut().insert(
+                        i,
+                        MirrorStamp::new(
+                            cached_rec,
+                            deps.memory,
+                            deps.resources,
+                            false,
+                            false,
+                            false,
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Recompute `deps` and re-stamp unchanged/stale entries at the final `resources_epoch`.
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+        for i in 0..N {
+            if i % 6 == 4 || i % 6 == 5 {
+                let rec = if i % 6 == 4 { [0x11; 12] } else { cached_rec };
+                heap.mirrored.borrow_mut().insert(
+                    i,
+                    MirrorStamp::new(rec, deps.memory, deps.resources, false, false, false, None),
+                );
+            }
+        }
+
+        // 1. Serial offlock fallback: select_changed_indices_serial + classify_changes.
+        let indices: Vec<usize> = (0..N).collect();
+        let records: Vec<[u8; 12]> = indices
+            .iter()
+            .map(|&i| h.scan_record(&heap, i, true, None, true).0)
+            .collect();
+        let changed = h.select_changed_indices_serial(&heap, &indices, &records, deps);
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        h.classify_changes(
+            &heap,
+            changed.iter().map(|&i| indices[i]),
+            deps,
+            &mut quick_ser,
+            Some(&mut hits_ser),
+            None,
+            |i| h.scan_record(&heap, i, true, None, true),
+        );
+
+        // 2. Parallel offlock tiled-guest path under `unlock_enabled() == true`.
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        with_unlock_for_test(true, || {
+            h.classify_changes_tiled_guest(
+                &heap,
+                0,
+                N,
+                deps,
+                &mut quick_par,
+                &mut hits_par,
+                None,
+                PrepMode::Off,
+            );
+        });
+
+        fn tag(q: &Quick) -> u8 {
+            match q {
+                Quick::Cached(_) => 0,
+                Quick::Buffer { .. } => 1,
+                Quick::Nothing { kind: Nothing::Empty, .. } => 2,
+                Quick::Nothing { kind: Nothing::Foreign, .. } => 3,
+                Quick::Nothing { .. } => 4,
+                Quick::General => 5,
+                Quick::VerifyForeign => 6,
+            }
+        }
+
+        assert_eq!(quick_par.len(), quick_ser.len());
+        assert!(quick_par.len() < N, "unchanged stamped entries must be skipped");
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        assert!(quick_par
+            .iter()
+            .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Foreign, .. })));
+        assert!(quick_par
+            .iter()
+            .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Empty, .. })));
         for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
             assert_eq!(i_a, i_b);
             assert_eq!(r_a, r_b);

@@ -53,13 +53,48 @@ pub(crate) fn title_split_checking() -> bool {
     *ON.get_or_init(|| matches!(std::env::var("BAREMETAL_TITLE_SPLIT").as_deref(), Ok("check")))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_UNLOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only scope that forces `unlock_enabled()` on or off without mutating process env.
+#[cfg(test)]
+pub(crate) fn with_unlock_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    TEST_UNLOCK.with(|c| {
+        let prev = c.replace(Some(on));
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
 /// Unlock path active: OFFLOCK_PREP or TITLE_SPLIT.
 pub(crate) fn unlock_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNLOCK.with(|c| c.get()) {
+        return on;
+    }
     enabled() || title_split_enabled()
 }
 
 pub(crate) fn unlock_checking() -> bool {
     checking() || title_split_checking()
+}
+
+/// Whether `remirror_tables` should route straight to the 6-thread parallel
+/// `classify_changes_tiled_guest` path (which releases `TITLE` under `PREP_GATE` around its
+/// worker scan when `unlock_enabled()` is on) instead of the single-threaded
+/// `select_changed_offlock` + `classify_changes` fallback.
+#[inline]
+pub(crate) fn prefer_parallel_tiled_guest(
+    checking: bool,
+    loads: bool,
+    guest_heap: bool,
+    in_bounds: bool,
+    has_ordered: bool,
+) -> bool {
+    !checking && loads && guest_heap && in_bounds && !has_ordered
 }
 
 struct PrepGate {
