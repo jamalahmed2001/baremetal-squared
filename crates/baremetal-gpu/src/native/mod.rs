@@ -49,6 +49,7 @@ mod entries;
 mod fence_access;
 pub(super) mod exposure;
 pub(super) mod rcp_fast;
+pub(super) mod selective_isa;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;
 #[cfg(target_os = "macos")]
