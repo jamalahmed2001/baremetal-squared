@@ -2234,6 +2234,37 @@ fn filter(f: Filter) -> MTLSamplerMinMagFilter {
     }
 }
 
+/// `BAREMETAL_MIN_ANISOTROPY`: optional minimum anisotropic filtering level (`2..=16`, default off)
+/// applied to eligible trilinear/anisotropic non-comparison, non-reduction samplers for crisp angled textures.
+fn parse_min_anisotropy(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("1") => 0,
+        Some(other) => other
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 2)
+            .map(|n| n.min(16))
+            .unwrap_or(0),
+    }
+}
+
+fn min_anisotropy() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        parse_min_anisotropy(std::env::var("BAREMETAL_MIN_ANISOTROPY").ok().as_deref())
+    })
+}
+
+#[inline]
+fn effective_anisotropy(requested: usize, eligible: bool, min_aniso: usize) -> usize {
+    let base = requested.clamp(1, 16);
+    if eligible && min_aniso >= 2 {
+        base.max(min_aniso.min(16))
+    } else {
+        base
+    }
+}
+
 fn dynamic_sampler_descriptor(d: &SamplerDesc) -> Retained<MTLSamplerDescriptor> {
     let sd = MTLSamplerDescriptor::new();
     sd.setMinFilter(filter(d.min));
@@ -2250,7 +2281,16 @@ fn dynamic_sampler_descriptor(d: &SamplerDesc) -> Retained<MTLSamplerDescriptor>
         BorderColor::OpaqueBlack => MTLSamplerBorderColor::OpaqueBlack,
         BorderColor::OpaqueWhite => MTLSamplerBorderColor::OpaqueWhite,
     });
-    sd.setMaxAnisotropy(d.max_anisotropy.max(1));
+    let af_eligible = d.compare.is_none()
+        && d.reduction == SamplerReduction::WeightedAverage
+        && d.min == Filter::Linear
+        && d.mag == Filter::Linear
+        && d.mip == Filter::Linear;
+    sd.setMaxAnisotropy(effective_anisotropy(
+        d.max_anisotropy,
+        af_eligible,
+        min_anisotropy(),
+    ));
     if let Some(c) = d.compare {
         sd.setCompareFunction(compare(c));
     }
@@ -2324,11 +2364,15 @@ fn static_sampler(
     sd.setSAddressMode(mode(u));
     sd.setTAddressMode(mode(v));
     sd.setRAddressMode(mode(ww));
-    sd.setMaxAnisotropy(if aniso {
-        anisotropy.clamp(1, 16) as usize
-    } else {
-        1
-    });
+    let trilinear = (filter & 0x10 != 0) && (filter & 0x4 != 0) && (filter & 1 != 0);
+    let no_cmp_or_red = (filter & 0x180) == 0;
+    let af_eligible = no_cmp_or_red && (aniso || trilinear);
+    let req_aniso = if aniso { anisotropy as usize } else { 1 };
+    sd.setMaxAnisotropy(effective_anisotropy(
+        req_aniso,
+        af_eligible,
+        min_anisotropy(),
+    ));
     if filter & 0x80 != 0 {
         // `D3D12_COMPARISON_FUNC`, 1 (never) to 8 (always).
         let c = [
@@ -10759,6 +10803,24 @@ mod render_target_tests {
             !metal.same_attachment(&texture, &view(&texture, 0, 0)),
             "full array root vs one slice"
         );
+    }
+
+    #[test]
+    fn min_anisotropy_parser_and_eligibility_rules() {
+        assert_eq!(parse_min_anisotropy(None), 0);
+        assert_eq!(parse_min_anisotropy(Some("")), 0);
+        assert_eq!(parse_min_anisotropy(Some("0")), 0);
+        assert_eq!(parse_min_anisotropy(Some("1")), 0);
+        assert_eq!(parse_min_anisotropy(Some("8")), 8);
+        assert_eq!(parse_min_anisotropy(Some("16")), 16);
+        assert_eq!(parse_min_anisotropy(Some("32")), 16);
+        assert_eq!(parse_min_anisotropy(Some("bad")), 0);
+        // Eligible trilinear/aniso samplers upgrade to min_aniso; ineligible (point/cmp/reduction) stay untouched.
+        assert_eq!(effective_anisotropy(1, true, 16), 16);
+        assert_eq!(effective_anisotropy(4, true, 8), 8);
+        assert_eq!(effective_anisotropy(16, true, 8), 16);
+        assert_eq!(effective_anisotropy(1, false, 16), 1);
+        assert_eq!(effective_anisotropy(4, true, 0), 4);
     }
 
     /// `BAREMETAL_HAZARD_UNTRACKED`: device buffers/textures are Untracked; flag-off keeps Tracked.
