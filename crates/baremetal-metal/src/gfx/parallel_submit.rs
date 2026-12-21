@@ -98,6 +98,15 @@ pub(super) fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: 
     crate::encode_parallel::worker_count(max_chunks)
 }
 
+/// Cap workers so each chunk carries ≥ `MIN_WEIGHT_PER_CHUNK` ops; never reduces below 2.
+pub(super) fn cap_workers_by_weight(total_weight: usize, max_workers: usize) -> usize {
+    const MIN_WEIGHT_PER_CHUNK: usize = 8;
+    if max_workers <= 2 {
+        return max_workers;
+    }
+    (total_weight / MIN_WEIGHT_PER_CHUNK).max(2).min(max_workers)
+}
+
 /// `BAREMETAL_MAX_PASSES_PER_CB` (default 0 = off): opt-in passes-per-CB cap for watchdog splits.
 fn max_passes_per_cb() -> usize {
     #[cfg(test)]
@@ -549,7 +558,9 @@ impl Metal {
                 _ => 1,
             })
             .collect();
-        let chunks = crate::encode_parallel::plan_pass_chunks(&weights, max_workers);
+        let total_weight: usize = weights.iter().sum();
+        let eff_workers = cap_workers_by_weight(total_weight, max_workers);
+        let chunks = crate::encode_parallel::plan_pass_chunks(&weights, eff_workers);
         if chunks.len() < 2 {
             return None;
         }
@@ -7868,6 +7879,34 @@ mod hw_rt_chunk_sync_tests {
             vec![ChunkHwRtSync::None, ChunkHwRtSync::None]
         );
         assert!(plan_chunk_hw_rt_sync_flags([false; 0]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cb_budget_tests {
+    use super::cap_workers_by_weight;
+
+    #[test]
+    fn cap_workers_by_weight_clamps_down_for_light_submissions() {
+        assert_eq!(cap_workers_by_weight(8, 4), 2);
+        assert_eq!(cap_workers_by_weight(16, 4), 2);
+        assert_eq!(cap_workers_by_weight(24, 4), 3);
+    }
+
+    #[test]
+    fn cap_workers_by_weight_never_reduces_below_two() {
+        assert_eq!(cap_workers_by_weight(0, 4), 2);
+        assert_eq!(cap_workers_by_weight(1, 4), 2);
+        assert_eq!(cap_workers_by_weight(7, 4), 2);
+    }
+
+    #[test]
+    fn cap_workers_by_weight_does_not_cap_heavy_submissions_or_two_worker_base() {
+        assert_eq!(cap_workers_by_weight(32, 4), 4);
+        assert_eq!(cap_workers_by_weight(100, 4), 4);
+        assert_eq!(cap_workers_by_weight(1, 2), 2);
+        assert_eq!(cap_workers_by_weight(1000, 2), 2);
+        assert_eq!(cap_workers_by_weight(1, 1), 1);
     }
 }
 
