@@ -4745,6 +4745,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// result across submissions until an overlapping pool remap, the segment, or its
     /// dependencies change (unrelated remaps keep the cache via [`held_pool_gen_ok`]).
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) {
+        let _ = self.scan_held_in_stats(scan, once, age, hash_mode);
+    }
+
+    fn scan_held_in_stats(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) -> (u64, u64, u64) {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
         let mut rs = std::mem::take(&mut self.held_reval_scratch);
@@ -4758,7 +4762,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             rs.held.clear();
             self.held_reval_scratch = rs;
-            return;
+            return (0, 0, 0);
         };
         let serial = self.sync_serial;
         let pool_gen = self.host.memory().generation();
@@ -4767,7 +4771,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let mut cache = std::mem::take(&mut self.held_scanned);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         rs.pool_since.clear();
-        // Same-frame absorb after first validation — borrow segments, no Rc clone.
+        rs.held.clear();
+        let mut skipped = 0u64;
+        // Same-frame absorb after first validation — borrow warm segments with no Rc clone,
+        // and only clone/revalidate the remaining non-warm segments on partial warm hits.
         if skip_same_frame {
             let mut all_warm = true;
             rs.warm_keys.clear();
@@ -4788,24 +4795,24 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             &mut rs.pool_since,
                         )
                 });
-                if !warm {
+                if warm {
+                    rs.warm_keys.push(key);
+                } else {
                     all_warm = false;
-                    break;
+                    rs.held.push(Rc::clone(list));
                 }
-                rs.warm_keys.push(key);
             }
-            if all_warm {
-                let mut skipped = 0u64;
-                for &key in &rs.warm_keys {
-                    if let Some(e) = cache.get(&key) {
-                        e.6.pool_gen.set(pool_gen);
-                        skipped += 1;
-                        scan.absorb(self, &e.2);
-                    }
+            for &key in &rs.warm_keys {
+                if let Some(e) = cache.get(&key) {
+                    e.6.pool_gen.set(pool_gen);
+                    skipped += 1;
+                    scan.absorb(self, &e.2);
                 }
+            }
+            rs.warm_keys.clear();
+            if all_warm {
                 self.held_scanned = cache;
                 rs.held.clear();
-                rs.warm_keys.clear();
                 self.held_reval_scratch = rs;
                 #[cfg(target_os = "macos")]
                 {
@@ -4814,11 +4821,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     ft::count(Metric::BakeHeldRevalidated, 0);
                     ft::count(Metric::BakeHeldChanged, 0);
                 }
-                return;
+                return (0, skipped, 0);
             }
+        } else {
+            rs.held.extend(self.held.segments().cloned());
         }
-        rs.held.clear();
-        rs.held.extend(self.held.segments().cloned());
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
         let HeldRevalScratch {
@@ -4836,7 +4843,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         readable_heaps.clear();
         let (mut revalidated, mut changed) = (0u64, 0u64);
         let mut missed_segs = 0u64;
-        let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
+        let (mut scanned, mut missed) = (0u64, 0u64);
         let (mut races, mut twice_segs, mut twice_missed) = (0u64, 0u64, 0u64);
         let mut sub = self
             .held_scan_scratch
@@ -4974,6 +4981,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if missed != 0 {
             tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE or BAREMETAL_BAKE_HELD_ONCE: a skipped held segment would have missed textures");
         }
+        (scanned, skipped, revalidated)
     }
 
     #[cfg(test)]
@@ -8299,5 +8307,127 @@ mod tests {
         );
 
         drop((buf_bytes, views, other));
+    }
+
+    /// Partial same-frame warm hit: when 2 held segments are already warm for `cur_frame` and 1 is
+    /// new or dirty, the 2 warm segments must be absorbed directly (`revalidated == 0`, cache
+    /// serial untouched) while only the cold/dirty segment is scanned.
+    #[test]
+    fn held_scan_same_frame_absorbs_warm_segments_individually_around_dirty_segment() {
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Binding, NativeList, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        if !held_reval_once_a_frame() {
+            return;
+        }
+        if crate::frame::current() == 0 {
+            let mut token = 0u64;
+            let _ = crate::frame::wait(
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                2, // TOKEN_ON_TIMEOUT
+                &mut token,
+            );
+        }
+        let frame = crate::frame::current();
+        assert_ne!(frame, 0, "need a non-zero frame for same-frame held absorb");
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut buf_a = [0u32; 1024];
+        let mut buf_b = [0u32; 1024];
+        let mut buf_c = [0u32; 1024];
+        buf_a[1023] = 2;
+        buf_b[1023] = 4;
+        buf_c[1023] = 6;
+        let (va_a, va_b, va_c) = (0x20000usize, 0x30000usize, 0x40000usize);
+        for (id, va, buf) in [(10, va_a, &mut buf_a), (11, va_b, &mut buf_b), (12, va_c, &mut buf_c)] {
+            let pool = PoolInfo {
+                id,
+                base: buf.as_mut_ptr() as usize,
+                len: std::mem::size_of::<[u32; 1024]>(),
+                memory_entry: None,
+            };
+            mem.mapped(va, pool.len, &pool, 0);
+        }
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = [0u32; 8 * 8];
+        let records = views.as_mut_ptr();
+        let heap = t.host.heap(HeapKind::Resource, records as u64, 8).unwrap();
+
+        let make_list = |va: usize| {
+            let mut list = NativeList::<Recording>::default();
+            list.set_heaps(Some(&heap), None);
+            list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+            list.set_graphics_binding(Some(Rc::new(Binding {
+                heap: true,
+                views: vec![(1, ListView::Cbv)],
+                ..Default::default()
+            })));
+            list.set_graphics_root_table(0, &heap, 0);
+            list.set_graphics_root_view(1, va as u64);
+            list.draw_instanced(3, 1, 0, 0).unwrap();
+            Rc::new(list)
+        };
+
+        let seg_a = make_list(va_a);
+        let seg_b = make_list(va_b);
+        let seg_c = make_list(va_c);
+        let key_a = Rc::as_ptr(&seg_a) as usize;
+        let key_b = Rc::as_ptr(&seg_b) as usize;
+        let key_c = Rc::as_ptr(&seg_c) as usize;
+        t.held.push(1, Item::Segment(seg_a, Vec::new()));
+        t.held.push(1, Item::Segment(seg_b, Vec::new()));
+
+        let run = |t: &mut Title<Recording>| {
+            t.sync_serial += 1;
+            let mut scan = HeapDrawScan::new(mem.clone());
+            let stats = t.scan_held_in_stats(&mut scan, Some(false), None, HeldHashMode::Legacy);
+            let mut found = scan.found().0;
+            found.sort_unstable();
+            (found, stats)
+        };
+
+        // Initial scan warms segments A and B for `cur_frame`.
+        let (found, stats) = run(&mut t);
+        assert_eq!(found, vec![2, 4]);
+        assert_eq!(stats, (2, 0, 0));
+        let serial_a = t.held_scanned[&key_a].1;
+        let serial_b = t.held_scanned[&key_b].1;
+
+        // Add a brand-new 3rd segment C (`all_warm == false`) and mutate A's CBV in place without
+        // remapping its pool: A and B must absorb directly without re-hashing/revalidating.
+        buf_a[1023] = 1;
+        t.held.push(2, Item::Segment(seg_c, Vec::new()));
+        let (found, stats) = run(&mut t);
+        assert_eq!(found, vec![2, 4, 6]);
+        assert_eq!(stats, (1, 2, 0), "2 warm segments skipped with revalidated == 0, 1 new scanned");
+        assert_eq!(t.held_scanned[&key_a].1, serial_a);
+        assert_eq!(t.held_scanned[&key_b].1, serial_b);
+        let serial_c = t.held_scanned[&key_c].1;
+
+        // Mark segment C stale (`validated_frame = 0`) and dirty its CBV -> A & B still skip
+        // without revalidating while C is re-checked and rescanned accurately.
+        t.held_scanned[&key_c].6.validated_frame.set(0);
+        buf_c[1023] = 7;
+        let (found, stats) = run(&mut t);
+        assert_eq!(found, vec![2, 4, 7]);
+        assert_eq!(stats, (1, 2, 0), "2 warm segments skipped with revalidated == 0, 1 dirty rescanned");
+        assert_eq!(t.held_scanned[&key_a].1, serial_a);
+        assert_eq!(t.held_scanned[&key_b].1, serial_b);
+        assert_ne!(t.held_scanned[&key_c].1, serial_c);
+
+        // Next submit: all 3 warm -> fast zero-clone all_warm path.
+        let (found, stats) = run(&mut t);
+        assert_eq!(found, vec![2, 4, 7]);
+        assert_eq!(stats, (0, 3, 0));
+
+        drop((buf_a, buf_b, buf_c, views));
     }
 }
