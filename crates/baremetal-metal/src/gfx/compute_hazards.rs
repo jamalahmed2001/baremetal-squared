@@ -1345,16 +1345,6 @@ impl Wave {
         {
             return None;
         }
-        // Pool-resolve miss -> exact GPU-VA `[gpu, gpu + len)`. Host GPU addresses (guest-resolved
-        // first) stay sound under process-wide `va_aliases`: aliased title VAs share one host GPU
-        // address. Title-VA fast-path disjointness still requires `!va_aliases`.
-        let resolve_or_gpu = |gpu: u64, len: u64| -> Option<std::ops::Range<u64>> {
-            resolve(gpu, len).or_else(|| {
-                (gpu != 0 && len != 0)
-                    .then(|| gpu.checked_add(len).map(|end| gpu..end))
-                    .flatten()
-            })
-        };
         // Only require `root_heap_views` when a legacy whole-pool `pool_pairs` range must be
         // narrowed back to its exact `RootPair` slots; exact non-`pool_pairs` ranges (including
         // W2-01's resolved 1-slot `RootPair` ranges) are already exact in `access.ranges`.
@@ -1380,7 +1370,9 @@ impl Wave {
                 if gpu == 0 || metadata == 0 {
                     continue;
                 }
-                let span = resolve_or_gpu(gpu, metadata)?;
+                // Fail closed on PoolRanges miss (stitched/transient aliases live in unrelated GPU
+                // VA space and must never be compared against CPU backing addresses).
+                let span = resolve(gpu, metadata)?;
                 self.push_span(
                     Access { start: span.start, end: span.end, writes, pool_pairs: false },
                     keep_raw,
@@ -1417,7 +1409,7 @@ impl Wave {
                 // `[gpu, gpu + size)`.
                 let byte_len = u64::from(metadata as u32);
                 if byte_len != 0 {
-                    let span = resolve_or_gpu(gpu, byte_len)?;
+                    let span = resolve(gpu, byte_len)?;
                     self.push_span(
                         Access { start: span.start, end: span.end, writes, pool_pairs: false },
                         keep_raw,
@@ -1432,22 +1424,15 @@ impl Wave {
             .into_iter()
             .chain(d.count.map(|(b, at, _)| (b, at, 4)))
         {
-            let span = resolve_or_gpu(metal.gpu_address(buffer, at), len)?;
+            let span = resolve(metal.gpu_address(buffer, at), len)?;
             self.push_span(
                 Access { start: span.start, end: span.end, writes: false, pool_pairs: false },
                 keep_raw,
             );
         }
-        // Root CBVs: read-only pool ranges; GPU-VA fallback stays sound under `va_aliases`.
+        // Root CBVs: read-only pool ranges; fail closed on non-pool / stitched buffers.
         for &(gpu, max_len) in access.root_cbv_reads {
-            let span = metal
-                .compute_pool_ranges
-                .resolve_clamped(gpu, max_len)
-                .or_else(|| {
-                    (gpu != 0 && max_len != 0)
-                        .then(|| gpu.checked_add(max_len).map(|end| gpu..end))
-                        .flatten()
-                })?;
+            let span = metal.compute_pool_ranges.resolve_clamped(gpu, max_len)?;
             self.push_span(
                 Access {
                     start: span.start,
@@ -2402,6 +2387,11 @@ fn heap_slot_buffer(heap: &Heap, index: usize) -> Option<HeapSlotBuf> {
     if index >= heap.count {
         return None;
     }
+    // Guest-descriptor slots are translated on the GPU without updating CPU `dense`/`refs`
+    // or `argument_words` before encode; fail closed instead of barriering a stale resource.
+    if heap.guest.is_active_slot(index) {
+        return None;
+    }
     let [_, texture, _] = heap.effective_argument_words(index)?;
     let texture = if texture != 0 {
         texture
@@ -2705,6 +2695,7 @@ fn collect_dispatch_buffers(
     // Fail closed only if `untracked_resources` is set with an empty `d.resources`.
     if (access.untracked_resources && d.resources.is_empty())
         || access.unbounded_buffer_writes()
+        || (!writes_only && access.unbounded_buffers)
         || !access.ranges_complete
     {
         return false;
@@ -2713,6 +2704,19 @@ fn collect_dispatch_buffers(
         let resource: Res = ProtocolObject::from_ref(&*b.buf).retain();
         if !push_unique_res(out, resource) {
             return false;
+        }
+    }
+    if !writes_only {
+        for b in d
+            .indirect
+            .map(|(b, _)| b)
+            .into_iter()
+            .chain(d.count.map(|(b, _, _)| b))
+        {
+            let resource: Res = ProtocolObject::from_ref(&*b.buf).retain();
+            if !push_unique_res(out, resource) {
+                return false;
+            }
         }
     }
     let Some(heap) = d.heaps.resource else {
@@ -2882,6 +2886,43 @@ fn collect_dispatch_root_tex_writes(d: &Dispatch<'_, Metal>, out: &mut Vec<Res>)
     })
 }
 
+/// Collect bound child SRV texture views in `d` whose root is in `owed_tex_roots`, so AGX
+/// invalidates the consumer view's texture L1 cache alongside the writer's root/UAV view.
+fn collect_dispatch_srv_child_tex_views(
+    d: &Dispatch<'_, Metal>,
+    owed_tex_roots: &[usize],
+    out: &mut Vec<Res>,
+) -> bool {
+    let access = d.heap_access;
+    if access.unbounded_textures || !access.ranges_complete {
+        return false;
+    }
+    let Some(heap) = d.heaps.resource else {
+        return true;
+    };
+    for_each_tex_slot(d, false, true, |index| {
+        match root_texture_identity_retained(heap, index) {
+            (SlotTexId::NotATexture, _) | (SlotTexId::TypedBuffer, _) => true,
+            (SlotTexId::HeapPlaced(_), _) | (SlotTexId::UnknownFailClosed, _) => false,
+            (SlotTexId::KnownRoot(ptr), Some(res)) => {
+                if !owed_tex_roots.contains(&ptr) {
+                    return true;
+                }
+                if !push_unique_res(out, res) {
+                    return false;
+                }
+                if let Some(view) = bound_child_texture_view(heap, index)
+                    && !push_unique_res(out, view)
+                {
+                    return false;
+                }
+                true
+            }
+            (SlotTexId::KnownRoot(_), None) => false,
+        }
+    })
+}
+
 /// When `tex_only_scope` (`PlannedScope::Textures`), list only owed MTLTexture UAVs (+ views).
 fn resolve_tex_resource_barrier(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
@@ -2949,21 +2990,26 @@ fn resolve_tex_resource_barrier(
         }
     }
     let overlap_filter = prior_writes_exact.then_some(prior_writes.writes.as_slice());
-    // WAR: next-wave writes (buffers, root textures, typed views) plus overlapping typed-buffer
-    // read views so AGX flushes/invalidates `MTLTextureTypeTextureBuffer` texture L1 (`#211`).
+    // RAW + WAR: collect next-wave read & write buffers (incl. indirect/count/root CBVs),
+    // next-wave root/UAV textures, bound child SRV views of owed roots, and overlapping typed views.
+    // Fail closed on `unbounded_textures` because bindless child SRV views cannot be enumerated.
     for &(d, _) in next {
         let a = d.heap_access;
         if (a.untracked_resources && d.resources.is_empty())
             || a.unbounded_buffer_writes()
             || a.unbounded_texture_writes()
+            || a.unbounded_textures
             || !a.ranges_complete
         {
             return None;
         }
-        if !tex_only_scope && !collect_dispatch_buffers(d, true, &mut res) {
+        if !tex_only_scope && !collect_dispatch_buffers(d, false, &mut res) {
             return None;
         }
         if !collect_dispatch_root_tex_writes(d, &mut res) {
+            return None;
+        }
+        if !collect_dispatch_srv_child_tex_views(d, &owed_tex_roots, &mut res) {
             return None;
         }
         if (a.writes_textures || a.unbounded_texture_writes())
@@ -5415,6 +5461,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 untracked_resources: false,
+                unbounded_buffers: false,
                 reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
@@ -8122,6 +8169,22 @@ mod tests {
                 pool_pairs: false,
             },
         ];
+        let bounded_srv_buf = [
+            HeapRange {
+                start: 0,
+                end: 1,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
         let bindless_buf = [
             HeapRange {
                 start: 4,
@@ -8162,9 +8225,15 @@ mod tests {
             count: Option::None,
             barrier_before: barrier,
         };
-        // DEFER_SYNTH preserves owed tex into Title; bindless all_stages blocks Buffers narrow, but
-        // PER_TEX must still emit exact root+buffer resource barriers (counted as Buffers at encode).
-        let chain = [
+        // 1. Bounded SRV Title conflicting with owed root Tex1: PER_TEX_TRACK implies exact
+        //    root+buffer resource barriers on the non-narrowed slot.
+        let bounded_chain = [
+            mk(&p1, &tex_uav_buf, true, 0, None),
+            mk(&p2, &bounded_srv_buf, false, 0, Title),
+        ];
+        // 2. Bindless `unbounded_textures` Title: cannot enumerate child SRV views for AGX
+        //    view-cache sync, so `resolve_tex_resource_barrier` MUST fail closed (`None`) to scope.
+        let bindless_chain = [
             mk(&p1, &tex_uav_buf, true, 0, None),
             mk(&p2, &bindless_buf, false, 0xff, Title),
         ];
@@ -8173,7 +8242,16 @@ mod tests {
         FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None)); // rely on PER_TEX imply
         let (planned, _) = plan_with_mode(
             &metal,
-            &chain,
+            &bounded_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        let (planned_bindless, _) = plan_with_mode(
+            &metal,
+            &bindless_chain,
             true,
             true,
             DependencyMode::Off,
@@ -8185,11 +8263,11 @@ mod tests {
         assert_eq!(planned.active[1].1, Title);
         assert!(
             !planned.buffer_only_synthetic[1],
-            "bindless Title must stay non-narrowed (may sample owed roots)"
+            "conflicting SRV Title must stay non-narrowed"
         );
         let res = planned.resource_barriers[1]
             .as_ref()
-            .expect("PER_TEX_TRACK must imply tex resource barriers for bindless Title");
+            .expect("PER_TEX_TRACK must imply tex resource barriers for bounded conflicting Title");
         let root_ptr = match root_texture_identity(&heap, 0) {
             SlotTexId::KnownRoot(p) => p,
             other => panic!("expected KnownRoot, got {other:?}"),
@@ -8198,6 +8276,14 @@ mod tests {
             res.iter()
                 .any(|r| Retained::as_ptr(r) as *const _ as usize == root_ptr),
             "resource list must contain owed root Tex1"
+        );
+        assert!(
+            !planned_bindless.buffer_only_synthetic[1],
+            "bindless Title must stay non-narrowed (may sample owed roots)"
+        );
+        assert!(
+            planned_bindless.resource_barriers[1].is_none(),
+            "unbounded_textures next wave must fail closed to scope barrier"
         );
     }
 
@@ -8549,12 +8635,20 @@ mod tests {
         FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
         let child_res = planned_child.resource_barriers[1]
             .as_ref()
-            .expect("child UAV → child SRV must list root Tex1");
+            .expect("child UAV → child SRV must list root Tex1 and both child views");
+        let view_srv_res = bound_child_texture_view(&heap, 0).expect("child SRV view in heap");
+        let view_srv_ptr = Retained::as_ptr(&view_srv_res) as *const _ as usize;
         assert!(
             child_res
                 .iter()
                 .any(|r| Retained::as_ptr(r) as *const _ as usize == root1),
             "child-view RAW must barrier the root MTLTexture"
+        );
+        assert!(
+            child_res
+                .iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == view_srv_ptr),
+            "child-view RAW must also barrier the consumer's bound SRV child view"
         );
     }
 
@@ -9849,7 +9943,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_resolve_miss_falls_back_to_gpu_va_when_no_va_aliases() {
+    fn pool_resolve_miss_fails_closed_for_stitched_and_untracked_buffers() {
         use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
         use baremetal_backend::resources::{HeapKind, ResourceBackend};
 
@@ -9864,6 +9958,7 @@ mod tests {
         metal.write_buffer(&heap, 4, &pool, base, 64);
         metal.write_buffer(&heap, 5, &pool, off_b, 64);
         let miss_resolve = |_: u64, _: u64| Option::None;
+        let known_resolve = pool_resolver(&[&pool]);
 
         let pp = [HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true }];
         let mk = |pipe, root_slot, va_aliases| Dispatch {
@@ -9895,13 +9990,18 @@ mod tests {
             barrier_before: None,
         };
 
-        // Host GPU addresses stay sound with or without process-wide `va_aliases`: disjoint elides, overlap keeps barrier.
+        // PoolRanges miss (stitched/transient alias buffer): MUST fail closed (`HEAP_UNKNOWN`) and
+        // keep the barrier rather than mixing raw Metal GPU VAs with CPU backing addresses.
         for va_aliases in [false, true] {
             let disjoint = [mk(&p1, 4, va_aliases), mk(&p2, 5, va_aliases)];
             let mut w = Wave::default();
             w.add(&metal, &disjoint[0], false, false, &miss_resolve);
-            assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
-            let (planned_dj, _) = plan_with_mode(
+            assert_ne!(
+                w.unknown & HEAP_UNKNOWN,
+                0,
+                "stitched/untracked PoolRanges miss must set HEAP_UNKNOWN"
+            );
+            let (planned_miss, _) = plan_with_mode(
                 &metal,
                 &disjoint,
                 true,
@@ -9909,6 +10009,22 @@ mod tests {
                 DependencyMode::Elide,
                 dispatch_unbounded_buffers,
                 &miss_resolve,
+            );
+            assert_eq!(
+                planned_miss.active[1].1, Required,
+                "PoolRanges miss must never elide synthetic barriers"
+            );
+
+            // Positive control: when PoolRanges resolves both pool slices into CPU backing space,
+            // disjoint slices still elide cleanly while overlapping slices keep Required.
+            let (planned_dj, _) = plan_with_mode(
+                &metal,
+                &disjoint,
+                true,
+                true,
+                DependencyMode::Elide,
+                dispatch_unbounded_buffers,
+                &known_resolve,
             );
             assert_eq!(planned_dj.active[1].1, None);
 
@@ -9920,7 +10036,7 @@ mod tests {
                 true,
                 DependencyMode::Elide,
                 dispatch_unbounded_buffers,
-                &miss_resolve,
+                &known_resolve,
             );
             assert_eq!(planned_ov.active[1].1, Required);
         }
@@ -10463,16 +10579,17 @@ mod tests {
         let buf_only_write = [
             HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false },
         ];
-        let next_bindless_pp = [
+        let next_bounded_pp = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
             HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true },
         ];
-        let mk = |pipe, ranges, writes_tex, all_stages, untracked, resources, barrier| Dispatch {
+        let mk = |pipe, ranges, writes_tex, unbounded_tex, untracked, resources, barrier| Dispatch {
             pipeline: pipe,
             root: RootArgs::default(),
             resources,
             heaps: Heaps { resource: Some(&heap), sampler: Option::None },
             heap_access: HeapAccess {
-                all_stages,
+                all_stages: if unbounded_tex { 0xff } else { 0 },
                 all_writes: false,
                 heap_write_mask: 0,
                 ranges,
@@ -10482,7 +10599,7 @@ mod tests {
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
                 unbounded_buffers: false,
-                unbounded_textures: all_stages != 0,
+                unbounded_textures: unbounded_tex,
                 va_aliases: false,
                 untracked_resources: untracked,
                 root_cbv_reads: &[],
@@ -10496,14 +10613,19 @@ mod tests {
         };
 
         let chain = [
-            mk(&p1, &tex1_uav, true, 0, true, vec![&root_buf], None),
-            mk(&p2, &buf_only_write, false, 0, false, Vec::new(), None),
-            mk(&p1, &next_bindless_pp, false, 0xff, true, vec![&root_buf], Title),
+            mk(&p1, &tex1_uav, true, false, true, vec![&root_buf], None),
+            mk(&p2, &buf_only_write, false, false, false, Vec::new(), None),
+            mk(&p1, &next_bounded_pp, false, false, true, vec![&root_buf], Title),
         ];
         // Negative control 1: untracked_resources with empty d.resources must fail closed.
         let empty_untracked = [
-            mk(&p1, &tex1_uav, true, 0, true, Vec::new(), None),
-            mk(&p2, &next_bindless_pp, false, 0xff, false, Vec::new(), Title),
+            mk(&p1, &tex1_uav, true, false, true, Vec::new(), None),
+            mk(&p2, &next_bounded_pp, false, false, false, Vec::new(), Title),
+        ];
+        // Negative control 1b: unbounded_textures on next must fail closed (cannot enumerate child SRV views).
+        let unbounded_tex_next = [
+            mk(&p1, &tex1_uav, true, false, true, vec![&root_buf], None),
+            mk(&p2, &next_bounded_pp, false, true, false, Vec::new(), Title),
         ];
 
         FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
@@ -10519,6 +10641,15 @@ mod tests {
         let (planned_empty, _) = plan_with_mode(
             &metal,
             &empty_untracked,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        let (planned_unb_tex, _) = plan_with_mode(
+            &metal,
+            &unbounded_tex_next,
             true,
             true,
             DependencyMode::Off,
@@ -10555,7 +10686,7 @@ mod tests {
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
                 unbounded_buffers: false,
-                unbounded_textures: all_stages != 0,
+                unbounded_textures: false,
                 va_aliases: false,
                 untracked_resources: false,
                 root_cbv_reads: &[],
@@ -10569,7 +10700,7 @@ mod tests {
         };
         let wide_chain = [
             mk_wide(&p1, &wide_tex_uav, true, 0, None),
-            mk_wide(&p2, &wide_next_pp, false, 0xff, Title),
+            mk_wide(&p2, &wide_next_pp, false, 0, Title),
         ];
         let (planned_wide, _) = plan_with_mode(
             &metal,
@@ -10607,6 +10738,10 @@ mod tests {
         assert!(
             planned_empty.resource_barriers[1].is_none(),
             "untracked_resources with empty d.resources must fail closed"
+        );
+        assert!(
+            planned_unb_tex.resource_barriers[1].is_none(),
+            "unbounded_textures on next wave must fail closed"
         );
         assert!(
             planned_wide.resource_barriers[1].is_none(),
@@ -11191,5 +11326,281 @@ mod tests {
             "fail-closed typed+tex+bindless next must not narrow under !owed_tex_write alone"
         );
         assert_eq!(p_fc.planned_scope[1], PlannedScope::Full);
+    }
+
+    #[test]
+    fn tex_resource_barrier_collects_next_srv_child_views_and_reader_buffers_and_fails_closed_on_unbounded_tex() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{
+            Format, HeapKind, ResourceBackend, TextureDesc, ViewDesc,
+        };
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool_w, base_w) = metal.host_buffer(4096).unwrap();
+        let (pool_r, base_r) = metal.host_buffer(4096).unwrap();
+        let (ind_buf, ind_ptr) = metal.host_buffer(256).unwrap();
+        let (cnt_buf, cnt_ptr) = metal.host_buffer(256).unwrap();
+        metal.write_buffer(&heap, 4, &pool_w, base_w, 64);
+        metal.write_buffer(&heap, 5, &pool_r, base_r, 64);
+
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.mips = 4;
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        let view_uav = metal
+            .create_texture_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Option::None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        let view_srv = metal
+            .create_texture_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Option::None,
+                    mips: (0, 4),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        metal.write_texture(&heap, 0, &view_uav, 0.0);
+        metal.write_texture(&heap, 1, &view_srv, 0.0);
+
+        let root_ptr = match root_texture_identity(&heap, 0) {
+            SlotTexId::KnownRoot(p) => p,
+            other => panic!("expected KnownRoot, got {other:?}"),
+        };
+        let uav_ptr = Retained::as_ptr(&bound_child_texture_view(&heap, 0).expect("uav child"))
+            as *const _ as usize;
+        let srv_ptr = Retained::as_ptr(&bound_child_texture_view(&heap, 1).expect("srv child"))
+            as *const _ as usize;
+        assert_ne!(uav_ptr, srv_ptr, "UAV and SRV child views must be distinct MTLTextures");
+
+        let prior_ranges = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let next_ranges = [
+            HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 5, end: 6, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let mk_prior = || Dispatch {
+            pipeline: &p1,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &prior_ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: true,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let mk_next = |unbounded_textures| Dispatch {
+            pipeline: &p2,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: if unbounded_textures { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &next_ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Some((&ind_buf, ind_ptr)),
+            count: Some((&cnt_buf, cnt_ptr, 1)),
+            barrier_before: Title,
+        };
+        let resolve = pool_resolver(&[&pool_w, &pool_r, &ind_buf, &cnt_buf]);
+
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        let bounded = [mk_prior(), mk_next(false)];
+        let (planned_ok, _) = plan_with_mode(
+            &metal,
+            &bounded,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        let unbounded = [mk_prior(), mk_next(true)];
+        let (planned_unb, _) = plan_with_mode(
+            &metal,
+            &unbounded,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+
+        let res = planned_ok.resource_barriers[1]
+            .as_ref()
+            .expect("bounded next wave must resolve exact tex+buf resource barrier");
+        let ptrs: Vec<usize> = res
+            .iter()
+            .map(|r| Retained::as_ptr(r) as *const _ as usize)
+            .collect();
+        assert!(ptrs.contains(&root_ptr), "must include root MTLTexture");
+        assert!(ptrs.contains(&uav_ptr), "must include prior bound UAV child view");
+        assert!(ptrs.contains(&srv_ptr), "must include next bound SRV child view");
+        assert!(
+            ptrs.contains(&(Retained::as_ptr(&pool_w.buf) as *const _ as usize)),
+            "must include prior written buffer"
+        );
+        assert!(
+            ptrs.contains(&(Retained::as_ptr(&pool_r.buf) as *const _ as usize)),
+            "must include next read-only buffer (writes_only = false)"
+        );
+        assert!(
+            ptrs.contains(&(Retained::as_ptr(&ind_buf.buf) as *const _ as usize)),
+            "must include next indirect buffer"
+        );
+        assert!(
+            ptrs.contains(&(Retained::as_ptr(&cnt_buf.buf) as *const _ as usize)),
+            "must include next count buffer"
+        );
+        assert!(
+            planned_unb.resource_barriers[1].is_none(),
+            "next wave with unbounded_textures must fail closed to scope barrier"
+        );
+    }
+
+    #[test]
+    fn heap_slot_buffer_fails_closed_on_active_guest_descriptor_slot() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool_stale, base_stale) = metal.host_buffer(4096).unwrap();
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        td.unordered_access = true;
+        let tex_stale = metal.create_texture(&td).unwrap();
+
+        // Slot 2 previously held a CPU buffer; slot 3 previously held a CPU texture.
+        metal.write_buffer(&heap, 2, &pool_stale, base_stale, 64);
+        metal.write_texture(&heap, 3, &tex_stale, 0.0);
+        assert!(
+            matches!(heap_slot_buffer(&heap, 2), Some(HeapSlotBuf::Raw(_))),
+            "non-guest buffer slot resolves to Raw"
+        );
+        assert!(
+            matches!(heap_slot_buffer(&heap, 3), Some(HeapSlotBuf::Skip)),
+            "non-guest texture slot resolves to Skip"
+        );
+
+        // Overwrite slots 2 & 3 with active guest descriptors (GPU-translated; CPU dense/refs stale).
+        let addr_a = 0x10_0000_0000u64;
+        let entries = [
+            GuestCompactEntry { index: 2, v: buffer_words(addr_a, 0, 64, buffer_dword3(true)) },
+            GuestCompactEntry { index: 3, v: buffer_words(addr_a + 64, 0, 64, buffer_dword3(true)) },
+        ];
+        heap.guest
+            .stage_entries_compact(&entries, 3, &empty_table.buf, 6, 8);
+        assert!(
+            heap_slot_buffer(&heap, 2).is_none(),
+            "active guest slot over stale CPU buffer must fail closed (None)"
+        );
+        assert!(
+            heap_slot_buffer(&heap, 3).is_none(),
+            "active guest slot over stale CPU texture must fail closed (None), not Skip"
+        );
+
+        // End-to-end: `resolve_resource_barriers` must fail closed (`None`) instead of barriering
+        // `pool_stale` for a buffer-only synthetic barrier on slot 2.
+        let r2_w = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+        let r2_r = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
+        let mk = |pipe, ranges| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: true,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let chain = [mk(&p1, &r2_w), mk(&p2, &r2_r)];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &|_, _| Option::None,
+        );
+        assert_eq!(planned.active[1].1, Required);
+        assert!(
+            planned.resource_barriers[1].is_none(),
+            "resource barrier over active guest slot must fail closed to scope barrier"
+        );
     }
 }
