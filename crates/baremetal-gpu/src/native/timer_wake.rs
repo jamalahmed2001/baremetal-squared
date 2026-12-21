@@ -1,6 +1,6 @@
 //! Let Metal completion drive fence progress, as Halfwave does with its completion worker (#627).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -23,6 +23,18 @@ pub(super) fn coalesce_pump() -> bool {
 // Only the submission holding ORDER can arm this hint. The timer can read it
 // while owning TITLE, including at the end of another thread's TITLE guard.
 static SUBMIT_IMMINENT: AtomicBool = AtomicBool::new(false);
+
+// Bumped on every Metal command-buffer completion; coalesce skip detects new completions via this.
+static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
+// PUMP_LAST_NS written before PUMP_NOTED_SEQ: reader with fresh PUMP_NOTED_SEQ always sees matching PUMP_LAST_NS.
+static PUMP_NOTED_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+static PUMP_LAST_NS: AtomicU64 = AtomicU64::new(0);
+
+fn current_ns() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    // Bias by 10s so timestamps are never 0 ("no pump yet") and test subtractions never saturate to 0.
+    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 10_000_000_000
+}
 
 #[derive(Default)]
 pub(super) struct SubmitHandoff(bool);
@@ -51,6 +63,9 @@ impl Drop for SubmitHandoff {
 #[derive(Default)]
 pub(super) struct PumpHandoff {
     yielded: bool,
+    // Completion seq and wall-ns captured the last time pumped() was called.
+    last_completion: u64,
+    last_ns: u64,
 }
 
 impl PumpHandoff {
@@ -61,17 +76,31 @@ impl PumpHandoff {
             self.yielded = true;
             return false;
         }
+        // Suppress redundant pumps: skip if no new completion arrived and last pump ran <2 ms ago.
+        if !submit_imminent && coalesce_pump() && self.last_ns != 0 {
+            let seq = COMPLETION_SEQ.load(Ordering::Acquire);
+            if seq == self.last_completion
+                && current_ns().saturating_sub(self.last_ns) < 2_000_000
+            {
+                return false;
+            }
+        }
         true
     }
 
     pub(super) fn pumped(&mut self) {
         self.yielded = false;
+        if coalesce_pump() {
+            self.last_completion = COMPLETION_SEQ.load(Ordering::Acquire);
+            self.last_ns = current_ns();
+        }
     }
 }
 
 pub(super) fn install() {
     let _ = THREAD.set(thread::current());
     baremetal_metal::gfx::set_completion_wake(|| {
+        COMPLETION_SEQ.fetch_add(1, Ordering::AcqRel);
         if wake_on_completion(MODE.load(Ordering::Acquire), coalesce_pump()) {
             wake();
         }
@@ -111,6 +140,33 @@ fn delay(mode: u8) -> Duration {
 
 pub(super) fn wait() {
     thread::park_timeout(delay(MODE.load(Ordering::Acquire)));
+}
+
+/// True when no new GPU completion arrived since the last pump and the pump ran <2 ms ago.
+pub(super) fn pump_coalesce_skip() -> bool {
+    if !coalesce_pump() {
+        return false;
+    }
+    let seq = COMPLETION_SEQ.load(Ordering::Acquire);
+    let noted = PUMP_NOTED_SEQ.load(Ordering::Acquire);
+    if seq != noted {
+        return false;
+    }
+    let last_ns = PUMP_LAST_NS.load(Ordering::Relaxed);
+    if last_ns == 0 {
+        return false;
+    }
+    current_ns().saturating_sub(last_ns) < 2_000_000
+}
+
+/// Publishes the pump timestamp and seq so the pre-lock skip can suppress redundant TITLE grabs.
+pub(super) fn note_pump() {
+    if !coalesce_pump() {
+        return;
+    }
+    let seq = COMPLETION_SEQ.load(Ordering::Acquire);
+    PUMP_LAST_NS.store(current_ns(), Ordering::Relaxed);
+    PUMP_NOTED_SEQ.store(seq, Ordering::Release);
 }
 
 /// Checking for a wedged queue can walk every fence and read title memory. Keep it off the
@@ -155,4 +211,61 @@ fn completion_wakes_fence_mode_but_does_not_interrupt_short_polls() {
     assert!(wake_on_completion(FENCE, true));
     assert!(!wake_on_completion(POLL, true));
     assert!(wake_on_completion(POLL, false));
+}
+
+#[test]
+fn pump_handoff_suppresses_on_recent_pump_no_new_completion() {
+    // All tests run with --test-threads=1, so global mutation is safe.
+    COMPLETION_SEQ.store(5, Ordering::SeqCst);
+    PUMP_NOTED_SEQ.store(u64::MAX, Ordering::SeqCst);
+    PUMP_LAST_NS.store(0, Ordering::SeqCst);
+
+    let mut h = PumpHandoff::default();
+    // No prior pump (last_ns==0) → must run regardless of seq match.
+    assert!(h.should_run(false), "first run must proceed when no prior pump");
+    h.pumped(); // records seq=5, last_ns=now
+
+    // Same seq, pump ran just now → suppress.
+    assert!(!h.should_run(false), "must skip: no new completion and pump was just now");
+
+    // New completion arrives → seq mismatch → must run.
+    COMPLETION_SEQ.fetch_add(1, Ordering::SeqCst);
+    assert!(h.should_run(false), "new completion must unblock pump");
+    h.pumped(); // records seq=6
+
+    // Imminent submit always gets one yield slot regardless.
+    assert!(!h.yielded);
+    assert!(!h.should_run(true), "first imminent call must yield");
+    assert!(h.yielded);
+    assert!(h.should_run(true), "second imminent call must run (already yielded)");
+}
+
+#[test]
+fn pump_coalesce_skip_lifecycle() {
+    COMPLETION_SEQ.store(10, Ordering::SeqCst);
+    PUMP_NOTED_SEQ.store(10, Ordering::SeqCst);
+    // Pump ran 1 ms ago — within the 2 ms window.
+    let recent = current_ns().saturating_sub(1_000_000);
+    PUMP_LAST_NS.store(recent, Ordering::SeqCst);
+
+    // Same seq, recent pump → skip pre-lock TITLE acquisition.
+    assert!(pump_coalesce_skip(), "should skip when recent pump and no new completion");
+
+    // New completion → seq mismatch → must not skip.
+    COMPLETION_SEQ.fetch_add(1, Ordering::SeqCst);
+    assert!(!pump_coalesce_skip(), "new completion must unblock pre-lock skip");
+
+    // After noting the new pump the skip re-arms.
+    note_pump();
+    assert!(pump_coalesce_skip(), "note_pump must re-arm the skip");
+}
+
+#[test]
+fn pump_coalesce_skip_expires_after_two_ms() {
+    COMPLETION_SEQ.store(20, Ordering::SeqCst);
+    PUMP_NOTED_SEQ.store(20, Ordering::SeqCst);
+    // Pump ran 3 ms ago — older than the 2 ms window.
+    let old = current_ns().saturating_sub(3_000_000);
+    PUMP_LAST_NS.store(old, Ordering::SeqCst);
+    assert!(!pump_coalesce_skip(), "must allow after 2 ms window expires");
 }

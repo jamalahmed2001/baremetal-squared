@@ -1169,7 +1169,7 @@ fn cleared_zero_non_view_skip(
 /// Open-addressed negative cache of foreign/empty 12-byte keys (no HashMap; `VIEW_TAG` never stored).
 #[derive(Clone, Debug)]
 struct ForeignMissCache {
-    freed_views: u64,
+    epoch: u64,
     slots: Box<[(u64, u32)]>,
 }
 
@@ -1179,7 +1179,7 @@ const FOREIGN_MISS_EMPTY: u32 = u32::MAX;
 impl Default for ForeignMissCache {
     fn default() -> Self {
         Self {
-            freed_views: 0,
+            epoch: 0,
             slots: vec![(0, FOREIGN_MISS_EMPTY); FOREIGN_MISS_SLOTS].into_boxed_slice(),
         }
     }
@@ -1204,12 +1204,12 @@ impl ForeignMissCache {
     }
 
     #[inline]
-    fn sync_freed_views(&mut self, freed_views: u64) {
-        if self.freed_views != freed_views {
+    fn sync(&mut self, epoch: u64) {
+        if self.epoch != epoch {
             for s in self.slots.iter_mut() {
                 *s = (0, FOREIGN_MISS_EMPTY);
             }
-            self.freed_views = freed_views;
+            self.epoch = epoch;
         }
     }
 
@@ -6408,17 +6408,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     fn foreign_miss_hit(&self, record: &[u8; 12]) -> bool {
-        let freed = crate::descriptor::freed_views();
         let mut cache = self.foreign_miss.borrow_mut();
-        cache.sync_freed_views(freed);
+        cache.sync(self.resources_epoch.get());
         cache.contains(record)
     }
 
     #[inline]
     fn note_foreign_miss(&self, record: &[u8; 12]) {
-        let freed = crate::descriptor::freed_views();
         let mut cache = self.foreign_miss.borrow_mut();
-        cache.sync_freed_views(freed);
+        cache.sync(self.resources_epoch.get());
         cache.insert(record);
     }
 
@@ -15068,8 +15066,8 @@ mod tests {
         assert!(cache.contains(&foreign));
         assert!(cache.contains(&empty));
         assert!(!cache.contains(&view), "VIEW_TAG must never stick as a negative miss");
-        cache.sync_freed_views(1);
-        assert!(!cache.contains(&foreign), "freed_views bump must clear");
+        cache.sync(1);
+        assert!(!cache.contains(&foreign), "epoch bump must clear");
 
         let mut pending = super::super::entries::Entries::new(4, true);
         let mut foreign_a = [0u8; 12];
