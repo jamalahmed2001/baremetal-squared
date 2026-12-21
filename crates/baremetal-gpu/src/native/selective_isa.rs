@@ -7,11 +7,11 @@ use std::sync::OnceLock;
 
 use baremetal_shader::emit::Options;
 
-/// Top-66 heavy non-shadow/non-water `HwStage::Cs` compute/RTGI shaders from `v618-pass-profile`
-/// (60 CS passes covering ~98% of compute GPU ms) plus 6 non-TAAU-prepass multi-program CS passes
-/// from `v596c` (16-hex lowercase BLAKE3 container prefixes, strictly sorted & unique).
+/// Top-61 heavy non-shadow/non-water `HwStage::Cs` compute/RTGI shaders from `v618-pass-profile`
+/// plus 6 non-TAAU-prepass multi-program CS passes from `v596c` (16-hex lowercase BLAKE3 container
+/// prefixes, strictly sorted & unique).
 /// Excludes `193dfd6c2b0480dd` (TAAU prepass) and every hash in [`EXCLUDED_SHADERS`].
-const ALLOWLIST: [&str; 66] = [
+const ALLOWLIST: [&str; 61] = [
     "02824924f51520f7",
     "02fe7665909d43cf",
     "0841e6b5c06550d4",
@@ -34,7 +34,6 @@ const ALLOWLIST: [&str; 66] = [
     "52f01bcb9deb1536",
     "55eec812482f9bb9",
     "57360fb0f83eac9a",
-    "5833c0c20c5bec9b",
     "59d5a7c9d0e8475c",
     "662cab560a8e3918",
     "66c6a2333bf3d52d",
@@ -57,11 +56,9 @@ const ALLOWLIST: [&str; 66] = [
     "ab7baeea6578c0e6",
     "ae0b58032b3f4d5f",
     "b3fbf9c626496faa",
-    "b47f609d97a8c806",
     "b89b68fe8121eb48",
     "bbd74f9dd5a0efb1",
     "c53afb3b895e0746",
-    "c77856cbc8c1e306",
     "d10bfea9be1ea48a",
     "d6f095b4ef7d391c",
     "d9bc4b70b9ef2430",
@@ -71,17 +68,16 @@ const ALLOWLIST: [&str; 66] = [
     "e85d0ba6846a5b5e",
     "e88d6e8783d1d188",
     "e89ee888a2714590",
-    "ed243aef3f382fa4",
     "f016b01dc08e831c",
-    "f44473ebe75e0047",
     "f4a713865911c7ac",
     "fa229615e5c05580",
     "fb0a59be452071a7",
     "ff48ee3a07a6a1c5",
 ];
 
-/// Safety denylist of 20 shadow-tile, HiZ, exposure, water-tile, exact-RCP, irradiance-cache,
-/// ambient, and non-CS shaders that must never enter [`ALLOWLIST`] (strictly sorted `u64` prefix).
+/// Safety denylist of 25 TAAU, GI/contact-shadow, Wave64 lockstep lighting, HiZ/occlusion-cull,
+/// shadow-tile, exposure, water-tile, exact-RCP, irradiance-cache, ambient, and non-CS shaders
+/// that must never enter [`ALLOWLIST`] (strictly sorted `u64` prefix).
 const EXCLUDED_SHADERS: &[u64] = &[
     0x00fa_e014_69d3_945d,
     0x2412_6c14_dc76_19b0,
@@ -90,6 +86,7 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0x2dc6_0219_2abf_6288,
     0x34fb_51b8_a031_2e82,
     0x5463_00fd_7f19_7dfe,
+    0x5833_c0c2_0c5b_ec9b,
     0x5ad3_a82b_1c3c_c63a,
     0x6556_06bd_e02c_fb00,
     0x6fad_2980_c277_4c90,
@@ -98,10 +95,14 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0x7642_806b_b14d_b28e,
     0x7df5_467e_5cf1_a7d5,
     0x922e_1d0e_e1e1_9a85,
+    0xb47f_609d_97a8_c806,
     0xb5c1_5e48_df87_9c61,
     0xbbda_a979_5ee2_89a6,
     0xbe6c_e5d8_49d5_1127,
+    0xc778_56cb_c8c1_e306,
     0xd3ff_7163_3430_b06d,
+    0xed24_3aef_3f38_2fa4,
+    0xf444_73eb_e75e_0047,
     0xf5d1_0cde_7433_3782,
 ];
 
@@ -282,7 +283,7 @@ mod tests {
 
     #[test]
     fn allowlist_is_sorted_unique_and_valid_hex() {
-        assert_eq!(ALLOWLIST.len(), 66);
+        assert_eq!(ALLOWLIST.len(), 61);
         assert!(
             ALLOWLIST.windows(2).all(|w| w[0] < w[1]),
             "ALLOWLIST must be strictly sorted and unique for binary_search"
@@ -290,7 +291,7 @@ mod tests {
         assert!(ALLOWLIST.iter().all(|h| {
             h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         }));
-        assert_eq!(EXCLUDED_SHADERS.len(), 20);
+        assert_eq!(EXCLUDED_SHADERS.len(), 25);
         assert!(
             EXCLUDED_SHADERS.windows(2).all(|w| w[0] < w[1]),
             "EXCLUDED_SHADERS must be strictly sorted and unique for binary_search"
