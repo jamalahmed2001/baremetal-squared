@@ -10124,21 +10124,29 @@ pub(crate) fn copy_texture_region(
             }
             let title_mips = (src_mip, dst_mip);
             with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
-                if t.texture_of(src.resource as usize).is_none() || t.texture_of(dst.resource as usize).is_none() {
+                let (Some(mut src_tex), Some(mut dst_tex)) =
+                    (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
+                else {
                     return false;
-                }
-                let levels = (t.copy_level(src.resource as usize, src_mip), t.copy_level(dst.resource as usize, dst_mip));
+                };
+                let (src_lvl, src_remade) = t.copy_level_after_texture(src.resource as usize, src_mip);
+                let (dst_lvl, dst_remade) = t.copy_level_after_texture(dst.resource as usize, dst_mip);
+                let levels = (src_lvl, dst_lvl);
                 if tracing_targets() && sf.block().0 != df.block().0 {
                     trace_encoder_copy(t, (src.resource as usize, &src_info, sf), (dst.resource as usize, &dst_info, df), title_mips, levels);
                 }
                 let (Some(src_mip), Some(dst_mip)) = levels else {
                     return true;
                 };
-                let (Some(src_tex), Some(dst_tex)) =
-                    (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
-                else {
-                    return false;
-                };
+                if src_remade || dst_remade {
+                    let (Some(s), Some(d)) =
+                        (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
+                    else {
+                        return false;
+                    };
+                    src_tex = s;
+                    dst_tex = d;
+                }
                 l.list.copy_texture_region(
                     &src_tex,
                     src_mip,
@@ -10189,15 +10197,18 @@ pub(crate) fn copy_texture_region(
                 return false;
             };
             with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
-                if t.texture_of(dst.resource as usize).is_none() {
+                let Some(mut dst_tex) = t.texture_of(dst.resource as usize) else {
                     return false;
-                }
-                let Some(dst_mip) = t.copy_level(dst.resource as usize, dst_mip) else {
+                };
+                let (Some(dst_mip), remade) = t.copy_level_after_texture(dst.resource as usize, dst_mip) else {
                     return true;
                 };
-                let Some(dst_tex) = t.texture_of(dst.resource as usize) else {
-                    return false;
-                };
+                if remade {
+                    let Some(d) = t.texture_of(dst.resource as usize) else {
+                        return false;
+                    };
+                    dst_tex = d;
+                }
                 l.list.copy_buffer_to_texture(
                     src_addr,
                     len,
@@ -10237,15 +10248,18 @@ pub(crate) fn copy_texture_region(
                 return false;
             };
             with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
-                if t.texture_of(src.resource as usize).is_none() {
+                let Some(mut src_tex) = t.texture_of(src.resource as usize) else {
                     return false;
-                }
-                let Some(src_mip) = t.copy_level(src.resource as usize, src_mip) else {
+                };
+                let (Some(src_mip), remade) = t.copy_level_after_texture(src.resource as usize, src_mip) else {
                     return true;
                 };
-                let Some(src_tex) = t.texture_of(src.resource as usize) else {
-                    return false;
-                };
+                if remade {
+                    let Some(s) = t.texture_of(src.resource as usize) else {
+                        return false;
+                    };
+                    src_tex = s;
+                }
                 l.list.copy_texture_to_buffer(
                     &src_tex,
                     src_mip,
