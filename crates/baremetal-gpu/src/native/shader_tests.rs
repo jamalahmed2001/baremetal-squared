@@ -122,6 +122,71 @@ fn unsupported_atomic64_error_matches_msc_refusal_and_retry_allows_lock_words() 
 }
 
 #[test]
+fn atomic64_sfi0_triggers_proactive_locks_only_for_graphics_stages() {
+    use baremetal_shader::{FourCC, dxbc};
+
+    let atomic64_flags = 0x40_0000u64.to_le_bytes();
+    let plain_flags = 0u64.to_le_bytes();
+    let dxil_a64 = dxbc::build(&[(FourCC::SFI0, &atomic64_flags[..])]);
+    let dxil_plain = dxbc::build(&[(FourCC::SFI0, &plain_flags[..])]);
+
+    assert!(shaders::dxil_uses_atomic64_typed(&dxil_a64));
+    assert!(!shaders::dxil_uses_atomic64_typed(&dxil_plain));
+    assert!(!shaders::dxil_uses_atomic64_typed(b"not-a-dxbc"));
+
+    let ps_a64 = host_shader(HwStage::Ps, dxil_a64.clone());
+    let vs_a64 = host_shader(HwStage::Vs, dxil_a64.clone());
+    let ms_a64 = host_shader(HwStage::Ms, dxil_a64.clone());
+    let cs_a64 = host_shader(HwStage::Cs, dxil_a64);
+    let ps_plain = host_shader(HwStage::Ps, dxil_plain);
+
+    assert!(!shaders::needs_atomic_locks_for_msc(&cs_a64));
+    assert!(!shaders::needs_atomic_locks_for_msc(&ps_plain));
+    if !shaders::options().atomic_locks {
+        assert!(shaders::needs_atomic_locks_for_msc(&ps_a64));
+        assert!(shaders::needs_atomic_locks_for_msc(&vs_a64));
+        assert!(shaders::needs_atomic_locks_for_msc(&ms_a64));
+    }
+}
+
+#[test]
+fn atomic64_retry_preserves_put_off_and_never_caches_transient_or_retriable_refusal() {
+    use crate::native::glue::resolve_atomic64_retry;
+    use crate::native::title::why;
+
+    // Pending off-lock or put-off compile on the atomic64 fallback must stay PUT_OFF_COMPILE,
+    // never fall back to why::CONVERSION (which miscounted pending retries as refused draws
+    // and triggered the f16_packed fallback synchronously under TITLE).
+    let (resolved, ok) = resolve_atomic64_retry::<Metal>(
+        Pipe::Refused(why::CONVERSION),
+        Pipe::Refused(why::PUT_OFF_COMPILE),
+    );
+    assert!(!ok);
+    assert!(matches!(resolved, Pipe::Refused(why::PUT_OFF_COMPILE)));
+
+    let (resolved_tr, ok_tr) = resolve_atomic64_retry::<Metal>(
+        Pipe::Refused(why::CONVERSION),
+        Pipe::Refused(why::PUT_OFF_TRANSLATION),
+    );
+    assert!(!ok_tr);
+    assert!(matches!(resolved_tr, Pipe::Refused(why::PUT_OFF_TRANSLATION)));
+
+    let (resolved_err, ok_err) = resolve_atomic64_retry::<Metal>(
+        Pipe::Refused(why::CONVERSION),
+        Pipe::Refused(why::STATE),
+    );
+    assert!(!ok_err);
+    assert!(matches!(resolved_err, Pipe::Refused(why::CONVERSION)));
+
+    // Libraries must never cache put-off work or retriable atomic64 conversion refusals.
+    assert!(!shaders::should_cache_pipe::<Metal>(&Pipe::Refused(why::PUT_OFF_COMPILE), false, false));
+    assert!(!shaders::should_cache_pipe::<Metal>(&Pipe::Refused(why::PUT_OFF_TRANSLATION), false, false));
+    assert!(!shaders::should_cache_pipe::<Metal>(&Pipe::Refused(why::CONVERSION), false, true));
+    assert!(!shaders::should_cache_pipe::<Metal>(&Pipe::Refused(why::CONVERSION), true, false));
+    assert!(shaders::should_cache_pipe::<Metal>(&Pipe::Refused(why::CONVERSION), false, false));
+}
+
+#[test]
 fn group_sizes_come_from_the_converted_container() {
     assert_eq!(shaders::threads_of(&read("tests/affine.dxil")), Some([64, 1, 1]));
     assert_eq!(shaders::threads_of(b"junk"), None);

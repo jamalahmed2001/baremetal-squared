@@ -5034,6 +5034,7 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     if t.shaders.put_off != put_off
         || baremetal_metal::metal::render_compile_wait_pending()
         || cold_pending()
+        || matches!(made, Pipe::Refused(r) if why::is_put_off(r))
     {
         if super::pipeline_manifest::manifest_enabled()
             && let Some((stages, graphics)) = crate::pipeline::native_stages(key as This)
@@ -5971,7 +5972,29 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     };
     let put_off = t.shaders.put_off;
     let made = match shader {
-        Ok(cs) => t.compute_pipe(&cs, &name),
+        Ok(cs) => {
+            let made = t.compute_pipe(&cs, &name);
+            if matches!(made, Pipe::Refused(why::CONVERSION))
+                && !super::shaders::options().atomic_locks
+                && t.shaders.has_atomic64_refusal(&name)
+                && let Some(src) = crate::pipeline::compute_shader(key as This)
+                && let Ok(cs_al) = src.translate_threads_with_atomic_locks()
+            {
+                let prev_wait = t.compile_wait;
+                if !frame_spent_by_crash() {
+                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                }
+                let retried = super::shaders::with_atomic_locks_retry(|| t.compute_pipe(&cs_al, &name));
+                t.compile_wait = prev_wait;
+                let (resolved, ok) = resolve_atomic64_retry(made, retried);
+                if ok {
+                    t.shaders.clear_atomic64_refusal(&name);
+                }
+                resolved
+            } else {
+                made
+            }
+        }
         Err(e) => {
             t.refused_translation(&name, e);
             Pipe::Refused(why::TRANSLATION)
@@ -5987,7 +6010,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         t.thread_pipes.insert(key, made.clone());
         return made;
     }
-    if t.shaders.put_off != put_off {
+    if t.shaders.put_off != put_off || matches!(made, Pipe::Refused(r) if why::is_put_off(r)) {
         note_pso_manifest_compute(key, true);
     } else {
         super::list_local::publish_thread_pipe(t, key, &made);
@@ -5997,6 +6020,20 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         }
     }
     made
+}
+
+/// Resolves a converter-aware `atomic_locks` retry against the original conversion refusal.
+/// Ready pipelines replace the refusal; pending compiles (`PUT_OFF_*`) stay pending so off-lock
+/// waits complete and later fallbacks (e.g. `f16_packed`) do not overwrite them with `CONVERSION`.
+pub(crate) fn resolve_atomic64_retry<B: baremetal_backend::resources::GraphicsBackend>(
+    original: Pipe<B>,
+    retried: Pipe<B>,
+) -> (Pipe<B>, bool) {
+    match &retried {
+        Pipe::Compute(_) | Pipe::Render(_, _) => (retried, true),
+        Pipe::Refused(reason) if why::is_put_off(reason) => (retried, false),
+        _ => (original, false),
+    }
 }
 
 fn make_host_pipe(
@@ -6021,7 +6058,9 @@ fn make_host_pipe(
         }
         let pixel_arc = stages.iter().find(|s| s.0 == "pixel").map(|s| Arc::clone(&s.1));
         let pixel = pixel_arc.as_deref();
-        if !is_bake && frame_left().is_zero() && !mesh.linked_ready(pixel) {
+        let spent = !is_bake && frame_left().is_zero();
+        let can_defer = !is_bake && offlock_can_defer();
+        if spent && !mesh.linked_ready(pixel) {
             let mesh = Arc::clone(mesh);
             let label = match &pixel_arc {
                 Some(p) => format!("{} {} linked", mesh.hash, p.hash),
@@ -6036,11 +6075,80 @@ fn make_host_pipe(
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
             // Use the source mesh identity for the once-per-shader output-limit warning,
             // regardless of the stream's stage order or which pixel shader it pairs with.
-            (Some(g), Ok(linked)) => {
+            (Some(g), Ok(mut linked)) => {
                 let mesh_name = format!("mesh {}", mesh.hash);
                 let ps_hash = pixel.and_then(|p| u64::from_str_radix(&p.hash, 16).ok());
+                let proactive_al = linked.passes.iter().any(|p| super::shaders::needs_atomic_locks_for_msc(p))
+                    || linked.pixel.as_deref().is_some_and(super::shaders::needs_atomic_locks_for_msc);
+                if proactive_al {
+                    if !mesh.linked_atomic_locks_in_memory(pixel) {
+                        if can_defer && !spent {
+                            schedule_cold_work(ColdWork::LinkAtomicLocks(Arc::clone(mesh), pixel_arc.clone()));
+                            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                        }
+                        if spent && !mesh.linked_atomic_locks_ready(pixel) {
+                            let mesh = Arc::clone(mesh);
+                            let pixel_bg = pixel_arc.clone();
+                            let label = match &pixel_bg {
+                                Some(p) => format!("{} {} linked_al", mesh.hash, p.hash),
+                                None => format!("{} linked_al", mesh.hash),
+                            };
+                            put_off(label, move || {
+                                let _ = mesh.native_linked_with_atomic_locks(pixel_bg.as_deref());
+                            });
+                            t.shaders.put_off += 1;
+                            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                        }
+                    }
+                    match mesh.native_linked_with_atomic_locks(pixel) {
+                        Ok(al) => linked = al,
+                        Err(e) => {
+                            t.refused_translation(&name, e);
+                            return Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed);
+                        }
+                    }
+                }
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                let made = t.render_pipe_passes_with_ps_hash(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name, ps_hash);
+                let made = if proactive_al {
+                    let prev_wait = t.compile_wait;
+                    if !frame_spent_by_crash() {
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    }
+                    let made = super::shaders::with_atomic_locks_retry(|| {
+                        t.render_pipe_passes_with_ps_hash(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name, ps_hash)
+                    });
+                    t.compile_wait = prev_wait;
+                    made
+                } else {
+                    t.render_pipe_passes_with_ps_hash(&linked.passes[0], &more, linked.pixel.as_deref(), g, &mesh_name, ps_hash)
+                };
+                let made = if !proactive_al
+                    && matches!(
+                        made,
+                        Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
+                            | Pipe::Refused(why::CONVERSION)
+                    )
+                    && !super::shaders::options().atomic_locks
+                    && t.shaders.has_atomic64_refusal(&mesh_name)
+                    && let Ok(al) = mesh.native_linked_with_atomic_locks(pixel)
+                {
+                    let prev_wait = t.compile_wait;
+                    if !frame_spent_by_crash() {
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    }
+                    let more_al: Vec<&baremetal_shader::emit::HostShader> = al.passes[1..].iter().map(|p| &**p).collect();
+                    let retried = super::shaders::with_atomic_locks_retry(|| {
+                        t.render_pipe_passes_with_ps_hash(&al.passes[0], &more_al, al.pixel.as_deref(), g, &mesh_name, ps_hash)
+                    });
+                    t.compile_wait = prev_wait;
+                    let (resolved, ok) = resolve_atomic64_retry(made, retried);
+                    if ok {
+                        t.shaders.clear_atomic64_refusal(&mesh_name);
+                    }
+                    resolved
+                } else {
+                    made
+                };
                 if matches!(
                     made,
                     Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -6049,7 +6157,9 @@ fn make_host_pipe(
                     && let Ok(fb) = mesh.native_linked_no_f16_packed(pixel)
                 {
                     let prev_wait = t.compile_wait;
-                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    if !frame_spent_by_crash() {
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    }
                     let more_fb: Vec<&baremetal_shader::emit::HostShader> = fb.passes[1..].iter().map(|p| &**p).collect();
                     let retried = t.render_pipe_passes_with_ps_hash(&fb.passes[0], &more_fb, fb.pixel.as_deref(), g, &mesh_name, ps_hash);
                     t.compile_wait = prev_wait;
@@ -6069,44 +6179,103 @@ fn make_host_pipe(
     // output for an integer attachment).
     let integer = graphics.as_ref().and_then(|g| g.color_formats().ok()).map_or(0, |c| super::shaders::integer_targets(&c));
     let mut hosts = Vec::new();
+    let mut needs_atomic_locks = false;
     for (stage, shader) in &stages {
         let rectangle = rect && *stage == "vertex" && graphics.as_ref().is_some_and(|g| !g.is_guessed());
         let spent = !is_bake && frame_left().is_zero();
         let can_defer = !is_bake && offlock_can_defer();
-        if rectangle {
-            if !shader.rect_ready() {
-                if can_defer && !spent {
-                    schedule_cold_work(ColdWork::TranslateRect(shader.clone()));
-                    return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-                }
-                if spent {
-                    let shader = shader.clone();
-                    put_off(format!("{} rect", shader.hash), move || { let _ = shader.native_rect(); });
-                    t.shaders.put_off += 1;
-                    return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-                }
-            }
-        } else if can_defer && !spent && !shader.native_in_memory() {
-            schedule_cold_work(ColdWork::Translate(vec![shader.clone()]));
-            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-        }
-        let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
-        let made = match made {
-            Ok(_) if *stage == "pixel" && integer != 0 => {
-                if let Some(pre) = take_pretranslated_targets(shader, integer) {
-                    pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
-                } else if can_defer && !spent {
-                    schedule_cold_work(ColdWork::TranslateTargets(shader.clone(), integer));
-                    return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-                } else {
-                    if spent && !shader.targets_cached(integer) {
-                        let s = shader.clone();
-                        put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
-                        // Counted as put off, so `pipe` does not keep the refusal.
+        let mut stage_pre_al = false;
+        let made = if rectangle && let Some(pre) = take_pretranslated_rect_atomic_locks(shader) {
+            stage_pre_al = true;
+            needs_atomic_locks = true;
+            pre
+        } else if *stage == "pixel" && integer != 0
+            && let Some(pre) = take_pretranslated_targets_atomic_locks(shader, integer)
+        {
+            stage_pre_al = true;
+            needs_atomic_locks = true;
+            pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
+        } else {
+            if rectangle {
+                if !shader.rect_ready() {
+                    if can_defer && !spent {
+                        schedule_cold_work(ColdWork::TranslateRect(shader.clone()));
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    }
+                    if spent {
+                        let shader = shader.clone();
+                        put_off(format!("{} rect", shader.hash), move || { let _ = shader.native_rect(); });
                         t.shaders.put_off += 1;
                         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
                     }
-                    shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
+                }
+            } else if can_defer && !spent && !shader.native_in_memory() {
+                schedule_cold_work(ColdWork::Translate(vec![shader.clone()]));
+                return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+            }
+            let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
+            match made {
+                Ok(_) if *stage == "pixel" && integer != 0 => {
+                    if let Some(pre) = take_pretranslated_targets(shader, integer) {
+                        pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
+                    } else if can_defer && !spent {
+                        schedule_cold_work(ColdWork::TranslateTargets(shader.clone(), integer));
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    } else {
+                        if spent && !shader.targets_cached(integer) {
+                            let s = shader.clone();
+                            put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
+                            // Counted as put off, so `pipe` does not keep the refusal.
+                            t.shaders.put_off += 1;
+                            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                        }
+                        shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
+                    }
+                }
+                made => made,
+            }
+        };
+        let made = match made {
+            Ok(h) if !stage_pre_al && graphics.is_some() && super::shaders::needs_atomic_locks_for_msc(&h) => {
+                needs_atomic_locks = true;
+                if rectangle {
+                    if can_defer && !spent {
+                        schedule_cold_work(ColdWork::TranslateRectAtomicLocks(shader.clone()));
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    }
+                    if spent && !shader.rect_atomic_locks_cached() {
+                        let s = shader.clone();
+                        put_off(format!("{} rect_al", s.hash), move || drop(s.translate_rect_with_atomic_locks()));
+                        t.shaders.put_off += 1;
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    }
+                    shader.translate_rect_with_atomic_locks()
+                } else if *stage == "pixel" && integer != 0 {
+                    if can_defer && !spent {
+                        schedule_cold_work(ColdWork::TranslateTargetsAtomicLocks(shader.clone(), integer));
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    }
+                    if spent && !shader.targets_atomic_locks_cached(integer) {
+                        let s = shader.clone();
+                        put_off(format!("{} targets_al {integer}", s.hash), move || drop(s.translate_targets_with_atomic_locks(integer)));
+                        t.shaders.put_off += 1;
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    }
+                    shader.translate_targets_with_atomic_locks(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
+                } else {
+                    if !shader.atomic_locks_ready() {
+                        if can_defer && !spent {
+                            schedule_cold_work(ColdWork::TranslateAtomicLocks(shader.clone()));
+                            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                        }
+                        if spent && !shader.atomic_locks_cached() {
+                            let s = shader.clone();
+                            put_off(format!("{} al", s.hash), move || drop(s.native_with_atomic_locks()));
+                            t.shaders.put_off += 1;
+                            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                        }
+                    }
+                    shader.native_with_atomic_locks()
                 }
             }
             made => made,
@@ -6131,16 +6300,17 @@ fn make_host_pipe(
                     && let Ok(cs_al) = src.native_with_atomic_locks()
                 {
                     let prev_wait = t.compile_wait;
-                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    if !frame_spent_by_crash() {
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    }
                     let retried = super::shaders::with_atomic_locks_retry(|| t.compute_pipe(&cs_al, &name));
                     t.compile_wait = prev_wait;
-                    if matches!(retried, Pipe::Compute(_)) {
+                    let (resolved, ok) = resolve_atomic64_retry(made, retried);
+                    if ok {
                         t.shaders.clear_atomic64_refusal(&name);
                         tracing::info!(shader = %name, "converter-aware atomic64 fallback compiled");
-                        retried
-                    } else {
-                        made
                     }
+                    resolved
                 } else {
                     made
                 };
@@ -6150,7 +6320,9 @@ fn make_host_pipe(
                     && let Ok(cs_fb) = src.native_no_f16_packed()
                 {
                     let prev_wait = t.compile_wait;
-                    t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    if !frame_spent_by_crash() {
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    }
                     let retried = t.compute_pipe(&cs_fb, &name);
                     t.compile_wait = prev_wait;
                     retried
@@ -6173,8 +6345,21 @@ fn make_host_pipe(
         },
         Some(g) => match find("vertex") {
             Some(vs) => {
-                let made = t.render_pipe(vs, find("pixel"), &g, &name);
-                let made = if matches!(made, Pipe::Refused(why::CONVERSION))
+                let made = if needs_atomic_locks {
+                    let prev_wait = t.compile_wait;
+                    if !frame_spent_by_crash() {
+                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                    }
+                    let made = super::shaders::with_atomic_locks_retry(|| {
+                        t.render_pipe(vs, find("pixel"), &g, &name)
+                    });
+                    t.compile_wait = prev_wait;
+                    made
+                } else {
+                    t.render_pipe(vs, find("pixel"), &g, &name)
+                };
+                let made = if !needs_atomic_locks
+                    && matches!(made, Pipe::Refused(why::CONVERSION))
                     && !super::shaders::options().atomic_locks
                     && t.shaders.has_atomic64_refusal(&name)
                 {
@@ -6185,17 +6370,18 @@ fn make_host_pipe(
                             s.native_with_atomic_locks().ok()
                         }
                     });
-                    let vs_al = if rect {
-                        None
-                    } else {
-                        stages
-                            .iter()
-                            .find(|s| s.0 == "vertex")
-                            .and_then(|(_, s)| s.native_with_atomic_locks().ok())
-                    };
+                    let vs_al = stages.iter().find(|s| s.0 == "vertex").and_then(|(_, s)| {
+                        if rect {
+                            s.translate_rect_with_atomic_locks().ok()
+                        } else {
+                            s.native_with_atomic_locks().ok()
+                        }
+                    });
                     if ps_al.is_some() || vs_al.is_some() {
                         let prev_wait = t.compile_wait;
-                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        if !frame_spent_by_crash() {
+                            t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        }
                         let retried = super::shaders::with_atomic_locks_retry(|| {
                             t.render_pipe(
                                 vs_al.as_deref().unwrap_or(vs),
@@ -6205,13 +6391,12 @@ fn make_host_pipe(
                             )
                         });
                         t.compile_wait = prev_wait;
-                        if matches!(retried, Pipe::Render(_, _)) {
+                        let (resolved, ok) = resolve_atomic64_retry(made, retried);
+                        if ok {
                             t.shaders.clear_atomic64_refusal(&name);
                             tracing::info!(shader = %name, "converter-aware atomic64 fallback compiled");
-                            retried
-                        } else {
-                            made
                         }
+                        resolved
                     } else {
                         made
                     }
@@ -6234,7 +6419,9 @@ fn make_host_pipe(
                     });
                     if vs_fb.is_some() || ps_fb.is_some() {
                         let prev_wait = t.compile_wait;
-                        t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        if !frame_spent_by_crash() {
+                            t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+                        }
                         let retried = t.render_pipe(
                             vs_fb.as_deref().unwrap_or(vs),
                             ps_fb.as_deref().or_else(|| find("pixel")),
@@ -8714,11 +8901,25 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     let state = g.state.for_draw(l.targets.color.clone(), l.targets.depth, l.strides.clone(), &reads, rect);
     t.compile_wait = compile_wait_for(t, &l.targets, None);
     let put_off = t.shaders.put_off;
-    let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
+    let needs_al = vs.view_marks || g.ps.as_deref().is_some_and(|p| p.view_marks);
+    let made = if needs_al {
+        let prev_wait = t.compile_wait;
+        if !frame_spent_by_crash() {
+            t.compile_wait = prev_wait.max(std::time::Duration::from_millis(200));
+        }
+        let made = super::shaders::with_atomic_locks_retry(|| {
+            t.render_pipe(vs, g.ps.as_deref(), &state, &g.name)
+        });
+        t.compile_wait = prev_wait;
+        made
+    } else {
+        t.render_pipe(vs, g.ps.as_deref(), &state, &g.name)
+    };
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.
     if t.shaders.put_off == put_off
         && !baremetal_metal::metal::render_compile_wait_pending()
         && !cold_pending()
+        && !matches!(made, Pipe::Refused(r) if why::is_put_off(r))
     {
         tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
         if tracing_targets() {
@@ -8893,8 +9094,12 @@ fn skip_hashes(v: &str) -> Vec<String> {
 /// integer-target, and extra-output variants), or wait for Metal's compile thread.
 enum ColdWork {
     Translate(Vec<Arc<crate::pipeline::Shader>>),
+    TranslateAtomicLocks(Arc<crate::pipeline::Shader>),
     TranslateRect(Arc<crate::pipeline::Shader>),
+    TranslateRectAtomicLocks(Arc<crate::pipeline::Shader>),
     TranslateTargets(Arc<crate::pipeline::Shader>, u8),
+    TranslateTargetsAtomicLocks(Arc<crate::pipeline::Shader>, u8),
+    LinkAtomicLocks(Arc<crate::pipeline::Shader>, Option<Arc<crate::pipeline::Shader>>),
     TranslateExtra {
         shader: Arc<crate::pipeline::Shader>,
         rect: bool,
@@ -8909,6 +9114,15 @@ enum Pretranslated {
     Targets {
         shader: usize,
         integer: u8,
+        result: Result<Arc<baremetal_shader::emit::HostShader>, String>,
+    },
+    TargetsAtomicLocks {
+        shader: usize,
+        integer: u8,
+        result: Result<Arc<baremetal_shader::emit::HostShader>, String>,
+    },
+    RectAtomicLocks {
+        shader: usize,
         result: Result<Arc<baremetal_shader::emit::HostShader>, String>,
     },
     Extra {
@@ -8959,6 +9173,33 @@ fn take_pretranslated_targets(
     })
 }
 
+fn take_pretranslated_targets_atomic_locks(
+    shader: &Arc<crate::pipeline::Shader>,
+    integer: u8,
+) -> Option<Result<Arc<baremetal_shader::emit::HostShader>, String>> {
+    let key = Arc::as_ptr(shader) as usize;
+    PRETRANSLATED.with_borrow_mut(|slot| match slot.as_ref() {
+        Some(Pretranslated::TargetsAtomicLocks { shader: s, integer: i, .. }) if *s == key && *i == integer => {
+            let Some(Pretranslated::TargetsAtomicLocks { result, .. }) = slot.take() else { unreachable!() };
+            Some(result)
+        }
+        _ => None,
+    })
+}
+
+fn take_pretranslated_rect_atomic_locks(
+    shader: &Arc<crate::pipeline::Shader>,
+) -> Option<Result<Arc<baremetal_shader::emit::HostShader>, String>> {
+    let key = Arc::as_ptr(shader) as usize;
+    PRETRANSLATED.with_borrow_mut(|slot| match slot.as_ref() {
+        Some(Pretranslated::RectAtomicLocks { shader: s, .. }) if *s == key => {
+            let Some(Pretranslated::RectAtomicLocks { result, .. }) = slot.take() else { unreachable!() };
+            Some(result)
+        }
+        _ => None,
+    })
+}
+
 fn take_pretranslated_extra(
     shader: &Arc<crate::pipeline::Shader>,
     rect: bool,
@@ -8991,13 +9232,31 @@ fn run_cold_work(work: ColdWork) {
                 let _ = shader.native();
             }
         }
+        ColdWork::TranslateAtomicLocks(shader) => {
+            let _ = shader.native_with_atomic_locks();
+        }
         ColdWork::TranslateRect(shader) => {
             let _ = shader.native_rect();
+        }
+        ColdWork::TranslateRectAtomicLocks(shader) => {
+            let result = shader.translate_rect_with_atomic_locks();
+            let key = Arc::as_ptr(&shader) as usize;
+            PRETRANSLATED.with_borrow_mut(|p| *p = Some(Pretranslated::RectAtomicLocks { shader: key, result }));
         }
         ColdWork::TranslateTargets(shader, integer) => {
             let result = shader.translate_targets(integer);
             let key = Arc::as_ptr(&shader) as usize;
             PRETRANSLATED.with_borrow_mut(|p| *p = Some(Pretranslated::Targets { shader: key, integer, result }));
+        }
+        ColdWork::TranslateTargetsAtomicLocks(shader, integer) => {
+            let result = shader.translate_targets_with_atomic_locks(integer);
+            let key = Arc::as_ptr(&shader) as usize;
+            PRETRANSLATED.with_borrow_mut(|p| {
+                *p = Some(Pretranslated::TargetsAtomicLocks { shader: key, integer, result });
+            });
+        }
+        ColdWork::LinkAtomicLocks(mesh, pixel) => {
+            let _ = mesh.native_linked_with_atomic_locks(pixel.as_deref());
         }
         ColdWork::TranslateExtra { shader, rect, extra, copy, reads } => {
             let result = shader.translate_extra(rect, extra, copy, reads);
