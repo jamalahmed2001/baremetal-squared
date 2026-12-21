@@ -1167,20 +1167,29 @@ fn cleared_zero_non_view_skip(
 }
 
 /// Open-addressed negative cache of foreign/empty 12-byte keys (no HashMap; `VIEW_TAG` never stored).
+/// Uses a monotonic generation tag for O(1) epoch invalidation and zero `0xffffffff` sentinel collisions.
+#[derive(Clone, Copy, Debug, Default)]
+struct ForeignMissSlot {
+    lo: u64,
+    hi: u32,
+    stamp: u32,
+}
+
 #[derive(Clone, Debug)]
 struct ForeignMissCache {
     epoch: u64,
-    slots: Box<[(u64, u32)]>,
+    stamp: u32,
+    slots: Box<[ForeignMissSlot]>,
 }
 
-const FOREIGN_MISS_SLOTS: usize = 2048;
-const FOREIGN_MISS_EMPTY: u32 = u32::MAX;
+const FOREIGN_MISS_SLOTS: usize = 16384;
 
 impl Default for ForeignMissCache {
     fn default() -> Self {
         Self {
             epoch: 0,
-            slots: vec![(0, FOREIGN_MISS_EMPTY); FOREIGN_MISS_SLOTS].into_boxed_slice(),
+            stamp: 1,
+            slots: vec![ForeignMissSlot::default(); FOREIGN_MISS_SLOTS].into_boxed_slice(),
         }
     }
 }
@@ -1206,10 +1215,15 @@ impl ForeignMissCache {
     #[inline]
     fn sync(&mut self, epoch: u64) {
         if self.epoch != epoch {
-            for s in self.slots.iter_mut() {
-                *s = (0, FOREIGN_MISS_EMPTY);
-            }
             self.epoch = epoch;
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                // Rare u32 wraparound: zero all slots once and resume at stamp=1.
+                for s in self.slots.iter_mut() {
+                    s.stamp = 0;
+                }
+                self.stamp = 1;
+            }
         }
     }
 
@@ -1219,13 +1233,14 @@ impl ForeignMissCache {
             return false;
         }
         let (lo, hi) = Self::pack(record);
+        let stamp = self.stamp;
         let mut i = Self::slot_index(lo, hi);
         for _ in 0..8 {
-            let (slo, shi) = self.slots[i];
-            if shi == FOREIGN_MISS_EMPTY {
+            let s = self.slots[i];
+            if s.stamp != stamp {
                 return false;
             }
-            if slo == lo && shi == hi {
+            if s.lo == lo && s.hi == hi {
                 return true;
             }
             i = (i + 1) & (FOREIGN_MISS_SLOTS - 1);
@@ -1239,16 +1254,17 @@ impl ForeignMissCache {
             return;
         }
         let (lo, hi) = Self::pack(record);
+        let stamp = self.stamp;
         let mut i = Self::slot_index(lo, hi);
         for _ in 0..8 {
-            let (slo, shi) = self.slots[i];
-            if shi == FOREIGN_MISS_EMPTY || (slo == lo && shi == hi) {
-                self.slots[i] = (lo, hi);
+            let s = self.slots[i];
+            if s.stamp != stamp || (s.lo == lo && s.hi == hi) {
+                self.slots[i] = ForeignMissSlot { lo, hi, stamp };
                 return;
             }
             i = (i + 1) & (FOREIGN_MISS_SLOTS - 1);
         }
-        self.slots[Self::slot_index(lo, hi)] = (lo, hi);
+        self.slots[Self::slot_index(lo, hi)] = ForeignMissSlot { lo, hi, stamp };
     }
 }
 
@@ -15056,18 +15072,23 @@ mod tests {
     fn foreign_miss_cache_and_pending_skip_view_tag_same_record() {
         let mut cache = ForeignMissCache::default();
         let foreign = [0xAAu8; 12];
+        let all_ff = [0xFFu8; 12];
         let empty = [0u8; 12];
         let mut view = [0u8; 12];
         view[..4].copy_from_slice(&baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes());
         assert!(!cache.contains(&foreign));
+        assert!(!cache.contains(&all_ff));
         cache.insert(&foreign);
+        cache.insert(&all_ff);
         cache.insert(&empty);
         cache.insert(&view);
         assert!(cache.contains(&foreign));
+        assert!(cache.contains(&all_ff), "0xffffffff tail dword must cache cleanly without sentinel collision");
         assert!(cache.contains(&empty));
         assert!(!cache.contains(&view), "VIEW_TAG must never stick as a negative miss");
         cache.sync(1);
         assert!(!cache.contains(&foreign), "epoch bump must clear");
+        assert!(!cache.contains(&all_ff), "epoch bump must clear 0xffffffff key too");
 
         let mut pending = super::super::entries::Entries::new(4, true);
         let mut foreign_a = [0u8; 12];
