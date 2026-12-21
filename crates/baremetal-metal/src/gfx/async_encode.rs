@@ -52,6 +52,7 @@ thread_local! {
     static ASYNC_ENCODE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ASYNC_CB_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ASYNC_CB_COALESCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ASYNC_CB_SAME_QUEUE_MERGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn async_cb_batch_enabled() -> bool {
@@ -77,7 +78,39 @@ fn async_cb_coalesce_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_ASYNC_CB_COALESCE").ok().as_deref() == Some("1"))
 }
 
-/// Commit-before-append decision for open batch CBs (`COALESCE=1` keeps same-queue signal→wait).
+/// `BAREMETAL_ASYNC_CB_SAME_QUEUE_MERGE=1` (opt-in, default off): allow same-queue fence
+/// signal→wait chains to stay in the open `WorkerBatch` CB while keeping safe `min_inflight = 1`
+/// and a short `1500 us` idle window (never triggers `COALESCE=1`'s 8 ms / `min_inflight = 0`
+/// GPU starvation).
+fn async_cb_same_queue_merge_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_on) = TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.get()) {
+        return override_on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_ASYNC_CB_SAME_QUEUE_MERGE").ok().as_deref() == Some("1")
+    })
+}
+
+/// Whether a submission can append into the worker-owned open batch CB (HW-RT binds allowed via
+/// coordinator VRT1 heap-slot patching + explicit `hw_rt_wait` + RT residency set).
+fn should_use_worker_batch(
+    batch_enabled: bool,
+    set_on_queue: bool,
+    fence_on_barrier: bool,
+    queue_fence_order: bool,
+    side_min_dispatches: usize,
+) -> bool {
+    batch_enabled
+        && set_on_queue
+        && !fence_on_barrier
+        && !queue_fence_order
+        && side_min_dispatches == 0
+}
+
+/// Commit-before-append decision for open batch CBs (`allow_same_queue_signal_wait` keeps
+/// same-queue signal→wait chains in one CB when `last_signal_seq == wait_seq`).
 fn open_batch_must_commit_before_job(
     passes_encoded: usize,
     passes_len: usize,
@@ -86,20 +119,29 @@ fn open_batch_must_commit_before_job(
     wait_seq: u64,
     has_external_signal: bool,
     has_initial_waits: bool,
-    coalesce: bool,
+    allow_same_queue_signal_wait: bool,
 ) -> bool {
     if passes_encoded + passes_len > max_passes || last_signal_seq != wait_seq {
         return true;
     }
-    // COALESCE=1: same-CB signal→wait is valid; CPU wait/drain still Flush. Non-coalesce keeps split.
-    !coalesce && has_initial_waits && has_external_signal
+    // Same-CB signal→wait is valid on Metal's FIFO queue; CPU wait/drain still Flush.
+    !allow_same_queue_signal_wait && has_initial_waits && has_external_signal
 }
 
 /// `(max_passes, wait_us, min_inflight)` defaults for `BAREMETAL_ASYNC_CB_BATCH` (± coalesce).
+#[cfg_attr(not(test), allow(dead_code))]
 fn async_cb_batch_defaults(coalesce: bool) -> (usize, u64, u64) {
+    async_cb_batch_defaults_for(coalesce, false)
+}
+
+/// `(max_passes, wait_us, min_inflight)` defaults factoring in safe `SAME_QUEUE_MERGE=1`
+/// (`(96, 1500, 1)` — keeps `min_inflight = 1` so the GPU is never starved).
+fn async_cb_batch_defaults_for(coalesce: bool, same_queue_merge: bool) -> (usize, u64, u64) {
     if coalesce {
         // v384: 96-pass cap split ~211-pass frames into ~18 CBs; 160 fits a typical frame in fewer CBs.
         (160, 8000, 0)
+    } else if same_queue_merge {
+        (96, 1500, 1)
     } else {
         (48, 2500, 1)
     }
@@ -108,7 +150,10 @@ fn async_cb_batch_defaults(coalesce: bool) -> (usize, u64, u64) {
 fn async_cb_batch_max_passes() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
-        let (default, _, _) = async_cb_batch_defaults(async_cb_coalesce_enabled());
+        let (default, _, _) = async_cb_batch_defaults_for(
+            async_cb_coalesce_enabled(),
+            async_cb_same_queue_merge_enabled(),
+        );
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_MAX_PASSES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -119,7 +164,10 @@ fn async_cb_batch_max_passes() -> usize {
 fn async_cb_batch_wait_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
     *US.get_or_init(|| {
-        let (_, default, _) = async_cb_batch_defaults(async_cb_coalesce_enabled());
+        let (_, default, _) = async_cb_batch_defaults_for(
+            async_cb_coalesce_enabled(),
+            async_cb_same_queue_merge_enabled(),
+        );
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -131,7 +179,10 @@ fn async_cb_batch_min_inflight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
         // Coalesce mode: never flush just because the GPU caught up (that split CBs to ~22/f).
-        let (_, _, default) = async_cb_batch_defaults(async_cb_coalesce_enabled());
+        let (_, _, default) = async_cb_batch_defaults_for(
+            async_cb_coalesce_enabled(),
+            async_cb_same_queue_merge_enabled(),
+        );
         std::env::var("BAREMETAL_ASYNC_CB_BATCH_MIN_INFLIGHT")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -1631,6 +1682,9 @@ struct AsyncBatchPayload {
     wait_seq: u64,
     signal_seq: u64,
     initial_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    /// Already-committed BVH build queue sync event (`BvhMetalCache::build_queue`); waited on
+    /// `open.cb` right before the RT pass without flushing unrelated queues or splitting CBs.
+    hw_rt_wait: Option<(SendObj<dyn MTLSharedEvent>, u64)>,
     final_signals: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
     signal_count: usize,
     pass_count: usize,
@@ -1858,6 +1912,7 @@ fn run_worker_batch_job(
         wait_seq,
         signal_seq,
         initial_waits,
+        hw_rt_wait,
         final_signals,
         signal_count,
         pass_count,
@@ -1900,7 +1955,8 @@ fn run_worker_batch_job(
                 }
             }
         }
-        let coalesce = async_cb_coalesce_enabled();
+        let allow_same_queue_signal_wait =
+            async_cb_coalesce_enabled() || async_cb_same_queue_merge_enabled();
         let need_commit = open_cbs.get(&queue_id).is_some_and(|open| {
             open_batch_must_commit_before_job(
                 open.passes_encoded,
@@ -1910,7 +1966,7 @@ fn run_worker_batch_job(
                 wait_seq,
                 open.has_external_signal,
                 !initial_waits.is_empty(),
-                coalesce,
+                allow_same_queue_signal_wait,
             )
         });
         if need_commit {
@@ -1999,6 +2055,11 @@ fn run_worker_batch_job(
                 open.started = true;
                 open.last_render_only = false;
             }
+        }
+
+        if let Some((ev, val)) = &hw_rt_wait {
+            open.cb
+                .encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *val);
         }
 
         let had_external_signal = !final_signals.is_empty();
@@ -2547,12 +2608,13 @@ impl Metal {
         }
         let fence_seed = (queue.fence_started(), queue.last_enc_render());
 
-        let want_worker_batch = async_cb_batch_enabled()
-            && set_on_queue
-            && !fence_on_barrier
-            && !self.queue_fence_order
-            && self.side_min_dispatches == 0
-            && rt_bind.is_none();
+        let want_worker_batch = should_use_worker_batch(
+            async_cb_batch_enabled(),
+            set_on_queue,
+            fence_on_barrier,
+            self.queue_fence_order,
+            self.side_min_dispatches,
+        );
 
         let mut initial_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.waits.len());
@@ -2610,6 +2672,41 @@ impl Metal {
             v.into_iter().map(|(e, val)| (SendObj(e), val)).collect::<Vec<_>>()
         };
 
+        if let Some((_, ring_idx, ref header_vas)) = rt_bind {
+            let mut patched_heaps: Vec<*const Heap> = Vec::new();
+            for pass in work.passes {
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        for d in *dispatches {
+                            if d.pipeline.3
+                                && let Some(h) = d.heaps.resource
+                            {
+                                let key = h as *const Heap;
+                                if !patched_heaps.contains(&key) {
+                                    patched_heaps.push(key);
+                                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                                }
+                            }
+                        }
+                    }
+                    Pass::Render(rp) => {
+                        for d in &rp.draws {
+                            if d.pipeline.uses_hw_rt
+                                && let Some(h) = d.heaps.resource
+                            {
+                                let key = h as *const Heap;
+                                if !patched_heaps.contains(&key) {
+                                    patched_heaps.push(key);
+                                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let target = if want_worker_batch {
             let guest_kernels = if !guest.is_empty() {
                 Some(
@@ -2619,6 +2716,19 @@ impl Metal {
             } else {
                 None
             };
+            let mut batch_sets: Vec<SendObj<dyn MTLResidencySet>> =
+                sets.iter().map(|s| SendObj(s.clone())).collect();
+            let mut hw_rt_wait: Option<(SendObj<dyn MTLSharedEvent>, u64)> = None;
+            if rt_bind.is_some() {
+                if let Some((ev, val)) = self.hw_rt_sync_event()
+                    && val > 0
+                {
+                    hw_rt_wait = Some((SendObj(ev), val));
+                }
+                if let Some(rt_set) = self.hw_rt_residency_set() {
+                    batch_sets.push(SendObj(rt_set));
+                }
+            }
             let base_serial = SERIAL.fetch_add(1, AtomicOrdering::AcqRel);
             let end_serial = base_serial + 1;
             let prev = queue.3.get();
@@ -2627,7 +2737,7 @@ impl Metal {
             let signal_seq = next;
             CbTarget::WorkerBatch(AsyncBatchPayload {
                 queue: SendObj(queue.0.clone()),
-                sets: sets.iter().map(|s| SendObj(s.clone())).collect(),
+                sets: batch_sets,
                 guest,
                 guest_kernels,
                 base_serial,
@@ -2635,6 +2745,7 @@ impl Metal {
                 wait_seq,
                 signal_seq,
                 initial_waits: wrap(initial_waits),
+                hw_rt_wait,
                 final_signals: wrap(final_signals),
                 signal_count: work.signals.len(),
                 pass_count: work.passes.len(),
@@ -2653,40 +2764,6 @@ impl Metal {
                 .new_command_buffer(queue)
                 .map_err(SubmitFailure::uncommitted)?;
 
-            if let Some((_, ring_idx, ref header_vas)) = rt_bind {
-                let mut patched_heaps: Vec<*const Heap> = Vec::new();
-                for pass in work.passes {
-                    match pass {
-                        Pass::Compute(dispatches) => {
-                            for d in *dispatches {
-                                if d.pipeline.3
-                                    && let Some(h) = d.heaps.resource
-                                {
-                                    let key = h as *const Heap;
-                                    if !patched_heaps.contains(&key) {
-                                        patched_heaps.push(key);
-                                        self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
-                                    }
-                                }
-                            }
-                        }
-                        Pass::Render(rp) => {
-                            for d in &rp.draws {
-                                if d.pipeline.uses_hw_rt
-                                    && let Some(h) = d.heaps.resource
-                                {
-                                    let key = h as *const Heap;
-                                    if !patched_heaps.contains(&key) {
-                                        patched_heaps.push(key);
-                                        self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
             for set in &sets {
                 cb.useResidencySet(set);
             }
@@ -3597,5 +3674,62 @@ mod tests {
             commits <= 3,
             "211-pass frame under 160-cap COALESCE must be ≤2 mid commits + Flush, got {commits}"
         );
+    }
+
+    #[test]
+    fn hw_rt_submits_append_into_worker_batch_without_draining_or_splitting() {
+        // HW-RT submits stay inside WorkerBatch instead of draining to PreAllocated.
+        assert!(should_use_worker_batch(true, true, false, false, 0));
+        // Fail-closed exclusions stay intact.
+        assert!(!should_use_worker_batch(false, true, false, false, 0));
+        assert!(!should_use_worker_batch(true, false, false, false, 0));
+        assert!(!should_use_worker_batch(true, true, true, false, 0));
+        assert!(!should_use_worker_batch(true, true, false, true, 0));
+        assert!(!should_use_worker_batch(true, true, false, false, 1));
+
+        // Interleaved HW-RT submits (carrying `hw_rt_wait`, not guest `initial_waits`) append into
+        // the open WorkerBatch CB even when `COALESCE=0` and `SAME_QUEUE_MERGE=0`.
+        let (max_passes, _, min_inflight) = async_cb_batch_defaults_for(false, false);
+        assert_eq!(min_inflight, 1);
+        assert!(!open_batch_must_commit_before_job(
+            12,
+            8,
+            max_passes,
+            4,
+            4,
+            true,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn same_queue_merge_keeps_min_inflight_one_and_merges_without_coalesce_starvation() {
+        // Safe SAME_QUEUE_MERGE=1 uses (96, 1500, 1) — never COALESCE=1's (160, 8000, 0).
+        assert_eq!(async_cb_batch_defaults_for(false, false), (48, 2500, 1));
+        assert_eq!(async_cb_batch_defaults_for(false, true), (96, 1500, 1));
+        assert_eq!(async_cb_batch_defaults_for(true, false), (160, 8000, 0));
+        assert_eq!(async_cb_batch_defaults_for(true, true), (160, 8000, 0));
+
+        // Under SAME_QUEUE_MERGE=1 (`allow_same_queue_signal_wait = true`), sequential same-queue
+        // signal→wait submits stay in one CB up to the 96-pass cap, while seq gaps still split.
+        let (max_passes, wait_us, min_inflight) = async_cb_batch_defaults_for(false, true);
+        assert_eq!((max_passes, wait_us, min_inflight), (96, 1500, 1));
+        assert!(!open_batch_must_commit_before_job(
+            16, 8, max_passes, 7, 7, true, true, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            16, 8, max_passes, 7, 8, true, true, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            90, 8, max_passes, 7, 7, true, true, true
+        ));
+
+        // Thread-local override round-trip.
+        TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(Some(true)));
+        assert!(async_cb_same_queue_merge_enabled());
+        TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(Some(false)));
+        assert!(!async_cb_same_queue_merge_enabled());
+        TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(None));
     }
 }
