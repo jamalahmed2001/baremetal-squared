@@ -31,6 +31,7 @@ pub mod op {
 
 /// DXR `RAY_FLAG_*` bits Stage 1 allocates with by default.
 pub mod ray_flag {
+    pub const FORCE_OPAQUE: u32 = 0x1;
     pub const FORCE_NON_OPAQUE: u32 = 0x2;
     pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
     pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
@@ -69,17 +70,33 @@ pub struct Vrt1State {
     pub instance: Option<V>,
     /// Per-query mark/present counter (`MAX_RQ_STEPS`).
     pub steps: V,
-    /// Non-zero when last present was a hardware-committed opaque hit.
-    pub shown: V,
-    /// Non-zero when the current trace allows hardware-committed opaque hits (`!FORCE_NON_OPAQUE`).
-    pub permits: V,
-    /// `[instance, geometry, primitive]` last explicitly committed by the title (NO_VOTE if none).
-    pub explicit: [V; 3],
+    /// Non-zero when last present was a hardware-committed opaque hit (`None` when all sites force opaque).
+    pub shown: Option<V>,
+    /// Non-zero when the current trace allows hardware-committed opaque hits (`None` when statically 1).
+    pub permits: Option<V>,
+    /// `[instance, geometry, primitive]` last explicitly committed by the title (`None` when all sites force opaque).
+    pub explicit: Option<[V; 3]>,
     /// Triangle-node address (`blas_va + 0x140`) of the last committed hit so post-loop
     /// C5 metadata loads (e.g. `52f01bcb9deb1536:187c`, `0b6e985768705551:20408/20484`)
-    /// still answer `CommittedGeometryIndex` / `CommittedPrimitiveIndex` after `state == DONE`.
-    pub committed_lo: V,
-    pub committed_hi: V,
+    /// still answer `CommittedGeometryIndex` / `CommittedPrimitiveIndex` after `state == DONE`
+    /// (`None` when the shader has zero C5 triangle-node loads).
+    pub committed_lo: Option<V>,
+    pub committed_hi: Option<V>,
+}
+
+impl Vrt1State {
+    /// Number of `i32` `alloca` cells allocated in the shader entry block.
+    pub fn alloca_count(&self) -> usize {
+        4 + usize::from(self.vote.is_some())
+            + usize::from(self.elected.is_some())
+            + 2 * usize::from(self.elect_root.is_some())
+            + usize::from(self.instance.is_some())
+            + usize::from(self.shown.is_some())
+            + usize::from(self.permits.is_some())
+            + 3 * usize::from(self.explicit.is_some())
+            + usize::from(self.committed_lo.is_some())
+            + usize::from(self.committed_hi.is_some())
+    }
 }
 
 /// Resource-kind annotation for a ray-tracing acceleration structure (DXIL kind 16).
@@ -953,8 +970,9 @@ mod tests {
         assert_eq!(op::COMMITTED_PRIMITIVE_INDEX, 210);
     }
 
-    /// GPURT-style short stack: scalar loop around `image_bvh_intersect_ray` (runs once).
-    fn gpur_t_loop_words() -> Vec<u32> {
+    /// GPURT-style short stack: scalar loop around `image_bvh_intersect_ray` (`wide = false`,
+    /// Shared) or `image_bvh64_intersect_ray` (`wide = true`, non-Shared).
+    fn gpur_t_loop_words_wide(wide: bool) -> Vec<u32> {
         let s_mov = |sdst: u8, src0: u8| 0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | u32::from(src0);
         let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| {
             0x8000_0000 | op << 23 | u32::from(sdst) << 16 | u32::from(src1) << 8 | u32::from(src0)
@@ -981,9 +999,19 @@ mod tests {
             8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
         ]);
         let header = w.len();
-        // image_bvh_intersect_ray v[20:23], v2, s[12:15] (compact)
         let rest = 20 << 8 | (12 >> 2) << 16;
-        w.extend([0xF198_9F01, rest | 2]);
+        if wide {
+            // image_bvh64_intersect_ray v[20:23], [v2, v13, v3..v12], s[12:15] (NSA, non-Shared)
+            let regs = [2u32, 13, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            w.extend([0xF19C_9F07, rest | regs[0]]);
+            for k in 0..3 {
+                let reg = |j: usize| regs.get(1 + 4 * k + j).map_or(0, |r| r << (8 * j));
+                w.push((0..4).map(reg).fold(0, |a, b| a | b));
+            }
+        } else {
+            // image_bvh_intersect_ray v[20:23], v2, s[12:15] (compact, Shared)
+            w.extend([0xF198_9F01, rest | 2]);
+        }
         w.extend([
             0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 4), // v_lshlrev_b32 v1, 4, v0
             0x38 << 26 | 0x1E << 18 | 1 << 12,
@@ -1014,7 +1042,11 @@ mod tests {
     }
 
     fn lower_gpur_t_full(hw_rt: bool, hw_rt_safe: bool) -> LoweredGpurT {
-        let words = gpur_t_loop_words();
+        lower_gpur_t_full_wide(hw_rt, hw_rt_safe, false)
+    }
+
+    fn lower_gpur_t_full_wide(hw_rt: bool, hw_rt_safe: bool, wide: bool) -> LoweredGpurT {
+        let words = gpur_t_loop_words_wide(wide);
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
@@ -1518,5 +1550,95 @@ mod tests {
             lowered.uses_hw_rt,
             "BAREMETAL_HW_RT=safe must set uses_hw_rt on a matched shadow loop"
         );
+    }
+
+    #[test]
+    fn vrt1_slim_elides_dead_allocas_and_preserves_flag_off_bit_exact() {
+        use crate::emit::lower::bvh::{
+            TEST_SITE_FLAGS, last_vrt1_allocas, with_hw_rt_vrt1, with_rt_vrt1_slim,
+        };
+        use crate::rays::flags::{SiteFlags, ray};
+
+        let force_opaque = SiteFlags {
+            ray_flags: ray::SKIP_PROCEDURAL_PRIMITIVES
+                | ray::FORCE_OPAQUE
+                | ray::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: 0xff,
+            first_hit: true,
+            opaque_path: true,
+            mask_value: None,
+        };
+        let dxr_alpha = SiteFlags {
+            ray_flags: ray::SKIP_PROCEDURAL_PRIMITIVES | ray::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: 0xff,
+            first_hit: true,
+            opaque_path: true,
+            mask_value: None,
+        };
+
+        // 1. Flag-off parity: explicit slim=false is bit-exact with default on both Shared & bvh64.
+        for wide in [false, true] {
+            TEST_SITE_FLAGS.set(Some(Some(force_opaque)));
+            let default_run = with_hw_rt_vrt1(true, || lower_gpur_t_full_wide(true, false, wide));
+            let alloc_default = last_vrt1_allocas();
+            let off_run = with_hw_rt_vrt1(true, || {
+                with_rt_vrt1_slim(false, || lower_gpur_t_full_wide(true, false, wide))
+            });
+            let alloc_off = last_vrt1_allocas();
+            TEST_SITE_FLAGS.set(None);
+            assert_eq!(alloc_default, 16);
+            assert_eq!(alloc_off, 16);
+            assert_eq!(
+                default_run.shader.dxil, off_run.shader.dxil,
+                "BAREMETAL_RT_VRT1_SLIM=0 must be bit-exact with unset (wide={wide})"
+            );
+        }
+
+        // 2. Non-Shared (image_bvh64) + Class::Opaque (FORCE_OPAQUE) + no C5 -> 16 -> 4 allocas.
+        TEST_SITE_FLAGS.set(Some(Some(force_opaque)));
+        let slim_shadow = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || lower_gpur_t_full_wide(true, false, true))
+        });
+        let alloc_shadow = last_vrt1_allocas();
+        TEST_SITE_FLAGS.set(None);
+        assert_eq!(
+            alloc_shadow, 4,
+            "non-Shared force-opaque shadow shader with no C5 must allocate only 4 core Vrt1State cells"
+        );
+        assert!(
+            slim_shadow.wave.is_empty(),
+            "non-Shared VRT1 must emit zero WaveActive calls"
+        );
+        validate_container(&slim_shadow.shader.dxil).unwrap();
+
+        // 3. Shared (image_bvh) + Class::Opaque + no C5 -> keeps 5 wave-election cells (9 allocas).
+        TEST_SITE_FLAGS.set(Some(Some(force_opaque)));
+        let slim_shared = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || lower_gpur_t_full_wide(true, false, false))
+        });
+        let alloc_shared = last_vrt1_allocas();
+        TEST_SITE_FLAGS.set(None);
+        assert_eq!(
+            alloc_shared, 9,
+            "Shared force-opaque shader must keep 5 wave-election cells (4 + 5 = 9)"
+        );
+        assert!(
+            !slim_shared.wave.is_empty(),
+            "Shared VRT1 must still emit WaveActive election"
+        );
+        validate_container(&slim_shared.shader.dxil).unwrap();
+
+        // 4. Non-Shared + Class::Dxr (opaque_path WITHOUT FORCE_OPAQUE) -> keeps 5 explicit-commit cells (9 allocas).
+        TEST_SITE_FLAGS.set(Some(Some(dxr_alpha)));
+        let slim_dxr = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || lower_gpur_t_full_wide(true, false, true))
+        });
+        let alloc_dxr = last_vrt1_allocas();
+        TEST_SITE_FLAGS.set(None);
+        assert_eq!(
+            alloc_dxr, 9,
+            "Class::Dxr alpha-test shader without FORCE_OPAQUE must keep shown/permits/explicit (4 + 5 = 9)"
+        );
+        validate_container(&slim_dxr.shader.dxil).unwrap();
     }
 }

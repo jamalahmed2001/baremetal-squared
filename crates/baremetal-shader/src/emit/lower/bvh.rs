@@ -76,6 +76,10 @@ thread_local! {
     /// Tests' stand-in for [`rt_flags::site_flags`] (every site).
     pub(crate) static TEST_SITE_FLAGS: std::cell::Cell<Option<Option<rt_flags::SiteFlags>>> =
         const { std::cell::Cell::new(None) };
+    /// Test-only override for `BAREMETAL_RT_VRT1_SLIM` (OnceLock is process-latched).
+    static TEST_RT_VRT1_SLIM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Last `Vrt1State::alloca_count()` allocated by `hw_rt_query_vrt1` on this thread.
+    static LAST_VRT1_ALLOCAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn test_site_flags() -> Option<Option<rt_flags::SiteFlags>> {
@@ -137,6 +141,93 @@ fn parse_rt_no_soft_bvh(value: Option<&str>) -> bool {
 fn rt_no_soft_bvh() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_rt_no_soft_bvh(std::env::var("BAREMETAL_RT_NO_SOFT_BVH").ok().as_deref()))
+}
+
+fn parse_rt_vrt1_slim(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// Opt-in (`BAREMETAL_RT_VRT1_SLIM=1`): omit statically dead `Vrt1State` `alloca` cells
+/// (wave-election on non-Shared shaders, explicit-commit/shown/permits on force-opaque shaders,
+/// and `committed_lo/hi` on shaders with zero C5 triangle-node loads). Default off (bit-exact).
+pub(crate) fn rt_vrt1_slim() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_VRT1_SLIM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_vrt1_slim(std::env::var("BAREMETAL_RT_VRT1_SLIM").ok().as_deref()))
+}
+
+/// Scope that overrides `BAREMETAL_RT_VRT1_SLIM` for the duration of `f`.
+#[cfg(test)]
+pub(crate) fn with_rt_vrt1_slim<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    TEST_RT_VRT1_SLIM.with(|c| {
+        let prev = c.replace(Some(on));
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn last_vrt1_allocas() -> usize {
+    LAST_VRT1_ALLOCAS.get()
+}
+
+/// Which optional `Vrt1State` cell groups to allocate for the current shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Vrt1Layout {
+    /// 5 cells: `vote`, `elected`, `elect_root[2]`, `instance` (+ `WAVE_OPS` shader flag).
+    wave_election: bool,
+    /// 5 cells: `shown`, `permits`, `explicit[3]`.
+    explicit_commit: bool,
+    /// 2 cells: `committed_lo`, `committed_hi`.
+    committed_meta: bool,
+}
+
+impl Vrt1Layout {
+    const FULL: Self = Self {
+        wave_election: true,
+        explicit_commit: true,
+        committed_meta: true,
+    };
+
+    #[cfg(test)]
+    fn alloca_count(self) -> usize {
+        4 + 5 * usize::from(self.wave_election)
+            + 5 * usize::from(self.explicit_commit)
+            + 2 * usize::from(self.committed_meta)
+    }
+}
+
+/// Decide which optional `Vrt1State` cell groups are live from the precomputed VRT1 analyses.
+/// Fails closed (keeps cells) whenever `slim` is off, sites are empty, flags are dynamic/unproven,
+/// or C5 taint analysis is unavailable.
+fn compute_vrt1_layout(
+    slim: bool,
+    site_count: usize,
+    has_shared: bool,
+    allocated_flags: u32,
+    all_static_force_opaque: bool,
+    c5_loads: Option<&Option<HashSet<(usize, usize)>>>,
+) -> Vrt1Layout {
+    if !slim {
+        return Vrt1Layout::FULL;
+    }
+    let wave_election = site_count == 0 || has_shared;
+    let all_force_opaque = site_count > 0
+        && (allocated_flags & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0
+        && all_static_force_opaque;
+    let committed_meta = match c5_loads {
+        Some(Some(set)) => !set.is_empty(),
+        _ => true,
+    };
+    Vrt1Layout {
+        wave_election,
+        explicit_commit: !all_force_opaque,
+        committed_meta,
+    }
 }
 
 fn hw_rt_safe_sites_active() -> bool {
@@ -678,8 +769,10 @@ impl Lower<'_> {
             let zero = l.s.m.i32(0);
             let one = l.s.m.i32(1);
             l.s.m.store(bb, vrt1.state, waits_k);
-            l.s.m
-                .store(bb, vrt1.shown, if committed { one } else { zero });
+            if let Some(shown) = vrt1.shown {
+                l.s.m
+                    .store(bb, shown, if committed { one } else { zero });
+            }
             if let Some(cell) = vrt1.instance {
                 l.s.m.store(bb, cell, idx);
             }
@@ -695,30 +788,41 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut l.s);
                 rq.committed_status(miss, query)
             };
-            let permits = l.s.m.load(miss, vrt1.permits);
-            let status_hit =
-                rayquery::committed_triangle_hit(&mut l.s.m, miss, status, Some(permits));
-            let (check_bb, show_bb, done_bb) = (
-                l.s.m.new_block(),
-                l.s.m.new_block(),
-                l.s.m.new_block(),
-            );
-            l.s.m
-                .terminate(miss, Term::CondBr(status_hit, check_bb, done_bb));
-            let (idx, geom, prim) = {
-                let mut rq = RayQueryEmit::new(&mut l.s);
-                (
-                    rq.committed_instance_index(check_bb, query),
-                    rq.committed_geometry_index(check_bb, query),
-                    rq.committed_primitive_index(check_bb, query),
-                )
-            };
-            let explicit = vrt1.explicit.map(|cell| l.s.m.load(check_bb, cell));
-            let other = rayquery::not_explicit(&mut l.s.m, check_bb, explicit, [idx, geom, prim]);
-            l.s.m
-                .terminate(check_bb, Term::CondBr(other, show_bb, done_bb));
-            present_hit(l, show_bb, idx, true, presents);
-            l.s.m.terminate(done_bb, Term::Br(nothing));
+            let permits = vrt1.permits.map(|cell| l.s.m.load(miss, cell));
+            let status_hit = rayquery::committed_triangle_hit(&mut l.s.m, miss, status, permits);
+            if let Some(exp_cells) = vrt1.explicit {
+                let (check_bb, show_bb, done_bb) = (
+                    l.s.m.new_block(),
+                    l.s.m.new_block(),
+                    l.s.m.new_block(),
+                );
+                l.s.m
+                    .terminate(miss, Term::CondBr(status_hit, check_bb, done_bb));
+                let (idx, geom, prim) = {
+                    let mut rq = RayQueryEmit::new(&mut l.s);
+                    (
+                        rq.committed_instance_index(check_bb, query),
+                        rq.committed_geometry_index(check_bb, query),
+                        rq.committed_primitive_index(check_bb, query),
+                    )
+                };
+                let explicit = exp_cells.map(|cell| l.s.m.load(check_bb, cell));
+                let other = rayquery::not_explicit(&mut l.s.m, check_bb, explicit, [idx, geom, prim]);
+                l.s.m
+                    .terminate(check_bb, Term::CondBr(other, show_bb, done_bb));
+                present_hit(l, show_bb, idx, true, presents);
+                l.s.m.terminate(done_bb, Term::Br(nothing));
+            } else {
+                let (show_bb, done_bb) = (l.s.m.new_block(), l.s.m.new_block());
+                l.s.m
+                    .terminate(miss, Term::CondBr(status_hit, show_bb, done_bb));
+                let idx = {
+                    let mut rq = RayQueryEmit::new(&mut l.s);
+                    rq.committed_instance_index(show_bb, query)
+                };
+                present_hit(l, show_bb, idx, true, presents);
+                l.s.m.terminate(done_bb, Term::Br(nothing));
+            }
         };
 
         // Top root: TraceRayInline + Proceed.
@@ -735,15 +839,23 @@ impl Lower<'_> {
             let (trace_flags_v, mask_v, permits_val) = self.vrt1_emit_trace_args(top_bb, (b, i));
             let tmin = self.s.m.f32(0);
             let tmax = rayquery::trace_extent(&mut self.s.m, top_bb, ray.extent);
-            let no_vote = self.s.m.i32(rayquery::NO_VOTE);
             self.s.m.store(top_bb, vrt1.steps, zero);
-            self.s.m.store(top_bb, vrt1.shown, zero);
-            self.s.m.store(top_bb, vrt1.permits, permits_val);
-            self.s.m.store(top_bb, vrt1.explicit[0], no_vote);
-            self.s.m.store(top_bb, vrt1.explicit[1], zero);
-            self.s.m.store(top_bb, vrt1.explicit[2], zero);
-            self.s.m.store(top_bb, vrt1.committed_lo, zero);
-            self.s.m.store(top_bb, vrt1.committed_hi, zero);
+            if let Some(shown) = vrt1.shown {
+                self.s.m.store(top_bb, shown, zero);
+            }
+            if let Some(permits) = vrt1.permits {
+                self.s.m.store(top_bb, permits, permits_val);
+            }
+            if let Some(exp_cells) = vrt1.explicit {
+                let no_vote = self.s.m.i32(rayquery::NO_VOTE);
+                self.s.m.store(top_bb, exp_cells[0], no_vote);
+                self.s.m.store(top_bb, exp_cells[1], zero);
+                self.s.m.store(top_bb, exp_cells[2], zero);
+            }
+            if let (Some(clo), Some(chi)) = (vrt1.committed_lo, vrt1.committed_hi) {
+                self.s.m.store(top_bb, clo, zero);
+                self.s.m.store(top_bb, chi, zero);
+            }
             {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.trace_ray_inline(
@@ -778,8 +890,13 @@ impl Lower<'_> {
         // re-presents even when `shown == 1` (matches metalx `unless_shown` on given/left only).
         {
             let state = self.s.m.load(mark_bb, vrt1.state);
-            let shown_flag = self.s.m.load(mark_bb, vrt1.shown);
-            let is_shown = self.s.m.cmp(mark_bb, pred::NE, shown_flag, zero);
+            let is_shown = match vrt1.shown {
+                Some(shown) => {
+                    let shown_flag = self.s.m.load(mark_bb, shown);
+                    self.s.m.cmp(mark_bb, pred::NE, shown_flag, zero)
+                }
+                None => self.s.m.bool(true),
+            };
             let is_given = self.s.m.cmp(mark_bb, pred::IUGT, state, given_k);
             let (given, not_given, judge) = (
                 self.s.m.new_block(),
@@ -803,22 +920,26 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.commit_non_opaque_triangle_hit(commit, query);
             }
-            let (c_inst, c_geom, c_prim) = {
-                let mut rq = RayQueryEmit::new(&mut self.s);
-                (
-                    rq.candidate_instance_index(commit, query),
-                    rq.candidate_geometry_index(commit, query),
-                    rq.candidate_primitive_index(commit, query),
-                )
-            };
-            self.s.m.store(commit, vrt1.explicit[0], c_inst);
-            self.s.m.store(commit, vrt1.explicit[1], c_geom);
-            self.s.m.store(commit, vrt1.explicit[2], c_prim);
-            // Remember the committed triangle node address so post-loop C5 loads
-            // still resolve CommittedGeometryIndex / CommittedPrimitiveIndex after DONE.
-            let state_hi = self.s.m.load(commit, vrt1.state_high);
-            self.s.m.store(commit, vrt1.committed_lo, state);
-            self.s.m.store(commit, vrt1.committed_hi, state_hi);
+            if let Some(exp_cells) = vrt1.explicit {
+                let (c_inst, c_geom, c_prim) = {
+                    let mut rq = RayQueryEmit::new(&mut self.s);
+                    (
+                        rq.candidate_instance_index(commit, query),
+                        rq.candidate_geometry_index(commit, query),
+                        rq.candidate_primitive_index(commit, query),
+                    )
+                };
+                self.s.m.store(commit, exp_cells[0], c_inst);
+                self.s.m.store(commit, exp_cells[1], c_geom);
+                self.s.m.store(commit, exp_cells[2], c_prim);
+            }
+            if let (Some(clo), Some(chi)) = (vrt1.committed_lo, vrt1.committed_hi) {
+                // Remember the committed triangle node address so post-loop C5 loads
+                // still resolve CommittedGeometryIndex / CommittedPrimitiveIndex after DONE.
+                let state_hi = self.s.m.load(commit, vrt1.state_high);
+                self.s.m.store(commit, clo, state);
+                self.s.m.store(commit, chi, state_hi);
+            }
             self.s.m.terminate(commit, Term::Br(step));
 
             let left_state = if shared { elected_k } else { waits_k };
@@ -925,16 +1046,26 @@ impl Lower<'_> {
             };
             self.s.m.store(give, vrt1.state, tri_lo);
             self.s.m.store(give, vrt1.state_high, tri_hi);
-            // Hardware-committed opaque hit (`shown != 0`) also records its triangle-node VA
-            // for post-loop C5 metadata loads after `nothing` resets `state` to DONE.
-            let shown_give = self.s.m.load(give, vrt1.shown);
-            let is_shown_give = self.s.m.cmp(give, pred::NE, shown_give, zero);
-            let old_clo = self.s.m.load(give, vrt1.committed_lo);
-            let old_chi = self.s.m.load(give, vrt1.committed_hi);
-            let new_clo = self.s.m.select(give, is_shown_give, tri_lo, old_clo);
-            let new_chi = self.s.m.select(give, is_shown_give, tri_hi, old_chi);
-            self.s.m.store(give, vrt1.committed_lo, new_clo);
-            self.s.m.store(give, vrt1.committed_hi, new_chi);
+            if let (Some(clo), Some(chi)) = (vrt1.committed_lo, vrt1.committed_hi) {
+                // Hardware-committed opaque hit (`shown != 0`) also records its triangle-node VA
+                // for post-loop C5 metadata loads after `nothing` resets `state` to DONE.
+                match vrt1.shown {
+                    Some(shown_cell) => {
+                        let shown_give = self.s.m.load(give, shown_cell);
+                        let is_shown_give = self.s.m.cmp(give, pred::NE, shown_give, zero);
+                        let old_clo = self.s.m.load(give, clo);
+                        let old_chi = self.s.m.load(give, chi);
+                        let new_clo = self.s.m.select(give, is_shown_give, tri_lo, old_clo);
+                        let new_chi = self.s.m.select(give, is_shown_give, tri_hi, old_chi);
+                        self.s.m.store(give, clo, new_clo);
+                        self.s.m.store(give, chi, new_chi);
+                    }
+                    None => {
+                        self.s.m.store(give, clo, tri_lo);
+                        self.s.m.store(give, chi, tri_hi);
+                    }
+                }
+            }
             ends.push(([tri, none, none, none], give));
             self.s.m.terminate(give, Term::Br(join));
             ends.push(([none; 4], empty));
@@ -964,55 +1095,62 @@ impl Lower<'_> {
             self.s
                 .m
                 .terminate(tri_bb, Term::CondBr(ours, cand, soft_tri));
-            // metalx rq_hit: committed accessors when shown, else candidate.
-            let shown_flag = self.s.m.load(cand, vrt1.shown);
-            let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero);
-            let (comm_bb, cand_bb, hit_join) = (
-                self.s.m.new_block(),
-                self.s.m.new_block(),
-                self.s.m.new_block(),
-            );
-            self.s
-                .m
-                .terminate(cand, Term::CondBr(is_shown, comm_bb, cand_bb));
-            let hit_from = |l: &mut Self, bb: usize, committed: bool| -> ([V; 4], usize) {
-                let (t, front, u, v) = {
-                    let mut rq = RayQueryEmit::new(&mut l.s);
-                    if committed {
-                        (
-                            rq.committed_ray_t(bb, query),
-                            rq.committed_triangle_front_face(bb, query),
-                            rq.committed_triangle_barycentrics(bb, query, 0),
-                            rq.committed_triangle_barycentrics(bb, query, 1),
-                        )
-                    } else {
-                        (
-                            rq.candidate_ray_t(bb, query),
-                            rq.candidate_triangle_front_face(bb, query),
-                            rq.candidate_triangle_barycentrics(bb, query, 0),
-                            rq.candidate_triangle_barycentrics(bb, query, 1),
-                        )
-                    }
+            let hit_from =
+                |l: &mut Self, bb: usize, committed: bool, target: usize| -> ([V; 4], usize) {
+                    let (t, front, u, v) = {
+                        let mut rq = RayQueryEmit::new(&mut l.s);
+                        if committed {
+                            (
+                                rq.committed_ray_t(bb, query),
+                                rq.committed_triangle_front_face(bb, query),
+                                rq.committed_triangle_barycentrics(bb, query, 0),
+                                rq.committed_triangle_barycentrics(bb, query, 1),
+                            )
+                        } else {
+                            (
+                                rq.candidate_ray_t(bb, query),
+                                rq.candidate_triangle_front_face(bb, query),
+                                rq.candidate_triangle_barycentrics(bb, query, 0),
+                                rq.candidate_triangle_barycentrics(bb, query, 1),
+                            )
+                        }
+                    };
+                    let inst_flags = l.s.m.load(bb, vrt1.instance_flags);
+                    let row =
+                        rayquery::encode_triangle_hit(&mut l.s.m, bb, t, front, u, v, inst_flags);
+                    l.s.m.terminate(bb, Term::Br(target));
+                    (row, bb)
                 };
-                let inst_flags = l.s.m.load(bb, vrt1.instance_flags);
-                let row =
-                    rayquery::encode_triangle_hit(&mut l.s.m, bb, t, front, u, v, inst_flags);
-                l.s.m.terminate(bb, Term::Br(hit_join));
-                (row, bb)
-            };
-            let (comm_row, comm_end) = hit_from(self, comm_bb, true);
-            let (cand_row, cand_end) = hit_from(self, cand_bb, false);
-            self.cur = hit_join;
-            let hit_row: [V; 4] = std::array::from_fn(|n| {
-                let phi = self.s.m.phi(hit_join, self.s.t.i32);
-                self.s.m.set_phi(
-                    phi,
-                    vec![(comm_row[n], comm_end), (cand_row[n], cand_end)],
+            // metalx rq_hit: committed accessors when shown, else candidate.
+            if let Some(shown_cell) = vrt1.shown {
+                let shown_flag = self.s.m.load(cand, shown_cell);
+                let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero);
+                let (comm_bb, cand_bb, hit_join) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
                 );
-                phi
-            });
-            ends.push((hit_row, hit_join));
-            self.s.m.terminate(hit_join, Term::Br(join));
+                self.s
+                    .m
+                    .terminate(cand, Term::CondBr(is_shown, comm_bb, cand_bb));
+                let (comm_row, comm_end) = hit_from(self, comm_bb, true, hit_join);
+                let (cand_row, cand_end) = hit_from(self, cand_bb, false, hit_join);
+                self.cur = hit_join;
+                let hit_row: [V; 4] = std::array::from_fn(|n| {
+                    let phi = self.s.m.phi(hit_join, self.s.t.i32);
+                    self.s.m.set_phi(
+                        phi,
+                        vec![(comm_row[n], comm_end), (cand_row[n], cand_end)],
+                    );
+                    phi
+                });
+                ends.push((hit_row, hit_join));
+                self.s.m.terminate(hit_join, Term::Br(join));
+            } else {
+                // Every site is statically force-opaque: every presented hit is hardware-committed.
+                let (comm_row, comm_end) = hit_from(self, cand, true, join);
+                ends.push((comm_row, comm_end));
+            }
             let miss = abi::TRIANGLE_MISS.map(|w| self.s.m.i32(w));
             ends.push((miss, soft_tri));
             self.s.m.terminate(soft_tri, Term::Br(join));
@@ -1227,13 +1365,44 @@ impl Lower<'_> {
         let entry = self.s.entry;
         let i32t = self.s.t.i32;
         self.ensure_vrt1_analyses();
+        let slim = rt_vrt1_slim();
+        let layout = if !slim {
+            Vrt1Layout::FULL
+        } else {
+            let has_shared = self.hw_rt_sites.iter().any(|&(b, i)| {
+                self.x.p.blocks[b].insts[i].name() != "image_bvh64_intersect_ray"
+            });
+            let all_static_force_opaque = self.hw_rt_sites.iter().all(|site| {
+                !self.hw_rt_site_dynamic.contains_key(site)
+                    && self
+                        .hw_rt_site_flags
+                        .get(site)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|f| {
+                            f.opaque_path
+                                && f.mask_value.is_none()
+                                && (f.ray_flags & rayquery::ray_flag::FORCE_OPAQUE) != 0
+                                && (f.ray_flags & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0
+                        })
+            });
+            compute_vrt1_layout(
+                true,
+                self.hw_rt_sites.len(),
+                has_shared,
+                self.hw_rt_allocated_flags,
+                all_static_force_opaque,
+                self.hw_rt_c5.as_ref(),
+            )
+        };
         let flags_v = self.s.m.i32(self.hw_rt_allocated_flags);
         let query = {
             let mut rq = RayQueryEmit::new(&mut self.s);
             rq.allocate(entry, flags_v)
         };
         let zero = self.s.m.i32(0);
-        let none = self.s.m.i32(rayquery::NO_VOTE);
+        let none = (layout.wave_election || layout.explicit_commit)
+            .then(|| self.s.m.i32(rayquery::NO_VOTE));
         let cell = |l: &mut Self, init: V| {
             let a = l.s.m.alloca(entry, i32t);
             l.s.m.store(entry, a, init);
@@ -1242,26 +1411,45 @@ impl Lower<'_> {
         let state = cell(self, zero);
         let state_high = cell(self, zero);
         let instance_flags = cell(self, zero);
-        let vote = cell(self, none);
-        let elected = cell(self, none);
-        let elect_root = (cell(self, zero), cell(self, zero));
-        let instance = cell(self, none);
+        let (vote, elected, elect_root, instance) = if layout.wave_election {
+            let no_vote = none.expect("NO_VOTE interned for wave_election");
+            (
+                Some(cell(self, no_vote)),
+                Some(cell(self, no_vote)),
+                Some((cell(self, zero), cell(self, zero))),
+                Some(cell(self, no_vote)),
+            )
+        } else {
+            (None, None, None, None)
+        };
         let steps = cell(self, zero);
-        let shown = cell(self, zero);
-        let permits = cell(self, zero);
-        let explicit = [cell(self, none), cell(self, zero), cell(self, zero)];
-        let committed_lo = cell(self, zero);
-        let committed_hi = cell(self, zero);
-        self.s.flags |= super::flags::WAVE_OPS;
+        let (shown, permits, explicit) = if layout.explicit_commit {
+            let no_vote = none.expect("NO_VOTE interned for explicit_commit");
+            (
+                Some(cell(self, zero)),
+                Some(cell(self, zero)),
+                Some([cell(self, no_vote), cell(self, zero), cell(self, zero)]),
+            )
+        } else {
+            (None, None, None)
+        };
+        let (committed_lo, committed_hi) = if layout.committed_meta {
+            (Some(cell(self, zero)), Some(cell(self, zero)))
+        } else {
+            (None, None)
+        };
+        if layout.wave_election {
+            self.s.flags |= super::flags::WAVE_OPS;
+        }
         let vrt1 = rayquery::Vrt1State {
             query,
             state,
             state_high,
             instance_flags,
-            vote: Some(vote),
-            elected: Some(elected),
-            elect_root: Some(elect_root),
-            instance: Some(instance),
+            vote,
+            elected,
+            elect_root,
+            instance,
             steps,
             shown,
             permits,
@@ -1269,6 +1457,8 @@ impl Lower<'_> {
             committed_lo,
             committed_hi,
         };
+        #[cfg(test)]
+        LAST_VRT1_ALLOCAS.set(vrt1.alloca_count());
         self.hw_rt_query = Some(query);
         self.hw_rt_vrt1 = Some(vrt1);
         Ok(vrt1)
@@ -1450,36 +1640,44 @@ impl Lower<'_> {
             words.len() as u32,
             state,
         );
-        let committed_state = [
-            self.s.m.load(head, vrt1.committed_lo),
-            self.s.m.load(head, vrt1.committed_hi),
-        ];
-        let (post_loop, start_post_loop) = rayquery::reads_triangle_node(
-            &mut self.s.m,
-            head,
-            [lo, hi],
-            words.len() as u32,
-            committed_state,
-        );
-        let mut ours = self.s.m.bin(head, Bin::Or, in_loop, post_loop);
-        let start = self
-            .s
-            .m
-            .select(head, in_loop, start_in_loop, start_post_loop);
+        let (mut ours, start) =
+            if let (Some(clo), Some(chi)) = (vrt1.committed_lo, vrt1.committed_hi) {
+                let committed_state = [self.s.m.load(head, clo), self.s.m.load(head, chi)];
+                let (post_loop, start_post_loop) = rayquery::reads_triangle_node(
+                    &mut self.s.m,
+                    head,
+                    [lo, hi],
+                    words.len() as u32,
+                    committed_state,
+                );
+                let combined = self.s.m.bin(head, Bin::Or, in_loop, post_loop);
+                let start = self
+                    .s
+                    .m
+                    .select(head, in_loop, start_in_loop, start_post_loop);
+                (combined, start)
+            } else {
+                (in_loop, start_in_loop)
+            };
         if let Some(g) = guard {
             ours = self.s.m.bin(head, Bin::And, ours, g);
         }
         let (cand, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(head, Term::CondBr(ours, cand, join));
         self.cur = cand;
-        let shown_flag = self.s.m.load(cand, vrt1.shown);
-        let zero_i = self.s.m.i32(0);
-        let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero_i);
-        // Use CommittedGeometryIndex/CommittedPrimitiveIndex when either hardware-committed
-        // (`shown != 0`) OR post-loop (`!in_loop`, matched via `committed_lo/hi` after DONE).
-        let t_bool = self.s.m.bool(true);
-        let not_in_loop = self.s.m.bin(cand, Bin::Xor, in_loop, t_bool);
-        let use_committed = self.s.m.bin(cand, Bin::Or, is_shown, not_in_loop);
+        let use_committed = match vrt1.shown {
+            Some(shown_cell) => {
+                let shown_flag = self.s.m.load(cand, shown_cell);
+                let zero_i = self.s.m.i32(0);
+                let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero_i);
+                // Use CommittedGeometryIndex/CommittedPrimitiveIndex when either hardware-committed
+                // (`shown != 0`) OR post-loop (`!in_loop`, matched via `committed_lo/hi` after DONE).
+                let t_bool = self.s.m.bool(true);
+                let not_in_loop = self.s.m.bin(cand, Bin::Xor, in_loop, t_bool);
+                self.s.m.bin(cand, Bin::Or, is_shown, not_in_loop)
+            }
+            None => self.s.m.bool(true),
+        };
         let (comm_bb, cand_bb, meta_join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
@@ -2174,5 +2372,103 @@ mod vrt1_taint_flags_tests {
         assert!(parse_rt_no_soft_bvh(Some("1")));
         assert!(parse_rt_no_soft_bvh(Some("on")));
         assert!(parse_rt_no_soft_bvh(Some(" true ")));
+    }
+
+    #[test]
+    fn rt_vrt1_slim_switch_and_layout_elide_only_dead_cells() {
+        use crate::emit::{TRANSLATION_SWITCHES, switches_from};
+        use std::ffi::OsString;
+
+        assert!(!parse_rt_vrt1_slim(None));
+        assert!(!parse_rt_vrt1_slim(Some("")));
+        assert!(!parse_rt_vrt1_slim(Some("0")));
+        assert!(!parse_rt_vrt1_slim(Some("off")));
+        assert!(parse_rt_vrt1_slim(Some("1")));
+        assert!(parse_rt_vrt1_slim(Some("on")));
+        assert!(parse_rt_vrt1_slim(Some(" true ")));
+
+        assert!(
+            TRANSLATION_SWITCHES.contains(&"BAREMETAL_RT_VRT1_SLIM"),
+            "BAREMETAL_RT_VRT1_SLIM must be in TRANSLATION_SWITCHES for cache isolation"
+        );
+        let off_key = switches_from(|_| None);
+        assert!(
+            !off_key.contains("BAREMETAL_RT_VRT1_SLIM"),
+            "unset BAREMETAL_RT_VRT1_SLIM must be absent from switches_from"
+        );
+        let on_key = switches_from(|name| {
+            (name == "BAREMETAL_RT_VRT1_SLIM").then(|| OsString::from("1"))
+        });
+        assert!(
+            on_key.contains("BAREMETAL_RT_VRT1_SLIM=1\n"),
+            "set BAREMETAL_RT_VRT1_SLIM must appear in switches_from; got {on_key:?}"
+        );
+
+        let opaque_alloc = rayquery::ray_flag::FORCE_OPAQUE
+            | rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH
+            | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+        let empty_c5: Option<HashSet<(usize, usize)>> = Some(HashSet::new());
+        let mut nonempty = HashSet::new();
+        nonempty.insert((0, 12));
+        let some_c5: Option<HashSet<(usize, usize)>> = Some(nonempty);
+        let unknown_c5: Option<HashSet<(usize, usize)>> = None;
+
+        // Flag-off: always full 16 allocas regardless of shader shape.
+        let off = compute_vrt1_layout(false, 1, false, opaque_alloc, true, Some(&empty_c5));
+        assert_eq!(off, Vrt1Layout::FULL);
+        assert_eq!(off.alloca_count(), 16);
+
+        // Flag-on pure non-Shared Class::Opaque shadow shader (no C5 loads): 16 -> 4 allocas!
+        let shadow = compute_vrt1_layout(true, 1, false, opaque_alloc, true, Some(&empty_c5));
+        assert!(!shadow.wave_election);
+        assert!(!shadow.explicit_commit);
+        assert!(!shadow.committed_meta);
+        assert_eq!(shadow.alloca_count(), 4);
+
+        // Shared site keeps 5 wave-election cells (9 allocas).
+        let shared = compute_vrt1_layout(true, 1, true, opaque_alloc, true, Some(&empty_c5));
+        assert!(shared.wave_election);
+        assert!(!shared.explicit_commit);
+        assert!(!shared.committed_meta);
+        assert_eq!(shared.alloca_count(), 9);
+
+        // Non-opaque / Class::Dxr / dynamic site keeps 5 explicit-commit cells (9 allocas).
+        let dxr = compute_vrt1_layout(true, 1, false, opaque_alloc, false, Some(&empty_c5));
+        assert!(!dxr.wave_election);
+        assert!(dxr.explicit_commit);
+        assert!(!dxr.committed_meta);
+        assert_eq!(dxr.alloca_count(), 9);
+
+        // FORCE_NON_OPAQUE allocated flag fails closed even if all_static_force_opaque were true.
+        let m1 = compute_vrt1_layout(
+            true,
+            1,
+            false,
+            rayquery::DEFAULT_RAY_FLAGS,
+            true,
+            Some(&empty_c5),
+        );
+        assert!(m1.explicit_commit);
+
+        // Non-empty C5 set or failed/missing C5 taint keeps committed_lo/hi.
+        let with_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, Some(&some_c5));
+        assert!(with_c5.committed_meta);
+        assert_eq!(with_c5.alloca_count(), 6);
+        let fail_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, Some(&unknown_c5));
+        assert!(fail_c5.committed_meta);
+        let none_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, None);
+        assert!(none_c5.committed_meta);
+
+        // Shared + non-opaque + C5 keeps all 16 cells.
+        let full = compute_vrt1_layout(
+            true,
+            2,
+            true,
+            rayquery::DEFAULT_RAY_FLAGS,
+            false,
+            Some(&some_c5),
+        );
+        assert_eq!(full, Vrt1Layout::FULL);
+        assert_eq!(full.alloca_count(), 16);
     }
 }
