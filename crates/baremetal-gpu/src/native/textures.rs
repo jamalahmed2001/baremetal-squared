@@ -6094,6 +6094,10 @@ pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
 #[cfg(target_os = "macos")]
 const SPREAD_PROBES: usize = 8;
 
+/// Minimum round length to spawn a scoped synchronous parallel fallback if the kept helpers are busy.
+#[cfg(target_os = "macos")]
+const PARALLEL_PROBES_MIN: usize = 16;
+
 /// One probe of a hot (`round` 0) or blank (`round` 1) texture.
 #[cfg(target_os = "macos")]
 fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec<u8>) -> ProbeSample {
@@ -6121,10 +6125,9 @@ fn probe_glyph_one(memory: &PoolTable, job: &ProbeJob, scratch: &mut Vec<u8>) ->
 fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut scratch = Vec::new();
     let mut elapsed = [std::time::Duration::ZERO; 2];
-    let glyphs: Vec<(ProbeJob, ProbeSample)> = if spread
-        && jobs.glyphs.len() >= 2
-        && let Some((samples, g_elapsed)) = helpers::spread_glyphs(&jobs.memory, &jobs.glyphs)
-    {
+    let glyphs: Vec<(ProbeJob, ProbeSample)> = if spread && jobs.glyphs.len() >= 2 {
+        let (samples, g_elapsed) = helpers::spread_glyphs(&jobs.memory, &jobs.glyphs)
+            .unwrap_or_else(|| helpers::spread_glyphs_scoped(&jobs.memory, &jobs.glyphs));
         elapsed[0] += g_elapsed[0];
         elapsed[1] += g_elapsed[1];
         jobs.glyphs.into_iter().zip(samples).collect()
@@ -6156,6 +6159,11 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         if spread
             && entries.len() >= SPREAD_PROBES
             && let Some(samples) = helpers::spread_round(&jobs.memory, round, &entries, round_budget)
+                .or_else(|| {
+                    (entries.len() >= PARALLEL_PROBES_MIN).then(|| {
+                        helpers::spread_round_scoped(&jobs.memory, round, &entries, round_budget)
+                    })
+                })
         {
             rounds[round] = entries.into_iter().zip(samples).collect();
             elapsed[round] += started.elapsed();

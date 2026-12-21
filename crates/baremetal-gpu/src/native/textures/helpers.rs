@@ -240,6 +240,74 @@ fn threads() -> usize {
     pool().map_or(1, |p| p.helpers.load(Ordering::Acquire) + 1)
 }
 
+/// Probes claimed per atomic fetch in [`spread_round_with`] (reduces atomic + clock overhead).
+#[cfg(target_os = "macos")]
+const PROBE_CHUNK: usize = 8;
+
+/// Cap on scoped fallback worker threads when the persistent helpers are busy.
+#[cfg(target_os = "macos")]
+const SCOPED_PROBE_THREADS: usize = 4;
+
+#[cfg(target_os = "macos")]
+fn spread_round_with(
+    memory: &PoolTable,
+    round: usize,
+    entries: &[ProbeJob],
+    budget: std::time::Duration,
+    worker_count: usize,
+    dispatch: impl FnOnce(&(dyn Fn() + Sync)) -> bool,
+) -> Option<Vec<ProbeSample>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let limit = if budget.is_zero() {
+        entries.len().min(MIN_SYNC_HOT)
+    } else {
+        entries.len()
+    };
+    let until = std::time::Instant::now() + budget / (worker_count.max(1) as u32);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let slots: Vec<OnceLock<ProbeSample>> = (0..limit).map(|_| OnceLock::new()).collect();
+    let work = || {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            loop {
+                let start = next.fetch_add(PROBE_CHUNK, Relaxed);
+                if start >= limit {
+                    break;
+                }
+                if start >= MIN_SYNC_HOT && stop.load(Relaxed) {
+                    break;
+                }
+                let end = (start + PROBE_CHUNK).min(limit);
+                for (offset, job) in entries[start..end].iter().enumerate() {
+                    let i = start + offset;
+                    if i >= MIN_SYNC_HOT
+                        && (stop.load(Relaxed) || std::time::Instant::now() >= until)
+                    {
+                        stop.store(true, Relaxed);
+                        return;
+                    }
+                    let _ = slots[i].set(probe_one(memory, round, job, &mut scratch));
+                }
+            }
+        });
+    };
+    if !dispatch(&work) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(limit);
+    for slot in slots {
+        match slot.into_inner() {
+            Some(sample) => out.push(sample),
+            None => break,
+        }
+    }
+    Some(out)
+}
+
 /// A round's probes on the kept helpers and the calling thread at once, with the round's time
 /// budget divided by the number of threads: the round costs the CPU time it did on one thread,
 /// in a fraction of the submitting thread's time. `None` (nothing probed) when the helpers are
@@ -252,50 +320,38 @@ pub(super) fn spread_round(
     entries: &[ProbeJob],
     budget: std::time::Duration,
 ) -> Option<Vec<ProbeSample>> {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let until = std::time::Instant::now() + budget / threads() as u32;
-    let next = AtomicUsize::new(0);
-    let samples = std::sync::Mutex::new(Vec::with_capacity(entries.len()));
-    let work = || {
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            let mut mine = Vec::new();
-            loop {
-                let i = next.fetch_add(1, Relaxed);
-                let Some(job) = entries.get(i) else { break };
-                if i >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
-                    break;
-                }
-                mine.push((i, probe_one(memory, round, job, &mut scratch)));
-            }
-            samples
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(mine);
-        });
-    };
-    if !run(&work) {
-        return None;
-    }
-    let mut samples = samples.into_inner().unwrap_or_else(|e| e.into_inner());
-    samples.sort_unstable_by_key(|&(i, _)| i);
-    let prefix = samples
-        .iter()
-        .enumerate()
-        .take_while(|&(k, &(i, _))| k == i)
-        .count();
-    samples.truncate(prefix);
-    Some(samples.into_iter().map(|(_, s)| s).collect())
+    spread_round_with(memory, round, entries, budget, threads(), run)
 }
 
-/// Whole-texture glyph probes spread over the kept helpers and the calling thread in order.
+/// Lock-free synchronous `std::thread::scope` fallback for [`spread_round`] when the kept helper
+/// pool is busy with another caller. Preserves exact contiguous prefix order and 0-frame lag.
 #[cfg(target_os = "macos")]
-pub(super) fn spread_glyphs(
+pub(super) fn spread_round_scoped(
+    memory: &PoolTable,
+    round: usize,
+    entries: &[ProbeJob],
+    budget: std::time::Duration,
+) -> Vec<ProbeSample> {
+    let workers = SCOPED_PROBE_THREADS
+        .min(entries.len().div_ceil(PROBE_CHUNK))
+        .max(1);
+    spread_round_with(memory, round, entries, budget, workers, |work| {
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(|| work());
+            }
+            work();
+        });
+        true
+    })
+    .expect("scoped probe round always runs")
+}
+
+#[cfg(target_os = "macos")]
+fn spread_glyphs_with(
     memory: &PoolTable,
     entries: &[ProbeJob],
+    dispatch: impl FnOnce(&(dyn Fn() + Sync)) -> bool,
 ) -> Option<(Vec<ProbeSample>, [std::time::Duration; 2])> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let next = AtomicUsize::new(0);
@@ -314,7 +370,7 @@ pub(super) fn spread_glyphs(
             }
         });
     };
-    if !run(&work) {
+    if !dispatch(&work) {
         return None;
     }
     let wall = started.elapsed();
@@ -330,6 +386,34 @@ pub(super) fn spread_glyphs(
         _ => [wall / 2, wall / 2],
     };
     Some((samples, elapsed))
+}
+
+/// Whole-texture glyph probes spread over the kept helpers and the calling thread in order.
+#[cfg(target_os = "macos")]
+pub(super) fn spread_glyphs(
+    memory: &PoolTable,
+    entries: &[ProbeJob],
+) -> Option<(Vec<ProbeSample>, [std::time::Duration; 2])> {
+    spread_glyphs_with(memory, entries, run)
+}
+
+/// Synchronous `std::thread::scope` fallback for [`spread_glyphs`] when the kept helpers are busy.
+#[cfg(target_os = "macos")]
+pub(super) fn spread_glyphs_scoped(
+    memory: &PoolTable,
+    entries: &[ProbeJob],
+) -> (Vec<ProbeSample>, [std::time::Duration; 2]) {
+    let workers = SCOPED_PROBE_THREADS.min(entries.len()).max(1);
+    spread_glyphs_with(memory, entries, |work| {
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(|| work());
+            }
+            work();
+        });
+        true
+    })
+    .expect("scoped glyph probes always run")
 }
 
 #[cfg(test)]
@@ -458,6 +542,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod same_reads {
         use super::super::super::*;
+        use super::super::{spread_glyphs_scoped, spread_round_scoped};
         use baremetal_formats::texture::{Desc, Swizzle};
 
         fn layout() -> Arc<Layout> {
@@ -625,6 +710,78 @@ mod tests {
                 r.glyphs.into_iter().map(|(j, s)| (j.key, s)).collect()
             };
             assert_eq!(summary(parallel), summary(serial));
+        }
+
+        #[test]
+        fn parallel_read_probes_matches_serial_bit_for_bit_across_64_plus_jobs() {
+            let memory = memory();
+            assert!(memory.len() >= 64);
+            let ample = std::time::Duration::from_secs(30);
+            let make = || {
+                let mut jobs = probe_jobs(&memory, ample);
+                jobs.glyphs = jobs.rounds[0][..16]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, j)| ProbeJob {
+                        key: j.key,
+                        serial: j.serial,
+                        last: j.last,
+                        uploads: j.uploads,
+                        at: j.at,
+                        size: j.size,
+                        layout: Arc::clone(&j.layout),
+                        partial: j.partial,
+                        blank: i % 3 == 0,
+                    })
+                    .collect();
+                jobs
+            };
+
+            let serial = read_probes_with(make(), false);
+            let parallel = read_probes_with(make(), true);
+
+            let glyph_pairs = |r: &ProbeResults| -> Vec<(usize, ProbeSample)> {
+                r.glyphs.iter().map(|(j, s)| (j.key, *s)).collect()
+            };
+            assert_eq!(glyph_pairs(&serial).len(), 16);
+            assert_eq!(glyph_pairs(&parallel), glyph_pairs(&serial));
+            for round in 0..2 {
+                assert_eq!(samples(&serial, round).len(), memory.len());
+                assert_eq!(
+                    samples(&parallel, round),
+                    samples(&serial, round),
+                    "helper-pool parallel round {round} must match serial bit-for-bit in order"
+                );
+            }
+
+            // Exercise the scoped fallback directly (used when the persistent helper pool is busy).
+            let scoped_jobs = make();
+            let (scoped_glyphs, _) = spread_glyphs_scoped(&scoped_jobs.memory, &scoped_jobs.glyphs);
+            let scoped_glyph_pairs: Vec<(usize, ProbeSample)> = scoped_jobs
+                .glyphs
+                .iter()
+                .zip(scoped_glyphs)
+                .map(|(j, s)| (j.key, s))
+                .collect();
+            assert_eq!(scoped_glyph_pairs, glyph_pairs(&serial));
+            for round in 0..2 {
+                let scoped = spread_round_scoped(
+                    &scoped_jobs.memory,
+                    round,
+                    &scoped_jobs.rounds[round],
+                    ample,
+                );
+                let scoped_pairs: Vec<(usize, ProbeSample)> = scoped_jobs.rounds[round]
+                    .iter()
+                    .zip(scoped)
+                    .map(|(j, s)| (j.key, s))
+                    .collect();
+                assert_eq!(
+                    scoped_pairs,
+                    samples(&serial, round),
+                    "scoped parallel round {round} must match serial bit-for-bit in order"
+                );
+            }
         }
     }
 }
