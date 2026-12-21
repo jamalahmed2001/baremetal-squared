@@ -141,10 +141,10 @@ enum Keymap {
 }
 
 fn keymap_from_env(value: Option<&str>) -> Keymap {
-    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("pc")) {
-        Keymap::Pc
-    } else {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("classic")) {
         Keymap::Classic
+    } else {
+        Keymap::Pc
     }
 }
 
@@ -1220,7 +1220,11 @@ type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
-    tracing::info!("GameInputCreate");
+    tracing::info!(
+        keymap = if pc_keymap_on() { "pc" } else { "classic" },
+        mouse_look = mouse_look_on(),
+        "GameInputCreate"
+    );
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -2222,24 +2226,25 @@ mod tests {
         );
         assert_eq!(keymap_from_env(Some("pc")), Keymap::Pc);
         assert_eq!(keymap_from_env(Some("PC")), Keymap::Pc);
-        assert_eq!(keymap_from_env(None), Keymap::Classic);
+        assert_eq!(keymap_from_env(None), Keymap::Pc);
         assert_eq!(keymap_from_env(Some("classic")), Keymap::Classic);
+        assert_eq!(keymap_from_env(Some("CLASSIC")), Keymap::Classic);
         let pad_of = |scripted: Vec<u8>| fallback(&held(scripted));
         set_live_key(b'W', true);
-        set_live_key(0x20, true); // Space
-        set_live_key(0x1B, true); // Esc
-        set_live_key(0x09, true); // Tab
-        set_live_key(0x27, true); // Right
-        set_live_key(b'C', true);
-        // Enter from the script is A too, together with the live Space.
+        set_live_key(0x20, true); // Space -> X
+        set_live_key(0x1B, true); // Esc -> MENU
+        set_live_key(0x09, true); // Tab -> LEFT_SHOULDER
+        set_live_key(0x27, true); // Right -> RIGHT
+        set_live_key(b'C', true); // C -> RT
+        // Enter from the script is A, merged with live Space (X), Esc (Menu), Tab (LB), Right.
         let pad = pad_of(vec![0x0D]);
-        assert_eq!(pad.buttons, A | B | MENU | RIGHT);
+        assert_eq!(pad.buttons, A | X | MENU | LEFT_SHOULDER | RIGHT);
         assert_eq!((pad.left_y, pad.right_trigger, pad.left_trigger), (1.0, 1.0, 0.0));
         set_live_key(b'S', true); // W and S cancel
         assert_eq!(pad_of(vec![]).left_y, 0.0);
         set_live_key(0x20, false);
         set_live_key(b'S', false);
-        assert_eq!(pad_of(vec![]).buttons, B | MENU | RIGHT);
+        assert_eq!(pad_of(vec![]).buttons, MENU | LEFT_SHOULDER | RIGHT);
         release_live_keys();
         assert_eq!(pad_of(vec![b'X']), PadState { buttons: X, ..Default::default() });
     }

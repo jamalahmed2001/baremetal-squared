@@ -1119,14 +1119,14 @@ static int pendingSilentMode = -1;
 - (NSView *)keyboardMapping {
     // Keep this reference aligned with fallback() in the GameInput module.
     NSArray<NSArray<NSString *> *> *bindings = @[
-        @[@"A", @"Return / Space", @"B", @"Esc / Delete"],
-        @[@"X", @"X", @"Y", @"Y"],
-        @[@"LB", @"Q", @"RB", @"E"],
-        @[@"LT", @"Z", @"RT", @"C"],
-        @[@"L3", @"F", @"R3", @"H"],
-        @[@"Menu", @"Tab", @"View", @"V"],
-        @[@"Left stick", @"W A S D", @"Right stick", @"I J K L"],
-        @[@"D-pad", @"Arrow keys", @"", @""],
+        @[@"A (Sprint/OK)", @"Shift / Return", @"B (Crouch/Back)", @"Ctrl / R / Delete"],
+        @[@"X (Jump)", @"Space / X", @"Y (Vehicle)", @"F / Y"],
+        @[@"LB (Wheel)", @"Tab", @"RB (Cover)", @"Q / E"],
+        @[@"LT (Aim/Brake)", @"Right-Click / Z", @"RT (Shoot/Gas)", @"Left-Click / C"],
+        @[@"L3 (Horn)", @"G / Option", @"R3 (Look Back)", @"Middle-Click / H"],
+        @[@"Menu (Pause)", @"Esc / P", @"View (Camera)", @"V"],
+        @[@"Left stick", @"W A S D", @"Right stick", @"Mouse / I J K L"],
+        @[@"D-pad", @"Arrow keys", @"Toggle Mouse", @"Click / F12 / Esc"],
     ];
     self.keyboardEquivalents = [NSMutableDictionary dictionary];
     NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];

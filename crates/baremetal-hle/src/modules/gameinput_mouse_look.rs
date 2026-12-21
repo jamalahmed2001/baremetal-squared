@@ -120,7 +120,7 @@ mod tests {
 
         mouse.scroll(1.0);
         let pad = mouse.sample(MOUSE_RIGHT, 0.025);
-        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
         assert_eq!(pad.buttons, 0);
         assert_eq!(mouse.sample(0, 0.025).buttons, LEFT_SHOULDER);
         mouse.scroll(-1.0);

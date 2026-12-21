@@ -465,8 +465,8 @@ unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
     if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
         capture(false);
     }
-    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
-    if code == 111 && input::mouse_on() {
+    // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE` / `BAREMETAL_MOUSE_LOOK`).
+    if code == 111 && (input::mouse_on() || input::mouse_look_on()) {
         // SAFETY: `isARepeat` is valid on key-down events.
         if kind == 10 && !unsafe { msg_send![event, isARepeat] } {
             capture(!CAPTURED.load(Ordering::Relaxed));
