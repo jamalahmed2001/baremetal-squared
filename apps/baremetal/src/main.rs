@@ -370,9 +370,9 @@ fn main() -> Result<()> {
     );
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
+    let cli = Cli::parse();
     #[cfg(target_os = "macos")]
     save_pipelines_at_exit();
-    let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
             file,

@@ -4739,6 +4739,37 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             let mut out = Vec::new();
             let mut seen = FastSet::default();
+            // Prioritize newly-streamed textures (`uploads <= 1`) at the tail of `hot_keys` so
+            // placeholder-filled terrain/shoreline textures upload on the very next frame even
+            // under tight `hot` probe budgets (prevents stale magenta/black shorelines).
+            if hot {
+                let tail_start = keys.len().saturating_sub(256);
+                for &key in keys[tail_start..].iter().rev() {
+                    if out.len() >= cap.min(128) {
+                        break;
+                    }
+                    if glyph_visited[..glyph_count].contains(&key) {
+                        continue;
+                    }
+                    let Some(t) = self.textures.get(&key) else {
+                        continue;
+                    };
+                    if t.uploads > 1 || watch_guard.can_skip(t, key) || !seen.insert(key) {
+                        continue;
+                    }
+                    out.push(ProbeJob {
+                        key,
+                        serial: t.serial,
+                        last: t.last,
+                        uploads: t.uploads,
+                        at: t.info.memory as usize,
+                        size: t.info.size,
+                        layout: self.budget.layout_for(key, &t.info.layout),
+                        partial: t.partial,
+                        blank: t.blank,
+                    });
+                }
+            }
             let start = cursor % keys.len();
             for step in 0..keys.len() {
                 if out.len() >= cap {
@@ -6064,16 +6095,23 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut rounds = [Vec::new(), Vec::new()];
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         let started = std::time::Instant::now();
+        // Un-uploaded all-zero streaming textures (`round == 1`, blank_keys) keep a 2000 us floor so
+        // shorelines/terrain upload promptly even when `hot_keys` uses a tighter probe budget.
+        let round_budget = if round == 1 {
+            jobs.budget.max(std::time::Duration::from_micros(2000))
+        } else {
+            jobs.budget
+        };
         if spread
             && entries.len() >= SPREAD_PROBES
-            && let Some(samples) = helpers::spread_round(&jobs.memory, round, &entries, jobs.budget)
+            && let Some(samples) = helpers::spread_round(&jobs.memory, round, &entries, round_budget)
         {
             rounds[round] = entries.into_iter().zip(samples).collect();
             elapsed[round] += started.elapsed();
             baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
             continue;
         }
-        let until = started + jobs.budget;
+        let until = started + round_budget;
         for job in entries {
             if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
             let sample = probe_one(&jobs.memory, round, &job, &mut scratch);
