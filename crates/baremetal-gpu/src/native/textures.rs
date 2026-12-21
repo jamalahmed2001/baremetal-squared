@@ -4247,14 +4247,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// actively being rewritten on the CPU. While a movie is playing, `BAREMETAL_PROBE_ONCE_A_FRAME`
     /// must still probe per submission so planes rewritten in place between submissions are not read
     /// mid-decode or a frame late (which tears a frame into horizontal bands from different frames).
+    ///
+    /// Requires repeated rewrites (`uploads >= 4`) within the last 64 submissions so one-shot
+    /// streamed 1-mip R8/R16 world textures (which stay in `hot_keys` for `HOT = 600` submits after
+    /// their initial write) do not keep `PROBE_ONCE_A_FRAME` disabled across open-world gameplay.
     #[cfg(target_os = "macos")]
     pub(crate) fn has_active_movie_plane(&self) -> bool {
         const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
+        const MOVIE_RECENT_SUBMITS: u64 = 64;
+        let recent_floor = self
+            .sync_serial
+            .saturating_add(u64::from(HOT).saturating_sub(MOVIE_RECENT_SUBMITS));
         self.hot_keys.iter().any(|k| {
             self.textures.get(k).is_some_and(|t| {
                 // `u64::MAX` means awaiting first rewrite (`uploads == 1`), not an actively decoded movie plane.
                 t.hot_until != u64::MAX
-                    && t.hot_until > self.sync_serial
+                    && t.hot_until > recent_floor
+                    && t.uploads >= 4
                     && !t.is_glyph_cache()
                     && !t.info.render_target()
                     && !t.kept_from_memory()
@@ -6095,9 +6104,10 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut rounds = [Vec::new(), Vec::new()];
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         let started = std::time::Instant::now();
-        // Un-uploaded all-zero streaming textures (`round == 1`, blank_keys) keep a 2000 us floor so
-        // shorelines/terrain upload promptly even when `hot_keys` uses a tighter probe budget.
-        let round_budget = if round == 1 {
+        // Once-per-frame full `blank_keys` round (`entries.len() > MIN_SYNC_HOT`) keeps a 2000 us
+        // floor so un-uploaded all-zero shorelines/terrain upload promptly under tight `hot` budgets;
+        // per-submit `MIN_SYNC_HOT` drips respect `jobs.budget`.
+        let round_budget = if round == 1 && entries.len() > MIN_SYNC_HOT {
             jobs.budget.max(std::time::Duration::from_micros(2000))
         } else {
             jobs.budget

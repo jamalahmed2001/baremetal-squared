@@ -436,7 +436,8 @@ fn probes_once_a_frame_keeps_per_submission_probes_while_movie_plane_is_hot() {
         tr.info.height = 512;
         tr.info.layout = plane_layout;
         tr.info.size = plane_mem.len();
-        tr.hot_until = t.sync_serial + 10;
+        tr.uploads = 4;
+        tr.hot_until = t.sync_serial + u64::from(HOT) - 10;
     }
 
     assert!(t.has_active_movie_plane());
@@ -446,18 +447,30 @@ fn probes_once_a_frame_keeps_per_submission_probes_while_movie_plane_is_hot() {
         "active movie plane must keep per-submission probes under PROBE_ONCE_A_FRAME"
     );
 
+    // A one-shot streamed 1-mip R8 texture (`uploads < 4`) is NOT an active movie plane.
+    t.textures.get_mut(&0).unwrap().uploads = 2;
+    assert!(!t.has_active_movie_plane());
+    t.textures.get_mut(&0).unwrap().uploads = 4;
+
     // A glyph cache (A8_UNORM = 65) of the same size is excluded.
     t.textures.get_mut(&0).unwrap().info.format = 65;
     assert!(!t.has_active_movie_plane());
     assert!(t.take_probe_round(8));
     assert!(!t.take_probe_round(8), "glyph cache must not force per-submission probes");
 
-    // Once a movie plane cools (`hot_until <= sync_serial`), throttling resumes.
+    // Once a movie plane has not been rewritten recently (> 64 submits ago), throttling resumes.
     {
         let tr = t.textures.get_mut(&0).unwrap();
         tr.info.format = 61;
-        tr.hot_until = t.sync_serial;
+        tr.hot_until = t.sync_serial + 10;
     }
+    assert!(!t.has_active_movie_plane());
+    assert!(t.take_probe_round(9));
+    assert!(
+        !t.take_probe_round(9),
+        "stale movie plane (>64 submits since last rewrite) must resume PROBE_ONCE_A_FRAME"
+    );
+
     // Static 1-mip textures awaiting their first rewrite (`hot_until == u64::MAX`) are NOT active movie planes.
     {
         let tr = t.textures.get_mut(&0).unwrap();
