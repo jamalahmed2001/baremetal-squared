@@ -4991,6 +4991,11 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         let (made, _) = make_pipe(t, key, targets, false, false, true);
         t.compile_wait = wait;
         if baremetal_metal::metal::render_compile_wait_pending() {
+            if super::pipeline_manifest::manifest_enabled()
+                && let Some((stages, graphics)) = crate::pipeline::native_stages(key as This)
+            {
+                note_pso_manifest_demand(key, targets, false, false, &stages, graphics.as_ref());
+            }
             return made;
         }
         let made = builder_made(key, made, t.shaders.put_off != put_off, "group counts");
@@ -5030,6 +5035,11 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         || baremetal_metal::metal::render_compile_wait_pending()
         || cold_pending()
     {
+        if super::pipeline_manifest::manifest_enabled()
+            && let Some((stages, graphics)) = crate::pipeline::native_stages(key as This)
+        {
+            note_pso_manifest_demand(key, targets, rect, one, &stages, graphics.as_ref());
+        }
         return made;
     }
     if rect {
@@ -5946,7 +5956,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
     {
-        note_pso_manifest_compute(key);
+        note_pso_manifest_compute(key, true);
         put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
         return Pipe::Refused(why::PUT_OFF_TRANSLATION);
     }
@@ -5968,6 +5978,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         }
     };
     if baremetal_metal::metal::render_compile_wait_pending() {
+        note_pso_manifest_compute(key, true);
         return made;
     }
     if builder {
@@ -5976,11 +5987,13 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         t.thread_pipes.insert(key, made.clone());
         return made;
     }
-    if t.shaders.put_off == put_off && !baremetal_metal::metal::render_compile_wait_pending() {
+    if t.shaders.put_off != put_off {
+        note_pso_manifest_compute(key, true);
+    } else {
         super::list_local::publish_thread_pipe(t, key, &made);
         t.thread_pipes.insert(key, made.clone());
         if matches!(made, Pipe::Compute(_)) {
-            note_pso_manifest_compute(key);
+            note_pso_manifest_compute(key, true);
         }
     }
     made
@@ -6878,7 +6891,7 @@ fn with_compute_dispatch(
             // Opt-in cold defer, or the usual past-budget put-off: never block the render thread
             // on a large office/cutscene compute translation while WASAPI keeps playing.
             if should_defer_cold_compute(false, shader.size, presents()) || frame_left().is_zero() {
-                note_pso_manifest_compute(l.pipeline);
+                note_pso_manifest_compute(l.pipeline, matches!(kind, ComputeDispatch::Threads));
                 put_off_cold_compute(kind, &shader);
                 Pipe::Refused(why::PUT_OFF_TRANSLATION)
             } else {
@@ -6925,11 +6938,11 @@ enum ComputeCold {
 }
 
 /// `BAREMETAL_PSO_MANIFEST=<path>`: append first-demand / successful pipeline keys for the next warm.
-fn note_pso_manifest_compute(key: usize) {
+fn note_pso_manifest_compute(key: usize, thread_counts: bool) {
     let Some(shader) = crate::pipeline::compute_shader(key as This) else {
         return;
     };
-    super::pipeline_manifest::note_compute_demand(shader.hash.clone());
+    super::pipeline_manifest::note_compute_demand_threads(shader.hash.clone(), thread_counts);
 }
 
 fn note_pso_manifest_demand(
@@ -6973,6 +6986,7 @@ fn note_pso_manifest_demand(
             depth: Some(targets.depth),
             rect,
             one_rect: rect && one,
+            thread_counts: false,
             graphics: None,
         };
         super::pipeline_manifest::note_manifest_line(key.to_line());

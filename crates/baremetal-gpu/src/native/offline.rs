@@ -17,9 +17,20 @@ use std::sync::Arc;
 pub use super::pipeline_manifest::{
     GraphicsKeyState, ManifestExactness as OfflineManifestExactness, ManifestKind as OfflineManifestKind,
     PipelineManifestKey as OfflinePipelineKey, ReplayStats as OfflineReplayStats, StageRef,
-    note_compute_demand, note_graphics_demand, note_manifest_line, parse_manifest_entries,
-    parse_manifest_line,
+    note_compute_demand, note_compute_demand_threads, note_graphics_demand, note_manifest_line,
+    parse_manifest_entries, parse_manifest_line,
 };
+
+/// Space-separated stage label (`"vertex <h> pixel <h>"`, `"mesh <h> pixel <h>"`, `"mesh <h>"`,
+/// `"compute <h>"`) matching live `glue.rs` so `Binding::parse_stage_hash` resolves `shader_hash`.
+pub(crate) fn stage_name(entry: &PipelineManifestKey) -> String {
+    entry
+        .stages
+        .iter()
+        .map(|s| format!("{} {}", s.role, s.hash))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub struct Offline {
     title: Title<Metal>,
@@ -182,8 +193,20 @@ impl Offline {
             shaders::translate(vertex)
         }
         .map_err(|e| format!("translation: {e}"))?;
+        let known_color = key
+            .graphics
+            .as_ref()
+            .map(|s| s.color.as_slice())
+            .or(key.color.as_deref());
+        let integer = known_color.map_or(0, shaders::integer_targets);
         let ps = pixel
-            .map(shaders::translate)
+            .map(|p| {
+                if integer != 0 {
+                    shaders::translate_targets(p, integer)
+                } else {
+                    shaders::translate(p)
+                }
+            })
             .transpose()
             .map_err(|e| format!("translation: {e}"))?;
         let g = match &key.graphics {
@@ -195,7 +218,75 @@ impl Offline {
                 key.depth,
             )?,
         };
+        let ps = match (pixel, known_color) {
+            (Some(p), None) => {
+                let synth_int = g
+                    .color_formats()
+                    .ok()
+                    .map_or(0, |c| shaders::integer_targets(&c));
+                if synth_int != 0 {
+                    Some(
+                        shaders::translate_targets(p, synth_int)
+                            .map_err(|e| format!("translation: {e}"))?,
+                    )
+                } else {
+                    ps
+                }
+            }
+            _ => ps,
+        };
         self.finish_graphics(vs, ps, key.one_rect, name, g)
+    }
+
+    /// Exact v2/legacy mesh replay: link and fit `(mesh, pixel)` via the live linked-shader cache
+    /// and compile through `render_pipe_passes_with_ps_hash`.
+    pub fn mesh_with_key(
+        &mut self,
+        mesh: &[u8],
+        pixel: Option<&[u8]>,
+        key: &PipelineManifestKey,
+        name: &str,
+    ) -> Result<String, String> {
+        if key.requires_pixel() && pixel.is_none() {
+            return Err("missing: required pixel stage".into());
+        }
+        let fitted =
+            crate::pipeline::link_cached(mesh, pixel).map_err(|e| format!("translation: {e}"))?;
+        let Some(first) = fitted.passes.first() else {
+            return Err("translation: linked mesh produced no passes".into());
+        };
+        let more: Vec<&baremetal_shader::emit::HostShader> =
+            fitted.passes[1..].iter().collect();
+        let mut g = match &key.graphics {
+            Some(state) => state.restore(),
+            None => synthesize_from_dxil(
+                &first.dxil,
+                fitted.pixel.as_ref().map(|p| p.dxil.as_slice()),
+                key.color.clone(),
+                key.depth,
+            )?,
+        };
+        if key.one_rect {
+            g.one_rect();
+        }
+        let ps_hash = key
+            .pixel_hash()
+            .and_then(|h| u64::from_str_radix(h, 16).ok());
+        match self.title.render_pipe_passes_with_ps_hash(
+            first,
+            &more,
+            fitted.pixel.as_ref(),
+            &g,
+            name,
+            ps_hash,
+        ) {
+            Pipe::Render(_, _) => Ok(format!(
+                "mesh {} pass{}",
+                fitted.passes.len(),
+                if fitted.passes.len() == 1 { "" } else { "es" },
+            )),
+            _ => Err(self.refusal(name)),
+        }
     }
 
     fn finish_graphics(
@@ -232,7 +323,21 @@ impl Offline {
     }
 
     pub fn compute(&mut self, container: &[u8], name: &str) -> Result<String, String> {
-        let cs = shaders::translate(container).map_err(|e| format!("translation: {e}"))?;
+        self.compute_with_threads(container, name, false)
+    }
+
+    pub fn compute_with_threads(
+        &mut self,
+        container: &[u8],
+        name: &str,
+        threads: bool,
+    ) -> Result<String, String> {
+        let cs = if threads {
+            shaders::translate_threads(container)
+        } else {
+            shaders::translate(container)
+        }
+        .map_err(|e| format!("translation: {e}"))?;
         match self.title.compute_pipe(&cs, name) {
             Pipe::Compute(pso) => Ok(format!("threads {:?}", pso.threads)),
             _ => Err(self.refusal(name)),
@@ -256,7 +361,11 @@ impl Offline {
                     stats.missing += 1;
                     return Err(format!("missing: compute shader {hash}"));
                 };
-                match self.compute(&bytes, &format!("compute {hash}")) {
+                match self.compute_with_threads(
+                    &bytes,
+                    &format!("compute {hash}"),
+                    entry.thread_counts,
+                ) {
                     Ok(s) => {
                         stats.archived += 1;
                         stats.compilation += 1;
@@ -290,26 +399,13 @@ impl Offline {
                 } else {
                     entry.pixel_hash().and_then(|ph| load(ph))
                 };
-                let kind = entry.kind.as_str();
-                let mut name = format!("{kind}");
-                for s in &entry.stages {
-                    name.push(' ');
-                    name.push_str(&s.role);
-                    name.push(':');
-                    name.push_str(&s.hash);
-                }
-                if let Some(color) = &entry.color {
-                    name.push_str(&format!(" color={color:?}"));
-                }
-                if let Some(depth) = &entry.depth {
-                    name.push_str(&format!(" depth={depth:?}"));
-                }
-                match self.graphics_with_key(
-                    &primary_bytes,
-                    pixel_bytes.as_deref(),
-                    entry,
-                    &name,
-                ) {
+                let name = stage_name(entry);
+                let result = if entry.kind == ManifestKind::Mesh {
+                    self.mesh_with_key(&primary_bytes, pixel_bytes.as_deref(), entry, &name)
+                } else {
+                    self.graphics_with_key(&primary_bytes, pixel_bytes.as_deref(), entry, &name)
+                };
+                match result {
                     Ok(s) => {
                         stats.archived += 1;
                         stats.compilation += 1;
@@ -450,6 +546,7 @@ mod tests {
             depth: Some(None),
             rect: false,
             one_rect: false,
+            thread_counts: false,
             graphics: None,
         };
         let mut stats = ReplayStats::default();
@@ -478,5 +575,102 @@ mod tests {
         assert!(err.contains("missing"), "{err}");
         assert!(stats.missing >= 1);
         assert_eq!(stats.archived, 0);
+    }
+
+    #[test]
+    fn offline_stage_names_resolve_hashes_through_parse_stage_hash() {
+        use super::super::list::Binding;
+
+        let render = parse_manifest_line(
+            "v2 render stages=vertex:1122334455667788,pixel:99aabbccddeeff00 rect=0 one=0 exact=1 color=[Rgba8Unorm] depth=None",
+        )
+        .unwrap();
+        let render_name = stage_name(&render);
+        assert_eq!(render_name, "vertex 1122334455667788 pixel 99aabbccddeeff00");
+        assert_eq!(
+            Binding::parse_stage_hash(&render_name, "vertex"),
+            Some(0x1122334455667788)
+        );
+        assert_eq!(
+            Binding::parse_stage_hash(&render_name, "pixel"),
+            Some(0x99aabbccddeeff00)
+        );
+
+        let mesh = parse_manifest_line(
+            "v2 mesh stages=mesh:c5687f9ec96848e8,pixel:3847458f4cebb0ba rect=0 one=0 exact=1 color=[Rgba8Unorm] depth=Some(D32Float)",
+        )
+        .unwrap();
+        let mesh_name = stage_name(&mesh);
+        assert_eq!(mesh_name, "mesh c5687f9ec96848e8 pixel 3847458f4cebb0ba");
+        assert_eq!(
+            Binding::parse_stage_hash(&mesh_name, "mesh"),
+            Some(0xc5687f9ec96848e8)
+        );
+        assert_eq!(
+            Binding::parse_stage_hash(&mesh_name, "pixel"),
+            Some(0x3847458f4cebb0ba)
+        );
+
+        let mesh_only = parse_manifest_line(
+            "v2 mesh stages=mesh:02df3d73364d5969 rect=0 one=0 exact=1 color=[] depth=Some(D32Float)",
+        )
+        .unwrap();
+        let mesh_only_name = stage_name(&mesh_only);
+        assert_eq!(mesh_only_name, "mesh 02df3d73364d5969");
+        assert_eq!(
+            Binding::parse_stage_hash(&mesh_only_name, "mesh"),
+            Some(0x02df3d73364d5969)
+        );
+        assert_eq!(Binding::parse_stage_hash(&mesh_only_name, "pixel"), None);
+
+        let compute = parse_manifest_line(
+            "v2 compute stages=compute:b4101c1d5cf8a990 rect=0 one=0 exact=1 threads=1",
+        )
+        .unwrap();
+        let compute_name = stage_name(&compute);
+        assert_eq!(compute_name, "compute b4101c1d5cf8a990");
+        assert_eq!(
+            Binding::parse_stage_hash(&compute_name, "compute"),
+            Some(0xb4101c1d5cf8a990)
+        );
+        assert!(compute.thread_counts);
+    }
+
+    #[test]
+    fn manifest_round_trip_preserves_integer_targets_and_thread_counts() {
+        let targets = super::super::title::TargetFormats {
+            color: vec![Format::Rgba8Unorm, Format::R32Uint],
+            depth: None,
+        };
+        let g = Graphics::default().with_targets(targets.color.clone(), targets.depth);
+        let stages = vec![
+            StageRef {
+                role: "vertex".into(),
+                hash: "1122334455667788".into(),
+            },
+            StageRef {
+                role: "pixel".into(),
+                hash: "99aabbccddeeff00".into(),
+            },
+        ];
+        let key = PipelineManifestKey::from_live(
+            ManifestKind::Render,
+            stages,
+            &g,
+            &targets,
+            false,
+            false,
+        );
+        let parsed = parse_manifest_line(&key.to_line()).unwrap();
+        let restored = parsed.graphics.as_ref().unwrap().restore();
+        assert_eq!(
+            shaders::integer_targets(&restored.color_formats().unwrap()),
+            0b10
+        );
+
+        let cs = PipelineManifestKey::from_live_compute_threads("13fe788a3c12362f".into(), true);
+        let parsed_cs = parse_manifest_line(&cs.to_line()).unwrap();
+        assert_eq!(parsed_cs.live_key(), cs.live_key());
+        assert!(parsed_cs.thread_counts);
     }
 }

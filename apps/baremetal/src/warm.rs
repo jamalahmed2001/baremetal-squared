@@ -1000,6 +1000,7 @@ mesh dddddddddddddddd eeeeeeeeeeeeeeee color=[Rgba8Unorm] depth=None
             depth: Some(None),
             rect: false,
             one_rect: false,
+            thread_counts: false,
             graphics: None,
         };
         assert!(entry.requires_pixel());

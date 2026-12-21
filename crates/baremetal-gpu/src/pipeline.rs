@@ -444,6 +444,18 @@ pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool)
     (cached, made.is_ok())
 }
 
+/// Links `(mesh, pixel)` through [`crate::linked_cache`] with the live native options and fit policy.
+#[cfg(target_os = "macos")]
+pub(crate) fn link_cached(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> Result<baremetal_shader::emit::FittedMesh, String> {
+    let options = linked_options(pixel);
+    let fit = crate::native::shaders::mesh_fit();
+    let settings = linked_settings(&options, fit);
+    crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options))
+}
+
 #[cfg(target_os = "macos")]
 type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
 

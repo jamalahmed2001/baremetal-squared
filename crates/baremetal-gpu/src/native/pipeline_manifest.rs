@@ -140,7 +140,7 @@ impl GraphicsKeyState {
         } else {
             Graphics::default()
         };
-        apply_blend(&mut g, self.independent_blend, &self.color_state);
+        apply_blend(&mut g, self.raster.alpha_to_coverage, self.independent_blend, &self.color_state);
         apply_raster(&mut g, self.cull, &self.raster);
         apply_depth_stencil(&mut g, self.depth_test, self.stencil.as_ref());
         apply_inputs(&mut g, &self.inputs);
@@ -164,11 +164,12 @@ pub struct PipelineManifestKey {
     pub depth: Option<Option<Format>>,
     pub rect: bool,
     pub one_rect: bool,
+    pub thread_counts: bool,
     pub graphics: Option<GraphicsKeyState>,
 }
 
 impl PipelineManifestKey {
-    /// Stable live-key fingerprint: stages with roles, graphics Debug, targets, rect modes.
+    /// Stable live-key fingerprint: stages with roles, graphics Debug, targets, rect/thread modes.
     pub fn live_key(&self) -> String {
         let stages = self
             .stages
@@ -191,10 +192,11 @@ impl PipelineManifestKey {
             .map(|g| g.graphics_debug.as_str())
             .unwrap_or("");
         format!(
-            "{}|{stages}|color={color}|depth={depth}|rect={}|one={}|g={gdebug}",
+            "{}|{stages}|color={color}|depth={depth}|rect={}|one={}|threads={}|g={gdebug}",
             self.kind.as_str(),
             self.rect as u8,
             self.one_rect as u8,
+            self.thread_counts as u8,
         )
     }
 
@@ -269,6 +271,9 @@ impl PipelineManifestKey {
             self.rect as u8,
             self.one_rect as u8
         );
+        if self.thread_counts {
+            line.push_str(" threads=1");
+        }
         if let Some(color) = &self.color {
             line.push_str(&format!(" color={color:?}"));
         }
@@ -315,6 +320,7 @@ impl PipelineManifestKey {
             depth: Some(targets.depth),
             rect,
             one_rect: rect && one_rect,
+            thread_counts: false,
             graphics: Some(GraphicsKeyState {
                 one_rect: rect && one_rect,
                 ..state
@@ -323,6 +329,10 @@ impl PipelineManifestKey {
     }
 
     pub fn from_live_compute(hash: String) -> Self {
+        Self::from_live_compute_threads(hash, false)
+    }
+
+    pub fn from_live_compute_threads(hash: String, thread_counts: bool) -> Self {
         Self {
             exactness: ManifestExactness::ExactV2,
             kind: ManifestKind::Compute,
@@ -334,6 +344,7 @@ impl PipelineManifestKey {
             depth: None,
             rect: false,
             one_rect: false,
+            thread_counts,
             graphics: None,
         }
     }
@@ -434,6 +445,7 @@ fn parse_legacy_line(parts: &[&str]) -> Option<PipelineManifestKey> {
         depth,
         rect: false,
         one_rect: false,
+        thread_counts: false,
         graphics: None,
     })
 }
@@ -445,6 +457,7 @@ fn parse_v2_line(parts: &[&str]) -> Option<PipelineManifestKey> {
     let mut depth = None;
     let mut rect = false;
     let mut one_rect = false;
+    let mut thread_counts = false;
     let mut samples = 1u32;
     let mut topology_type = 0u32;
     let mut guessed = false;
@@ -492,6 +505,10 @@ fn parse_v2_line(parts: &[&str]) -> Option<PipelineManifestKey> {
         }
         if let Some(rest) = part.strip_prefix("one=") {
             one_rect = rest != "0";
+            continue;
+        }
+        if let Some(rest) = part.strip_prefix("threads=") {
+            thread_counts = rest != "0";
             continue;
         }
         if let Some(rest) = part.strip_prefix("samples=") {
@@ -581,6 +598,7 @@ fn parse_v2_line(parts: &[&str]) -> Option<PipelineManifestKey> {
         depth,
         rect,
         one_rect,
+        thread_counts,
         graphics,
     })
 }
@@ -941,9 +959,10 @@ fn stencil_op_from_u8(v: u8) -> Option<StencilOp> {
     Some(state::stencil_op(v as u32))
 }
 
-fn apply_blend(g: &mut Graphics, independent: bool, states: &[ColorState]) {
+fn apply_blend(g: &mut Graphics, alpha_to_coverage: bool, independent: bool, states: &[ColorState]) {
     let mut buf = vec![0u8; 4 + 8 + 8 * 40];
     buf[0..4].copy_from_slice(&8u32.to_le_bytes());
+    buf[4..8].copy_from_slice(&u32::from(alpha_to_coverage).to_le_bytes());
     buf[8..12].copy_from_slice(&u32::from(independent).to_le_bytes());
     for i in 0..8 {
         let s = states
@@ -1134,10 +1153,14 @@ pub fn note_graphics_demand(
 }
 
 pub fn note_compute_demand(hash: String) {
+    note_compute_demand_threads(hash, false);
+}
+
+pub fn note_compute_demand_threads(hash: String, thread_counts: bool) {
     if !manifest_enabled() {
         return;
     }
-    note_manifest_line(PipelineManifestKey::from_live_compute(hash).to_line());
+    note_manifest_line(PipelineManifestKey::from_live_compute_threads(hash, thread_counts).to_line());
 }
 
 /// Outcome counters for offline / warm replay of one manifest.
@@ -1274,6 +1297,7 @@ mod tests {
             depth: Some(Some(Format::D32Float)),
             rect: false,
             one_rect: false,
+            thread_counts: false,
             graphics: Some(GraphicsKeyState::capture(
                 &Graphics::default().with_targets(vec![Format::Rgba8Unorm], Some(Format::D32Float)),
                 false,
@@ -1320,10 +1344,80 @@ mod tests {
             depth: Some(None),
             rect: false,
             one_rect: false,
+            thread_counts: false,
             graphics: None,
         };
         assert!(e.requires_pixel());
         assert_eq!(e.pixel_hash(), Some("bbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn alpha_to_coverage_round_trips_through_restore_and_v2_manifest() {
+        let mut g = Graphics::default();
+        let mut blend = vec![0u8; 4 + 8 + 8 * 40];
+        blend[0..4].copy_from_slice(&8u32.to_le_bytes());
+        blend[4..8].copy_from_slice(&1u32.to_le_bytes());
+        // SAFETY: `blend` holds a complete D3D12_BLEND_DESC subobject (type 8).
+        unsafe { g.read(8, blend.as_ptr()) };
+        assert!(g.raster().alpha_to_coverage);
+
+        let targets = TargetFormats {
+            color: vec![Format::Rgba8Unorm],
+            depth: Some(Format::D32Float),
+        };
+        let stages = vec![
+            StageRef {
+                role: "vertex".into(),
+                hash: "aaaaaaaaaaaaaaaa".into(),
+            },
+            StageRef {
+                role: "pixel".into(),
+                hash: "bbbbbbbbbbbbbbbb".into(),
+            },
+        ];
+        let key = PipelineManifestKey::from_live(
+            ManifestKind::Render,
+            stages,
+            &g,
+            &targets,
+            false,
+            false,
+        );
+        assert!(key.graphics.as_ref().unwrap().raster.alpha_to_coverage);
+        let restored = key.graphics.as_ref().unwrap().restore();
+        assert!(
+            restored.raster().alpha_to_coverage,
+            "GraphicsKeyState::restore must preserve alpha_to_coverage"
+        );
+
+        let parsed = parse_manifest_line(&key.to_line()).expect("parse v2 with alpha_to_coverage");
+        assert!(parsed.graphics.as_ref().unwrap().restore().raster().alpha_to_coverage);
+    }
+
+    #[test]
+    fn compute_threads_flag_round_trips_and_defaults_false() {
+        let plain = PipelineManifestKey::from_live_compute("b4101c1d5cf8a990".into());
+        assert!(!plain.thread_counts);
+        assert!(!plain.to_line().contains("threads="));
+        let parsed_plain = parse_manifest_line(&plain.to_line()).unwrap();
+        assert!(!parsed_plain.thread_counts);
+
+        let threaded =
+            PipelineManifestKey::from_live_compute_threads("b4101c1d5cf8a990".into(), true);
+        assert!(threaded.thread_counts);
+        assert!(threaded.to_line().contains("threads=1"), "{}", threaded.to_line());
+        let parsed_threaded = parse_manifest_line(&threaded.to_line()).unwrap();
+        assert!(parsed_threaded.thread_counts);
+        assert_eq!(parsed_threaded.live_key(), threaded.live_key());
+        assert_ne!(parsed_plain.live_key(), parsed_threaded.live_key());
+
+        let old_v2 = parse_manifest_line(
+            "v2 compute stages=compute:b4101c1d5cf8a990 rect=0 one=0 exact=1",
+        )
+        .unwrap();
+        assert!(!old_v2.thread_counts);
+        let legacy = parse_manifest_line("compute b4101c1d5cf8a990").unwrap();
+        assert!(!legacy.thread_counts);
     }
 
     #[test]
