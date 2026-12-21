@@ -104,16 +104,18 @@ const FALLBACK_BUTTONS: [(u8, u32); 16] = [
 /// GTA-style PC keyboard layout (`BAREMETAL_KEYMAP=pc`):
 /// Move WASD, Look Mouse (IJKL backup), Shoot/Gas Left-Click (C backup),
 /// Aim/Brake Right-Click (Z backup), Sprint/Confirm Shift/Enter (A),
-/// Jump/Climb Space/X (X), Enter Vehicle F/Y (Y), Reload/Back R/Backspace (B),
-/// Weapon Wheel Tab (LB), Cover/Handbrake Q/E (RB), Stealth/Horn Ctrl (L3),
+/// Jump/Climb Space/X (X), Enter Vehicle F/Y (Y), Crouch/Reload/Back Ctrl/R/Backspace (B),
+/// Weapon Wheel Tab (LB), Cover/Handbrake Q/E (RB), Horn/Click-LS G/Alt (L3),
 /// Look Behind Middle-Click/H (R3), Pause Esc/P (Menu), Camera V (View), D-Pad Arrows.
-const PC_FALLBACK_BUTTONS: [(u8, u32); 22] = [
+const PC_FALLBACK_BUTTONS: [(u8, u32); 24] = [
     (0x1B, MENU),           // Esc
     (b'P', MENU),           // P
     (b'V', VIEW),           // V
     (0xA0, A),              // Left Shift
     (0xA1, A),              // Right Shift
     (0x0D, A),              // Enter
+    (0xA2, B),              // Left Ctrl (Crouch / B)
+    (0xA3, B),              // Right Ctrl (Crouch / B)
     (b'R', B),              // R
     (0x08, B),              // Backspace
     (0x20, X),              // Space
@@ -127,8 +129,8 @@ const PC_FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (0x09, LEFT_SHOULDER),  // Tab (LB)
     (b'Q', RIGHT_SHOULDER), // Q (RB)
     (b'E', RIGHT_SHOULDER), // E (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl (L3)
+    (b'G', LEFT_STICK),     // G (L3)
+    (0xA4, LEFT_STICK),     // Left Alt (L3)
     (b'H', RIGHT_STICK),    // H (R3)
 ];
 
@@ -2213,7 +2215,7 @@ mod tests {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         release_live_keys();
         release_live_pad();
-        let pad = fallback_with(&held(vec![0xA0, 0x20, b'F', b'R', 0x09, b'Q', 0xA2, 0x1B]), true);
+        let pad = fallback_with(&held(vec![0xA0, 0x20, b'F', 0xA2, 0x09, b'Q', b'G', 0x1B]), true);
         assert_eq!(
             pad.buttons,
             A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU

@@ -82,10 +82,10 @@ const TEXTURE_VIEWS: usize = 128;
 const RETIRED_OBJECTS: usize = 4096;
 /// Upper bound for deferring dead sticky-residency reclamation mid-frame before forcing a sweep.
 const STICKY_DEFER_CAP: usize = 65536;
-/// Periodic sticky-residency sweep cadence (~30 frames at ~64 CBs/frame).
-const STICKY_SWEEP_INTERVAL: u32 = 30 * 64;
-/// Sweep sticky-retired entries when residency bytes exceed 70% of `recommendedMaxWorkingSetSize`.
-const STICKY_SWEEP_PCT: u64 = 70;
+/// Periodic sticky-residency sweep cadence (~120 frames at ~64 CBs/frame).
+const STICKY_SWEEP_INTERVAL: u32 = 120 * 64;
+/// Sweep sticky-retired entries when global Metal residency exceeds 80% of `recommendedMaxWorkingSetSize`.
+const STICKY_SWEEP_PCT: u64 = 80;
 pub(crate) const GATE_RING_ALIGN: usize = 256;
 const CLEAR_SCRATCH_CAP: usize = 64;
 type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
