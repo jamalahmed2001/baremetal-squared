@@ -75,6 +75,66 @@ fn blas_write_gens_break_and_revert_force_refit() {
 }
 
 #[test]
+fn retired_as_drain_requires_both_build_event_and_work_done() {
+    let mut q: VecDeque<(u64, u64, &str)> = VecDeque::from([
+        (5, 10, "a"),
+        (6, 12, "b"),
+        (7, 15, "c"),
+    ]);
+    assert!(!retired_as_ready(5, 4, true));
+    assert!(!retired_as_ready(5, 5, false));
+    assert!(retired_as_ready(5, 5, true));
+
+    // Neither gate alone may drain an entry.
+    assert_eq!(drain_retired_queue(&mut q, 6, |m| m <= 9), 0);
+    assert_eq!(q.len(), 3);
+    assert_eq!(drain_retired_queue(&mut q, 4, |m| m <= 12), 0);
+    assert_eq!(q.len(), 3);
+
+    // Entry "a" drains once both build_serial >= 5 and work_mark <= 11.
+    assert_eq!(drain_retired_queue(&mut q, 5, |m| m <= 11), 1);
+    assert_eq!(q.front().map(|e| e.2), Some("b"));
+
+    // Entry "b" waits until work_mark 12 completes even when build_serial 6 is signaled.
+    assert_eq!(drain_retired_queue(&mut q, 6, |m| m <= 11), 0);
+    assert_eq!(drain_retired_queue(&mut q, 6, |m| m <= 12), 1);
+    assert_eq!(q.front().map(|e| e.2), Some("c"));
+
+    // Entry "c" drains once both reach (7, 15).
+    assert_eq!(drain_retired_queue(&mut q, 7, |m| m <= 15), 1);
+    assert!(q.is_empty());
+}
+
+#[test]
+fn rt_residency_needs_commit_skips_unchanged_sorted_set() {
+    let committed = [0x100usize, 0x200, 0x300];
+    assert!(
+        rt_residency_needs_commit(false, &[], &[]),
+        "must commit initial set when no slot exists yet"
+    );
+    assert!(
+        rt_residency_needs_commit(false, &committed, &committed),
+        "must commit when current slot is missing"
+    );
+    assert!(
+        !rt_residency_needs_commit(true, &committed, &[0x100, 0x200, 0x300]),
+        "identical sorted allocation pointers must skip rebuild and commit"
+    );
+    assert!(
+        rt_residency_needs_commit(true, &committed, &[0x100, 0x200, 0x300, 0x400]),
+        "added allocation must trigger commit"
+    );
+    assert!(
+        rt_residency_needs_commit(true, &committed, &[0x100, 0x200]),
+        "removed allocation must trigger commit"
+    );
+    assert!(
+        rt_residency_needs_commit(true, &committed, &[0x100, 0x250, 0x300]),
+        "replaced allocation must trigger commit"
+    );
+}
+
+#[test]
 fn invalidate_guest_as_increments_fail_closed_error_counter() {
     let mut cache = BvhMetalCache::default();
     let before = cache.order_errors();

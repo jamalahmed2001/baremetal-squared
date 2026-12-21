@@ -82,8 +82,8 @@ const TEXTURE_VIEWS: usize = 128;
 const RETIRED_OBJECTS: usize = 4096;
 /// Upper bound for deferring dead sticky-residency reclamation mid-frame before forcing a sweep.
 const STICKY_DEFER_CAP: usize = 65536;
-/// Periodic sticky-residency sweep cadence (~120 frames at ~64 CBs/frame).
-const STICKY_SWEEP_INTERVAL: u32 = 120 * 64;
+/// Periodic sticky-residency sweep cadence (~30 frames at ~64 CBs/frame).
+const STICKY_SWEEP_INTERVAL: u32 = 30 * 64;
 /// Sweep sticky-retired entries when residency bytes exceed 70% of `recommendedMaxWorkingSetSize`.
 const STICKY_SWEEP_PCT: u64 = 70;
 pub(crate) const GATE_RING_ALIGN: usize = 256;
@@ -630,7 +630,7 @@ pub(super) struct DenseMetrics {
     pub(super) total_retired: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StickyAction {
     None,
     EvictDead,
@@ -976,6 +976,15 @@ impl Heap {
     }
 
     fn sticky_action(&self, metal: &Metal, set: &ProtocolObject<dyn MTLResidencySet>) -> StickyAction {
+        self.sticky_action_with_global_bytes(metal, set, || metal.dev.currentAllocatedSize() as u64)
+    }
+
+    fn sticky_action_with_global_bytes(
+        &self,
+        metal: &Metal,
+        set: &ProtocolObject<dyn MTLResidencySet>,
+        global_allocated_bytes: impl FnOnce() -> u64,
+    ) -> StickyAction {
         if !self.sticky.get() || self.sticky_retired.get() == 0 {
             self.sticky_dead_deferred.set(false);
             return StickyAction::None;
@@ -989,7 +998,7 @@ impl Heap {
                     0 => metal.recommended_working_set().saturating_mul(STICKY_SWEEP_PCT) / 100,
                     custom => custom,
                 };
-                if set.allocatedSize() > threshold {
+                if global_allocated_bytes().max(set.allocatedSize()) > threshold {
                     return StickyAction::SweepAll;
                 }
             }
@@ -14083,6 +14092,42 @@ mod unaligned_typed_view_tests {
         heap.sweep_countdown.set(1);
         m.use_heap_cb(&heap, &mut attached, |_| {});
         assert_eq!(set.allocationCount(), 1, "periodic threshold sweep reclaims unused live texture");
+    }
+
+    #[test]
+    fn sticky_action_triggers_sweep_all_on_global_bytes_above_70_pct() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let Some(set) = heap.set.as_ref() else { return };
+        if !heap.sticky.get() {
+            return;
+        }
+        let t1 = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
+        let mut attached = Vec::new();
+        m.write_texture(&heap, 0, &t1, 0.0);
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        m.clear_entry(&heap, 0);
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        assert!(heap.sticky_retired.get() > 0);
+
+        let threshold = m.recommended_working_set().saturating_mul(STICKY_SWEEP_PCT) / 100;
+        assert!(
+            set.allocatedSize() < threshold,
+            "single-heap set must sit below 70% threshold for this test"
+        );
+        heap.sweep_threshold_bytes.set(0);
+        heap.sweep_countdown.set(1);
+        assert_eq!(
+            heap.sticky_action_with_global_bytes(&m, set, || threshold),
+            StickyAction::None,
+            "global bytes at or below 70% do not trigger SweepAll"
+        );
+        heap.sweep_countdown.set(1);
+        assert_eq!(
+            heap.sticky_action_with_global_bytes(&m, set, || threshold.saturating_add(1)),
+            StickyAction::SweepAll,
+            "global bytes above 70% trigger SweepAll even when single-heap set is below 70%"
+        );
     }
 
     #[test]

@@ -877,6 +877,11 @@ pub struct BvhMetalCache {
     rt_residency_retained: [Vec<Retained<AnyObject>>; RT_RESIDENCY_RING],
     rt_residency_cursor: usize,
     rt_residency_serial: u64,
+    /// Sorted raw `MTLAllocation` pointers currently committed in `rt_residency_sets[rt_residency_cursor]`.
+    rt_residency_active_ptrs: Vec<usize>,
+    /// Retired BLAS / refit-ring acceleration structures retained until both `build_event >= build_serial`
+    /// and `crate::gfx::work_done(work_mark)` hold so in-flight builds/draws cannot dereference freed ASes.
+    retired_as: VecDeque<(u64, u64, AccelerationStructure)>,
     /// Queue pointer the pending CB was created on (flush if a different queue arrives).
     pending_queue: usize,
     /// Producer event value waited on when the open `pending_cb` was created (0 = none).
@@ -941,7 +946,45 @@ impl Drop for BvhMetalCache {
             }
             self.rt_residency_retained[slot].clear();
         }
+        self.rt_residency_active_ptrs.clear();
+        self.retired_as.clear();
     }
+}
+
+/// Returns `true` only once both the AS build queue (`signaled_build_serial >= build_serial`)
+/// and the main command queues (`work_done`) have completed past retirement.
+#[inline]
+fn retired_as_ready(build_serial: u64, signaled_build_serial: u64, work_done: bool) -> bool {
+    signaled_build_serial >= build_serial && work_done
+}
+
+/// Drain entries from the front of `queue` whose `(build_serial, work_mark)` have both completed.
+fn drain_retired_queue<T>(
+    queue: &mut VecDeque<(u64, u64, T)>,
+    signaled_build_serial: u64,
+    mut is_work_done: impl FnMut(u64) -> bool,
+) -> usize {
+    let mut drained = 0;
+    while let Some(&(build_serial, work_mark, _)) = queue.front() {
+        if !retired_as_ready(build_serial, signaled_build_serial, is_work_done(work_mark)) {
+            break;
+        }
+        queue.pop_front();
+        drained += 1;
+    }
+    drained
+}
+
+/// Whether `hw_rt_use_residency_set` must rebuild and commit a residency set slot.
+/// Skips `removeAllAllocations` + `addAllocations_count` + `commit` when the current slot
+/// already holds the exact same sorted list of retained `MTLAllocation` pointers.
+#[inline]
+fn rt_residency_needs_commit(
+    has_current_set: bool,
+    committed_sorted_ptrs: &[usize],
+    next_sorted_ptrs: &[usize],
+) -> bool {
+    !has_current_set || committed_sorted_ptrs != next_sorted_ptrs
 }
 
 impl BvhMetalCache {
@@ -1167,6 +1210,7 @@ impl BvhMetalCache {
             {
                 pass.advance_ring();
             }
+            self.drain_retired_as();
         });
     }
 
@@ -2541,17 +2585,52 @@ impl BvhMetalCache {
         }
     }
 
+    fn current_retire_build_serial(&self) -> u64 {
+        let cur = self.build_serial();
+        if self.pending_cb.is_some() && self.build_event.is_some() {
+            cur.saturating_add(1)
+        } else {
+            cur
+        }
+    }
+
+    fn retire_as(&mut self, structure: AccelerationStructure) {
+        let build_serial = self.current_retire_build_serial();
+        let work_mark = crate::gfx::work_mark();
+        self.retired_as.push_back((build_serial, work_mark, structure));
+    }
+
+    fn drain_retired_as(&mut self) -> usize {
+        if self.retired_as.is_empty() {
+            return 0;
+        }
+        let signaled = self
+            .build_event
+            .as_ref()
+            .map_or(0, |ev| ev.signaledValue());
+        drain_retired_queue(&mut self.retired_as, signaled, crate::gfx::work_done)
+    }
+
     /// Evict least-recently-referenced-by-TLAS BLASes in batches (avoiding O(N) per-build scans),
     /// never dropping BLASes currently referenced by any live TLAS.
     fn evict_blas_if_needed(&mut self) {
+        self.drain_retired_as();
         let cap = max_live_blas();
         if self.bottom.len() < cap {
             return;
         }
-        // First drop stale old-generation `(va, old_hash)` entries no longer tracked as current.
-        let gens = &self.bottom_generation;
-        self.bottom
-            .retain(|&(va, hash), _| gens.get(&va).copied() == Some(hash));
+        // First retire stale old-generation `(va, old_hash)` entries no longer tracked as current.
+        let stale_keys: Vec<(u64, u64)> = self
+            .bottom
+            .keys()
+            .copied()
+            .filter(|&(va, hash)| self.bottom_generation.get(&va).copied() != Some(hash))
+            .collect();
+        for key in stale_keys {
+            if let Some(bvh) = self.bottom.remove(&key) {
+                self.retire_as(bvh.structure.clone());
+            }
+        }
         if self.bottom.len() < cap {
             return;
         }
@@ -2567,14 +2646,20 @@ impl BvhMetalCache {
             cap,
         );
         for old_va in victims {
-            if let Some(hash) = self.bottom_generation.remove(&old_va) {
-                self.bottom.remove(&(old_va, hash));
+            if let Some(hash) = self.bottom_generation.remove(&old_va)
+                && let Some(bvh) = self.bottom.remove(&(old_va, hash))
+            {
+                self.retire_as(bvh.structure.clone());
             }
             self.bottom_lru.remove(&old_va);
             self.blas_alias.remove(&old_va);
             self.blas_sig.remove(&old_va);
             self.blas_write_gens.remove(&old_va);
-            self.blas_refit_pool.remove(&old_va);
+            if let Some(ring) = self.blas_refit_pool.remove(&old_va) {
+                for s in ring.structures.into_iter().flatten() {
+                    self.retire_as(s);
+                }
+            }
         }
     }
 
@@ -2834,32 +2919,20 @@ impl crate::metal::Metal {
         cache.flush_pending_builds();
         let serial = cache.build_serial();
         let cur = cache.rt_residency_cursor % RT_RESIDENCY_RING;
-        let need_refresh =
-            cache.rt_residency_sets[cur].is_none() || cache.rt_residency_serial != serial;
+        let has_cur = cache.rt_residency_sets[cur].is_some();
+        let need_refresh = !has_cur || cache.rt_residency_serial != serial;
         let active_slot = if need_refresh {
-            let next_slot = if cache.rt_residency_sets[cur].is_none() {
-                cur
-            } else {
-                (cur + 1) % RT_RESIDENCY_RING
-            };
-            let set = match cache.rt_residency_sets[next_slot].clone() {
-                Some(s) => s,
-                None => {
-                    let d = MTLResidencySetDescriptor::new();
-                    let Ok(s) = self.dev.newResidencySetWithDescriptor_error(&d) else {
-                        return false;
-                    };
-                    cache.rt_residency_sets[next_slot] = Some(s.clone());
-                    s
-                }
-            };
-            let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
-            let mut seen: HashSet<usize> = HashSet::new();
-            let mut retained: Vec<Retained<AnyObject>> = Vec::new();
+            let cap_hint = cache.rt_residency_active_ptrs.len();
+            let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> =
+                Vec::with_capacity(cap_hint);
+            let mut keys: Vec<usize> = Vec::with_capacity(cap_hint);
+            let mut seen: HashSet<usize> = HashSet::with_capacity(cap_hint);
+            let mut retained: Vec<Retained<AnyObject>> = Vec::with_capacity(cap_hint);
             let mut push_alloc =
                 |a: &ProtocolObject<dyn MTLAllocation>, obj: Retained<AnyObject>| {
                     let key = a as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
                     if seen.insert(key) {
+                        keys.push(key);
                         ptrs.push(NonNull::from(a));
                         retained.push(obj);
                     }
@@ -2909,17 +2982,41 @@ impl crate::metal::Metal {
                     push_alloc(ProtocolObject::from_ref(&**child), cobj);
                 }
             }
-            set.removeAllAllocations();
-            if let Some(ptr) = NonNull::new(ptrs.as_mut_ptr()) {
-                // SAFETY: every allocation in `ptrs` is retained in `retained`.
-                unsafe { set.addAllocations_count(ptr, ptrs.len()) };
+            keys.sort_unstable();
+            if !rt_residency_needs_commit(has_cur, &cache.rt_residency_active_ptrs, &keys) {
+                cache.rt_residency_serial = serial;
+                cur
+            } else {
+                let next_slot = if !has_cur {
+                    cur
+                } else {
+                    (cur + 1) % RT_RESIDENCY_RING
+                };
+                let set = match cache.rt_residency_sets[next_slot].clone() {
+                    Some(s) => s,
+                    None => {
+                        let d = MTLResidencySetDescriptor::new();
+                        let Ok(s) = self.dev.newResidencySetWithDescriptor_error(&d) else {
+                            return false;
+                        };
+                        let s = crate::gfx::track_residency_set(s);
+                        cache.rt_residency_sets[next_slot] = Some(s.clone());
+                        s
+                    }
+                };
+                set.removeAllAllocations();
+                if let Some(ptr) = NonNull::new(ptrs.as_mut_ptr()) {
+                    // SAFETY: every allocation in `ptrs` is retained in `retained`.
+                    unsafe { set.addAllocations_count(ptr, ptrs.len()) };
+                }
+                set.commit();
+                // Swap retained set AFTER commit so removed allocations stay alive until detached.
+                cache.rt_residency_retained[next_slot] = retained;
+                cache.rt_residency_active_ptrs = keys;
+                cache.rt_residency_cursor = next_slot;
+                cache.rt_residency_serial = serial;
+                next_slot
             }
-            set.commit();
-            // Swap retained set AFTER commit so removed allocations stay alive until detached.
-            cache.rt_residency_retained[next_slot] = retained;
-            cache.rt_residency_cursor = next_slot;
-            cache.rt_residency_serial = serial;
-            next_slot
         } else {
             cur
         };
