@@ -185,15 +185,19 @@ fn same_pipe_wave_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPE_WAVE").as_deref() == Ok("1"))
 }
 
-/// `BAREMETAL_COMPUTE_SYNTH_WAW_BUFFERS_ONLY=1` (default off): keep every synthetic buffer WAW
-/// barrier (preserving cross-pipeline RMW/histogram ordering like clear -> atomic-add), while
-/// narrowing pure-WAW synthetic barriers to `Buffers` scope when `!wave_reads_typed` so they do
-/// not flush the GPU L1 texture cache (`owed_tex_write` stays pending for the next title barrier).
+/// `BAREMETAL_COMPUTE_SYNTH_WAW_MIN_SKIP_BYTES=N` (default 0 = off): keep all title barriers,
+/// unknown fail-closed barriers, synthetic RAW/WAR hazards of any size, and synthetic WAW
+/// overlaps on small buffers (`<= N` bytes, e.g. `65536` protects histograms/exposure/counters),
+/// while eliding pure synthetic WAW-only overlaps where BOTH write intervals exceed `N` bytes
+/// and the title issued no D3D12 UAV barrier.
 #[inline]
-fn synth_waw_buffers_only_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("BAREMETAL_COMPUTE_SYNTH_WAW_BUFFERS_ONLY").as_deref() == Ok("1")
+fn synth_waw_min_skip_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("BAREMETAL_COMPUTE_SYNTH_WAW_MIN_SKIP_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
     })
 }
 
@@ -575,6 +579,35 @@ fn any_overlap_sorted(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
         .any(|&(s, e)| overlaps_sorted(large, s, e))
 }
 
+/// True when any overlapping pair `(a_i, b_j)` has either interval length `<= max_small_bytes`.
+fn any_small_overlap_sorted(a: &[(u64, u64)], b: &[(u64, u64)], max_small_bytes: u64) -> bool {
+    if a.is_empty() || b.is_empty() || max_small_bytes == 0 {
+        return false;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (as_, ae) = a[i];
+        let (bs, be) = b[j];
+        if ae <= bs {
+            i += 1;
+        } else if be <= as_ {
+            j += 1;
+        } else {
+            if ae.saturating_sub(as_) <= max_small_bytes
+                || be.saturating_sub(bs) <= max_small_bytes
+            {
+                return true;
+            }
+            if ae <= be {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    false
+}
+
 #[inline]
 fn is_subset_sorted(superset: &[(u64, u64)], sub: &[(u64, u64)]) -> bool {
     if sub.is_empty() {
@@ -687,14 +720,20 @@ impl IntervalSet {
             || any_overlap_sorted(&self.all, &next.writes)
     }
 
-    /// True only for Read-After-Write or Write-After-Read overlaps (skips pure WAW-only).
-    fn conflicts_raw_war(&self, next: &Self) -> bool {
+    /// True for any RAW or WAR overlap, OR any WAW overlap where either overlapping write interval
+    /// is at most `small_waw_max` bytes (keeps small RMW/histogram/counter WAW barriers while
+    /// letting large tile/pool buffers with no D3D12 UAV barrier overlap concurrently).
+    fn conflicts_raw_war_or_small_waw(&self, next: &Self, small_waw_max: u64) -> bool {
         debug_assert!(!self.dirty && !next.dirty);
         if self.all.is_empty() || next.all.is_empty() {
             return false;
         }
-        any_overlap_sorted(&self.writes, &next.reads)
+        if any_overlap_sorted(&self.writes, &next.reads)
             || any_overlap_sorted(&self.reads, &next.writes)
+        {
+            return true;
+        }
+        any_small_overlap_sorted(&self.writes, &next.writes, small_waw_max)
     }
 
     fn extend_from_set(&mut self, other: &Self, scratch: &mut Vec<(u64, u64)>) {
@@ -1640,8 +1679,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     let depgraph = *DEPGRAPH.get_or_init(|| baremetal_core::switches::COMPUTE_DEPGRAPH.on())
         && !(baremetal_core::switch_on!(baremetal_core::switches::HAZARD_UNTRACKED) && buffer_barriers);
     let same_pipe_wave = same_pipe_free && same_pipe_wave_enabled();
-    let synth_waw_buffers_only = synth_waw_buffers_only_enabled();
-    let mut is_synthetic_waw_only: Vec<bool> = Vec::with_capacity(dispatches.len());
+    let waw_min_skip = synth_waw_min_skip_bytes();
     let trace_pairs = trace_synth_pairs_enabled();
     let mut wave_by_pipe: Vec<(usize, IntervalSet)> = Vec::new();
     for d in dispatches {
@@ -1655,7 +1693,6 @@ fn plan_with_mode_scratch<'d, 'r>(
         let mut range_needs_tex = false;
         let mut range_writes_tex = false;
         let mut synthetic_conflict = false;
-        let mut synthetic_waw_only = false;
         if buffer_barriers {
             next.clear();
             if trace {
@@ -1685,7 +1722,12 @@ fn plan_with_mode_scratch<'d, 'r>(
             // with no title barrier) are real WAW/RMW hazards and must keep a synthetic barrier;
             // same-pipeline parallel writers (`same_pipe == true`) remain barrier-free above.
             // `same_pipe_wave`: elide when every conflicting prior in the wave shares `d_pipe`.
-            if !barrier && !depgraph && wave.conflicts_with(next) {
+            let has_conflict = if waw_min_skip > 0 {
+                wave.conflicts_raw_war_or_small_waw(next, waw_min_skip)
+            } else {
+                wave.conflicts_with(next)
+            };
+            if !barrier && !depgraph && has_conflict {
                 if same_pipe {
                     if trace_pairs {
                         record_synth_pair_and_maybe_log(1);
@@ -1702,7 +1744,6 @@ fn plan_with_mode_scratch<'d, 'r>(
                     } else {
                         barrier = true;
                         synthetic_conflict = true;
-                        synthetic_waw_only = synth_waw_buffers_only && !wave.conflicts_raw_war(next);
                         if trace_pairs {
                             record_synth_pair_and_maybe_log(3);
                         }
@@ -1754,9 +1795,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         }
         previous_unknown = unknown;
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
-        let is_synth = synthetic_conflict && before.is_set() && !recorded.is_set();
-        is_synthetic.push(is_synth);
-        is_synthetic_waw_only.push(is_synth && synthetic_waw_only);
+        is_synthetic.push(synthetic_conflict && before.is_set() && !recorded.is_set());
         // Image-only unknown still barriers via `unknown`, but must not block Buffers-only (#211).
         let needs_tex = !buffer_barriers
             || dispatch_needs_tex_barrier(d, range_needs_tex)
@@ -1910,13 +1949,6 @@ fn plan_with_mode_scratch<'d, 'r>(
                 {
                     narrow = true;
                     narrowed_via_raw_waw = true;
-                } else if synth_waw_buffers_only
-                    && is_synthetic_waw_only[start]
-                    && !wave_reads_typed
-                {
-                    // Pure buffer-WAW synthetic barrier: keep the Buffers barrier (e.g. histogram
-                    // clear -> atomic-add), while leaving `owed_tex_write` for the next title barrier.
-                    narrow = true;
                 } else if defer_synth != 0 && is_synthetic[start] && owed_tex_write {
                     if !wave_tex
                         || synthetic_raw_waw_safe_despite_wave_tex(
@@ -10154,28 +10186,36 @@ mod tests {
     }
 
     #[test]
-    fn interval_set_raw_war_only_keeps_raw_and_war_skips_pure_waw() {
-        let mut w1 = IntervalSet::default();
-        w1.push(100, 200, true);
-        w1.normalize();
+    fn interval_set_small_waw_kept_large_waw_elided_raw_war_always_kept() {
+        const THRESH: u64 = 65_536;
+        // Small histogram buffer (1 KiB): WAW MUST be kept!
+        let mut small_w1 = IntervalSet::default();
+        small_w1.push(0x1000, 0x1400, true);
+        small_w1.normalize();
+        let mut small_w2 = IntervalSet::default();
+        small_w2.push(0x1000, 0x1400, true);
+        small_w2.normalize();
+        assert!(small_w1.conflicts_raw_war_or_small_waw(&small_w2, THRESH));
 
-        let mut w2_same_write = IntervalSet::default();
-        w2_same_write.push(100, 200, true);
-        w2_same_write.normalize();
-
-        let mut r2_same = IntervalSet::default();
-        r2_same.push(150, 250, false);
-        r2_same.normalize();
-
-        // Full conflict catches WAW, RAW, and WAR.
-        assert!(w1.conflicts_with(&w2_same_write));
-        assert!(w1.conflicts_with(&r2_same));
-        assert!(r2_same.conflicts_with(&w1));
-
-        // RAW/WAR-only skips pure WAW, while preserving RAW and WAR.
-        assert!(!w1.conflicts_raw_war(&w2_same_write));
-        assert!(w1.conflicts_raw_war(&r2_same));
-        assert!(r2_same.conflicts_raw_war(&w1));
+        // Large world/tile pool (1 MiB): pure WAW is elided, RAW/WAR still kept!
+        let mut big_w1 = IntervalSet::default();
+        big_w1.push(0x100_0000, 0x110_0000, true);
+        big_w1.normalize();
+        let mut big_w2 = IntervalSet::default();
+        big_w2.push(0x100_0000, 0x110_0000, true);
+        big_w2.normalize();
+        let mut big_r2 = IntervalSet::default();
+        big_r2.push(0x104_0000, 0x108_0000, false);
+        big_r2.normalize();
+        assert!(big_w1.conflicts_with(&big_w2));
+        assert!(!big_w1.conflicts_raw_war_or_small_waw(&big_w2, THRESH));
+        assert!(big_w1.conflicts_raw_war_or_small_waw(&big_r2, THRESH));
+        assert!(big_r2.conflicts_raw_war_or_small_waw(&big_w1, THRESH));
+        // Small write overlapping a large pool write MUST still keep WAW!
+        let mut tiny_inside_big = IntervalSet::default();
+        tiny_inside_big.push(0x102_0000, 0x102_0100, true);
+        tiny_inside_big.normalize();
+        assert!(big_w1.conflicts_raw_war_or_small_waw(&tiny_inside_big, THRESH));
     }
 
     #[test]
