@@ -276,6 +276,33 @@ pub fn cached(container: &[u8]) -> bool {
     }
 }
 
+/// Whether every compilable compute shader in `shaders` already has its converted library in the
+/// on-disk MSC cache (fail-closed `false` if the converter cannot be opened).
+#[cfg(target_os = "macos")]
+pub fn all_compute_msc_cached(shaders: &[(String, HostShader)]) -> bool {
+    if shaders.is_empty() {
+        return true;
+    }
+    static MSC: std::sync::OnceLock<Option<baremetal_metal::msc::Msc>> = std::sync::OnceLock::new();
+    let Some(msc) = MSC
+        .get_or_init(|| baremetal_metal::msc::Msc::try_open_default().ok())
+        .as_ref()
+    else {
+        return false;
+    };
+    shaders.iter().all(|(name, shader)| {
+        if unsupported(shader, true).is_some() || threads_of(&shader.dxil).is_none() {
+            return true;
+        }
+        let binding = Binding {
+            name: name.as_str().into(),
+            shader_hash: Binding::parse_stage_hash(name, "compute"),
+            ..Binding::of(shader)
+        };
+        msc.is_cached(&shader.dxil, None, binding.layout().as_ref(), false)
+    })
+}
+
 /// Keeps `container`, as the run is about to translate it, for later warm-ups
 /// (`crate::prewarm::keep`); nothing with the shader cache off.
 #[cfg(target_os = "macos")]

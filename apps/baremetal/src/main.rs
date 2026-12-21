@@ -132,12 +132,15 @@ enum Command {
         #[arg(long, requires = "cache")]
         manifest: Option<PathBuf>,
     },
-    /// Offline PSO archive prewarm from a runtime `BAREMETAL_PSO_MANIFEST` file.
+    /// Offline PSO archive prewarm from a runtime `BAREMETAL_PSO_MANIFEST` file and/or all kept compute shaders.
     #[cfg(target_os = "macos")]
     Prewarm {
         /// Manifest of `compute` / `render` / `mesh` lines recorded at runtime.
+        #[arg(long, required_unless_present = "all_compute")]
+        manifest: Option<PathBuf>,
+        /// Discover and archive every kept compute shader (`HwStage::Cs`) in `native-shaders/containers/`.
         #[arg(long)]
-        manifest: PathBuf,
+        all_compute: bool,
         /// Worker threads (default: available parallelism).
         #[arg(long)]
         jobs: Option<usize>,
@@ -422,7 +425,19 @@ fn main() -> Result<()> {
             }
         }
         #[cfg(target_os = "macos")]
-        Command::Prewarm { manifest, jobs } => warm::manifest(&manifest, jobs),
+        Command::Prewarm {
+            manifest,
+            all_compute,
+            jobs,
+        } => {
+            if let Some(manifest) = manifest {
+                warm::manifest(&manifest, jobs)?;
+            }
+            if all_compute {
+                warm::all_compute(jobs)?;
+            }
+            Ok(())
+        }
         Command::Translate {
             paths,
             validate,
@@ -638,6 +653,54 @@ mod build_git_tests {
     fn binary_carries_current_git_commit_env() {
         let commit = env!("BAREMETAL_GIT_COMMIT");
         assert!(!commit.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prewarm_cli_accepts_manifest_or_all_compute() {
+        use crate::{Cli, Command};
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["baremetal", "prewarm", "--all-compute"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Prewarm {
+                manifest: None,
+                all_compute: true,
+                jobs: None,
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["baremetal", "prewarm", "--manifest", "m.txt"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Prewarm {
+                manifest: Some(_),
+                all_compute: false,
+                jobs: None,
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "baremetal",
+            "prewarm",
+            "--manifest",
+            "m.txt",
+            "--all-compute",
+            "--jobs",
+            "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Prewarm {
+                manifest: Some(_),
+                all_compute: true,
+                jobs: Some(4),
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["baremetal", "prewarm"]).is_err());
     }
 }
 

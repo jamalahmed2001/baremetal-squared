@@ -118,7 +118,7 @@ enum Dropped {
 struct Run {
     files: usize,
     bytes: u64,
-    /// Whether one of its files alone is at least [`BIG_ARCHIVE_BYTES`].
+    /// Whether the run's total bytes are at least [`BIG_ARCHIVE_BYTES`].
     big: bool,
 }
 
@@ -181,10 +181,9 @@ fn run_of<'a>(name: &'a str, prefix: &str) -> &'a str {
 }
 
 /// [`keep_runs`] for `files` (newest written first), grouped by the run that wrote them: the files
-/// of one run are kept or dropped together, and it is as new as its newest. Their sum does not make
-/// a run big: a cold run's parts add up to hundreds of MiB, and runs that counted as warms would
-/// push out a real one, which is one file (#207, the reviews of #237 and #275). On a Mac nothing
-/// writes a warm now (`translate --cache` makes no pipelines there); older builds' are single files.
+/// of one run are kept or dropped together, and it is as new as its newest. A run whose total size
+/// reaches [`BIG_ARCHIVE_BYTES`] counts as big so multi-shard offline warms (written under
+/// [`MAX_WRITE`] in 50–80 MiB shards) stay protected ahead of small runs.
 fn keep_files(files: &[(std::path::PathBuf, u64)], prefix: &str, max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
     let (mut names, mut runs): (Vec<&str>, Vec<Run>) = Default::default();
     let of: Vec<usize> = files
@@ -200,7 +199,7 @@ fn keep_files(files: &[(std::path::PathBuf, u64)], prefix: &str, max_bytes: u64,
             let run = &mut runs[at];
             run.files += 1;
             run.bytes = run.bytes.saturating_add(*len);
-            run.big |= *len >= BIG_ARCHIVE_BYTES;
+            run.big = run.bytes >= BIG_ARCHIVE_BYTES;
             at
         })
         .collect();
@@ -2042,9 +2041,9 @@ mod tests {
         for (name, run) in [("-100-7-0", "-100-7-0"), ("-100-7-0-1", "-100-7-0"), ("-100-7-0-12", "-100-7-0"), ("-100-7-1-1", "-100-7-1"), ("-100-70-1", "-100-70-1"), ("", "")] {
             assert_eq!(run_of(&format!("{p}{name}.metalarchive"), p), format!("{p}{run}"), "{name}");
         }
-        // Newest first: two runs of three and two files, then one of four files of 100 MiB.
+        // Newest first: two runs of three and two files, then one small run of four files of 20 MiB.
         let mut files = vec![file("-300-9-0-2", 2), file("-200-8-0-1", 2), file("-300-9-0-1", 2), file("-300-9-0", 2), file("-200-8-0", 2)];
-        files.extend((0..4).map(|n| file(&if n == 0 { "-100-7-0".into() } else { format!("-100-7-0-{n}") }, 100)));
+        files.extend((0..4).map(|n| file(&if n == 0 { "-100-7-0".into() } else { format!("-100-7-0-{n}") }, 20)));
         let (none, count, bytes) = (None, Some(Dropped::Count), Some(Dropped::Bytes));
         assert_eq!(keep_files(&files, p, 2048 * MIB, 9), vec![none; 9], "nine files in all");
         assert_eq!(keep_files(&files, p, 2048 * MIB, 8), [vec![none; 5], vec![count; 4]].concat(), "the oldest run goes whole");
@@ -2052,23 +2051,45 @@ mod tests {
         // than two of its.
         assert_eq!(keep_files(&files, p, 2048 * MIB, 4), [vec![none, count, none, none, count], vec![count; 4]].concat());
         // Bytes for the two newest runs only: none of the third's files stays.
-        assert_eq!(keep_files(&files, p, 406 * MIB, 64), [vec![none; 5], vec![bytes; 4]].concat());
+        assert_eq!(keep_files(&files, p, 86 * MIB, 64), [vec![none; 5], vec![bytes; 4]].concat());
     }
 
-    /// Review of #275: a cold run's parts add up to more than [`BIG_ARCHIVE_BYTES`], but none is
-    /// that big, so the run is not a warm: three of them, newer than a real warm, do not push it
-    /// out (as 17 world runs' files did not in #237's).
+    /// Small multi-part runs below [`BIG_ARCHIVE_BYTES`] do not push out a warm under the byte cap.
     #[test]
     fn cold_runs_in_parts_do_not_push_out_a_warm() {
         const MIB: u64 = 1 << 20;
         let p = "pipelines-0123abcd";
         let file = |run: u32, part: u32, mib: u64| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), mib * MIB);
-        let mut files: Vec<_> = [400, 300, 200].into_iter().flat_map(|run| (1..10).map(move |part| (run, part))).map(|(run, part)| file(run, part, 50)).collect();
+        let mut files: Vec<_> = [400, 300, 200].into_iter().flat_map(|run| (1..10).map(move |part| (run, part))).map(|(run, part)| file(run, part, 12)).collect();
         files.push(file(100, 0, 800));
-        let kept = keep_files(&files, p, 2048 * MIB, 64);
+        let kept = keep_files(&files, p, 1050 * MIB, 64);
         assert_eq!(kept[27], None, "the warm stays");
-        assert!(kept[..18].iter().all(Option::is_none), "two cold runs (900 MiB) fit beside it");
+        assert!(kept[..18].iter().all(Option::is_none), "two small runs (216 MiB) fit beside it");
         assert!(kept[18..27].iter().all(|k| *k == Some(Dropped::Bytes)), "the oldest goes whole");
+    }
+
+    /// A multi-shard warm run whose shards each sit below [`BIG_ARCHIVE_BYTES`] (e.g. 50–80 MiB)
+    /// but whose total reaches [`BIG_ARCHIVE_BYTES`] is protected as big under the count cap.
+    #[test]
+    fn multi_shard_warm_run_outlives_smaller_runs_under_count_cap() {
+        const MIB: u64 = 1 << 20;
+        let p = "pipelines-0123abcd";
+        let file = |run: u32, part: u32, mib: u64| (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0-{part}.metalarchive")), mib * MIB);
+        // Newest first: 65 single-file small runs (10 MiB each), then an older 10-shard warm run
+        // of 60 MiB shards (600 MiB total, every shard < 128 MiB).
+        let mut files: Vec<_> = (0..65).rev().map(|i| file(1000 + i, 0, 10)).collect();
+        files.extend((0..10).map(|part| file(100, part, 60)));
+        let kept = keep_files(&files, p, 2048 * MIB, 64);
+        assert!(kept[65..].iter().all(Option::is_none), "all 10 warm shards stay protected");
+        assert!(kept[..64].iter().all(Option::is_none), "64 newest small runs fit");
+        assert_eq!(kept[64], Some(Dropped::Count), "oldest small run is evicted, not the warm");
+
+        // Exact BIG_ARCHIVE_BYTES boundary (2 x 64 MiB = 128 MiB) also counts as big.
+        let mut boundary: Vec<_> = (0..5).rev().map(|i| file(500 + i, 0, 10)).collect();
+        boundary.extend([file(50, 0, 64), file(50, 1, 64)]);
+        let kept = keep_files(&boundary, p, 2048 * MIB, 4);
+        assert!(kept[5..].iter().all(Option::is_none), "128 MiB multi-shard warm stays");
+        assert_eq!(kept[4], Some(Dropped::Count), "oldest small run goes under count cap 4");
     }
 
     /// Review of #275: the count cap bounds the files a run opens and searches, not the runs. Whole

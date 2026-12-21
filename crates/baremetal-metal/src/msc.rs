@@ -3,7 +3,9 @@
 //! The library is Apple's and not redistributable here, so it is dlopen'ed from a path the user
 //! supplies (`BAREMETAL_MSC_DYLIB`). The C API is declared by hand from `metal_irconverter.h`.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use baremetal_backend::backend::{RootLayout, RootParam};
 
 type Create = unsafe extern "C" fn() -> *mut c_void;
@@ -363,10 +365,100 @@ unsafe impl Send for Msc {}
 unsafe impl Sync for Msc {}
 
 /// A converter failure: the `IRError` code and the converter's own message.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ConvError {
     pub code: u32,
     pub msg: String,
+}
+
+enum FlightState<T> {
+    Running,
+    Ready(T),
+    Panicked,
+}
+
+type FlightSlot<T> = Arc<(Mutex<FlightState<T>>, Condvar)>;
+
+/// Per-key single-flight dedup so concurrent `pipeline-compile` threads wait on an in-flight
+/// MSC conversion for the same cache key instead of running duplicate conversions.
+struct InFlight<T> {
+    slots: Mutex<HashMap<String, FlightSlot<T>>>,
+}
+
+impl<T: Clone> InFlight<T> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn run(&self, key: &str, work: impl FnOnce() -> T) -> T {
+        let mut work = Some(work);
+        loop {
+            let (slot, leader) = {
+                let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(key) {
+                    (Arc::clone(existing), false)
+                } else {
+                    let fresh = Arc::new((Mutex::new(FlightState::Running), Condvar::new()));
+                    map.insert(key.to_owned(), Arc::clone(&fresh));
+                    (fresh, true)
+                }
+            };
+            if leader {
+                struct Cleanup<'a, T> {
+                    slots: &'a Mutex<HashMap<String, FlightSlot<T>>>,
+                    key: String,
+                    slot: FlightSlot<T>,
+                    done: bool,
+                }
+                impl<T> Drop for Cleanup<'_, T> {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+                            let (lock, cvar) = &*self.slot;
+                            *lock.lock().unwrap_or_else(|e| e.into_inner()) = FlightState::Panicked;
+                            cvar.notify_all();
+                        }
+                    }
+                }
+                let mut guard = Cleanup {
+                    slots: &self.slots,
+                    key: key.to_owned(),
+                    slot: Arc::clone(&slot),
+                    done: false,
+                };
+                let result = (work.take().expect("single-flight leader runs once"))();
+                self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+                let (lock, cvar) = &*slot;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = FlightState::Ready(result.clone());
+                guard.done = true;
+                cvar.notify_all();
+                return result;
+            }
+            let (lock, cvar) = &*slot;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match &*state {
+                    FlightState::Running => {
+                        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    FlightState::Ready(result) => return result.clone(),
+                    FlightState::Panicked => break,
+                }
+            }
+        }
+    }
+}
+
+fn library_in_flight() -> &'static InFlight<Result<(i32, Vec<u8>), ConvError>> {
+    static FLIGHT: OnceLock<InFlight<Result<(i32, Vec<u8>), ConvError>>> = OnceLock::new();
+    FLIGHT.get_or_init(InFlight::new)
+}
+
+fn mesh_in_flight() -> &'static InFlight<Result<(Vec<u8>, MeshStage), ConvError>> {
+    static FLIGHT: OnceLock<InFlight<Result<(Vec<u8>, MeshStage), ConvError>>> = OnceLock::new();
+    FLIGHT.get_or_init(InFlight::new)
 }
 
 impl std::fmt::Display for ConvError {
@@ -660,6 +752,28 @@ impl Msc {
         made
     }
 
+    /// Whether `dxil` with `layout` already has a converted library in the on-disk MSC cache.
+    pub fn is_cached(
+        &self,
+        dxil: &[u8],
+        entry: Option<&str>,
+        layout: Option<&RootLayout>,
+        dual_source: bool,
+    ) -> bool {
+        let Some(dir) = crate::disk::dir() else {
+            return false;
+        };
+        let layout_text = format_layout_for_cache(layout);
+        let key = self.library_cache_key(
+            dxil,
+            entry,
+            &layout_text,
+            layout.and_then(|l| l.shader_hash),
+            dual_source,
+        );
+        dir.join(key).is_file()
+    }
+
     fn convert_cached(
         &self,
         dxil: &[u8],
@@ -673,17 +787,26 @@ impl Msc {
         let started = std::time::Instant::now();
         let layout_text = format_layout_for_cache(layout);
         let key = self.library_cache_key(dxil, entry, &layout_text, layout.and_then(|l| l.shader_hash), dual_source);
-        if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
-            let (stage, lib) = b.split_at_checked(4)?;
-            Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
-        }) {
+        let read_cached = || {
+            crate::disk::read(dir, &key).and_then(|b| {
+                let (stage, lib) = b.split_at_checked(4)?;
+                Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
+            })
+        };
+        if let Some(hit) = read_cached() {
             note(started, dxil.len(), true);
-            return Ok((stage, lib));
+            return Ok(hit);
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target())?;
-        crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
-        note(started, dxil.len(), false);
-        Ok((stage, lib))
+        library_in_flight().run(&key, || {
+            if let Some(hit) = read_cached() {
+                note(started, dxil.len(), true);
+                return Ok(hit);
+            }
+            let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target())?;
+            crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
+            note(started, dxil.len(), false);
+            Ok((stage, lib))
+        })
     }
 
     /// Converts a mesh (stage 5) or amplification (6) shader, preserving its reflection.
@@ -716,42 +839,51 @@ impl Msc {
         };
         let layout_text = format_layout_for_cache(layout);
         let key = self.mesh_cache_key(dxil, &layout_text, layout.and_then(|l| l.shader_hash));
-        if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
-            && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
-        {
-            return Ok((lib, stage));
+        let read_cached = || {
+            crate::disk::dir()
+                .and_then(|dir| crate::disk::read(dir, &key))
+                .and_then(|b| decode_mesh_cache(&b, wanted))
+                .map(|(stage, lib)| (lib, stage))
+        };
+        if let Some(hit) = read_cached() {
+            return Ok(hit);
         }
-        let mut reflection = None;
-        let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target())?;
-        if stage != wanted {
-            return Err(ConvError {
+        mesh_in_flight().run(&key, || {
+            if let Some(hit) = read_cached() {
+                return Ok(hit);
+            }
+            let mut reflection = None;
+            let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target())?;
+            if stage != wanted {
+                return Err(ConvError {
+                    code: u32::MAX,
+                    msg: format!("expected stage {wanted}, got {stage}"),
+                });
+            }
+            let reflected = reflection.ok_or_else(|| ConvError {
                 code: u32::MAX,
-                msg: format!("expected stage {wanted}, got {stage}"),
-            });
-        }
-        let reflected = reflection.ok_or_else(|| ConvError {
-            code: u32::MAX,
-            msg: "missing mesh reflection".into(),
-        })?;
-        if let Some(dir) = crate::disk::dir() {
-            let i = &reflected.info;
-            let words = [
-                stage as u32,
-                i.max_vertices,
-                i.max_primitives,
-                i.topology,
-                i.payload_bytes,
-                i.threads[0],
-                i.threads[1],
-                i.threads[2],
-                reflected.entry.len() as u32,
-            ];
-            let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            bytes.extend(reflected.entry.as_bytes());
-            bytes.extend(&lib);
-            crate::disk::write(dir, &key, &bytes);
-        }
-        Ok((lib, reflected))
+                msg: "missing mesh reflection".into(),
+            })?;
+            if let Some(dir) = crate::disk::dir() {
+                let i = &reflected.info;
+                let words = [
+                    stage as u32,
+                    i.max_vertices,
+                    i.max_primitives,
+                    i.topology,
+                    i.payload_bytes,
+                    i.threads[0],
+                    i.threads[1],
+                    i.threads[2],
+                    reflected.entry.len() as u32,
+                ];
+                let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                bytes.extend(reflected.entry.as_bytes());
+                bytes.extend(&lib);
+                crate::disk::write(dir, &key, &bytes);
+            }
+            Ok((lib, reflected))
+        })
     }
 
     /// Converts a DXIL vertex shader with geometry/tessellation emulation enabled
@@ -1942,5 +2074,48 @@ mod tests {
         assert!(e.contains("/ue/libmetalirconverter.dylib"), "{e}");
         assert!(e.contains("older than 3.0") && e.contains("3.0 or newer"), "{e}");
         assert_eq!(too_old(DEFAULT_DYLIB, from_3), None);
+    }
+
+    #[test]
+    fn in_flight_deduplicates_concurrent_callers_on_same_key() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let flight: InFlight<Result<Vec<u8>, String>> = InFlight::new();
+        let calls = AtomicUsize::new(0);
+        let barrier = Barrier::new(2);
+
+        let (a, b) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                barrier.wait();
+                flight.run("same-key", || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    Ok(b"metallib".to_vec())
+                })
+            });
+            let t2 = s.spawn(|| {
+                barrier.wait();
+                flight.run("same-key", || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    Ok(b"metallib".to_vec())
+                })
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+
+        assert_eq!(a, Ok(b"metallib".to_vec()));
+        assert_eq!(b, Ok(b"metallib".to_vec()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent callers share one conversion");
+
+        // Slot is removed after completion; a subsequent call executes again.
+        let c = flight.run("same-key", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(b"again".to_vec())
+        });
+        assert_eq!(c, Ok(b"again".to_vec()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

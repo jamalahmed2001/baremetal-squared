@@ -511,6 +511,54 @@ fn pipeline_archive_is_warm() -> bool {
     archive_sizes_are_warm(&sizes)
 }
 
+/// Skip startup compute prewarm only when a manifest is active, the archive is warm, AND every
+/// bound compute shader already has its converted library in the MSC disk cache.
+fn should_skip_compute_prewarm(
+    has_manifest: bool,
+    archive_warm: bool,
+    all_msc_cached: bool,
+) -> bool {
+    has_manifest && archive_warm && all_msc_cached
+}
+
+/// Whether `bytes` is a console shader container holding a compute stage (`HwStage::Cs`).
+fn is_compute_container(bytes: &[u8]) -> bool {
+    let Ok(c) = baremetal_shader::Container::parse(bytes) else {
+        return false;
+    };
+    c.part(baremetal_shader::FourCC::DXIL)
+        .or(c.part(baremetal_shader::FourCC::ACCC))
+        .and_then(|part| baremetal_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(|p| p.stage == HwStage::Cs))
+}
+
+/// Discover every valid kept `HwStage::Cs` container file in `files`, sorted deterministically.
+fn discover_compute_containers(files: &[PathBuf], threads: usize) -> Vec<PathBuf> {
+    let next = AtomicUsize::new(0);
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, files.len().max(1)) {
+            s.spawn(|| {
+                let mut local = Vec::new();
+                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if shaders::read_kept(file).is_some_and(|b| is_compute_container(&b)) {
+                        local.push(file.clone());
+                    }
+                }
+                if !local.is_empty() {
+                    found
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local);
+                }
+            });
+        }
+    });
+    let mut out = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    out.sort();
+    out
+}
+
 /// Before a run starts the title (`BAREMETAL_PREWARM_FIRST=0` turns it off): the containers the
 /// last runs used are translated on every core, then the compute pipelines of those a run bound
 /// are made into the host's library, while the window shows [`PROGRESS`]. The title's own timers
@@ -600,17 +648,25 @@ pub fn before_title() {
         secs = started.elapsed().as_secs(),
         "shaders translated before the title"
     );
-    // Manifest + already-warm `.metalarchive`: skip the cold compute compile pass so startup
-    // does not block; runtime hits the archive on first bind.
+    // Manifest + already-warm `.metalarchive` + all bound compute MSC libraries present on disk:
+    // skip the compute compile pass so startup does not block; otherwise compile any missing ones.
     if !manifest.is_empty() && pipeline_archive_is_warm() {
-        *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let all_msc_cached = shaders::all_compute_msc_cached(&compute);
+        if should_skip_compute_prewarm(true, true, all_msc_cached) {
+            *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tracing::info!(
+                manifest = manifest.len(),
+                compute = compute.len(),
+                total_secs = started.elapsed().as_secs(),
+                "pipeline archive already warm and compute MSC cache complete; skipping compute prewarm before the title"
+            );
+            return;
+        }
         tracing::info!(
             manifest = manifest.len(),
             compute = compute.len(),
-            total_secs = started.elapsed().as_secs(),
-            "pipeline archive already warm; skipping compute prewarm before the title"
+            "pipeline archive exists but compute shaders are missing from MSC cache; running compute prewarm"
         );
-        return;
     }
     let compiling = Instant::now();
     let shaders = compute.len();
@@ -742,6 +798,67 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
         stats.linking,
         stats.compilation,
         stats.waiting,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Offline prewarm of every kept compute shader (`HwStage::Cs`) in `native-shaders/containers/`:
+/// translates all CS containers in parallel, compiles them into the Metal binary archive, and
+/// flushes the archive to disk.
+pub fn all_compute(jobs: Option<usize>) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let dir = baremetal_core::Config::load()?.cache_subdir("native-shaders")?;
+    let Some(_cache) = baremetal_gpu::shader_cache::use_native_cache(dir.clone()) else {
+        anyhow::bail!("no native shader cache in {}", dir.display());
+    };
+    let all_files = shaders::kept();
+    let threads = jobs.unwrap_or_else(cores).clamp(1, all_files.len().max(1));
+    let cs_files = discover_compute_containers(&all_files, threads);
+    let total = cs_files.len();
+    if total == 0 {
+        println!(
+            "all-compute total=0, archived=0, failed=0, elapsed={:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    let cs_names: Vec<String> = cs_files
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .collect();
+    let bound: HashSet<&str> = cs_names.iter().map(String::as_str).collect();
+    let sizes: Vec<u64> = cs_files
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(1024))
+        .collect();
+    let translate_threads = jobs.unwrap_or_else(cores).clamp(1, total);
+    let progress = Progress::new();
+    let (jobs_plan, eta) = TranslationEta::plan(&sizes, translate_threads, |i| {
+        shaders::read_kept(&cs_files[i]).is_some_and(|c| shaders::cached(&c))
+    });
+    progress.start(1, total, Some(eta));
+    let ([_cached_ok, _translated, refused, damaged, cached_refused], compute) = translate(
+        &cs_files,
+        translate_threads,
+        true,
+        &progress,
+        Some(&bound),
+        &jobs_plan,
+    );
+    let translate_failed = refused + cached_refused + damaged;
+
+    progress.start(2, compute.len(), None);
+    let prepared = baremetal_gpu::native::prepare_compute(compute, &progress.done);
+    let left = baremetal_gpu::save_pipeline_archives(Duration::from_secs(120));
+    if left > 0 {
+        eprintln!("metal: {left} pipelines still queued after all-compute prewarm flush");
+    }
+    let archived = prepared.made.saturating_sub(left);
+    let failed = translate_failed + prepared.failed;
+    println!(
+        "all-compute total={total}, archived={archived}, failed={failed}, elapsed={:.1}s",
         started.elapsed().as_secs_f64()
     );
     Ok(())
@@ -923,6 +1040,50 @@ mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
             "256 MiB total across smaller shards is warm"
         );
         assert!(!archive_sizes_are_warm(&[8 * MIB; 31]));
+    }
+
+    #[test]
+    fn compute_prewarm_does_not_skip_when_msc_entries_are_missing() {
+        assert!(should_skip_compute_prewarm(true, true, true));
+        assert!(
+            !should_skip_compute_prewarm(true, true, false),
+            "warm archive must not skip prepare_compute when a compute shader is missing from MSC cache"
+        );
+        assert!(!should_skip_compute_prewarm(true, false, true));
+        assert!(!should_skip_compute_prewarm(false, true, true));
+    }
+
+    #[test]
+    fn is_compute_container_identifies_cs_only() {
+        let ps_code: Vec<u8> = [0x7E00_0281u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let ps = baremetal_shader::emit::graphics::container(
+            baremetal_shader::HwStage::Ps,
+            &ps_code,
+            &[0; 0x10],
+        )
+        .unwrap();
+        assert!(!is_compute_container(&ps));
+        assert!(!is_compute_container(b"not a container"));
+
+        let words = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let packet = words(&[0, 0, 0, 32 | 1 << 16, 1 | 1 << 20, 1, 0]);
+        let code = words(&[0xbf81_0000]);
+        let meta = words(&[0x403, 4, 1, 0, 0, 0x440]);
+        let mut part = vec![0; 64];
+        for (i, (kind, data)) in [(0, packet), (6, code), (7, meta)].into_iter().enumerate() {
+            let start = part.len().next_multiple_of(16);
+            let entry = words(&[kind, start as u32, data.len() as u32, 0]);
+            part[16 * (i + 1)..16 * (i + 2)].copy_from_slice(&entry);
+            part.resize(start, 0);
+            part.extend(data);
+        }
+        let header = words(&[u32::from_le_bytes(*b"FSPX"), 1, 3, part.len() as u32]);
+        part[..16].copy_from_slice(&header);
+        let cs = baremetal_shader::dxbc::build(&[(baremetal_shader::FourCC::ACCC, &part)]);
+        assert!(is_compute_container(&cs));
     }
 
     #[test]
