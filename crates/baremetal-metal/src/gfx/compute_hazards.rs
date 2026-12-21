@@ -532,8 +532,11 @@ impl Access {
 #[derive(Clone, Default)]
 struct IntervalSet {
     writes: Vec<(u64, u64)>,
+    /// Populated only when `track_waw_max > 0`: read intervals and small (`<= track_waw_max`) write intervals.
     reads: Vec<(u64, u64)>,
+    small_writes: Vec<(u64, u64)>,
     all: Vec<(u64, u64)>,
+    track_waw_max: u64,
     /// True while unsorted items have been pushed since the last [`Self::normalize`].
     dirty: bool,
 }
@@ -668,8 +671,14 @@ impl IntervalSet {
     fn clear(&mut self) {
         self.writes.clear();
         self.reads.clear();
+        self.small_writes.clear();
         self.all.clear();
         self.dirty = false;
+    }
+
+    #[inline]
+    fn set_track_waw_max(&mut self, max_bytes: u64) {
+        self.track_waw_max = max_bytes;
     }
 
     #[inline]
@@ -680,7 +689,10 @@ impl IntervalSet {
         self.all.push((start, end));
         if writes {
             self.writes.push((start, end));
-        } else {
+            if self.track_waw_max > 0 && end.saturating_sub(start) <= self.track_waw_max {
+                self.small_writes.push((start, end));
+            }
+        } else if self.track_waw_max > 0 {
             self.reads.push((start, end));
         }
         self.dirty = true;
@@ -694,7 +706,15 @@ impl IntervalSet {
         self.all.extend_from_slice(intervals);
         if writes {
             self.writes.extend_from_slice(intervals);
-        } else {
+            if self.track_waw_max > 0 {
+                let lim = self.track_waw_max;
+                for &(s, e) in intervals {
+                    if e.saturating_sub(s) <= lim {
+                        self.small_writes.push((s, e));
+                    }
+                }
+            }
+        } else if self.track_waw_max > 0 {
             self.reads.extend_from_slice(intervals);
         }
         self.dirty = true;
@@ -707,7 +727,10 @@ impl IntervalSet {
         }
         coalesce_sorted(&mut self.all);
         coalesce_sorted(&mut self.writes);
-        coalesce_sorted(&mut self.reads);
+        if self.track_waw_max > 0 {
+            coalesce_sorted(&mut self.reads);
+            coalesce_sorted(&mut self.small_writes);
+        }
         self.dirty = false;
     }
 
@@ -733,6 +756,10 @@ impl IntervalSet {
         {
             return true;
         }
+        if self.track_waw_max == small_waw_max && next.track_waw_max == small_waw_max {
+            return any_overlap_sorted(&self.small_writes, &next.writes)
+                || any_overlap_sorted(&self.writes, &next.small_writes);
+        }
         any_small_overlap_sorted(&self.writes, &next.writes, small_waw_max)
     }
 
@@ -749,9 +776,17 @@ impl IntervalSet {
             merge_sorted_coalesced(scratch, &self.writes, &other.writes);
             std::mem::swap(&mut self.writes, scratch);
         }
-        if !other.reads.is_empty() && !is_subset_sorted(&self.reads, &other.reads) {
-            merge_sorted_coalesced(scratch, &self.reads, &other.reads);
-            std::mem::swap(&mut self.reads, scratch);
+        if self.track_waw_max > 0 {
+            if !other.reads.is_empty() && !is_subset_sorted(&self.reads, &other.reads) {
+                merge_sorted_coalesced(scratch, &self.reads, &other.reads);
+                std::mem::swap(&mut self.reads, scratch);
+            }
+            if !other.small_writes.is_empty()
+                && !is_subset_sorted(&self.small_writes, &other.small_writes)
+            {
+                merge_sorted_coalesced(scratch, &self.small_writes, &other.small_writes);
+                std::mem::swap(&mut self.small_writes, scratch);
+            }
         }
     }
 }
@@ -1680,6 +1715,8 @@ fn plan_with_mode_scratch<'d, 'r>(
         && !(baremetal_core::switch_on!(baremetal_core::switches::HAZARD_UNTRACKED) && buffer_barriers);
     let same_pipe_wave = same_pipe_free && same_pipe_wave_enabled();
     let waw_min_skip = synth_waw_min_skip_bytes();
+    wave.set_track_waw_max(waw_min_skip);
+    next.set_track_waw_max(waw_min_skip);
     let trace_pairs = trace_synth_pairs_enabled();
     let mut wave_by_pipe: Vec<(usize, IntervalSet)> = Vec::new();
     for d in dispatches {
@@ -10188,33 +10225,28 @@ mod tests {
     #[test]
     fn interval_set_small_waw_kept_large_waw_elided_raw_war_always_kept() {
         const THRESH: u64 = 65_536;
+        let mk = |start: u64, end: u64, w: bool| {
+            let mut s = IntervalSet::default();
+            s.set_track_waw_max(THRESH);
+            s.push(start, end, w);
+            s.normalize();
+            s
+        };
         // Small histogram buffer (1 KiB): WAW MUST be kept!
-        let mut small_w1 = IntervalSet::default();
-        small_w1.push(0x1000, 0x1400, true);
-        small_w1.normalize();
-        let mut small_w2 = IntervalSet::default();
-        small_w2.push(0x1000, 0x1400, true);
-        small_w2.normalize();
+        let small_w1 = mk(0x1000, 0x1400, true);
+        let small_w2 = mk(0x1000, 0x1400, true);
         assert!(small_w1.conflicts_raw_war_or_small_waw(&small_w2, THRESH));
 
         // Large world/tile pool (1 MiB): pure WAW is elided, RAW/WAR still kept!
-        let mut big_w1 = IntervalSet::default();
-        big_w1.push(0x100_0000, 0x110_0000, true);
-        big_w1.normalize();
-        let mut big_w2 = IntervalSet::default();
-        big_w2.push(0x100_0000, 0x110_0000, true);
-        big_w2.normalize();
-        let mut big_r2 = IntervalSet::default();
-        big_r2.push(0x104_0000, 0x108_0000, false);
-        big_r2.normalize();
+        let big_w1 = mk(0x100_0000, 0x110_0000, true);
+        let big_w2 = mk(0x100_0000, 0x110_0000, true);
+        let big_r2 = mk(0x104_0000, 0x108_0000, false);
         assert!(big_w1.conflicts_with(&big_w2));
         assert!(!big_w1.conflicts_raw_war_or_small_waw(&big_w2, THRESH));
         assert!(big_w1.conflicts_raw_war_or_small_waw(&big_r2, THRESH));
         assert!(big_r2.conflicts_raw_war_or_small_waw(&big_w1, THRESH));
         // Small write overlapping a large pool write MUST still keep WAW!
-        let mut tiny_inside_big = IntervalSet::default();
-        tiny_inside_big.push(0x102_0000, 0x102_0100, true);
-        tiny_inside_big.normalize();
+        let tiny_inside_big = mk(0x102_0000, 0x102_0100, true);
         assert!(big_w1.conflicts_raw_war_or_small_waw(&tiny_inside_big, THRESH));
     }
 
