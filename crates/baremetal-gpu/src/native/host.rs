@@ -1166,8 +1166,9 @@ fn cleared_zero_non_view_skip(
     record_tag(record) != baremetal_backend::guest_descriptor::VIEW_TAG
 }
 
-/// Open-addressed negative cache of foreign/empty 12-byte keys (no HashMap; `VIEW_TAG` never stored).
-/// Uses a monotonic generation tag for O(1) epoch invalidation and zero `0xffffffff` sentinel collisions.
+/// Open-addressed negative cache of foreign/empty 12-byte keys (no HashMap; `VIEW_TAG` and direct
+/// guest records never stored). Because a non-`VIEW_TAG`, non-direct-guest record is never looked
+/// up in `self.resources`, entries remain valid across `resources_epoch` bumps.
 #[derive(Clone, Copy, Debug, Default)]
 struct ForeignMissSlot {
     lo: u64,
@@ -1177,7 +1178,6 @@ struct ForeignMissSlot {
 
 #[derive(Clone, Debug)]
 struct ForeignMissCache {
-    epoch: u64,
     stamp: u32,
     slots: Box<[ForeignMissSlot]>,
 }
@@ -1187,7 +1187,6 @@ const FOREIGN_MISS_SLOTS: usize = 16384;
 impl Default for ForeignMissCache {
     fn default() -> Self {
         Self {
-            epoch: 0,
             stamp: 1,
             slots: vec![ForeignMissSlot::default(); FOREIGN_MISS_SLOTS].into_boxed_slice(),
         }
@@ -1195,6 +1194,12 @@ impl Default for ForeignMissCache {
 }
 
 impl ForeignMissCache {
+    #[inline]
+    fn is_cacheable(record: &[u8; 12]) -> bool {
+        record_tag(record) != baremetal_backend::guest_descriptor::VIEW_TAG
+            && !guest_descriptors::direct_record(record)
+    }
+
     #[inline]
     fn pack(record: &[u8; 12]) -> (u64, u32) {
         let lo = u64::from_ne_bytes([
@@ -1213,23 +1218,8 @@ impl ForeignMissCache {
     }
 
     #[inline]
-    fn sync(&mut self, epoch: u64) {
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            self.stamp = self.stamp.wrapping_add(1);
-            if self.stamp == 0 {
-                // Rare u32 wraparound: zero all slots once and resume at stamp=1.
-                for s in self.slots.iter_mut() {
-                    s.stamp = 0;
-                }
-                self.stamp = 1;
-            }
-        }
-    }
-
-    #[inline]
     fn contains(&self, record: &[u8; 12]) -> bool {
-        if record_tag(record) == baremetal_backend::guest_descriptor::VIEW_TAG {
+        if !Self::is_cacheable(record) {
             return false;
         }
         let (lo, hi) = Self::pack(record);
@@ -1250,7 +1240,7 @@ impl ForeignMissCache {
 
     #[inline]
     fn insert(&mut self, record: &[u8; 12]) {
-        if record_tag(record) == baremetal_backend::guest_descriptor::VIEW_TAG {
+        if !Self::is_cacheable(record) {
             return;
         }
         let (lo, hi) = Self::pack(record);
@@ -4999,10 +4989,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         indices: &[usize],
         records: &[[u8; 12]],
+        guest_present: &[bool],
         dependencies: table_clean::Dependencies,
     ) -> Vec<usize> {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
+        let guest_heap = self.guest_heap(heap);
+        let guest_state = guest_heap.then(|| heap.guest.borrow());
+        let foreign_miss = self.foreign_miss.borrow();
+        let cz_skip = cleared_zero_skip_enabled();
         let mut out = Vec::new();
         for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
             let current = match mirrored.get(&index) {
@@ -5010,7 +5005,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     same_record(&stamp.record, record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
-                None => same_record(record, &[0; 12]),
+                None => {
+                    let can_skip = !guest_present[i]
+                        && !heap.slot_has_views(index)
+                        && guest_state
+                            .as_deref()
+                            .is_none_or(|g| !g.has_any_at(index));
+                    same_record(record, &[0; 12])
+                        || (can_skip
+                            && (is_freelist_slot(record, heap.count)
+                                || (cz_skip
+                                    && heap.is_cleared_zero(index)
+                                    && ForeignMissCache::is_cacheable(record))
+                                || foreign_miss.contains(record)))
+                }
             };
             if !current
                 && pending.get(&index)
@@ -5029,9 +5037,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         indices: &[usize],
         records: &[[u8; 12]],
+        guest_present: &[bool],
         dependencies: table_clean::Dependencies,
     ) -> Option<Vec<usize>> {
-        use super::offlock_prep::{StampSnap, select_changed};
+        use super::offlock_prep::{StampSnap, select_changed_with_foreign};
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(
@@ -5042,34 +5051,44 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let memory = dependencies.memory;
         let epoch = dependencies.resources;
         let monotonic = indices.windows(2).all(|w| w[0] < w[1]);
-        let stamps: Vec<Option<StampSnap>> = {
+        let guest_heap = self.guest_heap(heap);
+        let cz_skip = cleared_zero_skip_enabled();
+        let (stamps, foreign_skip_eligible, cleared_zero_eligible): (
+            Vec<Option<StampSnap>>,
+            Vec<bool>,
+            Vec<bool>,
+        ) = {
             let mirrored = heap.mirrored.borrow();
+            let guest_state = guest_heap.then(|| heap.guest.borrow());
             let mut out = Vec::with_capacity(indices.len());
-            if monotonic {
-                let mut cur = mirrored.cursor();
-                for &index in indices {
-                    out.push(cur.get(index).map(|s| StampSnap {
-                        record: s.record,
-                        memory: s.memory,
-                        fixed_null: s.fixed_null(),
-                        direct_pool: s.is_direct_pool(),
-                        resources: s.resources(),
-                        epoch: s.epoch.get(),
-                    }));
-                }
-            } else {
-                for &index in indices {
-                    out.push(mirrored.get(&index).map(|s| StampSnap {
-                        record: s.record,
-                        memory: s.memory,
-                        fixed_null: s.fixed_null(),
-                        direct_pool: s.is_direct_pool(),
-                        resources: s.resources(),
-                        epoch: s.epoch.get(),
-                    }));
-                }
+            let mut skip_ok = Vec::with_capacity(indices.len());
+            let mut cz_ok = Vec::with_capacity(indices.len());
+            let mut cur = monotonic.then(|| mirrored.cursor());
+            for (i, &index) in indices.iter().enumerate() {
+                let stamp = match cur.as_mut() {
+                    Some(c) => c.get(index),
+                    None => mirrored.get(&index),
+                };
+                let snap = stamp.map(|s| StampSnap {
+                    record: s.record,
+                    memory: s.memory,
+                    fixed_null: s.fixed_null(),
+                    direct_pool: s.is_direct_pool(),
+                    resources: s.resources(),
+                    epoch: s.epoch.get(),
+                });
+                let eligible = snap.is_none()
+                    && !guest_present[i]
+                    && !heap.slot_has_views(index)
+                    && guest_state
+                        .as_deref()
+                        .is_none_or(|g| !g.has_any_at(index));
+                let is_cz = eligible && cz_skip && heap.is_cleared_zero(index);
+                out.push(snap);
+                skip_ok.push(eligible);
+                cz_ok.push(is_cz);
             }
-            out
+            (out, skip_ok, cz_ok)
         };
         let pending: Vec<(usize, [u8; 12], u64, u64)> = {
             let p = heap.pending_mirror.borrow();
@@ -5102,20 +5121,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 versions.entry(key).or_insert_with(|| self.resource_version(key));
             }
         }
-        let offlock = super::glue::with_title_unlocked(|| {
-            select_changed(
+        let heap_count = heap.count;
+        let offlock = {
+            let foreign_miss = self.foreign_miss.borrow();
+            super::glue::with_title_unlocked(|| {
+                select_changed_with_foreign(
+                    indices,
+                    records,
+                    &stamps,
+                    &pending,
+                    memory,
+                    epoch,
+                    &versions,
+                    false,
+                    |i, record| {
+                        foreign_skip_eligible[i]
+                            && (is_freelist_slot(record, heap_count)
+                                || (cleared_zero_eligible[i]
+                                    && ForeignMissCache::is_cacheable(record))
+                                || foreign_miss.contains(record))
+                    },
+                )
+            })
+        };
+        if super::offlock_prep::unlock_checking() {
+            let serial = self.select_changed_indices_serial(
+                heap,
                 indices,
                 records,
-                &stamps,
-                &pending,
-                memory,
-                epoch,
-                &versions,
-                false,
-            )
-        });
-        if super::offlock_prep::unlock_checking() {
-            let serial = self.select_changed_indices_serial(heap, indices, records, dependencies);
+                guest_present,
+                dependencies,
+            );
             if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
                 tracing::warn!(
                     offlock = offlock.len(),
@@ -5539,6 +5575,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if TILE_SLOTS == 512 && parallel_on && total_slots >= min_slots {
                 const PARTS: usize = arena::PARALLEL_PREP_WORKERS;
                 let cleared_zero = heap.cleared_zero.borrow();
+                let foreign_miss = self.foreign_miss.borrow();
                 let cz_skip = cleared_zero_skip_enabled();
                 // Keep these borrows alive through process_slot so workers can return Rc pointers.
                 resource_versions = Some(self.resource_versions.borrow());
@@ -5552,6 +5589,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     pending: *const super::entries::Entries<([u8; 12], u64, u64)>,
                     slot_views: *const [u64],
                     cleared_zero: *const [u64],
+                    foreign_miss: *const ForeignMissCache,
                     guest: *const guest_descriptors::GuestHeap,
                     mirror_cache: *const (),
                     spans: *const (),
@@ -5577,6 +5615,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     pending: &*pending,
                     slot_views: &slot_views[..],
                     cleared_zero: &cleared_zero[..],
+                    foreign_miss: &*foreign_miss,
                     guest: &*guest_state,
                     mirror_cache: mirror_cache
                         .as_deref()
@@ -5721,6 +5760,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 is_cz,
                                 slot_has_views,
                             )
+                        {
+                            continue;
+                        }
+                        if non_view
+                            && has_stamp.is_none()
+                            && !slot_has_views
+                            && unsafe { &*ctx.foreign_miss }.contains(&record)
                         {
                             continue;
                         }
@@ -6424,16 +6470,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     fn foreign_miss_hit(&self, record: &[u8; 12]) -> bool {
-        let mut cache = self.foreign_miss.borrow_mut();
-        cache.sync(self.resources_epoch.get());
-        cache.contains(record)
+        self.foreign_miss.borrow().contains(record)
     }
 
     #[inline]
     fn note_foreign_miss(&self, record: &[u8; 12]) {
-        let mut cache = self.foreign_miss.borrow_mut();
-        cache.sync(self.resources_epoch.get());
-        cache.insert(record);
+        self.foreign_miss.borrow_mut().insert(record);
     }
 
     /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
@@ -7270,16 +7312,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         (*at..end).collect()
                     };
-                    let records: Vec<[u8; 12]> =
-                        indices.iter().map(|&i| record_of(i).0).collect();
+                    let mut records: Vec<[u8; 12]> = Vec::with_capacity(indices.len());
+                    let mut guest_present: Vec<bool> = Vec::with_capacity(indices.len());
+                    for &i in &indices {
+                        let (rec, _, guest) = record_of(i);
+                        records.push(rec);
+                        guest_present.push(guest.is_some());
+                    }
                     #[cfg(target_os = "macos")]
                     let changed = self
-                        .select_changed_offlock(h, &indices, &records, dependencies)
+                        .select_changed_offlock(h, &indices, &records, &guest_present, dependencies)
                         .unwrap_or_else(|| {
-                            self.select_changed_indices_serial(h, &indices, &records, dependencies)
+                            self.select_changed_indices_serial(
+                                h,
+                                &indices,
+                                &records,
+                                &guest_present,
+                                dependencies,
+                            )
                         });
                     #[cfg(not(target_os = "macos"))]
-                    let changed: Vec<usize> = (0..indices.len()).collect();
+                    let changed: Vec<usize> = {
+                        let _ = (&records, &guest_present);
+                        (0..indices.len()).collect()
+                    };
                     let hit_indices = changed.iter().map(|&i| indices[i]);
                     self.classify_changes(
                         h,
@@ -9279,20 +9335,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pre
     }
 
-    fn twin_copies_before_fast(&self, cmds: &[&Cmd<B>], cut: &mut [bool], trace: bool) -> Vec<Vec<TwinCopy<B>>> {
+    fn twin_copies_before_fast<'a>(&self, cmds: &[&'a Cmd<B>], cut: &mut [bool], trace: bool) -> Vec<Vec<TwinCopy<B>>> {
         let twins = self.twins.borrow();
-        if !twins.values().any(Option::is_some) {
+        let active_twins: Vec<&Rc<Twin<B>>> = twins.values().flatten().collect();
+        if active_twins.is_empty() {
             return Vec::new();
         }
         super::fast_trace::twin_fast_pass(cmds.len());
         let host_twins_ver = self.twins_version.get();
-        let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
-        let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
-        let mut validated_heaps: Vec<(usize, bool, usize, usize)> = Vec::with_capacity(2);
+        let mut tex_cache: CacheMap<usize, Option<usize>> = CacheMap::default();
+        let mut plane_cache: CacheMap<usize, Option<usize>> = CacheMap::default();
+        // Hoist `h.twin_index.borrow()` once per distinct heap across the entire command batch.
+        let mut validated_heaps: Vec<(usize, std::cell::Ref<'a, super::twin::CachedTwinIndex>)> =
+            Vec::with_capacity(2);
         let mut pre: Vec<Vec<TwinCopy<B>>> = Vec::new();
-        let mut last_heap: (usize, bool, usize, usize) = (0, false, usize::MAX, 0);
-        let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
-        for (k, c) in cmds.iter().enumerate() {
+        let mut last_heap: (usize, usize) = (0, 0);
+        let mut last_tex: (usize, Option<usize>) = (0, None);
+        for (k, &c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
                 let was = t.newer.get();
@@ -9303,22 +9362,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     t.newer.set(side);
                 }
             };
-            let mut of_tex = |t: &Rc<B::Texture>| -> Option<Rc<Twin<B>>> {
+            let mut of_tex = |t: &Rc<B::Texture>| -> Option<usize> {
                 let ptr = Rc::as_ptr(t) as usize;
                 if ptr == last_tex.0 {
-                    return last_tex.1.clone();
+                    return last_tex.1;
                 }
-                let res = tex_cache
-                    .entry(ptr)
-                    .or_insert_with(|| {
-                        twins
-                            .values()
-                            .flatten()
-                            .find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth))
-                            .cloned()
-                    })
-                    .clone();
-                last_tex = (ptr, res.clone());
+                let res = *tex_cache.entry(ptr).or_insert_with(|| {
+                    active_twins
+                        .iter()
+                        .position(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth))
+                });
+                last_tex = (ptr, res);
                 res
             };
             let (root, binding, target) = match c {
@@ -9326,30 +9380,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Draw { root, binding, targets, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref()),
                 Cmd::Clear { color, depth, .. } => {
                     if let Some((plane, _)) = color
-                        && let Some(t) = plane_cache
+                        && let Some(idx) = *plane_cache
                             .entry(Rc::as_ptr(plane) as usize)
                             .or_insert_with(|| {
-                                twins
-                                    .values()
-                                    .flatten()
-                                    .find(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane)))
-                                    .cloned()
+                                active_twins
+                                    .iter()
+                                    .position(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane)))
                             })
-                            .as_ref()
                     {
-                        need(t, twin::TWIN, true);
+                        need(active_twins[idx], twin::TWIN, true);
                     }
                     (None, None, depth.as_ref().map(|d| &d.0))
                 }
                 Cmd::CopyTexture { src, dst, .. } => {
-                    if let Some(t) = of_tex(src) {
-                        need(&t, twin::DEPTH, false);
+                    if let Some(idx) = of_tex(src) {
+                        need(active_twins[idx], twin::DEPTH, false);
                     }
                     (None, None, Some(dst))
                 }
                 Cmd::CopyTextureToBuffer { src, .. } => {
-                    if let Some(t) = of_tex(src) {
-                        need(&t, twin::DEPTH, false);
+                    if let Some(idx) = of_tex(src) {
+                        need(active_twins[idx], twin::DEPTH, false);
                     }
                     (None, None, None)
                 }
@@ -9358,15 +9409,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
                 Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
             };
-            let target = target.and_then(of_tex);
-            if let Some(t) = &target {
+            let target_ptr = target.and_then(&mut of_tex).map(|idx| {
+                let t = active_twins[idx];
                 need(t, twin::DEPTH, true);
-            }
-            let scan = root.filter(|r| {
-                r.iter()
-                    .any(|s| matches!(s, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource))
+                Rc::as_ptr(t)
             });
-            if let Some(root) = scan {
+            if let Some(root) = root {
                 for (slot, r) in root.iter().enumerate() {
                     let Some(Root::Table(h, at)) = r else { continue };
                     if h.kind != HeapKind::Resource {
@@ -9377,40 +9425,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         continue;
                     }
                     let h_ptr = Rc::as_ptr(h) as usize;
-                    let (has_any, min_slot, max_slot) = if h_ptr == last_heap.0 {
-                        (last_heap.1, last_heap.2, last_heap.3)
-                    } else if let Some(&(_, any, lo, hi)) = validated_heaps.iter().find(|&&(p, ..)| p == h_ptr) {
-                        last_heap = (h_ptr, any, lo, hi);
-                        (any, lo, hi)
+                    let heap_pos = if h_ptr == last_heap.0 {
+                        last_heap.1
+                    } else if let Some(pos) = validated_heaps.iter().position(|(p, _)| *p == h_ptr) {
+                        last_heap = (h_ptr, pos);
+                        pos
                     } else {
-                        let depth = h.depth_srvs.borrow();
-                        let srv = h.twin_srvs.borrow();
-                        let uav = h.twin_uavs.borrow();
-                        let (any, lo, hi) = if h.twin_index.borrow().is_current(
-                            depth.version(),
-                            srv.version(),
-                            uav.version(),
-                            host_twins_ver,
-                        ) {
-                            let idx = h.twin_index.borrow();
-                            (idx.min_slot != usize::MAX, idx.min_slot, idx.max_slot)
-                        } else {
-                            h.twin_index.borrow_mut().refresh(
-                                &depth,
-                                &srv,
-                                &uav,
+                        {
+                            let depth = h.depth_srvs.borrow();
+                            let srv = h.twin_srvs.borrow();
+                            let uav = h.twin_uavs.borrow();
+                            if !h.twin_index.borrow().is_current(
+                                depth.version(),
+                                srv.version(),
+                                uav.version(),
                                 host_twins_ver,
-                                |key| twins.get(key).is_some_and(Option::is_some),
-                            )
-                        };
-                        validated_heaps.push((h_ptr, any, lo, hi));
-                        last_heap = (h_ptr, any, lo, hi);
-                        (any, lo, hi)
+                            ) {
+                                h.twin_index.borrow_mut().refresh(
+                                    &depth,
+                                    &srv,
+                                    &uav,
+                                    host_twins_ver,
+                                    |key| twins.get(key).is_some_and(Option::is_some),
+                                );
+                            }
+                        }
+                        let pos = validated_heaps.len();
+                        validated_heaps.push((h_ptr, h.twin_index.borrow()));
+                        last_heap = (h_ptr, pos);
+                        pos
                     };
-                    if !has_any || *at >= max_slot || end <= min_slot {
+                    let idx = &*validated_heaps[heap_pos].1;
+                    if idx.min_slot == usize::MAX || *at >= idx.max_slot || end <= idx.min_slot {
                         continue;
                     }
-                    let idx = h.twin_index.borrow();
                     let mut scan = |vec: &[(usize, usize)], side: u8, writes: bool| {
                         if vec.is_empty() || *at > vec[vec.len() - 1].0 || end <= vec[0].0 {
                             return;
@@ -9421,7 +9469,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 break;
                             }
                             if let Some(t) = twins.get(&key).and_then(Option::as_ref)
-                                && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t))
+                                && target_ptr != Some(Rc::as_ptr(t))
                             {
                                 need(t, side, writes);
                             }
@@ -13036,6 +13084,142 @@ mod tests {
         assert_eq!(pre_verify.len(), pre_legacy.len());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn twin_copies_before_fast_empty_index_fast_path_and_non_empty_correctness() {
+        use baremetal_backend::resources::{DrawCall, DrawState, Topology};
+
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        let desc = TextureDesc {
+            render_target: true,
+            unordered_access: true,
+            ..TextureDesc::d2(Format::D32FloatS8, 16, 16)
+        };
+        let depth = h.texture(&desc).unwrap();
+        let other = h.texture(&TextureDesc::d2(Format::R32Float, 16, 16)).unwrap();
+        let empty_heap = h.heap(HeapKind::Resource, 0x2000, 32).unwrap();
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1, 1, 1],
+            binding: Some(Binding { table_entries: vec![(0, 16)], ..Binding::default() }),
+        });
+
+        let d0 = Cmd::Dispatch {
+            pso: pso.clone(),
+            root: vec![Some(Root::Table(empty_heap.clone(), 0))],
+            heaps: (Some(empty_heap.clone()), None),
+            groups: [1, 1, 1],
+            threads: [u32::MAX; 3],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        };
+        let d1 = Cmd::Dispatch {
+            pso: pso.clone(),
+            root: vec![Some(Root::Table(empty_heap.clone(), 4))],
+            heaps: (Some(empty_heap.clone()), None),
+            groups: [1, 1, 1],
+            threads: [u32::MAX; 3],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        };
+
+        // 1) Tombstone-only `h.twins` (no active twin) early-outs with zero work.
+        h.twins.borrow_mut().insert(99, None);
+        let mut cut = vec![false; 2];
+        assert!(h.twin_copies_before_fast(&[&d0, &d1], &mut cut, false).is_empty());
+        assert_eq!(cut, vec![false, false]);
+
+        // 2) Active twin present, but bound heap has empty twin_index -> fast-path skips cleanly.
+        let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
+        let plane = twin.planes[0].texture.clone();
+        h.twins.borrow_mut().insert(201, Some(twin.clone()));
+        h.twins_version.set(h.twins_version.get().wrapping_add(1));
+        twin.newer.set(twin::TWIN);
+        let mut cut_empty = vec![false; 2];
+        let pre_empty = h.twin_copies_before_fast(&[&d0, &d1], &mut cut_empty, false);
+        assert!(pre_empty.is_empty());
+        assert_eq!(cut_empty, vec![false, false]);
+        assert_eq!(twin.newer.get(), twin::TWIN);
+        assert_eq!(empty_heap.twin_index.borrow().min_slot, usize::MAX);
+
+        // 3) Non-empty twin index across two heaps + repeated textures hitting `last_tex` matches legacy.
+        let twin_heap = h.heap(HeapKind::Resource, 0x3000, 32).unwrap();
+        twin_heap.depth_srvs.borrow_mut().insert(2, 201);
+        twin_heap.twin_uavs.borrow_mut().insert(10, 201);
+        twin_heap.mark_slot_has_view(2);
+        twin_heap.mark_slot_has_view(10);
+
+        let draw_depth = Cmd::Draw {
+            pso: Rc::new(()),
+            binding: Some(Rc::new(Binding { table_entries: vec![(0, 12)], ..Binding::default() })),
+            topology: Topology::Triangles,
+            root: vec![Some(Root::Table(twin_heap.clone(), 0))],
+            heaps: (Some(twin_heap.clone()), None),
+            targets: Targets { color: Rc::from([]), depth: Some(depth.clone()) },
+            vertex: vec![],
+            index: None,
+            state: DrawState::default(),
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        };
+        let copy_depth = Cmd::CopyTexture {
+            src: depth.clone(),
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0; 3],
+            size: [16, 16, 1],
+            dst: other,
+            dst_mip: 0,
+            dst_slice: 0,
+            dst_origin: [0; 3],
+        };
+        let clear_plane = Cmd::Clear { color: Some((plane, [0.0; 4])), depth: None, rects: None };
+        let disp_twin = Cmd::Dispatch {
+            pso,
+            root: vec![Some(Root::Table(twin_heap.clone(), 0)), Some(Root::Table(empty_heap, 0))],
+            heaps: (Some(twin_heap), None),
+            groups: [1, 1, 1],
+            threads: [u32::MAX; 3],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        };
+
+        let cmds = [&d0, &clear_plane, &draw_depth, &copy_depth, &copy_depth, &disp_twin];
+        twin.newer.set(twin::DEPTH);
+        h.twin_copies.set(0);
+        let mut cut_legacy = vec![false; cmds.len()];
+        h.twin_fast = super::super::command_verify::PrepMode::Off;
+        let pre_legacy = h.twin_copies_before(&cmds, &mut cut_legacy);
+        let newer_legacy = twin.newer.get();
+        let copies_legacy = h.twin_copies();
+
+        twin.newer.set(twin::DEPTH);
+        h.twin_copies.set(0);
+        let mut cut_fast = vec![false; cmds.len()];
+        h.twin_fast = super::super::command_verify::PrepMode::On;
+        let pre_fast = h.twin_copies_before(&cmds, &mut cut_fast);
+        assert_eq!(cut_fast, cut_legacy);
+        assert_eq!(twin.newer.get(), newer_legacy);
+        assert_eq!(h.twin_copies(), copies_legacy);
+        assert_eq!(pre_fast.len(), pre_legacy.len());
+        for (a, b) in pre_fast.iter().zip(&pre_legacy) {
+            assert_eq!(a.len(), b.len());
+            for ((ta, da, wa), (tb, db, wb)) in a.iter().zip(b) {
+                assert!(Rc::ptr_eq(ta, tb) && da == db && wa == wb);
+            }
+        }
+    }
+
     /// `mirror_expected_batch` quick runs must match per-slot `mirror_record` bit-for-bit.
     #[cfg(target_os = "macos")]
     #[test]
@@ -15086,9 +15270,6 @@ mod tests {
         assert!(cache.contains(&all_ff), "0xffffffff tail dword must cache cleanly without sentinel collision");
         assert!(cache.contains(&empty));
         assert!(!cache.contains(&view), "VIEW_TAG must never stick as a negative miss");
-        cache.sync(1);
-        assert!(!cache.contains(&foreign), "epoch bump must clear");
-        assert!(!cache.contains(&all_ff), "epoch bump must clear 0xffffffff key too");
 
         let mut pending = super::super::entries::Entries::new(4, true);
         let mut foreign_a = [0u8; 12];
@@ -15112,6 +15293,74 @@ mod tests {
             !skip_pending_non_view(&view, false, &pending, 2, false),
             "changed VIEW_TAG bytes must remirror"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foreign_miss_cache_survives_resources_epoch_and_skips_offlock_select() {
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let heap = h.heap(HeapKind::Resource, 0x4000, 16).unwrap();
+
+        let mut foreign = [0u8; 12];
+        foreign[..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        foreign[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let mut view = [0u8; 12];
+        view[..4].copy_from_slice(&baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes());
+        view[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let mut direct_srv = [0u8; 12];
+        direct_srv[..4].copy_from_slice(&baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes());
+        direct_srv[4..8].copy_from_slice(&crate::descriptor::DIRECT_GUEST_INDEX.to_le_bytes());
+        let mut direct_uav = [0u8; 12];
+        direct_uav[..4].copy_from_slice(&baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes());
+        direct_uav[4..8].copy_from_slice(&crate::descriptor::DIRECT_GUEST_UAV_INDEX.to_le_bytes());
+
+        // Populate cache and reject VIEW_TAG / direct guest descriptors.
+        h.note_foreign_miss(&foreign);
+        h.note_foreign_miss(&view);
+        h.note_foreign_miss(&direct_srv);
+        h.note_foreign_miss(&direct_uav);
+        assert!(h.foreign_miss_hit(&foreign));
+        assert!(!h.foreign_miss_hit(&view), "VIEW_TAG must never cache");
+        assert!(!h.foreign_miss_hit(&direct_srv), "direct guest SRV must never cache");
+        assert!(!h.foreign_miss_hit(&direct_uav), "direct guest UAV must never cache");
+
+        // Bump `resources_epoch` and prove ForeignMissCache survives intact.
+        h.resources_epoch.set(h.resources_epoch.get() + 7);
+        assert!(
+            h.foreign_miss_hit(&foreign),
+            "ForeignMissCache must survive resources_epoch bumps"
+        );
+        assert!(!h.foreign_miss_hit(&view));
+        assert!(!h.foreign_miss_hit(&direct_srv));
+        assert!(!h.foreign_miss_hit(&direct_uav));
+
+        // Slot 0: un-stamped known foreign -> skipped by offlock & serial select.
+        // Slot 1: un-stamped VIEW_TAG -> MUST be selected.
+        // Slot 2: un-stamped direct guest SRV -> MUST be selected.
+        // Slot 3: un-stamped direct guest UAV -> MUST be selected.
+        // Slot 4: un-stamped known foreign with `guest_present == true` -> MUST be selected.
+        // Slot 5: un-stamped known foreign with `slot_has_views == true` -> MUST be selected.
+        // Slot 6: stamped slot overwritten by known foreign -> MUST be selected to clear stamp.
+        heap.mark_slot_has_view(5);
+        heap.mirrored.borrow_mut().insert(
+            6,
+            MirrorStamp::new(view, h.memory.generation(), h.resources_epoch.get(), false, false, false, None),
+        );
+        let indices = [0, 1, 2, 3, 4, 5, 6];
+        let records = [foreign, view, direct_srv, direct_uav, foreign, foreign, foreign];
+        let guest_present = [false, false, false, false, true, false, false];
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+
+        let offlock = h
+            .select_changed_offlock(&heap, &indices, &records, &guest_present, deps)
+            .expect("offlock select returns Some");
+        let serial = h.select_changed_indices_serial(&heap, &indices, &records, &guest_present, deps);
+        assert_eq!(offlock, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(serial, vec![1, 2, 3, 4, 5, 6]);
     }
 
     /// Epoch-only bumps revalidate resource stamps in place; a real key version change still emits.
