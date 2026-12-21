@@ -209,9 +209,33 @@ pub(in crate::native) struct Audit {
     pool_handles: FlatU64Map<(usize, SpatialHandle)>,
     seen_keys: baremetal_core::fast_hash::HashSet<usize>,
     cand_keys: Vec<usize>,
+    /// FIFO queue of already-uploaded texture keys that received a `note_texture_write` hit under
+    /// `Mode::Hot` (e.g., DirectStorage streaming over recycled pool memory). Drained ahead of
+    /// `hot_keys` round-robin in `probe_jobs_for_frame` so newly-streamed faces/foliage upload on
+    /// the very next frame instead of waiting behind thousands of unchanged `hot_keys`.
+    urgent: std::collections::VecDeque<usize>,
+    urgent_set: baremetal_core::fast_hash::HashSet<usize>,
 }
 
 impl Audit {
+    pub(super) fn push_urgent(&mut self, key: usize) {
+        const MAX_URGENT: usize = 4096;
+        if self.urgent.len() < MAX_URGENT && self.urgent_set.insert(key) {
+            self.urgent.push_back(key);
+        }
+    }
+
+    pub(super) fn drain_urgent(&mut self, max: usize) -> Vec<usize> {
+        let take = self.urgent.len().min(max);
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(key) = self.urgent.pop_front() {
+                self.urgent_set.remove(&key);
+                out.push(key);
+            }
+        }
+        out
+    }
     fn index_va(&mut self, key: usize, base: usize, size: usize) {
         if size == 0 {
             return;
@@ -443,13 +467,17 @@ impl Audit {
                         }
                         t.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
                     } else if mode == Mode::Hot {
-                        // Already-uploaded texture received a write (e.g., streamed VT tiles):
-                        // schedule an off-lock whole-read probe without blocking TITLE.
+                        // Already-uploaded texture received a write (e.g., streamed VT tiles or
+                        // DirectStorage streaming over recycled pool memory): queue urgently for
+                        // the next off-lock probe round without blocking TITLE.
                         t.sampled_sees_writes = false;
                         if t.hot_until == 0 {
                             hot.push(key);
                         }
                         t.hot_until = serial.wrapping_add(u64::from(HOT)).max(1);
+                        if self.urgent.len() < 4096 && self.urgent_set.insert(key) {
+                            self.urgent.push_back(key);
+                        }
                     }
                     continue;
                 }
@@ -909,6 +937,10 @@ mod tests {
         assert!(!dirty.contains(&3), "Hot must not stall TITLE with on-lock dirty hash for already-uploaded textures");
         assert!(title.hot_keys.contains(&3), "Hot must queue already-uploaded write for off-lock whole probe");
         assert!(!title.textures[&3].sampled_sees_writes, "Hot must force whole-hash probe on next ProbeWorker round");
+        // Repeated write hits deduplicate in `urgent` and drain in FIFO order.
+        title.write_audit.push_urgent(3);
+        assert_eq!(title.write_audit.drain_urgent(16), vec![3]);
+        assert!(title.write_audit.drain_urgent(16).is_empty());
         assert!(with_test_mode(Mode::Hot, || {
             !TextureState::wants_cpu_path(&title.textures[&3])
                 && !TextureState::wants_baseline(&title.textures[&3])

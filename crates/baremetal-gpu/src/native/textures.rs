@@ -4740,18 +4740,48 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
+        let urgent_keys = self.write_audit.drain_urgent(cap.min(128));
         let mut cool_hot = FastSet::default();
         let watch_guard = probe_watch::snapshot_guard();
         let mut snapshot = |keys: &[usize], cursor: usize, hot: bool| -> Vec<ProbeJob> {
-            if keys.is_empty() {
+            if keys.is_empty() && !(hot && !urgent_keys.is_empty()) {
                 return Vec::new();
             }
             let mut out = Vec::new();
             let mut seen = FastSet::default();
-            // Prioritize newly-streamed textures (`uploads <= 1`) at the tail of `hot_keys` so
+            // 1. Highest priority: textures that actually received a `note_texture_write` hit
+            // under `Mode::Hot` (DirectStorage / file I/O / memcpy over recycled pool memory).
+            if hot && !urgent_keys.is_empty() {
+                for &key in &urgent_keys {
+                    if out.len() >= cap {
+                        break;
+                    }
+                    if glyph_visited[..glyph_count].contains(&key) {
+                        continue;
+                    }
+                    let Some(t) = self.textures.get(&key) else {
+                        continue;
+                    };
+                    if t.kept_from_memory() || !seen.insert(key) {
+                        continue;
+                    }
+                    out.push(ProbeJob {
+                        key,
+                        serial: t.serial,
+                        last: t.last,
+                        uploads: t.uploads,
+                        at: t.info.memory as usize,
+                        size: t.info.size,
+                        layout: self.budget.layout_for(key, &t.info.layout),
+                        partial: t.partial,
+                        blank: t.blank,
+                    });
+                }
+            }
+            // 2. Prioritize newly-streamed textures (`uploads <= 1`) at the tail of `hot_keys` so
             // placeholder-filled terrain/shoreline textures upload on the very next frame even
             // under tight `hot` probe budgets (prevents stale magenta/black shorelines).
-            if hot {
+            if hot && !keys.is_empty() {
                 let tail_start = keys.len().saturating_sub(256);
                 for &key in keys[tail_start..].iter().rev() {
                     if out.len() >= cap.min(128) {
@@ -4778,6 +4808,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         blank: t.blank,
                     });
                 }
+            }
+            if keys.is_empty() {
+                return out;
             }
             let start = cursor % keys.len();
             for step in 0..keys.len() {
