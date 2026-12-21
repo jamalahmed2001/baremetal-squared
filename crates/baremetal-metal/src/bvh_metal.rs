@@ -1056,7 +1056,7 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, hash));
         }
         self.bottom_lru.remove(&guest_va);
-        self.blas_alias.remove(&guest_va);
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         self.blas_sig.remove(&guest_va);
         self.blas_write_gens.remove(&guest_va);
         self.blas_refit_pool.remove(&guest_va);
@@ -1975,13 +1975,6 @@ impl BvhMetalCache {
             self.maybe_log(mode);
             return Ok(self.bottom.get(&key).expect("contains"));
         }
-        if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
-            && old != content_hash
-        {
-            self.bottom.remove(&(guest_va, old));
-        }
-        // Fresh build at this VA: it is a root, not an alias of something else.
-        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         let builder = match BvhBuilder::with_mode(queue, mode) {
             Ok(builder) => builder,
             Err(reason) => {
@@ -1996,8 +1989,16 @@ impl BvhMetalCache {
                 return Err(reason);
             }
         };
+        if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
+            && old != content_hash
+        {
+            self.bottom.remove(&(guest_va, old));
+        }
+        // Fresh build at this VA: it is a root, not an alias of something else.
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         self.built += 1;
         self.bottom.insert(key, Rc::new(bvh));
+        self.touch_blas(guest_va);
         self.maybe_log(mode);
         Ok(self.bottom.get(&key).expect("just inserted"))
     }
@@ -2401,8 +2402,9 @@ impl BvhMetalCache {
             let updated = update_live_blas(self, queue, guest_va, geometries, &existing)?;
             if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
                 && old != content_hash
+                && let Some(old_bvh) = self.bottom.remove(&(guest_va, old))
             {
-                self.bottom.remove(&(guest_va, old));
+                self.retire_as(old_bvh.structure.clone());
             }
             clear_stale_blas_alias(&mut self.blas_alias, guest_va);
             self.refitted += 1;
@@ -2412,25 +2414,49 @@ impl BvhMetalCache {
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("just inserted"));
         }
+        let refittable = allow_update || is_update;
+        let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
+        let structure = (!refittable).then(|| bvh.structure.clone());
+        self.publish_fresh_blas_with_cap(
+            guest_va,
+            content_hash,
+            geom_sig,
+            next_write_gens,
+            Rc::new(bvh),
+            max_live_blas(),
+        );
+        if let Some(structure) = structure {
+            self.enqueue_compact_size_query(queue, guest_va, content_hash, &structure);
+        }
+        Ok(self.bottom.get(&key).expect("just inserted"))
+    }
+
+    /// Evict old BLASes before inserting a freshly built `(guest_va, content_hash)` so the new
+    /// entry (not yet in `tlas_blas_refs` or `bottom_lru`) can never self-evict from
+    /// `bottom_generation` and leave an unresolvable orphan in `bottom`.
+    fn publish_fresh_blas_with_cap(
+        &mut self,
+        guest_va: u64,
+        content_hash: u64,
+        geom_sig: u64,
+        next_write_gens: Vec<BlasGeomWriteGens>,
+        bvh: Rc<MetalBvh>,
+        cap: usize,
+    ) {
+        self.evict_blas_if_needed_with_cap(cap, Some(guest_va));
         if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
             && old != content_hash
+            && let Some(old_bvh) = self.bottom.remove(&(guest_va, old))
         {
-            self.bottom.remove(&(guest_va, old));
+            self.retire_as(old_bvh.structure.clone());
         }
         // Fresh geometry build: this VA is a root again (clear any prior alias role).
         clear_stale_blas_alias(&mut self.blas_alias, guest_va);
-        let refittable = allow_update || is_update;
-        let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
-        if !refittable {
-            self.enqueue_compact_size_query(queue, guest_va, content_hash, &bvh.structure);
-        }
-        self.evict_blas_if_needed();
         self.built += 1;
         self.blas_sig.insert(guest_va, geom_sig);
         self.blas_write_gens.insert(guest_va, next_write_gens);
-        self.bottom.insert(key, Rc::new(bvh));
+        self.bottom.insert((guest_va, content_hash), bvh);
         self.touch_blas(guest_va);
-        Ok(self.bottom.get(&key).expect("just inserted"))
     }
 
     /// Build a TLAS from live instance descs (batched); publishes as latest. No sync wait.
@@ -2612,10 +2638,13 @@ impl BvhMetalCache {
     }
 
     /// Evict least-recently-referenced-by-TLAS BLASes in batches (avoiding O(N) per-build scans),
-    /// never dropping BLASes currently referenced by any live TLAS.
-    fn evict_blas_if_needed(&mut self) {
+    /// never dropping BLASes currently referenced by any live TLAS or `keep_va` (and its root).
+    fn evict_blas_if_needed(&mut self, keep_va: Option<u64>) {
+        self.evict_blas_if_needed_with_cap(max_live_blas(), keep_va);
+    }
+
+    fn evict_blas_if_needed_with_cap(&mut self, cap: usize, keep_va: Option<u64>) {
         self.drain_retired_as();
-        let cap = max_live_blas();
         if self.bottom.len() < cap {
             return;
         }
@@ -2634,10 +2663,7 @@ impl BvhMetalCache {
         if self.bottom.len() < cap {
             return;
         }
-        let mut protected: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for refs in self.tlas_blas_refs.values() {
-            protected.extend(refs.iter().copied());
-        }
+        let protected = blas_eviction_protected(&self.tlas_blas_refs, &self.blas_alias, keep_va);
         let victims = select_blas_eviction_victims(
             &self.bottom_generation,
             &self.bottom_lru,
@@ -2652,7 +2678,7 @@ impl BvhMetalCache {
                 self.retire_as(bvh.structure.clone());
             }
             self.bottom_lru.remove(&old_va);
-            self.blas_alias.remove(&old_va);
+            clear_stale_blas_alias(&mut self.blas_alias, old_va);
             self.blas_sig.remove(&old_va);
             self.blas_write_gens.remove(&old_va);
             if let Some(ring) = self.blas_refit_pool.remove(&old_va) {
@@ -2736,8 +2762,11 @@ impl BvhMetalCache {
                 .cloned()
                 .or_else(|| self.bottom.get(&(root, hash)).cloned());
             if let Some(bvh) = shared {
-                if let Some(old) = self.bottom_generation.insert(dst, hash) {
-                    self.bottom.remove(&(dst, old));
+                if let Some(old) = self.bottom_generation.insert(dst, hash)
+                    && old != hash
+                    && let Some(old_bvh) = self.bottom.remove(&(dst, old))
+                {
+                    self.retire_as(old_bvh.structure.clone());
                 }
                 self.bottom.insert((dst, hash), bvh);
                 record_blas_alias(&mut self.blas_alias, dst, root);
@@ -2745,7 +2774,7 @@ impl BvhMetalCache {
                     self.blas_sig.insert(dst, sig);
                 }
                 self.touch_blas(dst);
-                self.evict_blas_if_needed();
+                self.evict_blas_if_needed(Some(dst));
             }
         }
         if let Some(hash) = self.top_generation.get(&src).copied()
@@ -3331,22 +3360,28 @@ fn record_blas_alias(aliases: &mut HashMap<u64, u64>, dest: u64, source: u64) {
     }
 }
 
-/// On a fresh BLAS at `guest_va`: drop its alias entry; retarget any `* → guest_va` to its prior root.
+/// On a fresh, evicted, or invalidated BLAS at `guest_va`: drop its alias entry; retarget any
+/// `* → guest_va` to its prior root, or remove dangling `* → guest_va` entries when `guest_va`
+/// itself was the root (so later VA reuse cannot alias surviving copies to unrelated geometry).
 fn clear_stale_blas_alias(aliases: &mut HashMap<u64, u64>, guest_va: u64) {
     let prior_root = aliases
         .get(&guest_va)
         .copied()
         .filter(|&root| root != guest_va);
     aliases.remove(&guest_va);
-    let Some(root) = prior_root else {
-        return;
-    };
-    let retarget: Vec<u64> = aliases
-        .iter()
-        .filter_map(|(&dst, &src)| (src == guest_va).then_some(dst))
-        .collect();
-    for dst in retarget {
-        record_blas_alias(aliases, dst, root);
+    match prior_root {
+        Some(root) => {
+            let retarget: Vec<u64> = aliases
+                .iter()
+                .filter_map(|(&dst, &src)| (src == guest_va).then_some(dst))
+                .collect();
+            for dst in retarget {
+                record_blas_alias(aliases, dst, root);
+            }
+        }
+        None => {
+            aliases.retain(|_, src| *src != guest_va);
+        }
     }
 }
 
@@ -4846,6 +4881,24 @@ mod a_rt_scratch_per_job {
     }
 }
 
+/// Build the set of BLAS guest VAs protected from eviction: all VAs (and alias roots) referenced
+/// by live TLASes plus an optional in-progress `keep_va` (and its alias root).
+fn blas_eviction_protected(
+    tlas_blas_refs: &HashMap<u64, Vec<u64>>,
+    blas_alias: &HashMap<u64, u64>,
+    keep_va: Option<u64>,
+) -> std::collections::HashSet<u64> {
+    let mut protected = std::collections::HashSet::new();
+    for refs in tlas_blas_refs.values() {
+        protected.extend(refs.iter().copied());
+    }
+    if let Some(va) = keep_va {
+        protected.insert(va);
+        protected.insert(resolve_blas_alias_root(blas_alias, va));
+    }
+    protected
+}
+
 /// Select the oldest ~6.25% LRU BLAS VAs to evict in one O(N) pass, strictly excluding any VA
 /// currently referenced by a live TLAS (`protected`).
 fn select_blas_eviction_victims(
@@ -4882,8 +4935,8 @@ fn select_blas_eviction_victims(
 #[cfg(test)]
 mod blas_alias_tests {
     use super::{
-        MAX_LIVE_BLAS_DEFAULT, MAX_LIVE_BLAS_MAX, MAX_LIVE_BLAS_MIN, clear_stale_blas_alias,
-        parse_max_live_blas, record_blas_alias, resolve_blas_alias_root,
+        MAX_LIVE_BLAS_DEFAULT, MAX_LIVE_BLAS_MAX, MAX_LIVE_BLAS_MIN, blas_eviction_protected,
+        clear_stale_blas_alias, parse_max_live_blas, record_blas_alias, resolve_blas_alias_root,
         select_blas_eviction_victims,
     };
     use std::collections::{HashMap, HashSet};
@@ -4993,6 +5046,62 @@ mod blas_alias_tests {
             "aliases that pointed at B retarget to prior root A"
         );
         assert_eq!(resolve_blas_alias_root(&aliases, C), A);
+    }
+
+    #[test]
+    fn root_overwrite_or_eviction_clears_dangling_aliases_to_old_root() {
+        let mut aliases = HashMap::new();
+        const A: u64 = 0xA000;
+        const B: u64 = 0xB000;
+        const C: u64 = 0xC000;
+        const D: u64 = 0xD000;
+        const E: u64 = 0xE000;
+        record_blas_alias(&mut aliases, B, A);
+        record_blas_alias(&mut aliases, C, B); // collapses to C → A
+        record_blas_alias(&mut aliases, D, E); // unrelated chain
+
+        // A is a root (not itself an alias): overwriting or evicting A must drop B → A and C → A
+        // so later reuse of address A cannot alias B or C to unrelated geometry.
+        clear_stale_blas_alias(&mut aliases, A);
+        assert!(!aliases.contains_key(&B), "dangling B → old root A must be cleared");
+        assert!(!aliases.contains_key(&C), "dangling C → old root A must be cleared");
+        assert_eq!(resolve_blas_alias_root(&aliases, B), B);
+        assert_eq!(resolve_blas_alias_root(&aliases, C), C);
+        assert_eq!(aliases.get(&D), Some(&E), "unrelated alias chain must stay intact");
+    }
+
+    #[test]
+    fn eviction_protected_set_keeps_in_progress_blas_and_its_alias_root() {
+        const ROOT: u64 = 0x10_0000;
+        const ALIAS: u64 = 0x20_0000;
+        const FRESH: u64 = 0x30_0000;
+        let tlas_refs: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut aliases: HashMap<u64, u64> = HashMap::new();
+        record_blas_alias(&mut aliases, ALIAS, ROOT);
+
+        let protected = blas_eviction_protected(&tlas_refs, &aliases, Some(ALIAS));
+        assert!(protected.contains(&ALIAS));
+        assert!(protected.contains(&ROOT));
+
+        // Even with tick 0 (brand-new entry before touch_blas), a protected fresh VA must never
+        // be chosen as an eviction victim when the cache hits cap.
+        let cap = 128usize;
+        let mut gens: HashMap<u64, u64> = HashMap::new();
+        let mut lru: HashMap<u64, u64> = HashMap::new();
+        for i in 0..cap as u64 {
+            let va = 0x40_0000 + i * 0x1000;
+            gens.insert(va, i + 1);
+            lru.insert(va, i + 1);
+        }
+        gens.insert(FRESH, 999);
+        // Intentionally omit `FRESH` from `lru` (tick 0).
+        let protected_fresh = blas_eviction_protected(&tlas_refs, &aliases, Some(FRESH));
+        let victims = select_blas_eviction_victims(&gens, &lru, &protected_fresh, cap, cap);
+        assert!(!victims.is_empty());
+        assert!(
+            !victims.contains(&FRESH),
+            "in-progress fresh BLAS must never self-evict on cap crossing"
+        );
     }
 }
 
