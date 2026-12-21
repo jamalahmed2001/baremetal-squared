@@ -995,6 +995,12 @@ fn encode_piece_passes<'p>(
     } else {
         Vec::new()
     };
+    // O(N) cross-gap DontCare store kills (local to `range`); empty when CROSS_GAP_STORE_ELIDE is off.
+    let cross_gap_kills = if cross_gap_store_elide_enabled() {
+        plan_cross_gap_store_elide(passes, ambient_passes, range.start, range.end)
+    } else {
+        Vec::new()
+    };
     let mut cleared_colors = ClearedColorTracker::default();
     let mut side_wait: Option<u64> = None;
     let mut side_moved = false;
@@ -1235,7 +1241,7 @@ fn encode_piece_passes<'p>(
                         let next = passes.get(pass_end);
                         let drop_color_store = opt_cb_stores_enabled()
                             && adjacent_clear_kills_color_store(rp, next);
-                        let (kill_color_mask, kill_depth, kill_stencil) =
+                        let (mut kill_color_mask, mut kill_depth, mut kill_stencil) =
                             if adjacent_clear_dontcare_enabled() {
                                 // Ambient reads attachments; skip DontCare across prepared ambient.
                                 let ambient_blocked =
@@ -1249,6 +1255,15 @@ fn encode_piece_passes<'p>(
                             } else {
                                 (0, false, false)
                             };
+                        if !cross_gap_kills.is_empty() {
+                            let last_merged = merged_idxs.last().copied().unwrap_or(n);
+                            if let Some(&(cm, kd, ks)) = cross_gap_kills.get(last_merged - range.start)
+                            {
+                                kill_color_mask |= cm;
+                                kill_depth |= kd;
+                                kill_stencil |= ks;
+                            }
+                        }
                         let pre = take_pre_encoded_gates(&mut hoisted, n, &merged_idxs);
                         let elide_clears = if tbdr_elide {
                             tbdr_plan_elide_clears(&cleared_colors, rp, &fc)
@@ -3290,6 +3305,191 @@ pub(super) fn adjacent_clear_dontcare_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_ADJACENT_CLEAR_DONTCARE").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_CROSS_GAP_STORE_ELIDE=1` (default off): O(N) backward liveness pass within one CB
+/// slice that marks render-attachment stores `DontCare` when a later pass in the same CB fully
+/// clears the exact same subresource with zero intervening texture reads, blits, or aliased views.
+/// Never coupled to banned `BAREMETAL_METAL_STORE_ELIDE`.
+pub(super) fn cross_gap_store_elide_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON
+        .get_or_init(|| std::env::var("BAREMETAL_CROSS_GAP_STORE_ELIDE").as_deref() == Ok("1"));
+    #[cfg(test)]
+    if let Some(override_on) = TEST_CROSS_GAP_STORE_ELIDE.with(|c| c.get()) {
+        return override_on;
+    }
+    env_on
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CROSS_GAP_STORE_ELIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_cross_gap_store_elide_for_test(on: Option<bool>) {
+    TEST_CROSS_GAP_STORE_ELIDE.with(|c| c.set(on));
+}
+
+const CROSS_GAP_LIVENESS_CAP: usize = 32;
+
+/// Strict fail-closed texture-read/write predicate for cross-gap store elision: only DXIL-proven
+/// `buffer_only` dispatches/draws with complete ranges and zero texture/typed-buffer access pass.
+#[inline]
+fn heap_access_may_read_or_touch_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
+    !access.buffer_only
+        || access.writes_textures
+        || access.unbounded_textures
+        || access.unbounded_texture_writes()
+        || access.reads_typed_buffers
+        || !access.ranges_complete
+}
+
+/// O(N) backward liveness scan over `passes[start..end]` returning `(kill_color_mask, kill_depth,
+/// kill_stencil)` per local index. Only marks `DontCare` when a later pass in the same CB slice
+/// fully clears the exact same `(attachment_key, target_layers)` subresource and zero intervening
+/// passes read textures, run blits/ambient/upscale, or load/alias that root texture.
+fn plan_cross_gap_store_elide(
+    passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    end: usize,
+) -> Vec<(u8, bool, bool)> {
+    let n = end.saturating_sub(start);
+    let mut out = vec![(0u8, false, false); n];
+    if n == 0 {
+        return out;
+    }
+    let mut cleared_color: Vec<(AttId, usize)> = Vec::with_capacity(8);
+    let mut cleared_depth: Vec<(AttId, usize)> = Vec::with_capacity(4);
+    let mut cleared_stencil: Vec<(AttId, usize)> = Vec::with_capacity(4);
+
+    let clear_all = |cc: &mut Vec<(AttId, usize)>,
+                     cd: &mut Vec<(AttId, usize)>,
+                     cs: &mut Vec<(AttId, usize)>| {
+        cc.clear();
+        cd.clear();
+        cs.clear();
+    };
+    let drop_root = |set: &mut Vec<(AttId, usize)>, root: usize| {
+        set.retain(|&(id, _)| id.0 != root);
+    };
+    let insert_exact = |set: &mut Vec<(AttId, usize)>, id: AttId, layers: usize| {
+        // Evict any other view of the same root so partial/aliased views never collide.
+        set.retain(|&(existing, _)| existing.0 != id.0);
+        if set.len() >= CROSS_GAP_LIVENESS_CAP {
+            set.clear();
+        }
+        set.push((id, layers));
+    };
+
+    for local in (0..n).rev() {
+        let idx = start + local;
+        if is_prepared_ambient(ambient_passes, idx) {
+            clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
+            continue;
+        }
+        match &passes[idx] {
+            Pass::Ambient(_)
+            | Pass::Upscale(_)
+            | Pass::ClearColorRects { .. }
+            | Pass::Blit(_) => {
+                clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
+            }
+            Pass::Compute(dispatches) => {
+                if dispatches
+                    .iter()
+                    .any(|d| heap_access_may_read_or_touch_textures(&d.heap_access))
+                {
+                    clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
+                }
+            }
+            Pass::Render(rp) => {
+                // Step A (end of pass — StoreAction): match exact `(attachment_key, target_layers)`.
+                // Fail closed if `rp.color` binds two slots sharing the same root texture.
+                let mut dup_root = false;
+                for i in 0..rp.color.len() {
+                    let ri = attachment_key(rp.color[i].texture).0;
+                    if rp.color.iter().skip(i + 1).any(|c| attachment_key(c.texture).0 == ri) {
+                        dup_root = true;
+                        break;
+                    }
+                }
+                let mut color_mask = 0u8;
+                if !dup_root {
+                    for (i, c) in rp.color.iter().enumerate().take(8) {
+                        let key = (attachment_key(c.texture), c.texture.target_layers);
+                        if cleared_color.contains(&key) {
+                            color_mask |= 1 << i;
+                        }
+                    }
+                }
+                let (kill_depth, kill_stencil) = if let Some(d) = rp.depth.as_ref() {
+                    let key = (attachment_key(d.texture), d.texture.target_layers);
+                    let kd = cleared_depth.contains(&key);
+                    let has_stencil =
+                        d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                    let ks = has_stencil && cleared_stencil.contains(&key);
+                    (kd, ks)
+                } else {
+                    (false, false)
+                };
+                out[local] = (color_mask, kill_depth, kill_stencil);
+
+                // Step B (draws & Load actions inside pass): any texture read invalidates future clears.
+                if rp
+                    .draws
+                    .iter()
+                    .any(|d| heap_access_may_read_or_touch_textures(&d.heap_access))
+                {
+                    clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
+                } else {
+                    for c in &rp.color {
+                        if c.clear.is_none() {
+                            drop_root(&mut cleared_color, attachment_key(c.texture).0);
+                        }
+                    }
+                    if let Some(d) = rp.depth.as_ref() {
+                        let root = attachment_key(d.texture).0;
+                        if d.clear.is_none() {
+                            drop_root(&mut cleared_depth, root);
+                        }
+                        if d.clear_stencil.is_none()
+                            && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+                        {
+                            drop_root(&mut cleared_stencil, root);
+                        }
+                    }
+                }
+
+                // Step C (Clear load actions at start of pass): record full exact subresource clears.
+                for c in &rp.color {
+                    if c.clear.is_some() {
+                        insert_exact(
+                            &mut cleared_color,
+                            attachment_key(c.texture),
+                            c.texture.target_layers,
+                        );
+                    }
+                }
+                if let Some(d) = rp.depth.as_ref() {
+                    let id = attachment_key(d.texture);
+                    let layers = d.texture.target_layers;
+                    if d.clear.is_some() {
+                        insert_exact(&mut cleared_depth, id, layers);
+                    }
+                    if d.clear_stencil.is_some()
+                        && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+                    {
+                        insert_exact(&mut cleared_stencil, id, layers);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn adjacent_clear_color_kill_mask(
     rp: &RenderPass<'_, Metal>,
     next: Option<&Pass<'_, Metal>>,
@@ -3343,7 +3543,7 @@ pub(super) fn apply_adjacent_clear_dontcare_stores(
     kill_depth: bool,
     kill_stencil: bool,
 ) {
-    if !adjacent_clear_dontcare_enabled() {
+    if !adjacent_clear_dontcare_enabled() && !cross_gap_store_elide_enabled() {
         return;
     }
     for i in 0..rp.color.len().min(8) {
@@ -7449,6 +7649,221 @@ mod adjacent_clear_dontcare_tests {
             adjacent_clear_kills_depth_stencil(&draw_d, None),
             (false, false),
             "missing next fails closed for depth"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cross_gap_store_elide_tests {
+    use super::*;
+    use baremetal_backend::backend::{BarrierBefore, ComputeBackend as _, Dispatch, HeapAccess, Heaps, RootArgs};
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, ResourceBackend as _, TexDim,
+        TextureDesc, ViewDesc,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLDevice, MTLLibrary, MTLStoreAction};
+
+    fn make_cs(m: &Metal) -> crate::metal::Pipeline {
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str("kernel void k() {}"), None)
+            .unwrap();
+        let f = lib.newFunctionWithName(&NSString::from_str("k")).unwrap();
+        crate::metal::Pipeline(
+            m.dev.newComputePipelineStateWithFunction_error(&f).unwrap(),
+            None,
+            true,
+            false,
+            None,
+        )
+    }
+
+    fn buf_only_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn mk_dispatch<'a>(cs: &'a crate::metal::Pipeline, access: HeapAccess<'a>) -> Dispatch<'a, Metal> {
+        Dispatch {
+            pipeline: cs,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: access,
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        }
+    }
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_stencil_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32FloatS8, 8, 8);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    #[test]
+    fn cross_gap_store_elide_kills_across_buffer_only_compute_and_fails_closed_otherwise() {
+        let Ok(m) = Metal::new() else { return };
+        let cs = make_cs(&m);
+        let color = rt_tex(&m);
+        let ds = depth_stencil_tex(&m);
+
+        let rp_draw = || RenderPass {
+            color: vec![ColorTarget { texture: &color, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let rp_clear_color_depth_only = || RenderPass {
+            color: vec![ColorTarget { texture: &color, clear: Some([0.0; 4]) }],
+            depth: Some(DepthTarget { texture: &ds, clear: Some(1.0), clear_stencil: None }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+
+        // (a) Clean clear after proven buffer-only compute gap -> color & depth DontCare, stencil kept!
+        let d_buf = mk_dispatch(&cs, buf_only_access());
+        let clean = [
+            Pass::Render(rp_draw()),
+            Pass::Compute(std::slice::from_ref(&d_buf)),
+            Pass::Render(rp_clear_color_depth_only()),
+        ];
+        let kills = plan_cross_gap_store_elide(&clean, &[], 0, clean.len());
+        assert_eq!(
+            kills[0],
+            (1, true, false),
+            "buffer-only compute gap must kill matching color & depth while keeping stencil Store"
+        );
+        assert_eq!(kills[2], (0, false, false));
+
+        // Verify descriptor application under CROSS_GAP_STORE_ELIDE=1 (independent of ADJACENT_CLEAR_DONTCARE).
+        let rp0 = rp_draw();
+        let (desc, _, _) = prepare_render_pass_desc(&m.dev, &rp0, false)
+            .expect("desc ok")
+            .expect("has targets");
+        set_cross_gap_store_elide_for_test(Some(true));
+        apply_adjacent_clear_dontcare_stores(&desc, &rp0, kills[0].0, kills[0].1, kills[0].2);
+        set_cross_gap_store_elide_for_test(None);
+        // SAFETY: color attachment 0 exists on `desc`.
+        let c0_store = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0).storeAction() };
+        assert_eq!(c0_store, MTLStoreAction::DontCare);
+        assert_eq!(desc.depthAttachment().storeAction(), MTLStoreAction::DontCare);
+        assert_eq!(desc.stencilAttachment().storeAction(), MTLStoreAction::Store);
+
+        // (b1) Intervening compute that may read textures (`buffer_only: false`) -> keeps Store.
+        let d_tex = mk_dispatch(
+            &cs,
+            HeapAccess { buffer_only: false, ..buf_only_access() },
+        );
+        let with_tex_read = [
+            Pass::Render(rp_draw()),
+            Pass::Compute(std::slice::from_ref(&d_tex)),
+            Pass::Render(rp_clear_color_depth_only()),
+        ];
+        assert_eq!(
+            plan_cross_gap_store_elide(&with_tex_read, &[], 0, with_tex_read.len())[0],
+            (0, false, false),
+            "intervening non-buffer-only compute must keep Store"
+        );
+
+        // (b2) Intervening compute with `unbounded_textures: true` -> keeps Store.
+        let d_unb = mk_dispatch(
+            &cs,
+            HeapAccess { unbounded_textures: true, ..buf_only_access() },
+        );
+        let with_unb = [
+            Pass::Render(rp_draw()),
+            Pass::Compute(std::slice::from_ref(&d_unb)),
+            Pass::Render(rp_clear_color_depth_only()),
+        ];
+        assert_eq!(
+            plan_cross_gap_store_elide(&with_unb, &[], 0, with_unb.len())[0],
+            (0, false, false),
+            "intervening unbounded_textures compute must keep Store"
+        );
+
+        // (b3) Intervening blit -> keeps Store.
+        let with_blit = [
+            Pass::Render(rp_draw()),
+            Pass::Blit(Vec::new()),
+            Pass::Render(rp_clear_color_depth_only()),
+        ];
+        assert_eq!(
+            plan_cross_gap_store_elide(&with_blit, &[], 0, with_blit.len())[0],
+            (0, false, false),
+            "intervening blit must keep Store"
+        );
+
+        // (c) Partial / non-matching child view (array root vs single-slice view) -> keeps Store.
+        let mut arr_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        arr_desc.dim = TexDim::D2Array;
+        arr_desc.depth_or_layers = 2;
+        arr_desc.render_target = true;
+        let arr_tex = m.create_texture(&arr_desc).unwrap();
+        let slice0 = m
+            .create_texture_view(
+                &arr_tex,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        let partial_clear = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &arr_tex, clear: None }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Compute(std::slice::from_ref(&d_buf)),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &slice0, clear: Some([0.0; 4]) }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert_eq!(
+            plan_cross_gap_store_elide(&partial_clear, &[], 0, partial_clear.len())[0],
+            (0, false, false),
+            "clearing only slice 0 of a 2-layer array texture must not kill the full array's Store"
         );
     }
 }
