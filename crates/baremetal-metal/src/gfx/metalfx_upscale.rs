@@ -12,6 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
+use objc2_foundation::NSString;
 
 /// Whether MetalFX wrote the output last time: the native host leaves FidelityFX's dispatches out
 /// only then.
@@ -63,6 +64,7 @@ type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type RawFence = Retained<ProtocolObject<dyn MTLFence>>;
+type PipelineState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 /// Ring of 1×1 exposure textures; a slot stays busy until its command buffer has finished.
 #[derive(Default)]
@@ -125,6 +127,10 @@ pub(crate) struct Upscale {
     /// Opt-in (`BAREMETAL_METALFX_PROBE=1`) centre crops every 64 frames.
     frame: u64,
     probe: Option<(Cb, MTLPixelFormat, [RawBuffer; 4])>,
+    /// Lazy-compiled sanitize kernel; `None` until first `encode`, `Some(Err)` on failure.
+    sanitize_pipeline: Option<Result<PipelineState, String>>,
+    /// Cached sanitize input texture; rebuilt when the descriptor changes.
+    sanitize_tex: Option<(TemporalDesc, RawTexture)>,
 }
 
 /// `BAREMETAL_METALFX_PROBE=1` enables the 64-frame GPU→CPU crop readback in replace / `6-mfx`.
@@ -310,6 +316,134 @@ fn out2_copy_dest(
     }
 }
 
+const SANITIZE_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void sanitize_color(
+    texture2d<float, access::read>  src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= src.get_width() || gid.y >= src.get_height()) return;
+    float4 c = src.read(gid);
+    const float kMax = 65408.0f;
+    c.r = isnan(c.r)||c.r<0.f ? 0.f : isinf(c.r)||c.r>kMax ? kMax : c.r;
+    c.g = isnan(c.g)||c.g<0.f ? 0.f : isinf(c.g)||c.g>kMax ? kMax : c.g;
+    c.b = isnan(c.b)||c.b<0.f ? 0.f : isinf(c.b)||c.b>kMax ? kMax : c.b;
+    c.a = isnan(c.a)||c.a<0.f ? 0.f : isinf(c.a)||c.a>kMax ? kMax : c.a;
+    dst.write(c, gid);
+}"#;
+
+/// `BAREMETAL_METALFX_SANITIZE=0` disables the color sanitize pre-pass; default is on.
+pub(crate) fn sanitize_enabled_from_env(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0"))
+}
+
+fn sanitize_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        sanitize_enabled_from_env(std::env::var("BAREMETAL_METALFX_SANITIZE").ok().as_deref())
+    })
+}
+
+/// CPU reference for the per-channel sanitize rule: NaN/negative→0, +Inf/> 65408→65408.
+pub(crate) fn sanitize_rgb9e5_channel(v: f32) -> f32 {
+    const K: f32 = 65408.0;
+    if v.is_nan() || v < 0.0 { 0.0 } else if v.is_infinite() || v > K { K } else { v }
+}
+
+/// (threadgroupsPerGrid, threadsPerThreadgroup) for a 16×16 sanitize dispatch over `w×h`.
+pub(crate) fn sanitize_threadgroup_grid(w: usize, h: usize) -> ([usize; 3], [usize; 3]) {
+    ([(w + 15) / 16, (h + 15) / 16, 1], [16, 16, 1])
+}
+
+fn compile_sanitize_pipeline(dev: &ProtocolObject<dyn MTLDevice>) -> Result<PipelineState, String> {
+    let options = MTLCompileOptions::new();
+    // Fast-math optimizes away `isnan`/`isinf` in MSL; keep strict IEEE checks for sanitization.
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    let lib = dev
+        .newLibraryWithSource_options_error(&NSString::from_str(SANITIZE_MSL), Some(&options))
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let func = lib
+        .newFunctionWithName(&NSString::from_str("sanitize_color"))
+        .ok_or("sanitize_color not in library")?;
+    dev.newComputePipelineStateWithFunction_error(&func)
+        .map_err(|e| e.localizedDescription().to_string())
+}
+
+fn alloc_sanitize_tex(
+    m: &Metal,
+    [w, h]: [usize; 2],
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Result<RawTexture, String> {
+    // SAFETY: a plain 2D private descriptor; Metal validates at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w, h, false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(usage);
+    m.dev.newTextureWithDescriptor(&td).ok_or("no sanitize texture".into())
+}
+
+/// Sanitizes color before MetalFX and, when use_gate, replaces the empty gate blit encoder.
+fn try_sanitize_color(
+    m: &Metal,
+    desc: &TemporalDesc,
+    scaler: &TemporalScaler,
+    color: &ProtocolObject<dyn MTLTexture>,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    use_gate: bool,
+    fence: Option<&ProtocolObject<dyn MTLFence>>,
+    order: Option<&Order<'_>>,
+    pipeline_cache: &mut Option<Result<PipelineState, String>>,
+    texture_cache: &mut Option<(TemporalDesc, RawTexture)>,
+) -> Option<RawTexture> {
+    if !sanitize_enabled() {
+        return None;
+    }
+    let pipeline = pipeline_cache
+        .get_or_insert_with(|| compile_sanitize_pipeline(&m.dev))
+        .as_ref()
+        .map_err(|e| {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!(%e, "metalfx: sanitize compile failed; raw color"));
+        })
+        .ok()?;
+    if texture_cache.as_ref().is_none_or(|(d, _)| d != desc) {
+        let usage = MTLTextureUsage::ShaderWrite | scaler.usage()[0];
+        match alloc_sanitize_tex(m, desc.input, desc.color, usage) {
+            Ok(t) => *texture_cache = Some((*desc, t)),
+            Err(e) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(%e, "metalfx: sanitize texture alloc failed"));
+                return None;
+            }
+        }
+    }
+    let sc = texture_cache.as_ref().unwrap().1.clone();
+    let raw_enc = cb.computeCommandEncoder()?;
+    let enc = Encoding::new(raw_enc);
+    if use_gate {
+        if let Some(o) = order { o.wait_compute(&enc); }
+    }
+    enc.setComputePipelineState(&**pipeline);
+    // SAFETY: color (src) and sc (dst) are live private/shared textures matching the kernel.
+    unsafe {
+        enc.setTexture_atIndex(Some(color), 0);
+        enc.setTexture_atIndex(Some(&*sc), 1);
+    }
+    let (groups, gs) = sanitize_threadgroup_grid(desc.input[0], desc.input[1]);
+    enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(gs));
+    if let (true, Some(f)) = (use_gate, fence) {
+        enc.updateFence(f);
+    }
+    enc.end();
+    Some(sc)
+}
+
 impl Upscale {
     fn encode(
         &mut self,
@@ -371,6 +505,7 @@ impl Upscale {
                 return Ok(false);
             }
             self.scaler = None;
+            self.sanitize_tex = None;
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
                 let output = output(m, desc.output, scaler.usage()[3], desc.output_format)?;
                 Ok((scaler, output))
@@ -405,16 +540,23 @@ impl Upscale {
         let exposure = self
             .exposure_ring
             .acquire(m, sanitize_exposure(pass.exposure), cb)?;
-        if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
-            let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
-            if let Some(order) = order {
-                order.wait_blit(&gate);
+        let sanitized = try_sanitize_color(
+            m, &desc, scaler, color, cb,
+            use_gate, fence.as_deref(), order,
+            &mut self.sanitize_pipeline, &mut self.sanitize_tex,
+        );
+        if sanitized.is_none() {
+            if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
+                let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
+                if let Some(order) = order { order.wait_blit(&gate); }
+                gate.updateFence(fence);
+                gate.end();
             }
-            gate.updateFence(fence);
-            gate.end();
         }
+        let color_for_scaler: &ProtocolObject<dyn MTLTexture> =
+            sanitized.as_deref().unwrap_or(color);
         let frame = TemporalFrame {
-            color,
+            color: color_for_scaler,
             depth,
             motion,
             output,

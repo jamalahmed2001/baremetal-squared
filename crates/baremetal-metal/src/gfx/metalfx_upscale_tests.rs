@@ -4,6 +4,47 @@ use super::*;
 use crate::backend::ComputeBackend;
 
 #[test]
+fn parse_metalfx_sanitize_enabled() {
+    // Default (None / non-zero) is ON; only an explicit "0" disables.
+    assert!(sanitize_enabled_from_env(None));
+    assert!(sanitize_enabled_from_env(Some("1")));
+    assert!(sanitize_enabled_from_env(Some("")));
+    assert!(sanitize_enabled_from_env(Some("true")));
+    assert!(!sanitize_enabled_from_env(Some("0")));
+    assert!(!sanitize_enabled_from_env(Some(" 0 ")));
+}
+
+#[test]
+fn sanitize_rgb9e5_channel_clamps_correctly() {
+    assert_eq!(sanitize_rgb9e5_channel(f32::NAN), 0.0, "NaN → 0");
+    assert_eq!(sanitize_rgb9e5_channel(-1.0), 0.0, "negative → 0");
+    assert_eq!(sanitize_rgb9e5_channel(f32::INFINITY), 65408.0, "+Inf → max");
+    assert_eq!(sanitize_rgb9e5_channel(100_000.0), 65408.0, "over max → max");
+    assert_eq!(sanitize_rgb9e5_channel(0.5), 0.5, "in-range passthrough");
+    assert_eq!(sanitize_rgb9e5_channel(0.0), 0.0, "zero passthrough");
+    assert_eq!(sanitize_rgb9e5_channel(65408.0), 65408.0, "exact max passthrough");
+    assert_eq!(sanitize_rgb9e5_channel(65409.0), 65408.0, "just over max → max");
+}
+
+#[test]
+fn sanitize_threadgroup_grid_covers_all_pixels() {
+    let (groups, gs) = sanitize_threadgroup_grid(960, 540);
+    assert_eq!(groups, [60, 34, 1]);
+    assert_eq!(gs, [16, 16, 1]);
+    let (groups, _) = sanitize_threadgroup_grid(1280, 720);
+    assert_eq!(groups, [80, 45, 1]);
+    // Odd sizes: ceil(961/16)=61, ceil(541/16)=34
+    let (groups, _) = sanitize_threadgroup_grid(961, 541);
+    assert_eq!(groups, [61, 34, 1]);
+    // Positive control: total covered >= texture size for all tested sizes.
+    for (w, h) in [(960usize, 540usize), (1280, 720), (961, 541), (1, 1), (15, 15), (17, 17)] {
+        let (groups, gs) = sanitize_threadgroup_grid(w, h);
+        assert!(groups[0] * gs[0] >= w, "{w}x{h}");
+        assert!(groups[1] * gs[1] >= h, "{w}x{h}");
+    }
+}
+
+#[test]
 fn first_frame_after_create_or_resize_forces_reset() {
     assert!(should_reset_history(false, true), "fresh scaler");
     assert!(should_reset_history(true, false), "pass reset");
