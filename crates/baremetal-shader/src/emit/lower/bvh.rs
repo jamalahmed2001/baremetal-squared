@@ -128,6 +128,17 @@ pub(crate) fn hw_rt_vrt1_env() -> bool {
         )
 }
 
+fn parse_rt_no_soft_bvh(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// Opt-in (`BAREMETAL_RT_NO_SOFT_BVH=1`): omit the dead software `bvh_lanes` fallback in
+/// `bvh_vrt1::soft_bb` when all live BVHs carry VRT1 hardware stubs (`BAREMETAL_BVH_BUILDER=1`).
+fn rt_no_soft_bvh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_no_soft_bvh(std::env::var("BAREMETAL_RT_NO_SOFT_BVH").ok().as_deref()))
+}
+
 fn hw_rt_safe_sites_active() -> bool {
     // vrt1 owns every GPURT loop site (not the safe visibility subset).
     if hw_rt_vrt1_env() {
@@ -551,11 +562,16 @@ impl Lower<'_> {
             .terminate(stub_end, Term::CondBr(ours, image_bb, soft_bb));
 
         self.cur = soft_bb;
-        let soft = match self.bvh_lanes(&nodes, node, &ray) {
-            Ok(r) => r,
-            Err(why) => {
-                self.end_guarded(at_guard, &[]);
-                return Err(why);
+        let none = self.s.m.i32(INVALID);
+        let soft = if rt_no_soft_bvh() {
+            [none; 4]
+        } else {
+            match self.bvh_lanes(&nodes, node, &ray) {
+                Ok(r) => r,
+                Err(why) => {
+                    self.end_guarded(at_guard, &[]);
+                    return Err(why);
+                }
             }
         };
         let zero = self.s.m.i32(0);
@@ -1003,16 +1019,10 @@ impl Lower<'_> {
         }
 
         self.cur = other_bb;
-        let other = match self.bvh_lanes(&nodes, node, &ray) {
-            Ok(r) => r,
-            Err(why) => {
-                self.end_guarded(at_guard, &[]);
-                return Err(why);
-            }
-        };
-        let other_end = self.cur;
-        ends.push((other, other_end));
-        self.s.m.terminate(other_end, Term::Br(join));
+        // `other_bb` is only entered when `kind = (node & 7) >= 6` (not triangle 0..=3, box16 4,
+        // or box32 5), where `bvh_lanes` skips memory (`ty < 6` is false) and returns `[INVALID; 4]`.
+        ends.push(([none; 4], other_bb));
+        self.s.m.terminate(other_bb, Term::Br(join));
 
         self.cur = join;
         let i32t = self.s.t.i32;
@@ -2153,5 +2163,16 @@ mod vrt1_taint_flags_tests {
         TEST_SITE_FLAGS.set(None);
         assert_eq!(test_site_flags(), None);
         assert!(rt_flags::permits_hw_opaque(opaque.ray_flags));
+    }
+
+    #[test]
+    fn parse_rt_no_soft_bvh_is_opt_in_and_strict() {
+        assert!(!parse_rt_no_soft_bvh(None));
+        assert!(!parse_rt_no_soft_bvh(Some("")));
+        assert!(!parse_rt_no_soft_bvh(Some("0")));
+        assert!(!parse_rt_no_soft_bvh(Some("off")));
+        assert!(parse_rt_no_soft_bvh(Some("1")));
+        assert!(parse_rt_no_soft_bvh(Some("on")));
+        assert!(parse_rt_no_soft_bvh(Some(" true ")));
     }
 }
