@@ -4693,24 +4693,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _snapshot = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncSnapshot);
         let serial = self.sync_serial;
-        let mut seen_hot = FastSet::default();
         self.hot_keys.retain(|key| {
-            if !seen_hot.insert(*key) {
-                probe_watch::note_coalesced_dup();
-                return false;
-            }
             let Some(t) = self.textures.get_mut(key) else { return false };
             if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
             t.hot_until != 0
         });
-        let mut seen_blank = FastSet::default();
-        self.blank_keys.retain(|key| {
-            if !seen_blank.insert(*key) {
-                probe_watch::note_coalesced_dup();
-                return false;
-            }
-            self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory())
-        });
+        self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
         retain_glyph_keys(&mut self.textures, &mut self.glyph_keys, &mut self.glyph_cursor, serial);
         let mut glyphs = Vec::new();
         let mut glyph_visited = [0usize; MAX_GLYPH_PROBES];
