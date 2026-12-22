@@ -187,7 +187,8 @@ impl Offline {
         if key.requires_pixel() && pixel.is_none() {
             return Err("missing: required pixel stage".into());
         }
-        let vs = if key.rect {
+        let rectangle = key.rect && !key.graphics.as_ref().is_some_and(|g| g.guessed);
+        let vs = if rectangle {
             shaders::translate_rect(vertex)
         } else {
             shaders::translate(vertex)
@@ -243,7 +244,7 @@ impl Offline {
         let ps_needs_al = ps.as_ref().is_some_and(shaders::needs_atomic_locks_for_msc);
         if vs_needs_al || ps_needs_al {
             let vs_al = if vs_needs_al {
-                if key.rect {
+                if rectangle {
                     shaders::translate_rect_with_atomic_locks(vertex)
                 } else {
                     shaders::translate_with_atomic_locks(vertex)
@@ -267,16 +268,17 @@ impl Offline {
                 self.finish_graphics(vs_al, ps_al, key.one_rect, name, g)
             });
         }
-        match self.finish_graphics(vs.clone(), ps.clone(), key.one_rect, name, g.clone()) {
+        let res = match self.finish_graphics(vs.clone(), ps.clone(), key.one_rect, name, g.clone())
+        {
             Ok(ok) => Ok(ok),
             Err(err)
                 if !shaders::options().atomic_locks
                     && shaders::is_unsupported_atomic64_error(&err) =>
             {
-                let vs_al = if key.rect {
-                    shaders::translate_rect_with_atomic_locks(vertex).unwrap_or(vs)
+                let vs_al = if rectangle {
+                    shaders::translate_rect_with_atomic_locks(vertex).unwrap_or_else(|_| vs.clone())
                 } else {
-                    shaders::translate_with_atomic_locks(vertex).unwrap_or(vs)
+                    shaders::translate_with_atomic_locks(vertex).unwrap_or_else(|_| vs.clone())
                 };
                 let ps_al = match pixel {
                     Some(p) => {
@@ -287,18 +289,44 @@ impl Offline {
                         };
                         Some(t.map_err(|e| format!("translation: {e}"))?)
                     }
-                    None => ps,
+                    None => ps.clone(),
                 };
-                let res = shaders::with_atomic_locks_retry(|| {
-                    self.finish_graphics(vs_al, ps_al, key.one_rect, name, g)
+                let retried = shaders::with_atomic_locks_retry(|| {
+                    self.finish_graphics(vs_al, ps_al, key.one_rect, name, g.clone())
                 });
-                if res.is_ok() {
+                if retried.is_ok() {
                     self.title.shaders.clear_atomic64_refusal(name);
                 }
-                res
+                retried
             }
             Err(err) => Err(err),
+        };
+        if res.is_err() && baremetal_shader::emit::f16_packed_enabled() {
+            let vs_fb = if rectangle {
+                shaders::translate_rect_no_f16_packed(vertex).ok()
+            } else {
+                shaders::translate_no_f16_packed(vertex).ok()
+            };
+            let ps_fb = pixel.and_then(|p| {
+                if final_int != 0 {
+                    shaders::translate_targets_no_f16_packed(p, final_int).ok()
+                } else {
+                    shaders::translate_no_f16_packed(p).ok()
+                }
+            });
+            if vs_fb.is_some() || ps_fb.is_some() {
+                if let Ok(ok) = self.finish_graphics(
+                    vs_fb.unwrap_or(vs),
+                    ps_fb.or(ps),
+                    key.one_rect,
+                    name,
+                    g,
+                ) {
+                    return Ok(ok);
+                }
+            }
         }
+        res
     }
 
     /// Exact v2/legacy mesh replay: link and fit `(mesh, pixel)` via the live linked-shader cache
@@ -380,7 +408,7 @@ impl Offline {
                 _ => Err(this.refusal(name)),
             }
         };
-        match run(self, &fitted, proactive_al) {
+        let res = match run(self, &fitted, proactive_al) {
             Ok(ok) => Ok(ok),
             Err(err)
                 if !proactive_al
@@ -389,14 +417,22 @@ impl Offline {
             {
                 let fitted_al = crate::pipeline::link_cached_with_atomic_locks(mesh, pixel)
                     .map_err(|e| format!("translation: {e}"))?;
-                let res = run(self, &fitted_al, true);
-                if res.is_ok() {
+                let retried = run(self, &fitted_al, true);
+                if retried.is_ok() {
                     self.title.shaders.clear_atomic64_refusal(name);
                 }
-                res
+                retried
             }
             Err(err) => Err(err),
+        };
+        if res.is_err()
+            && baremetal_shader::emit::f16_packed_enabled()
+            && let Ok(fitted_fb) = crate::pipeline::link_no_f16_packed(mesh, pixel)
+            && let Ok(ok) = run(self, &fitted_fb, false)
+        {
+            return Ok(ok);
         }
+        res
     }
 
     fn finish_graphics(
@@ -452,7 +488,7 @@ impl Offline {
             Pipe::Compute(pso) => Ok(format!("threads {:?}", pso.threads)),
             _ => {
                 let err = self.refusal(name);
-                if !shaders::options().atomic_locks
+                let mut res = if !shaders::options().atomic_locks
                     && shaders::is_unsupported_atomic64_error(&err)
                 {
                     let cs_al = if threads {
@@ -468,9 +504,23 @@ impl Offline {
                         self.title.shaders.clear_atomic64_refusal(name);
                         return Ok(format!("threads {:?}", pso.threads));
                     }
-                    return Err(self.refusal(name));
+                    Err(self.refusal(name))
+                } else {
+                    Err(err)
+                };
+                if res.is_err() && baremetal_shader::emit::f16_packed_enabled() {
+                    let cs_fb = if threads {
+                        shaders::translate_threads_no_f16_packed(container)
+                    } else {
+                        shaders::translate_no_f16_packed(container)
+                    };
+                    if let Ok(cs_fb) = cs_fb
+                        && let Pipe::Compute(pso) = self.title.compute_pipe(&cs_fb, name)
+                    {
+                        res = Ok(format!("threads {:?}", pso.threads));
+                    }
                 }
-                Err(err)
+                res
             }
         }
     }

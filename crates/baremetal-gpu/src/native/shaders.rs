@@ -77,6 +77,13 @@ pub(crate) fn conservative_hiz(container: &[u8], o: Options) -> Options {
     Options { min_gather_samples, ..o }
 }
 
+/// Full per-container option adjustments (`exposure`, `rcp_fast`, `selective_isa`,
+/// `conservative_hiz`, `fenced_builder`): single source of truth for cached, fallback, and
+/// offline translation so every path produces identical DXIL and cache keys.
+pub(crate) fn effective_options(container: &[u8], o: Options) -> Options {
+    fenced_options(container, super::exposure::configure(container, o))
+}
+
 /// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
@@ -367,7 +374,7 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 /// Disk-cache settings key for `container` under `o` (after per-shader option adjustments).
 #[cfg(target_os = "macos")]
 pub(super) fn cache_settings_key(container: &[u8], o: Options) -> String {
-    let o = fenced_options(container, super::exposure::configure(container, o));
+    let o = effective_options(container, o);
     cache_settings_key_for(&o)
 }
 
@@ -396,31 +403,76 @@ pub fn cached(container: &[u8]) -> bool {
     }
 }
 
-/// Whether every compilable compute shader in `shaders` already has its converted library in the
-/// on-disk MSC cache (fail-closed `false` if the converter cannot be opened).
+/// Exact on-disk MSC cache breakdown for a batch of translated compute shaders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputeMscCacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub unsupported: usize,
+    pub converter_ready: bool,
+}
+
+impl ComputeMscCacheStats {
+    /// True iff the converter opened and zero compilable compute shaders missed the MSC disk cache.
+    pub fn all_cached(&self) -> bool {
+        self.converter_ready && self.misses == 0
+    }
+}
+
+/// Counts on-disk MSC cache hits, misses, and unsupported shaders across `shaders`
+/// (fail-closed `converter_ready = false` with all compilable shaders counted as misses if MSC cannot open).
 #[cfg(target_os = "macos")]
-pub fn all_compute_msc_cached(shaders: &[(String, HostShader)]) -> bool {
+pub fn compute_msc_cache_stats(shaders: &[(String, HostShader)]) -> ComputeMscCacheStats {
     if shaders.is_empty() {
-        return true;
+        return ComputeMscCacheStats {
+            converter_ready: true,
+            ..Default::default()
+        };
     }
     static MSC: std::sync::OnceLock<Option<baremetal_metal::msc::Msc>> = std::sync::OnceLock::new();
-    let Some(msc) = MSC
+    let msc = MSC
         .get_or_init(|| baremetal_metal::msc::Msc::try_open_default().ok())
-        .as_ref()
-    else {
-        return false;
+        .as_ref();
+    let mut stats = ComputeMscCacheStats {
+        converter_ready: msc.is_some(),
+        ..Default::default()
     };
-    shaders.iter().all(|(name, shader)| {
+    for (name, shader) in shaders {
         if unsupported(shader, true).is_some() || threads_of(&shader.dxil).is_none() {
-            return true;
+            stats.unsupported += 1;
+            continue;
         }
+        let Some(msc) = msc else {
+            stats.misses += 1;
+            continue;
+        };
         let binding = Binding {
             name: name.as_str().into(),
             shader_hash: Binding::parse_stage_hash(name, "compute"),
             ..Binding::of(shader)
         };
-        msc.is_cached(&shader.dxil, None, binding.layout().as_ref(), false)
-    })
+        if msc.is_cached(&shader.dxil, None, binding.layout().as_ref(), false) {
+            stats.hits += 1;
+        } else {
+            stats.misses += 1;
+        }
+    }
+    stats
+}
+
+/// Cumulative `(msc_hit, msc_miss, archive_hit, archive_miss)` counts for this process.
+#[cfg(target_os = "macos")]
+pub fn metal_cache_counts() -> (u64, u64, u64, u64) {
+    let (ch, cm) = baremetal_metal::disk::counts();
+    let (ah, am) = baremetal_metal::archive_counts();
+    (ch, cm, ah, am)
+}
+
+/// Whether every compilable compute shader in `shaders` already has its converted library in the
+/// on-disk MSC cache (fail-closed `false` if the converter cannot be opened).
+#[cfg(target_os = "macos")]
+pub fn all_compute_msc_cached(shaders: &[(String, HostShader)]) -> bool {
+    compute_msc_cache_stats(shaders).all_cached()
 }
 
 /// Keeps `container`, as the run is about to translate it, for later warm-ups
@@ -485,7 +537,7 @@ fn translate_cached_on_miss(
     o: Options,
     on_miss: impl Fn() + Send + Sync,
 ) -> Result<HostShader, String> {
-    let o = fenced_options(container, super::exposure::configure(container, o));
+    let o = effective_options(container, o);
     let translate = |c: &[u8]| {
         on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
@@ -497,6 +549,36 @@ fn translate_cached_on_miss(
     }
     #[cfg(not(target_os = "macos"))]
     return translate(container);
+}
+
+/// Translates `container` with `F16_PACKED` forced off using the exact same per-shader options
+/// ([`effective_options`]), bypassing the `f16_packed=1` disk cache.
+fn translate_with_f16_packed_off(container: &[u8], base: Options) -> Result<HostShader, String> {
+    baremetal_shader::emit::with_f16_packed_disabled(|| {
+        #[cfg(test)]
+        assert!(
+            !baremetal_shader::emit::f16_packed_enabled(),
+            "no-f16-packed fallback must translate with F16_PACKED forced off"
+        );
+        let o = effective_options(container, base);
+        baremetal_shader::emit::translate_with(container, o).map_err(|e| e.to_string())
+    })
+}
+
+pub fn translate_no_f16_packed(container: &[u8]) -> Result<HostShader, String> {
+    translate_with_f16_packed_off(container, options())
+}
+
+pub fn translate_rect_no_f16_packed(container: &[u8]) -> Result<HostShader, String> {
+    translate_with_f16_packed_off(container, Options { rect_list: true, ..options() })
+}
+
+pub fn translate_targets_no_f16_packed(container: &[u8], integer: u8) -> Result<HostShader, String> {
+    translate_with_f16_packed_off(container, Options { integer_targets: integer, ..options() })
+}
+
+pub fn translate_threads_no_f16_packed(container: &[u8]) -> Result<HostShader, String> {
+    translate_with_f16_packed_off(container, Options { thread_counts: true, ..options() })
 }
 
 /// A compute shader's container translated for dispatches of thread counts
@@ -861,14 +943,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// what the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
     pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
-        let (mut made, mut failed) = (0, 0);
+        let (left, made, failed, _unsupported) = self.prepare_compute_round_detailed(shaders);
+        (left, made, failed.len())
+    }
+
+    /// Detailed variant of [`Self::prepare_compute_round`] returning failed pipeline labels and
+    /// unsupported count so startup and offline prewarm report exact counts and can retry fallbacks.
+    pub(crate) fn prepare_compute_round_detailed<'a>(
+        &mut self,
+        shaders: Vec<&'a (String, HostShader)>,
+    ) -> (Vec<&'a (String, HostShader)>, usize, Vec<String>, usize) {
+        let (mut made, mut failed, mut unsupported_count) = (0, Vec::new(), 0);
         let left = shaders
             .into_iter()
             .filter(|(name, shader)| {
-                let key = compute_key(shader);
-                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
+                if unsupported(shader, true).is_some() {
+                    unsupported_count += 1;
+                    return false;
+                }
+                let Some(threads) = threads_of(&shader.dxil) else {
+                    unsupported_count += 1;
                     return false;
                 };
+                let key = compute_key(shader);
+                if self.libraries.compute.contains_key(&key) {
+                    return false;
+                }
                 let binding = Binding {
                     name: name.as_str().into(),
                     shader_hash: Binding::parse_stage_hash(name, "compute"),
@@ -883,7 +983,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         false
                     }
                     Err(e) => {
-                        failed += 1;
+                        failed.push(name.clone());
                         // Read at each failure: they are few (`failed=` of the warm-up line).
                         if baremetal_core::env_on("BAREMETAL_TRACE_WARM_FAILS") {
                             tracing::warn!("warm: compute pipeline {name} failed before the title: {e}");
@@ -893,7 +993,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             })
             .collect();
-        (left, made, failed)
+        (left, made, failed, unsupported_count)
     }
 
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.
@@ -1344,6 +1444,64 @@ mod tests {
             super::targets_cached(container, 1),
             "targets_cached() must match translate_targets() under hw_rt"
         );
+    }
+
+    #[test]
+    fn compute_msc_cache_stats_fails_closed_on_missing_or_unready_converter() {
+        use super::ComputeMscCacheStats;
+        assert!(ComputeMscCacheStats {
+            hits: 10,
+            misses: 0,
+            unsupported: 2,
+            converter_ready: true,
+        }
+        .all_cached());
+        assert!(!ComputeMscCacheStats {
+            hits: 10,
+            misses: 1,
+            unsupported: 2,
+            converter_ready: true,
+        }
+        .all_cached());
+        assert!(!ComputeMscCacheStats {
+            hits: 0,
+            misses: 0,
+            unsupported: 0,
+            converter_ready: false,
+        }
+        .all_cached());
+        #[cfg(target_os = "macos")]
+        {
+            let empty = super::compute_msc_cache_stats(&[]);
+            assert_eq!(empty.hits, 0);
+            assert_eq!(empty.misses, 0);
+            assert_eq!(empty.unsupported, 0);
+            assert!(empty.all_cached());
+        }
+    }
+
+    #[test]
+    fn effective_options_is_shared_between_cached_and_no_f16_packed_fallback() {
+        let code: Vec<u8> = [0x7E00_0281u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let ps = baremetal_shader::emit::graphics::container(
+            baremetal_shader::HwStage::Ps,
+            &code,
+            &[0; 0x10],
+        )
+        .unwrap();
+        let base = super::options();
+        let eff = super::effective_options(&ps, base);
+        assert_eq!(
+            super::cache_settings_key(&ps, base),
+            super::cache_settings_key_for(&eff),
+            "cache_settings_key must use effective_options"
+        );
+        // `translate_no_f16_packed` must succeed on a valid container with F16_PACKED forced off.
+        let fb = super::translate_no_f16_packed(&ps).expect("no-f16-packed fallback translates");
+        assert_eq!(fb.stage, baremetal_shader::HwStage::Ps);
     }
 }
 

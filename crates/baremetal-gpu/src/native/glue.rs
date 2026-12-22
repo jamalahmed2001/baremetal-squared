@@ -6456,10 +6456,12 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
 }
 
 /// Outcome and cache hit/miss deltas of [`prepare_compute`] (#19).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreparedCompute {
     pub made: usize,
     pub failed: usize,
+    pub unsupported: usize,
+    pub failed_names: Vec<String>,
     pub conversions_hit: u64,
     pub conversions_miss: u64,
     pub archive_hit: u64,
@@ -6481,7 +6483,8 @@ pub fn prepare_compute(
     const BATCH_SIZE: usize = 64;
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
-    let (mut made, mut failed, mut completed) = (0, 0, 0);
+    let (mut made, mut unsupported, mut completed) = (0, 0, 0);
+    let mut failed_names = Vec::new();
     let mut shaders = shaders.into_iter();
     'batches: loop {
         let batch: Vec<_> = shaders.by_ref().take(BATCH_SIZE).collect();
@@ -6490,8 +6493,11 @@ pub fn prepare_compute(
         }
         let mut left: Vec<_> = batch.iter().collect();
         while !left.is_empty() {
-            let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break 'batches };
-            (left, made, failed) = (still, made + m, failed + f);
+            let Some((still, m, f, u)) = with_title(|t| t.prepare_compute_round_detailed(std::mem::take(&mut left))) else { break 'batches };
+            left = still;
+            made += m;
+            unsupported += u;
+            failed_names.extend(f);
             done.store(completed + batch.len() - left.len(), Ordering::Relaxed);
             if !left.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -6503,7 +6509,9 @@ pub fn prepare_compute(
     let (arch_h1, arch_m1) = baremetal_metal::archive_counts();
     PreparedCompute {
         made,
-        failed,
+        failed: failed_names.len(),
+        unsupported,
+        failed_names,
         conversions_hit: conv_h1.saturating_sub(conv_h0),
         conversions_miss: conv_m1.saturating_sub(conv_m0),
         archive_hit: arch_h1.saturating_sub(arch_h0),

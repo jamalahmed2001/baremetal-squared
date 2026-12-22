@@ -507,6 +507,25 @@ pub(crate) fn link_cached_with_atomic_locks(
     })
 }
 
+/// Links `(mesh, pixel)` with `F16_PACKED` forced off using the live `(mesh_options, pixel_options)`,
+/// bypassing the `f16_packed=1` disk cache.
+#[cfg(target_os = "macos")]
+pub(crate) fn link_no_f16_packed(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> Result<baremetal_shader::emit::FittedMesh, String> {
+    let (mesh_options, pixel_options) = linked_options(pixel);
+    let fit = crate::native::shaders::mesh_fit();
+    baremetal_shader::emit::with_f16_packed_disabled(|| {
+        #[cfg(test)]
+        assert!(
+            !baremetal_shader::emit::f16_packed_enabled(),
+            "link_no_f16_packed must link with F16_PACKED forced off"
+        );
+        link_fitted(mesh, pixel, fit, mesh_options, pixel_options)
+    })
+}
+
 #[cfg(target_os = "macos")]
 type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
 
@@ -673,16 +692,7 @@ impl Shader {
         slot.get_or_init(|| {
             let mesh = self.container_again()?;
             let ps = pixel.map(Shader::container_again).transpose()?;
-            let (mesh_options, _) = linked_options(ps.as_deref());
-            let fit = crate::native::shaders::mesh_fit();
-            let fitted = baremetal_shader::emit::with_f16_packed_disabled(|| {
-                #[cfg(test)]
-                assert!(
-                    !baremetal_shader::emit::f16_packed_enabled(),
-                    "native_linked_no_f16_packed must link with F16_PACKED forced off"
-                );
-                link_fitted(&mesh, ps.as_deref(), fit, mesh_options, mesh_options)
-            })?;
+            let fitted = link_no_f16_packed(&mesh, ps.as_deref())?;
             Ok(Linked::from_fitted(fitted))
         })
         .clone()
@@ -841,31 +851,8 @@ impl Shader {
     pub(crate) fn native_no_f16_packed(&self) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
         self.native_no_f16
             .get_or_init(|| {
-                baremetal_shader::emit::with_f16_packed_disabled(|| {
-                    #[cfg(test)]
-                    assert!(
-                        !baremetal_shader::emit::f16_packed_enabled(),
-                        "native_no_f16_packed must translate with F16_PACKED forced off"
-                    );
-                    let bytes = self.container_again()?;
-                    let options = crate::native::shaders::fenced_builder(
-                        baremetal_core::switches::BVH_BUILDER.on(),
-                        &bytes,
-                        crate::native::shaders::conservative_hiz(
-                            &bytes,
-                            crate::native::rcp_fast::configure(
-                                &bytes,
-                                crate::native::exposure::configure(
-                                    &bytes,
-                                    crate::native::shaders::options(),
-                                ),
-                            ),
-                        ),
-                    );
-                    baremetal_shader::emit::translate_with(&bytes, options)
-                        .map(Arc::new)
-                        .map_err(|e| e.to_string())
-                })
+                let bytes = self.container_again()?;
+                crate::native::shaders::translate_no_f16_packed(&bytes).map(Arc::new)
             })
             .clone()
     }
@@ -875,26 +862,8 @@ impl Shader {
         &self,
         integer: u8,
     ) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
-        baremetal_shader::emit::with_f16_packed_disabled(|| {
-            let bytes = self.container_again()?;
-            let options = crate::native::shaders::fenced_builder(
-                baremetal_core::switches::BVH_BUILDER.on(),
-                &bytes,
-                crate::native::rcp_fast::configure(
-                    &bytes,
-                    crate::native::exposure::configure(
-                        &bytes,
-                        baremetal_shader::emit::Options {
-                            integer_targets: integer,
-                            ..crate::native::shaders::options()
-                        },
-                    ),
-                ),
-            );
-            baremetal_shader::emit::translate_with(&bytes, options)
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-        })
+        let bytes = self.container_again()?;
+        crate::native::shaders::translate_targets_no_f16_packed(&bytes, integer).map(Arc::new)
     }
 
     /// Whether [`Self::native_with_atomic_locks`] is already populated in memory.
