@@ -136,58 +136,58 @@ fn warm_without_a_pace_is_not_ready() {
     assert_eq!(pair.counters.skipped_pace, 1);
 }
 
-/// Raw frame time > 45 ms (< 22.2 raw FPS) auto-bypasses, clears pace, and requires 2
-/// consecutive frames <= 45 ms to re-arm with `reset = true`.
+/// Raw frame time > 80 ms (< 12.5 raw FPS) auto-bypasses, clears pace, and requires 2
+/// consecutive frames <= 80 ms to re-arm with `reset = true` (55 ms outdoor gameplay stays active).
 #[test]
-fn slow_frame_over_45ms_bypasses_and_rearms_after_two_good_frames() {
-    let mut pair = PresentPair::new(Mode::On);
+fn slow_frame_over_80ms_bypasses_and_rearms_after_two_good_frames() {
+    let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
     let t = Instant::now();
-    // Warm up at 45 ms (exact boundary is still eligible).
-    let warm = feed(&mut pair, t, &[0, 45, 90, 135]);
+    // Warm up at 80 ms (exact boundary is still eligible) and 55 ms outdoor frames stay eligible.
+    let warm = feed(&mut pair, t, &[0, 55, 110, 190]);
     assert!(matches!(warm[3], Step::Encode { ready: Some(_), .. }));
 
-    // Frame at +46 ms (> 45 ms) triggers slow auto-bypass.
-    assert_eq!(pair.real_frame(t + ms(181), PICTURE), Step::Bypass);
-    // 1st consecutive good frame (30 ms <= 45 ms): still bypassed by hysteresis.
-    assert_eq!(pair.real_frame(t + ms(211), PICTURE), Step::Bypass);
-    // 2nd consecutive good frame (30 ms <= 45 ms): re-arms with reset=true (warm-up 1 of 2).
+    // Frame at +81 ms (> 80 ms) triggers slow auto-bypass.
+    assert_eq!(pair.real_frame(t + ms(271), PICTURE), Step::Bypass);
+    // 1st consecutive good frame (50 ms <= 80 ms): still bypassed by hysteresis.
+    assert_eq!(pair.real_frame(t + ms(321), PICTURE), Step::Bypass);
+    // 2nd consecutive good frame (50 ms <= 80 ms): re-arms with reset=true (warm-up 1 of 2).
     assert_eq!(
-        pair.real_frame(t + ms(241), PICTURE),
+        pair.real_frame(t + ms(371), PICTURE),
         Step::Encode {
             reset: true,
-            delta: ms(30),
+            delta: ms(50),
             ready: None
         }
     );
     // Warm-up 2 of 2.
     assert_eq!(
-        pair.real_frame(t + ms(271), PICTURE),
+        pair.real_frame(t + ms(421), PICTURE),
         Step::Encode {
             reset: false,
-            delta: ms(30),
+            delta: ms(50),
             ready: None
         }
     );
-    // Ready again at 30 ms -> 15 ms half interval.
+    // Ready again at 50 ms -> 25 ms half interval.
     assert_eq!(
-        pair.real_frame(t + ms(301), PICTURE),
+        pair.real_frame(t + ms(471), PICTURE),
         Step::Encode {
             reset: false,
-            delta: ms(30),
-            ready: Some(ms(15))
+            delta: ms(50),
+            ready: Some(ms(25))
         }
     );
     assert_eq!(pair.counters.skipped_slow, 2);
 }
 
-/// Oscillating around 45 ms (46, 30, 46, 30, 46) stays bypassed without strobing on/off.
+/// Oscillating around 80 ms (81, 50, 81, 50, 81) stays bypassed without strobing on/off.
 #[test]
-fn oscillating_around_45ms_never_strobes_on() {
-    let mut pair = PresentPair::new(Mode::On);
+fn oscillating_around_80ms_never_strobes_on() {
+    let mut pair = PresentPair::with_slow_frame(Mode::On, SLOW_FRAME);
     let t = Instant::now();
-    feed(&mut pair, t, &[0, 30, 60, 90]);
-    let mut now = 90u64;
-    for gap in [46, 30, 46, 30, 46, 30, 46] {
+    feed(&mut pair, t, &[0, 50, 100, 150]);
+    let mut now = 150u64;
+    for gap in [81, 50, 81, 50, 81, 50, 81] {
         now += gap;
         assert_eq!(
             pair.real_frame(t + ms(now), PICTURE),

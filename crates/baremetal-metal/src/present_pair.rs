@@ -20,10 +20,20 @@ use std::time::{Duration, Instant};
 /// the history is dropped.
 pub const STALL: Duration = Duration::from_millis(250);
 
-/// A raw frame interval longer than this (< 22.2 raw FPS) auto-bypasses frame interpolation:
-/// optical flow and temporal reprojection degrade over wide deltas and encoding would only add
-/// GPU cost. Re-arms after [`SLOW_REARM_FRAMES`] consecutive frames at or below this threshold.
-pub const SLOW_FRAME: Duration = Duration::from_millis(45);
+/// Default raw frame interval limit (80 ms = 12.5 raw FPS) above which interpolation auto-bypasses:
+/// real reversed-Z depth and per-pixel TAAU motion vectors track smoothly at 13–30+ raw FPS, while
+/// genuine loading/hitch stalls (> 80 ms) still fail closed and re-arm after [`SLOW_REARM_FRAMES`]
+/// consecutive eligible frames. Override via `BAREMETAL_INTERP_MAX_MS` (clamped to 20..=200 ms).
+pub const SLOW_FRAME: Duration = Duration::from_millis(80);
+
+/// Resolve the configured slow-frame bypass limit from `BAREMETAL_INTERP_MAX_MS` (default 80 ms).
+pub fn configured_slow_frame() -> Duration {
+    std::env::var("BAREMETAL_INTERP_MAX_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(20, 200)))
+        .unwrap_or(SLOW_FRAME)
+}
 
 /// Consecutive real frames with delta <= [`SLOW_FRAME`] required to re-arm after a slow bypass,
 /// preventing strobing on/off when raw frame time hovers around 45 ms.
@@ -192,13 +202,14 @@ pub struct Counters {
 /// The pacing and history state of one surface.
 pub struct PresentPair {
     mode: Mode,
+    slow_frame: Duration,
     pace: Pace,
     picture: Option<Picture>,
     /// Encodes since the last reset (the reset one is 1).
     since_reset: u32,
     reset_next: bool,
-    /// True after a raw frame delta > [`SLOW_FRAME`] until [`SLOW_REARM_FRAMES`] consecutive
-    /// frames <= [`SLOW_FRAME`] arrive.
+    /// True after a raw frame delta > `slow_frame` until [`SLOW_REARM_FRAMES`] consecutive
+    /// frames <= `slow_frame` arrive.
     slow_bypass: bool,
     good_since_slow: u32,
     pub counters: Counters,
@@ -206,8 +217,13 @@ pub struct PresentPair {
 
 impl PresentPair {
     pub fn new(mode: Mode) -> Self {
+        Self::with_slow_frame(mode, configured_slow_frame())
+    }
+
+    pub fn with_slow_frame(mode: Mode, slow_frame: Duration) -> Self {
         Self {
             mode,
+            slow_frame,
             pace: Pace::default(),
             picture: None,
             since_reset: 0,
@@ -236,7 +252,7 @@ impl PresentPair {
             self.slow_bypass = false;
             self.good_since_slow = 0;
             if let Some(gap) = gap
-                && gap > SLOW_FRAME
+                && gap > self.slow_frame
             {
                 if gap > STALL {
                     c.stalls += 1;
@@ -247,7 +263,7 @@ impl PresentPair {
             return Step::Keep;
         }
         let gap = gap.unwrap_or_default();
-        if gap > SLOW_FRAME {
+        if gap > self.slow_frame {
             if gap > STALL {
                 c.stalls += 1;
             }
