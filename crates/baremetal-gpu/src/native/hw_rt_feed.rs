@@ -252,6 +252,15 @@ fn hw_rt_dynamic_cap() -> Option<usize> {
     })
 }
 
+/// True only when a near-field TLAS filter/cap will actually query cached BLAS local AABBs.
+#[inline]
+fn near_field_aabb_needed() -> bool {
+    hw_rt_max_instances() > 0
+        || hw_rt_near_radius() > 0.0
+        || hw_rt_static_cap().is_some()
+        || hw_rt_dynamic_cap().is_some()
+}
+
 /// Translation of a row-major 3×4 instance matrix (`(tx,ty,tz)` at column 3).
 #[inline]
 pub(crate) fn instance_translation(transform: &[[f32; 4]; 3]) -> Option<[f32; 3]> {
@@ -1675,6 +1684,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     }
     let mut resolved = Vec::with_capacity(build.geometries.len());
     let mut non_empty = 0usize;
+    let track_aabb = near_field_aabb_needed();
     let mut aabb_acc: Option<LocalAabb> = None;
     for g in &build.geometries {
         let opaque = g.flags & 1 != 0;
@@ -1732,17 +1742,19 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                     resolved.push(ResolvedBlasGeom::Empty { opaque });
                     continue;
                 };
-                absorb_geom_aabb(
-                    &mut aabb_acc,
-                    title_float3_aabb(
-                        &vbuf,
-                        voff,
-                        (g.vertex_stride & 0x7fff) as usize,
-                        vertex_count,
-                        g.vertex_format,
-                    ),
-                    &transform,
-                );
+                if track_aabb {
+                    absorb_geom_aabb(
+                        &mut aabb_acc,
+                        title_float3_aabb(
+                            &vbuf,
+                            voff,
+                            (g.vertex_stride & 0x7fff) as usize,
+                            vertex_count,
+                            g.vertex_format,
+                        ),
+                        &transform,
+                    );
+                }
                 non_empty += 1;
                 resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
                     g: g.clone(),
@@ -1806,7 +1818,9 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                 } else {
                     (None, 0)
                 };
-                absorb_geom_aabb(&mut aabb_acc, float3_bytes_aabb(verts), &transform);
+                if track_aabb {
+                    absorb_geom_aabb(&mut aabb_acc, float3_bytes_aabb(verts), &transform);
+                }
                 non_empty += 1;
                 resolved.push(ResolvedBlasGeom::Decoded {
                     g: g.clone(),
@@ -1844,17 +1858,19 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
                 resolved.push(ResolvedBlasGeom::Empty { opaque });
                 continue;
             };
-            absorb_geom_aabb(
-                &mut aabb_acc,
-                title_float3_aabb(
-                    &vbuf,
-                    voff,
-                    (g.vertex_stride & 0x7fff) as usize,
-                    vertex_count,
-                    g.vertex_format,
-                ),
-                &transform,
-            );
+            if track_aabb {
+                absorb_geom_aabb(
+                    &mut aabb_acc,
+                    title_float3_aabb(
+                        &vbuf,
+                        voff,
+                        (g.vertex_stride & 0x7fff) as usize,
+                        vertex_count,
+                        g.vertex_format,
+                    ),
+                    &transform,
+                );
+            }
             non_empty += 1;
             resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
                 g: g.clone(),
@@ -1901,17 +1917,19 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         } else {
             None
         };
-        absorb_geom_aabb(
-            &mut aabb_acc,
-            title_float3_aabb(
-                &vbuf,
-                voff,
-                (g.vertex_stride & 0x7fff) as usize,
-                eff_vertex_count,
-                g.vertex_format,
-            ),
-            &transform,
-        );
+        if track_aabb {
+            absorb_geom_aabb(
+                &mut aabb_acc,
+                title_float3_aabb(
+                    &vbuf,
+                    voff,
+                    (g.vertex_stride & 0x7fff) as usize,
+                    eff_vertex_count,
+                    g.vertex_format,
+                ),
+                &transform,
+            );
+        }
         non_empty += 1;
         resolved.push(ResolvedBlasGeom::Title {
             g: g.clone(),
@@ -2033,7 +2051,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         .map_err(|_| ())?;
     let unchanged_hit = host.backend.hw_rt_blas_refit_skipped() > unchanged_before;
     // Keep prior AABB when this build had no readable verts (Metal decode-cache hit / non-float3).
-    if aabb_acc.is_some() || !existing {
+    if track_aabb && (aabb_acc.is_some() || !existing) {
         cache_blas_local_aabb(build.dest_va, aabb_acc);
     }
     // Only bump the global BLAS epoch when a BLAS was actually built or refitted; unchanged skips
