@@ -711,6 +711,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
     pub(super) hot_cursor: usize,
+    /// Rotating cursor over the newly-streamed (`uploads <= 1`) tail of `hot_keys` so unchanged
+    /// tail textures never starve older fresh textures or `hot_cursor` round-robin under tight budgets.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fresh_cursor: usize,
     /// The frame the probes last ran in and the time they took in it (`BAREMETAL_PROBE_PER_FRAME`).
     pub(super) probe_frame: (u64, std::time::Duration),
     /// The frame whose one round of probes was taken (`BAREMETAL_PROBE_ONCE_A_FRAME`).
@@ -920,6 +924,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_scanned: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
+            fresh_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             probe_round_frame: u64::MAX,
             #[cfg(target_os = "macos")]

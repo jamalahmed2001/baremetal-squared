@@ -6599,3 +6599,60 @@ fn make_for_heap_read_realizes_placed_texture_with_unmapped_leading_mips() {
     assert!(now, "sparse placed texture must mirror to mir=ok instead of staying shown_now=false");
     assert_eq!(t.host.entry_mirror_status(&heap, 14, Some(key)).1, "mir=ok");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn make_for_heap_read_aliases_placed_srv_over_placed_gpu_written_and_realizes_non_pool() {
+    use crate::native::textures::{placed_key, switch};
+    let _share = switch::force(switch::SHARE);
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    // 1. Placed GPU-written texture (UAV flag=4) at `pool.va(0)` + placed SRV (flags=0) at the
+    //    exact same address -> distinct `placed_key`s. `alias_placed` must share the live placed
+    //    GPU-written host texture instead of falling through to `overlaps_live_gpu_written` (`mir=none`).
+    let uav_res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 4);
+    let uav_words = crate::resource::texture_desc(uav_res).unwrap();
+    let uav_info = crate::resource::placed_info(pool.va(0), &uav_words).unwrap();
+    let uav_key = placed_key(pool.va(0), &uav_words);
+    let pool_id = t.host.memory().resolve(pool.va(0), 1).expect("mapped pool").0.id;
+    t.placed_view(pool.va(0), uav_key, pool_id, uav_info, true);
+    t.gpu_written(uav_key);
+    assert!(t.host.texture_at(uav_key).is_some());
+
+    let srv_res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let srv_words = crate::resource::texture_desc(srv_res).unwrap();
+    let srv_key = placed_srv(pool.va(0), &srv_words, at + 16 * 32);
+    assert_ne!(srv_key, uav_key);
+
+    t.make_for_heap_read(srv_key, Some((pool.va(0), srv_words)));
+    assert!(
+        t.host.texture_at(srv_key).is_some(),
+        "placed SRV over same-address placed GPU-written texture must alias instead of staying mir=none"
+    );
+    let now = t.host.mirror_index(&heap, 16) && heap.shows_at(16) == Some(srv_key);
+    assert!(now);
+    assert_eq!(t.host.entry_mirror_status(&heap, 16, Some(srv_key)).1, "mir=ok");
+
+    // 2. Live readable non-pool placed texture (outside PoolTable) must realize cleanly instead
+    //    of returning early from `first_pool_in == None` and staying `mir=none`.
+    let non_pool_mem = vec![0x7Au8; 64 * 1024];
+    let np_va = non_pool_mem.as_ptr() as u64;
+    assert!(t.host.memory().first_pool_in(np_va, non_pool_mem.len() as u64).is_none());
+    let np_res = crate::resource::test_texture_at(np_va, (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let np_words = crate::resource::texture_desc(np_res).unwrap();
+    let np_key = placed_srv(np_va, &np_words, at + 18 * 32);
+
+    t.make_for_heap_read(np_key, Some((np_va, np_words)));
+    assert!(
+        t.host.texture_at(np_key).is_some(),
+        "readable non-pool placed texture must realize in make_for_heap_read"
+    );
+    let np_now = t.host.mirror_index(&heap, 18) && heap.shows_at(18) == Some(np_key);
+    assert!(np_now);
+    assert_eq!(t.host.entry_mirror_status(&heap, 18, Some(np_key)).1, "mir=ok");
+
+    drop(non_pool_mem);
+}

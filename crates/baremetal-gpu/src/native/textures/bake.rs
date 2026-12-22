@@ -6666,11 +6666,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     return;
                 };
                 let pools = self.host.memory();
-                let Some(pool_id) = pools
+                let pool_id = pools
                     .resolve(address, 1)
                     .map(|(p, _)| p.id)
                     .or_else(|| pools.first_pool_in(address, info.size as u64))
-                else {
+                    .or_else(|| {
+                        let mut probe = [0u8; 1];
+                        (address != 0
+                            && crate::native::safe_read(address as *const u8, &mut probe))
+                            .then_some(usize::MAX)
+                    });
+                let Some(pool_id) = pool_id else {
                     if self.pending.contains_key(&key) {
                         self.realize(key);
                     }

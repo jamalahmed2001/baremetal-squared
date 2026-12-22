@@ -83,6 +83,7 @@ fn a_glyph_cache_stays_hot_after_its_window() {
         1,
         Some(end),
         unchanged,
+        false,
         &mut dirty,
         &mut whole,
         &mut spare
@@ -99,6 +100,7 @@ fn a_glyph_cache_stays_hot_after_its_window() {
         1,
         Some(end),
         changed,
+        false,
         &mut dirty,
         &mut whole,
         &mut spare
@@ -116,6 +118,7 @@ fn a_glyph_cache_stays_hot_after_its_window() {
         2,
         Some(end),
         unchanged,
+        false,
         &mut dirty,
         &mut whole,
         &mut spare
@@ -144,6 +147,7 @@ fn a_glyph_cache_stays_hot_after_its_window() {
         3,
         Some(end),
         unchanged,
+        false,
         &mut dirty,
         &mut whole,
         &mut spare
@@ -553,4 +557,120 @@ fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds
     assert_eq!(next_frame.rounds[1].len(), count);
     assert_eq!(next_frame.rounds[0][0].key, t.hot_keys[t.hot_cursor]);
     assert_eq!(next_frame.rounds[1][0].key, t.blank_keys[t.blank_cursor]);
+}
+
+#[test]
+fn mode_hot_write_hinted_uploads_1_queues_whole_read_when_samples_miss() {
+    // Regression: under Mode::Hot, a newly streamed terrain/shoreline texture whose initial upload
+    // read placeholder bytes (`uploads == 1`, `blank == false`) and then received a confirmed
+    // `note_texture_write` hit outside the 8 sampled pages used to be dropped because `apply_probe`
+    // gated whole-reads on `t.uploads >= 2`.
+    let mem = vec![0xA5u8; 64 * 1024];
+    let mut t = fixture(&mem, 1);
+    let tr = t.textures.get_mut(&0).unwrap();
+    tr.uploads = 1;
+    tr.blank = false;
+    tr.sampled_sees_writes = false;
+    tr.hot_until = u64::MAX;
+    let mut scratch = Vec::new();
+    let sample_hash = probe_hash(
+        Some(&t.host.memory()),
+        tr.info.memory as usize,
+        tr.info.size,
+        Some(&tr.info.layout),
+        false,
+        tr.partial,
+        &mut scratch,
+    );
+    tr.probe = Some(sample_hash);
+    t.write_audit.push_urgent(0);
+
+    let (_, snap) = t.probe_jobs_for_frame(20);
+    assert_eq!(snap.rounds[0].len(), 1);
+    assert!(snap.rounds[0][0].write_hinted);
+    let res = read_probes_with(snap, false);
+    let dirty = t.apply_probes(res);
+    assert!(
+        dirty.iter().any(|j| j.key == 0),
+        "write_hinted urgent texture with uploads==1 must force whole read even when sampled pages match"
+    );
+
+    // Negative control: without `write_hinted`, an unchanged `uploads == 1` texture is NOT queued.
+    let (_, snap2) = t.probe_jobs_for_frame(21);
+    assert!(!snap2.rounds[0][0].write_hinted);
+    let res2 = read_probes_with(snap2, false);
+    let dirty2 = t.apply_probes(res2);
+    assert!(
+        dirty2.is_empty(),
+        "non-hinted unchanged uploads==1 texture must not force whole read"
+    );
+}
+
+#[test]
+fn urgent_requeue_fresh_rotation_and_hot_cursor_isolation() {
+    let mem = vec![0x33u8; 4096];
+    let count = 96usize;
+    let mut t = fixture(&mem, count);
+    // Keys 0..40 are steady-state `uploads == 2`; keys 40..96 are `uploads == 1` at the tail.
+    for key in 40..count {
+        t.textures.get_mut(&key).unwrap().uploads = 1;
+    }
+    t.hot_cursor = 10;
+    t.blank_keys.clear();
+
+    // Queue 48 urgent hits (more than MIN_SYNC_HOT=32) and run with a zero time budget so
+    // `read_probes_with` stops after MIN_SYNC_HOT=32; the remaining 16 must be re-queued FIFO.
+    for key in 0..48 {
+        t.write_audit.push_urgent(key);
+    }
+    let (_, mut snap) = t.probe_jobs_for_frame(30);
+    snap.budget = std::time::Duration::ZERO;
+    let res = read_probes_with(snap, false);
+    assert_eq!(res.rounds[0].len(), MIN_SYNC_HOT);
+    assert_eq!(res.unvisited_urgent, (32..48).collect::<Vec<_>>());
+    let _ = t.apply_probes(res);
+
+    // Priority urgent jobs must NOT corrupt `hot_cursor`.
+    assert_eq!(t.hot_cursor, 10, "urgent priority jobs must not overwrite hot_cursor");
+    // `blank_probe_jobs` must drain the re-queued urgent keys even when `blank_keys` is empty!
+    let (_, drip) = t.blank_probe_jobs();
+    let drip = drip.expect("blank_probe_jobs must drain pending urgent keys");
+    let drip_keys: Vec<usize> = drip.rounds[0].iter().map(|j| j.key).collect();
+    assert_eq!(drip_keys, (32..48).collect::<Vec<_>>());
+    let _ = t.apply_probes(read_probes_with(drip, false));
+    assert!(!t.write_audit.has_urgent());
+    assert_eq!(t.hot_cursor, 10, "blank_probe_jobs urgent drip must not overwrite hot_cursor");
+
+    // Tail-fresh rotation: consecutive frames must rotate across all 56 `uploads == 1` tail keys
+    // instead of starving older tail keys behind the newest 32 forever.
+    let (_, frame_a) = t.probe_jobs_for_frame(31);
+    let fresh_a: Vec<usize> = frame_a.rounds[0]
+        .iter()
+        .filter(|j| j.priority && !j.write_hinted)
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(fresh_a.len(), 32);
+    let (_, frame_b) = t.probe_jobs_for_frame(32);
+    let fresh_b: Vec<usize> = frame_b.rounds[0]
+        .iter()
+        .filter(|j| j.priority && !j.write_hinted)
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(fresh_b.len(), 32);
+    assert_ne!(
+        fresh_a, fresh_b,
+        "fresh_cursor must rotate across uploads<=1 tail keys instead of repeating the same 32"
+    );
+    assert!(
+        fresh_a.contains(&40) || fresh_b.contains(&40),
+        "older uploads==1 tail key 40 must be reached within two rotated passes (a={fresh_a:?}, b={fresh_b:?})"
+    );
+    let mut covered: std::collections::HashSet<usize> = fresh_a.iter().copied().collect();
+    covered.extend(fresh_b.iter().copied());
+    for k in 40..count {
+        assert!(
+            covered.contains(&k),
+            "two rotated passes must cover every uploads==1 tail key (missing {k})"
+        );
+    }
 }

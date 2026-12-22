@@ -225,6 +225,21 @@ impl Audit {
         }
     }
 
+    pub(super) fn has_urgent(&self) -> bool {
+        !self.urgent.is_empty()
+    }
+
+    /// Put unvisited urgent keys back at the front of the FIFO queue when a probe round hit its
+    /// time budget before probing them, preserving original order.
+    pub(super) fn requeue_urgent(&mut self, keys: &[usize]) {
+        const MAX_URGENT: usize = 4096;
+        for &key in keys.iter().rev() {
+            if self.urgent.len() < MAX_URGENT && self.urgent_set.insert(key) {
+                self.urgent.push_front(key);
+            }
+        }
+    }
+
     pub(super) fn drain_urgent(&mut self, max: usize) -> Vec<usize> {
         let take = self.urgent.len().min(max);
         let mut out = Vec::with_capacity(take);

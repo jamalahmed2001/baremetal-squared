@@ -594,6 +594,8 @@ mod tests {
                         layout: layout(),
                         partial: false,
                         blank,
+                        priority: false,
+                        write_hinted: false,
                     })
                     .collect::<Vec<_>>()
             };
@@ -732,6 +734,8 @@ mod tests {
                         layout: Arc::clone(&j.layout),
                         partial: j.partial,
                         blank: i % 3 == 0,
+                        priority: false,
+                        write_hinted: false,
                     })
                     .collect();
                 jobs

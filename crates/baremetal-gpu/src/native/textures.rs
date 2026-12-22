@@ -2567,7 +2567,7 @@ fn probe_glyph_round<B: ResourceBackend>(
         if t.blank {
             let written = probe_nonzero_whole(Some(memory), at, t.info.size, t.partial, scratch);
             elapsed[1] += t0.elapsed();
-            if apply_probe(t, key, None, ProbeSample::Blank(written), dirty, &mut whole, &mut spare) {
+            if apply_probe(t, key, None, ProbeSample::Blank(written), false, dirty, &mut whole, &mut spare) {
                 blank_written.push(key);
             }
         } else {
@@ -2575,7 +2575,7 @@ fn probe_glyph_round<B: ResourceBackend>(
             WHOLE_PROBES[1].fetch_add(t.info.size as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), true, t.partial, scratch);
             elapsed[0] += t0.elapsed();
-            apply_probe(t, key, Some(sync_serial), ProbeSample::Whole(hash), dirty, &mut whole, &mut spare);
+            apply_probe(t, key, Some(sync_serial), ProbeSample::Whole(hash), false, dirty, &mut whole, &mut spare);
         }
     }
     *glyph_cursor = next_idx;
@@ -2687,7 +2687,7 @@ fn probe_round<B: ResourceBackend>(
         let sample = if hot_serial.is_some() {
             ProbeSample::Hot(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), false, t.partial, scratch))
         } else { ProbeSample::Blank(probe_nonzero(Some(memory), at, t.info.size, &t.info.layout, scratch)) };
-        let leave = apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare);
+        let leave = apply_probe(t, key, hot_serial, sample, false, dirty, &mut whole, &mut spare);
         if leave {
             remove(keys, idx, &mut start, wrapped);
         } else {
@@ -2710,9 +2710,10 @@ enum ProbeSample {
 }
 
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
+#[allow(clippy::too_many_arguments)]
 fn apply_probe<B: ResourceBackend>(
     t: &mut Tracked<B>, key: usize, hot_serial: Option<u64>, sample: ProbeSample,
-    dirty: &mut FastSet<usize>, whole: &mut usize, spare: &mut usize,
+    write_hinted: bool, dirty: &mut FastSet<usize>, whole: &mut usize, spare: &mut usize,
 ) -> bool {
     if let Some(sync_serial) = hot_serial {
         if let ProbeSample::Whole(hash) = sample {
@@ -2731,16 +2732,28 @@ fn apply_probe<B: ResourceBackend>(
         // Its samples at the last upload (`sync_apply` moves them on).
         let before = t.probe;
         let changed = before != Some(sampled);
-        if !changed && !t.is_glyph_cache() && t.uploads >= 2 && t.info.size <= PROBE_WHOLE {
-            let every = if t.sampled_sees_writes {
+        // Under `Mode::Hot`, a confirmed `note_texture_write` hit (`write_hinted`) that missed the
+        // 8 sampled pages must still trigger a whole-texture read even on `uploads == 1` or >4 MiB
+        // streamed terrain/shoreline textures, otherwise the texture stays placeholder/magenta
+        // until the slow background scanner sweeps around.
+        if !changed
+            && !t.is_glyph_cache()
+            && ((write_hinted && t.uploads >= 1)
+                || (t.uploads >= 2 && t.info.size <= PROBE_WHOLE))
+        {
+            let every = if write_hinted {
+                1
+            } else if t.sampled_sees_writes {
                 WHOLE_EVERY << u32::from(t.unchanged_whole).min(WHOLE_BACKOFF_MAX)
             } else {
                 1
             };
             t.skipped = t.skipped.saturating_add(1);
-            if t.skipped >= every && !(t.sampled_sees_writes && *spare >= WHOLE_SPARE) {
+            if t.skipped >= every
+                && (write_hinted || !(t.sampled_sees_writes && *spare >= WHOLE_SPARE))
+            {
                 t.skipped = 0;
-                if t.sampled_sees_writes {
+                if !write_hinted && t.sampled_sees_writes {
                     *spare += t.info.size;
                 }
                 // Read whole with the textures the submission reads anyway, without the host's
@@ -4066,13 +4079,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         if obj.is_none() && wide {
             // Only realized ones: one made later takes the view then ([`Self::share_late`]).
+            // Allow sharing with live GPU-written placed textures as well as resource objects so
+            // a placed SRV over a placed UAV/RT at the same address aliases instead of staying `mir=none`.
             obj = self
                 .at_memory
                 .get(&(address as usize))
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|&k| k != key && !is_placed_key(k))
+                .filter(|&k| k != key)
                 .filter(|k| self.textures.get(k).is_some_and(|t| (t.gpu_written || t.info.written_kind()) && t.info.shows_placed_wide(info)))
                 .max_by_key(|k| self.textures[k].serial);
             if obj.is_none()
@@ -4781,6 +4796,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     key, serial: t.serial, last: t.last, uploads: t.uploads,
                     at: t.info.memory as usize, size: t.info.size, layout: self.budget.layout_for(key, &t.info.layout),
                     partial: t.partial, blank: t.blank,
+                    priority: true, write_hinted: false,
                 });
             }
             if frame != 0 && !glyphs.is_empty() {
@@ -4789,9 +4805,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
-        let urgent_keys = self.write_audit.drain_urgent(cap.min(128));
+        let urgent_keys = self.write_audit.drain_urgent(cap.min(64));
         let mut cool_hot = FastSet::default();
         let watch_guard = probe_watch::snapshot_guard();
+        let mut fresh_cursor = self.fresh_cursor;
         let mut snapshot = |keys: &[usize], cursor: usize, hot: bool| -> Vec<ProbeJob> {
             if keys.is_empty() && !(hot && !urgent_keys.is_empty()) {
                 return Vec::new();
@@ -4824,18 +4841,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         layout: self.budget.layout_for(key, &t.info.layout),
                         partial: t.partial,
                         blank: t.blank,
+                        priority: true,
+                        write_hinted: true,
                     });
                 }
             }
-            // 2. Prioritize newly-streamed textures (`uploads <= 1`) at the tail of `hot_keys` so
-            // placeholder-filled terrain/shoreline textures upload on the very next frame even
-            // under tight `hot` probe budgets (prevents stale magenta/black shorelines).
+            // 2. Rotate through newly-streamed textures (`uploads <= 1`) at the tail of `hot_keys`
+            // (bounded to 32 per round via `fresh_cursor`) so placeholder-filled terrain/shoreline
+            // textures upload promptly without letting unchanged `uploads == 1` entries permanently
+            // monopolize a tight `hot` probe budget or starve `hot_cursor` round-robin.
             if hot && !keys.is_empty() {
                 let tail_start = keys.len().saturating_sub(256);
-                for &key in keys[tail_start..].iter().rev() {
-                    if out.len() >= cap.min(128) {
+                let tail = &keys[tail_start..];
+                let tail_len = tail.len();
+                let fresh_limit = out.len().saturating_add(cap.min(32)).min(cap);
+                let start_off = fresh_cursor % tail_len;
+                let mut scanned = 0usize;
+                for step in 0..tail_len {
+                    if out.len() >= fresh_limit {
                         break;
                     }
+                    scanned = step + 1;
+                    // Walk newest-first starting from `start_off` within the tail window.
+                    let rev_idx = (start_off + step) % tail_len;
+                    let key = tail[tail_len - 1 - rev_idx];
                     if glyph_visited[..glyph_count].contains(&key) {
                         continue;
                     }
@@ -4855,8 +4884,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         layout: self.budget.layout_for(key, &t.info.layout),
                         partial: t.partial,
                         blank: t.blank,
+                        priority: true,
+                        write_hinted: false,
                     });
                 }
+                fresh_cursor = (start_off + scanned) % tail_len;
             }
             if keys.is_empty() {
                 return out;
@@ -4897,12 +4929,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     layout: self.budget.layout_for(key, &t.info.layout),
                     partial: t.partial,
                     blank: t.blank,
+                    priority: false,
+                    write_hinted: false,
                 });
             }
             out
         };
         let hot_round = snapshot(&self.hot_keys, self.hot_cursor, true);
         let blank_round = snapshot(&self.blank_keys, self.blank_cursor, false);
+        self.fresh_cursor = fresh_cursor;
         if !cool_hot.is_empty() {
             let mut drop = FastSet::default();
             for &key in &cool_hot {
@@ -4945,7 +4980,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
-        if !on || self.blank_keys.is_empty() {
+        let has_urgent = self.write_audit.has_urgent();
+        if (!on || self.blank_keys.is_empty()) && !has_urgent {
             return (initial, None);
         }
         let frame = crate::frame::current();
@@ -4955,36 +4991,70 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.budget.sync_unmapped_probes(&pools, pool_gen, frame);
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = blank_every_submit_cap(budget);
-        let len = self.blank_keys.len();
-        let blank: Vec<ProbeJob> = self
-            .blank_keys
-            .iter()
-            .cycle()
-            .skip(self.blank_cursor % len)
-            .take(len)
-            .filter_map(|key| {
-                let t = self.textures.get(key)?;
-                if !t.blank
-                    || t.kept_from_memory()
-                    || self.budget.is_unmapped_probe(*key, pool_gen, frame)
-                {
-                    return None;
-                }
-                Some(ProbeJob {
-                    key: *key,
-                    serial: t.serial,
-                    last: t.last,
-                    uploads: t.uploads,
-                    at: t.info.memory as usize,
-                    size: t.info.size,
-                    layout: self.budget.layout_for(*key, &t.info.layout),
-                    partial: t.partial,
-                    blank: t.blank,
+        // Also drain confirmed `Mode::Hot` write-watch hits during non-primary submits so streaming
+        // bursts (shoreline/terrain) upload within the same frame under `PROBE_ONCE_A_FRAME=1`.
+        let urgent: Vec<ProbeJob> = if has_urgent {
+            self.write_audit
+                .drain_urgent(MIN_SYNC_HOT)
+                .into_iter()
+                .filter_map(|key| {
+                    let t = self.textures.get(&key)?;
+                    if t.kept_from_memory() {
+                        return None;
+                    }
+                    Some(ProbeJob {
+                        key,
+                        serial: t.serial,
+                        last: t.last,
+                        uploads: t.uploads,
+                        at: t.info.memory as usize,
+                        size: t.info.size,
+                        layout: self.budget.layout_for(key, &t.info.layout),
+                        partial: t.partial,
+                        blank: t.blank,
+                        priority: true,
+                        write_hinted: true,
+                    })
                 })
-            })
-            .take(cap)
-            .collect();
-        if blank.is_empty() {
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let blank: Vec<ProbeJob> = if on && !self.blank_keys.is_empty() {
+            let len = self.blank_keys.len();
+            self.blank_keys
+                .iter()
+                .cycle()
+                .skip(self.blank_cursor % len)
+                .take(len)
+                .filter_map(|key| {
+                    let t = self.textures.get(key)?;
+                    if !t.blank
+                        || t.kept_from_memory()
+                        || self.budget.is_unmapped_probe(*key, pool_gen, frame)
+                    {
+                        return None;
+                    }
+                    Some(ProbeJob {
+                        key: *key,
+                        serial: t.serial,
+                        last: t.last,
+                        uploads: t.uploads,
+                        at: t.info.memory as usize,
+                        size: t.info.size,
+                        layout: self.budget.layout_for(*key, &t.info.layout),
+                        partial: t.partial,
+                        blank: t.blank,
+                        priority: false,
+                        write_hinted: false,
+                    })
+                })
+                .take(cap)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if urgent.is_empty() && blank.is_empty() {
             return (initial, None);
         }
         let jobs = ProbeJobs {
@@ -4993,7 +5063,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             frame,
             budget,
             glyphs: Vec::new(),
-            rounds: [Vec::new(), blank],
+            rounds: [urgent, blank],
         };
         (initial, Some(jobs))
     }
@@ -5002,6 +5072,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn apply_probes(&mut self, results: ProbeResults) -> Vec<Job> {
         self.record_probe_time(results.frame, results.elapsed[0] + results.elapsed[1]);
+        if !results.unvisited_urgent.is_empty() {
+            self.write_audit.requeue_urgent(&results.unvisited_urgent);
+        }
         let mut dirty = FastSet::default();
         if !results.glyphs.is_empty() {
             let mut last_glyph = None;
@@ -5015,11 +5088,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     continue;
                 };
                 if job.blank {
-                    if apply_probe(t, job.key, None, sample, &mut dirty, &mut whole, &mut spare) {
+                    if apply_probe(t, job.key, None, sample, false, &mut dirty, &mut whole, &mut spare) {
                         blank_written.push(job.key);
                     }
                 } else {
-                    apply_probe(t, job.key, Some(results.serial), sample, &mut dirty, &mut whole, &mut spare);
+                    apply_probe(t, job.key, Some(results.serial), sample, false, &mut dirty, &mut whole, &mut spare);
                 }
             }
             if !self.glyph_keys.is_empty()
@@ -5034,12 +5107,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.budget.sync_unmapped_probes(&pools, cur_pool_gen, results.frame);
         let mut since_probe: Option<Option<Vec<(usize, usize)>>> = None;
         for (round, entries) in results.rounds.into_iter().enumerate() {
-            let mut last = None;
+            let mut last_rr = None;
             let mut remove = FastSet::default();
+            let mut deferred_urgent = Vec::new();
             let (mut whole, mut spare) = (0, 0);
-            for (visited, (job, sample)) in entries.into_iter().enumerate() {
-                if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET { break; }
-                last = Some(job.key);
+            let mut iter = entries.into_iter().enumerate();
+            while let Some((visited, (job, sample))) = iter.next() {
+                if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET {
+                    if job.write_hinted {
+                        deferred_urgent.push(job.key);
+                    }
+                    for (_, (rest, _)) in iter {
+                        if rest.write_hinted {
+                            deferred_urgent.push(rest.key);
+                        }
+                    }
+                    break;
+                }
+                if !job.priority {
+                    last_rr = Some(job.key);
+                }
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t)) else {
                     #[cfg(target_os = "macos")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
@@ -5050,7 +5137,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     ProbeSample::HotUnmapped(h) => (ProbeSample::Hot(h), true),
                     other => (other, false),
                 };
-                if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut whole, &mut spare) {
+                if apply_probe(
+                    t,
+                    job.key,
+                    (round == 0).then_some(results.serial),
+                    sample,
+                    job.write_hinted,
+                    &mut dirty,
+                    &mut whole,
+                    &mut spare,
+                ) {
                     remove.insert(job.key);
                 } else if unmapped_sample && !dirty.contains(&job.key) {
                     let still_unmapped = if cur_pool_gen == results.mem_gen {
@@ -5075,9 +5171,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 }
             }
+            if !deferred_urgent.is_empty() {
+                self.write_audit.requeue_urgent(&deferred_urgent);
+            }
             let (keys, cursor) = if round == 0 { (&mut self.hot_keys, &mut self.hot_cursor) }
                 else { (&mut self.blank_keys, &mut self.blank_cursor) };
-            let resume = last.and_then(|last| keys.iter().position(|k| *k == last)).map(|i| i + 1);
+            // Advance the round-robin cursor only from round-robin entries so prepended urgent or
+            // tail-fresh priority jobs never snap `hot_cursor` away from its round-robin position.
+            let resume = last_rr.and_then(|last| keys.iter().position(|k| *k == last)).map(|i| i + 1);
             if let Some(resume) = resume {
                 *cursor = keys[..resume].iter().filter(|k| !remove.contains(k)).count();
             } else if !remove.is_empty() {
@@ -6324,6 +6425,11 @@ struct ProbeJob {
     layout: Arc<Layout>,
     partial: bool,
     blank: bool,
+    /// Prepended urgent/tail-fresh priority job: must not overwrite `hot_cursor` round-robin.
+    priority: bool,
+    /// Confirmed `Mode::Hot` `note_texture_write` hit: forces whole-read even on `uploads == 1`
+    /// if the 8-page sample hash missed the write, and re-queues if the time budget cuts off early.
+    write_hinted: bool,
 }
 #[cfg(target_os = "macos")]
 impl ProbeJob {
@@ -6348,6 +6454,7 @@ pub(super) struct ProbeResults {
     elapsed: [std::time::Duration; 2],
     glyphs: Vec<(ProbeJob, ProbeSample)>,
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
+    unvisited_urgent: Vec<usize>,
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -6454,12 +6561,13 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, glyphs.len() as u64);
     }
     let mut rounds = [Vec::new(), Vec::new()];
+    let mut unvisited_urgent = Vec::new();
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         let started = std::time::Instant::now();
-        // Once-per-frame full `blank_keys` round (`entries.len() > MIN_SYNC_HOT`) keeps a 2000 us
-        // floor so un-uploaded all-zero shorelines/terrain upload promptly under tight `hot` budgets;
-        // per-submit `MIN_SYNC_HOT` drips respect `jobs.budget`.
-        let round_budget = if round == 1 && entries.len() > MIN_SYNC_HOT {
+        // Once-per-frame full `blank_keys` round (`entries.len() > MIN_SYNC_HOT`, non-zero budget)
+        // keeps a 2000 us floor so un-uploaded all-zero shorelines/terrain upload promptly under
+        // tight `hot` budgets; zero-budget throttled rounds and `MIN_SYNC_HOT` drips respect `jobs.budget`.
+        let round_budget = if round == 1 && entries.len() > MIN_SYNC_HOT && !jobs.budget.is_zero() {
             jobs.budget.max(std::time::Duration::from_micros(2000))
         } else {
             jobs.budget
@@ -6473,14 +6581,32 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
                     })
                 })
         {
+            let probed = samples.len();
+            if round == 0 && probed < entries.len() {
+                unvisited_urgent.extend(
+                    entries[probed..]
+                        .iter()
+                        .filter(|j| j.write_hinted)
+                        .map(|j| j.key),
+                );
+            }
             rounds[round] = entries.into_iter().zip(samples).collect();
             elapsed[round] += started.elapsed();
             baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
             continue;
         }
         let until = started + round_budget;
-        for job in entries {
-            if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until { break; }
+        let mut iter = entries.into_iter();
+        while let Some(job) = iter.next() {
+            if rounds[round].len() >= MIN_SYNC_HOT && std::time::Instant::now() >= until {
+                if round == 0 {
+                    if job.write_hinted {
+                        unvisited_urgent.push(job.key);
+                    }
+                    unvisited_urgent.extend(iter.filter(|j| j.write_hinted).map(|j| j.key));
+                }
+                break;
+            }
             let sample = probe_one(&jobs.memory, round, &job, &mut scratch);
             rounds[round].push((job, sample));
         }
@@ -6488,7 +6614,7 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
-    ProbeResults { serial: jobs.serial, frame: jobs.frame, mem_gen, elapsed, glyphs, rounds }
+    ProbeResults { serial: jobs.serial, frame: jobs.frame, mem_gen, elapsed, glyphs, rounds, unvisited_urgent }
 }
 
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
