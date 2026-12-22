@@ -2011,6 +2011,8 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             emit_barrier_before_dispatch(idx, barrier_before, skip_leading_barrier);
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
         let tex_only_planned = planned_scope == compute_hazards::PlannedScope::Textures;
+        let split_buf_tex_planned =
+            planned_scope == compute_hazards::PlannedScope::BuffersScopePlusTexResources;
         let mut wave_narrow_scope = None;
         let mut used_resource_barrier = false;
         let narrow_override = !wave_narrow
@@ -2064,7 +2066,13 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     .resource_barriers
                     .get(idx)
                     .and_then(|o| o.as_deref())
-                    .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                    .is_some_and(|res| {
+                        compute_hazards::encode_planned_resource_barrier(
+                            e,
+                            res,
+                            split_buf_tex_planned,
+                        )
+                    });
                 if !used_resource_barrier {
                     e.memoryBarrierWithScope(scope);
                 }
@@ -2104,7 +2112,13 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                         .resource_barriers
                         .get(idx)
                         .and_then(|o| o.as_deref())
-                        .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                        .is_some_and(|res| {
+                            compute_hazards::encode_planned_resource_barrier(
+                                e,
+                                res,
+                                split_buf_tex_planned,
+                            )
+                        });
                 if !used_resource_barrier {
                     e.memoryBarrierWithScope(scope);
                 }
@@ -2116,7 +2130,13 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                         .resource_barriers
                         .get(idx)
                         .and_then(|o| o.as_deref())
-                        .is_some_and(|res| compute_hazards::encode_resource_barrier(e, res));
+                        .is_some_and(|res| {
+                            compute_hazards::encode_planned_resource_barrier(
+                                e,
+                                res,
+                                split_buf_tex_planned,
+                            )
+                        });
                 if !used_resource_barrier {
                     barriers.encode(e, barrier_before);
                 }
@@ -5129,6 +5149,7 @@ mod subsequent_pass_inherits_barrier_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
@@ -5319,6 +5340,7 @@ mod dead_clear_only_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
@@ -6024,6 +6046,7 @@ mod multi_clear_fold_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
@@ -6520,6 +6543,7 @@ mod coalesced_clear_only_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
@@ -7410,6 +7434,7 @@ mod render_pass_merge_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
@@ -7758,6 +7783,7 @@ mod cross_gap_store_elide_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
@@ -8067,6 +8093,7 @@ mod tbdr_load_elide_tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }

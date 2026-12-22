@@ -463,6 +463,7 @@ pub(super) struct ParallelPrepPod {
     pub(super) heap_ranges_complete: bool,
     pub(super) needs_heap: bool,
     pub(super) untracked_resources: bool,
+    pub(super) untracked_writes: bool,
 }
 
 impl ParallelPrepPod {
@@ -480,6 +481,7 @@ impl ParallelPrepPod {
             heap_ranges_complete: true,
             needs_heap: false,
             untracked_resources: false,
+            untracked_writes: false,
         }
     }
 

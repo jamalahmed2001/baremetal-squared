@@ -138,6 +138,10 @@ pub struct HeapAccess<'a> {
     /// immutable host tables like `memory_table`/`view_strides`/`view_addresses` or tracked root
     /// CBVs in `root_cbv_reads`).
     pub untracked_resources: bool,
+    /// Whether `Dispatch::resources` contains any writable untracked root buffer (root `View::Uav`,
+    /// `atomic_locks` lock words, or unknown root views without a binding — excluding read-only
+    /// root `View::Srv` and tracked root `View::Cbv`).
+    pub untracked_writes: bool,
     /// Root CBV `(gpu_address, max_len)` read ranges bound directly via root descriptors.
     pub root_cbv_reads: &'a [(u64, u64)],
 }
@@ -172,6 +176,7 @@ impl Default for HeapAccess<'_> {
             unbounded_textures: true,
             va_aliases: true,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         }
     }
