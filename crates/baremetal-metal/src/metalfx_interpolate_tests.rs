@@ -644,3 +644,155 @@ fn one_frame_costs_this_long() {
     );
     assert!(median < 16.0, "median {median} ms");
 }
+
+/// All depth (`R32Float`, `R16Float`, `Depth32Float`, `Depth32Float_Stencil8`) and motion
+/// (`RG16Float`, `RGBA16Float`, `RG32Float`) formats the title's upscaler may bind are accepted
+/// natively by `MTLFXFrameInterpolator` at `[1280, 720]` -> `[1920, 1080]`.
+#[test]
+fn depth_and_motion_formats_supported_by_interpolator() {
+    let Some((m, q)) = gpu() else { return };
+    for d in [
+        MTLPixelFormat::R32Float,
+        MTLPixelFormat::R16Float,
+        MTLPixelFormat::Depth32Float,
+        MTLPixelFormat::Depth32Float_Stencil8,
+    ] {
+        Interpolator::new(
+            &m.dev,
+            InterpolateDesc {
+                input: [1280, 720],
+                output: [1920, 1080],
+                depth: d,
+                ..desc(MTLPixelFormat::RGBA8Unorm)
+            },
+        )
+        .unwrap_or_else(|e| panic!("depth {d:?} rejected: {e}"));
+    }
+    for mo in [
+        MTLPixelFormat::RG16Float,
+        MTLPixelFormat::RGBA16Float,
+        MTLPixelFormat::RG32Float,
+    ] {
+        Interpolator::new(
+            &m.dev,
+            InterpolateDesc {
+                input: [1280, 720],
+                output: [1920, 1080],
+                motion: mo,
+                ..desc(MTLPixelFormat::RGBA8Unorm)
+            },
+        )
+        .unwrap_or_else(|e| panic!("motion {mo:?} rejected: {e}"));
+    }
+    // Verify encoding completes cleanly with R32Float depth (as bound by the title's SRV).
+    let it = Interpolator::new(
+        &m.dev,
+        InterpolateDesc {
+            input: SIZE,
+            output: SIZE,
+            depth: MTLPixelFormat::R32Float,
+            ..desc(MTLPixelFormat::RGBA8Unorm)
+        },
+    )
+    .expect("R32Float depth interpolator");
+    let depth_r32 = filled(
+        &m,
+        &q,
+        MTLPixelFormat::R32Float,
+        SIZE,
+        &0.5f32.to_le_bytes().repeat(SIZE[0] * SIZE[1]),
+    );
+    let color = picture(&m, &q, SIZE, |x, y| (40 + x + y) as u8);
+    let still = motion(&m, &q, SIZE, |_, _| [0.0; 2]);
+    let out = texture(
+        &m,
+        MTLPixelFormat::RGBA8Unorm,
+        SIZE,
+        all_usage(),
+        MTLStorageMode::Private,
+    );
+    let frame = InterpolateFrame {
+        color: &color,
+        prev_color: &color,
+        depth: &depth_r32,
+        motion: &still,
+        output: &out,
+        jitter: [0.0; 2],
+        motion_scale: [1.0, 1.0],
+        depth_reversed: true,
+        delta_seconds: 1.0 / 30.0,
+        near: CAMERA[0],
+        far: CAMERA[1],
+        fov_degrees: CAMERA[2],
+        reset: true,
+        fence: None,
+    };
+    interpolate(&it, &q, &frame);
+}
+
+/// When `input` (`[80, 45]`) is half of `output` (`[160, 90]`), `MTLFXFrameInterpolator`
+/// interprets `motion * motion_scale` in **input (render) pixels** — matching `MTLFXTemporalScaler`
+/// (`TITLE_MOTION_SCALE = [1.0, 1.0]`). A 24-output-px (= 12-input-px) jump per frame lands at
+/// the exact midpoint on frame 3 and 4 with `motion_scale = [1.0, 1.0]`, whereas `[2.0, 2.0]`
+/// (output-pixel scaling) and `[0.0, 0.0]` (zero motion) both miss frame 3 by >= 8 px.
+#[test]
+fn motion_scale_is_in_input_pixels_when_input_differs_from_output() {
+    let Some((m, q)) = gpu() else { return };
+    let input = [80, 45];
+    let output = SIZE;
+    let it = Interpolator::new(
+        &m.dev,
+        InterpolateDesc {
+            input,
+            output,
+            depth: MTLPixelFormat::Depth32Float,
+            motion: MTLPixelFormat::RG16Float,
+            color: MTLPixelFormat::RGBA8Unorm,
+            output_format: MTLPixelFormat::RGBA8Unorm,
+        },
+    )
+    .expect("interpolator");
+    let f = fixed(&m, &q, input, output);
+    let sq_x = |n: usize| 8 + 24 * n;
+    let frames: Vec<Tex> = (0..5).map(|n| square(&m, &q, sq_x(n))).collect();
+    let run_scale = |scale: f32| -> Vec<f32> {
+        let mut centres = Vec::new();
+        for n in 1..5 {
+            let x_out = sq_x(n);
+            let mv = motion(&m, &q, input, |px, py| {
+                let (ox, oy) = (px * 2, py * 2);
+                if (x_out..x_out + 16).contains(&ox) && (37..53).contains(&oy) {
+                    [-12.0, 0.0]
+                } else {
+                    [0.0, 0.0]
+                }
+            });
+            let mut fr = f.frame(&frames[n], &frames[n - 1], &mv, CAMERA, n == 1);
+            fr.motion_scale = [scale, scale];
+            interpolate(&it, &q, &fr);
+            centres.push(centre(&read(&m, &q, &f.output)));
+        }
+        centres
+    };
+    let want: Vec<f32> = (1..5).map(|n| sq_x(n) as f32 - 4.0).collect();
+    let s1 = run_scale(1.0);
+    let s2 = run_scale(2.0);
+    let s0 = run_scale(0.0);
+    for i in 2..4 {
+        assert!(
+            (s1[i] - want[i]).abs() <= 0.5,
+            "motion_scale=1.0 frame {}: got {} want {}",
+            i + 1,
+            s1[i],
+            want[i]
+        );
+    }
+    assert!(
+        (s2[2] - want[2]).abs() >= 6.0,
+        "motion_scale=2.0 should overshoot frame 3: got {s2:?} want {want:?}"
+    );
+    assert!(
+        (s0[2] - want[2]).abs() >= 6.0,
+        "zero motion should fail frame 3 on fast 24px jump: got {s0:?} want {want:?}"
+    );
+}

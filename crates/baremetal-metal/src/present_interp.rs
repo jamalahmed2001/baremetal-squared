@@ -3,12 +3,15 @@
 //! host textures, and the picture halfway between it and the one before is encoded into a private
 //! output in a command buffer of its own, before the present.
 //!
-//! The title's depth and motion are not located under the reference command (kind 6), so the
-//! interpolator gets a constant depth and zero motion: the tests of [`crate::metalfx_interpolate`]
-//! show MetalFX then finds the motion of the pictures itself. When to encode and whether the
-//! result can be shown is [`crate::present_pair`]'s; `check` encodes and counts but never shows.
+//! Real depth, per-pixel motion vectors, `depth_reversed`, `motion_scale`, `jitter` and camera-cut
+//! `reset` are snapshotted into a completion-owned private texture ring directly inside the
+//! frame's `UpscalePass` command buffer ([`InterpInputsCapture`]), so the next frame's rendering
+//! cannot overwrite them before present runs. Frames without an `UpscalePass` (menus, loading
+//! screens, 2D frames), movie frames (`MOVIE_PLANE_ACTIVE`), or raw frame intervals over
+//! [`crate::present_pair::SLOW_FRAME`] (45 ms, with 2-frame re-arm hysteresis) fail closed and
+//! bypass interpolation, resetting history on the next eligible frame.
 //!
-//! A hard cut between the two pictures is found on the GPU ([`crate::present_cut`]): the real
+//! A hard cut between two pictures is also caught on the GPU ([`crate::present_cut`]): the real
 //! picture is copied over the generated one in the same command buffer, and the history is dropped
 //! at the next frame.
 //!
@@ -20,16 +23,20 @@ use crate::frame_time::{Metric, count};
 use crate::metalfx_interpolate::{InterpolateDesc, InterpolateFrame, Interpolator};
 use crate::present_cut::CutDetector;
 use crate::present_pair::{Counters, Mode, Picture, PresentPair, Step, is_cut};
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
+type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 /// The colour formats the interpolator was measured to take (`metalfx_interpolate_tests`). Others
 /// are not offered to MetalFX, which aborts the process on some misfits.
@@ -42,6 +49,24 @@ const FORMATS: [MTLPixelFormat; 7] = [
     MTLPixelFormat::BGR10A2Unorm,
     MTLPixelFormat::RGBA16Float,
 ];
+
+/// Depth formats verified with `MTLFXFrameInterpolator` (`depth_and_motion_formats_supported_by_interpolator`).
+pub(crate) const DEPTH_FORMATS: [MTLPixelFormat; 4] = [
+    MTLPixelFormat::R32Float,
+    MTLPixelFormat::R16Float,
+    MTLPixelFormat::Depth32Float,
+    MTLPixelFormat::Depth32Float_Stencil8,
+];
+
+/// Motion vector formats verified with `MTLFXFrameInterpolator` (`depth_and_motion_formats_supported_by_interpolator`).
+pub(crate) const MOTION_FORMATS: [MTLPixelFormat; 3] = [
+    MTLPixelFormat::RG16Float,
+    MTLPixelFormat::RGBA16Float,
+    MTLPixelFormat::RG32Float,
+];
+
+/// Completion-owned snapshot ring capacity for depth/motion captured at `UpscalePass`.
+const SNAPSHOT_RING: usize = 4;
 
 /// Generated pictures put on screen by every surface, for the window title; counted once a
 /// surface took `on` from the switch ([`generated_shown`]).
@@ -61,6 +86,12 @@ pub(crate) fn movie_plane_active() -> bool {
     MOVIE_PLANE_ACTIVE.load(Relaxed)
 }
 
+/// Whether `BAREMETAL_PRESENT_INTERPOLATION` is configured to `check` or `on`.
+pub(crate) fn switch_enabled() -> bool {
+    let raw = baremetal_core::switches::PRESENT_INTERPOLATION.var().ok();
+    Mode::parse(raw.as_deref()).is_ok_and(|m| m != Mode::Off)
+}
+
 /// Generated pictures put on screen so far, or `None` when no surface is in `on` (the title
 /// then says real frames only, as before). Lock-free: the window's main thread reads it.
 pub fn generated_shown() -> Option<u64> {
@@ -70,24 +101,298 @@ pub fn generated_shown() -> Option<u64> {
 /// Real frames per log line.
 const LOG_EVERY: u64 = 64;
 
-/// The title's camera is not known; on flat depth the tests found guessed values change nothing.
+/// Fallback camera frustum (near, far, vertical FOV degrees) for MetalFX.
 const CAMERA: [f32; 3] = [0.1, 1000.0, 60.0];
 
-/// The constant depth (reversed: 0 is far).
-const DEPTH: f64 = 0.5;
+/// Per-frame upscaler metadata captured alongside depth and motion at `UpscalePass`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CaptureMeta {
+    pub depth_reversed: bool,
+    pub motion_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub reset: bool,
+}
 
-/// What the interpolator needs for one picture size and format.
+/// Sanitize a 2D float vector; non-finite values fall back to `default`.
+fn sanitize_vec2(v: [f32; 2], default: [f32; 2]) -> [f32; 2] {
+    if v[0].is_finite() && v[1].is_finite() {
+        v
+    } else {
+        default
+    }
+}
+
+/// Real depth, motion vectors, and temporal metadata captured for one frame's interpolation.
+pub(crate) struct InterpFrameInputs {
+    pub depth: Tex,
+    pub motion: Tex,
+    pub input: [usize; 2],
+    pub depth_reversed: bool,
+    pub motion_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    /// Shared slot consumer CB handle so [`InterpInputsCapture`] keeps the snapshot textures
+    /// untouched until the interpolation command buffer finishes on the GPU.
+    consumer_cb: Option<Rc<RefCell<Option<Cb>>>>,
+}
+
+impl InterpFrameInputs {
+    /// Construct inputs directly from already-owned private textures (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn from_textures(
+        depth: Tex,
+        motion: Tex,
+        meta: CaptureMeta,
+    ) -> Self {
+        let input = [depth.width(), depth.height()];
+        Self {
+            depth,
+            motion,
+            input,
+            depth_reversed: meta.depth_reversed,
+            motion_scale: sanitize_vec2(meta.motion_scale, [1.0, 1.0]),
+            jitter: sanitize_vec2(meta.jitter, [0.0, 0.0]),
+            reset: meta.reset,
+            consumer_cb: None,
+        }
+    }
+
+    fn note_consumer(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+        if let Some(slot) = &self.consumer_cb {
+            *slot.borrow_mut() = Some(cb.retain());
+        }
+    }
+}
+
+struct SnapshotSlot {
+    depth: Tex,
+    motion: Tex,
+    producer_cb: Option<Cb>,
+    consumer_cb: Rc<RefCell<Option<Cb>>>,
+}
+
+impl SnapshotSlot {
+    fn is_free(&self) -> bool {
+        let done = |cb: &Option<Cb>| cb.as_ref().is_none_or(|c| c.status().0 >= 4);
+        done(&self.producer_cb) && done(&self.consumer_cb.borrow())
+    }
+
+    fn reclaim(&mut self) {
+        if self.producer_cb.as_ref().is_some_and(|c| c.status().0 >= 4) {
+            self.producer_cb = None;
+        }
+        let mut consumer = self.consumer_cb.borrow_mut();
+        if consumer.as_ref().is_some_and(|c| c.status().0 >= 4) {
+            *consumer = None;
+        }
+    }
+}
+
+struct PendingCapture {
+    slot: usize,
+    input: [usize; 2],
+    meta: CaptureMeta,
+}
+
+/// Completion-owned ring of private depth/motion snapshots populated during `UpscalePass` and
+/// consumed once at the matching `present`.
+#[derive(Default)]
+pub(crate) struct InterpInputsCapture {
+    key: Option<([usize; 2], MTLPixelFormat, MTLPixelFormat)>,
+    slots: Vec<SnapshotSlot>,
+    next: usize,
+    latest: Option<PendingCapture>,
+    warned_invalid: bool,
+    warned_exhausted: bool,
+}
+
+fn valid_capture_textures(
+    depth: &ProtocolObject<dyn MTLTexture>,
+    motion: &ProtocolObject<dyn MTLTexture>,
+) -> Result<([usize; 2], MTLPixelFormat, MTLPixelFormat), String> {
+    if depth.textureType() != MTLTextureType::Type2D
+        || motion.textureType() != MTLTextureType::Type2D
+    {
+        return Err("depth/motion texture is not Type2D".into());
+    }
+    if depth.sampleCount() != 1 || motion.sampleCount() != 1 {
+        return Err("depth/motion texture is multisampled".into());
+    }
+    let (dw, dh) = (depth.width(), depth.height());
+    let (mw, mh) = (motion.width(), motion.height());
+    if dw == 0 || dh == 0 || dw != mw || dh != mh {
+        return Err(format!("depth ({dw}x{dh}) and motion ({mw}x{mh}) size mismatch"));
+    }
+    let (df, mf) = (depth.pixelFormat(), motion.pixelFormat());
+    if !DEPTH_FORMATS.contains(&df) {
+        return Err(format!("unsupported depth format {df:?} for frame interpolation"));
+    }
+    if !MOTION_FORMATS.contains(&mf) {
+        return Err(format!("unsupported motion format {mf:?} for frame interpolation"));
+    }
+    Ok(([dw, dh], df, mf))
+}
+
+fn alloc_snapshot_tex(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    format: MTLPixelFormat,
+    [w, h]: [usize; 2],
+) -> Result<Tex, String> {
+    // SAFETY: positive 2D dimensions validated above; Metal validates the descriptor.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w, h, false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    dev.newTextureWithDescriptor(&td)
+        .ok_or_else(|| format!("no {format:?} snapshot texture ({w}x{h})"))
+}
+
+impl InterpInputsCapture {
+    /// Snapshot `depth` and `motion` into a private ring slot inside `cb` right at `UpscalePass`,
+    /// ordering the copy through `wait` and `update`. Fails closed (clears `latest`) if formats
+    /// or dimensions are unsupported or the ring is exhausted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_with_order(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        depth: &ProtocolObject<dyn MTLTexture>,
+        motion: &ProtocolObject<dyn MTLTexture>,
+        meta: CaptureMeta,
+        wait: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
+        update: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
+    ) -> bool {
+        let key = match valid_capture_textures(depth, motion) {
+            Ok(k) => k,
+            Err(e) => {
+                self.latest = None;
+                if !std::mem::replace(&mut self.warned_invalid, true) {
+                    tracing::warn!("present interpolation: skipping depth/motion capture: {e}");
+                }
+                return false;
+            }
+        };
+        let (input, df, mf) = key;
+        if self.key != Some(key) {
+            self.slots.clear();
+            self.next = 0;
+            self.latest = None;
+            self.key = Some(key);
+        }
+        for slot in &mut self.slots {
+            slot.reclaim();
+        }
+        let prev_reset = self.latest.as_ref().is_some_and(|p| p.meta.reset);
+        let pinned = self.latest.as_ref().map(|p| p.slot);
+        let n = self.slots.len();
+        let mut chosen = None;
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if Some(idx) != pinned && self.slots[idx].is_free() {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        let slot_idx = match chosen {
+            Some(idx) => idx,
+            None if n < SNAPSHOT_RING => {
+                let (Ok(d), Ok(m)) = (
+                    alloc_snapshot_tex(dev, df, input),
+                    alloc_snapshot_tex(dev, mf, input),
+                ) else {
+                    self.latest = None;
+                    return false;
+                };
+                self.slots.push(SnapshotSlot {
+                    depth: d,
+                    motion: m,
+                    producer_cb: None,
+                    consumer_cb: Rc::new(RefCell::new(None)),
+                });
+                self.slots.len() - 1
+            }
+            None => {
+                self.latest = None;
+                if !std::mem::replace(&mut self.warned_exhausted, true) {
+                    tracing::warn!("present interpolation: depth/motion snapshot ring exhausted");
+                }
+                return false;
+            }
+        };
+        let Some(blit) = cb.blitCommandEncoder() else {
+            self.latest = None;
+            return false;
+        };
+        wait(&blit);
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let size = MTLSize {
+            width: input[0],
+            height: input[1],
+            depth: 1,
+        };
+        let slot = &mut self.slots[slot_idx];
+        // SAFETY: slice 0, mip 0 of `input` matches both source and private 2D snapshot formats.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                depth, 0, 0, origin, size, &slot.depth, 0, 0, origin,
+            );
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                motion, 0, 0, origin, size, &slot.motion, 0, 0, origin,
+            );
+        }
+        update(&blit);
+        blit.endEncoding();
+        slot.producer_cb = Some(cb.retain());
+        self.next = slot_idx.wrapping_add(1);
+        self.latest = Some(PendingCapture {
+            slot: slot_idx,
+            input,
+            meta: CaptureMeta {
+                depth_reversed: meta.depth_reversed,
+                motion_scale: sanitize_vec2(meta.motion_scale, [1.0, 1.0]),
+                jitter: sanitize_vec2(meta.jitter, [0.0, 0.0]),
+                reset: meta.reset || prev_reset,
+            },
+        });
+        true
+    }
+
+    /// Consume the most recent frame's captured depth/motion inputs, if an `UpscalePass` ran
+    /// since the previous present. Returns `None` on non-3D/menu/loading frames (fail closed).
+    pub(crate) fn take_latest(&mut self) -> Option<InterpFrameInputs> {
+        let pending = self.latest.take()?;
+        let slot = self.slots.get(pending.slot)?;
+        Some(InterpFrameInputs {
+            depth: slot.depth.clone(),
+            motion: slot.motion.clone(),
+            input: pending.input,
+            depth_reversed: pending.meta.depth_reversed,
+            motion_scale: pending.meta.motion_scale,
+            jitter: pending.meta.jitter,
+            reset: pending.meta.reset,
+            consumer_cb: Some(slot.consumer_cb.clone()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_latest(&self) -> bool {
+        self.latest.is_some()
+    }
+}
+
+/// What the interpolator needs for one picture and render-input size/format set.
 struct Gpu {
     it: Interpolator,
     /// The last two pictures: `pictures[cur]` is written this frame, the other is the previous.
     pictures: [Tex; 2],
     cur: usize,
-    depth: Tex,
-    motion: Tex,
     output: Tex,
     cut: CutDetector,
     /// The command buffer of the last compare and its slot, until the CPU read the difference.
-    compared: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, usize)>,
+    compared: Option<(Cb, usize)>,
 }
 
 /// GPU time of the interpolation command buffers, summed by their completion handlers.
@@ -135,52 +440,108 @@ impl FrameInterp {
         Self::new(mode)
     }
 
-    /// The real frame showing `src` is presented at `now`: keep it, and encode the picture between
-    /// the previous one and it. Returns how long after the generated picture the real one is to be
-    /// shown, when the output holds a midpoint and the mode is `on`.
+    /// The real frame showing `src` is presented at `now` with `inputs` captured from the frame's
+    /// `UpscalePass`: keep it, and encode the picture between the previous one and it. Returns how
+    /// long after the generated picture the real one is to be shown, when the output holds a
+    /// midpoint and the mode is `on`.
+    #[cfg(test)]
     pub(crate) fn real_frame(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         src: &ProtocolObject<dyn MTLTexture>,
+        inputs: Option<InterpFrameInputs>,
         now: Instant,
     ) -> Option<Duration> {
+        self.real_frame_with_fence(dev, queue, src, inputs, now, None)
+    }
+
+    /// Like [`Self::real_frame`], optionally relaying an ordered queue's persistent fence into the
+    /// copy blit that reads `src`.
+    pub(crate) fn real_frame_with_fence(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        src: &ProtocolObject<dyn MTLTexture>,
+        inputs: Option<InterpFrameInputs>,
+        now: Instant,
+        queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
+    ) -> Option<Duration> {
+        if self.pair.mode() == Mode::Off {
+            return None;
+        }
         if MOVIE_PLANE_ACTIVE.load(Relaxed) {
-            self.pair.reset();
+            if let Some(g) = &mut self.gpu {
+                g.compared = None;
+            }
+            self.pair.bypass_movie(now);
+            return None;
+        }
+        let Some(inputs) = inputs else {
+            if let Some(g) = &mut self.gpu {
+                g.compared = None;
+            }
+            self.pair.bypass_no_inputs(now);
+            self.log(now);
+            return None;
+        };
+        if valid_capture_textures(&inputs.depth, &inputs.motion).is_err()
+            || [inputs.depth.width(), inputs.depth.height()] != inputs.input
+        {
+            if let Some(g) = &mut self.gpu {
+                g.compared = None;
+            }
+            self.pair.bypass_no_inputs(now);
+            self.log(now);
             return None;
         }
         let picture = Picture {
             size: [src.width(), src.height()],
             format: src.pixelFormat().0,
+            input: inputs.input,
+            depth_format: inputs.depth.pixelFormat().0,
+            motion_format: inputs.motion.pixelFormat().0,
         };
-        if self.pair.mode() != Mode::Off
-            && let Some(diff) = self.gpu.as_mut().and_then(Gpu::last_diff)
-        {
+        if let Some(diff) = self.gpu.as_mut().and_then(Gpu::last_diff) {
             self.diff_max = self.diff_max.max(diff);
             if is_cut(diff) {
                 self.pair.cut();
             }
         }
+        if inputs.reset {
+            self.pair.reset();
+        }
         let step = self.pair.real_frame(now, picture);
-        if step == Step::Off {
-            return None;
+        match step {
+            Step::Off => return None,
+            Step::Bypass => {
+                if let Some(g) = &mut self.gpu {
+                    g.compared = None;
+                }
+                self.log(now);
+                return None;
+            }
+            Step::Keep => {
+                self.gpu = Gpu::new(dev, src, &inputs)
+                    .inspect_err(|e| tracing::warn!("present interpolation: no interpolator: {e}"))
+                    .ok();
+            }
+            Step::Encode { .. } => {}
         }
-        if step == Step::Keep {
-            self.gpu = Gpu::new(dev, queue, src)
-                .inspect_err(|e| tracing::warn!("present interpolation: no interpolator: {e}"))
-                .ok();
-        }
-        let shown = self.encode(queue, src, step);
+        let shown = self.encode(queue, src, &inputs, step, queue_fence);
         self.log(now);
         shown
     }
 
-    /// Copies `src` into the next picture and, for an encode step, encodes the interpolation.
+    /// Copies `src` into the next picture and, for an encode step, encodes the interpolation with
+    /// real depth, motion vectors, jitter, motion scale, and history reset.
     fn encode(
         &mut self,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         src: &ProtocolObject<dyn MTLTexture>,
+        inputs: &InterpFrameInputs,
         step: Step,
+        queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
     ) -> Option<Duration> {
         let Some(g) = &mut self.gpu else {
             self.pair.failed();
@@ -188,8 +549,14 @@ impl FrameInterp {
         };
         let cb = queue.commandBuffer()?;
         let blit = cb.blitCommandEncoder()?;
+        if let Some(qf) = queue_fence {
+            blit.waitForFence(qf);
+        }
         // SAFETY: the same format, size and sample count (the picture was made from `src`).
         unsafe { blit.copyFromTexture_toTexture(src, &g.pictures[g.cur]) };
+        if let Some(qf) = queue_fence {
+            blit.updateFence(qf);
+        }
         blit.endEncoding();
         g.cut.luma(&cb, &g.pictures[g.cur], g.cur)?;
         let mut shown = None;
@@ -202,12 +569,12 @@ impl FrameInterp {
             let frame = InterpolateFrame {
                 color: &g.pictures[g.cur],
                 prev_color: &g.pictures[g.cur ^ 1],
-                depth: &g.depth,
-                motion: &g.motion,
+                depth: &inputs.depth,
+                motion: &inputs.motion,
                 output: &g.output,
-                jitter: [0.0; 2],
-                motion_scale: [1.0; 2],
-                depth_reversed: true,
+                jitter: inputs.jitter,
+                motion_scale: inputs.motion_scale,
+                depth_reversed: inputs.depth_reversed,
                 delta_seconds: delta.as_secs_f32(),
                 near: CAMERA[0],
                 far: CAMERA[1],
@@ -215,10 +582,17 @@ impl FrameInterp {
                 reset,
                 fence: None,
             };
-            g.cut.compare(&cb, g.cur)?;
+            if !reset {
+                g.cut.compare(&cb, g.cur)?;
+            }
             let encoded = g.it.encode(&cb, &frame).and_then(|()| {
-                g.compared = Some((cb.clone(), g.cur));
-                g.cut.hold(&cb, &g.pictures[g.cur], &g.output)
+                if !reset {
+                    g.compared = Some((cb.clone(), g.cur));
+                    g.cut.hold(&cb, &g.pictures[g.cur], &g.output)
+                } else {
+                    g.compared = None;
+                    Ok(())
+                }
             });
             match encoded {
                 Ok(()) => {
@@ -238,10 +612,12 @@ impl FrameInterp {
                     if self.pair.counters.failed < 4 {
                         tracing::warn!("present interpolation: frame refused: {e}");
                     }
+                    g.compared = None;
                     self.pair.failed();
                     self.pair.reset();
                 }
             }
+            inputs.note_consumer(&cb);
         }
         let time = self.time.clone();
         let done =
@@ -288,6 +664,7 @@ impl FrameInterp {
         self.gpu.as_ref().map(|g| &g.output)
     }
 
+    #[cfg(test)]
     pub(crate) fn counters(&self) -> Counters {
         self.pair.counters
     }
@@ -320,12 +697,11 @@ impl FrameInterp {
 }
 
 impl Gpu {
-    /// An interpolator for pictures like `src`, its textures, and the depth and motion cleared
-    /// (in a command buffer on `queue`, ahead of the first encode).
+    /// An interpolator for pictures like `src` and real depth/motion inputs matching `inputs`.
     fn new(
         dev: &ProtocolObject<dyn MTLDevice>,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
         src: &ProtocolObject<dyn MTLTexture>,
+        inputs: &InterpFrameInputs,
     ) -> Result<Self, String> {
         let format = src.pixelFormat();
         if !FORMATS.contains(&format) {
@@ -334,18 +710,16 @@ impl Gpu {
             ));
         }
         let output = [src.width(), src.height()];
-        // The reference command's render scale (0.6667): depth and motion are constant anyway.
-        let input = output.map(|n| (n * 2).div_ceil(3).max(1));
         let desc = InterpolateDesc {
-            input,
+            input: inputs.input,
             output,
             color: format,
-            depth: MTLPixelFormat::Depth32Float,
-            motion: MTLPixelFormat::RG16Float,
+            depth: inputs.depth.pixelFormat(),
+            motion: inputs.motion.pixelFormat(),
             output_format: format,
         };
         let it = Interpolator::new(dev, desc)?;
-        let [color, depth, motion, out] = it.usage();
+        let [color, _, _, out] = it.usage();
         let read = MTLTextureUsage::ShaderRead;
         let target = MTLTextureUsage::RenderTarget;
         let tex = |f, size: [usize; 2], usage| -> Result<Tex, String> {
@@ -360,23 +734,18 @@ impl Gpu {
             dev.newTextureWithDescriptor(&td)
                 .ok_or_else(|| format!("no {f:?} texture"))
         };
-        let g = Gpu {
+        Ok(Gpu {
             pictures: [
                 tex(format, output, color | read)?,
                 tex(format, output, color | read)?,
             ],
             cur: 0,
-            depth: tex(desc.depth, input, depth | target)?,
-            motion: tex(desc.motion, input, motion | target)?,
             // A render target too: the hold copies the real picture over it at a cut.
             output: tex(format, output, out | read | target)?,
             it,
             cut: CutDetector::new(dev)?,
             compared: None,
-        };
-        g.clear(queue)
-            .ok_or("the depth and motion were not cleared")?;
-        Ok(g)
+        })
     }
 
     /// The cut metric of the last compare, once its command buffer completed (it is read once).
@@ -392,33 +761,6 @@ impl Gpu {
         }
         let (_, slot) = self.compared.take()?;
         Some(self.cut.diff(slot))
-    }
-
-    /// Clears the depth to [`DEPTH`] and the motion to zero.
-    fn clear(&self, queue: &ProtocolObject<dyn MTLCommandQueue>) -> Option<()> {
-        let cb = queue.commandBuffer()?;
-        let rp = MTLRenderPassDescriptor::renderPassDescriptor();
-        let d = rp.depthAttachment();
-        d.setTexture(Some(&self.depth));
-        d.setLoadAction(MTLLoadAction::Clear);
-        d.setStoreAction(MTLStoreAction::Store);
-        d.setClearDepth(DEPTH);
-        cb.renderCommandEncoderWithDescriptor(&rp)?.endEncoding();
-        let rp = MTLRenderPassDescriptor::renderPassDescriptor();
-        // SAFETY: colour attachment 0 always exists.
-        let c = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-        c.setTexture(Some(&self.motion));
-        c.setLoadAction(MTLLoadAction::Clear);
-        c.setStoreAction(MTLStoreAction::Store);
-        c.setClearColor(MTLClearColor {
-            red: 0.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 0.0,
-        });
-        cb.renderCommandEncoderWithDescriptor(&rp)?.endEncoding();
-        cb.commit();
-        Some(())
     }
 }
 
@@ -520,6 +862,8 @@ fn since(now: &Counters, before: &Counters) -> Counters {
         stalls: now.stalls - before.stalls,
         warm_up: now.warm_up - before.warm_up,
         skipped_pace: now.skipped_pace - before.skipped_pace,
+        skipped_slow: now.skipped_slow - before.skipped_slow,
+        skipped_no_inputs: now.skipped_no_inputs - before.skipped_no_inputs,
         skipped_no_drawable: now.skipped_no_drawable - before.skipped_no_drawable,
         deferred: now.deferred - before.deferred,
         failed: now.failed - before.failed,
@@ -536,8 +880,8 @@ fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: 
     format!(
         "present interpolation: mode={mode:?} real={} real_fps={:.1} shown={} presented={presented} \
          presented_fps={:.1} encodes={} ready={} warm_up={} resets={} stalls={} cuts={} \
-         cut_diff_max={diff_max:.3} skipped_pace={} skipped_no_drawable={} deferred={} failed={} \
-         interp_gpu_ms={gpu}",
+         cut_diff_max={diff_max:.3} skipped_pace={} skipped_slow={} skipped_no_inputs={} \
+         skipped_no_drawable={} deferred={} failed={} interp_gpu_ms={gpu}",
         c.real,
         per_s(c.real),
         c.shown,
@@ -549,6 +893,8 @@ fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: 
         c.stalls,
         c.cuts,
         c.skipped_pace,
+        c.skipped_slow,
+        c.skipped_no_inputs,
         c.skipped_no_drawable,
         c.deferred,
         c.failed,

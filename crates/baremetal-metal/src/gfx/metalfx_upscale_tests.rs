@@ -221,6 +221,7 @@ fn pass_with(m: &Metal, depth: [usize; 2], infinite: usize) -> UpscalePass<Rc<Te
         reset: false,
         replace: true,
         left_out: false,
+        capture_only: false,
     }
 }
 
@@ -374,6 +375,7 @@ fn the_titles_jitter_builds_up_the_detail() {
             reset: n == 0,
             replace: true,
             left_out: false,
+            capture_only: false,
         };
         let cb = queue.0.commandBuffer().expect("command buffer");
         upscale.encode(&m, &cb, &pass, None).expect("MetalFX runs");

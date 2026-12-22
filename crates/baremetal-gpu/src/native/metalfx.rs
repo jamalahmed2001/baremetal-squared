@@ -66,6 +66,8 @@ pub struct Constants {
     pub left_out: bool,
     /// Multiplier for MetalFX's 1×1 exposure texture; `1.0` leaves colour as it is.
     pub exposure: f32,
+    /// Recorded from the title's TAAU shader (`c77856cbc8c1e306`) rather than FidelityFX.
+    pub taau: bool,
 }
 
 impl Default for Constants {
@@ -75,6 +77,7 @@ impl Default for Constants {
             reset: false,
             left_out: false,
             exposure: 1.0,
+            taau: false,
         }
     }
 }
@@ -87,6 +90,7 @@ fn decode(bytes: &[u8; 0x4c]) -> Constants {
         reset: word(0x48) != 0,
         left_out: false,
         exposure: 1.0,
+        taau: false,
     }
 }
 
@@ -118,9 +122,31 @@ fn asked() -> Option<Mode> {
     *MODE.get_or_init(|| mode(&baremetal_core::switches::UPSCALER.var().ok()?))
 }
 
+fn interp_capture_from_env(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("check" | "on" | "1"))
+}
+
+fn interp_capture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        interp_capture_from_env(
+            baremetal_core::switches::PRESENT_INTERPOLATION
+                .var()
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// `BAREMETAL_PRESENT_INTERPOLATION=on|check` without a MetalFX upscaler mode (`6`, `7`, unset):
+/// capture real depth, motion, jitter and cut reset without replacing or comparing the upscaler.
+fn capture_only() -> bool {
+    asked().is_none() && interp_capture()
+}
+
 pub(super) fn on() -> bool {
     // `6-mfx-probe` is not a replace mode, but submission still reads the TAAU CBV to log it.
-    asked().is_some() || probe()
+    asked().is_some() || probe() || interp_capture()
 }
 
 fn replaces() -> bool {
@@ -224,14 +250,16 @@ pub(super) fn skip(l: &MetalList) -> bool {
 }
 
 /// Locked path for [`skip`]/[`after`]: FidelityFX under `9`/`9-check` (#16), TAAU under
-/// `6-mfx`, or `6-mfx-probe` (first three of each). Other dispatches stay list-local.
+/// `6-mfx`, `6-mfx-probe` (first three of each), or the upscaler dispatches when capturing real
+/// depth/motion for `BAREMETAL_PRESENT_INTERPOLATION`. Other dispatches stay list-local.
 pub(super) fn takes_lock(l: &MetalList) -> bool {
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return false;
     };
     let taau = matches!(shader.hash.as_str(), TAAU_PRE | TAAU);
-    (on() && in_chain(&shader.hash))
+    (asked().is_some() && in_chain(&shader.hash))
         || (is_taau() && taau)
+        || (capture_only() && matches!(shader.hash.as_str(), TAAU | MAIN | OUTPUT))
         || (probe() && probe_n(&shader.hash).is_some_and(|n| n.load(Relaxed) < 3))
 }
 
@@ -384,6 +412,7 @@ pub(crate) fn resolve_taau_constants(
         reset,
         left_out: recorded.left_out,
         exposure: 1.0,
+        taau: recorded.taau,
     };
     let Some(bytes) = cbv.filter(|b| b.len() >= TAAU_CBV_LEN) else {
         return safe(prev_frame.is_none() || recorded.reset);
@@ -413,6 +442,7 @@ pub(crate) fn resolve_taau_constants(
         reset,
         left_out: recorded.left_out,
         exposure: decode_taau_exposure(&words),
+        taau: recorded.taau,
     }
 }
 
@@ -490,7 +520,7 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
     let Some(shader) = crate::pipeline::compute_shader(l.pipeline as crate::object::This) else {
         return;
     };
-    if is_taau() {
+    if is_taau() || (capture_only() && shader.hash == TAAU) {
         if shader.hash == TAAU {
             let root = l.list.compute_args().to_vec();
             let _ = taau_jitter(&root); // recording-time readability only; jitter stays zero
@@ -500,6 +530,7 @@ pub(super) fn after(l: &mut MetalList, left_out: bool) {
                     reset: false,
                     left_out,
                     exposure: 1.0,
+                    taau: true,
                 },
                 inputs: root.clone(),
                 root,
@@ -632,9 +663,10 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     root: &[Option<Root<B>>],
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
 ) -> Option<UpscalePass<T>> {
-    build_pass(
-        is_taau(),
+    build_pass_with_mode(
+        is_taau() || constants.taau,
         replaces(),
+        capture_only(),
         constants,
         inputs,
         root,
@@ -642,6 +674,7 @@ pub(super) fn pass<B: GraphicsBackend, T>(
     )
 }
 
+#[cfg(test)]
 fn build_pass<B: GraphicsBackend, T>(
     taau: bool,
     replace: bool,
@@ -650,7 +683,19 @@ fn build_pass<B: GraphicsBackend, T>(
     root: &[Option<Root<B>>],
     image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
 ) -> Option<UpscalePass<T>> {
-    // `6-mfx-probe`: submission-time CBV log only; do not encode MetalFX.
+    build_pass_with_mode(taau, replace, false, constants, inputs, root, image)
+}
+
+fn build_pass_with_mode<B: GraphicsBackend, T>(
+    taau: bool,
+    replace: bool,
+    capture_only: bool,
+    constants: Constants,
+    inputs: &[Option<Root<B>>],
+    root: &[Option<Root<B>>],
+    image: impl Fn(&[Option<Root<B>>], (usize, usize), bool) -> Option<T>,
+) -> Option<UpscalePass<T>> {
+    // `6-mfx-probe`: submission-time CBV log only; do not encode MetalFX unless interp captures.
     if taau && probe() && asked().is_none() {
         if let Some(bytes) = read_taau_cbv(root) {
             let mut words = [0u32; TAAU_CBV_LEN / 4];
@@ -660,7 +705,9 @@ fn build_pass<B: GraphicsBackend, T>(
             }
             probe_taau_submission(&words);
         }
-        return None;
+        if !capture_only {
+            return None;
+        }
     }
     let [color, depth, motion] = if taau {
         [TAAU_COLOR, TAAU_DEPTH, TAAU_MOTION]
@@ -670,7 +717,7 @@ fn build_pass<B: GraphicsBackend, T>(
     .map(|at| image(inputs, at, false));
     let output = image(root, if taau { TAAU_OUT1 } else { OUT }, true);
     let output2 = taau.then(|| image(root, TAAU_OUT2, true)).flatten();
-    let need2 = !taau || output2.is_some();
+    let need2 = !taau || capture_only || output2.is_some();
     let bound = [&color, &depth, &motion, &output].map(Option::is_some);
     let (Some(color), Some(depth), Some(motion), Some(output), true) =
         (color, depth, motion, output, need2)
@@ -679,10 +726,12 @@ fn build_pass<B: GraphicsBackend, T>(
         let said = "metalfx check: not every texture is bound (colour, depth, motion, output)";
         SAID.call_once(|| tracing::warn!(?bound, root = ?inputs.get(1).map(shape), "{said}"));
         UNBOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if constants.left_out {
-            baremetal_metal::gfx::metalfx_upscale::missed();
+        if !capture_only {
+            if constants.left_out {
+                baremetal_metal::gfx::metalfx_upscale::missed();
+            }
+            baremetal_metal::gfx::metalfx_upscale::stop();
         }
-        baremetal_metal::gfx::metalfx_upscale::stop();
         return None;
     };
     let constants = if taau {
@@ -697,7 +746,9 @@ fn build_pass<B: GraphicsBackend, T>(
             resolved
         })
     } else {
-        compare_at_submission(constants, self::constants(root));
+        if !capture_only {
+            compare_at_submission(constants, self::constants(root));
+        }
         constants
     };
     Some(UpscalePass {
@@ -709,8 +760,9 @@ fn build_pass<B: GraphicsBackend, T>(
         jitter: constants.jitter,
         exposure: constants.exposure,
         reset: constants.reset,
-        replace,
+        replace: replace && !capture_only,
         left_out: constants.left_out,
+        capture_only,
     })
 }
 
@@ -751,6 +803,7 @@ mod tests {
                 reset: true,
                 left_out: false,
                 exposure: 1.0,
+                taau: false,
             }
         );
         // A later frame: the R2 jitter (0.2451, 0.4302) and no reset.
@@ -764,6 +817,7 @@ mod tests {
                 reset: false,
                 left_out: false,
                 exposure: 1.0,
+                taau: false,
             }
         );
     }
@@ -940,8 +994,7 @@ mod tests {
         let constants = Constants {
             jitter: [0.25, -0.5],
             reset: true,
-            left_out: false,
-            exposure: 1.0,
+            ..Constants::default()
         };
         let none: Vec<Option<Root<Metal>>> = vec![None; 4];
         let named = |root: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
@@ -979,10 +1032,8 @@ mod tests {
                 false,
                 true,
                 Constants {
-                    jitter: [0.0; 2],
-                    reset: false,
-                    left_out: false,
                     exposure,
+                    ..Constants::default()
                 },
                 &root,
                 &root,
@@ -1007,8 +1058,8 @@ mod tests {
             Constants {
                 jitter: [0.1, -0.2],
                 reset: true,
-                left_out: false,
                 exposure: 0.5,
+                ..Constants::default()
             },
             &root,
             &root,
@@ -1044,10 +1095,8 @@ mod tests {
     #[test]
     fn six_mfx_pass_takes_taau_entries() {
         let constants = Constants {
-            jitter: [0.0, 0.0],
-            reset: false,
             left_out: true,
-            exposure: 1.0,
+            ..Constants::default()
         };
         let root: Vec<Option<Root<Metal>>> = vec![None; 4];
         let named = |_: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
@@ -1109,9 +1158,9 @@ mod tests {
     fn submission_cbv_reads_jitter_exposure_and_keeps_history() {
         let recorded = Constants {
             jitter: [1.0, 2.0],
-            reset: false,
             left_out: true,
             exposure: 0.5,
+            ..Constants::default()
         };
         let input = [1280, 720];
         let output = [1920, 1080];
@@ -1169,9 +1218,8 @@ mod tests {
     fn mismatched_cbv_header_is_rejected_safe_default() {
         let recorded = Constants {
             jitter: [f32::NAN, f32::INFINITY],
-            reset: false,
-            left_out: false,
             exposure: 2.0,
+            ..Constants::default()
         };
         let input = [1280, 720];
         let output = [1920, 1080];
@@ -1195,10 +1243,8 @@ mod tests {
     #[test]
     fn unreadable_cbv_falls_back_to_recording_constants() {
         let recorded = Constants {
-            jitter: [0.0, 0.0],
-            reset: false,
             left_out: true,
-            exposure: 1.0,
+            ..Constants::default()
         };
         let mut prev = Some(5);
         let got = resolve_taau_constants(recorded, None, [1280, 720], [1920, 1080], &mut prev);
@@ -1311,5 +1357,37 @@ mod tests {
         assert_eq!(pass.output2.as_deref(), Some("1.20 true"));
         let miss = |_: &[Option<Root<Metal>>], at: (usize, usize), _| (at != TAAU_OUT2).then_some(());
         assert!(build_pass(true, true, constants, &root, &root, miss).is_none());
+    }
+
+    #[test]
+    fn interp_capture_mode_parses_and_builds_capture_only_pass() {
+        assert!(!interp_capture_from_env(None));
+        assert!(!interp_capture_from_env(Some("")));
+        assert!(!interp_capture_from_env(Some("off")));
+        assert!(!interp_capture_from_env(Some("0")));
+        assert!(interp_capture_from_env(Some("check")));
+        assert!(interp_capture_from_env(Some("on")));
+        assert!(interp_capture_from_env(Some(" 1 ")));
+
+        let root: Vec<Option<Root<Metal>>> = vec![None; 4];
+        let named = |_: &[Option<Root<Metal>>], at: (usize, usize), write: bool| {
+            // Even without TAAU_OUT2, capture_only still snapshots depth + motion cleanly.
+            (at != TAAU_OUT2).then(|| format!("{}.{} {write}", at.0, at.1))
+        };
+        TAAU_PREV_FRAME.set(None);
+        let pass = build_pass_with_mode(
+            true,
+            false,
+            true,
+            Constants { taau: true, ..Constants::default() },
+            &root,
+            &root,
+            named,
+        )
+        .expect("capture_only pass");
+        assert!(pass.capture_only);
+        assert!(!pass.replace);
+        assert_eq!(pass.depth, "1.4 false");
+        assert_eq!(pass.motion, "1.10 false");
     }
 }

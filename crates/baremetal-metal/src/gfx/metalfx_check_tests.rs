@@ -160,6 +160,7 @@ fn pass(m: &Metal, n: u64, output: &Rc<Texture>) -> UpscalePass<Rc<Texture>> {
         reset: n == 0,
         replace: false,
         left_out: false,
+        capture_only: false,
     }
 }
 

@@ -20,6 +20,15 @@ use std::time::{Duration, Instant};
 /// the history is dropped.
 pub const STALL: Duration = Duration::from_millis(250);
 
+/// A raw frame interval longer than this (< 22.2 raw FPS) auto-bypasses frame interpolation:
+/// optical flow and temporal reprojection degrade over wide deltas and encoding would only add
+/// GPU cost. Re-arms after [`SLOW_REARM_FRAMES`] consecutive frames at or below this threshold.
+pub const SLOW_FRAME: Duration = Duration::from_millis(45);
+
+/// Consecutive real frames with delta <= [`SLOW_FRAME`] required to re-arm after a slow bypass,
+/// preventing strobing on/off when raw frame time hovers around 45 ms.
+pub const SLOW_REARM_FRAMES: u32 = 2;
+
 /// Encodes after a reset that return the current picture rather than a midpoint.
 pub const WARM_UP: u32 = 2;
 
@@ -61,12 +70,20 @@ impl Mode {
     }
 }
 
-/// What a real frame shows, as far as the interpolator cares: a change drops the history.
+/// What a real frame shows, as far as the interpolator cares: any change in presented colour or
+/// render-resolution depth/motion geometry/formats drops the history and rebuilds the interpolator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picture {
+    /// Presented colour / output size (width, height).
     pub size: [usize; 2],
-    /// The pixel format, as a number (Metal's).
+    /// Presented colour pixel format, as a number (Metal's).
     pub format: usize,
+    /// Depth and motion render size (width, height).
+    pub input: [usize; 2],
+    /// Depth pixel format, as a number (Metal's).
+    pub depth_format: usize,
+    /// Motion pixel format, as a number (Metal's).
+    pub motion_format: usize,
 }
 
 /// The gaps between the last real frames.
@@ -125,6 +142,9 @@ pub enum Step {
     Off,
     /// Keep this picture as the previous one; encode nothing.
     Keep,
+    /// Raw frame time exceeded [`SLOW_FRAME`] or is waiting for [`SLOW_REARM_FRAMES`] good
+    /// frames to re-arm: do not emit an interpolated frame and reset on the next eligible encode.
+    Bypass,
     /// Encode the picture between the previous one and this one, then keep this one.
     Encode {
         /// Drop MetalFX's history first.
@@ -147,7 +167,7 @@ pub struct Counters {
     pub ready: u64,
     /// Generated pictures put on screen.
     pub shown: u64,
-    /// History drops: first picture, size or format change, stall, cut.
+    /// History drops: first picture, size or format change, stall, cut, bypass.
     pub resets: u64,
     /// Hard cuts found in the pictures ([`PresentPair::cut`]).
     pub cuts: u64,
@@ -156,6 +176,10 @@ pub struct Counters {
     pub warm_up: u64,
     /// Warm encodes not ready because there was no pace.
     pub skipped_pace: u64,
+    /// Frames bypassed because raw frame delta exceeded [`SLOW_FRAME`] (or during re-arm hysteresis).
+    pub skipped_slow: u64,
+    /// Frames bypassed because no real depth/motion inputs were captured for this frame.
+    pub skipped_no_inputs: u64,
     /// Ready pictures not shown because a second drawable was not there.
     pub skipped_no_drawable: u64,
     /// Shown pairs whose real picture the drawable worker presented (no second drawable at the
@@ -173,6 +197,10 @@ pub struct PresentPair {
     /// Encodes since the last reset (the reset one is 1).
     since_reset: u32,
     reset_next: bool,
+    /// True after a raw frame delta > [`SLOW_FRAME`] until [`SLOW_REARM_FRAMES`] consecutive
+    /// frames <= [`SLOW_FRAME`] arrive.
+    slow_bypass: bool,
+    good_since_slow: u32,
     pub counters: Counters,
 }
 
@@ -184,6 +212,8 @@ impl PresentPair {
             picture: None,
             since_reset: 0,
             reset_next: true,
+            slow_bypass: false,
+            good_since_slow: 0,
             counters: Counters::default(),
         }
     }
@@ -203,13 +233,40 @@ impl PresentPair {
         if self.picture.replace(picture) != Some(picture) {
             c.resets += 1;
             self.reset_next = true;
+            self.slow_bypass = false;
+            self.good_since_slow = 0;
+            if let Some(gap) = gap
+                && gap > SLOW_FRAME
+            {
+                if gap > STALL {
+                    c.stalls += 1;
+                }
+                self.pace.clear();
+                self.slow_bypass = true;
+            }
             return Step::Keep;
         }
         let gap = gap.unwrap_or_default();
-        if gap > STALL {
-            c.stalls += 1;
-            c.resets += 1;
-            self.reset_next = true;
+        if gap > SLOW_FRAME {
+            if gap > STALL {
+                c.stalls += 1;
+            }
+            self.pace.clear();
+            self.slow_bypass = true;
+            self.good_since_slow = 0;
+            self.reset();
+            self.counters.skipped_slow += 1;
+            return Step::Bypass;
+        }
+        if self.slow_bypass {
+            self.good_since_slow += 1;
+            if self.good_since_slow < SLOW_REARM_FRAMES {
+                self.reset();
+                self.counters.skipped_slow += 1;
+                return Step::Bypass;
+            }
+            self.slow_bypass = false;
+            self.good_since_slow = 0;
         }
         let reset = std::mem::take(&mut self.reset_next);
         self.since_reset = if reset {
@@ -217,6 +274,7 @@ impl PresentPair {
         } else {
             self.since_reset.saturating_add(1)
         };
+        let c = &mut self.counters;
         c.encodes += 1;
         let ready = if self.since_reset <= WARM_UP {
             c.warm_up += 1;
@@ -234,6 +292,30 @@ impl PresentPair {
             delta: gap.min(STALL),
             ready,
         }
+    }
+
+    /// Fail-closed bypass when no real depth/motion inputs were captured for this frame
+    /// (e.g. menu, loading screen, non-3D UI frame): drops history and clears stale pace gaps.
+    pub fn bypass_no_inputs(&mut self, now: Instant) {
+        if self.mode == Mode::Off {
+            return;
+        }
+        self.counters.real += 1;
+        self.counters.skipped_no_inputs += 1;
+        let _ = self.pace.note(now);
+        self.pace.clear();
+        self.reset();
+    }
+
+    /// Bypass while a CPU-decoded movie plane is active: keeps frame clock current, drops history,
+    /// and clears stale pace gaps.
+    pub fn bypass_movie(&mut self, now: Instant) {
+        if self.mode == Mode::Off {
+            return;
+        }
+        let _ = self.pace.note(now);
+        self.pace.clear();
+        self.reset();
     }
 
     /// Drop the history at the next frame (a camera cut, a menu, a refused encode).

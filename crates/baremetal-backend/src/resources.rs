@@ -1093,6 +1093,8 @@ pub struct UpscalePass<T> {
     pub replace: bool,
     /// FidelityFX's own dispatches were left out this frame: only MetalFX writes the output.
     pub left_out: bool,
+    /// Snapshot depth/motion/jitter/reset for frame interpolation only (no temporal upscaler run).
+    pub capture_only: bool,
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {

@@ -198,13 +198,43 @@ pub(crate) fn sanitize_exposure(value: f32) -> f32 {
 }
 
 impl Metal {
-    /// Encodes `pass` into `cb` (no encoder open on it): `9-check`'s compare, or `9`'s upscale.
-    pub(super) fn encode_upscale(
+    /// Encodes `pass` into `cb` (no encoder open on it): snapshots real depth/motion for frame
+    /// interpolation when enabled, then runs `9-check`'s compare or `9`/`6-mfx`'s upscale (unless
+    /// `pass.capture_only`).
+    pub(crate) fn encode_upscale(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         pass: &UpscalePass<Rc<Texture>>,
         order: Option<&Order<'_>>,
     ) {
+        if self.interp_capture.get() || pass.capture_only {
+            self.interp_inputs.borrow_mut().capture_with_order(
+                &self.dev,
+                cb,
+                &pass.depth.tex,
+                &pass.motion.tex,
+                crate::present_interp::CaptureMeta {
+                    depth_reversed: TITLE_DEPTH_REVERSED,
+                    motion_scale: TITLE_MOTION_SCALE,
+                    jitter: pass.jitter,
+                    reset: pass.reset,
+                },
+                |blit| {
+                    if let Some(o) = order {
+                        o.wait_blit(blit);
+                    }
+                },
+                |blit| {
+                    if let Some(o) = order {
+                        o.update_blit(blit);
+                        o.barrier();
+                    }
+                },
+            );
+        }
+        if pass.capture_only {
+            return;
+        }
         if !pass.replace {
             return self.encode_upscale_check(cb, pass, order);
         }

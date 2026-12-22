@@ -192,6 +192,10 @@ pub struct Metal {
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
+    /// Whether `encode_upscale` should snapshot real depth/motion/metadata for frame interpolation.
+    pub(crate) interp_capture: std::cell::Cell<bool>,
+    /// Completion-owned depth/motion snapshot ring feeding `present_interp`.
+    pub(crate) interp_inputs: std::cell::RefCell<crate::present_interp::InterpInputsCapture>,
     /// `BAREMETAL_BVH_METAL_AS=1|check` acceleration-structure cache (#745 E3.1).
     pub(crate) bvh_metal: std::cell::RefCell<crate::bvh_metal::BvhMetalCache>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
@@ -1165,6 +1169,8 @@ impl Metal {
             ambient: std::cell::RefCell::new(ambient),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
+            interp_capture: std::cell::Cell::new(crate::present_interp::switch_enabled()),
+            interp_inputs: Default::default(),
             bvh_metal: Default::default(),
             pipe_names: Default::default(),
             pass_timing,

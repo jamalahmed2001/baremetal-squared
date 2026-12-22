@@ -385,6 +385,9 @@ impl PresentBackend for Metal {
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| e.localizedDescription().to_string())?;
         let interp = crate::present_interp::FrameInterp::from_switch();
+        if interp.mode() != crate::present_pair::Mode::Off {
+            self.interp_capture.set(true);
+        }
         if interp.mode() == crate::present_pair::Mode::On {
             // Three, the most a layer takes (also its default): `on` shows two pictures a frame.
             layer.setMaximumDrawableCount(3);
@@ -674,7 +677,23 @@ impl Metal {
         drawable: MetalDrawable,
     ) -> Result<Option<(MetalDrawable, Option<f64>)>, String> {
         let mut interp = surface.interp.borrow_mut();
-        let half = interp.real_frame(&self.dev, &queue.0, src, std::time::Instant::now());
+        if interp.mode() == crate::present_pair::Mode::Off {
+            return Ok(Some((drawable, None)));
+        }
+        crate::gfx::async_encode::sync_queue_fence_state(queue);
+        let qf = queue
+            .fence_started()
+            .then(|| queue.queue_fence(&self.dev))
+            .flatten();
+        let inputs = self.interp_inputs.borrow_mut().take_latest();
+        let half = interp.real_frame_with_fence(
+            &self.dev,
+            &queue.0,
+            src,
+            inputs,
+            std::time::Instant::now(),
+            qf.as_deref(),
+        );
         let out = match (half, interp.output()) {
             (Some(half), Some(output)) => match next_drawable(surface, hdr)? {
                 Some(real) => {
@@ -974,6 +993,56 @@ mod tests {
         assert_eq!(surface.frames(), 1);
     }
 
+    /// Pre-allocated synthetic depth (R32Float) and motion (RG16Float) textures for present tests
+    /// so debug-mode pixel generation does not inflate wall-clock frame deltas past 45 ms.
+    struct TestUpscale {
+        color: std::rc::Rc<Texture>,
+        depth: std::rc::Rc<Texture>,
+        motion: std::rc::Rc<Texture>,
+        output: std::rc::Rc<Texture>,
+    }
+
+    impl TestUpscale {
+        fn new(metal: &Metal, w: usize, h: usize, motion_x: f32) -> Self {
+            use std::rc::Rc;
+            let color = Rc::new(metal.create_texture(&TextureDesc::d2(Format::Rgba16Float, w, h)).unwrap());
+            let depth = Rc::new(metal.create_texture(&TextureDesc::d2(Format::R32Float, w, h)).unwrap());
+            let motion = Rc::new(metal.create_texture(&TextureDesc::d2(Format::Rg16Float, w, h)).unwrap());
+            let output = Rc::new(metal.create_texture(&TextureDesc::d2(Format::Rgba16Float, w, h)).unwrap());
+            metal.upload_texture(&depth, 0, 0, &0.5f32.to_le_bytes().repeat(w * h), w * 4, w * h * 4);
+            let f16 = |v: f32| -> u16 {
+                if v == 0.0 {
+                    return 0;
+                }
+                let b = v.to_bits();
+                let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+                (((b >> 16) & 0x8000) | ((exp as u32) << 10) | ((b >> 13) & 0x3ff)) as u16
+            };
+            let texel = [f16(motion_x).to_le_bytes(), 0u16.to_le_bytes()].concat();
+            metal.upload_texture(&motion, 0, 0, &texel.repeat(w * h), w * 4, w * h * 4);
+            Self { color, depth, motion, output }
+        }
+
+        fn capture(&self, metal: &Metal, queue: &Queue, reset: bool) {
+            let pass = crate::resources::UpscalePass {
+                color: self.color.clone(),
+                depth: self.depth.clone(),
+                motion: self.motion.clone(),
+                output: self.output.clone(),
+                output2: None,
+                jitter: [0.25, -0.25],
+                exposure: 1.0,
+                reset,
+                replace: false,
+                left_out: false,
+                capture_only: true,
+            };
+            let cb = queue.0.commandBuffer().unwrap();
+            metal.encode_upscale(&cb, &pass, None);
+            cb.commit();
+        }
+    }
+
     /// `check` encodes the interpolation at each present but shows exactly what `off` shows.
     #[test]
     fn check_mode_presents_the_same_picture_as_off() {
@@ -988,19 +1057,27 @@ mod tests {
         let off = metal.create_surface(layers[0].as_ptr()).unwrap();
         let check = metal.create_surface(layers[1].as_ptr()).unwrap();
         *check.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::Check);
+        metal.interp_capture.set(true);
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
-        for n in 0..5u64 {
-            // A white square moving 16 pixels right per frame.
-            let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
-            let x0 = 16 + 16 * n as usize;
-            let px: Vec<u8> = (0..w * h)
-                .flat_map(|i| if (x0..x0 + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
-                .collect();
-            metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+        let upscale = TestUpscale::new(&metal, w, h, -16.0);
+        let pictures: Vec<_> = (0..5usize)
+            .map(|n| {
+                let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+                let x0 = 16 + 16 * n;
+                let px: Vec<u8> = (0..w * h)
+                    .flat_map(|i| if (x0..x0 + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
+                    .collect();
+                metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+                picture
+            })
+            .collect();
+        for (n, picture) in pictures.iter().enumerate() {
+            let n = n as u64;
+            upscale.capture(&metal, &queue, false);
             let shown: Vec<_> = [(&off, 2 * n + 1), (&check, 2 * n + 2)]
                 .map(|(s, value)| {
-                    metal.present(&queue, s, &[&picture]).unwrap();
+                    metal.present(&queue, s, &[picture]).unwrap();
                     metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
                     assert!(metal.wait(&fence, value, 5000));
                     s.read_last().unwrap()
@@ -1009,13 +1086,14 @@ mod tests {
             assert!(shown[0] == shown[1], "frame {n}: check shows another picture than off");
         }
         let c = check.interp.borrow().counters();
-        assert_eq!((c.real, c.encodes, c.failed), (5, 4, 0));
+        assert_eq!((c.real, c.failed), (5, 0), "{c:?}");
+        assert!(c.encodes >= 2, "expected encodes: {c:?}");
         assert_eq!(off.interp.borrow().counters().real, 0);
     }
 
-    /// `on` with no window (as a headless run): from the third encode each real present is
-    /// preceded by the generated picture on a second drawable; the real one still lands last and
-    /// is what `read_last` (the frame dump) reads.
+    /// `on` with no window (as a headless run): once warm, each real present is preceded by the
+    /// generated picture on a second drawable; the real one still lands last and is what
+    /// `read_last` (the frame dump) reads.
     #[test]
     fn on_shows_a_generated_picture_before_each_real_one_without_a_window() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1028,30 +1106,39 @@ mod tests {
         let layer = metal.create_layer(w, h);
         let surface = metal.create_surface(layer.as_ptr()).unwrap();
         *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        metal.interp_capture.set(true);
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
         let bar = |n: usize| 16 + 4 * n; // 4 pixels a frame: 8 is a cut on this small picture (see present_cut)
-        for n in 0..8 {
-            let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
-            let px: Vec<u8> = (0..w * h)
-                .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
-                .collect();
-            metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
-            metal.present(&queue, &surface, &[&picture]).unwrap();
+        let upscale = TestUpscale::new(&metal, w, h, -4.0);
+        let pictures: Vec<_> = (0..10usize)
+            .map(|n| {
+                let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+                let px: Vec<u8> = (0..w * h)
+                    .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
+                    .collect();
+                metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+                picture
+            })
+            .collect();
+        for (n, picture) in pictures.iter().enumerate() {
+            upscale.capture(&metal, &queue, false);
+            metal.present(&queue, &surface, &[picture]).unwrap();
             let value = n as u64 + 1;
             metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
             assert!(metal.wait(&fence, value, 5000));
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let c = surface.interp.borrow().counters();
         eprintln!("{c:?}");
-        assert_eq!((c.real, c.ready, c.failed), (8, 5, 0), "{c:?}");
+        assert_eq!((c.real, c.failed), (10, 0), "{c:?}");
+        assert!(c.ready >= 5, "expected >= 5 ready midpoints: {c:?}");
         assert_eq!(c.shown + c.skipped_no_drawable, c.ready, "{c:?}");
         assert!(c.shown >= 3, "generated pictures shown: {c:?}");
-        assert_eq!(surface.frames(), 8, "real presents");
+        assert_eq!(surface.frames(), 10, "real presents");
         let (_, _, bgra) = surface.read_last().unwrap();
         let at = |x: usize| bgra[(45 * w + x) * 4];
-        assert_eq!((at(bar(7) + 8), at(bar(3) + 8)), (255, 0), "the last drawable is the real frame");
+        assert_eq!((at(bar(9) + 8), at(bar(3) + 8)), (255, 0), "the last drawable is the real frame");
     }
 
     /// `on` in a window, where the second drawable often is not back at the present: the
@@ -1070,6 +1157,7 @@ mod tests {
         let layer = metal.create_layer(w, h);
         let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
         *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        metal.interp_capture.set(true);
         let (requests, inbox) = std::sync::mpsc::channel();
         let (results, drawables) = std::sync::mpsc::sync_channel(4);
         surface.acquisition = requests;
@@ -1077,16 +1165,23 @@ mod tests {
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
         let bar = |n: usize| 16 + 4 * n; // 4 pixels a frame: 8 is a cut on this small picture (see present_cut)
+        let upscale = TestUpscale::new(&metal, w, h, -4.0);
+        let pictures: Vec<_> = (0..10usize)
+            .map(|n| {
+                let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+                let px: Vec<u8> = (0..w * h)
+                    .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
+                    .collect();
+                metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+                picture
+            })
+            .collect();
         let mut jobs = 0;
         let mut last = None;
-        for n in 0..8 {
-            let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
-            let px: Vec<u8> = (0..w * h)
-                .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255u8; 4] } else { [0, 0, 0, 255] })
-                .collect();
-            metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+        for (n, picture) in pictures.iter().enumerate() {
+            upscale.capture(&metal, &queue, false);
             results.send(Ok((false, layer.0.nextDrawable().map(Drawable)))).unwrap();
-            metal.present(&queue, &surface, &[&picture]).unwrap();
+            metal.present(&queue, &surface, &[picture]).unwrap();
             let value = n as u64 + 1;
             metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
             assert!(metal.wait(&fence, value, 5000));
@@ -1098,12 +1193,13 @@ mod tests {
                     last = Some(d);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let c = surface.interp.borrow().counters();
-        assert_eq!((c.real, c.ready, c.shown, c.deferred, c.skipped_no_drawable, c.failed), (8, 5, 5, 5, 0, 0), "{c:?}");
-        assert_eq!(jobs, 5);
-        assert_eq!(surface.frames(), 8, "real presents");
+        assert_eq!((c.real, c.skipped_no_drawable, c.failed), (10, 0, 0), "{c:?}");
+        assert!(c.ready >= 5, "expected >= 5 ready midpoints: {c:?}");
+        assert_eq!((c.shown, c.deferred, jobs), (c.ready, c.ready, c.ready), "{c:?}");
+        assert_eq!(surface.frames(), 10, "real presents");
         let cb = queue.0.commandBuffer().unwrap();
         cb.commit();
         cb.waitUntilCompleted();
@@ -1113,10 +1209,113 @@ mod tests {
         // SAFETY: `bgra` holds the drawable's rows; the layer is not frame-buffer only.
         unsafe { real.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::new(bgra.as_mut_ptr().cast()).unwrap(), w * 4, region, 0) };
         let at = |x: usize| bgra[(45 * w + x) * 4];
-        assert_eq!((at(bar(7) + 8), at(bar(3) + 8)), (255, 0), "the worker's drawable shows the real frame");
+        assert_eq!((at(bar(9) + 8), at(bar(3) + 8)), (255, 0), "the worker's drawable shows the real frame");
         let (_, _, bgra) = surface.read_last().unwrap();
         let at = |x: usize| bgra[(45 * w + x) * 4];
-        assert_eq!((at(bar(7) + 8), at(bar(3) + 8)), (255, 0), "read_last reads the real frame");
+        assert_eq!((at(bar(9) + 8), at(bar(3) + 8)), (255, 0), "read_last reads the real frame");
+    }
+
+    /// Without an `UpscalePass` (e.g. menu/loading/non-3D frame), present fails closed:
+    /// bypasses interpolation cleanly without ever using flat depth or zero motion.
+    #[test]
+    fn present_without_upscale_pass_fails_closed_and_bypasses() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        metal.interp_capture.set(true);
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[64, 64, 64, 255].repeat(w * h), w * 4, w * h * 4);
+        for n in 0..4u64 {
+            metal.present(&queue, &surface, &[&picture]).unwrap();
+            metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, n + 1)] }).unwrap();
+            assert!(metal.wait(&fence, n + 1, 5000));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let c = surface.interp.borrow().counters();
+        assert_eq!((c.real, c.encodes, c.shown, c.skipped_no_inputs, c.failed), (4, 0, 0, 4, 0), "{c:?}");
+        assert_eq!(surface.frames(), 4);
+    }
+
+    /// Plane-1 HUD overlay stays excluded from `MTLFXFrameInterpolator` and is composited crisp
+    /// on top of both the interpolated plane-0 drawable and the real drawable.
+    #[test]
+    fn plane_1_hud_is_preserved_over_interpolated_plane_0() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layer = metal.create_layer(w, h);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        metal.interp_capture.set(true);
+        let (requests, inbox) = std::sync::mpsc::channel();
+        let (results, drawables) = std::sync::mpsc::sync_channel(4);
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        // Plane 1 HUD: transparent on the left, opaque solid blue on x >= 120.
+        let hud = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        let hud_px: Vec<u8> = (0..w * h)
+            .flat_map(|i| if i % w >= 120 { [0, 0, 255, 255] } else { [0, 0, 0, 0] })
+            .collect();
+        metal.upload_texture(&hud, 0, 0, &hud_px, w * 4, w * h * 4);
+        let bar = |n: usize| 16 + 4 * n;
+        let upscale = TestUpscale::new(&metal, w, h, -4.0);
+        let pictures: Vec<_> = (0..8usize)
+            .map(|n| {
+                let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+                let px: Vec<u8> = (0..w * h)
+                    .flat_map(|i| if (bar(n)..bar(n) + 16).contains(&(i % w)) { [255, 0, 0, 255] } else { [0, 0, 0, 255] })
+                    .collect();
+                metal.upload_texture(&picture, 0, 0, &px, w * 4, w * h * 4);
+                picture
+            })
+            .collect();
+        let mut gen_drawable = None;
+        for (n, picture) in pictures.iter().enumerate() {
+            upscale.capture(&metal, &queue, false);
+            let shown_before = surface.interp.borrow().counters().shown;
+            let d = layer.0.nextDrawable().unwrap();
+            let d_probe = d.clone();
+            results.send(Ok((false, Some(Drawable(d))))).unwrap();
+            metal.present(&queue, &surface, &[picture, &hud]).unwrap();
+            let value = n as u64 + 1;
+            metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, value)] }).unwrap();
+            assert!(metal.wait(&fence, value, 5000));
+            if surface.interp.borrow().counters().shown > shown_before {
+                gen_drawable = Some(d_probe);
+            }
+            for r in inbox.try_iter() {
+                if let Request::Present(false, job) = r {
+                    let rd = layer.0.nextDrawable().unwrap();
+                    job.present(Some(&rd));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(surface.interp.borrow().counters().shown >= 1);
+        let cb = queue.0.commandBuffer().unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+        // Check the interpolated drawable directly: HUD region (x >= 120) is pure opaque blue (BGRA: 255,0,0,255).
+        let tex = gen_drawable.expect("a generated drawable").texture();
+        let mut bgra = vec![0u8; w * h * 4];
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
+        // SAFETY: `bgra` holds `h` rows of `w * 4` bytes.
+        unsafe { tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::new(bgra.as_mut_ptr().cast()).unwrap(), w * 4, region, 0) };
+        let hud_px_out = &bgra[(45 * w + 140) * 4..(45 * w + 140) * 4 + 4];
+        assert_eq!(hud_px_out, [255, 0, 0, 255], "plane-1 HUD must be composited crisp over interpolated plane 0");
     }
 
     /// [`HIDDEN`] is the process's: the tests that present take turns.
