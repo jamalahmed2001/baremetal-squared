@@ -496,7 +496,7 @@ fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
         return true;
     }
     let access = &d.heap_access;
-    if access.all_stages & STAGE_FIRST != 0 {
+    if !access.ranges_complete || access.all_stages & STAGE_FIRST != 0 {
         return true;
     }
     access.ranges.iter().any(|r| !r.fragment && r.start < r.end)
@@ -553,6 +553,234 @@ mod cb_carry_tests {
         assert!(!queue.last_enc_render());
         queue.set_last_enc_render(order.ends_render_only());
         assert!(!queue.last_enc_render());
+    }
+
+    #[test]
+    fn draw_blocks_rr_frag_wait_fails_closed_on_incomplete_ranges() {
+        let metal = Metal::new().expect("Metal device");
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                ),
+                None,
+            )
+            .expect("msl lib");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("v")).as_deref());
+        pd.setFragmentFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f")).as_deref());
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let rp = RenderPipeline::test_msl(
+            metal
+                .dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("pso"),
+        );
+        let mk_draw = |ranges_complete| Draw {
+            pipeline: &rp,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: crate::backend::HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &[],
+                ranges_complete,
+                ..Default::default()
+            },
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        };
+        assert!(
+            !draw_blocks_rr_frag_wait(&mk_draw(true)),
+            "complete fragment-only draw may use fragment-only wait"
+        );
+        assert!(
+            draw_blocks_rr_frag_wait(&mk_draw(false)),
+            "incomplete ranges must fail closed and block fragment-only wait"
+        );
+    }
+}
+
+#[cfg(test)]
+mod alpha_to_coverage_tests {
+    use super::*;
+
+    fn mk_dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        let header_len = 32 + 4 * parts.len();
+        let mut offsets = Vec::with_capacity(parts.len());
+        let mut cur = header_len;
+        for (_, data) in parts {
+            offsets.push(cur as u32);
+            cur += 8 + data.len();
+        }
+        out.extend_from_slice(&(cur as u32).to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        for (fourcc, data) in parts {
+            out.extend_from_slice(*fourcc);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn mk_osg1(system_values: &[u32]) -> Vec<u8> {
+        let mut part = Vec::new();
+        part.extend_from_slice(&(system_values.len() as u32).to_le_bytes());
+        part.extend_from_slice(&8u32.to_le_bytes());
+        for &sv in system_values {
+            let mut row = [0u8; 32];
+            row[12..16].copy_from_slice(&sv.to_le_bytes());
+            part.extend_from_slice(&row);
+        }
+        part
+    }
+
+    #[test]
+    fn effective_alpha_to_coverage_disables_on_sv_coverage_no_ps_or_no_color() {
+        let clean_ps = mk_dxbc(&[(b"OSG1", &mk_osg1(&[0]))]);
+        let cov_ps = mk_dxbc(&[(b"OSG1", &mk_osg1(&[0, 66]))]);
+        let base = |ps, color: &'static [Format], a2c| RenderPipelineDesc {
+            vs: &[],
+            ps,
+            vs_layout: None,
+            ps_layout: None,
+            mesh: None,
+            attributes: &[],
+            streams: &[],
+            color,
+            color_state: &[],
+            depth: None,
+            depth_test: None,
+            stencil: None,
+            cull: baremetal_backend::resources::Cull::None,
+            dual_source: false,
+            raster: baremetal_backend::resources::Raster {
+                alpha_to_coverage: a2c,
+                ..Default::default()
+            },
+        };
+        static RGBA8: [Format; 1] = [Format::Rgba8Unorm];
+        assert!(effective_alpha_to_coverage(&base(Some(&clean_ps), &RGBA8, true)));
+        assert!(!effective_alpha_to_coverage(&base(Some(&clean_ps), &RGBA8, false)));
+        assert!(
+            !effective_alpha_to_coverage(&base(Some(&cov_ps), &RGBA8, true)),
+            "D3D12 §17.18: PS writing SV_Coverage (oMask=66) disables alpha-to-coverage"
+        );
+        assert!(
+            !effective_alpha_to_coverage(&base(None, &RGBA8, true)),
+            "no pixel shader -> no SV_Target0.a -> disable alpha-to-coverage"
+        );
+        assert!(
+            !effective_alpha_to_coverage(&base(Some(&clean_ps), &[], true)),
+            "no color attachment 0 -> disable alpha-to-coverage"
+        );
+    }
+
+    #[test]
+    fn agx_sample_count_1_alpha_to_coverage_hardware_probe() {
+        let Ok(m) = Metal::new() else { return };
+        let src = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 v_full(uint id [[vertex_id]]) {
+    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+    return float4(p, 0.0, 1.0);
+}
+fragment float4 f_alpha(constant float &a [[buffer(0)]]) {
+    return float4(1.0, 1.0, 1.0, a);
+}
+struct MaskOut {
+    float4 color [[color(0)]];
+    uint mask [[sample_mask]];
+};
+fragment MaskOut f_mask_and_alpha(constant float &a [[buffer(0)]]) {
+    return MaskOut { float4(1.0, 1.0, 1.0, a), 1u };
+}
+"#;
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(src), None)
+            .expect("msl");
+        let vf = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("v_full")).unwrap();
+        let fa = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f_alpha")).unwrap();
+        let fm = lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f_mask_and_alpha")).unwrap();
+
+        let run = |ff: &ProtocolObject<dyn MTLFunction>, a2c: bool, alpha: f32| -> usize {
+            let pd = MTLRenderPipelineDescriptor::new();
+            pd.setVertexFunction(Some(&vf));
+            pd.setFragmentFunction(Some(ff));
+            unsafe {
+                pd.colorAttachments()
+                    .objectAtIndexedSubscript(0)
+                    .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            }
+            pd.setAlphaToCoverageEnabled(a2c);
+            let pso = m.dev.newRenderPipelineStateWithDescriptor_error(&pd).unwrap();
+            let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+            let q = m.dev.newCommandQueue().unwrap();
+            let cb = q.commandBuffer().unwrap();
+            let rpd = MTLRenderPassDescriptor::new();
+            unsafe {
+                let ca = rpd.colorAttachments().objectAtIndexedSubscript(0);
+                ca.setTexture(Some(&tex.tex));
+                ca.setLoadAction(MTLLoadAction::Clear);
+                ca.setStoreAction(MTLStoreAction::Store);
+                ca.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+            }
+            let enc = cb.renderCommandEncoderWithDescriptor(&rpd).unwrap();
+            enc.setRenderPipelineState(&pso);
+            unsafe {
+                enc.setFragmentBytes_length_atIndex(NonNull::from(&alpha).cast(), 4, 0);
+                enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let mut px = vec![0u8; 4 * 4 * 4];
+            m.read_texture(&tex, 0, 0, &mut px, 16, 0);
+            (0..16).filter(|&i| px[i * 4] > 0).count()
+        };
+
+        // Verify Apple Silicon AGX 1x A2C behavior: alpha<=0.5 is discarded and Metal ANDs A2C
+        // with `[[sample_mask]]` (unlike D3D12 §17.18, which disables A2C when `SV_Coverage` is written).
+        assert_eq!(run(&fa, true, 0.25), 0, "AGX 1x A2C discards alpha=0.25");
+        assert_eq!(run(&fa, true, 0.75), 16, "AGX 1x A2C keeps alpha=0.75");
+        let mask_with_a2c = run(&fm, true, 0.25);
+        let mask_no_a2c = run(&fm, false, 0.25);
+        assert_eq!(
+            mask_with_a2c, 0,
+            "control: leaving Metal A2C enabled with [[sample_mask]] kills pixels with alpha<=0.5"
+        );
+        assert_eq!(
+            mask_no_a2c, 16,
+            "with A2C disabled per D3D12 §17.18, sample_mask=1 keeps all 16 pixels"
+        );
     }
 }
 
@@ -5698,6 +5926,48 @@ fn targetless_samples(dev: &ProtocolObject<dyn MTLDevice>) -> usize {
     if dev.supportsTextureSampleCount(4) { 4 } else { 1 }
 }
 
+/// Returns `true` when the DXBC pixel shader writes `SV_Coverage` (`D3D_NAME` = 66 in `OSG1`).
+/// D3D12 §17.18 disables Alpha-to-Coverage whenever a pixel shader outputs `oMask`/`SV_Coverage`;
+/// Metal instead ANDs `alphaCoverageMask` with `[[sample_mask]]`, so we must disable A2C in the
+/// Metal pipeline descriptor when `OSG1` declares `SV_Coverage`.
+fn ps_outputs_sv_coverage(ps_dxil: Option<&[u8]>) -> bool {
+    const D3D_NAME_COVERAGE: u32 = 66;
+    let Some(dxil) = ps_dxil else {
+        return false;
+    };
+    let Some(osg1) = crate::msc::dxbc_part(dxil, b"OSG1") else {
+        return false;
+    };
+    let (Some(count_bytes), Some(off_bytes)) = (osg1.get(..4), osg1.get(4..8)) else {
+        return false;
+    };
+    let count = u32::from_le_bytes(count_bytes.try_into().unwrap()) as usize;
+    let off = u32::from_le_bytes(off_bytes.try_into().unwrap()) as usize;
+    let Some(rows_end) = count.checked_mul(32).and_then(|n| off.checked_add(n)) else {
+        return false;
+    };
+    if count > 256 || rows_end > osg1.len() {
+        return false;
+    }
+    for i in 0..count {
+        let row = &osg1[off + i * 32..off + (i + 1) * 32];
+        let sv = u32::from_le_bytes(row[12..16].try_into().unwrap());
+        if sv == D3D_NAME_COVERAGE {
+            return true;
+        }
+    }
+    false
+}
+
+/// D3D12-faithful `alphaToCoverageEnabled` for a Metal render/mesh pipeline descriptor:
+/// disabled when there is no pixel shader, no color attachment 0, or the pixel shader writes
+/// `SV_Coverage` (D3D12 §17.18).
+fn effective_alpha_to_coverage(d: &RenderPipelineDesc<'_>) -> bool {
+    d.raster.alpha_to_coverage
+        && d.ps.is_some()
+        && !d.color.is_empty()
+        && !ps_outputs_sv_coverage(d.ps)
+}
 /// Formats, write masks and blending of the colour targets.
 fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &RenderPipelineDesc<'_>) {
     for (i, f) in d.color.iter().enumerate() {
@@ -6313,7 +6583,7 @@ impl crate::metal::Compiler {
         if d.color.is_empty() && d.depth.is_none() {
             pd.setRasterSampleCount(targetless_samples(&self.dev));
         }
-        pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
+        pd.setAlphaToCoverageEnabled(effective_alpha_to_coverage(d));
         let crash_key = crash_key(d, self.msc.target_key());
         let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
@@ -8304,7 +8574,10 @@ impl Metal {
     ) -> Result<(), String> {
         let pso = self.inline_fill_pipeline()?;
         let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        // Flush both Buffer and Texture L1 (`#211` typed buffers + textures) on entry/exit because
+        // inline fills replace a separate Blit encoder whose MTLFence flushed both caches.
+        let full_scope = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+        e.memoryBarrierWithScope(full_scope);
         e.setComputePipelineState(pso);
 
         #[repr(C)]
@@ -8316,6 +8589,7 @@ impl Metal {
         }
 
         let mut i = 0;
+        let mut emitted = 0usize;
         while i < ops.len() {
             let BlitOp::Fill { dst, len, value } = &ops[i] else {
                 i += 1;
@@ -8324,6 +8598,10 @@ impl Metal {
             if *len == 0 {
                 i += 1;
                 continue;
+            }
+            if emitted > 0 {
+                // Concurrent compute encoders do not order overlapping fills without a barrier.
+                e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
             if self.gate_stats.is_some() {
                 let o = off(dst.0, dst.1);
@@ -8374,10 +8652,11 @@ impl Metal {
             }
             let threads = packed.max(1);
             e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([threads, 1, 1]));
+            emitted += 1;
             frame_time::count(Metric::Dispatches, 1);
             i = j.max(i + 1);
         }
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        e.memoryBarrierWithScope(full_scope);
         Ok(())
     }
 
@@ -9028,6 +9307,10 @@ impl Metal {
         )?;
         if let Some(o) = order {
             o.update_render(&e);
+            if parallel_submit::render_pass_writes_uav(rp) {
+                // UAV writes (e.g. vertex/indirect buffers) must block subsequent VS/OS/MS stages.
+                o.mark_wave_non_render();
+            }
         }
         if self.trace_fails {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
@@ -10591,7 +10874,7 @@ impl crate::metal::Compiler {
             pd.setDepthAttachmentPixelFormat(pixel_format(f));
             if has_stencil { pd.setStencilAttachmentPixelFormat(pixel_format(f)); }
         }
-        pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
+        pd.setAlphaToCoverageEnabled(effective_alpha_to_coverage(d));
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
         let key = mesh_crash_key(d, ms, self.msc.target_key());
@@ -11791,6 +12074,54 @@ mod inline_fill_tests {
             assert_eq!(region.ptr.add(8).read_volatile(), 0x22);
             assert_eq!(region.ptr.add(page_size() + 4).read_volatile(), 0x33);
             assert_eq!(region.ptr.add(page_size() + 5).read_volatile(), 0x33);
+        }
+    }
+
+    #[test]
+    fn inline_fill_orders_overlapping_fills_on_concurrent_encoder() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = metal() else { return };
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0, page_size());
+        }
+        let d0 = dispatch(&m, &p, &buf, at(256), at(512));
+        let d1 = dispatch(&m, &p, &buf, at(0), at(1024));
+        // Repeated overlapping fills to offset 0 (split into separate dispatches inside one
+        // concurrent encoder because the second offset rewinds to 0): final bytes must equal 0x5A.
+        let fills = vec![
+            BlitOp::Fill { dst: (&buf, at(0)), len: 16, value: 0x11 },
+            BlitOp::Fill { dst: (&buf, at(0)), len: 16, value: 0x22 },
+            BlitOp::Fill { dst: (&buf, at(0)), len: 16, value: 0x33 },
+            BlitOp::Fill { dst: (&buf, at(0)), len: 16, value: 0x5A },
+        ];
+        let passes = [
+            Pass::Compute(std::slice::from_ref(&d0)),
+            Pass::Blit(fills),
+            Pass::Compute(std::slice::from_ref(&d1)),
+        ];
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        m.test_encode_counts.set((0, 0));
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        assert_eq!(m.test_encode_counts.get().1, 0, "inline fills stayed inside compute encoder");
+        for i in 0..16 {
+            let got = unsafe { region.ptr.add(i).read_volatile() };
+            assert_eq!(got, 0x5A, "byte {i} after ordered overlapping inline fills");
+            let copied = unsafe { region.ptr.add(1024 + i).read_volatile() };
+            assert_eq!(copied, 0x5A, "second compute saw final inline fill byte {i}");
         }
     }
 

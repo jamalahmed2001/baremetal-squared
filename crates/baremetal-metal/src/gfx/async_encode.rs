@@ -1902,11 +1902,7 @@ pub(crate) fn try_enqueue_signal_event(
     let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
     let use_queue_fence = queue.fence_started();
     let wait_seq = if use_queue_fence {
-        let pending = queue.pending_event_seq();
-        if pending > 0 {
-            queue.mark_event_drained(pending);
-        }
-        pending
+        queue.pending_event_seq()
     } else {
         queue.3.get()
     };
@@ -2154,10 +2150,13 @@ fn run_signal_event_job(
                 .unwrap_or_else(|e| e.into_inner());
             *map.entry(queue_id).or_insert(fence_seed)
         };
+        // Peek (do not remove) `worker_event_seq`: when `!started`, this side-signal CB does not
+        // re-establish `qf`, so the next QFO job must still observe and wait on `pending_event`.
         let pending_event = worker_event_seq()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&queue_id)
+            .get(&queue_id)
+            .copied()
             .unwrap_or(0);
         let eff_wait = wait_seq.max(pending_event);
         let need_event_wait = eff_wait > 0 && queue_event.0.signaledValue() < eff_wait;
@@ -2185,6 +2184,12 @@ fn run_signal_event_job(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(queue_id, (true, false));
+            if pending_event > 0 {
+                worker_event_seq()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&queue_id);
+            }
         }
         cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*event.0), val);
         let ev_for_err = event.0.clone();
@@ -4943,5 +4948,39 @@ mod tests {
         sync_queue_fence_state(&q);
         assert!(q.fence_started());
         assert_eq!(q.order_state().1, 0);
+
+        // 4. After a refused-fill fallback (`worker_fence_state = (false, false)` + pending
+        //    `worker_event_seq`), `signal_event_gpu` must wait on `queue_event` WITHOUT erasing
+        //    `worker_event_seq` for the next QFO job.
+        let qid = Retained::as_ptr(&q.0) as *const u8 as usize;
+        let fallback_seq = q.3.get().saturating_add(1);
+        q.2.setSignaledValue(fallback_seq);
+        worker_fence_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(qid, (false, false));
+        worker_event_seq()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(qid, fallback_seq);
+        assert_eq!(
+            q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 3),
+            SignalEventOutcome::Signaled
+        );
+        assert!(
+            ev.waitUntilSignaledValue_timeoutMS(3, 5_000),
+            "signal_event_gpu after fallback must still signal"
+        );
+        drain();
+        assert_eq!(
+            worker_event_seq()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&qid)
+                .copied(),
+            Some(fallback_seq),
+            "signal_event_gpu with started=false must preserve worker_event_seq for the next QFO job"
+        );
+        clear_worker_fence_state(qid);
     }
 }

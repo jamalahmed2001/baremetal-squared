@@ -1376,7 +1376,7 @@ impl Binding {
     /// Whether this stage has any unbounded typed-buffer descriptor-heap accesses.
     #[inline]
     pub fn effective_unbounded_typed_buffers(&self) -> bool {
-        self.typed_buffers && self.effective_unbounded_buffers() && self.unbounded_typed_buffers
+        self.typed_buffers && self.unbounded_typed_buffers
     }
 
     /// Effective bindless UAV write domain mask (`0` when no unbounded writes, else bit 0 = buffers,
@@ -1426,8 +1426,7 @@ impl Binding {
             && shader_access.unbounded_buffers
             && !info_had_unbounded_buf;
         let unbounded_typed_buffers = info.typed_buffers
-            && unbounded_buffers
-            && (info.unbounded_typed_buffers || shader_added_unbounded_buf);
+            && (info.unbounded_typed_buffers || (unbounded_buffers && shader_added_unbounded_buf));
         let unbounded_write_mask = if !heap_access.unbounded_writes {
             0
         } else {
@@ -2252,6 +2251,7 @@ fn scan_dxil_info(
                                                     }
                                                     if may_be_typed_kind {
                                                         typed_buf_unbounded = true;
+                                                        stage_unbounded_typed_buffers = true;
                                                     }
                                                 }
                                                 match node_at(h_val, &nodes) {
@@ -2323,6 +2323,7 @@ fn scan_dxil_info(
                                                 {
                                                     has_buffer_uav = true;
                                                     typed_buf_unbounded = true;
+                                                    stage_unbounded_typed_buffers = true;
                                                 }
                                                 if texture_reads.contains(&callee)
                                                     && let Some(h) = arg(1).and_then(|id| u32::try_from(id).ok())
@@ -2347,6 +2348,7 @@ fn scan_dxil_info(
                         no_texture_writes &= unannotated.is_empty();
                         if !unannotated_binding.is_empty() {
                             typed_buf_unbounded = true;
+                            stage_unbounded_typed_buffers = true;
                         }
 
                         let node_of = |id: u32| -> Option<Node> {
@@ -5058,6 +5060,18 @@ mod title_view_cost {
         };
         assert!(raw_bindless_bounded_typed.effective_unbounded_buffers());
         assert!(!raw_bindless_bounded_typed.effective_unbounded_typed_buffers());
+
+        // Non-buffer-bindless shader with unprovable typed-buffer handle must still fail closed.
+        let unprovable_typed = Binding {
+            typed_buffers: true,
+            unbounded_buffers: false,
+            unbounded_typed_buffers: true,
+            ..Binding::default()
+        };
+        assert!(
+            unprovable_typed.effective_unbounded_typed_buffers(),
+            "unbounded_typed_buffers=true must not be masked off when unbounded_buffers=false"
+        );
     }
 
     #[test]
