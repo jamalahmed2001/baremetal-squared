@@ -1000,6 +1000,10 @@ pub struct Binding {
     /// Whether unbounded resource-heap accesses in this stage may reach buffer descriptors
     /// (propagated from `HostShader::stage_heap_access`, conservative `true` by default).
     pub unbounded_buffers: bool,
+    /// Whether unbounded resource-heap accesses in this stage may reach typed-buffer descriptors
+    /// (`false` when every typed-buffer handle is statically bounded even if raw/structured buffers
+    /// are bindless; fail-closed `true`).
+    pub unbounded_typed_buffers: bool,
     /// Bindless UAV write domain mask (`HEAP_WRITE_BUFFERS` = 1, `HEAP_WRITE_TEXTURES` = 2,
     /// `HEAP_WRITE_BOTH` = 3) when `heap_access.unbounded_writes` is true.
     pub unbounded_write_mask: u8,
@@ -1060,6 +1064,7 @@ impl Default for Binding {
             heap_access: StageHeapAccess::default(),
             unbounded_textures: true,
             unbounded_buffers: true,
+            unbounded_typed_buffers: true,
             unbounded_write_mask: baremetal_backend::backend::HEAP_WRITE_BOTH,
             buffer_only: false,
             writes_textures: true,
@@ -1368,6 +1373,12 @@ impl Binding {
         self.heap_access.unbounded && self.unbounded_buffers
     }
 
+    /// Whether this stage has any unbounded typed-buffer descriptor-heap accesses.
+    #[inline]
+    pub fn effective_unbounded_typed_buffers(&self) -> bool {
+        self.typed_buffers && self.effective_unbounded_buffers() && self.unbounded_typed_buffers
+    }
+
     /// Effective bindless UAV write domain mask (`0` when no unbounded writes, else bit 0 = buffers,
     /// bit 1 = textures; fail-closed to `HEAP_WRITE_BOTH` if unproved).
     #[inline]
@@ -1387,6 +1398,8 @@ impl Binding {
         // Prefer a proven texture/buffer split from either classifier. Fail closed to buffers
         // only when an unbounded access is unannotated/unknown — never treat texture-only
         // bindless as `unbounded_buffers` just because list/shader index resolvers disagree.
+        let info_had_unbounded_buf =
+            info.heap_access.unbounded && info.heap_access.unbounded_buffers;
         let mut heap_access = info.heap_access;
         let mut unbounded_buffer_writes = info.unbounded_buffer_writes;
         let mut unbounded_texture_writes = info.unbounded_texture_writes;
@@ -1409,6 +1422,12 @@ impl Binding {
         } else {
             (heap_access.unbounded_textures, heap_access.unbounded_buffers)
         };
+        let shader_added_unbounded_buf = shader_access.any_unbounded()
+            && shader_access.unbounded_buffers
+            && !info_had_unbounded_buf;
+        let unbounded_typed_buffers = info.typed_buffers
+            && unbounded_buffers
+            && (info.unbounded_typed_buffers || shader_added_unbounded_buf);
         let unbounded_write_mask = if !heap_access.unbounded_writes {
             0
         } else {
@@ -1465,6 +1484,7 @@ impl Binding {
             heap_access,
             unbounded_textures,
             unbounded_buffers,
+            unbounded_typed_buffers,
             unbounded_write_mask,
             buffer_only: info.buffer_only,
             writes_textures: info.writes_textures,
@@ -1593,6 +1613,7 @@ pub(crate) fn combine_typed_buf_masks(
 struct DxilInfo {
     typed_buffers: bool,
     typed_buf_masks: Option<[u64; 16]>,
+    unbounded_typed_buffers: bool,
     buffer_only: bool,
     writes_textures: bool,
     unbounded_buffer_writes: bool,
@@ -1629,6 +1650,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             typed_buf_masks: None,
+            unbounded_typed_buffers: true,
             buffer_only: false,
             writes_textures: true,
             unbounded_buffer_writes: true,
@@ -1797,6 +1819,7 @@ fn scan_dxil_info(
     let mut has_buffer_uav = false;
     let mut typed_buf_masks = [0u64; 16];
     let mut typed_buf_unbounded = false;
+    let mut stage_unbounded_typed_buffers = false;
     let mut bake_buf_masks = [0u64; 16];
     let mut bake_buf_unbounded = false;
     let mut texture_indices = Vec::new();
@@ -2738,6 +2761,7 @@ fn scan_dxil_info(
                                 );
                                 if may_be_typed {
                                     typed_buf_unbounded = true;
+                                    stage_unbounded_typed_buffers = true;
                                 }
                                 if may_be_bake_buf {
                                     bake_buf_unbounded = true;
@@ -2781,6 +2805,7 @@ fn scan_dxil_info(
     Some(DxilInfo {
         typed_buffers,
         typed_buf_masks,
+        unbounded_typed_buffers: typed_buffers && (!complete || stage_unbounded_typed_buffers),
         buffer_only: buffer_only && complete,
         writes_textures: !(no_texture_writes && complete),
         unbounded_buffer_writes,
@@ -5021,6 +5046,18 @@ mod title_view_cost {
         assert!(fail_closed.unbounded_textures);
         assert!(fail_closed.unbounded_buffers);
         assert!(fail_closed.effective_unbounded_buffers());
+        assert!(
+            fail_closed.effective_unbounded_typed_buffers(),
+            "incomplete/empty DXIL must fail closed on effective_unbounded_typed_buffers"
+        );
+
+        let raw_bindless_bounded_typed = Binding {
+            typed_buffers: true,
+            unbounded_typed_buffers: false,
+            ..buf_only
+        };
+        assert!(raw_bindless_bounded_typed.effective_unbounded_buffers());
+        assert!(!raw_bindless_bounded_typed.effective_unbounded_typed_buffers());
     }
 
     #[test]

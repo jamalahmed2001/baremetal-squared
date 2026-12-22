@@ -125,6 +125,10 @@ pub struct HeapAccess<'a> {
     pub writes_textures: bool,
     /// Typed-buffer reads need AGX texture-L1 invalidation (`srt54558 #211`); fail-closed `true`.
     pub reads_typed_buffers: bool,
+    /// Whether any unbounded descriptor-heap access in `all_stages` may reach a typed-buffer view
+    /// (`false` when bindless indexing only hits raw/structured buffers and all typed-buffer views
+    /// are statically bounded in `ranges`). Fail-closed `true`.
+    pub unbounded_typed_buffers: bool,
     /// Whether any unbounded stage in `all_stages` may access buffer descriptors (false for
     /// texture-only bindless reads, allowing sound buffer RAW hazard elision).
     pub unbounded_buffers: bool,
@@ -172,6 +176,7 @@ impl Default for HeapAccess<'_> {
             buffer_only: false,
             writes_textures: true,
             reads_typed_buffers: true,
+            unbounded_typed_buffers: true,
             unbounded_buffers: true,
             unbounded_textures: true,
             va_aliases: true,

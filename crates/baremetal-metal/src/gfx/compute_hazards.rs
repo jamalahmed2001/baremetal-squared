@@ -1040,13 +1040,16 @@ fn heap_access_needs_tex_barrier_static(
     if access.buffer_only {
         return Some(false);
     }
-    // Pure buffer bindless (`unbounded_buffers`, `!unbounded_textures`, `!reads_typed_buffers`)
+    // Pure buffer bindless (`unbounded_buffers`, `!unbounded_textures`, `!unbounded_typed_buffers`)
     // must not invent a texture scope — fall through to root inspection instead.
     let may_touch_tex_cache = access.reads_typed_buffers
         || access.unbounded_textures
         || access.unbounded_texture_writes();
-    if may_touch_tex_cache
-        && (!access.ranges_complete || (access.all_stages != 0 && access.unbounded_buffers))
+    let unbounded_tex_or_typed = access.unbounded_textures
+        || access.unbounded_texture_writes()
+        || (access.reads_typed_buffers && access.unbounded_typed_buffers);
+    if (may_touch_tex_cache && !access.ranges_complete)
+        || (unbounded_tex_or_typed && access.all_stages != 0)
     {
         return Some(true);
     }
@@ -2069,10 +2072,13 @@ fn plan_with_mode_scratch<'d, 'r>(
                     && (is_synthetic[start]
                         || wave_narrow
                         || active[start].1.is_title())
-                    && synthetic_raw_waw_safe_despite_wave_tex(
-                        &active[since_full_start..start],
-                        &active[start..end],
-                    )
+                    && ((!owed_buf_for_typed
+                        && !wave_writes_tex
+                        && prior_has_no_typed_or_buf_tex_reads(&active[since_full_start..start]))
+                        || synthetic_raw_waw_safe_despite_wave_tex(
+                            &active[since_full_start..start],
+                            &active[start..end],
+                        ))
                 {
                     narrow = true;
                     narrowed_via_raw_waw = true;
@@ -2784,9 +2790,9 @@ fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) 
     if image_only_narrow_enabled() && dispatch_is_image_only_narrow(d) {
         return image_only_root_views_safe(d);
     }
-    // `unbounded_buffers` alone cannot invent #211 aliases without typed reads; still scan ranges
-    // below for typed/buffer-backed views. Fail closed when bindless + typed (intervals unknown).
-    let unbounded_typed = access.unbounded_buffers && access.reads_typed_buffers;
+    // `unbounded_buffers` alone cannot invent #211 aliases without unbounded typed reads; still
+    // scan ranges below for bounded typed/buffer-backed views. Fail closed when unbounded typed.
+    let unbounded_typed = access.reads_typed_buffers && access.unbounded_typed_buffers;
     if access.unbounded_texture_writes() || !access.ranges_complete || unbounded_typed {
         return false;
     }
@@ -2843,6 +2849,21 @@ fn dispatch_writes_no_buffer_backed_textures(d: &Dispatch<'_, Metal>) -> bool {
             root_texture_identity(heap, index),
             SlotTexId::NotATexture | SlotTexId::KnownRoot(_) | SlotTexId::HeapPlaced(_)
         )
+    })
+}
+
+/// True when no dispatch in `prev_wave` could have read a typed-buffer SRV or buffer-backed
+/// texture (so a buffer-only WAR barrier needs no Texture-L1 drain when `!owed_buf_for_typed`
+/// and `!owed_tex_write`).
+fn prior_has_no_typed_or_buf_tex_reads(
+    prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+) -> bool {
+    prev_wave.iter().all(|&(d, _)| {
+        super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access)
+            || (!d.heap_access.reads_typed_buffers
+                && !d.heap_access.unbounded_textures
+                && d.heap_access.ranges_complete
+                && image_only_root_views_safe(d))
     })
 }
 
@@ -3063,7 +3084,7 @@ fn collect_dispatch_typed_views(
     if writes_only && access.unbounded_texture_writes() {
         return false;
     }
-    if !writes_only && access.reads_typed_buffers && access.unbounded_buffers {
+    if !writes_only && access.reads_typed_buffers && access.unbounded_typed_buffers {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -3199,6 +3220,46 @@ fn collect_dispatch_srv_child_tex_views(
     })
 }
 
+/// Root `MTLTexture` ptrs that `prior` may have read (for targeted Texture WAR child-view flushing).
+/// Returns `None` conservatively when any prior dispatch has unbounded/incomplete/unprovable texture reads.
+fn collect_prior_tex_reads(
+    prior: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+) -> Option<Vec<usize>> {
+    let mut roots = Vec::new();
+    for &(d, _) in prior {
+        let a = d.heap_access;
+        if super::compute_barriers::shader_proven_no_texture_hazard(&a) {
+            continue;
+        }
+        if a.unbounded_textures || !a.ranges_complete {
+            return None;
+        }
+        let Some(heap) = d.heaps.resource else {
+            continue;
+        };
+        let mut unknown = false;
+        // Visit both read and write slots (`writes_only = false, reads_only = false`) because
+        // `dedup_stage_elems` folds read+write slots into `writes = true`.
+        let ok = for_each_tex_slot(d, false, false, |index| {
+            match root_texture_identity(heap, index) {
+                SlotTexId::NotATexture | SlotTexId::TypedBuffer => true,
+                SlotTexId::KnownRoot(ptr) | SlotTexId::HeapPlaced(ptr) => {
+                    push_unique_usize(&mut roots, ptr);
+                    true
+                }
+                SlotTexId::UnknownFailClosed => {
+                    unknown = true;
+                    false
+                }
+            }
+        });
+        if !ok || unknown {
+            return None;
+        }
+    }
+    Some(roots)
+}
+
 /// When `tex_only_scope` (`PlannedScope::Textures`), list only owed MTLTexture UAVs (+ views).
 /// Returns `Some((res, needs_buf_scope))`: when `needs_buf_scope` is `true`, `res` holds the exact
 /// texture/typed-view list while buffers are covered by `MTLBarrierScope::Buffers`
@@ -3235,6 +3296,9 @@ fn resolve_tex_resource_barrier_plan(
     let next_reads_typed = next
         .iter()
         .any(|&(d, _)| d.heap_access.reads_typed_buffers);
+    let next_writes_tex = next.iter().any(|&(d, _)| {
+        d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
+    });
     let raw_to_typed = owed_tex_roots.is_empty() && !owed_typed_write && next_reads_typed;
     // Textures-only scope never covers raw→typed (#211 buffer→texture L1); fail closed.
     if tex_only_scope && raw_to_typed {
@@ -3243,7 +3307,7 @@ fn resolve_tex_resource_barrier_plan(
         }
         return None;
     }
-    if owed_tex_roots.is_empty() && !owed_typed_write && !raw_to_typed {
+    if owed_tex_roots.is_empty() && !owed_typed_write && !raw_to_typed && !next_writes_tex {
         if why_trace {
             BARRIER_WHY.trb_fail_prior_tex.fetch_add(1, Relaxed);
         }
@@ -3327,7 +3391,7 @@ fn resolve_tex_resource_barrier_plan(
     let mut all_owed_views_tracked = false;
     let mut views_overflowed = false;
     if need_all_owed_views
-        && (!owed_tex_roots.is_empty() || owed_typed_write || raw_to_typed)
+        && (!owed_tex_roots.is_empty() || owed_typed_write || raw_to_typed || next_writes_tex)
         && !any_missing_alive
         && owed_tex_roots
             .iter()
@@ -3349,9 +3413,8 @@ fn resolve_tex_resource_barrier_plan(
         }
         return None;
     }
-    let prior_may_read_tex = prior
-        .iter()
-        .any(|&(d, _)| !super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access));
+    let prior_tex_reads = collect_prior_tex_reads(prior);
+    let prior_may_read_tex = prior_tex_reads.as_ref().is_none_or(|r| !r.is_empty());
     let mut next_written_alives_state = (Vec::<(usize, crate::metal::Alive)>::new(), false);
     let overlap_filter = prior_writes_exact.then_some(prior_writes.writes.as_slice());
     // RAW + WAR: collect next-wave read & write buffers (incl. indirect/count/root CBVs),
@@ -3359,8 +3422,8 @@ fn resolve_tex_resource_barrier_plan(
     for &(d, _) in next {
         let a = d.heap_access;
         let bindless_typed_hazard =
-            a.reads_typed_buffers && a.unbounded_buffers && !no_prior_buf_writes;
-        // Bounded typed-buffer SRVs (`reads_typed_buffers && !unbounded_buffers`) are collected
+            a.reads_typed_buffers && a.unbounded_typed_buffers && !no_prior_buf_writes;
+        // Bounded typed-buffer SRVs (`reads_typed_buffers && !unbounded_typed_buffers`) are collected
         // below by `collect_dispatch_typed_views`; when `no_prior_buf_writes`, bindless typed SRVs
         // also cannot alias any prior buffer write.
         let allow_unbounded_tex = all_owed_views_tracked && !bindless_typed_hazard;
@@ -3475,7 +3538,10 @@ fn resolve_tex_resource_barrier_plan(
             }
             return None;
         }
-        for (_, alive) in &next_alives {
+        for (ptr, alive) in &next_alives {
+            if prior_tex_reads.as_ref().is_some_and(|r| !r.contains(ptr)) {
+                continue;
+            }
             if !alive.for_each_tracked_child_view(|v| push_unique_res(&mut tex_res, v)) {
                 if why_trace {
                     BARRIER_WHY.trb_fail_overflow_views.fetch_add(1, Relaxed);
@@ -4967,6 +5033,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false, // image SRV only; no typed-buffer ops
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5192,6 +5259,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5221,6 +5289,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5267,6 +5336,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5296,6 +5366,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5341,6 +5412,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5370,6 +5442,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5434,6 +5507,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: true,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5533,6 +5607,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: true,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5770,6 +5845,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: true,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -5918,6 +5994,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 untracked_resources: false,
                 untracked_writes: false,
                 unbounded_buffers: false,
@@ -6112,6 +6189,7 @@ mod tests {
                 buffer_only,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -6226,6 +6304,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -6351,6 +6430,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -6473,6 +6553,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: true,
@@ -6587,6 +6668,7 @@ mod tests {
                 buffer_only,
                 writes_textures,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -6700,6 +6782,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -6806,6 +6889,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: reads_typed && unbounded,
                 unbounded_buffers: unbounded,
                 unbounded_textures: false,
                 va_aliases: true,
@@ -6971,6 +7055,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: true,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -7066,6 +7151,7 @@ mod tests {
                 buffer_only,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -7179,6 +7265,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: reads_typed && unbounded,
                 unbounded_buffers: unbounded,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -7321,6 +7408,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: unbounded,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -7416,6 +7504,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: reads_typed && unbounded,
                 unbounded_buffers: unbounded,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -7524,6 +7613,7 @@ mod tests {
                 buffer_only,
                 writes_textures,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: true,
@@ -7695,6 +7785,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: reads_typed && reads_typed,
                 unbounded_buffers: reads_typed,
                 unbounded_textures: false,
                 va_aliases: guest,
@@ -7906,6 +7997,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -8219,6 +8311,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -8344,6 +8437,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -8506,6 +8600,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -8668,6 +8763,7 @@ mod tests {
                 buffer_only,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -8793,6 +8889,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: all_stages != 0,
                 va_aliases: false,
@@ -8994,6 +9091,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -9215,6 +9313,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -9406,6 +9505,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -9536,6 +9636,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -9636,6 +9737,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers,
                 unbounded_textures: all_stages != 0 && !unbounded_buffers,
                 va_aliases: false,
@@ -9718,6 +9820,7 @@ mod tests {
         let mk_typed = |pipe, ranges, roots, all_stages, unbounded_buffers| {
             let mut d = mk(pipe, ranges, roots, all_stages, unbounded_buffers);
             d.heap_access.reads_typed_buffers = true;
+            d.heap_access.unbounded_typed_buffers = unbounded_buffers;
             d
         };
         let bindless_typed = [
@@ -9821,6 +9924,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -9972,6 +10076,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -10086,6 +10191,7 @@ mod tests {
             buffer_only: false,
             writes_textures: false,
             reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
             unbounded_buffers: true,
             unbounded_textures: false,
             va_aliases: false,
@@ -10209,6 +10315,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: true,
+                unbounded_typed_buffers: unbounded,
                 unbounded_buffers: unbounded,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -10312,6 +10419,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: unbounded_buf,
                 unbounded_textures: unbounded_tex,
                 va_aliases: false,
@@ -10413,6 +10521,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: (mask & HEAP_WRITE_TEXTURES) != 0,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: (mask & HEAP_WRITE_BUFFERS) != 0,
                 unbounded_textures: unbounded_tex,
                 va_aliases: false,
@@ -10500,6 +10609,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -10624,6 +10734,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases,
@@ -10795,6 +10906,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -10916,6 +11028,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -11136,6 +11249,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -11254,6 +11368,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: unbounded_tex,
                 va_aliases: false,
@@ -11357,6 +11472,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -11504,6 +11620,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: (reads_typed) && (unbounded_buf),
                 unbounded_buffers: unbounded_buf,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -11608,6 +11725,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -11741,6 +11859,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -11918,6 +12037,7 @@ mod tests {
                 buffer_only,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: unbound_tex,
                 va_aliases: false,
@@ -11989,6 +12109,7 @@ mod tests {
                     buffer_only: false,
                     writes_textures: true,
                     reads_typed_buffers: true,
+                    unbounded_typed_buffers: true,
                     unbounded_buffers: true,
                     unbounded_textures: true,
                     va_aliases: false,
@@ -12099,6 +12220,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12128,6 +12250,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures,
                 va_aliases: false,
@@ -12286,6 +12409,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12362,6 +12486,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12394,6 +12519,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: true,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12507,6 +12633,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12595,6 +12722,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12624,6 +12752,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: true,
                 va_aliases: false,
@@ -12695,6 +12824,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12724,6 +12854,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: true,
                 va_aliases: false,
@@ -12832,6 +12963,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -12861,6 +12993,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13006,6 +13139,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13035,6 +13169,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: unbounded_tex_w,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: reads_typed,
                 unbounded_buffers: true,
                 unbounded_textures: unbounded_tex,
                 va_aliases: false,
@@ -13216,6 +13351,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13245,6 +13381,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: true,
                 unbounded_textures: true,
                 va_aliases: false,
@@ -13383,6 +13520,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: true,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13412,6 +13550,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13538,6 +13677,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13705,6 +13845,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: true,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -13734,6 +13875,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: reads_typed && unbounded_buf,
                 unbounded_buffers: unbounded_buf,
                 unbounded_textures: true,
                 va_aliases: false,
@@ -13901,6 +14043,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: (reads_typed) && (unb_buf),
                 unbounded_buffers: unb_buf,
                 unbounded_textures: unb_tex,
                 va_aliases: false,
@@ -14157,6 +14300,7 @@ mod tests {
                     buffer_only: !writes_textures,
                     writes_textures,
                     reads_typed_buffers: false,
+                    unbounded_typed_buffers: false,
                     unbounded_buffers: false,
                     unbounded_textures: false,
                     va_aliases: false,
@@ -14308,6 +14452,7 @@ mod tests {
                 buffer_only,
                 writes_textures: false,
                 reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -14442,6 +14587,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: writes_tex,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -14564,6 +14710,7 @@ mod tests {
                 buffer_only: false,
                 writes_textures: false,
                 reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
                 unbounded_buffers: false,
                 unbounded_textures: false,
                 va_aliases: false,
@@ -14586,6 +14733,406 @@ mod tests {
         assert!(
             image_only_root_views_safe(&mk(&tex_range)),
             "positive control: standalone MTLTexture in bounded read range stays image-only safe"
+        );
+    }
+
+    #[test]
+    fn raw_bindless_with_bounded_typed_buffers_narrows_and_splits_while_unbounded_typed_stays_full() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct ResetTrb;
+        impl Drop for ResetTrb {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = ResetTrb;
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        // Slot 0: raw buffer [0..64), Slot 1: typed buffer aliasing [0..64), Slot 2: typed buffer disjoint [256..320)
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        assert!(metal.write_typed_buffer(&heap, 1, &pool, base, 64, Format::R32Uint, false));
+        assert!(metal.write_typed_buffer(&heap, 2, &pool, unsafe { base.add(256) }, 64, Format::R32Uint, false));
+        let resolve = pool_resolver(&[&pool]);
+
+        let w_b0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_t_alias = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        let r_t_disjoint = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges, unbounded_buffers, reads_typed: bool, unbounded_typed, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: if unbounded_buffers { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: !reads_typed,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: unbounded_typed,
+                unbounded_buffers,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Raw bindless (`unbounded_buffers: true`) + bounded disjoint typed SRV (`unbounded_typed: false`):
+        //    proves zero Texture-L1 alias -> narrows to PlannedScope::Buffers!
+        let disjoint_chain = [
+            mk(&p1, &w_b0, false, false, false, None),
+            mk(&p2, &r_t_disjoint, true, true, false, Title),
+        ];
+        let (p_disjoint, _) = plan_with_mode(
+            &metal,
+            &disjoint_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_disjoint.planned_scope[1],
+            PlannedScope::Buffers,
+            "raw bindless with bounded disjoint typed SRV must narrow to Buffers"
+        );
+
+        // 2. Raw bindless + bounded ALIASING typed SRV: must NOT narrow to Buffers, and under
+        //    tex_resource_barriers emits exact BuffersScopePlusTexResources (not Full)!
+        let alias_chain = [
+            mk(&p1, &w_b0, false, false, false, None),
+            mk(&p2, &r_t_alias, true, true, false, Title),
+        ];
+        let (p_alias, _) = plan_with_mode(
+            &metal,
+            &alias_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_alias.planned_scope[1],
+            PlannedScope::BuffersScopePlusTexResources,
+            "raw bindless with bounded aliasing typed SRV must emit BuffersScopePlusTexResources"
+        );
+        assert!(
+            p_alias.resource_barriers[1].as_ref().is_some_and(|r| r.len() >= 2),
+            "aliasing typed SRV split barrier must list both backing buffer and TypeTextureBuffer view"
+        );
+
+        // 3. Negative control: unbounded_typed_buffers == true must fail closed to PlannedScope::Full!
+        let unbounded_typed_chain = [
+            mk(&p1, &w_b0, false, false, false, None),
+            mk(&p2, &r_t_disjoint, true, true, true, Title),
+        ];
+        let (p_ub, _) = plan_with_mode(
+            &metal,
+            &unbounded_typed_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_ub.planned_scope[1],
+            PlannedScope::Full,
+            "negative control: unbounded_typed_buffers must stay fail-closed Full"
+        );
+        assert!(p_ub.resource_barriers[1].is_none());
+    }
+
+    #[test]
+    fn readonly_prior_to_unbounded_typed_buf_writer_war_narrows_to_buffers_and_preserves_l1_on_writes() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        assert!(metal.write_typed_buffer(&heap, 1, &pool, base, 64, Format::R32Uint, false));
+        let resolve = pool_resolver(&[&pool]);
+
+        let r_b0 = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let w_b0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_t0 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges, buffer_only, reads_typed, unbounded_typed, unbounded_bufs, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: if unbounded_bufs { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: unbounded_typed,
+                unbounded_buffers: unbounded_bufs,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Wave 0 RO raw buffer -> Wave 1 raw-buffer writer + unbounded typed SRV reader -> Wave 2 RO typed SRV.
+        //    Barrier 1 has zero prior buffer/tex writes and zero prior typed reads -> narrows to Buffers!
+        //    Barrier 2 has owed_buf_for_typed == true from Wave 1 -> MUST flush AGX Texture L1!
+        let war_then_raw = [
+            mk(&p1, &r_b0, true, false, false, false, None),
+            mk(&p2, &w_b0, false, true, true, true, Title),
+            mk(&p1, &r_t0, false, true, false, false, Title),
+        ];
+        let (p_war, _) = plan_with_mode(
+            &metal,
+            &war_then_raw,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_war.planned_scope[1],
+            PlannedScope::Buffers,
+            "RO raw-buf prior -> unbounded-typed buf writer WAR must narrow to Buffers"
+        );
+        assert!(
+            matches!(p_war.planned_scope[2], PlannedScope::Textures | PlannedScope::Full),
+            "ce14c6493 control: later typed SRV after Wave 1 buffer write must still flush Texture L1, got {:?}",
+            p_war.planned_scope[2]
+        );
+
+        // 2. Negative control A: when Wave 0 wrote a raw buffer (`owed_buf_for_typed`), Barrier 1 MUST stay Full!
+        let raw_chain = [
+            mk(&p1, &w_b0, true, false, false, false, None),
+            mk(&p2, &w_b0, false, true, true, true, Title),
+        ];
+        let (p_raw, _) = plan_with_mode(
+            &metal,
+            &raw_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_raw.planned_scope[1],
+            PlannedScope::Full,
+            "negative control: prior buffer write -> unbounded typed SRV must stay Full"
+        );
+
+        // 3. Negative control B: when Wave 0 read typed buffers, Buffer WAR MUST stay Full!
+        let typed_war_chain = [
+            mk(&p1, &r_t0, false, true, false, false, None),
+            mk(&p2, &w_b0, false, true, true, true, Title),
+        ];
+        let (p_twar, _) = plan_with_mode(
+            &metal,
+            &typed_war_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_twar.planned_scope[1],
+            PlannedScope::Full,
+            "negative control: prior typed SRV read -> buffer writer WAR must stay Full"
+        );
+    }
+
+    #[test]
+    fn tex_resource_barrier_handles_next_writes_tex_war_and_filters_unrelated_prior_child_views() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc, ViewDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct ResetTrb;
+        impl Drop for ResetTrb {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = ResetTrb;
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        let tex2 = metal.create_texture(&td).unwrap();
+        let v1_child = metal
+            .create_texture_view(
+                &tex1,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Option::None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex1, 0.0);
+        metal.write_texture(&heap, 1, &v1_child, 0.0);
+        metal.write_texture(&heap, 2, &tex2, 0.0);
+        let v1_ptr = Retained::as_ptr(&v1_child.tex) as *const _ as usize;
+        let resolve = |_: u64, _: u64| Option::None;
+
+        let r_t1 = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let w_t1 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let w_t2 = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges, writes_tex, ub_bufs, ub_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: if ub_bufs || ub_tex { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: ub_bufs,
+                unbounded_textures: ub_tex,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Texture-WAR-only (`BarrierBefore::Required`, zero prior texture writes, next writes tex1):
+        //    with zero buffer writes -> PlannedScope::Textures + exact resource barrier listing tex1 + v1_child!
+        let war_same = [
+            mk(&p1, &r_t1, false, true, false, None),
+            mk(&p2, &w_t1, true, true, false, Required),
+        ];
+        let (p_same, _) = plan_with_mode(
+            &metal,
+            &war_same,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_same.planned_scope[1],
+            PlannedScope::Textures,
+            "next_writes_tex WAR barrier with no buffer writes stays Textures scope + resource barrier"
+        );
+        let res_same = p_same.resource_barriers[1]
+            .as_ref()
+            .expect("next_writes_tex WAR barrier must resolve to resource barrier");
+        assert!(
+            res_same.iter().any(|r| Retained::as_ptr(r) as *const _ as usize == v1_ptr),
+            "WAR barrier on tex1 must flush tracked child view v1_child"
+        );
+
+        // 2. Targeted WAR child-view filtering: overflow tex2's child views.
+        //    Wave 0 reads ONLY tex1 (bounded) -> Wave 1 writes tex2: prior provably never read tex2,
+        //    so tex2's overflowed child views do NOT fail closed the barrier!
+        tex2.alive.mark_child_views_overflow();
+        let war_disjoint = [
+            mk(&p1, &r_t1, false, true, false, None),
+            mk(&p2, &w_t2, true, true, false, Required),
+        ];
+        let (p_dj, _) = plan_with_mode(
+            &metal,
+            &war_disjoint,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_dj.planned_scope[1],
+            PlannedScope::Textures,
+            "bounded prior reading only tex1 resolves to Textures resource barrier on unrelated tex2 write"
+        );
+        assert!(
+            p_dj.resource_barriers[1].is_some(),
+            "bounded prior reading only tex1 must not overflow WAR child views on unrelated tex2 write"
+        );
+
+        // 3. Negative control: when Wave 0 has `unbounded_textures: true`, it MAY have read tex2 via
+        //    an overflowed child view -> MUST fail closed (`resource_barriers[1].is_none()`)!
+        let war_ub = [
+            mk(&p1, &r_t1, false, true, true, None),
+            mk(&p2, &w_t2, true, true, false, Required),
+        ];
+        let (p_ub, _) = plan_with_mode(
+            &metal,
+            &war_ub,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            p_ub.resource_barriers[1].is_none(),
+            "negative control: unbounded_textures prior + overflowed child views on next-written tex2 must fail closed"
         );
     }
 }

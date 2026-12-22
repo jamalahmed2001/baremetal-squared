@@ -447,6 +447,7 @@ mod tests {
             buffer_only: true,
             writes_textures: false,
             reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
             unbounded_buffers: true,
             unbounded_textures: false,
             va_aliases: false,

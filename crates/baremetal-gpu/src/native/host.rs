@@ -12312,6 +12312,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 .binding
                                 .as_ref()
                                 .is_none_or(|b| b.typed_buffers),
+                            unbounded_typed_buffers: pso.binding.as_ref().map_or(
+                                prep.heap_all_stages != 0,
+                                |b| prep.heap_all_stages != 0 && b.effective_unbounded_typed_buffers(),
+                            ),
                             unbounded_buffers: pso.binding.as_ref().map_or(
                                 prep.heap_all_stages != 0,
                                 |b| prep.heap_all_stages != 0 && b.effective_unbounded_buffers(),
@@ -12645,6 +12649,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     b.typed_buffers
                                         || b.ps.as_ref().is_some_and(|ps| ps.typed_buffers)
                                 }),
+                                unbounded_typed_buffers: binding.as_ref().map_or(
+                                    prep.heap_all_stages != 0,
+                                    |b| {
+                                        let vs_unbounded = (prep.heap_all_stages & STAGE_FIRST) != 0
+                                            && b.effective_unbounded_typed_buffers();
+                                        let ps_unbounded = (prep.heap_all_stages & STAGE_FRAGMENT)
+                                            != 0
+                                            && match b.ps.as_ref() {
+                                                Some(ps) => ps.effective_unbounded_typed_buffers(),
+                                                None => b.ps_heap_access.as_ref().map_or(
+                                                    true,
+                                                    StageHeapAccess::effective_unbounded_buffers,
+                                                ),
+                                            };
+                                        vs_unbounded || ps_unbounded
+                                    },
+                                ),
                                 unbounded_buffers: binding.as_ref().map_or(
                                     prep.heap_all_stages != 0,
                                     |b| {

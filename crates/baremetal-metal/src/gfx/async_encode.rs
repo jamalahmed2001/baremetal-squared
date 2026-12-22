@@ -351,6 +351,7 @@ struct OwnedDispatch {
     buffer_only: bool,
     writes_textures: bool,
     reads_typed_buffers: bool,
+    unbounded_typed_buffers: bool,
     guest_descriptors: bool,
     groups: [usize; 3],
     threads_per_group: [usize; 3],
@@ -1189,6 +1190,7 @@ impl OwnedPassBundle {
                             buffer_only: d.heap_access.buffer_only,
                             writes_textures: d.heap_access.writes_textures,
                             reads_typed_buffers: d.heap_access.reads_typed_buffers,
+                            unbounded_typed_buffers: d.heap_access.unbounded_typed_buffers,
                             guest_descriptors: d.heap_access.guest_descriptors,
                             groups: d.groups,
                             threads_per_group: d.threads_per_group,
@@ -1460,6 +1462,7 @@ impl OwnedPassBundle {
                                 buffer_only: d.buffer_only,
                                 writes_textures: d.writes_textures,
                                 reads_typed_buffers: d.reads_typed_buffers,
+                                unbounded_typed_buffers: d.unbounded_typed_buffers,
                                 guest_descriptors: d.guest_descriptors,
                                 ..HeapAccess::default()
                             },
