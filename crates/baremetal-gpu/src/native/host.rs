@@ -1209,7 +1209,7 @@ struct ForeignMissCache {
     slots: Box<[ForeignMissSlot]>,
 }
 
-const FOREIGN_MISS_SLOTS: usize = 16384;
+const FOREIGN_MISS_SLOTS: usize = 65536;
 
 impl Default for ForeignMissCache {
     fn default() -> Self {
@@ -2489,8 +2489,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let mut stale = std::mem::take(&mut *self.stale_spans_scratch.borrow_mut());
         stale.clear();
-        // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)).
-        if !no_remap {
+        // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)) and
+        // carry forward `entry_cache` so generation-only pool creates don't wipe cached buffers.
+        if no_remap {
+            let floor = self.mem_dep_floor.get();
+            let freed_views = crate::descriptor::freed_views();
+            let mut ec = self.entry_cache.borrow_mut();
+            if ec.generation >= floor && ec.generation < generation && ec.freed_views == freed_views {
+                ec.generation = generation;
+            }
+        } else {
             // Untouched mem_dep entries bump in O(1) via `pool_touched`; then raise the floor.
             self.revalidate_memory_cache(generation, own_same, pool_touched);
             for (&k, s) in self.spans.borrow_mut().iter_mut() {
@@ -4086,9 +4094,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether a mem-dep validation stamp is still current under [`Self::mem_dep_floor`].
+    /// Only generations already inspected by `refresh_spans()` (`<= span_generation`) are proven
+    /// remap-free across `[mem_dep_floor ..= span_generation]`; an uninspected `current` fails
+    /// closed unless `validated == current`.
     #[inline(always)]
     fn mem_dep_current(&self, validated: u64, current: u64) -> bool {
-        validated >= self.mem_dep_floor.get() && validated <= current
+        if validated == current {
+            return true;
+        }
+        let span_gen = self.span_generation.get();
+        span_gen != u64::MAX
+            && current <= span_gen
+            && validated >= self.mem_dep_floor.get()
+            && validated <= current
     }
 
     /// Validation for `mirror_cache` entries: checks `memory_independent`, `fixed_null`, or
@@ -5329,6 +5347,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
+            if !direct_guest {
+                match has_stamp {
+                    Some(stamp)
+                        if same_record(&stamp.record, &record)
+                            && self.stamp_current(stamp, dependencies.memory, dependencies.resources) =>
+                    {
+                        continue;
+                    }
+                    None if same_record(&record, &[0; 12])
+                        || is_freelist_slot(&record, heap.count) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let non_view = record[..4] != view_tag;
             let slot_has_views = heap.slot_has_views(index);
             if cleared_zero_skip_enabled()
@@ -5350,20 +5384,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && !slot_has_views
                 && self.foreign_miss_hit(&record)
             {
-                continue;
-            }
-            let current = if direct_guest {
-                false
-            } else {
-                match has_stamp {
-                    Some(stamp) => {
-                        same_record(&stamp.record, &record)
-                            && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
-                    }
-                    None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
-                }
-            };
-            if current {
                 continue;
             }
             // Foreign/empty non-view pending: skip without Quick::General. Direct guest: never.
@@ -5423,6 +5443,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 .as_mut()
                                 .is_none_or(|cur| cur.get(index).is_none()))
                     {
+                        c.observed_frame.set(cache.touch());
                         let hit_idx = hits.len() as u32;
                         hits.push(Rc::clone(c));
                         Quick::Cached(hit_idx)
@@ -5694,6 +5715,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap_kind: HeapKind,
                     deps: table_clean::Dependencies,
                     mem_dep_floor: u64,
+                    span_gen: u64,
                     view_tag: u32,
                 }
                 // SAFETY: workers only perform immutable reads on the ctx targets and volatile heap
@@ -5732,6 +5754,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap_kind: heap.kind,
                     deps: dependencies,
                     mem_dep_floor: self.mem_dep_floor.get(),
+                    span_gen: self.span_generation.get(),
                     view_tag,
                 };
                 let mut part_ranges = self
@@ -5853,73 +5876,74 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         let has_stamp = cur.get(index);
-                        let non_view = record_tag(&record) != ctx.view_tag;
-                        let slot_has_views = sv_ref
-                            .get(index >> 6)
-                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
-                        let is_cz = cz_ref
-                            .get(index >> 6)
-                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
-                        if ctx.cz_skip
-                            && cleared_zero_non_view_skip(
-                                &record,
-                                has_stamp.is_some(),
-                                false,
-                                false,
-                                is_cz,
-                                slot_has_views,
-                            )
-                        {
-                            continue;
-                        }
-                        if non_view
-                            && has_stamp.is_none()
-                            && !slot_has_views
-                            && unsafe { &*ctx.foreign_miss }.contains(&record)
-                        {
-                            continue;
-                        }
-                        let unchanged = match has_stamp {
+                        let mem_ok = |validated: u64| {
+                            validated == ctx.deps.memory
+                                || (ctx.span_gen != u64::MAX
+                                    && ctx.deps.memory <= ctx.span_gen
+                                    && validated >= ctx.mem_dep_floor
+                                    && validated <= ctx.deps.memory)
+                        };
+                        // Fast path (95%+ of 500k+ heap slots): skip unchanged stamped records and
+                        // unstamped zero/freelist slots BEFORE loading `slot_has_views`/`cleared_zero`
+                        // bitmaps or probing `foreign_miss`.
+                        match has_stamp {
                             Some(stamp) => {
-                                if same_record(&stamp.record, &record)
-                                    && (stamp.fixed_null()
-                                        || (stamp.memory >= ctx.mem_dep_floor
-                                            && stamp.memory <= ctx.deps.memory
+                                if same_record(&stamp.record, &record) {
+                                    if stamp.fixed_null()
+                                        || (mem_ok(stamp.memory)
                                             && (stamp.is_direct_pool()
-                                                || stamp.epoch.get() == ctx.deps.resources)))
-                                {
-                                    true
-                                } else if same_record(&stamp.record, &record)
-                                    && stamp.memory >= ctx.mem_dep_floor
-                                    && stamp.memory <= ctx.deps.memory
-                                    && !stamp.is_direct_pool()
-                                    && !ctx.resource_versions.is_null()
-                                {
-                                    // Slot index ownership is exclusive per part; StampEpoch is AtomicU64.
-                                    if let Some((key, version)) = stamp.resources()
+                                                || stamp.epoch.get() == ctx.deps.resources))
+                                    {
+                                        continue;
+                                    }
+                                    if mem_ok(stamp.memory)
+                                        && !stamp.is_direct_pool()
+                                        && !ctx.resource_versions.is_null()
+                                        && let Some((key, version)) = stamp.resources()
                                         && unsafe { &*ctx.resource_versions }
                                             .get(&key)
                                             .copied()
                                             .unwrap_or(0)
                                             == version
                                     {
+                                        // Slot index ownership is exclusive per part; StampEpoch is AtomicU64.
                                         stamp.epoch.set(ctx.deps.resources);
                                         local_revalidated += 1;
-                                        true
-                                    } else {
-                                        false
+                                        continue;
                                     }
-                                } else {
-                                    false
                                 }
                             }
                             None => {
-                                record_is_zero(&record)
+                                if record_is_zero(&record)
                                     || is_freelist_slot(&record, ctx.heap_count)
+                                {
+                                    continue;
+                                }
                             }
-                        };
-                        if unchanged {
-                            continue;
+                        }
+                        let non_view = record_tag(&record) != ctx.view_tag;
+                        let slot_has_views = sv_ref
+                            .get(index >> 6)
+                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                        if has_stamp.is_none() && non_view && !slot_has_views {
+                            if ctx.cz_skip {
+                                let is_cz = cz_ref
+                                    .get(index >> 6)
+                                    .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                                if cleared_zero_non_view_skip(
+                                    &record,
+                                    false,
+                                    false,
+                                    false,
+                                    is_cz,
+                                    false,
+                                ) {
+                                    continue;
+                                }
+                            }
+                            if unsafe { &*ctx.foreign_miss }.contains(&record) {
+                                continue;
+                            }
                         }
                         let already_pending = if !ctx.has_pending {
                             false
@@ -5960,8 +5984,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         if c.kind == ctx.heap_kind
                                             && (c.stamp.fixed_null()
                                                 || ((c.stamp.memory_independent()
-                                                    || (c.memory.get() >= ctx.mem_dep_floor
-                                                        && c.memory.get() <= ctx.deps.memory))
+                                                    || mem_ok(c.memory.get()))
                                                     && (c.stamp.epoch.get() == ctx.deps.resources
                                                         || c.stamp.resources().is_some_and(
                                                             |(key, version)| {
@@ -6178,48 +6201,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
-            let non_view = record_tag(&record) != view_tag;
-            let slot_has_views = slot_views
-                .get(index >> 6)
-                .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
-            if cleared_zero_skip_enabled()
-                && cleared_zero_non_view_skip(
-                    &record,
-                    has_stamp.is_some(),
-                    direct_guest,
-                    cleared_guest,
-                    heap.is_cleared_zero(index),
-                    slot_has_views,
-                )
-            {
-                return;
-            }
-            if non_view
-                && has_stamp.is_none()
-                && !direct_guest
-                && !cleared_guest
-                && !slot_has_views
-                && self.foreign_miss_hit(&record)
-            {
-                return;
-            }
-            let current = if direct_guest {
-                false
-            } else {
+            if !direct_guest {
                 match has_stamp {
-                    Some(stamp) => {
-                        same_record(&stamp.record, &record)
+                    Some(stamp)
+                        if same_record(&stamp.record, &record)
                             && self.stamp_current(
                                 stamp,
                                 dependencies.memory,
                                 dependencies.resources,
-                            )
+                            ) =>
+                    {
+                        return;
                     }
-                    None => record_is_zero(&record) || is_freelist_slot(&record, heap.count),
+                    None if record_is_zero(&record)
+                        || is_freelist_slot(&record, heap.count) =>
+                    {
+                        return;
+                    }
+                    _ => {}
                 }
-            };
-            if current {
-                return;
+            }
+            let non_view = record_tag(&record) != view_tag;
+            let slot_has_views = slot_views
+                .get(index >> 6)
+                .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
+            if has_stamp.is_none() && !direct_guest && !cleared_guest && !slot_has_views {
+                if cleared_zero_skip_enabled()
+                    && cleared_zero_non_view_skip(
+                        &record,
+                        false,
+                        false,
+                        false,
+                        heap.is_cleared_zero(index),
+                        false,
+                    )
+                {
+                    return;
+                }
+                if non_view && self.foreign_miss_hit(&record) {
+                    return;
+                }
             }
             let mut verify_foreign = false;
             let already_pending = if !has_pending || direct_guest || cleared_guest {
@@ -6293,11 +6314,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
                         c.stamp.epoch.set(dependencies.resources);
                     }
+                    if let Some(mc) = mirror_cache.as_deref() {
+                        c.observed_frame.set(mc.touch());
+                    }
                     let hit_idx = cached_hits.len() as u32;
                     cached_hits.push(Rc::clone(c));
                     Quick::Cached(hit_idx)
                 } else if self.cache_mirrors
-                    && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
+                    && let Some(mc) = Some(mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()))
+                    && let Some(c) = mc.get(&record)
                     && c.kind == heap.kind
                     && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
                     && c.span.is_none_or(|(key, ver)| {
@@ -6312,6 +6337,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .as_mut()
                             .is_none_or(|cur| cur.get(index).is_none()))
                 {
+                    c.observed_frame.set(mc.touch());
                     let hit_idx = cached_hits.len() as u32;
                     cached_hits.push(Rc::clone(c));
                     Quick::Cached(hit_idx)
@@ -6340,6 +6366,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(mut chunks) = parallel_hits {
             let total_hits: usize = chunks.iter().map(Vec::len).sum();
             quick.reserve(total_hits);
+            let parallel_mc = self.cache_mirrors.then(|| self.mirror_cache.borrow());
             for chunk in &chunks {
                 for hit in chunk {
                     let index = hit.index;
@@ -6354,6 +6381,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let c = unsafe { &*rc_ptr };
                             if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
                                 c.stamp.epoch.set(dependencies.resources);
+                            }
+                            if let Some(mc) = parallel_mc.as_deref() {
+                                c.observed_frame.set(mc.touch());
                             }
                             let hit_idx = cached_hits.len() as u32;
                             cached_hits.push(Rc::clone(c));
@@ -6777,8 +6807,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
         }
         let Some(view) = view else {
-            if matches!(nothing, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
-                heap.set_cleared_zero(index);
+            if matches!(nothing, Nothing::Empty | Nothing::Foreign) {
+                self.note_foreign_miss(&record);
+                if !heap.slot_has_views(index) {
+                    heap.set_cleared_zero(index);
+                } else {
+                    heap.clear_cleared_zero(index);
+                }
             } else {
                 heap.clear_cleared_zero(index);
             }
@@ -7758,12 +7793,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut need_views = false;
         {
             let mut pending = h.typed_pending.borrow_mut();
+            let cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
+            let mut writer: Option<B::HeapWriter<'_>> = None;
+            let mut cached_typed_added = 0u64;
+            #[cfg(target_os = "macos")]
+            let mut cached_count = 0u64;
             for &index in indices {
                 // The title supplied this live slot, and must not rewrite it while its command is
                 // being prepared. entry_record bounds the index and reads only a readable heap.
                 let record = self.entry_record(h, index);
                 let inline = pending.take_meta(index);
-                if !self.cached_typed(h, index, record, memory, epoch) {
+                let hit = if let Some(cache) = cache.as_deref()
+                    && let Some(c) = cache.get(&record)
+                    && self.cached_entry_current(c, memory, epoch)
+                    && let Some((entry, is_typed)) = c.typed.get()
+                {
+                    c.observed_frame.set(cache.touch());
+                    writer
+                        .get_or_insert_with(|| self.backend.begin_heap_writes(&h.heap))
+                        .write_descriptor(index, entry);
+                    cached_typed_added += u64::from(*is_typed);
+                    #[cfg(target_os = "macos")]
+                    {
+                        cached_count += 1;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !hit {
                     let resolved =
                         inline.and_then(|(meta_rec, spec)| (meta_rec == record).then_some(spec));
                     if resolved.is_none() {
@@ -7771,6 +7829,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     decoded.push((index, record, resolved));
                 }
+            }
+            drop(writer);
+            if cached_typed_added != 0 {
+                self.typed_views.set(self.typed_views.get() + cached_typed_added);
+            }
+            #[cfg(target_os = "macos")]
+            if cached_count != 0 && self.trace_mirrors {
+                frame_time::count(Metric::MirrorCached, cached_count);
             }
         }
         if need_views {
@@ -7790,9 +7856,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
             }
         }
+        let mut promoted_any = false;
         for (index, record, typed) in decoded.drain(..) {
             let Some((addr, size, format, writable)) = typed else { continue };
-            if self.cached_typed(h, index, record, memory, epoch) {
+            // Only re-probe `cached_typed` if an earlier slot in this same batch promoted & cached a record.
+            if promoted_any && self.cached_typed(h, index, record, memory, epoch) {
                 continue;
             }
             let resolved = self
@@ -7815,6 +7883,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
                 if own_key.is_none() {
                     self.cache_typed(h, index, record, typed);
+                    promoted_any = true;
                 }
             }
         }
@@ -17532,6 +17601,54 @@ mod tests {
         assert_eq!(cached_p.len(), cached_s.len());
         assert!(!quick_p.is_empty());
         let _ = (slots_p, slots_s, tmp_slot);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn entry_cache_preserved_across_no_remap_pool_bump_and_foreign_general_populates_cache() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.entry_mode.set(EntryMode::On);
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        h.refresh_spans();
+        let gen0 = h.memory.generation();
+        let mut slots = [0u32; 8 * 4];
+        let heap = h.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 4).unwrap();
+        record(heap.start, View::Constant(0x7000_0000, 256));
+        let rec = unsafe { record_loaded(heap.start) };
+        let res = h.resolve_entry(rec, 0x7000_0000, 256, None, true, None, h.resources_epoch.get());
+        assert!(res.is_some());
+        assert_eq!(h.entry_cache.borrow().map.len(), 1);
+        assert_eq!(h.entry_cache.borrow().generation, gen0);
+
+        // Generation-only pool creation (no remap): `refresh_spans` must carry `entry_cache.generation`
+        // forward so cached buffer resolutions are NOT wiped.
+        h.memory.pool_created(&PoolInfo { id: 2, base: 0x4000_0000, len: 65536, memory_entry: None });
+        let gen1 = h.memory.generation();
+        assert!(gen1 > gen0);
+        h.refresh_spans();
+        assert_eq!(h.entry_cache.borrow().generation, gen1);
+        assert_eq!(h.entry_cache.borrow().map.len(), 1);
+
+        // General path (`mirror_record_typed`) on a foreign non-view record must populate ForeignMissCache.
+        let foreign = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(!h.foreign_miss_hit(&foreign));
+        assert_eq!(
+            h.mirror_record_typed(&heap, 1, foreign, gen1, h.resources_epoch.get(), false).unwrap(),
+            false
+        );
+        assert!(
+            h.foreign_miss_hit(&foreign),
+            "general mirror_record_typed on foreign record must populate ForeignMissCache"
+        );
+        let _ = slots;
     }
 }
 
