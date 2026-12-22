@@ -81,6 +81,7 @@ pub(crate) fn conservative_hiz(container: &[u8], o: Options) -> Options {
 /// layer finds them, `crate::pipeline::is_builder_container`) gets `builder_fenced`.
 fn fenced_options(container: &[u8], o: Options) -> Options {
     let o = super::rcp_fast::configure(container, o);
+    let o = super::selective_isa::configure(container, o);
     let o = conservative_hiz(container, o);
     #[cfg(target_os = "macos")]
     return fenced_builder(builder_fenced(), container, o);
@@ -297,7 +298,7 @@ pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, Stri
 
 /// Disk-cache settings key for `container` under `o` (after per-shader option adjustments).
 #[cfg(target_os = "macos")]
-fn cache_settings_key(container: &[u8], o: Options) -> String {
+pub(super) fn cache_settings_key(container: &[u8], o: Options) -> String {
     let o = fenced_options(container, super::exposure::configure(container, o));
     cache_settings_key_for(&o)
 }
