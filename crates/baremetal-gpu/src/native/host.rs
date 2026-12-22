@@ -10484,13 +10484,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 pso,
                                 heaps,
                                 threads,
-                                indirect,
-                                count,
                                 ..
                             } => {
-                                if indirect.is_some() || count.is_some() {
-                                    return Err(());
-                                }
                                 let b = pso.binding.as_ref().ok_or(())?;
                                 let heap_count = heaps.0.as_ref().map(|h| h.count);
                                 let heap_info =
@@ -10581,14 +10576,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 root,
                                 binding,
                                 heaps,
-                                indirect,
-                                count,
                                 state,
                                 ..
                             } => {
-                                if indirect.is_some() || count.is_some() {
-                                    return Err(());
-                                }
                                 let b = binding.as_deref().ok_or(())?;
                                 let heap_count = heaps.0.as_ref().map(|h| h.count);
                                 let heap_info =
@@ -10781,6 +10771,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .map(|p| (p.keys_span.1 as usize).saturating_sub(p.keys_span.0 as usize))
                 .sum();
             scratch.resolved_bufs.reserve(key_total);
+            let mut last_strides: Option<(*const (), Rc<B::Buffer>, u64)> = None;
+            let mut last_memo: Option<(u64, &(Rc<B::Buffer>, u64))> = None;
             for i in 0..scratch.pods.len() {
                 if !scratch.pods[i].is_parallel() {
                     continue;
@@ -10795,28 +10787,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if k == PARALLEL_PREP_STRIDES_KEY {
                         // SAFETY: candidates held for this fill.
                         let cmd = unsafe { &*scratch.candidates[i].cast::<Cmd<B>>() };
-                        let heap = match cmd {
+                        let heap_opt = match cmd {
                             Cmd::Dispatch { heaps, .. } | Cmd::Draw { heaps, .. } => {
-                                match heaps.0.as_ref() {
-                                    Some(h) => h.clone(),
-                                    None => match self.host_heap() {
-                                        Ok(h) => h,
-                                        Err(_) => {
-                                            ok = false;
-                                            break;
-                                        }
-                                    },
-                                }
+                                heaps.0.as_ref()
                             }
                             _ => {
                                 ok = false;
                                 break;
                             }
                         };
-                        match self.view_strides(&heap) {
+                        let heap_key = heap_opt
+                            .map(|h| Rc::as_ptr(h) as *const ())
+                            .unwrap_or(std::ptr::null());
+                        if let Some((cached_key, ref buf, gpu)) = last_strides
+                            && cached_key == heap_key
+                        {
+                            scratch.resolved_bufs.push((buf.clone(), gpu));
+                            continue;
+                        }
+                        let pages_res = match heap_opt {
+                            Some(h) => self.view_strides(h),
+                            None => self.host_heap().and_then(|h| self.view_strides(&h)),
+                        };
+                        match pages_res {
                             Ok(pages) => {
                                 let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
-                                scratch.resolved_bufs.push((pages.buf.clone(), gpu));
+                                let buf = pages.buf.clone();
+                                scratch.resolved_bufs.push((buf.clone(), gpu));
+                                last_strides = Some((heap_key, buf, gpu));
                             }
                             Err(_) => {
                                 ok = false;
@@ -10825,8 +10823,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         continue;
                     }
+                    if let Some((lk, hit)) = last_memo
+                        && lk == k
+                    {
+                        scratch.resolved_bufs.push(hit.clone());
+                        continue;
+                    }
                     match memo.bufs.get(&k) {
-                        Some(hit) => scratch.resolved_bufs.push(hit.clone()),
+                        Some(hit) => {
+                            last_memo = Some((k, hit));
+                            scratch.resolved_bufs.push(hit.clone());
+                        }
                         None => {
                             ok = false;
                             break;
@@ -15770,6 +15777,183 @@ mod tests {
                 "stale spans_replaced must bail out to serial prepare_one"
             );
         }
+        let _ = mem;
+    }
+
+    /// Indirect + count Dispatches and Draws run through parallel POD fill and match serial bit-for-bit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_prep_indirect_and_count_dispatch_and_draw_match_serial() {
+        use baremetal_backend::resources::{DrawCall, DrawState, Topology};
+        use baremetal_shader::emit::{UserData, VIEW_STRIDES};
+        use baremetal_shader::RootType;
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        h.args_memo_on = true;
+
+        let mem = vec![0u8; 0x4_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 1,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        h.memory().mapped(0x7000_0000, 0x2_0000, &pool, 0x2000);
+        let heap = h.heap(HeapKind::Resource, 0x1000, 64).unwrap();
+
+        let binding = Binding {
+            dwords: 4,
+            user_data: vec![UserData {
+                index: 0,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 0,
+            }],
+            views: vec![(VIEW_STRIDES, super::super::list::View::Srv)],
+            heap_access: StageHeapAccess::default(),
+            ..Binding::default()
+        };
+
+        let rt = Rc::new(1usize);
+        let cmds = vec![
+            Cmd::Dispatch {
+                pso: Rc::new(ComputePso {
+                    pso: (),
+                    threads: [1, 1, 1],
+                    binding: Some(binding.clone()),
+                }),
+                root: vec![Some(Root::Constants(vec![11, 22, 33, 44]))],
+                heaps: (Some(heap.clone()), None),
+                groups: [0, 0, 0],
+                threads: [8, 1, 1],
+                indirect: Some(0x7000_0100),
+                count: Some((0x7000_0200, 2)),
+                records: (0, 1),
+            },
+            Cmd::Draw {
+                pso: Rc::new(()),
+                binding: Some(Rc::new(binding.clone())),
+                topology: Topology::Triangles,
+                root: vec![Some(Root::Constants(vec![55, 66, 77, 88]))],
+                heaps: (Some(heap.clone()), None),
+                targets: Targets {
+                    color: Rc::from([rt.clone()]),
+                    depth: None,
+                },
+                vertex: vec![],
+                index: None,
+                state: DrawState::default(),
+                call: DrawCall::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                indirect: Some(0x7000_0300),
+                count: Some((0x7000_0400, 1)),
+                records: (0, 1),
+            },
+        ];
+
+        #[derive(Clone, PartialEq, Eq, Debug)]
+        struct IndirectSnap {
+            root: Vec<u8>,
+            indirect: Option<(usize, usize)>,
+            count: Option<(usize, usize, u32)>,
+            buf_ptrs: Vec<usize>,
+            ranges: Vec<HeapRange>,
+        }
+        let snap = |p: &Prep<_>, arena: &arena::PrepArena<_>| IndirectSnap {
+            root: p.root.0.clone(),
+            indirect: p.indirect.as_ref().map(|(b, ptr)| (Rc::as_ptr(b) as usize, *ptr as usize)),
+            count: p.count.as_ref().map(|(b, ptr, idx)| (Rc::as_ptr(b) as usize, *ptr as usize, *idx)),
+            buf_ptrs: arena.prep_bufs[p.bufs.0..p.bufs.1]
+                .iter()
+                .map(|b| Rc::as_ptr(b) as usize)
+                .collect(),
+            ranges: arena.heap_ranges[p.heap_ranges.0..p.heap_ranges.1].to_vec(),
+        };
+
+        let mut serial_arena = arena::SubmitArena::default();
+        let mut serial_check = descriptor_batch::Check::default();
+        let serial: Vec<_> = cmds
+            .iter()
+            .map(|c| {
+                let p = h
+                    .prep(c, &mut serial_arena.prep, &mut serial_arena.pass, &mut serial_check)
+                    .unwrap();
+                snap(&p, &serial_arena.prep)
+            })
+            .collect();
+
+        let mut par_arena = arena::SubmitArena::default();
+        for c in &cmds {
+            par_arena
+                .parallel_prep
+                .candidates
+                .push(c as *const Cmd<_> as *const ());
+        }
+        assert!(h.parallel_prep_fill(&mut par_arena.parallel_prep, true, true));
+        for (i, pod) in par_arena.parallel_prep.pods.iter().enumerate() {
+            assert!(
+                pod.is_parallel(),
+                "indirect cmd {i} must take parallel POD path instead of falling back to serial"
+            );
+        }
+        let mut par_check = descriptor_batch::Check::default();
+        let parallel: Vec<_> = cmds
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let pod = par_arena.parallel_prep.pods[i];
+                let p = h
+                    .prep_with_pod(
+                        c,
+                        &mut par_arena.prep,
+                        &mut par_arena.pass,
+                        &mut par_check,
+                        Some((&par_arena.parallel_prep, pod)),
+                        None,
+                    )
+                    .unwrap();
+                snap(&p, &par_arena.prep)
+            })
+            .collect();
+        assert_eq!(parallel, serial, "indirect parallel prep must match serial bit-for-bit");
+
+        // Negative control: unmapped indirect address still returns Err(PrepError::Unmapped).
+        let unmapped_cmd = Cmd::Dispatch {
+            pso: Rc::new(ComputePso {
+                pso: (),
+                threads: [1, 1, 1],
+                binding: Some(binding),
+            }),
+            root: vec![Some(Root::Constants(vec![1, 2, 3, 4]))],
+            heaps: (Some(heap), None),
+            groups: [0, 0, 0],
+            threads: [8, 1, 1],
+            indirect: Some(0x9000_0000),
+            count: None,
+            records: (0, 1),
+        };
+        let mut err_arena = arena::SubmitArena::default();
+        err_arena
+            .parallel_prep
+            .candidates
+            .push(&unmapped_cmd as *const Cmd<_> as *const ());
+        assert!(h.parallel_prep_fill(&mut err_arena.parallel_prep, true, true));
+        assert!(err_arena.parallel_prep.pods[0].is_parallel());
+        let mut err_check = descriptor_batch::Check::default();
+        let err = h.prep_with_pod(
+            &unmapped_cmd,
+            &mut err_arena.prep,
+            &mut err_arena.pass,
+            &mut err_check,
+            Some((&err_arena.parallel_prep, err_arena.parallel_prep.pods[0])),
+            None,
+        );
+        assert!(err.is_err(), "unmapped indirect address must still return Err under parallel prep");
         let _ = mem;
     }
 
