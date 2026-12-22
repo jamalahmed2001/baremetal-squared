@@ -1103,7 +1103,19 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
 pub fn translate_linked(mesh: &[u8], pixel: Option<&[u8]>, options: Options)
     -> Result<(HostShader, Option<HostShader>), ShaderError>
 {
-    let (ms, ps, _) = link(mesh, pixel, options)?;
+    translate_linked_with(mesh, pixel, options, options)
+}
+
+/// [`translate_linked`] with separate [`Options`] for the mesh and pixel stages (used when a
+/// per-stage policy such as `BAREMETAL_SELECTIVE_F16_W32=denylist_cs_ps` adjusts PS options
+/// without altering `HwStage::Ms`).
+pub fn translate_linked_with(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+    mesh_options: Options,
+    pixel_options: Options,
+) -> Result<(HostShader, Option<HostShader>), ShaderError> {
+    let (ms, ps, _) = link_with(mesh, pixel, mesh_options, pixel_options)?;
     Ok((ms, ps))
 }
 
@@ -1140,12 +1152,23 @@ pub enum Fitted {
 ///
 /// The pixel program is the same in all three: the stages link by semantic.
 pub fn translate_fitted(mesh: &[u8], pixel: Option<&[u8]>, options: Options) -> Result<FittedMesh, ShaderError> {
-    let (ms, ps, reads) = link(mesh, pixel, options)?;
+    translate_fitted_with(mesh, pixel, options, options)
+}
+
+/// [`translate_fitted`] with separate [`Options`] for the mesh and pixel stages so PS-only
+/// selective ISA policies never leak into `HwStage::Ms`.
+pub fn translate_fitted_with(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+    mesh_options: Options,
+    pixel_options: Options,
+) -> Result<FittedMesh, ShaderError> {
+    let (ms, ps, reads) = link_with(mesh, pixel, mesh_options, pixel_options)?;
     let over = |s: &HostShader| mesh_footprint(&s.dxil).and_then(|f| Some((f, f.bytes()?))).filter(|f| f.1 > METAL_MESH_OUTPUT_BYTES);
     let Some((_, from)) = over(&ms) else {
         return Ok(FittedMesh { passes: vec![ms], pixel: ps, fit: Fitted::AsLinked });
     };
-    let fitted = |fit| translate_kept(mesh, options, Some(&reads), Some(HwStage::Ms), fit);
+    let fitted = |fit| translate_kept(mesh, mesh_options, Some(&reads), Some(HwStage::Ms), fit);
     let reordered = fitted(MeshFit { reorder: true, split: None })?;
     let Some((footprint, bytes)) = over(&reordered) else {
         let bytes = metal_mesh_bytes(&reordered.dxil).unwrap_or(0);
@@ -1162,11 +1185,14 @@ pub fn translate_fitted(mesh: &[u8], pixel: Option<&[u8]>, options: Options) -> 
 }
 
 /// The mesh and pixel programs linked, and the pixel inputs that were kept.
-fn link(mesh: &[u8], pixel: Option<&[u8]>, options: Options)
-    -> Result<(HostShader, Option<HostShader>, lower::KeptOutputs), ShaderError>
-{
+fn link_with(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+    mesh_options: Options,
+    pixel_options: Options,
+) -> Result<(HostShader, Option<HostShader>, lower::KeptOutputs), ShaderError> {
     let unfitted = MeshFit::default();
-    let ps = pixel.map(|p| translate_kept(p, options, None, Some(HwStage::Ps), unfitted)).transpose()?;
+    let ps = pixel.map(|p| translate_kept(p, pixel_options, None, Some(HwStage::Ps), unfitted)).transpose()?;
     if ps.as_ref().is_some_and(|p| p.stage != HwStage::Ps) {
         return Err(ShaderError::Malformed("mesh consumer is not a pixel shader"));
     }
@@ -1174,9 +1200,9 @@ fn link(mesh: &[u8], pixel: Option<&[u8]>, options: Options)
         Some(ps) => pixel_input_reads(&ps.dxil)?,
         None => lower::KeptOutputs::new(),
     };
-    let ms = translate_kept(mesh, options, Some(&reads), Some(HwStage::Ms), unfitted)?;
+    let ms = translate_kept(mesh, mesh_options, Some(&reads), Some(HwStage::Ms), unfitted)?;
     if ms.stage != HwStage::Ms { return Err(ShaderError::Malformed("mesh producer is not a mesh shader")); }
-    let ps = pixel.map(|p| translate_kept(p, options, Some(&reads), Some(HwStage::Ps), unfitted)).transpose()?;
+    let ps = pixel.map(|p| translate_kept(p, pixel_options, Some(&reads), Some(HwStage::Ps), unfitted)).transpose()?;
     Ok((ms, ps, reads))
 }
 

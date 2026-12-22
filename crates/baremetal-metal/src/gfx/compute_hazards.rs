@@ -519,24 +519,34 @@ const COVERED_SYNTHETIC: u16 = 1 << 10;
 const COVERED_TITLE: u16 = 1 << 11;
 const EXACT: u16 = 1 << 12;
 const CONSERVATIVE: u16 = 1 << 13;
+const WHOLE_BUFFER_READ: u16 = 1 << 14;
 const HARD_UNKNOWN: u16 = WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES;
 
-/// `RAW_BINDLESS` (read-only bindless buffer reads) only conflicts when the *other* wave actually
-/// writes buffers (RAW or WAR); pure read-only bindless waves never conflict with each other.
+/// Read-only buffer unknowns (`RAW_BINDLESS` for bindless buffer SRVs and `WHOLE_BUFFER_READ`
+/// for read-only root `View::Srv` buffers) only conflict when the *other* wave actually writes
+/// buffers (RAW or WAR); pure read-only waves and standalone texture-only writers never conflict
+/// with them.
 #[inline]
-fn effective_raw_bindless(
+fn effective_read_only_buf_unknown(
     prior_unknown: u16,
     prior_writes: bool,
     next_unknown: u16,
     next_writes: bool,
 ) -> u16 {
-    if ((prior_unknown & RAW_BINDLESS) != 0 && next_writes)
-        || ((next_unknown & RAW_BINDLESS) != 0 && prior_writes)
+    let prior_any_write = prior_writes || (prior_unknown & (WHOLE_BUFFER | ALL_WRITES)) != 0;
+    let next_any_write = next_writes || (next_unknown & (WHOLE_BUFFER | ALL_WRITES)) != 0;
+    let mut out = 0;
+    if ((prior_unknown & RAW_BINDLESS) != 0 && next_any_write)
+        || ((next_unknown & RAW_BINDLESS) != 0 && prior_any_write)
     {
-        RAW_BINDLESS
-    } else {
-        0
+        out |= RAW_BINDLESS;
     }
+    if ((prior_unknown & WHOLE_BUFFER_READ) != 0 && next_any_write)
+        || ((next_unknown & WHOLE_BUFFER_READ) != 0 && prior_any_write)
+    {
+        out |= WHOLE_BUFFER_READ;
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1358,8 +1368,14 @@ impl Wave {
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) {
         let access = d.heap_access;
-        if access.untracked_resources {
+        // Split writable untracked roots (`untracked_writes`: root `View::Uav` / `lock_words`)
+        // from read-only root `View::Srv` buffers (`untracked_resources && !untracked_writes`):
+        // writable roots stay in `HARD_UNKNOWN`, while read-only roots only conflict when the
+        // adjacent wave writes buffers.
+        if access.untracked_writes {
             self.unknown |= WHOLE_BUFFER;
+        } else if access.untracked_resources {
+            self.unknown |= WHOLE_BUFFER_READ;
         }
         if access.unbounded_buffer_writes() {
             self.unknown |= ALL_WRITES;
@@ -1504,7 +1520,7 @@ impl Wave {
         if ((self.unknown | next.unknown) & HARD_UNKNOWN) != 0 {
             return false;
         }
-        if effective_raw_bindless(
+        if effective_read_only_buf_unknown(
             self.unknown,
             !self.intervals.writes.is_empty(),
             next.unknown,
@@ -3645,8 +3661,8 @@ struct History {
 
 impl History {
     fn classify(&self, next: &IntervalSet, unknown: u16, legacy: u16) -> u16 {
-        let non_rb = (unknown | self.prior.unknown) & !RAW_BINDLESS;
-        let rb = effective_raw_bindless(
+        let non_rb = (unknown | self.prior.unknown) & !(RAW_BINDLESS | WHOLE_BUFFER_READ);
+        let rb = effective_read_only_buf_unknown(
             self.prior.unknown,
             !self.prior.intervals.writes.is_empty(),
             unknown,
@@ -3656,7 +3672,10 @@ impl History {
         if self.prior.intervals.conflicts_with(next) {
             flags |= EXACT;
         }
-        if flags & (EXACT | WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES | RAW_BINDLESS) != EXACT {
+        if flags
+            & (EXACT | WHOLE_BUFFER | WHOLE_BUFFER_READ | HEAP_UNKNOWN | ALL_WRITES | RAW_BINDLESS)
+            != EXACT
+        {
             flags |= CONSERVATIVE;
         }
         if self.cover_kinds & COVERED_TITLE != 0 && self.covered_title.conflicts_with(next) {
@@ -3793,7 +3812,7 @@ fn record(flags: u16) {
         (WAR, Metric::ComputeHazardWar),
         (IDENTICAL, Metric::ComputeHazardIdentical),
         (PARTIAL, Metric::ComputeHazardPartial),
-        (WHOLE_BUFFER, Metric::ComputeHazardWholeBuffer),
+        (WHOLE_BUFFER | WHOLE_BUFFER_READ, Metric::ComputeHazardWholeBuffer),
         (HEAP_UNKNOWN, Metric::ComputeHazardHeapUnknown),
         (ALL_WRITES, Metric::ComputeHazardAllWrites),
         (RAW_BINDLESS, Metric::ComputeHazardRawBindless),
@@ -13966,6 +13985,218 @@ mod tests {
                     .iter()
                     .any(|r| Retained::as_ptr(r) as *const _ as usize == pool_ptr),
             "raw_to_typed barrier must include backing pool + TypeTextureBuffer SRV view"
+        );
+    }
+
+    #[test]
+    fn whole_buffer_read_vs_write_can_join_matrix() {
+        let mut ro_root_a = Wave::default();
+        ro_root_a.unknown = WHOLE_BUFFER_READ;
+        ro_root_a.push_span(span(0, 64, false), false);
+        ro_root_a.finish();
+
+        let mut ro_root_b = Wave::default();
+        ro_root_b.unknown = WHOLE_BUFFER_READ;
+        ro_root_b.push_span(span(64, 128, false), false);
+        ro_root_b.finish();
+
+        let mut ro_bindless = Wave::default();
+        ro_bindless.unknown = RAW_BINDLESS;
+        ro_bindless.finish();
+
+        let mut tex_only_writer = Wave::default();
+        tex_only_writer.tex_writes.push(0x1000);
+        tex_only_writer.finish();
+
+        let mut buf_writer = Wave::default();
+        buf_writer.push_span(span(256, 320, true), false);
+        buf_writer.finish();
+
+        let mut rw_root = Wave::default();
+        rw_root.unknown = WHOLE_BUFFER;
+        rw_root.finish();
+
+        let mut all_buf_writes = Wave::default();
+        all_buf_writes.unknown = ALL_WRITES;
+        all_buf_writes.finish();
+
+        assert!(ro_root_a.can_join(&ro_root_b), "two read-only root SRV waves must join");
+        assert!(ro_root_a.can_join(&ro_bindless), "read-only root SRV + read-only RAW_BINDLESS must join");
+        assert!(ro_root_a.can_join(&tex_only_writer), "read-only root SRV + standalone tex UAV writer must join");
+        assert!(tex_only_writer.can_join(&ro_root_a), "standalone tex UAV writer + read-only root SRV must join");
+
+        // Negative controls: any buffer writer or writable untracked root must fail closed.
+        assert!(!buf_writer.can_join(&ro_root_a), "raw buffer writer -> read-only root SRV must keep barrier (RAW)");
+        assert!(!ro_root_a.can_join(&buf_writer), "read-only root SRV -> raw buffer writer must keep barrier (WAR)");
+        assert!(!rw_root.can_join(&ro_root_a), "WHOLE_BUFFER (untracked_writes) must stay in HARD_UNKNOWN");
+        assert!(!ro_root_a.can_join(&rw_root), "read-only root SRV -> WHOLE_BUFFER must stay fail-closed");
+        assert!(!all_buf_writes.can_join(&ro_root_a), "ALL_WRITES -> read-only root SRV must keep barrier");
+        assert!(!ro_root_a.can_join(&all_buf_writes), "read-only root SRV -> ALL_WRITES must keep barrier");
+    }
+
+    #[test]
+    fn untracked_root_srv_elides_title_barriers_across_reads_and_tex_only_writes() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        let (root_buf, _) = metal.host_buffer(256).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        metal.write_buffer(&heap, 1, &pool, base.wrapping_add(256), 64);
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 2, &tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let r_buf0 = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let w_buf1 = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        let w_tex = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+
+        struct ResetDepMode;
+        impl Drop for ResetDepMode {
+            fn drop(&mut self) {
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = ResetDepMode;
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+
+        let make_dispatch = |pipe, ranges, with_root: bool, untracked_resources: bool, untracked_writes: bool, writes_textures: bool, barrier| {
+            Dispatch {
+                pipeline: pipe,
+                root: RootArgs::default(),
+                resources: if with_root { vec![&root_buf] } else { Vec::new() },
+                heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+                heap_access: HeapAccess {
+                    all_stages: 0,
+                    all_writes: false,
+                    heap_write_mask: 0,
+                    ranges,
+                    ranges_complete: true,
+                    guest_descriptors: false,
+                    buffer_only: !writes_textures,
+                    writes_textures,
+                    reads_typed_buffers: false,
+                    unbounded_buffers: false,
+                    unbounded_textures: false,
+                    va_aliases: false,
+                    untracked_resources,
+                    untracked_writes,
+                    root_cbv_reads: &[],
+                },
+                root_heap_views: Option::None,
+                groups: [1; 3],
+                threads_per_group: [1; 3],
+                indirect: Option::None,
+                count: Option::None,
+                barrier_before: barrier,
+            }
+        };
+
+        // 1. Two read-only root `View::Srv` waves (`untracked_resources: true, untracked_writes: false`)
+        //    must join and elide the Title barrier.
+        let ro_chain = [
+            make_dispatch(&p1, &r_buf0, true, true, false, false, None),
+            make_dispatch(&p2, &r_buf0, true, true, false, false, Title),
+        ];
+        let (p_ro, _) = plan_with_mode(
+            &metal,
+            &ro_chain,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_ro.active[1].1, None,
+            "read-only root View::Srv waves must join and elide Title barrier"
+        );
+
+        // 2. Read-only root `View::Srv` wave + standalone texture-only UAV writer must join and
+        //    elide the Title barrier.
+        let tex_chain = [
+            make_dispatch(&p1, &w_tex, false, false, false, true, None),
+            make_dispatch(&p2, &r_buf0, true, true, false, false, Title),
+        ];
+        let (p_tex, _) = plan_with_mode(
+            &metal,
+            &tex_chain,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_tex.active[1].1, None,
+            "standalone texture-only UAV writer + read-only root View::Srv must join and elide Title barrier"
+        );
+
+        // 3. Negative control (RAW): raw-buffer UAV writer -> Title -> read-only root `View::Srv`
+        //    must KEEP the Title barrier.
+        let raw_chain = [
+            make_dispatch(&p1, &w_buf1, false, false, false, false, None),
+            make_dispatch(&p2, &r_buf0, true, true, false, false, Title),
+        ];
+        let (p_raw, _) = plan_with_mode(
+            &metal,
+            &raw_chain,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_raw.active[1].1, Title,
+            "negative control: raw-buffer UAV writer -> read-only root View::Srv must keep Title barrier"
+        );
+
+        // 4. Negative control (WAR): read-only root `View::Srv` -> Title -> raw-buffer UAV writer
+        //    must KEEP the Title barrier.
+        let war_chain = [
+            make_dispatch(&p1, &r_buf0, true, true, false, false, None),
+            make_dispatch(&p2, &w_buf1, false, false, false, false, Title),
+        ];
+        let (p_war, _) = plan_with_mode(
+            &metal,
+            &war_chain,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_war.active[1].1, Title,
+            "negative control: read-only root View::Srv -> raw-buffer UAV writer must keep Title barrier"
+        );
+
+        // 5. Negative control (`untracked_writes: true`): writable root `View::Uav` -> Title ->
+        //    read-only wave must KEEP the Title barrier (fail-closed `HARD_UNKNOWN`).
+        let rw_chain = [
+            make_dispatch(&p1, &r_buf0, true, true, true, false, None),
+            make_dispatch(&p2, &r_buf0, true, true, false, false, Title),
+        ];
+        let (p_rw, _) = plan_with_mode(
+            &metal,
+            &rw_chain,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_rw.active[1].1, Title,
+            "negative control: untracked_writes: true must stay in HARD_UNKNOWN and keep Title barrier"
         );
     }
 }

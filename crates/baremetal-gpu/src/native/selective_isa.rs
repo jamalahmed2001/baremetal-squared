@@ -1,7 +1,16 @@
 //! `BAREMETAL_SELECTIVE_F16_W32` (opt-in, default off): enable `Options::native_f16`
 //! (`#708`, 2x Apple9 FP16 ALU) and/or `Options::native_wave32` (`#942`, wave32 occupancy)
-//! ONLY on proven-safe heavy `HwStage::Cs` compute/RTGI shaders without touching graphics,
-//! shadow-tile, HiZ, exposure, or water-tile shaders or invalidating unrelated cache entries.
+//! selectively without touching `Vs`/`Ms`/`Gs` geometry stages, shadow-tile, HiZ, TAAU,
+//! exposure, light-cluster, or water-tile shaders.
+//!
+//! Supported values:
+//! - `0` / `off` / `false` / unset: off (bit-exact default).
+//! - `1` / `on` / `all`: 56-shader heavy `HwStage::Cs` allowlist (`native_f16 + native_wave32`).
+//! - `f16` / `w32`: same 56-shader CS allowlist with only `native_f16` or `native_wave32`.
+//! - `denylist_cs`: all `HwStage::Cs` shaders outside [`EXCLUDED_SHADERS`] (`native_f16 + native_wave32`).
+//! - `denylist_cs_ps`: all `HwStage::Cs` (`native_f16 + native_wave32`) and `HwStage::Ps`
+//!   (`native_f16` only; Metal PS already runs at native SIMD width) outside [`EXCLUDED_SHADERS`].
+//! - comma-separated hex prefixes (`[f16:|w32:|both:]<hex>`): custom CS-only override list.
 
 use std::sync::OnceLock;
 
@@ -70,18 +79,21 @@ const ALLOWLIST: [&str; 56] = [
     "ff48ee3a07a6a1c5",
 ];
 
-/// Safety denylist of 30 TAAU, motion-vector temporal reprojection, GI/contact-shadow, Wave64
-/// lockstep lighting, HiZ/occlusion-cull, 80x45/160x90 shadow-tile, exposure, water-tile,
-/// exact-RCP, irradiance-cache, ambient, and non-CS shaders that must never enter [`ALLOWLIST`]
-/// (strictly sorted `u64` prefix).
+/// Safety denylist of 33 TAAU (incl. `193dfd6c2b0480dd`), motion-vector temporal reprojection,
+/// GI/contact-shadow, Wave64 lockstep lighting, HiZ/occlusion-cull, 80x45/160x90 shadow-tile,
+/// targetless light-cluster PS (`4273011b11446435`, `5ad3a82b1c3cc63a`, `c3f65a5eb6b8cbb3`),
+/// exposure, water-tile, exact-RCP, irradiance-cache, ambient, and sensitive shaders that must
+/// never receive selective `native_f16`/`native_wave32` (strictly sorted `u64` prefix).
 const EXCLUDED_SHADERS: &[u64] = &[
     0x00fa_e014_69d3_945d,
     0x0af6_bb55_602a_bf70,
+    0x193d_fd6c_2b04_80dd,
     0x2412_6c14_dc76_19b0,
     0x24da_8a76_ee9d_2bda,
     0x2843_d1ad_7bad_2a96,
     0x2dc6_0219_2abf_6288,
     0x34fb_51b8_a031_2e82,
+    0x4273_011b_1144_6435,
     0x52f0_1bcb_9deb_1536,
     0x5463_00fd_7f19_7dfe,
     0x5833_c0c2_0c5b_ec9b,
@@ -98,6 +110,7 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0xb5c1_5e48_df87_9c61,
     0xbbda_a979_5ee2_89a6,
     0xbe6c_e5d8_49d5_1127,
+    0xc3f6_5a5e_b6b8_cbb3,
     0xc778_56cb_c8c1_e306,
     0xd3ff_7163_3430_b06d,
     0xe2a5_5bc9_fd02_a4ef,
@@ -107,10 +120,17 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0xfa22_9615_e5c0_5580,
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerStage {
+    Cs,
+    Ps,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Policy {
     Off,
     Allowlist { f16: bool, w32: bool },
+    Denylist { include_ps: bool },
     Custom(Vec<(String, bool, bool)>),
 }
 
@@ -136,6 +156,12 @@ fn parse_policy(value: Option<&str>) -> Policy {
     }
     if raw.eq_ignore_ascii_case("w32") {
         return Policy::Allowlist { f16: false, w32: true };
+    }
+    if raw.eq_ignore_ascii_case("denylist_cs") {
+        return Policy::Denylist { include_ps: false };
+    }
+    if raw.eq_ignore_ascii_case("denylist_cs_ps") {
+        return Policy::Denylist { include_ps: true };
     }
     let mut entries = Vec::new();
     for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -176,6 +202,13 @@ fn env_policy() -> &'static Policy {
                     "BAREMETAL_SELECTIVE_F16_W32: selective CS ISA allowlist active"
                 );
             }
+            Policy::Denylist { include_ps } => {
+                tracing::info!(
+                    include_ps,
+                    excluded = EXCLUDED_SHADERS.len(),
+                    "BAREMETAL_SELECTIVE_F16_W32: denylist ISA mode active"
+                );
+            }
             Policy::Custom(entries) => {
                 tracing::info!(
                     count = entries.len(),
@@ -192,20 +225,28 @@ thread_local! {
     static TEST_POLICY: std::cell::RefCell<Option<Policy>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Fail-closed stage gate: returns `true` only when `container` parses cleanly and every native
-/// program inside it is `HwStage::Cs` (never `Ps`/`Vs`/`Ms`/`Gs`/`Hs`/`Ds`).
-fn is_compute_container(container: &[u8]) -> bool {
+/// Fail-closed stage classifier: returns `Some(Cs)` iff every native program in `container` is
+/// `HwStage::Cs`, `Some(Ps)` iff every native program is `HwStage::Ps`, else `None` (never
+/// matches `Vs`/`Ms`/`Gs`/`Hs`/`Ds` or mixed/malformed containers).
+fn container_stage(container: &[u8]) -> Option<ContainerStage> {
     use baremetal_shader::{Container, FourCC, HwStage};
-    let Ok(c) = Container::parse(container) else {
-        return false;
-    };
-    let Some(part) = c.part(FourCC::DXIL).or_else(|| c.part(FourCC::ACCC)) else {
-        return false;
-    };
-    let Ok(programs) = baremetal_shader::native_programs(part.data) else {
-        return false;
-    };
-    !programs.is_empty() && programs.iter().all(|p| p.stage == HwStage::Cs)
+    let c = Container::parse(container).ok()?;
+    let part = c.part(FourCC::DXIL).or_else(|| c.part(FourCC::ACCC))?;
+    let programs = baremetal_shader::native_programs(part.data).ok()?;
+    let first = programs.first()?.stage;
+    if !programs.iter().all(|p| p.stage == first) {
+        return None;
+    }
+    match first {
+        HwStage::Cs => Some(ContainerStage::Cs),
+        HwStage::Ps => Some(ContainerStage::Ps),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn is_compute_container(container: &[u8]) -> bool {
+    container_stage(container) == Some(ContainerStage::Cs)
 }
 
 fn is_excluded(hash: &str) -> bool {
@@ -218,17 +259,35 @@ fn is_excluded(hash: &str) -> bool {
     EXCLUDED_SHADERS.binary_search(&val).is_ok()
 }
 
-fn match_policy(policy: &Policy, hash: &str) -> Option<(bool, bool)> {
+fn match_policy_for_stage(
+    policy: &Policy,
+    hash: &str,
+    stage: ContainerStage,
+) -> Option<(bool, bool)> {
     match policy {
         Policy::Off => None,
         Policy::Allowlist { f16, w32 } => {
-            if is_excluded(hash) {
+            if stage != ContainerStage::Cs || is_excluded(hash) {
                 return None;
             }
             let prefix = hash.get(..16)?;
             ALLOWLIST.binary_search(&prefix).ok().map(|_| (*f16, *w32))
         }
+        Policy::Denylist { include_ps } => {
+            if is_excluded(hash) {
+                return None;
+            }
+            match stage {
+                ContainerStage::Cs => Some((true, true)),
+                // Metal PS already runs at native SIMD width and `native_wave32` is CS-only.
+                ContainerStage::Ps if *include_ps => Some((true, false)),
+                ContainerStage::Ps => None,
+            }
+        }
         Policy::Custom(entries) => {
+            if stage != ContainerStage::Cs {
+                return None;
+            }
             let (mut f16, mut w32, mut hit) = (false, false, false);
             for (prefix, want_f16, want_w32) in entries {
                 if hash.starts_with(prefix.as_str()) {
@@ -242,17 +301,22 @@ fn match_policy(policy: &Policy, hash: &str) -> Option<(bool, bool)> {
     }
 }
 
+#[cfg(test)]
+fn match_policy(policy: &Policy, hash: &str) -> Option<(bool, bool)> {
+    match_policy_for_stage(policy, hash, ContainerStage::Cs)
+}
+
 fn configure_with(policy: &Policy, container: &[u8], mut options: Options) -> Options {
     if matches!(policy, Policy::Off) {
         return options;
     }
-    let hash = blake3::hash(container).to_hex();
-    let Some((want_f16, want_w32)) = match_policy(policy, hash.as_str()) else {
+    let Some(stage) = container_stage(container) else {
         return options;
     };
-    if !is_compute_container(container) {
+    let hash = blake3::hash(container).to_hex();
+    let Some((want_f16, want_w32)) = match_policy_for_stage(policy, hash.as_str(), stage) else {
         return options;
-    }
+    };
     if want_f16 {
         options.native_f16 = true;
     }
@@ -263,9 +327,10 @@ fn configure_with(policy: &Policy, container: &[u8], mut options: Options) -> Op
 }
 
 /// Applies selective per-shader `native_f16` / `native_wave32` overrides when
-/// `BAREMETAL_SELECTIVE_F16_W32` is active and `container` is an allowlisted `HwStage::Cs` shader.
-/// Runs inside `shaders::fenced_options` so prewarm, `cached_with`, and live translation share
-/// the exact same cache key.
+/// `BAREMETAL_SELECTIVE_F16_W32` is active and `container` matches the active stage policy.
+/// Runs inside `shaders::fenced_options` and `pipeline::linked_options` so prewarm,
+/// `cached_with`, linked PS, and live translation share isolated cache keys while leaving
+/// `Vs`/`Ms`/`Gs` untouched.
 pub(crate) fn configure(container: &[u8], options: Options) -> Options {
     #[cfg(test)]
     if let Some(out) = TEST_POLICY.with(|cell| {
@@ -292,7 +357,7 @@ mod tests {
         assert!(ALLOWLIST.iter().all(|h| {
             h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         }));
-        assert_eq!(EXCLUDED_SHADERS.len(), 30);
+        assert_eq!(EXCLUDED_SHADERS.len(), 33);
         assert!(
             EXCLUDED_SHADERS.windows(2).all(|w| w[0] < w[1]),
             "EXCLUDED_SHADERS must be strictly sorted and unique for binary_search"
@@ -304,29 +369,44 @@ mod tests {
                 "{h} overlaps EXCLUDED_SHADERS"
             );
         }
-        assert!(
-            ALLOWLIST.binary_search(&"193dfd6c2b0480dd").is_err(),
-            "TAAU prepass 193dfd6c2b0480dd must stay out of ALLOWLIST until FP16 precision is verified"
-        );
-        for temporal_or_shadow in [
+        for protected in [
             "0af6bb55602abf70",
+            "193dfd6c2b0480dd", // TAAU prepass
+            "4273011b11446435", // targetless light-cluster PS
             "52f01bcb9deb1536",
+            "5ad3a82b1c3cc63a", // targetless light-cluster PS
             "6aa2a48a0edcbc3a",
+            "c3f65a5eb6b8cbb3", // targetless light-cluster PS
             "e2a55bc9fd02a4ef",
             "fa229615e5c05580",
         ] {
             assert!(
-                ALLOWLIST.binary_search(&temporal_or_shadow).is_err(),
-                "{temporal_or_shadow} must stay out of ALLOWLIST"
+                ALLOWLIST.binary_search(&protected).is_err(),
+                "{protected} must stay out of ALLOWLIST"
             );
             assert!(
-                is_excluded(temporal_or_shadow),
-                "{temporal_or_shadow} must be in EXCLUDED_SHADERS"
+                is_excluded(protected),
+                "{protected} must be in EXCLUDED_SHADERS"
             );
             assert_eq!(
-                match_policy(&parse_policy(Some("1")), temporal_or_shadow),
+                match_policy(&parse_policy(Some("1")), protected),
                 None,
-                "{temporal_or_shadow} must be rejected by Allowlist policy"
+                "{protected} must be rejected by Allowlist policy"
+            );
+            assert_eq!(
+                match_policy_for_stage(&parse_policy(Some("denylist_cs")), protected, ContainerStage::Cs),
+                None,
+                "{protected} must be rejected by denylist_cs"
+            );
+            assert_eq!(
+                match_policy_for_stage(&parse_policy(Some("denylist_cs_ps")), protected, ContainerStage::Cs),
+                None,
+                "{protected} must be rejected by denylist_cs_ps (CS)"
+            );
+            assert_eq!(
+                match_policy_for_stage(&parse_policy(Some("denylist_cs_ps")), protected, ContainerStage::Ps),
+                None,
+                "{protected} must be rejected by denylist_cs_ps (PS)"
             );
         }
         for &excluded in EXCLUDED_SHADERS {
@@ -350,6 +430,14 @@ mod tests {
         assert_eq!(parse_policy(Some("f16")), Policy::Allowlist { f16: true, w32: false });
         assert_eq!(parse_policy(Some("w32")), Policy::Allowlist { f16: false, w32: true });
         assert_eq!(
+            parse_policy(Some("denylist_cs")),
+            Policy::Denylist { include_ps: false }
+        );
+        assert_eq!(
+            parse_policy(Some("DENYLIST_CS_PS")),
+            Policy::Denylist { include_ps: true }
+        );
+        assert_eq!(
             parse_policy(Some("f16:52f01bcb9deb1536, w32:E2A55BC9FD02A4EF, c77856cbc8c1e306, bogus")),
             Policy::Custom(vec![
                 ("52f01bcb9deb1536".into(), true, false),
@@ -372,32 +460,44 @@ mod tests {
     fn configure_gates_on_stage_and_policy_and_isolates_cache_key() {
         let cs_a = crate::pipeline::test_compute_container(&[0xBF81_0000], &[], 5);
         let cs_b = crate::pipeline::test_compute_container(&[0xBF80_0000, 0xBF81_0000], &[], 5);
-        let ps_bytes: Vec<u8> = [0xBF81_0000u32]
+        let gfx_bytes: Vec<u8> = [0xBF81_0000u32]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        let mut ps_meta = [0u8; 0x10];
-        ps_meta[12] = 0x40;
+        let mut gfx_meta = [0u8; 0x10];
+        gfx_meta[12] = 0x40;
         let ps = baremetal_shader::emit::graphics::container(
             baremetal_shader::native::HwStage::Ps,
-            &ps_bytes,
-            &ps_meta,
+            &gfx_bytes,
+            &gfx_meta,
+        )
+        .unwrap();
+        let vs = baremetal_shader::emit::graphics::container(
+            baremetal_shader::native::HwStage::Vs,
+            &gfx_bytes,
+            &gfx_meta,
         )
         .unwrap();
 
         assert!(is_compute_container(&cs_a));
         assert!(is_compute_container(&cs_b));
         assert!(!is_compute_container(&ps), "pixel container must fail CS stage gate");
+        assert_eq!(container_stage(&ps), Some(ContainerStage::Ps));
+        assert_eq!(container_stage(&vs), None, "vertex container must never match CS/PS");
         assert!(!is_compute_container(b"malformed"));
 
         let hash_cs_a = blake3::hash(&cs_a).to_hex()[..16].to_owned();
         let hash_ps = blake3::hash(&ps).to_hex()[..16].to_owned();
         let base = Options::default();
 
-        // Allowlist matching: match_policy accepts built-in hashes for "1", "f16", "w32".
+        // Allowlist matching ("1" mode stays bit-exact: 56-CS allowlist only, PS untouched).
         assert_eq!(
             match_policy(&parse_policy(Some("1")), "02824924f51520f70000"),
             Some((true, true))
+        );
+        assert_eq!(
+            match_policy_for_stage(&parse_policy(Some("1")), "02824924f51520f70000", ContainerStage::Ps),
+            None
         );
         assert_eq!(
             match_policy(&parse_policy(Some("f16")), "02824924f51520f70000"),
@@ -411,6 +511,27 @@ mod tests {
             match_policy(&parse_policy(Some("1")), "deadbeefcafebabe0000"),
             None
         );
+
+        // `denylist_cs`: enables CS outside denylist, leaves PS & VS untouched.
+        let p_deny_cs = parse_policy(Some("denylist_cs"));
+        let o_dcs_cs = configure_with(&p_deny_cs, &cs_a, base);
+        assert!(o_dcs_cs.native_f16 && o_dcs_cs.native_wave32);
+        let o_dcs_ps = configure_with(&p_deny_cs, &ps, base);
+        assert!(!o_dcs_ps.native_f16 && !o_dcs_ps.native_wave32, "denylist_cs must leave PS untouched");
+        let o_dcs_vs = configure_with(&p_deny_cs, &vs, base);
+        assert!(!o_dcs_vs.native_f16 && !o_dcs_vs.native_wave32, "denylist_cs must leave VS untouched");
+
+        // `denylist_cs_ps`: enables f16+w32 on CS, f16-only on PS, leaves VS untouched.
+        let p_deny_cs_ps = parse_policy(Some("denylist_cs_ps"));
+        let o_dcsp_cs = configure_with(&p_deny_cs_ps, &cs_a, base);
+        assert!(o_dcsp_cs.native_f16 && o_dcsp_cs.native_wave32);
+        let o_dcsp_ps = configure_with(&p_deny_cs_ps, &ps, base);
+        assert!(
+            o_dcsp_ps.native_f16 && !o_dcsp_ps.native_wave32,
+            "denylist_cs_ps must enable native_f16 only (not native_wave32) on PS"
+        );
+        let o_dcsp_vs = configure_with(&p_deny_cs_ps, &vs, base);
+        assert!(!o_dcsp_vs.native_f16 && !o_dcsp_vs.native_wave32, "denylist_cs_ps must never touch VS");
 
         // Custom policy targeting both `cs_a` and `ps`: ONLY `cs_a` changes; `ps` and `cs_b` stay untouched.
         let p_both = parse_policy(Some(&format!("{hash_cs_a},{hash_ps}")));
@@ -427,9 +548,9 @@ mod tests {
         let o_cs_b = configure_with(&p_both, &cs_b, base);
         assert!(!o_cs_b.native_f16 && !o_cs_b.native_wave32, "non-matching CS must stay untouched");
         let o_ps = configure_with(&p_both, &ps, base);
-        assert!(!o_ps.native_f16 && !o_ps.native_wave32, "PS must stay untouched even if hash listed");
+        assert!(!o_ps.native_f16 && !o_ps.native_wave32, "Custom mode must leave PS untouched");
 
-        // Cache-key isolation via `shaders::cache_settings_key`: changes ONLY for allowlisted CS.
+        // Cache-key isolation via `shaders::cache_settings_key`: changes ONLY for matched stage/policy.
         let base_key_a = super::super::shaders::cache_settings_key(&cs_a, base);
         let base_key_b = super::super::shaders::cache_settings_key(&cs_b, base);
         let base_key_ps = super::super::shaders::cache_settings_key(&ps, base);
@@ -450,6 +571,42 @@ mod tests {
         assert_ne!(opt_key_a, base_key_a, "allowlisted CS must get an isolated cache key");
         assert!(opt_key_a.contains("native_f16: true") && opt_key_a.contains("native_wave32: true"));
         assert_eq!(opt_key_b, base_key_b, "non-allowlisted CS must keep exact baseline cache key");
-        assert_eq!(opt_key_ps, base_key_ps, "PS must keep exact baseline cache key");
+        assert_eq!(opt_key_ps, base_key_ps, "PS must keep exact baseline cache key under custom CS policy");
+
+        TEST_POLICY.with(|c| *c.borrow_mut() = Some(p_deny_cs_ps));
+        let ps_key_deny = super::super::shaders::cache_settings_key(&ps, base);
+        assert_ne!(ps_key_deny, base_key_ps, "denylist_cs_ps must isolate PS cache key");
+        assert!(ps_key_deny.contains("native_f16: true") && ps_key_deny.contains("native_wave32: false"));
+
+        // Linked mesh+pixel path: `denylist_cs_ps` enables `native_f16` on linked PS only,
+        // keeps `mesh_options` untouched (`HwStage::Ms` never gets `native_f16`), and isolates
+        // `linked_settings` cleanly from baseline while keeping depth-only (None) untouched.
+        let (linked_ms_on, linked_ps_on) = crate::pipeline::linked_options(Some(&ps));
+        assert!(
+            !linked_ms_on.native_f16 && !linked_ms_on.native_wave32,
+            "linked_options must keep mesh_options untouched under denylist_cs_ps"
+        );
+        assert!(
+            linked_ps_on.native_f16 && !linked_ps_on.native_wave32,
+            "linked_options must enable native_f16 (only) on linked PS under denylist_cs_ps"
+        );
+        let (linked_ms_depth, linked_ps_depth) = crate::pipeline::linked_options(None);
+        assert_eq!(linked_ms_depth, linked_ps_depth);
+        assert!(!linked_ms_depth.native_f16 && !linked_ms_depth.native_wave32);
+
+        let linked_key_on = crate::pipeline::linked_settings(&linked_ms_on, &linked_ps_on, true);
+        let linked_key_base = crate::pipeline::linked_settings(&linked_ms_on, &linked_ms_on, true);
+        assert_ne!(linked_key_on, linked_key_base, "linked PS native_f16 must isolate linked cache key");
+        assert!(linked_key_on.contains(";mesh="), "asymmetric mesh/pixel options must encode mesh options");
+
+        // Under `denylist_cs`, linked PS stays identical to baseline (`mesh_options == pixel_options`).
+        TEST_POLICY.with(|c| *c.borrow_mut() = Some(p_deny_cs));
+        let (linked_ms_dcs, linked_ps_dcs) = crate::pipeline::linked_options(Some(&ps));
+        assert_eq!(linked_ms_dcs, linked_ps_dcs);
+        assert_eq!(
+            crate::pipeline::linked_settings(&linked_ms_dcs, &linked_ps_dcs, true),
+            linked_key_base,
+            "denylist_cs must keep linked mesh+pixel cache key bit-identical to baseline"
+        );
     }
 }
