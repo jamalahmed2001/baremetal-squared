@@ -195,17 +195,25 @@ void bm_mtl4_commit(void *mtl4_queue, void *command_buffer) {
     }
 }
 
-// Commit with a feedback handler that CPU-advances `shared_event` to `value` when the
-// workload finishes — success *or* GPU error/timeout. Queue-level `signalEvent` alone is
-// skipped when a CB hits kIOGPUCommandBufferCallbackErrorTimeout, which wedged the
-// allocator ring (busy_until never landed) and cascaded into further Timeouts.
-void bm_mtl4_commit_with_completion(
+// Commit with a feedback handler that invokes `on_complete(ctx, failed, gpu_start, gpu_end)`
+// and CPU-advances `shared_event` to `value` when the workload finishes — success *or* GPU
+// error/timeout. Queue-level `signalEvent` alone is skipped when a CB hits
+// kIOGPUCommandBufferCallbackErrorTimeout, which wedged the allocator ring and left owed
+// queue/title events unsignaled.
+typedef void (*bm_mtl4_feedback_fn)(void *ctx, bool failed, double gpu_start, double gpu_end);
+
+void bm_mtl4_commit_with_feedback(
     void *mtl4_queue,
     void *command_buffer,
     void *shared_event,
-    uint64_t value
+    uint64_t value,
+    bm_mtl4_feedback_fn on_complete,
+    void *ctx
 ) {
     if (mtl4_queue == NULL || command_buffer == NULL) {
+        if (on_complete != NULL) {
+            on_complete(ctx, true, 0.0, 0.0);
+        }
         return;
     }
     if (@available(macOS 26.0, *)) {
@@ -213,22 +221,39 @@ void bm_mtl4_commit_with_completion(
             id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
             id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
             id<MTL4CommandBuffer> bufs[1] = { cb };
-            if (shared_event == NULL || value == 0) {
+            id<MTLSharedEvent> ev =
+                (shared_event != NULL && value != 0) ? (__bridge id<MTLSharedEvent>)shared_event : nil;
+            if (ev == nil && on_complete == NULL) {
                 [q commit:bufs count:1];
                 return;
             }
             // Strong capture: feedback may run after this stack frame returns.
-            id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
             MTL4CommitOptions *opts = [MTL4CommitOptions new];
             [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-                (void)feedback;
-                if (ev.signaledValue < value) {
+                bool failed = (feedback.error != nil);
+                double gpu_start = (double)feedback.GPUStartTime;
+                double gpu_end = (double)feedback.GPUEndTime;
+                if (on_complete != NULL) {
+                    on_complete(ctx, failed, gpu_start, gpu_end);
+                }
+                if (ev != nil && ev.signaledValue < value) {
                     ev.signaledValue = value;
                 }
             }];
             [q commit:bufs count:1 options:opts];
         }
+    } else if (on_complete != NULL) {
+        on_complete(ctx, true, 0.0, 0.0);
     }
+}
+
+void bm_mtl4_commit_with_completion(
+    void *mtl4_queue,
+    void *command_buffer,
+    void *shared_event,
+    uint64_t value
+) {
+    bm_mtl4_commit_with_feedback(mtl4_queue, command_buffer, shared_event, value, NULL, NULL);
 }
 
 void bm_mtl4_enc_end(void *encoder) {
@@ -312,6 +337,23 @@ void bm_mtl4_enc_barrier(
     }
 }
 
+void bm_mtl4_enc_queue_barrier(
+    void *encoder,
+    uint64_t after_queue_stages,
+    uint64_t before_stages,
+    uint64_t visibility
+) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        [e barrierAfterQueueStages:(MTLStages)after_queue_stages
+                      beforeStages:(MTLStages)before_stages
+                 visibilityOptions:(MTL4VisibilityOptions)visibility];
+    }
+}
+
 void bm_mtl4_enc_fill_buffer(void *encoder, void *buffer, uint64_t offset, uint64_t length, uint8_t value) {
     if (encoder == NULL || buffer == NULL || length == 0) {
         return;
@@ -382,6 +424,13 @@ void bm_mtl4_cb_end(void *cb) { (void)cb; }
 void bm_mtl4_cb_use_residency_set(void *cb, void *s) { (void)cb; (void)s; }
 void *bm_mtl4_cb_compute_encoder(void *cb) { (void)cb; return NULL; }
 void bm_mtl4_commit(void *q, void *cb) { (void)q; (void)cb; }
+typedef void (*bm_mtl4_feedback_fn)(void *ctx, bool failed, double gpu_start, double gpu_end);
+void bm_mtl4_commit_with_feedback(
+    void *q, void *cb, void *ev, uint64_t v, bm_mtl4_feedback_fn on_complete, void *ctx
+) {
+    (void)q; (void)cb; (void)ev; (void)v;
+    if (on_complete != NULL) { on_complete(ctx, true, 0.0, 0.0); }
+}
 void bm_mtl4_commit_with_completion(void *q, void *cb, void *ev, uint64_t v) {
     (void)q; (void)cb; (void)ev; (void)v;
 }
@@ -399,6 +448,9 @@ void bm_mtl4_enc_dispatch_threadgroups_indirect(
     (void)e; (void)addr; (void)tx; (void)ty; (void)tz;
 }
 void bm_mtl4_enc_barrier(void *e, uint64_t a, uint64_t b, uint64_t v) {
+    (void)e; (void)a; (void)b; (void)v;
+}
+void bm_mtl4_enc_queue_barrier(void *e, uint64_t a, uint64_t b, uint64_t v) {
     (void)e; (void)a; (void)b; (void)v;
 }
 void bm_mtl4_enc_fill_buffer(void *e, void *buf, uint64_t o, uint64_t l, uint8_t v) {

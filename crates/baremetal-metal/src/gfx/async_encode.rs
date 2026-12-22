@@ -4983,4 +4983,263 @@ mod tests {
         );
         clear_worker_fence_state(qid);
     }
+
+    /// `BAREMETAL_METAL4=1` + `BAREMETAL_QUEUE_FENCE_ORDER=1` + `BAREMETAL_ASYNC_CB_BATCH=1` +
+    /// `BAREMETAL_ASYNC_CB_SAME_QUEUE_MERGE=1`:
+    /// 1. QFO -> Metal 4 bridge orders unified Compute+Blit strictly after prior QFO WorkerBatch work.
+    /// 2. Metal 4 -> QFO re-entry orders subsequent QFO WorkerBatch work strictly after Metal 4.
+    /// 3. Cross-queue `q1 (Metal 4) -> q2 (QFO WorkerBatch) -> q1 (Metal 4)` completes with zero
+    ///    `pending_fence` hang and exact GPU results.
+    /// 4. 40+ back-to-back Metal 4 unified compute+blit submits wrap the 32-slot allocator ring cleanly.
+    #[test]
+    fn mtl4_with_qfo_worker_batch_and_same_queue_merge_interop_zero_deadlock() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 2048;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        if !m.pool_sets {
+            return;
+        }
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q1 = m.create_queue().unwrap();
+        let q2 = m.create_queue().unwrap();
+        if !q1.is_ordered() || !q2.is_ordered() {
+            return;
+        }
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let mid = m.create_fence(0).unwrap();
+        let back = m.create_fence(0).unwrap();
+        let done = m.create_fence(0).unwrap();
+
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(4 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 4, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::mtl4::set_mtl4_for_test(None);
+                TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(None));
+                TEST_ASYNC_CB_BATCH.with(|c| c.set(None));
+                ASYNC_ENCODE_TEST.with(|c| c.set(None));
+                drain();
+            }
+        }
+        let _guard = Guard;
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        TEST_ASYNC_CB_BATCH.with(|c| c.set(Some(true)));
+        TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(Some(true)));
+        crate::mtl4::set_mtl4_for_test(Some(true));
+
+        let mtl4_before = crate::mtl4::submissions();
+
+        // 1. Seed `q1` in QFO WorkerBatch with a Render + Compute pass (`fence_started == true`).
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+        set(3, &(|_| 0));
+        let d_qfo = [step(0, 1, 2, 1)]; // buf1 = 2*i + 1
+        let rp = RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([0.25, 0.5, 0.75, 1.0]),
+            }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Render(rp), Pass::Compute(&d_qfo)],
+                signals: &[],
+            },
+        )
+        .unwrap();
+
+        // 2. Immediately submit unified [Blit + Compute + Blit] on `q1` -> Metal 4 path must bridge
+        //    QFO's `qf` -> `queue.2`, run on `MTL4ComputeCommandEncoder`, and signal `mid=1`!
+        let d_m4 = [step(2, 3, 3, 0)]; // buf3 = 3 * buf2
+        let copy_1_to_2 = vec![BlitOp::Copy {
+            src: (&buf, at(1).cast()),
+            dst: (&buf, at(2).cast()),
+            len: N * 4,
+        }];
+        let copy_3_to_1 = vec![BlitOp::Copy {
+            src: (&buf, at(3).cast()),
+            dst: (&buf, at(1).cast()),
+            len: N * 4,
+        }];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Blit(copy_1_to_2),
+                    Pass::Compute(&d_m4),
+                    Pass::Blit(copy_3_to_1),
+                ],
+                signals: &[(&mid, 1)],
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::mtl4::submissions() > mtl4_before,
+            "unified Compute+Blit submission must route through Metal 4"
+        );
+        assert!(
+            !q1.fence_started(),
+            "QFO -> Metal 4 bridge must leave fence_started=false"
+        );
+
+        // 3. Cross-queue: `q2` (Render + Compute under QFO WorkerBatch) waits `mid=1` from `q1` (Metal 4),
+        //    computes buf2 = buf1 + 7, signals `back=1`.
+        let rp2 = RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([0.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let d_q2 = [step(1, 2, 1, 7)]; // buf2 = buf1 + 7
+        m.submit_passes(
+            &q2,
+            &PassSubmission {
+                waits: &[(&mid, 1)],
+                passes: &[Pass::Render(rp2), Pass::Compute(&d_q2)],
+                signals: &[(&back, 1)],
+            },
+        )
+        .unwrap();
+
+        // 4. `q1` re-enters Metal 4 waiting `back=1` from `q2`, adds 1 via compute -> buf3, signals `done=1`.
+        let d_final = [step(2, 3, 1, 1)]; // buf3 = 3*(2*i + 1) + 7 + 1 = 6*i + 11
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[(&back, 1)],
+                passes: &[Pass::Compute(&d_final)],
+                signals: &[(&done, 1)],
+            },
+        )
+        .unwrap();
+
+        assert!(
+            m.wait(&done, 1, 5_000),
+            "QFO <-> Metal 4 cross-queue chain deadlocked or timed out"
+        );
+        for j in 0..N {
+            let expect = 6 * (j as u32) + 11;
+            assert_eq!(get(3, j), expect, "mismatch at index {j}");
+        }
+
+        // 5. Wrap the 32-slot Metal 4 allocator ring (40 submissions) with unified blit+compute.
+        set(0, &(|_| 1));
+        set(1, &(|_| 0));
+        let d_inc = [step(0, 1, 1, 1)];
+        for k in 0..40u64 {
+            let sig: &[(&crate::metal::Fence, u64)] = if k == 39 { &[(&done, 2)] } else { &[] };
+            let c_back = vec![BlitOp::Copy {
+                src: (&buf, at(1).cast()),
+                dst: (&buf, at(0).cast()),
+                len: N * 4,
+            }];
+            m.submit_passes(
+                &q1,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Compute(&d_inc), Pass::Blit(c_back)],
+                    signals: sig,
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            m.wait(&done, 2, 5_000),
+            "40-submission Metal 4 ring wrap timed out"
+        );
+        assert_eq!(get(0, 0), 41, "expected 1 + 40 = 41 after 40 ring-wrap submissions");
+        assert_eq!(get(0, N - 1), 41, "tail element mismatch after 40 ring-wrap submissions");
+
+        // 6. Verify `q1` can seamlessly re-enter Metal 3 QFO WorkerBatch after Metal 4 ring wrap.
+        let rp3 = RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([1.0, 1.0, 1.0, 1.0]),
+            }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let d_reenter = [step(0, 1, 2, 0)]; // 41 * 2 = 82
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Render(rp3), Pass::Compute(&d_reenter)],
+                signals: &[(&done, 3)],
+            },
+        )
+        .unwrap();
+        assert!(
+            m.wait(&done, 3, 5_000),
+            "Metal 4 -> QFO WorkerBatch re-entry deadlocked or timed out"
+        );
+        assert_eq!(get(1, 0), 82);
+        assert_eq!(get(1, N - 1), 82);
+    }
 }

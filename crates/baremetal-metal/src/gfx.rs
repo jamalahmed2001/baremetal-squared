@@ -4706,7 +4706,9 @@ impl Metal {
             return None;
         }
         // Non-resident allocs go into a per-slot transient residency set; fail closed otherwise.
+        // Always push root allocations (MTLHeap / backing MTLBuffer / root MTLTexture), never child views.
         let mut transient: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+        let mut retained_allocs: Vec<Retained<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
         let mut seen_alloc: FastSet<usize> = FastSet::default();
         let mut push_alloc = |p: NonNull<ProtocolObject<dyn MTLAllocation>>| {
             let key = p.as_ptr() as usize;
@@ -4720,6 +4722,32 @@ impl Metal {
                     push(NonNull::from(ProtocolObject::from_ref(&*b.buf)));
                 }
             };
+        let push_tex = |t: &Texture,
+                        retained: &mut Vec<Retained<ProtocolObject<dyn MTLAllocation>>>,
+                        push: &mut dyn FnMut(NonNull<ProtocolObject<dyn MTLAllocation>>)| {
+            if let Some(h) = MTLResource::heap(&*t.tex) {
+                let a: Retained<ProtocolObject<dyn MTLAllocation>> =
+                    ProtocolObject::from_ref(&*h).retain();
+                push(NonNull::from(&*a));
+                retained.push(a);
+                return;
+            }
+            if let Some(b) = t.tex.buffer() {
+                let a: Retained<ProtocolObject<dyn MTLAllocation>> =
+                    ProtocolObject::from_ref(&*b).retain();
+                push(NonNull::from(&*a));
+                retained.push(a);
+                return;
+            }
+            let mut root = t.tex.clone();
+            while let Some(p) = root.parentTexture() {
+                root = p;
+            }
+            let a: Retained<ProtocolObject<dyn MTLAllocation>> =
+                ProtocolObject::from_ref(&*root).retain();
+            push(NonNull::from(&*a));
+            retained.push(a);
+        };
         for pass in work.passes {
             match pass {
                 Pass::Compute(dispatches) => {
@@ -4742,15 +4770,15 @@ impl Metal {
                                 push_buf(dst.0, &mut push_alloc);
                             }
                             BlitOp::CopyTexture { src, dst, .. } => {
-                                push_alloc(NonNull::from(ProtocolObject::from_ref(&*src.tex)));
-                                push_alloc(NonNull::from(ProtocolObject::from_ref(&*dst.tex)));
+                                push_tex(src, &mut retained_allocs, &mut push_alloc);
+                                push_tex(dst, &mut retained_allocs, &mut push_alloc);
                             }
                             BlitOp::CopyBufferToTexture { src, dst, .. } => {
                                 push_buf(src.0, &mut push_alloc);
-                                push_alloc(NonNull::from(ProtocolObject::from_ref(&*dst.tex)));
+                                push_tex(dst, &mut retained_allocs, &mut push_alloc);
                             }
                             BlitOp::CopyTextureToBuffer { src, dst, .. } => {
-                                push_alloc(NonNull::from(ProtocolObject::from_ref(&*src.tex)));
+                                push_tex(src, &mut retained_allocs, &mut push_alloc);
                                 push_buf(dst.0, &mut push_alloc);
                             }
                         }
@@ -4759,64 +4787,51 @@ impl Metal {
                 _ => return None,
             }
         }
-        let mut mtl4_slot = queue.ensure_mtl4(self)?;
-        let mtl4 = mtl4_slot.as_mut()?;
 
+        // Drain async Metal 3 encode work and sync QFO fence state BEFORE opening an MTL4 encoder
+        // (drain unlocks TITLE; syncing here ensures queue.fence_started() and queue.3 are exact).
         if async_encode::enabled() {
             async_encode::drain();
         }
+        async_encode::sync_queue_fence_state(queue);
 
-        for (f, v) in work.waits {
-            if let Some((ev, raw)) = f.encode_wait(*v) {
-                mtl4.wait_event(&ev, raw);
-            }
-        }
-        if queue.3.get() > 0 {
-            mtl4.wait_event(&queue.2, queue.3.get());
-        }
+        let mut mtl4_slot = queue.ensure_mtl4(self)?;
+        let mtl4 = mtl4_slot.as_mut()?;
 
+        // Encode the unified command buffer BEFORE touching `mtl4.queue` (`wait_event`/`commit`)
+        // or `queue.0` (QFO bridge) so any encode failure falls back to Metal 3 with zero side effects.
         let (mark, enc, args) = mtl4.begin_unified()?;
         if !mtl4.prepare_transient_residency(&transient) {
             mtl4.abort_encode(enc, mark);
             return None;
         }
+        drop(retained_allocs);
         let mut attached_heaps: Vec<*const Heap> = Vec::new();
-        let mut since_barrier_wrote_textures = false;
-        let mut first_pass = true;
+        let mut last_stage: u64 = 0;
 
         let encode_ok = (|| -> Result<(), ()> {
             for pass in work.passes {
-                let pass_textures = match pass {
-                    Pass::Compute(ds) => ds.iter().any(|d| d.heap_access.writes_textures),
-                    Pass::Blit(ops) => ops.iter().any(|op| {
-                        matches!(
-                            op,
-                            BlitOp::CopyTexture { .. }
-                                | BlitOp::CopyBufferToTexture { .. }
-                                | BlitOp::CopyTextureToBuffer { .. }
-                        )
-                    }),
-                    _ => false,
+                let next_stage = match pass {
+                    Pass::Compute(_) => crate::mtl4::STAGE_DISPATCH,
+                    Pass::Blit(_) => crate::mtl4::STAGE_BLIT,
+                    _ => return Err(()),
                 };
-                if !first_pass {
-                    let tex = since_barrier_wrote_textures || pass_textures;
-                    crate::mtl4::Mtl4Queue::barrier_full(enc, tex);
-                    if tex {
-                        since_barrier_wrote_textures = false;
-                    }
+                if last_stage != 0 {
+                    crate::mtl4::Mtl4Queue::barrier_stages(enc, last_stage, next_stage);
                 }
-                first_pass = false;
 
                 match pass {
                     Pass::Compute(dispatches) => {
                         let planned = compute_hazards::plan_pass(self, dispatches, true, true);
-                        for &(d, before) in &planned.active {
-                            if before.is_set() || d.barrier_before.is_set() {
-                                let tex = since_barrier_wrote_textures || d.heap_access.writes_textures;
-                                crate::mtl4::Mtl4Queue::barrier_full(enc, tex);
-                                if tex {
-                                    since_barrier_wrote_textures = false;
-                                }
+                        for (i, &(d, before)) in planned.active.iter().enumerate() {
+                            if before.is_set()
+                                && planned.planned_scope[i] != compute_hazards::PlannedScope::None
+                            {
+                                crate::mtl4::Mtl4Queue::barrier_stages(
+                                    enc,
+                                    crate::mtl4::STAGE_DISPATCH,
+                                    crate::mtl4::STAGE_DISPATCH,
+                                );
                             }
                             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                                 self.use_heap_cb(h, &mut attached_heaps, |set| {
@@ -4845,19 +4860,17 @@ impl Metal {
                                 d.groups,
                                 d.threads_per_group,
                             );
-                            if d.heap_access.writes_textures {
-                                since_barrier_wrote_textures = true;
-                            }
+                        }
+                        if !planned.active.is_empty() {
+                            last_stage = crate::mtl4::STAGE_DISPATCH;
                         }
                     }
                     Pass::Blit(ops) => {
-                        if !self.encode_blit_mtl4(
-                            mtl4,
-                            enc,
-                            ops,
-                            &mut since_barrier_wrote_textures,
-                        ) {
+                        if !self.encode_blit_mtl4(mtl4, enc, ops) {
                             return Err(());
+                        }
+                        if !ops.is_empty() {
+                            last_stage = crate::mtl4::STAGE_BLIT;
                         }
                     }
                     _ => return Err(()),
@@ -4871,14 +4884,102 @@ impl Metal {
             return None;
         }
 
-        // Always raise the shared order event so the next Metal 3 submission waits on us.
-        queue.3.set(queue.3.get() + 1);
+        let Some(_commit_gate) = RESIDENCY.changes() else {
+            // stop_gpu: encoder still open — free the allocator slot before CPU-recovering owed.
+            mtl4.abort_encode(enc, mark);
+            let mut events = Vec::with_capacity(work.signals.len());
+            for (f, v) in work.signals {
+                if let Ok(pairs) = f.encode_signal(&self.dev, *v) {
+                    events.extend(pairs);
+                }
+            }
+            let owed = std::sync::Arc::new(Owed::of(events, work.passes, work.signals.len()));
+            owed.recover();
+            owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
+            if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                owed.pay_refund();
+            }
+            return Some(Ok(()));
+        };
+
+        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+
+        // QFO -> Metal 4 bridge: if prior Metal 3 work on `queue.0` ended with persistent
+        // `MTLFence` (`queue.fence_started()`), `MTL4CommandQueue` cannot wait on an `MTLFence`
+        // from another queue. Bridge `qf` -> `queue.2` on `queue.0` and cleanly leave QFO.
+        if queue.fence_started() {
+            let Some(qf) = queue.queue_fence(&self.dev) else {
+                mtl4.abort_encode(enc, mark);
+                return None;
+            };
+            let Ok(bridge_cb) = self.new_command_buffer(queue) else {
+                mtl4.abort_encode(enc, mark);
+                return None;
+            };
+            let pending = queue.pending_event_seq();
+            if pending > 0 {
+                bridge_cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
+                queue.mark_event_drained(pending);
+            }
+            let Some(blit) = bridge_cb.blitCommandEncoder() else {
+                mtl4.abort_encode(enc, mark);
+                return None;
+            };
+            blit.waitForFence(&qf);
+            blit.endEncoding();
+            let bridge_seq = queue.next_event_seq();
+            bridge_cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), bridge_seq);
+            let bridge_serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bridge_owed = std::sync::Arc::new(Owed::of(
+                vec![(queue.2.clone(), bridge_seq)],
+                &[],
+                0,
+            ));
+            {
+                let mut flying = flights();
+                flying.push_back(Flight {
+                    serial: bridge_serial,
+                    queue: queue_id,
+                    since: std::time::Instant::now(),
+                    owed: bridge_owed.clone(),
+                });
+                update_min_in_flight(&flying, true);
+            }
+            let bridge_done = bridge_owed.clone();
+            let bridge_block = block2::RcBlock::new(
+                move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: Metal passes the completed command buffer.
+                    let done = unsafe { done.as_ref() };
+                    let failed = crate::encode_parallel::cb_failed(done);
+                    landed(bridge_serial, queue_id, failed);
+                    if failed {
+                        bridge_done.recover();
+                    }
+                    bridge_done
+                        .completed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    notify_completion();
+                },
+            );
+            // SAFETY: block retained by Metal until completion.
+            unsafe {
+                bridge_cb.addCompletedHandler(&*bridge_block as *const _ as *mut _);
+            }
+            bridge_cb.commit();
+            queue.set_fence_started(false);
+            queue.clear_last_enc_render();
+        }
+
+        // Capture prior order sequence on `queue.2`, then raise it so the next Metal 3 or
+        // Metal 4 submission on `queue` waits on us.
+        let prior_order_seq = queue.3.get();
+        let new_order_seq = queue.next_event_seq();
         if !queue.1.get() {
             queue.1.set(true);
         }
 
         let mut events = Vec::with_capacity(work.signals.len() + 1);
-        events.push((queue.2.clone(), queue.3.get()));
+        events.push((queue.2.clone(), new_order_seq));
         let mut signal_pairs = Vec::new();
         let mut first_error: Option<String> = None;
         for (f, v) in work.signals {
@@ -4896,19 +4997,7 @@ impl Metal {
         }
 
         let owed = std::sync::Arc::new(Owed::of(events, work.passes, work.signals.len()));
-        let Some(_commit_gate) = RESIDENCY.changes() else {
-            // stop_gpu: encoder still open — free the allocator slot before CPU-recovering owed.
-            mtl4.abort_encode(enc, mark);
-            owed.recover();
-            owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
-            if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
-                owed.pay_refund();
-            }
-            return Some(Ok(()));
-        };
-
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         {
             let mut flying = flights();
             flying.push_back(Flight {
@@ -4920,37 +5009,58 @@ impl Metal {
             update_min_in_flight(&flying, true);
         }
 
+        let committed = frame_time::enabled().then(|| {
+            std::sync::Arc::new(std::sync::OnceLock::<frame_time::GpuSubmission>::new())
+        });
+        let completed_commit = committed.clone();
+
         let _submitting = SubmittingGuard::enter();
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
-        mtl4.end_and_commit(enc, mark);
-        mtl4.signal_event(&queue.2, queue.3.get());
+        if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
+            let _ = stamp.set(frame_time::GpuSubmission::begin(started));
+        }
+        // Textures this submission reads may still be uploading on helper threads.
+        upload_rounds::wait(upload_rounds::started());
+
+        // Queue waits only happen here (guaranteed commit, zero orphaned waits on fallback).
+        for (f, v) in work.waits {
+            if let Some((ev, raw)) = f.encode_wait(*v) {
+                mtl4.wait_event(&ev, raw);
+            }
+        }
+        if prior_order_seq > 0 {
+            mtl4.wait_event(&queue.2, prior_order_seq);
+        }
+
+        let owed_done = owed.clone();
+        mtl4.end_encode(enc);
+        mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
+            if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
+                frame_time::completed(submission, gpu_start, gpu_end, 0.0, 0.0);
+            }
+            landed(serial, queue_id, failed);
+            if failed {
+                tracing::warn!(
+                    serial,
+                    "metal4: command buffer failed; recovering owed events and fills on CPU"
+                );
+                owed_done.recover();
+            }
+            owed_done
+                .completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if owed_done.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                owed_done.pay_refund();
+            }
+            notify_completion();
+        });
+        // Emit queue order + title fence signals before allocator-reclaim completion mark.
+        mtl4.signal_event(&queue.2, new_order_seq);
         for (ev, raw) in &signal_pairs {
             mtl4.signal_event(ev, *raw);
         }
+        mtl4.signal_completion(mark);
         drop(commit);
-
-        let listener = MTLSharedEventListener::sharedListener();
-        let owed_done = owed.clone();
-        let block = block2::RcBlock::new(
-            move |_ev: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _val: u64| {
-                landed(serial, queue_id, false);
-                owed_done
-                    .completed
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                if owed_done.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
-                    owed_done.pay_refund();
-                }
-                notify_completion();
-            },
-        );
-        // SAFETY: block retained by Metal until the completion value lands.
-        unsafe {
-            mtl4.completion_event.notifyListener_atValue_block(
-                &listener,
-                mark,
-                &*block as *const _ as *mut _,
-            );
-        }
 
         self.note_mtl4_submission();
         self.retire_gate_rings(work_mark());
@@ -4965,42 +5075,68 @@ impl Metal {
     }
 
     /// Encode supported blit ops on an open MTL4 compute encoder. `false` = unsupported (caller
-    /// must not commit; fall back to Metal 3).
+    /// must not commit; fall back to Metal 3). Coalesces disjoint buffer Fill/Copy ops without
+    /// redundant intra-blit barriers; inserts `Blit -> Blit` barriers on overlapping ranges or
+    /// texture blits.
     fn encode_blit_mtl4(
         &self,
         _mtl4: &mut crate::mtl4::Mtl4Queue,
         enc: *mut std::ffi::c_void,
         ops: &[BlitOp<'_, Metal>],
-        since_barrier_wrote_textures: &mut bool,
     ) -> bool {
         let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
-        let touches_tex = |op: &BlitOp<'_, Metal>| {
-            matches!(
-                op,
-                BlitOp::CopyTexture { .. }
-                    | BlitOp::CopyBufferToTexture { .. }
-                    | BlitOp::CopyTextureToBuffer { .. }
-            )
+        let overlaps = |spans: &[(u64, u64)], start: u64, end: u64| -> bool {
+            spans.iter().any(|&(s, e)| start < e && s < end)
         };
         // SAFETY: `enc` is a live MTL4ComputeCommandEncoder from begin_unified.
         let e = unsafe { &*(enc as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>) };
-        let mut prev_tex = false;
-        for (i, op) in ops.iter().enumerate() {
-            let cur_tex = touches_tex(op);
-            if i > 0 {
-                let tex = prev_tex || cur_tex;
-                crate::mtl4::Mtl4Queue::barrier_full(enc, tex);
-                if tex {
-                    *since_barrier_wrote_textures = false;
-                }
-            }
+        let mut blit_writes: Vec<(u64, u64)> = Vec::new();
+        let mut blit_reads: Vec<(u64, u64)> = Vec::new();
+        let mut had_any_op = false;
+        let mut had_tex_op = false;
+        for op in ops {
             match op {
                 BlitOp::Fill { dst, len, value } if *len > 0 => {
+                    let dst_gpu = self.gpu_address(dst.0, dst.1);
+                    let dst_end = dst_gpu.saturating_add(*len as u64);
+                    let hazard = had_tex_op
+                        || overlaps(&blit_writes, dst_gpu, dst_end)
+                        || overlaps(&blit_reads, dst_gpu, dst_end);
+                    if hazard {
+                        crate::mtl4::Mtl4Queue::barrier_stages(
+                            enc,
+                            crate::mtl4::STAGE_BLIT,
+                            crate::mtl4::STAGE_BLIT,
+                        );
+                        blit_writes.clear();
+                        blit_reads.clear();
+                        had_tex_op = false;
+                    }
                     let o = off(dst.0, dst.1);
                     crate::mtl4::Mtl4Queue::fill_buffer(enc, &dst.0.buf, o, *len, *value);
+                    blit_writes.push((dst_gpu, dst_end));
+                    had_any_op = true;
                 }
                 BlitOp::Fill { .. } => {}
                 BlitOp::Copy { src, dst, len } if *len > 0 => {
+                    let src_gpu = self.gpu_address(src.0, src.1);
+                    let src_end = src_gpu.saturating_add(*len as u64);
+                    let dst_gpu = self.gpu_address(dst.0, dst.1);
+                    let dst_end = dst_gpu.saturating_add(*len as u64);
+                    let hazard = had_tex_op
+                        || overlaps(&blit_writes, src_gpu, src_end)
+                        || overlaps(&blit_writes, dst_gpu, dst_end)
+                        || overlaps(&blit_reads, dst_gpu, dst_end);
+                    if hazard {
+                        crate::mtl4::Mtl4Queue::barrier_stages(
+                            enc,
+                            crate::mtl4::STAGE_BLIT,
+                            crate::mtl4::STAGE_BLIT,
+                        );
+                        blit_writes.clear();
+                        blit_reads.clear();
+                        had_tex_op = false;
+                    }
                     crate::mtl4::Mtl4Queue::copy_buffer(
                         enc,
                         &src.0.buf,
@@ -5009,6 +5145,9 @@ impl Metal {
                         off(dst.0, dst.1),
                         *len,
                     );
+                    blit_reads.push((src_gpu, src_end));
+                    blit_writes.push((dst_gpu, dst_end));
+                    had_any_op = true;
                 }
                 BlitOp::Copy { .. } => {}
                 BlitOp::CopyTexture {
@@ -5025,6 +5164,15 @@ impl Metal {
                     if sz.contains(&0) || src.tex.pixelFormat() != dst.tex.pixelFormat() {
                         return false;
                     }
+                    if had_any_op {
+                        crate::mtl4::Mtl4Queue::barrier_stages(
+                            enc,
+                            crate::mtl4::STAGE_BLIT,
+                            crate::mtl4::STAGE_BLIT,
+                        );
+                        blit_writes.clear();
+                        blit_reads.clear();
+                    }
                     // SAFETY: regions are guest-validated upstream; same pixel format.
                     unsafe {
                         e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -5039,6 +5187,8 @@ impl Metal {
                             MTLOrigin { x: dst_origin[0], y: dst_origin[1], z: dst_origin[2] },
                         );
                     }
+                    had_any_op = true;
+                    had_tex_op = true;
                 }
                 BlitOp::CopyBufferToTexture {
                     src,
@@ -5052,8 +5202,16 @@ impl Metal {
                     dst_origin,
                 } => {
                     if *len == 0 || sz.contains(&0) {
-                        prev_tex = cur_tex;
                         continue;
+                    }
+                    if had_any_op {
+                        crate::mtl4::Mtl4Queue::barrier_stages(
+                            enc,
+                            crate::mtl4::STAGE_BLIT,
+                            crate::mtl4::STAGE_BLIT,
+                        );
+                        blit_writes.clear();
+                        blit_reads.clear();
                     }
                     let src_off = off(src.0, src.1);
                     unsafe {
@@ -5069,6 +5227,8 @@ impl Metal {
                             MTLOrigin { x: dst_origin[0], y: dst_origin[1], z: dst_origin[2] },
                         );
                     }
+                    had_any_op = true;
+                    had_tex_op = true;
                 }
                 BlitOp::CopyTextureToBuffer {
                     src,
@@ -5082,8 +5242,16 @@ impl Metal {
                     slice_pitch,
                 } => {
                     if *len == 0 || sz.contains(&0) {
-                        prev_tex = cur_tex;
                         continue;
+                    }
+                    if had_any_op {
+                        crate::mtl4::Mtl4Queue::barrier_stages(
+                            enc,
+                            crate::mtl4::STAGE_BLIT,
+                            crate::mtl4::STAGE_BLIT,
+                        );
+                        blit_writes.clear();
+                        blit_reads.clear();
                     }
                     let dst_off = off(dst.0, dst.1);
                     unsafe {
@@ -5099,13 +5267,11 @@ impl Metal {
                             if sz[2] > 1 { *slice_pitch } else { 0 },
                         );
                     }
+                    had_any_op = true;
+                    had_tex_op = true;
                 }
                 BlitOp::CopyDepthPlane { .. } => return false,
             }
-            if cur_tex {
-                *since_barrier_wrote_textures = true;
-            }
-            prev_tex = cur_tex;
         }
         true
     }
