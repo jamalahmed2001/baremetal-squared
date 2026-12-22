@@ -7,15 +7,14 @@ use std::sync::OnceLock;
 
 use baremetal_shader::emit::Options;
 
-/// Top-61 heavy non-shadow/non-water `HwStage::Cs` compute/RTGI shaders from `v618-pass-profile`
-/// plus 6 non-TAAU-prepass multi-program CS passes from `v596c` (16-hex lowercase BLAKE3 container
-/// prefixes, strictly sorted & unique).
+/// Top-56 heavy non-shadow/non-water/non-temporal `HwStage::Cs` compute/RTGI shaders from
+/// `v618-pass-profile` plus non-TAAU-prepass multi-program CS passes from `v596c` (16-hex
+/// lowercase BLAKE3 container prefixes, strictly sorted & unique).
 /// Excludes `193dfd6c2b0480dd` (TAAU prepass) and every hash in [`EXCLUDED_SHADERS`].
-const ALLOWLIST: [&str; 61] = [
+const ALLOWLIST: [&str; 56] = [
     "02824924f51520f7",
     "02fe7665909d43cf",
     "0841e6b5c06550d4",
-    "0af6bb55602abf70",
     "0afd56cb7938173d",
     "0da257436a71d69e",
     "12babc63d9d9a449",
@@ -31,13 +30,11 @@ const ALLOWLIST: [&str; 61] = [
     "4236662edf4c7077",
     "49930a8c37b3b8c0",
     "4a0ab5a36d09c0e1",
-    "52f01bcb9deb1536",
     "55eec812482f9bb9",
     "57360fb0f83eac9a",
     "59d5a7c9d0e8475c",
     "662cab560a8e3918",
     "66c6a2333bf3d52d",
-    "6aa2a48a0edcbc3a",
     "7b268cf3bf467ba0",
     "7d6341512e0fdfac",
     "7da4ad2843656c6b",
@@ -63,32 +60,34 @@ const ALLOWLIST: [&str; 61] = [
     "d6f095b4ef7d391c",
     "d9bc4b70b9ef2430",
     "dd76e4572b355511",
-    "e2a55bc9fd02a4ef",
     "e2c2ef56f60de0d6",
     "e85d0ba6846a5b5e",
     "e88d6e8783d1d188",
     "e89ee888a2714590",
     "f016b01dc08e831c",
     "f4a713865911c7ac",
-    "fa229615e5c05580",
     "fb0a59be452071a7",
     "ff48ee3a07a6a1c5",
 ];
 
-/// Safety denylist of 25 TAAU, GI/contact-shadow, Wave64 lockstep lighting, HiZ/occlusion-cull,
-/// shadow-tile, exposure, water-tile, exact-RCP, irradiance-cache, ambient, and non-CS shaders
-/// that must never enter [`ALLOWLIST`] (strictly sorted `u64` prefix).
+/// Safety denylist of 30 TAAU, motion-vector temporal reprojection, GI/contact-shadow, Wave64
+/// lockstep lighting, HiZ/occlusion-cull, 80x45/160x90 shadow-tile, exposure, water-tile,
+/// exact-RCP, irradiance-cache, ambient, and non-CS shaders that must never enter [`ALLOWLIST`]
+/// (strictly sorted `u64` prefix).
 const EXCLUDED_SHADERS: &[u64] = &[
     0x00fa_e014_69d3_945d,
+    0x0af6_bb55_602a_bf70,
     0x2412_6c14_dc76_19b0,
     0x24da_8a76_ee9d_2bda,
     0x2843_d1ad_7bad_2a96,
     0x2dc6_0219_2abf_6288,
     0x34fb_51b8_a031_2e82,
+    0x52f0_1bcb_9deb_1536,
     0x5463_00fd_7f19_7dfe,
     0x5833_c0c2_0c5b_ec9b,
     0x5ad3_a82b_1c3c_c63a,
     0x6556_06bd_e02c_fb00,
+    0x6aa2_a48a_0edc_bc3a,
     0x6fad_2980_c277_4c90,
     0x708c_bba8_8ee4_354b,
     0x7099_a57f_ded1_4261,
@@ -101,9 +100,11 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0xbe6c_e5d8_49d5_1127,
     0xc778_56cb_c8c1_e306,
     0xd3ff_7163_3430_b06d,
+    0xe2a5_5bc9_fd02_a4ef,
     0xed24_3aef_3f38_2fa4,
     0xf444_73eb_e75e_0047,
     0xf5d1_0cde_7433_3782,
+    0xfa22_9615_e5c0_5580,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,7 +284,7 @@ mod tests {
 
     #[test]
     fn allowlist_is_sorted_unique_and_valid_hex() {
-        assert_eq!(ALLOWLIST.len(), 61);
+        assert_eq!(ALLOWLIST.len(), 56);
         assert!(
             ALLOWLIST.windows(2).all(|w| w[0] < w[1]),
             "ALLOWLIST must be strictly sorted and unique for binary_search"
@@ -291,7 +292,7 @@ mod tests {
         assert!(ALLOWLIST.iter().all(|h| {
             h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         }));
-        assert_eq!(EXCLUDED_SHADERS.len(), 25);
+        assert_eq!(EXCLUDED_SHADERS.len(), 30);
         assert!(
             EXCLUDED_SHADERS.windows(2).all(|w| w[0] < w[1]),
             "EXCLUDED_SHADERS must be strictly sorted and unique for binary_search"
@@ -307,6 +308,27 @@ mod tests {
             ALLOWLIST.binary_search(&"193dfd6c2b0480dd").is_err(),
             "TAAU prepass 193dfd6c2b0480dd must stay out of ALLOWLIST until FP16 precision is verified"
         );
+        for temporal_or_shadow in [
+            "0af6bb55602abf70",
+            "52f01bcb9deb1536",
+            "6aa2a48a0edcbc3a",
+            "e2a55bc9fd02a4ef",
+            "fa229615e5c05580",
+        ] {
+            assert!(
+                ALLOWLIST.binary_search(&temporal_or_shadow).is_err(),
+                "{temporal_or_shadow} must stay out of ALLOWLIST"
+            );
+            assert!(
+                is_excluded(temporal_or_shadow),
+                "{temporal_or_shadow} must be in EXCLUDED_SHADERS"
+            );
+            assert_eq!(
+                match_policy(&parse_policy(Some("1")), temporal_or_shadow),
+                None,
+                "{temporal_or_shadow} must be rejected by Allowlist policy"
+            );
+        }
         for &excluded in EXCLUDED_SHADERS {
             let hex = format!("{excluded:016x}");
             assert!(
@@ -374,15 +396,15 @@ mod tests {
 
         // Allowlist matching: match_policy accepts built-in hashes for "1", "f16", "w32".
         assert_eq!(
-            match_policy(&parse_policy(Some("1")), "52f01bcb9deb15360000"),
+            match_policy(&parse_policy(Some("1")), "02824924f51520f70000"),
             Some((true, true))
         );
         assert_eq!(
-            match_policy(&parse_policy(Some("f16")), "52f01bcb9deb15360000"),
+            match_policy(&parse_policy(Some("f16")), "02824924f51520f70000"),
             Some((true, false))
         );
         assert_eq!(
-            match_policy(&parse_policy(Some("w32")), "52f01bcb9deb15360000"),
+            match_policy(&parse_policy(Some("w32")), "02824924f51520f70000"),
             Some((false, true))
         );
         assert_eq!(
