@@ -1999,6 +1999,9 @@ fn plan_with_mode_scratch<'d, 'r>(
         let mut owed_tex_roots: Vec<usize> = Vec::new();
         let mut owed_tex_unknown = false;
         let mut owed_typed_write = false;
+        // True once a real Title/Required barrier is narrowed while `owed_tex_write` is active:
+        // a later synthetic barrier must not defer that cross-title texture debt via `defer_synth`.
+        let mut owed_tex_crossed_title = false;
         let mut since_full_start = 0usize;
         let mut start = 0usize;
         let defer_synth = defer_synth_tex_mode();
@@ -2082,7 +2085,11 @@ fn plan_with_mode_scratch<'d, 'r>(
                 {
                     narrow = true;
                     narrowed_via_raw_waw = true;
-                } else if defer_synth != 0 && is_synthetic[start] && owed_tex_write {
+                } else if defer_synth != 0
+                    && is_synthetic[start]
+                    && owed_tex_write
+                    && !owed_tex_crossed_title
+                {
                     if !wave_tex
                         || synthetic_raw_waw_safe_despite_wave_tex(
                             &active[since_full_start..start],
@@ -2132,6 +2139,9 @@ fn plan_with_mode_scratch<'d, 'r>(
                 buffer_only_synthetic[start] = true;
                 planned_scope[start] = PlannedScope::Buffers;
                 owed_buf_write = false;
+                if !is_synthetic[start] && owed_tex_write {
+                    owed_tex_crossed_title = true;
+                }
             } else if start > 0 {
                 if !is_aliasing
                     && !owed_buf_write
@@ -2150,6 +2160,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                 owed_buf_for_typed = false;
                 owed_tex_write = false;
                 owed_tex_from_shader = false;
+                owed_tex_crossed_title = false;
                 owed_tex_roots.clear();
                 owed_tex_unknown = false;
                 owed_typed_write = false;
@@ -2174,7 +2185,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     }
     let resource_barriers = resolve_resource_barriers(
         &active,
-        &buffer_only_synthetic,
+        &mut buffer_only_synthetic,
         &mut planned_scope,
         why_trace,
     );
@@ -3375,9 +3386,16 @@ fn collect_prior_tex_reads(
 /// texture/typed-view list while buffers are covered by `MTLBarrierScope::Buffers`
 /// (`PlannedScope::BuffersScopePlusTexResources`) so bindless/`>32` buffers never force a full
 /// AGX Texture L1 flush.
+///
+/// `l1_raw_buf_start` tracks the earliest wave since the last full `MTLBarrierScope::Textures`
+/// barrier that may have written raw buffers, so narrowing an intermediate wave to per-resource
+/// texture views never loses Texture-L1 flush debt for a later typed-buffer SRV wave (#211).
+#[allow(clippy::too_many_arguments)]
 fn resolve_tex_resource_barrier_plan(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     last_scope_barrier_start: usize,
+    l1_raw_buf_start: Option<usize>,
+    last_full_tex_scope_start: usize,
     ws: usize,
     end: usize,
     tex_only_scope: bool,
@@ -3385,6 +3403,10 @@ fn resolve_tex_resource_barrier_plan(
 ) -> Option<(Vec<Res>, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     let prior = &active[last_scope_barrier_start..ws];
+    let raw_buf_prior_start = l1_raw_buf_start
+        .map_or(last_scope_barrier_start, |s| s.min(last_scope_barrier_start));
+    let raw_buf_prior = &active[raw_buf_prior_start..ws];
+    let full_tex_prior = &active[last_full_tex_scope_start.min(last_scope_barrier_start)..ws];
     let next = &active[ws..end];
     let mut owed_tex_roots: Vec<usize> = Vec::new();
     let mut owed_tex_unknown = false;
@@ -3410,8 +3432,10 @@ fn resolve_tex_resource_barrier_plan(
         d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
     });
     let raw_to_typed = owed_tex_roots.is_empty() && !owed_typed_write && next_reads_typed;
-    // Textures-only scope never covers raw→typed (#211 buffer→texture L1); fail closed.
-    if tex_only_scope && raw_to_typed {
+    // Textures-only scope never covers raw→typed (#211 buffer→texture L1) without a prior buffer
+    // barrier; when `l1_raw_buf_start.is_some()` an earlier barrier already flushed Buffer L1→L2
+    // so listing `next`'s overlapping typed views in `tex_res` soundly completes the Texture-L1 flush.
+    if tex_only_scope && raw_to_typed && l1_raw_buf_start.is_none() {
         if why_trace {
             BARRIER_WHY.trb_nf_raw_typed.fetch_add(1, Relaxed);
         }
@@ -3423,13 +3447,14 @@ fn resolve_tex_resource_barrier_plan(
         }
         return None;
     }
-    // Match overlapping `next` typed-buffer read views against `prior` write intervals when exact;
-    // if any prior dispatch has writable untracked root buffers or non-exact ranges, include all
-    // bounded `next` typed-buffer read views conservatively.
+    // Match overlapping `next` typed-buffer read views against all raw-buffer write intervals
+    // since the last full `MTLBarrierScope::Textures` flush (`raw_buf_prior`); if any dispatch
+    // has writable untracked root buffers or non-exact ranges, include all bounded `next`
+    // typed-buffer read views conservatively.
     let mut prior_writes = IntervalSet::default();
-    let mut prior_writes_exact = next_reads_typed && !tex_only_scope;
+    let mut prior_writes_exact = next_reads_typed && (!tex_only_scope || l1_raw_buf_start.is_some());
     if prior_writes_exact {
-        for &(d, _) in prior {
+        for &(d, _) in raw_buf_prior {
             if d.heap_access.untracked_writes || !collect_write_intervals(d, &mut prior_writes) {
                 prior_writes_exact = false;
                 break;
@@ -3481,40 +3506,48 @@ fn resolve_tex_resource_barrier_plan(
         }
     }
     let (tracked_alives, any_missing_alive) = owed_alives_state;
-    // Proven zero raw-buffer and zero typed-buffer writes in `prior`: `next` typed-buffer SRV
-    // reads (even bindless `reads_typed_buffers && unbounded_buffers`) cannot alias any prior write.
-    let no_prior_buf_writes =
-        (tex_only_scope || (prior_writes_exact && prior_writes.writes.is_empty())) && !owed_typed_write;
+    // Proven zero raw-buffer and zero typed-buffer writes since the last full Texture-L1 flush:
+    // `next` typed-buffer SRV reads (even bindless) cannot alias any prior write.
+    let no_prior_buf_writes = ((tex_only_scope && l1_raw_buf_start.is_none())
+        || (prior_writes_exact && prior_writes.writes.is_empty()))
+        && !owed_typed_write;
     let has_later_waves = end < active.len();
     let prior_may_write_raw_buf = !no_prior_buf_writes
-        && prior.iter().any(|&(d, _)| dispatch_has_buf_writes(d, false));
-    // If `prior` may have written raw buffers (even if it also wrote a typed-buffer UAV or
-    // standalone texture), narrowing this barrier to per-resource texture views advances
-    // `last_buf_barrier_start` / clears `owed_buf_for_typed` without flushing AGX Texture L1
-    // for later waves' typed-buffer SRVs (`#211`) or `next` `unbounded_textures`; fail closed.
+        && raw_buf_prior
+            .iter()
+            .any(|&(d, _)| dispatch_has_buf_writes(d, false));
+    // Fail closed only when THIS `next` wave has `unbounded_textures` that could alias an
+    // unflushed prior raw-buffer write through Texture L1 (`#211`). Later waves (`active[end..]`)
+    // are handled soundly when reached because `resolve_resource_barriers` preserves
+    // `unflushed_raw_buf_start` across per-resource barriers.
     if prior_may_write_raw_buf
-        && (active[end..].iter().any(|&(d, _)| {
-            d.heap_access.reads_typed_buffers
-                || d.heap_access.unbounded_textures
-                || !d.heap_access.ranges_complete
-        }) || (!raw_to_typed
-            && next.iter().any(|&(d, _)| {
-                d.heap_access.unbounded_textures
-                    && ((owed_tex_roots.is_empty() && !owed_typed_write)
-                        || (d.heap_access.reads_typed_buffers
-                            && (d.heap_access.unbounded_buffers
-                                || d.heap_access.unbounded_typed_buffers)))
-            })))
+        && !raw_to_typed
+        && next.iter().any(|&(d, _)| {
+            d.heap_access.unbounded_textures
+                && ((owed_tex_roots.is_empty() && !owed_typed_write)
+                    || (d.heap_access.reads_typed_buffers
+                        && (d.heap_access.unbounded_buffers
+                            || d.heap_access.unbounded_typed_buffers)))
+        })
     {
         if why_trace {
             BARRIER_WHY.trb_nf_raw_typed.fetch_add(1, Relaxed);
         }
         return None;
     }
-    // Texture-WAR (`next_writes_tex`): fail closed whenever `prior` may have read typed buffers,
-    // because `collect_prior_tex_reads` skips `SlotTexId::TypedBuffer` and a distinct SRV view
-    // aliasing `next`'s typed-buffer UAV backing buffer would miss its Texture-L1 WAR flush.
-    if next_writes_tex && prior.iter().any(|&(d, _)| d.heap_access.reads_typed_buffers) {
+    // Texture-WAR (`next_writes_tex`): fail closed only when `next` may write a typed-buffer UAV
+    // or buffer-backed texture and a prior wave since the last full Texture-L1 flush read typed
+    // buffers (`collect_prior_tex_reads` skips `SlotTexId::TypedBuffer`). Standalone image
+    // `MTLTexture` writes (`dispatch_writes_no_buffer_backed_textures`) cannot alias typed buffers.
+    let next_writes_only_standalone_images = next
+        .iter()
+        .all(|&(d, _)| dispatch_writes_no_buffer_backed_textures(d));
+    if next_writes_tex
+        && !next_writes_only_standalone_images
+        && full_tex_prior
+            .iter()
+            .any(|&(d, _)| d.heap_access.reads_typed_buffers)
+    {
         if why_trace {
             BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
         }
@@ -3753,6 +3786,8 @@ fn resolve_tex_resource_barrier(
     resolve_tex_resource_barrier_plan(
         active,
         last_scope_barrier_start,
+        None,
+        last_scope_barrier_start,
         ws,
         end,
         tex_only_scope,
@@ -3781,7 +3816,7 @@ fn advance_resource_barrier_starts(
 
 fn resolve_resource_barriers(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
-    buffer_only_synthetic: &[bool],
+    buffer_only_synthetic: &mut [bool],
     planned_scope: &mut [PlannedScope],
     why_trace: bool,
 ) -> Vec<Option<Vec<Res>>> {
@@ -3803,11 +3838,28 @@ fn resolve_resource_barriers(
     }
     // Track buffer and texture write debt windows separately: a buffer-only barrier never
     // synchronizes textures, and a textures-only barrier never synchronizes buffers.
+    // Also track `last_full_tex_scope_start` and `unflushed_raw_buf_start` across per-resource
+    // barriers so a narrowed intermediate barrier never drops Texture-L1 flush debt for later
+    // typed-buffer SRV readers (`#211`).
     let mut last_buf_barrier_start = 0usize;
     let mut last_tex_barrier_start = 0usize;
+    let mut last_full_tex_scope_start = 0usize;
+    let mut unflushed_raw_buf_start: Option<usize> = None;
+    // True only after Pass 3 narrows a Pass-2 `Full`/`Textures` barrier to per-resource while
+    // `unflushed_raw_buf_start.is_some()` (meaning Pass 2 cleared `owed_buf_for_typed`, so a
+    // subsequent `buffer_only_synthetic` wave must re-verify Texture-L1 safety against `l1_start`).
+    let mut narrowed_full_since_l1 = false;
     for (wi, &ws) in wave_starts.iter().enumerate() {
         if wi == 0 {
             continue;
+        }
+        let prev_ws = wave_starts[wi - 1];
+        if unflushed_raw_buf_start.is_none()
+            && active[prev_ws..ws]
+                .iter()
+                .any(|&(d, _)| dispatch_has_buf_writes(d, false))
+        {
+            unflushed_raw_buf_start = Some(prev_ws);
         }
         let mut end = ws + 1;
         while end < active.len() && !active[end].1.is_set() {
@@ -3824,6 +3876,8 @@ fn resolve_resource_barriers(
                 if let Some((resources, needs_buf_scope)) = resolve_tex_resource_barrier_plan(
                     active,
                     collect_start,
+                    unflushed_raw_buf_start,
+                    last_full_tex_scope_start,
                     ws,
                     end,
                     tex_only_scope,
@@ -3832,6 +3886,9 @@ fn resolve_resource_barriers(
                     out[ws] = Some(resources);
                     if needs_buf_scope && let Some(slot) = planned_scope.get_mut(ws) {
                         *slot = PlannedScope::BuffersScopePlusTexResources;
+                    }
+                    if unflushed_raw_buf_start.is_some() {
+                        narrowed_full_since_l1 = true;
                     }
                     advance_resource_barrier_starts(
                         ws,
@@ -3843,6 +3900,10 @@ fn resolve_resource_barriers(
                     continue;
                 }
             }
+            // Full `MTLBarrierScope::Textures` (or `Buffers | Textures`) flushes all prior L1 debt.
+            unflushed_raw_buf_start = None;
+            narrowed_full_since_l1 = false;
+            last_full_tex_scope_start = ws;
             advance_resource_barrier_starts(
                 ws,
                 !tex_only_scope,
@@ -3851,6 +3912,69 @@ fn resolve_resource_barriers(
                 &mut last_tex_barrier_start,
             );
             continue;
+        }
+        // Only when Pass 3 narrowed an earlier Pass-2 `Full`/`Textures` barrier to per-resource
+        // (so Pass 2 had cleared `owed_buf_for_typed` prematurely) do we re-verify that this
+        // `Buffers`-only wave cannot alias `unflushed_raw_buf_start` via AGX Texture L1 (#211).
+        if narrowed_full_since_l1
+            && let Some(l1_start) = unflushed_raw_buf_start
+        {
+            let next_may_alias_l1 = active[ws..end].iter().any(|&(d, _)| {
+                d.heap_access.reads_typed_buffers
+                    || !d.heap_access.ranges_complete
+                    || (d.heap_access.unbounded_textures && !image_only_narrow_enabled())
+                    || !image_only_root_views_safe(d)
+            });
+            if next_may_alias_l1
+                && !synthetic_raw_waw_safe_despite_wave_tex(&active[l1_start..ws], &active[ws..end])
+            {
+                buffer_only_synthetic[ws] = false;
+                let collect_start = last_buf_barrier_start.min(last_tex_barrier_start);
+                if tex_res
+                    && let Some((resources, needs_buf_scope)) = resolve_tex_resource_barrier_plan(
+                        active,
+                        collect_start,
+                        Some(l1_start),
+                        last_full_tex_scope_start,
+                        ws,
+                        end,
+                        false,
+                        why_trace,
+                    )
+                {
+                    out[ws] = Some(resources);
+                    if let Some(slot) = planned_scope.get_mut(ws) {
+                        *slot = if needs_buf_scope {
+                            PlannedScope::BuffersScopePlusTexResources
+                        } else {
+                            PlannedScope::Full
+                        };
+                    }
+                    advance_resource_barrier_starts(
+                        ws,
+                        true,
+                        true,
+                        &mut last_buf_barrier_start,
+                        &mut last_tex_barrier_start,
+                    );
+                    continue;
+                }
+                if let Some(slot) = planned_scope.get_mut(ws) {
+                    *slot = PlannedScope::Full;
+                }
+                out[ws] = None;
+                unflushed_raw_buf_start = None;
+                narrowed_full_since_l1 = false;
+                last_full_tex_scope_start = ws;
+                advance_resource_barrier_starts(
+                    ws,
+                    true,
+                    true,
+                    &mut last_buf_barrier_start,
+                    &mut last_tex_barrier_start,
+                );
+                continue;
+            }
         }
         if !buf_res {
             advance_resource_barrier_starts(
@@ -15343,9 +15467,10 @@ mod tests {
             barrier_before: barrier,
         };
 
-        // 1. Wave 0 writes raw buffer B -> Wave 1 writes tex1 (next_writes_tex) -> Wave 2 reads typed B.
-        //    Barrier 1 MUST stay Full (`resource_barriers[1].is_none()`) so Wave 0's raw buffer write
-        //    flushes AGX Texture L1 before Wave 2's typed-buffer SRV read.
+        // 1a. Wave 0 writes raw buffer B -> Wave 1 writes standalone tex1 -> Wave 2 reads bounded typed B.
+        //     Barrier 1 narrows cleanly to per-resource `[B, tex1]` while preserving `unflushed_raw_buf_start`,
+        //     and Barrier 2 flushes BOTH `tex1` AND `B`'s typed-buffer view in `resource_barriers[2]`
+        //     (zero full barriers, 100% AGX Texture-L1 coherence).
         let three_wave = [
             mk(&p1, &w_b0, true, false, false, false, None),
             mk(&p2, &w_tex1, false, true, false, false, Required),
@@ -15360,10 +15485,105 @@ mod tests {
             dispatch_unbounded_buffers,
             &resolve,
         );
-        assert_eq!(p3.planned_scope[1], PlannedScope::Full);
         assert!(
-            p3.resource_barriers[1].is_none(),
-            "prior raw buffer write + later typed-buffer reader must not narrow Barrier 1 to tex1-only resource barrier"
+            p3.resource_barriers[1].is_some(),
+            "Barrier 1 (raw buf -> standalone tex1) should narrow to per-resource while deferring L1 raw-buf debt"
+        );
+        let b2_res = p3.resource_barriers[2]
+            .as_ref()
+            .expect("Barrier 2 must list tex1 + typed-buffer view for Wave 0's raw write");
+        let pool_ptr = Retained::as_ptr(&pool.buf) as *const _ as usize;
+        let tex1_ptr = Retained::as_ptr(&tex1.tex) as *const _ as usize;
+        assert!(
+            b2_res
+                .iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == tex1_ptr),
+            "Barrier 2 must flush tex1"
+        );
+        assert!(
+            b2_res
+                .iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == pool_ptr),
+            "Barrier 2 must flush Wave 0's backing buffer for Wave 2's typed SRV"
+        );
+        assert!(
+            b2_res.len() >= 3,
+            "Barrier 2 must include tex1 + backing buffer + TypeTextureBuffer view, got {}",
+            b2_res.len()
+        );
+
+        // 1b. Wave 0 writes raw buffer B -> Wave 1 writes standalone tex1 -> Wave 2 has unbounded_typed_buffers.
+        //     Barrier 1 still narrows to per-resource `[B, tex1]`, and Barrier 2 MUST fail closed to Full
+        //     (`resource_barriers[2].is_none()`) so Wave 0's raw write flushes AGX Texture L1 before Wave 2.
+        let mut w2_ub_typed = mk(&p1, &[], false, false, true, false, Required);
+        w2_ub_typed.heap_access.unbounded_typed_buffers = true;
+        let three_wave_ub = [
+            mk(&p1, &w_b0, true, false, false, false, None),
+            mk(&p2, &w_tex1, false, true, false, false, Required),
+            w2_ub_typed,
+        ];
+        let (p3_ub, _) = plan_with_mode(
+            &metal,
+            &three_wave_ub,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            p3_ub.resource_barriers[1].is_some(),
+            "Barrier 1 should stay narrowed even when a later wave has unbounded_typed_buffers"
+        );
+        assert!(
+            matches!(p3_ub.planned_scope[2], PlannedScope::Textures | PlannedScope::Full),
+            "Barrier 2 must emit a Textures/Full scope flush for unbounded_typed_buffers, got {:?}",
+            p3_ub.planned_scope[2]
+        );
+        assert!(
+            p3_ub.resource_barriers[2].is_none(),
+            "Barrier 2 must fail closed (no per-resource narrowing) for unbounded_typed_buffers reading Wave 0's raw buffer"
+        );
+
+        // 1c. Pass-3 promotion guard (`narrowed_full_since_l1`):
+        //     Wave 0 writes raw buffer B + tex1 -> Wave 1 reads tex1 (Barrier 1 narrows to per-resource
+        //     `[B, tex1]`, while Pass 2 had cleared `owed_buf_for_typed`!) -> Wave 2 reads unbounded
+        //     typed buffers + writes buf0 (Pass 2 thought Barrier 2 could be `Buffers`-only!).
+        //     Pass 3 MUST promote Barrier 2 to `Full` (`resource_barriers[2].is_none()`,
+        //     `!buffer_only_synthetic[2]`) so Wave 0's raw buffer write still flushes Texture L1.
+        let w_b0_tex1 = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let r_tex1 = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
+        let mut w2_promo = mk(&p1, &w_b0, false, false, true, false, Title);
+        w2_promo.heap_access.unbounded_typed_buffers = true;
+        let promo_chain = [
+            mk(&p1, &w_b0_tex1, false, true, false, false, None),
+            mk(&p2, &r_tex1, false, false, false, false, Title),
+            w2_promo,
+        ];
+        let (p_promo, _) = plan_with_mode(
+            &metal,
+            &promo_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            p_promo.resource_barriers[1].is_some(),
+            "Barrier 1 should narrow to per-resource `[B, tex1]`"
+        );
+        assert!(
+            !p_promo.buffer_only_synthetic[2],
+            "Pass 3 must clear buffer_only_synthetic[2] when promoting for unflushed raw-buf Texture-L1 debt"
+        );
+        assert_eq!(p_promo.planned_scope[2], PlannedScope::Full);
+        assert!(
+            p_promo.resource_barriers[2].is_none(),
+            "Pass 3 must promote Barrier 2 to Full scope when unbounded typed reader follows a narrowed Barrier 1"
         );
 
         // 2. Wave 0 writes raw buffer B -> Wave 1 writes tex1 AND has unbounded_textures=true.
@@ -15387,15 +15607,15 @@ mod tests {
             "prior raw buffer write + next unbounded_textures must fail closed"
         );
 
-        // 3. Wave 0 reads typed buffer B -> Wave 1 writes tex1 (WAR): must fail closed because
-        //    collect_prior_tex_reads skips SlotTexId::TypedBuffer.
-        let typed_war = [
+        // 3a. Wave 0 reads typed buffer B -> Wave 1 writes standalone image tex1 (cannot alias buffer B):
+        //     narrows cleanly to `[tex1]`.
+        let typed_war_image = [
             mk(&p1, &r_t0, false, false, true, false, None),
             mk(&p2, &w_tex1, false, true, false, false, Required),
         ];
-        let (ptw, _) = plan_with_mode(
+        let (ptw_img, _) = plan_with_mode(
             &metal,
-            &typed_war,
+            &typed_war_image,
             true,
             true,
             DependencyMode::Off,
@@ -15403,8 +15623,140 @@ mod tests {
             &resolve,
         );
         assert!(
-            ptw.resource_barriers[1].is_none(),
-            "prior typed-buffer reader -> next_writes_tex WAR must fail closed"
+            ptw_img.resource_barriers[1].is_some(),
+            "prior typed-buffer reader -> standalone image tex1 write cannot alias and should narrow"
+        );
+
+        // 3b. Wave 0 reads typed buffer B -> Wave 1 writes typed-buffer UAV B (WAR on aliasing buffer):
+        //     MUST fail closed (`resource_barriers[1].is_none()`).
+        assert!(metal.write_typed_buffer(&heap, 3, &pool, base, 64, Format::R32Uint, true));
+        let w_typed_uav = [HeapRange { start: 3, end: 4, writes: true, fragment: false, pool_pairs: false }];
+        let typed_war_uav = [
+            mk(&p1, &r_t0, false, false, true, false, None),
+            mk(&p2, &w_typed_uav, false, true, false, false, Required),
+        ];
+        let (ptw_uav, _) = plan_with_mode(
+            &metal,
+            &typed_war_uav,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            ptw_uav.resource_barriers[1].is_none(),
+            "prior typed-buffer reader -> typed-buffer UAV write WAR must fail closed"
+        );
+    }
+
+    #[test]
+    fn defer_synth_tex_does_not_skip_texture_flush_after_narrowed_title_barrier() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
+                FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+                FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(2)));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(true)));
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        let tex2 = metal.create_texture(&td).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        metal.write_texture(&heap, 1, &tex1, 0.0);
+        metal.write_texture(&heap, 2, &tex2, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        // Wave 0 writes tex1 + buf0.
+        let r0 = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false },
+        ];
+        // Wave 1 follows a Title barrier and reads disjoint tex2 + writes buf0 (per_tex_track narrows Title -> Buffers).
+        let r1 = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false },
+        ];
+        // Wave 2 has NO title barrier (synthetic conflict on buf0) and reads tex1!
+        let r2 = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false },
+        ];
+
+        let mk = |pipe, ranges, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        let chain = [
+            mk(&p1, &r0, true, None),
+            mk(&p2, &r1, false, Title),
+            mk(&p1, &r2, false, None),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            planned.planned_scope[1],
+            PlannedScope::Buffers,
+            "Wave 1 reads disjoint tex2 so per_tex_track narrows the Title barrier to Buffers"
+        );
+        assert!(
+            !planned.buffer_only_synthetic[2],
+            "Wave 2 reads tex1 after a narrowed Title barrier: DEFER_SYNTH_TEX must NOT drop the tex1 flush"
+        );
+        assert_ne!(
+            planned.planned_scope[2],
+            PlannedScope::Buffers,
+            "Wave 2 must flush tex1 (per-resource or Full), never Buffers-only"
         );
     }
 
