@@ -1350,12 +1350,16 @@ fn write_postbuild(host: &MetalHost, postbuild: &[HwRtPostbuild], is_tlas: bool,
 }
 
 fn content_hash_blas(b: &HwRtBlasBuild) -> u64 {
-    let mut h = b.dest_va ^ u64::from(b.flags);
+    // Exclude `PERFORM_UPDATE` so the initial `ALLOW_UPDATE` build and subsequent `PERFORM_UPDATE`
+    // builds share the same `content_hash` when geometry descriptors and other build flags match.
+    let stable_flags = b.flags & !hw_rt::build_flags::PERFORM_UPDATE;
+    let mut h = b.dest_va ^ u64::from(stable_flags);
     for g in &b.geometries {
         h ^= g
             .vertex_va
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ g.index_va
+            ^ g.transform_va.wrapping_mul(0x517C_C1B7_2722_0A95)
             ^ (u64::from(g.vertex_count) << 32)
             ^ u64::from(g.index_count);
     }
@@ -2032,10 +2036,10 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     if aabb_acc.is_some() || !existing {
         cache_blas_local_aabb(build.dest_va, aabb_acc);
     }
-    // Unchanged reuse still bumps the global epoch today (TLAS fingerprint work); count misses.
-    FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
-    if unchanged_hit {
-        FEED_BLAS_UNCHANGED_EPOCH_BUMPS.fetch_add(1, Ordering::Relaxed);
+    // Only bump the global BLAS epoch when a BLAS was actually built or refitted; unchanged skips
+    // keep the exact same AS + RID, so TLAS dedup stays warm without busting content_hash_tlas.
+    if !unchanged_hit {
+        FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
     if hw_rt::vrt1_mode() {
         let flags: Vec<u8> = build
@@ -3145,10 +3149,62 @@ mod fail_closed_order_build_tests {
             assert!(apply_build_outcome(&mut published, va, false));
         }
         assert!(!published.contains(&0xAA));
-        assert!(!published.contains(&0xBB));
+        assert!(
+            !published.contains(&0xBB)
+        );
         assert!(
             published.contains(&0xCC),
             "unrelated VA must stay live"
+        );
+    }
+
+    #[test]
+    fn content_hash_blas_matches_across_perform_update_flag_and_tracks_changes() {
+        use super::content_hash_blas;
+        use crate::native::hw_rt::{build_flags, HwRtGeometry};
+
+        let geom = HwRtGeometry {
+            vertex_va: 0x1000,
+            vertex_stride: 12,
+            vertex_count: 64,
+            vertex_format: 6,
+            index_va: 0x2000,
+            index_count: 96,
+            index_format: 57,
+            transform_va: 0x3000,
+            flags: 1,
+        };
+        let initial = HwRtBlasBuild {
+            dest_va: 0xDEAD_BEEF,
+            source_va: 0,
+            scratch_va: 0,
+            flags: build_flags::ALLOW_UPDATE,
+            geometries: vec![geom.clone()],
+            postbuild: Vec::new(),
+            rehydrate: false,
+        };
+        let mut update = initial.clone();
+        update.flags = build_flags::ALLOW_UPDATE | build_flags::PERFORM_UPDATE;
+        assert_eq!(
+            content_hash_blas(&initial),
+            content_hash_blas(&update),
+            "initial ALLOW_UPDATE and PERFORM_UPDATE must share content_hash"
+        );
+
+        let mut changed_flags = update.clone();
+        changed_flags.flags |= 0x4; // PREFER_FAST_TRACE
+        assert_ne!(
+            content_hash_blas(&update),
+            content_hash_blas(&changed_flags),
+            "non-update build flag changes must alter content_hash"
+        );
+
+        let mut changed_xform = update.clone();
+        changed_xform.geometries[0].transform_va = 0x3030;
+        assert_ne!(
+            content_hash_blas(&update),
+            content_hash_blas(&changed_xform),
+            "transform_va changes must alter content_hash"
         );
     }
 }

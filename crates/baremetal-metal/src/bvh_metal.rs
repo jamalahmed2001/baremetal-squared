@@ -606,7 +606,327 @@ fn dep_write_gen_unchanged(prev: BlasDepWriteGen, next: BlasDepWriteGen) -> bool
     }
 }
 
-/// Infer write gens from buffer identity: decoded uploads are [`Known`]; title/other are [`Unknown`].
+/// Maximum title-buffer byte span hashed on CPU for unchanged PERFORM_UPDATE reuse (fail closed above).
+const MAX_CPU_HASH_BYTES: usize = 1024 * 1024;
+/// Bounded history of GPU buffer write intervals `[start, end)` tracked for BLAS reuse soundness.
+const MAX_TRACKED_WRITE_SPANS: usize = 4096;
+
+/// Result of querying [`GpuBufferWriteTracker`] for a byte range `[gpu_start, gpu_end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RangeWriteStatus {
+    /// True if any overlapping GPU write (or unbounded/evicted write) occurred after `since_epoch`.
+    pub(crate) written_since: bool,
+    /// Highest submission completion serial (`crate::gfx::work_done` mark) among all overlapping
+    /// (or unbounded/evicted) GPU writes across tracker history (`0` if never GPU-written).
+    pub(crate) latest_serial: u64,
+}
+
+/// Fail-closed GPU buffer write-span tracker keyed on Metal GPU virtual address ranges `[start, end)`.
+///
+/// Unbounded/untracked writes and evicted spans advance monotonic watermarks so queries fail closed
+/// rather than skipping a refit when a GPU write could overlap or still be in flight.
+#[derive(Default)]
+pub(crate) struct GpuBufferWriteTracker {
+    epoch: u64,
+    unbounded_epoch: u64,
+    unbounded_serial: u64,
+    evicted_epoch: u64,
+    evicted_serial: u64,
+    /// `(gpu_start, gpu_end, epoch, submit_mark)`
+    spans: VecDeque<(u64, u64, u64, u64)>,
+}
+
+impl GpuBufferWriteTracker {
+    #[inline]
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn record_spans(&mut self, spans: &[(u64, u64)], submit_mark: u64) {
+        let mut bumped = false;
+        for &(start, end) in spans {
+            if start >= end {
+                continue;
+            }
+            if !bumped {
+                self.epoch = self.epoch.wrapping_add(1).max(1);
+                bumped = true;
+            }
+            while self.spans.len() >= MAX_TRACKED_WRITE_SPANS {
+                if let Some((_, _, ep, ser)) = self.spans.pop_front() {
+                    self.evicted_epoch = self.evicted_epoch.max(ep);
+                    self.evicted_serial = self.evicted_serial.max(ser);
+                }
+            }
+            self.spans.push_back((start, end, self.epoch, submit_mark));
+        }
+    }
+
+    pub(crate) fn record_span(&mut self, gpu_start: u64, gpu_end: u64, submit_mark: u64) {
+        if gpu_start < gpu_end {
+            self.record_spans(&[(gpu_start, gpu_end)], submit_mark);
+        }
+    }
+
+    pub(crate) fn record_unbounded(&mut self, submit_mark: u64) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.unbounded_epoch = self.epoch;
+        self.unbounded_serial = self.unbounded_serial.max(submit_mark);
+    }
+
+    pub(crate) fn query_range(
+        &self,
+        gpu_start: u64,
+        gpu_end: u64,
+        since_epoch: u64,
+    ) -> RangeWriteStatus {
+        if gpu_start >= gpu_end {
+            return RangeWriteStatus {
+                written_since: false,
+                latest_serial: 0,
+            };
+        }
+        let mut written_since =
+            self.unbounded_epoch > since_epoch || self.evicted_epoch > since_epoch;
+        let mut latest_serial = self.unbounded_serial.max(self.evicted_serial);
+        for &(s, e, ep, ser) in self.spans.iter().rev() {
+            if s < gpu_end && gpu_start < e {
+                latest_serial = latest_serial.max(ser);
+                if ep > since_epoch {
+                    written_since = true;
+                }
+            }
+        }
+        RangeWriteStatus {
+            written_since,
+            latest_serial,
+        }
+    }
+}
+
+/// Element byte width for supported `MTLAttributeFormat` vertex position encodings.
+#[inline]
+fn vertex_format_bytes(format: u32) -> Option<usize> {
+    // Raw `MTLAttributeFormat` values: Float2=29, Float3=30, Float4=31, Half2=25, Half3=26, Half4=27,
+    // Short2Normalized=21, Short4Normalized=23, UShort2Normalized=17, UShort4Normalized=19.
+    match format {
+        30 => Some(12),
+        29 => Some(8),
+        31 => Some(16),
+        25 | 17 | 21 => Some(4),
+        26 => Some(6),
+        27 | 19 | 23 => Some(8),
+        _ => None,
+    }
+}
+
+/// Exact byte length read by Metal for `g`'s vertex array (`(count - 1) * stride + elem`).
+#[inline]
+fn vertex_span_bytes(g: &LiveTriangleGeom<'_>) -> Option<usize> {
+    if g.vertex_count == 0 {
+        return Some(0);
+    }
+    if g.vertex_stride == 0 {
+        return None;
+    }
+    let elem = vertex_format_bytes(g.vertex_format)?;
+    let last = (g.vertex_count as usize)
+        .checked_sub(1)?
+        .checked_mul(g.vertex_stride)?;
+    last.checked_add(elem)
+}
+
+/// Exact byte length read by Metal for `g`'s index array.
+#[inline]
+fn index_span_bytes(g: &LiveTriangleGeom<'_>) -> Option<usize> {
+    if g.index_count < 3 || g.index.is_none() {
+        return Some(0);
+    }
+    let stride = usize::try_from(g.index_stride).ok()?;
+    if stride != 2 && stride != 4 {
+        return None;
+    }
+    (g.index_count as usize).checked_mul(stride)
+}
+
+/// Structural signature of live Metal geometry bindings (catches offset/stride/count/format/flag/buffer changes).
+pub(crate) fn live_geom_sig(geometries: &[LiveTriangleGeom<'_>]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    geometries.len().hash(&mut h);
+    for g in geometries {
+        g.vertex.gpuAddress().hash(&mut h);
+        g.vertex_offset.hash(&mut h);
+        g.vertex_stride.hash(&mut h);
+        g.vertex_count.hash(&mut h);
+        g.vertex_format.hash(&mut h);
+        match g.index {
+            Some((b, off)) => {
+                1u8.hash(&mut h);
+                b.gpuAddress().hash(&mut h);
+                off.hash(&mut h);
+            }
+            None => 0u8.hash(&mut h),
+        }
+        g.index_stride.hash(&mut h);
+        g.index_count.hash(&mut h);
+        match g.transform {
+            Some((b, off)) => {
+                1u8.hash(&mut h);
+                b.gpuAddress().hash(&mut h);
+                off.hash(&mut h);
+            }
+            None => 0u8.hash(&mut h),
+        }
+        g.opaque.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Collision-resistant 64-bit content digest over a quiescent shared Metal buffer sub-range.
+fn hash_shared_buf_range(
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    offset: usize,
+    byte_len: usize,
+) -> Option<u64> {
+    if byte_len == 0 || byte_len > MAX_CPU_HASH_BYTES {
+        return None;
+    }
+    if buf.storageMode() != MTLStorageMode::Shared {
+        return None;
+    }
+    let end = offset.checked_add(byte_len)?;
+    if end > buf.length() {
+        return None;
+    }
+    // SAFETY: `StorageModeShared` buffer contents are CPU-readable and `[offset, end)` is within `buf.length()`.
+    let slice = unsafe {
+        let base = buf.contents().as_ptr().cast::<u8>().add(offset);
+        std::slice::from_raw_parts(base, byte_len)
+    };
+    let digest = blake3::hash(slice);
+    let mut lo = [0u8; 8];
+    lo.copy_from_slice(&digest.as_bytes()[..8]);
+    let mut hi = [0u8; 8];
+    hi.copy_from_slice(&digest.as_bytes()[8..16]);
+    let mixed = u64::from_le_bytes(lo) ^ u64::from_le_bytes(hi).rotate_left(17) ^ (byte_len as u64);
+    // Keep title digests distinct from `DECODED_IMMUTABLE_WRITE_GEN` (1).
+    Some(if mixed == DECODED_IMMUTABLE_WRITE_GEN {
+        mixed ^ 0x9E37_79B9_7F4A_7C15
+    } else {
+        mixed
+    })
+}
+
+/// Resolve one title-buffer dependency `[offset, offset + byte_len)`:
+/// - Checks [`GpuBufferWriteTracker`] for any overlapping GPU write since `prev_epoch`.
+/// - Requires GPU quiescence (`latest_serial == 0 || work_done(latest_serial)`) before reading CPU bytes.
+/// - Fails closed (`Unknown`) on private storage, out-of-bounds, >1 MiB, or in-flight GPU writes.
+fn resolve_title_dep_write_gen(
+    tracker: &GpuBufferWriteTracker,
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    offset: usize,
+    byte_len: usize,
+    prev_epoch: Option<u64>,
+    work_done: impl Fn(u64) -> bool,
+) -> (BlasDepWriteGen, bool) {
+    let Some(end) = offset.checked_add(byte_len) else {
+        return (BlasDepWriteGen::Unknown, true);
+    };
+    if end > buf.length() {
+        return (BlasDepWriteGen::Unknown, true);
+    }
+    let gpu_start = buf.gpuAddress().saturating_add(offset as u64);
+    let gpu_end = gpu_start.saturating_add(byte_len as u64);
+    let status = tracker.query_range(gpu_start, gpu_end, prev_epoch.unwrap_or(0));
+    let written_since = prev_epoch.is_some() && status.written_since;
+    let quiescent = status.latest_serial == 0 || work_done(status.latest_serial);
+    if !quiescent {
+        return (BlasDepWriteGen::Unknown, written_since);
+    }
+    match hash_shared_buf_range(buf, offset, byte_len) {
+        Some(digest) => (BlasDepWriteGen::Known(digest), written_since),
+        None => (BlasDepWriteGen::Unknown, written_since),
+    }
+}
+
+/// Infer write gens for all geometry inputs:
+/// - Decoded uploads stay O(1) (`DECODED_IMMUTABLE_WRITE_GEN`).
+/// - Shared title buffers (verts/indices/transforms) combine exact GPU write-range tracking with
+///   quiescent `blake3` content digests, failing closed on any overlapping/in-flight/unbounded write.
+pub(crate) fn infer_geom_write_gens_with_work_done(
+    cache: &BvhMetalCache,
+    g: &LiveTriangleGeom<'_>,
+    prev_epoch: Option<u64>,
+    work_done: impl Fn(u64) -> bool + Copy,
+) -> (BlasGeomWriteGens, bool) {
+    let mut any_gpu_written = false;
+    let vertex = if g.vertex_count == 0 {
+        BlasDepWriteGen::Absent
+    } else if cache.is_decoded_vertex_buf(g.vertex) {
+        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
+    } else if let Some(vlen) = vertex_span_bytes(g) {
+        let (dep_gen, written) = resolve_title_dep_write_gen(
+            &cache.gpu_writes,
+            g.vertex,
+            g.vertex_offset,
+            vlen,
+            prev_epoch,
+            work_done,
+        );
+        any_gpu_written |= written;
+        dep_gen
+    } else {
+        BlasDepWriteGen::Unknown
+    };
+    let index = if g.index_count < 3 || g.index.is_none() {
+        BlasDepWriteGen::Absent
+    } else if g
+        .index
+        .as_ref()
+        .is_some_and(|(b, _)| cache.is_decoded_index_buf(b))
+    {
+        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
+    } else if let (Some((ibuf, ioff)), Some(ilen)) = (g.index, index_span_bytes(g)) {
+        let (dep_gen, written) = resolve_title_dep_write_gen(
+            &cache.gpu_writes,
+            ibuf,
+            ioff,
+            ilen,
+            prev_epoch,
+            work_done,
+        );
+        any_gpu_written |= written;
+        dep_gen
+    } else {
+        BlasDepWriteGen::Unknown
+    };
+    let transform = match g.transform {
+        None => BlasDepWriteGen::Absent,
+        Some((tbuf, toff)) => {
+            let (dep_gen, written) = resolve_title_dep_write_gen(
+                &cache.gpu_writes,
+                tbuf,
+                toff,
+                48,
+                prev_epoch,
+                work_done,
+            );
+            any_gpu_written |= written;
+            dep_gen
+        }
+    };
+    (
+        BlasGeomWriteGens {
+            vertex,
+            index,
+            transform,
+        },
+        any_gpu_written,
+    )
+}
+
+/// Infer write gens from decoded-upload identity only (fail-closed `Unknown` for title buffers).
 pub(crate) fn infer_geom_write_gens(
     cache: &BvhMetalCache,
     g: &LiveTriangleGeom<'_>,
@@ -632,7 +952,6 @@ pub(crate) fn infer_geom_write_gens(
     let transform = if g.transform.is_none() {
         BlasDepWriteGen::Absent
     } else {
-        // Transform3x4 is always a title buffer today — no write tracker → fail closed.
         BlasDepWriteGen::Unknown
     };
     BlasGeomWriteGens {
@@ -642,7 +961,8 @@ pub(crate) fn infer_geom_write_gens(
     }
 }
 
-/// True when every geom dependency is Absent or Known (no Unknown title/GPU/alias inputs).
+/// True when every geom dependency is Absent or immutable-decoded Known (no title/GPU/alias inputs).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn geometries_are_immutable_decoded(
     cache: &BvhMetalCache,
     geometries: &[LiveTriangleGeom<'_>],
@@ -656,25 +976,6 @@ pub(crate) fn geometries_are_immutable_decoded(
         .collect();
     // Self-compare: Unknown≠Unknown under fail-closed rules, so this rejects any untracked dep.
     blas_write_gens_allow_unchanged_reuse(&gens, &gens)
-}
-
-/// Proven-unchanged: prior write gens match and every dependency is still Absent/Known.
-pub(crate) fn geometries_proven_unchanged(
-    cache: &BvhMetalCache,
-    geometries: &[LiveTriangleGeom<'_>],
-    previous_gens: Option<&[BlasGeomWriteGens]>,
-) -> bool {
-    let Some(prev) = previous_gens else {
-        return false;
-    };
-    if geometries.is_empty() {
-        return false;
-    }
-    let next: Vec<BlasGeomWriteGens> = geometries
-        .iter()
-        .map(|g| infer_geom_write_gens(cache, g))
-        .collect();
-    blas_write_gens_allow_unchanged_reuse(prev, &next)
 }
 
 /// Fingerprint of normalized Metal TLAS inputs (instance descriptors + child RIDs + BLAS gens).
@@ -849,6 +1150,12 @@ pub struct BvhMetalCache {
     decoded_index_ptrs: HashSet<usize>,
     /// Last proven write gens per BLAS guest VA (unchanged PERFORM_UPDATE reuse).
     blas_write_gens: HashMap<u64, Vec<BlasGeomWriteGens>>,
+    /// Structural signature of live Metal geometry bindings per BLAS guest VA.
+    blas_live_sig: HashMap<u64, u64>,
+    /// `gpu_writes.current_epoch()` at the last proven build/refit/skip of each BLAS guest VA.
+    blas_build_epoch: HashMap<u64, u64>,
+    /// Fail-closed GPU buffer write-range tracker for unchanged PERFORM_UPDATE reuse.
+    gpu_writes: GpuBufferWriteTracker,
     /// Cached meshlet-only index uploads + `used` vertex count (`max_idx + 1`), bounded.
     decoded_index_uploads: HashMap<u64, (SharedBuffer, u32)>,
     /// Per-dynamic-VA 4-deep ring of refit destination BLASes (zero in-flight read/refit race).
@@ -1061,6 +1368,31 @@ impl BvhMetalCache {
         self.order_errors
     }
 
+    /// True once HW RT is requested or any live BLAS exists (skips write tracking when RT is off).
+    #[inline]
+    pub(crate) fn should_track_gpu_writes(&self) -> bool {
+        !self.bottom.is_empty() || self.build_queue.is_some() || requested_mode().is_ok()
+    }
+
+    /// Record exact GPU-VA buffer write ranges from a submitted pass batch.
+    #[inline]
+    pub(crate) fn record_gpu_write_spans(&mut self, spans: &[(u64, u64)], submit_mark: u64) {
+        self.gpu_writes.record_spans(spans, submit_mark);
+    }
+
+    /// Record one exact GPU-VA buffer write range `[gpu_start, gpu_end)`.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_gpu_write_span(&mut self, gpu_start: u64, gpu_end: u64, submit_mark: u64) {
+        self.gpu_writes.record_span(gpu_start, gpu_end, submit_mark);
+    }
+
+    /// Fail-closed watermark for unbounded or untracked GPU buffer writes.
+    #[inline]
+    pub(crate) fn record_gpu_write_unbounded(&mut self, submit_mark: u64) {
+        self.gpu_writes.record_unbounded(submit_mark);
+    }
+
     /// Drop BLAS/TLAS live entries at `guest_va` so a failed rebuild cannot reuse stale geometry.
     pub fn invalidate_guest_as(&mut self, guest_va: u64) {
         if let Some(hash) = self.bottom_generation.remove(&guest_va) {
@@ -1070,6 +1402,8 @@ impl BvhMetalCache {
         clear_stale_blas_alias(&mut self.blas_alias, guest_va);
         self.blas_sig.remove(&guest_va);
         self.blas_write_gens.remove(&guest_va);
+        self.blas_live_sig.remove(&guest_va);
+        self.blas_build_epoch.remove(&guest_va);
         self.blas_refit_pool.remove(&guest_va);
         if let Some(hash) = self.top_generation.remove(&guest_va) {
             self.top.remove(&(guest_va, hash));
@@ -2446,26 +2780,40 @@ impl BvhMetalCache {
                 .get(&(guest_va, live_hash))
                 .expect("live sig hit"));
         }
-        let next_write_gens: Vec<BlasGeomWriteGens> = geometries
-            .iter()
-            .map(|g| infer_geom_write_gens(self, g))
-            .collect();
+        let current_write_epoch = self.gpu_writes.current_epoch();
+        let prev_epoch = self.blas_build_epoch.get(&guest_va).copied();
+        let live_sig = live_geom_sig(geometries);
+        let mut next_write_gens = Vec::with_capacity(geometries.len());
+        let mut any_gpu_written_since = false;
+        for g in geometries {
+            let (dep_gen, written) = infer_geom_write_gens_with_work_done(
+                self,
+                g,
+                prev_epoch,
+                crate::gfx::work_done,
+            );
+            next_write_gens.push(dep_gen);
+            any_gpu_written_since |= written;
+        }
         // Unchanged proven deps: skip GPU sanitize/refit (keeps RID → TLAS dedup).
-        // Requires identity + write gens for verts/indices/transforms; Unknown fails closed.
+        // Requires matching geom_sig, structural live_sig, content_hash, zero overlapping GPU
+        // writes since last build, and matching quiescent write gens; Unknown fails closed.
         if is_update
+            && !any_gpu_written_since
             && self.blas_sig.get(&guest_va) == Some(&geom_sig)
+            && self.blas_live_sig.get(&guest_va) == Some(&live_sig)
             && self.bottom_generation.get(&guest_va) == Some(&content_hash)
             && self.bottom.contains_key(&key)
-            && geometries_proven_unchanged(
-                self,
-                geometries,
-                self.blas_write_gens.get(&guest_va).map(|v| v.as_slice()),
-            )
+            && self
+                .blas_write_gens
+                .get(&guest_va)
+                .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &next_write_gens))
         {
             self.refit_skipped = self.refit_skipped.wrapping_add(1);
             self.cached = self.cached.wrapping_add(1);
+            self.blas_build_epoch.insert(guest_va, current_write_epoch);
             self.touch_blas(guest_va);
-            return Ok(self.bottom.get(&key).expect("unchanged decoded hit"));
+            return Ok(self.bottom.get(&key).expect("unchanged hit"));
         }
         // PERFORM_UPDATE: refit/rebuild into a 4-deep ring slot (never mutating an in-flight BLAS).
         if is_update
@@ -2482,7 +2830,9 @@ impl BvhMetalCache {
             clear_stale_blas_alias(&mut self.blas_alias, guest_va);
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
+            self.blas_live_sig.insert(guest_va, live_sig);
             self.blas_write_gens.insert(guest_va, next_write_gens);
+            self.blas_build_epoch.insert(guest_va, current_write_epoch);
             self.bottom.insert(key, updated);
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("just inserted"));
@@ -2498,6 +2848,8 @@ impl BvhMetalCache {
             Rc::new(bvh),
             max_live_blas(),
         );
+        self.blas_live_sig.insert(guest_va, live_sig);
+        self.blas_build_epoch.insert(guest_va, current_write_epoch);
         if let Some(structure) = structure {
             self.enqueue_compact_size_query(queue, guest_va, content_hash, &structure);
         }
@@ -2754,6 +3106,8 @@ impl BvhMetalCache {
             clear_stale_blas_alias(&mut self.blas_alias, old_va);
             self.blas_sig.remove(&old_va);
             self.blas_write_gens.remove(&old_va);
+            self.blas_live_sig.remove(&old_va);
+            self.blas_build_epoch.remove(&old_va);
             if let Some(ring) = self.blas_refit_pool.remove(&old_va) {
                 for s in ring.structures.into_iter().flatten() {
                     self.retire_as(s);

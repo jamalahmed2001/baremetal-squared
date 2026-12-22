@@ -2782,6 +2782,107 @@ fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bo
     })
 }
 
+/// GPU-VA buffer write spans `[gpu_start, gpu_end)` for a compute dispatch (used by HW-RT BLAS
+/// unchanged-reuse tracking). Returns `false` when writes are unbounded, incomplete, aliased,
+/// or unresolvable (caller must fail closed).
+pub(super) fn collect_dispatch_write_spans(
+    d: &Dispatch<'_, Metal>,
+    out: &mut Vec<(u64, u64)>,
+) -> bool {
+    let access = d.heap_access;
+    if !access.all_writes
+        && !access.untracked_writes
+        && !access.ranges.iter().any(|r| r.writes)
+        && d.root_heap_views
+            .as_deref()
+            .is_none_or(|v| !v.iter().any(|&(_, w)| w))
+    {
+        return true;
+    }
+    if access.va_aliases || access.unbounded_buffer_writes() || !access.ranges_complete {
+        return false;
+    }
+    if access.untracked_writes {
+        if d.resources.is_empty() {
+            return false;
+        }
+        for buf in &d.resources {
+            let start = buf.buf.gpuAddress();
+            let len = buf.buf.length() as u64;
+            if start != 0 && len != 0 {
+                out.push((start, start.saturating_add(len)));
+            }
+        }
+    }
+    let Some(heap) = d.heaps.resource else {
+        return true;
+    };
+    for_each_access_slot(d, true, false, |index| {
+        if index >= heap.count {
+            return false;
+        }
+        let Some([gpu, _, metadata]) = heap.effective_argument_words(index) else {
+            return false;
+        };
+        let size = u64::from(metadata as u32);
+        if gpu != 0 && size != 0 {
+            out.push((gpu, gpu.saturating_add(size)));
+        }
+        true
+    })
+}
+
+/// GPU-VA buffer write spans `[gpu_start, gpu_end)` for a render draw (O(1) fast path when the
+/// draw writes no buffer UAVs). Returns `false` to fail closed.
+pub(super) fn collect_draw_write_spans(
+    d: &baremetal_backend::resources::Draw<'_, Metal>,
+    out: &mut Vec<(u64, u64)>,
+) -> bool {
+    let access = d.heap_access;
+    if !access.all_writes
+        && !access.untracked_writes
+        && !access.ranges.iter().any(|r| r.writes)
+    {
+        return true;
+    }
+    if access.va_aliases || access.unbounded_buffer_writes() || !access.ranges_complete {
+        return false;
+    }
+    if access.untracked_writes {
+        if d.resources.is_empty() {
+            return false;
+        }
+        for buf in &d.resources {
+            let start = buf.buf.gpuAddress();
+            let len = buf.buf.length() as u64;
+            if start != 0 && len != 0 {
+                out.push((start, start.saturating_add(len)));
+            }
+        }
+    }
+    let Some(heap) = d.heaps.resource else {
+        return true;
+    };
+    for range in access.ranges {
+        if !range.writes {
+            continue;
+        }
+        if range.end > heap.count {
+            return false;
+        }
+        for index in range.start..range.end {
+            let Some([gpu, _, metadata]) = heap.effective_argument_words(index) else {
+                return false;
+            };
+            let size = u64::from(metadata as u32);
+            if gpu != 0 && size != 0 {
+                out.push((gpu, gpu.saturating_add(size)));
+            }
+        }
+    }
+    true
+}
+
 /// Collect Wave B typed-buffer read intervals (`texture != 0 && gpu != 0`). Returns `false` when any
 /// tex-cache slot cannot be proven non-aliasing (buffer-backed `gpu == 0` textures, incomplete ranges).
 fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {

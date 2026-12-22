@@ -644,3 +644,301 @@ kernel void probe2(instance_acceleration_structure accel [[buffer(0)]],
     let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 3) };
     assert_eq!(words, [7, 9, INVALID]);
 }
+
+#[test]
+fn gpu_buffer_write_tracker_distinguishes_overlapping_vs_disjoint_and_unbounded() {
+    let mut tracker = GpuBufferWriteTracker::default();
+    let e0 = tracker.current_epoch();
+    assert_eq!(e0, 0);
+
+    // Unrelated write elsewhere in the same backing buffer: [0x2000, 0x2400).
+    tracker.record_span(0x2000, 0x2400, 10);
+    let e1 = tracker.current_epoch();
+    assert!(e1 > e0);
+    let disjoint = tracker.query_range(0x1000, 0x1100, e0);
+    assert!(!disjoint.written_since, "disjoint write in same buffer must not trigger");
+    assert_eq!(disjoint.latest_serial, 0);
+
+    // Overlapping write touching [0x1080, 0x1200) hits [0x1000, 0x1100).
+    tracker.record_span(0x1080, 0x1200, 15);
+    let e2 = tracker.current_epoch();
+    let overlap = tracker.query_range(0x1000, 0x1100, e1);
+    assert!(overlap.written_since, "overlapping write must force refit");
+    assert_eq!(overlap.latest_serial, 15);
+    // Querying after e2 sees no new writes, while still reporting latest_serial=15 for quiescence.
+    let after = tracker.query_range(0x1000, 0x1100, e2);
+    assert!(!after.written_since);
+    assert_eq!(after.latest_serial, 15);
+
+    // Unbounded write fails closed for every prior epoch.
+    tracker.record_unbounded(20);
+    let e3 = tracker.current_epoch();
+    let ub = tracker.query_range(0x1000, 0x1100, e2);
+    assert!(ub.written_since, "unbounded write must fail closed");
+    assert_eq!(ub.latest_serial, 20);
+    let after_ub = tracker.query_range(0x1000, 0x1100, e3);
+    assert!(!after_ub.written_since);
+    assert_eq!(after_ub.latest_serial, 20);
+
+    // Ring eviction fails closed for epochs older than the evicted tail.
+    for i in 0..=MAX_TRACKED_WRITE_SPANS as u64 {
+        tracker.record_span(0x8000_0000 + i * 16, 0x8000_0000 + i * 16 + 8, 100 + i);
+    }
+    let evicted = tracker.query_range(0x1000, 0x1100, e3);
+    assert!(evicted.written_since, "evicted span history must fail closed");
+}
+
+#[test]
+fn title_buffer_perform_update_skips_unchanged_and_forces_refit_on_overlap_or_edit() {
+    use baremetal_backend::backend::ComputeBackend;
+    use baremetal_backend::resources::{BlitOp, GraphicsBackend, Pass, PassSubmission};
+
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.hw_rt_build_queue().expect("build queue");
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return;
+    }
+
+    // One large shared backing buffer (simulating a title pool) holding:
+    // - vertices at [0..36)
+    // - indices at [64..70)
+    // - transform3x4 at [128..176)
+    // - unrelated scratch at [512..1024)
+    let page = crate::mem::page_size();
+    let region = crate::mem::Region::new(page, None).expect("region");
+    let pool = metal.wrap_title_memory(region.ptr, region.len).expect("wrap");
+    let base_ptr = region.ptr;
+
+    let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let idx: [u16; 3] = [0, 1, 2];
+    let xform: [f32; 12] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+    ];
+    // SAFETY: offsets fit inside one page of writable title memory.
+    unsafe {
+        std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), base_ptr.add(0), 36);
+        std::ptr::copy_nonoverlapping(idx.as_ptr().cast::<u8>(), base_ptr.add(64), 6);
+        std::ptr::copy_nonoverlapping(xform.as_ptr().cast::<u8>(), base_ptr.add(128), 48);
+    }
+
+    let make_geom = |voff: usize, opaque: bool| LiveTriangleGeom {
+        vertex: pool.metal_buffer(),
+        vertex_offset: voff,
+        vertex_stride: 12,
+        vertex_count: 3,
+        vertex_format: 30, // Float3
+        index: Some((pool.metal_buffer(), 64)),
+        index_stride: 2,
+        index_count: 3,
+        transform: Some((pool.metal_buffer(), 128)),
+        opaque,
+    };
+
+    const VA: u64 = 0x5555_1000;
+    const HASH: u64 = 0xCAFE_BABE;
+    const SIG: u64 = 0x1234_5678;
+
+    // 1. Initial ALLOW_UPDATE build.
+    let rid0 = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let bvh = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, false, true)
+            .expect("initial build");
+        resource_id_public(bvh.structure.gpuResourceID())
+    };
+
+    // 2. Immediate PERFORM_UPDATE with identical data must skip refit and keep RID.
+    let (rid1, skips1, refits1) = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let bvh = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("unchanged update 1");
+        (
+            resource_id_public(bvh.structure.gpuResourceID()),
+            cache.refit_skipped(),
+            cache.refitted(),
+        )
+    };
+    assert_eq!(rid1, rid0);
+    assert_eq!(skips1, 1, "unchanged title-buffer PERFORM_UPDATE must skip");
+    assert_eq!(refits1, 0);
+
+    // 3. Unrelated GPU Blit::Fill elsewhere in the SAME backing buffer ([512..1024)) must STILL skip.
+    let gfx_q = metal.create_queue().expect("gfx queue");
+    let fence = metal.create_fence(0).expect("fence");
+    let fill_other = Pass::Blit(vec![BlitOp::Fill {
+        dst: (&pool, unsafe { base_ptr.add(512) }),
+        len: 512,
+        value: 0xAA,
+    }]);
+    metal
+        .submit_passes(
+            &gfx_q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[fill_other],
+                signals: &[(&fence, 1)],
+            },
+        )
+        .expect("unrelated blit");
+    assert!(metal.wait(&fence, 1, 5_000));
+    let (rid2, skips2, refits2) = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let bvh = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("unchanged after unrelated blit");
+        (
+            resource_id_public(bvh.structure.gpuResourceID()),
+            cache.refit_skipped(),
+            cache.refitted(),
+        )
+    };
+    assert_eq!(rid2, rid0, "unrelated write in same buffer must keep same RID");
+    assert_eq!(skips2, 2, "unrelated write in same buffer must skip refit");
+    assert_eq!(refits2, 0);
+
+    // 4. Overlapping GPU Blit::Fill to vertex span [0..36) MUST force refit.
+    let fill_vtx = Pass::Blit(vec![BlitOp::Fill {
+        dst: (&pool, base_ptr),
+        len: 12,
+        value: 0x00,
+    }]);
+    metal
+        .submit_passes(
+            &gfx_q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[fill_vtx],
+                signals: &[(&fence, 2)],
+            },
+        )
+        .expect("overlapping vertex blit");
+    assert!(metal.wait(&fence, 2, 5_000));
+    // Wait for Metal's completion handler to retire the flight so `work_done` sees quiescence.
+    let mark = crate::gfx::work_mark();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !crate::gfx::work_done(mark) {
+        assert!(std::time::Instant::now() < deadline, "completion handler timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Verify fail-closed quiescence: if `work_done` reports false while a GPU write is in flight,
+    // vertex write-gen MUST stay `Unknown` (never snapshotting potentially stale pre-GPU CPU RAM).
+    {
+        let cache = metal.bvh_metal.borrow();
+        let (in_flight_gens, _) = infer_geom_write_gens_with_work_done(
+            &cache,
+            &make_geom(0, true),
+            Some(0),
+            |_| false,
+        );
+        assert_eq!(
+            in_flight_gens.vertex,
+            BlasDepWriteGen::Unknown,
+            "in-flight GPU write must fail closed to Unknown"
+        );
+    }
+    let (skips3, refits3) = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("refit after vertex GPU write");
+        (cache.refit_skipped(), cache.refitted())
+    };
+    assert_eq!(skips3, 2);
+    assert_eq!(refits3, 1, "overlapping vertex GPU write must force refit");
+
+    // 5. Overlapping GPU write to index span [64..70) MUST force refit.
+    let base_gpu = pool.metal_buffer().gpuAddress();
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache.record_gpu_write_span(base_gpu + 66, base_gpu + 68, 0);
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("refit after index GPU write");
+        assert_eq!(cache.refitted(), 2, "overlapping index GPU write must force refit");
+    }
+
+    // 6. Overlapping GPU write to transform span [128..176) MUST force refit.
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache.record_gpu_write_span(base_gpu + 140, base_gpu + 144, 0);
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("refit after transform GPU write");
+        assert_eq!(cache.refitted(), 3, "overlapping transform GPU write must force refit");
+    }
+
+    // 7. CPU edit to 1 float of transform (no GPU write) MUST force refit.
+    let mut xform_moved = xform;
+    xform_moved[3] = 2.5;
+    unsafe {
+        std::ptr::copy_nonoverlapping(xform_moved.as_ptr().cast::<u8>(), base_ptr.add(128), 48);
+    }
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("refit after CPU transform edit");
+        assert_eq!(cache.refitted(), 4, "CPU transform edit must force refit");
+    }
+
+    // 8. Unchanged again -> skips.
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, true)], SIG, true, true)
+            .expect("skip after quiescence");
+        assert_eq!(cache.refit_skipped(), 3);
+        assert_eq!(cache.refitted(), 4);
+    }
+
+    // 9. Changed flags (`opaque = false`) even with same geom_sig/hash MUST force refit.
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom(0, false)], SIG, true, true)
+            .expect("refit after opaque flag change");
+        assert_eq!(cache.refitted(), 5, "changed opaque flag must force refit");
+    }
+
+    // 10. Changed geometry count even with same geom_sig/hash MUST force refit.
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(
+                &queue,
+                VA,
+                HASH,
+                &[make_geom(0, false), make_geom(0, false)],
+                SIG,
+                true,
+                true,
+            )
+            .expect("refit after geom count change");
+        assert_eq!(cache.refitted(), 6, "changed geometry count must force refit");
+    }
+
+    // 11. Unbounded GPU write MUST fail closed and force refit.
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache.record_gpu_write_unbounded(0);
+        let _ = cache
+            .ensure_blas(
+                &queue,
+                VA,
+                HASH,
+                &[make_geom(0, false), make_geom(0, false)],
+                SIG,
+                true,
+                true,
+            )
+            .expect("refit after unbounded GPU write");
+        assert_eq!(cache.refitted(), 7, "unbounded GPU write must force refit");
+        cache.flush_pending_builds();
+    }
+}

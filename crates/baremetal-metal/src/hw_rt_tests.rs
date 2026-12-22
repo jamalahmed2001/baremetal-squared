@@ -1115,10 +1115,14 @@ fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
     assert_eq!(cache.built(), 2, "ALLOW_UPDATE rebuild must not dedup");
     assert_eq!(cache.deduped(), 0);
 
-    // Repeated PERFORM_UPDATE with IDENTICAL content_hash (real game `content_hash_blas`) must
-    // refit on EVERY frame into the 4-deep refit ring (never skipped by `bottom.contains_key`).
+    // Repeated PERFORM_UPDATE with IDENTICAL content_hash (real game `content_hash_blas`):
+    // 1. When vertex data is written (GPU skinning), every frame must refit into a distinct ring slot.
+    // 2. When vertex/index data is genuinely untouched, PERFORM_UPDATE skips cleanly and keeps RID.
+    let v_gpu = vbuf.gpuAddress();
+    let v_len = vbuf.length() as u64;
     let mut prev_rid = 0u64;
     for frame in 0..4 {
+        cache.record_gpu_write_span(v_gpu, v_gpu + v_len, 0);
         let geom = live_quad(&vbuf, &ibuf);
         let bvh = cache
             .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
@@ -1128,7 +1132,15 @@ fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
         prev_rid = rid;
     }
     assert_eq!(cache.built(), 2, "PERFORM_UPDATE must not trigger full builds");
-    assert_eq!(cache.refitted(), 4, "every PERFORM_UPDATE frame must refit");
+    assert_eq!(cache.refitted(), 4, "every written PERFORM_UPDATE frame must refit");
+    // Unchanged PERFORM_UPDATE with no overlapping write skips and preserves RID.
+    let geom = live_quad(&vbuf, &ibuf);
+    let bvh_skip = cache
+        .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
+        .expect("unchanged PERFORM_UPDATE skip");
+    assert_eq!(resource_id(bvh_skip.structure.gpuResourceID()), prev_rid);
+    assert_eq!(cache.refit_skipped(), 1);
+    assert_eq!(cache.refitted(), 4);
     assert_eq!(cache.deduped(), 0);
     assert_eq!(
         cache.blas_is_dynamic(0xE100),

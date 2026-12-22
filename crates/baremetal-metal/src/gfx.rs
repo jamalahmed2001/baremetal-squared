@@ -4910,6 +4910,70 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        let track_rt_writes = self.bvh_metal.borrow().should_track_gpu_writes();
+        let res = self.submit_passes_inner(queue, work);
+        if track_rt_writes && !work.passes.is_empty() {
+            let submit_mark = SERIAL.load(std::sync::atomic::Ordering::Acquire);
+            self.record_hw_rt_gpu_writes(work.passes, submit_mark);
+        }
+        res
+    }
+}
+
+impl Metal {
+    fn record_hw_rt_gpu_writes(&self, passes: &[Pass<'_, Self>], submit_mark: u64) {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut unbounded = false;
+        'passes: for pass in passes {
+            match pass {
+                Pass::Blit(ops) => {
+                    for op in ops {
+                        match op {
+                            BlitOp::Copy { dst, len, .. }
+                            | BlitOp::Fill { dst, len, .. }
+                            | BlitOp::CopyTextureToBuffer { dst, len, .. } => {
+                                if *len > 0 {
+                                    let start = self.gpu_address(dst.0, dst.1);
+                                    spans.push((start, start.saturating_add(*len as u64)));
+                                }
+                            }
+                            BlitOp::CopyTexture { .. }
+                            | BlitOp::CopyBufferToTexture { .. }
+                            | BlitOp::CopyDepthPlane { .. } => {}
+                        }
+                    }
+                }
+                Pass::Compute(dispatches) => {
+                    for d in *dispatches {
+                        if !compute_hazards::collect_dispatch_write_spans(d, &mut spans) {
+                            unbounded = true;
+                            break 'passes;
+                        }
+                    }
+                }
+                Pass::Render(rp) => {
+                    for d in &rp.draws {
+                        if !compute_hazards::collect_draw_write_spans(d, &mut spans) {
+                            unbounded = true;
+                            break 'passes;
+                        }
+                    }
+                }
+                Pass::Ambient(_) | Pass::Upscale(_) | Pass::ClearColorRects { .. } => {}
+            }
+        }
+        if unbounded {
+            self.bvh_metal
+                .borrow_mut()
+                .record_gpu_write_unbounded(submit_mark);
+        } else if !spans.is_empty() {
+            self.bvh_metal
+                .borrow_mut()
+                .record_gpu_write_spans(&spans, submit_mark);
+        }
+    }
+
+    fn submit_passes_inner(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         let mut guest = self.guest.pending.take();
