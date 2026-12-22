@@ -2790,16 +2790,18 @@ pub(super) fn collect_dispatch_write_spans(
     out: &mut Vec<(u64, u64)>,
 ) -> bool {
     let access = d.heap_access;
-    if !access.all_writes
-        && !access.untracked_writes
-        && !access.ranges.iter().any(|r| r.writes)
-        && d.root_heap_views
-            .as_deref()
-            .is_none_or(|v| !v.iter().any(|&(_, w)| w))
-    {
+    if !access.ranges_complete {
+        return false;
+    }
+    let has_range_write = access.ranges.iter().any(|r| r.writes);
+    let has_root_write = d
+        .root_heap_views
+        .as_deref()
+        .is_some_and(|v| v.iter().any(|&(_, w)| w));
+    if !access.all_writes && !access.untracked_writes && !has_range_write && !has_root_write {
         return true;
     }
-    if access.va_aliases || access.unbounded_buffer_writes() || !access.ranges_complete {
+    if access.va_aliases || access.unbounded_buffer_writes() {
         return false;
     }
     if access.untracked_writes {
@@ -2815,7 +2817,7 @@ pub(super) fn collect_dispatch_write_spans(
         }
     }
     let Some(heap) = d.heaps.resource else {
-        return true;
+        return !(has_range_write || has_root_write);
     };
     for_each_access_slot(d, true, false, |index| {
         if index >= heap.count {
@@ -2825,7 +2827,10 @@ pub(super) fn collect_dispatch_write_spans(
             return false;
         };
         let size = u64::from(metadata as u32);
-        if gpu != 0 && size != 0 {
+        if gpu != 0 {
+            if size == 0 {
+                return false;
+            }
             out.push((gpu, gpu.saturating_add(size)));
         }
         true
@@ -2839,13 +2844,14 @@ pub(super) fn collect_draw_write_spans(
     out: &mut Vec<(u64, u64)>,
 ) -> bool {
     let access = d.heap_access;
-    if !access.all_writes
-        && !access.untracked_writes
-        && !access.ranges.iter().any(|r| r.writes)
-    {
+    if !access.ranges_complete {
+        return false;
+    }
+    let has_range_write = access.ranges.iter().any(|r| r.writes);
+    if !access.all_writes && !access.untracked_writes && !has_range_write {
         return true;
     }
-    if access.va_aliases || access.unbounded_buffer_writes() || !access.ranges_complete {
+    if access.va_aliases || access.unbounded_buffer_writes() {
         return false;
     }
     if access.untracked_writes {
@@ -2861,7 +2867,7 @@ pub(super) fn collect_draw_write_spans(
         }
     }
     let Some(heap) = d.heaps.resource else {
-        return true;
+        return !has_range_write;
     };
     for range in access.ranges {
         if !range.writes {
@@ -2875,7 +2881,10 @@ pub(super) fn collect_draw_write_spans(
                 return false;
             };
             let size = u64::from(metadata as u32);
-            if gpu != 0 && size != 0 {
+            if gpu != 0 {
+                if size == 0 {
+                    return false;
+                }
                 out.push((gpu, gpu.saturating_add(size)));
             }
         }
@@ -3477,6 +3486,39 @@ fn resolve_tex_resource_barrier_plan(
     let no_prior_buf_writes =
         (tex_only_scope || (prior_writes_exact && prior_writes.writes.is_empty())) && !owed_typed_write;
     let has_later_waves = end < active.len();
+    let prior_may_write_raw_buf = !no_prior_buf_writes
+        && !owed_typed_write
+        && prior.iter().any(|&(d, _)| dispatch_has_buf_writes(d, false));
+    // If `prior` may have written raw buffers, narrowing this barrier to per-resource texture views
+    // advances `last_buf_barrier_start` / clears `owed_buf_for_typed` without flushing AGX Texture L1
+    // for later waves' typed-buffer SRVs (`#211`) or `next_writes_tex` + `unbounded_textures`; fail closed.
+    if prior_may_write_raw_buf
+        && (active[end..].iter().any(|&(d, _)| {
+            d.heap_access.reads_typed_buffers
+                || d.heap_access.unbounded_textures
+                || !d.heap_access.ranges_complete
+        }) || (owed_tex_roots.is_empty()
+            && !raw_to_typed
+            && next.iter().any(|&(d, _)| d.heap_access.unbounded_textures)))
+    {
+        if why_trace {
+            BARRIER_WHY.trb_nf_raw_typed.fetch_add(1, Relaxed);
+        }
+        return None;
+    }
+    // Texture-WAR-only (`next_writes_tex` with no prior texture/typed writes): fail closed if
+    // `prior` may have read typed buffers (`collect_prior_tex_reads` skips `SlotTexId::TypedBuffer`).
+    if next_writes_tex
+        && owed_tex_roots.is_empty()
+        && !owed_typed_write
+        && !raw_to_typed
+        && prior.iter().any(|&(d, _)| d.heap_access.reads_typed_buffers)
+    {
+        if why_trace {
+            BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
+        }
+        return None;
+    }
     let need_all_owed_views = (has_later_waves && !owed_tex_roots.is_empty())
         || next.iter().any(|&(d, _)| {
             d.heap_access.unbounded_textures
@@ -15234,6 +15276,257 @@ mod tests {
         assert!(
             p_ub.resource_barriers[1].is_none(),
             "negative control: unbounded_textures prior + overflowed child views on next-written tex2 must fail closed"
+        );
+    }
+
+    #[test]
+    fn tex_resource_barrier_fails_closed_on_prior_raw_buf_write_with_later_typed_reader_or_unbounded_tex() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct ResetTrb;
+        impl Drop for ResetTrb {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = ResetTrb;
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex1 = metal.create_texture(&td).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        assert!(metal.write_typed_buffer(&heap, 1, &pool, base, 64, Format::R32Uint, false));
+        metal.write_texture(&heap, 2, &tex1, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let w_b0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_t0 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        let w_tex1 = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges, buf_only, writes_tex, reads_typed, ub_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: if ub_tex { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: buf_only,
+                writes_textures: writes_tex,
+                reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: ub_tex,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Wave 0 writes raw buffer B -> Wave 1 writes tex1 (next_writes_tex) -> Wave 2 reads typed B.
+        //    Barrier 1 MUST stay Full (`resource_barriers[1].is_none()`) so Wave 0's raw buffer write
+        //    flushes AGX Texture L1 before Wave 2's typed-buffer SRV read.
+        let three_wave = [
+            mk(&p1, &w_b0, true, false, false, false, None),
+            mk(&p2, &w_tex1, false, true, false, false, Required),
+            mk(&p1, &r_t0, false, false, true, false, Required),
+        ];
+        let (p3, _) = plan_with_mode(
+            &metal,
+            &three_wave,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p3.planned_scope[1], PlannedScope::Full);
+        assert!(
+            p3.resource_barriers[1].is_none(),
+            "prior raw buffer write + later typed-buffer reader must not narrow Barrier 1 to tex1-only resource barrier"
+        );
+
+        // 2. Wave 0 writes raw buffer B -> Wave 1 writes tex1 AND has unbounded_textures=true.
+        //    Must fail closed so AGX Texture L1 is flushed for any buffer-backed texture read.
+        let raw_to_ub_tex = [
+            mk(&p1, &w_b0, true, false, false, false, None),
+            mk(&p2, &w_tex1, false, true, false, true, Required),
+        ];
+        let (pub_t, _) = plan_with_mode(
+            &metal,
+            &raw_to_ub_tex,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(pub_t.planned_scope[1], PlannedScope::Full);
+        assert!(
+            pub_t.resource_barriers[1].is_none(),
+            "prior raw buffer write + next unbounded_textures must fail closed"
+        );
+
+        // 3. Wave 0 reads typed buffer B -> Wave 1 writes tex1 (WAR): must fail closed because
+        //    collect_prior_tex_reads skips SlotTexId::TypedBuffer.
+        let typed_war = [
+            mk(&p1, &r_t0, false, false, true, false, None),
+            mk(&p2, &w_tex1, false, true, false, false, Required),
+        ];
+        let (ptw, _) = plan_with_mode(
+            &metal,
+            &typed_war,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            ptw.resource_barriers[1].is_none(),
+            "prior typed-buffer reader -> next_writes_tex WAR must fail closed"
+        );
+    }
+
+    #[test]
+    fn write_span_collectors_fail_closed_on_incomplete_ranges_and_missing_heap() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Draw, DrawCall, DrawState, Topology};
+        use objc2_metal::{MTLDevice, MTLLibrary};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, _) = make_test_pipelines(&metal);
+        let w_slot = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+
+        let incomplete_dispatch = Dispatch {
+            pipeline: &p1,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &[],
+                ranges_complete: false,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let mut spans = Vec::new();
+        assert!(
+            !collect_dispatch_write_spans(&incomplete_dispatch, &mut spans),
+            "incomplete dispatch ranges with empty write list must fail closed"
+        );
+
+        let missing_heap_dispatch = Dispatch {
+            heap_access: HeapAccess {
+                ranges: &w_slot,
+                ranges_complete: true,
+                ..incomplete_dispatch.heap_access
+            },
+            ..incomplete_dispatch
+        };
+        assert!(
+            !collect_dispatch_write_spans(&missing_heap_dispatch, &mut spans),
+            "dispatch with write range and missing resource heap must fail closed"
+        );
+
+        let rp = crate::gfx::RenderPipeline::test_msl(
+            metal
+                .dev
+                .newLibraryWithSource_options_error(
+                    &objc2_foundation::NSString::from_str(
+                        "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                    ),
+                    Option::None,
+                )
+                .ok()
+                .and_then(|lib| {
+                    let pd = objc2_metal::MTLRenderPipelineDescriptor::new();
+                    pd.setVertexFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("v")).as_deref());
+                    pd.setFragmentFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f")).as_deref());
+                    unsafe {
+                        pd.colorAttachments()
+                            .objectAtIndexedSubscript(0)
+                            .setPixelFormat(objc2_metal::MTLPixelFormat::RGBA8Unorm);
+                    }
+                    metal.dev.newRenderPipelineStateWithDescriptor_error(&pd).ok()
+                })
+                .expect("test render pso"),
+        );
+        let incomplete_draw = Draw {
+            pipeline: &rp,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: Option::None,
+            object_root: Option::None,
+            vertex_buffers: Vec::new(),
+            index_buffer: Option::None,
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: incomplete_dispatch.heap_access,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: Option::None,
+            count: Option::None,
+        };
+        assert!(
+            !collect_draw_write_spans(&incomplete_draw, &mut spans),
+            "incomplete draw ranges with empty write list must fail closed"
+        );
+        let missing_heap_draw = Draw {
+            heap_access: HeapAccess {
+                ranges: &w_slot,
+                ranges_complete: true,
+                ..incomplete_dispatch.heap_access
+            },
+            ..incomplete_draw
+        };
+        assert!(
+            !collect_draw_write_spans(&missing_heap_draw, &mut spans),
+            "draw with write range and missing resource heap must fail closed"
         );
     }
 }
