@@ -10,8 +10,9 @@
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -172,21 +173,68 @@ impl<F: Fn() -> Result<FittedMesh, String> + Send + Sync> Converter for LinkConv
     }
 }
 
-fn cached_in(
+fn clone_fitted(m: &FittedMesh) -> FittedMesh {
+    FittedMesh {
+        passes: m.passes.clone(),
+        pixel: m.pixel.clone(),
+        fit: m.fit,
+    }
+}
+
+fn clone_result(r: &Result<FittedMesh, String>) -> Result<FittedMesh, String> {
+    match r {
+        Ok(m) => Ok(clone_fitted(m)),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+struct LinkedInFlightSlot {
+    state: Mutex<Option<Option<Result<FittedMesh, String>>>>,
+    done: Condvar,
+}
+
+fn linked_inflight() -> &'static Mutex<HashMap<PathBuf, Arc<LinkedInFlightSlot>>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<LinkedInFlightSlot>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct LinkedInFlightGuard {
+    key: PathBuf,
+    slot: Arc<LinkedInFlightSlot>,
+    published: bool,
+}
+
+impl LinkedInFlightGuard {
+    fn publish(&mut self, value: Result<FittedMesh, String>) {
+        *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(value));
+        self.published = true;
+    }
+}
+
+impl Drop for LinkedInFlightGuard {
+    fn drop(&mut self) {
+        if !self.published {
+            *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+        }
+        linked_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.slot.done.notify_all();
+    }
+}
+
+fn cached_in_inner(
     cache: &Cache,
-    build_key: &[u8; 32],
-    settings: &str,
-    mesh: &[u8],
-    pixel: Option<&[u8]>,
-    translate: impl Fn() -> Result<FittedMesh, String> + Send + Sync,
+    input: &[u8],
+    translate: &(impl Fn() -> Result<FittedMesh, String> + Send + Sync),
 ) -> (Result<FittedMesh, String>, bool) {
-    let input = cache_input(build_key, settings, mesh, pixel);
     let converter = LinkConvert {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = match cache.get_or_convert(&converter, &input) {
+        let path = match cache.get_or_convert(&converter, input) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = format!("{e:#}"), "linked shader cache entry not written");
@@ -199,7 +247,64 @@ fn cached_in(
         }
         let _ = std::fs::remove_file(&path);
     }
-    ((converter.translate)(), false)
+    (translate(), false)
+}
+
+fn cached_in(
+    cache: &Cache,
+    build_key: &[u8; 32],
+    settings: &str,
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+    translate: impl Fn() -> Result<FittedMesh, String> + Send + Sync,
+) -> (Result<FittedMesh, String>, bool) {
+    let input = cache_input(build_key, settings, mesh, pixel);
+    let probe = LinkConvert {
+        translate: || Err::<FittedMesh, String>(String::new()),
+        ran: AtomicBool::new(false),
+    };
+    let path = cache.path_for(&CacheKey::new(&probe, &input));
+    // Lock-free fast path for warm cache hits.
+    if let Some(decoded) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        return (decoded, true);
+    }
+    // Singleflight dedup across concurrent misses for the same `(cache, build, settings, mesh, pixel)`.
+    loop {
+        let existing = {
+            let mut map = linked_inflight().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get(&path) {
+                Ok(Arc::clone(slot))
+            } else {
+                let slot = Arc::new(LinkedInFlightSlot {
+                    state: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                map.insert(path.clone(), Arc::clone(&slot));
+                Err(slot)
+            }
+        };
+        match existing {
+            Ok(slot) => {
+                let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.is_none() {
+                    guard = slot.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(res) = guard.as_ref().and_then(Option::as_ref) {
+                    return (clone_result(res), true);
+                }
+            }
+            Err(slot) => {
+                let mut guard = LinkedInFlightGuard {
+                    key: path,
+                    slot,
+                    published: false,
+                };
+                let (res, hit) = cached_in_inner(cache, &input, &translate);
+                guard.publish(clone_result(&res));
+                return (res, hit);
+            }
+        }
+    }
 }
 
 fn prune_at(parent: &Path, current: &Path, keep: usize, now: SystemTime) {
@@ -671,5 +776,59 @@ mod tests {
         assert!(dir.path().join("0000000000000004").exists());
         assert!(!dir.path().join("0000000000000003").exists());
         assert!(!dir.path().join("0000000000000002").exists());
+    }
+
+    #[test]
+    fn concurrent_linked_misses_translate_once_via_singleflight() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path()).unwrap());
+        let bkey = [0x99u8; 32];
+        let settings = "opts=default;fit=true";
+        let mesh: Arc<[u8]> = Arc::from(b"concurrent-mesh-bytes".as_slice());
+        let ps: Arc<[u8]> = Arc::from(b"concurrent-ps-bytes".as_slice());
+        let runs = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(4));
+
+        let expected = FittedMesh {
+            passes: vec![sample_shader(HwStage::Ms, b"m0")],
+            pixel: Some(sample_shader(HwStage::Ps, b"p0")),
+            fit: Fitted::AsLinked,
+        };
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let mesh = Arc::clone(&mesh);
+            let ps = Arc::clone(&ps);
+            let runs = Arc::clone(&runs);
+            let start = Arc::clone(&start);
+            let exp_passes = expected.passes.clone();
+            let exp_pixel = expected.pixel.clone();
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                cached_in(&cache, &bkey, settings, &mesh, Some(&ps), || {
+                    runs.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    Ok(FittedMesh {
+                        passes: exp_passes.clone(),
+                        pixel: exp_pixel.clone(),
+                        fit: Fitted::AsLinked,
+                    })
+                })
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            1,
+            "concurrent linked cache misses must translate exactly once"
+        );
+        for (res, _) in &results {
+            assert_same(res.as_ref().unwrap(), &expected);
+        }
+        assert_eq!(results.iter().filter(|(_, hit)| !*hit).count(), 1);
+        assert_eq!(results.iter().filter(|(_, hit)| *hit).count(), 3);
     }
 }

@@ -435,10 +435,10 @@ fn unsupported_depth_or_motion_format_fails_closed() {
     assert!(capture.take_latest().is_none());
 }
 
-/// Raw frame time > 45 ms auto-bypasses in `FrameInterp` and requires 2 consecutive <= 45 ms
+/// Raw frame time > 80 ms auto-bypasses in `FrameInterp` and requires 2 consecutive <= 80 ms
 /// frames to re-arm with `reset = true` (plus warm-up before returning `Some(half)`).
 #[test]
-fn slow_frame_over_45ms_bypasses_and_rearms_with_hysteresis() {
+fn slow_frame_over_80ms_bypasses_and_rearms_with_hysteresis() {
     let Some((m, q)) = gpu() else { return };
     let mut fi = FrameInterp::new(Mode::On);
     let start = Instant::now();
@@ -453,28 +453,28 @@ fn slow_frame_over_45ms_bypasses_and_rearms_with_hysteresis() {
     }
     let encodes_before = fi.counters().encodes;
     let f = square(&m, &q, square_x(1));
-    // +50 ms (> 45 ms): auto-bypass.
+    // +85 ms (> 80 ms): auto-bypass.
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 50)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 85)),
         None
     );
     // +33 ms (1st good frame): still bypassed by hysteresis.
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 83)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 118)),
         None
     );
     assert_eq!(fi.counters().encodes, encodes_before, "slow frames do not encode");
     assert_eq!(fi.counters().skipped_slow, 2);
     // +33 ms (2nd good frame): re-arms with reset (warm-up 1), then warm-up 2, then ready!
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 116)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 151)),
         None
     );
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 149)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 184)),
         None
     );
-    let ready = fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 182));
+    let ready = fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 217));
     finish(&q);
     assert!(ready.is_some(), "re-armed and warmed up after 2 good frames");
 }
@@ -751,4 +751,78 @@ fn eight_and_ten_bit_pixels_become_rgb() {
         Some(vec![1, 128, 255])
     );
     assert_eq!(rgb8(MTLPixelFormat::RGBA16Float, &[0; 8]), None);
+}
+
+/// Pure filter test: CBV-overwrite zero-jitter resets after jittered frames are rejected immediately,
+/// repeated phantom reset storms (>=3 in 16 frames) are suppressed, and isolated cuts re-arm cleanly.
+#[test]
+fn upscale_reset_filter_suppresses_phantom_storms_and_rearms_after_quiet_window() {
+    let mut f = UpscaleResetFilter::default();
+    // Normal jittered stream: zero-jitter fallback reset (`!taau_cbv_header_ok`) is dropped immediately.
+    assert!(!f.accept(false, [0.25, -0.125]));
+    assert!(
+        !f.accept(true, [0.0, 0.0]),
+        "zero-jitter CBV-overwrite reset after jittered frame must be rejected"
+    );
+    // Genuine isolated camera cut with valid jitter is honored.
+    assert!(f.accept(true, [-0.25, 0.125]));
+    // Reset storm (3rd reset within 16 frames) latches suppression.
+    assert!(!f.accept(true, [0.1, -0.1]));
+    for _ in 0..30 {
+        assert!(!f.accept(true, [0.1, -0.1]), "storm must remain suppressed");
+    }
+    // 16 consecutive quiet frames re-arm isolated cut detection.
+    for _ in 0..16 {
+        assert!(!f.accept(false, [0.25, 0.25]));
+    }
+    assert!(
+        f.accept(true, [-0.1, 0.2]),
+        "isolated camera cut must be honored again after 16 quiet frames"
+    );
+}
+
+/// Steady gameplay under a phantom `inputs.reset` storm (like TAAU CBV races firing every 2nd frame)
+/// must not throw away 85% of interpolated frames, while real GPU hard cuts still hold and reset.
+#[test]
+fn steady_gameplay_suppresses_phantom_upscale_reset_storm_while_gpu_cuts_hold() {
+    let Some((m, q)) = gpu() else { return };
+    let mut fi = FrameInterp::new(Mode::On);
+    let start = Instant::now();
+    let mut ready_count = 0u64;
+    for n in 0..32u64 {
+        let frame = square(&m, &q, square_x((n % 4) as usize));
+        let mut inputs = square_inputs(&m, &q, square_x((n % 4) as usize), -4.0);
+        // Alternate nonzero jitter + phantom `reset = true` every 2nd frame.
+        inputs.jitter = if n % 2 == 0 { [0.25, -0.125] } else { [0.0, 0.0] };
+        inputs.reset = n > 0 && n % 2 == 1;
+        if fi
+            .real_frame(&m.dev, &q, &frame, Some(inputs), start + ms(33 * n))
+            .is_some()
+        {
+            ready_count += 1;
+        }
+        finish(&q);
+    }
+    let c = fi.counters();
+    assert_eq!(
+        c.resets, 1,
+        "only the initial Keep should reset during steady gameplay with zero-jitter CBV resets: {c:?}"
+    );
+    assert!(
+        ready_count >= 28,
+        "steady gameplay must emit >= 28/32 interpolated frames, got {ready_count} ({c:?})"
+    );
+    // Real GPU hard cut still triggers CutDetector and resets cleanly.
+    let other = picture(&m, &q, SIZE, |x, y| if (x / 20 + y / 15) % 2 == 0 { 30 } else { 230 });
+    let inp_cut = real_inputs(&m, &q, SIZE, |_, _| [0.0, 0.0], [0.25, 0.25], false);
+    let _ = fi.real_frame(&m.dev, &q, &other, Some(inp_cut), start + ms(33 * 32));
+    finish(&q);
+    let inp_after = real_inputs(&m, &q, SIZE, |_, _| [0.0, 0.0], [0.25, 0.25], false);
+    assert_eq!(
+        fi.real_frame(&m.dev, &q, &other, Some(inp_after), start + ms(33 * 33)),
+        None,
+        "real GPU hard cut must still drop history and suppress midpoint"
+    );
+    finish(&q);
+    assert_eq!(fi.counters().cuts, 1);
 }
