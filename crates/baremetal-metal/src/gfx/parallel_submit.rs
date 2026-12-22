@@ -2154,7 +2154,7 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     for &(bd, _) in &active[idx..end] {
                         if let Some(record) = bd.indirect {
                             let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe, extra: 0 });
                         }
                     }
                     if !batch_records.is_empty() {
@@ -2584,7 +2584,39 @@ pub(super) fn clamp_clear_color(format: MTLPixelFormat, v: [f64; 4]) -> MTLClear
     }
 }
 
-pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
+pub(super) fn render_pass_rt_size(rp: &RenderPass<'_, Metal>) -> Option<(usize, usize)> {
+    if rp.color.is_empty() && rp.depth.is_none() {
+        const LARGEST: f32 = 16384.0;
+        return rp
+            .draws
+            .iter()
+            .filter(|d| d.pipeline.targetless)
+            .filter_map(|d| d.state.viewport)
+            .filter(|v| v.width > 0.0 && v.height > 0.0 && v.x >= 0.0 && v.y >= 0.0)
+            .map(|v| {
+                (
+                    (v.x + v.width).min(LARGEST).ceil() as usize,
+                    (v.y + v.height).min(LARGEST).ceil() as usize,
+                )
+            })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+    }
+    let mut rt_size = (usize::MAX, usize::MAX);
+    for t in rp
+        .color
+        .iter()
+        .map(|c| &c.texture.tex)
+        .chain(rp.depth.as_ref().map(|d| &d.texture.tex))
+    {
+        rt_size = (rt_size.0.min(t.width()), rt_size.1.min(t.height()));
+    }
+    (rt_size.0 != usize::MAX && rt_size.1 != usize::MAX).then_some(rt_size)
+}
+
+pub(super) fn collect_render_gate_records<'a>(
+    rp: &'a RenderPass<'a, Metal>,
+    rt_size: Option<(usize, usize)>,
+) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
     let mut gates: Vec<Option<usize>> = Vec::with_capacity(rp.draws.len());
     let mut records = Vec::new();
     for d in &rp.draws {
@@ -2593,13 +2625,31 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
             DrawCall::Arrays { .. } | DrawCall::Rects => 4,
             DrawCall::Mesh { .. } => 3,
         };
-        let kind = match d.call {
-            DrawCall::Rects => 1,
-            DrawCall::InstancedRect => 5,
-            DrawCall::Mesh { groups: [0, 1, 1] } => 4,
-            DrawCall::Mesh { .. } => 6,
-            _ if d.topology == Topology::Rectangles => 3,
-            _ => 0,
+        let dilate_extra = d.indirect.and_then(|_| {
+            let (vp_w, vp_h) = match d.state.viewport {
+                Some(v) if v.width > 0.0 && v.height > 0.0 => (v.width as f64, v.height as f64),
+                Some(_) => return None,
+                None => {
+                    let (w, h) = rt_size?;
+                    (w as f64, h as f64)
+                }
+            };
+            plan_draw_dilate_indirect(d, vp_w, vp_h)
+                .ok()
+                .map(|(_, plan, _)| plan.max_prims_per_obj_tg)
+        });
+        let (kind, extra) = if let Some(max_prims) = dilate_extra {
+            (crate::conservative_dilate::GATE_KIND_DILATE_INDIRECT, max_prims)
+        } else {
+            let k = match d.call {
+                DrawCall::Rects => 1,
+                DrawCall::InstancedRect => 5,
+                DrawCall::Mesh { groups: [0, 1, 1] } => 4,
+                DrawCall::Mesh { .. } => 6,
+                _ if d.topology == Topology::Rectangles => 3,
+                _ => 0,
+            };
+            (k, 0)
         };
         gates.push(d.indirect.map(|record| {
             let pipe = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32;
@@ -2609,6 +2659,7 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
                 words,
                 kind,
                 pipe,
+                extra,
             });
             (records.len() - 1) * GATE_STRIDE
         }));
@@ -3097,11 +3148,21 @@ fn try_hoist_render_gates<'p>(
     let mut slices: Vec<Option<(Vec<Option<usize>>, usize, usize)>> = vec![None; end - start];
     let mut all_records: Vec<GateRecord<'_>> = Vec::new();
     let mut passes_with_gates = 0usize;
+    let mut head_rp: Option<(&RenderPass<'_, Metal>, Option<(usize, usize)>)> = None;
     for k in start..end {
         let Pass::Render(rp) = &passes[k] else {
+            head_rp = None;
             continue;
         };
-        let (gates, records) = collect_render_gate_records(rp);
+        let rt_size = match head_rp {
+            Some((head, sz)) if can_merge_render_passes(head, rp) => sz,
+            _ => {
+                let sz = render_pass_rt_size(rp);
+                head_rp = Some((rp, sz));
+                sz
+            }
+        };
+        let (gates, records) = collect_render_gate_records(rp, rt_size);
         if records.is_empty() {
             continue;
         }
@@ -4608,12 +4669,12 @@ fn encode_render_worker(
                 pre.gate_fence,
             )
         } else {
-            let (head_gates, mut records) = collect_render_gate_records(rp);
+            let (head_gates, mut records) = collect_render_gate_records(rp, Some(rt_size));
             let head_record_count = records.len();
             let mut tail_gate_slices: Vec<(Vec<Option<usize>>, usize, usize)> =
                 Vec::with_capacity(merged_tail.len());
             for tail in merged_tail {
-                let (t_gates, t_records) = collect_render_gate_records(tail);
+                let (t_gates, t_records) = collect_render_gate_records(tail, Some(rt_size));
                 let record_base = records.len();
                 let record_count = t_records.len();
                 records.extend(t_records);
@@ -7508,7 +7569,7 @@ mod render_pass_merge_tests {
         let mut gates = 0usize;
         for k in 0..end {
             let Pass::Render(rp) = &passes[k] else { continue };
-            let (_, recs) = super::collect_render_gate_records(rp);
+            let (_, recs) = super::collect_render_gate_records(rp, super::render_pass_rt_size(rp));
             if !recs.is_empty() {
                 gates += 1;
             }

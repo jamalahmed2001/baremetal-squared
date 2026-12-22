@@ -8009,6 +8009,25 @@ static void gate_one(device const uint *count, device const uint *record, device
     } else {
         run = run && r[1] <= (1u << 20) && ulong(r[0]) * r[1] <= (1ul << 26);
     }
+    if (at.w == 7u) {
+        // Indirect 1x conservative triangle-list dilation (`GATE_KIND_DILATE_INDIRECT`):
+        //   out[0..3] (+0):  MTLDispatchThreadgroupsIndirectArguments [tg_x, tg_y, tg_z]
+        //   out[3]    (+12): 0
+        //   out[4..9] (+16): MTLDraw[Indexed]PrimitivesIndirectArguments for MSC object shader
+        //   out[9]    (+36): 0
+        uint max_prims = trace.z;
+        uint prims = r[0] / 3u;
+        bool active = run && max_prims > 0u && prims > 0u && r[1] > 0u;
+        out[0] = active ? ((prims - 1u) / max_prims + 1u) : 0u;
+        out[1] = active ? r[1] : 0u;
+        out[2] = active ? 1u : 0u;
+        out[3] = 0u;
+        for (uint w = 0u; w < 5u; w++) {
+            out[4u + w] = (active && w < at.y) ? r[w] : 0u;
+        }
+        out[9] = 0u;
+        return;
+    }
     for (uint w = 0; w < at.y; w++) {
         out[w] = run ? r[w] : 0u;
         out[at.y + w] = record[w];
@@ -8044,9 +8063,9 @@ kernel void gate(device const uint *count [[buffer(20)]],
     gate_one(count, record, out, at, trace, stats);
 }
 // A pass's or barrier-free compute span's records at once, a thread each (`Metal::encode_gates_into`):
-// the count word and the record by their GPU addresses, `at` and the trace's pipeline, 40 bytes;
+// the count word and the record by their GPU addresses, `at`, pipeline and extra scalar, 40 bytes;
 // ten words out a record starting at `trace.w`; `trace.z` bounds the grid.
-struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, pad; };
+struct GateEntry { device const uint *count; device const uint *record; uint index, words, counted, kind, pipe, extra; };
 kernel void gates(constant GateEntry *table [[buffer(20)]],
                   device uint *out [[buffer(22)]],
                   constant uint4 &trace [[buffer(24)]],
@@ -8055,18 +8074,20 @@ kernel void gates(constant GateEntry *table [[buffer(20)]],
     if (at.x >= trace.z) { return; }
     GateEntry e = table[at.x];
     gate_one(e.count, e.record, out + (trace.w + at.x) * 10u, uint4(e.index, e.words, e.counted, e.kind),
-             uint4(trace.x, e.pipe, 0u, 0u), stats);
+             uint4(trace.x, e.pipe, e.extra, 0u), stats);
 }
 "#;
 
 /// One indirect record of a render pass ([`Metal::encode_gates`]): its count word and index (if
-/// counted), the record, its words, its kind and the trace's name for its pipeline.
+/// counted), the record, its words, its kind, the trace's name for its pipeline, and an optional
+/// per-kind scalar (`max_prims_per_obj_tg` for `GATE_KIND_DILATE_INDIRECT`, else 0).
 pub(crate) struct GateRecord<'a> {
     pub(crate) count: Option<(&'a Buffer, *const u8, u32)>,
     pub(crate) record: (&'a Buffer, *const u8),
     pub(crate) words: u32,
     pub(crate) kind: u32,
     pub(crate) pipe: u32,
+    pub(crate) extra: u32,
 }
 
 /// Bytes between two records' words in what [`Metal::encode_gates`] writes: the five words a
@@ -8736,7 +8757,7 @@ impl Metal {
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };
-        let (gates, records) = collect_render_gate_records(rp);
+        let (gates, records) = collect_render_gate_records(rp, Some(rt_size));
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
         } else {
@@ -8761,6 +8782,9 @@ impl Metal {
                 let at = g.contents().as_ptr() as usize + base_off;
                 let mut args = self.trace_args.borrow_mut();
                 for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
+                    if r.kind == crate::conservative_dilate::GATE_KIND_DILATE_INDIRECT {
+                        continue;
+                    }
                     let name = format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" });
                     args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
                 }
@@ -9358,7 +9382,7 @@ pub(crate) enum ConservativeMode {
     /// `BAREMETAL_CONSERVATIVE_RASTER=2|3|4+`: multi-draw viewport-shift grid.
     Grid(u32),
     /// `BAREMETAL_CONSERVATIVE_RASTER=dilate`: 1-pass mesh triangle dilation, failing closed
-    /// to 4-corner (`Grid(2)`) `conservative_repeat` for any unsupported pipeline or draw shape.
+    /// to 3×3 (`Grid(3)`) `conservative_repeat` for any unsupported pipeline or draw shape.
     Dilate,
 }
 
@@ -9399,7 +9423,7 @@ fn conservative_mode() -> ConservativeMode {
         let mode = parse_conservative_mode(&raw);
         if mode == ConservativeMode::Dilate {
             tracing::info!(
-                "BAREMETAL_CONSERVATIVE_RASTER=dilate: 1-pass conservative triangle dilation active (4-corner fallback)"
+                "BAREMETAL_CONSERVATIVE_RASTER=dilate: 1-pass conservative triangle dilation active (3x3 fallback)"
             );
         }
         mode
@@ -9412,7 +9436,7 @@ pub(crate) fn conservative_dilate_enabled() -> bool {
 
 /// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; `diag` = 2 diagonal corners (-0.5,-0.5) & (+0.5,+0.5);
 /// 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre; `dilate` = 1-pass dilation with
-/// 4-corner fallback for unsupported pipelines/draws.
+/// 3×3 (`Grid(3)`) fallback for unsupported pipelines/draws so fallback never misses center/edge-midpoint pixels.
 fn conservative_offsets() -> &'static [(f32, f32)] {
     static DIAG: [(f32, f32); 2] = [(-0.5, -0.5), (0.5, 0.5)];
     static GRID2: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
@@ -9421,10 +9445,10 @@ fn conservative_offsets() -> &'static [(f32, f32)] {
     match conservative_mode() {
         ConservativeMode::Off => &[],
         ConservativeMode::Diag => &DIAG,
-        ConservativeMode::Grid(2) | ConservativeMode::Dilate => {
-            GRID2.get_or_init(|| conservative_grid(2))
+        ConservativeMode::Grid(2) => GRID2.get_or_init(|| conservative_grid(2)),
+        ConservativeMode::Grid(3) | ConservativeMode::Dilate => {
+            GRID3.get_or_init(|| conservative_grid(3))
         }
-        ConservativeMode::Grid(3) => GRID3.get_or_init(|| conservative_grid(3)),
         ConservativeMode::Grid(_) => GRID5.get_or_init(|| conservative_grid(5)),
     }
 }
@@ -9504,15 +9528,22 @@ fn conservative_repeat(
 
 type PlannedDilate<'a> = (
     &'a crate::conservative_dilate::ConservativeDilate,
-    crate::conservative_dilate::DilateDispatch,
+    crate::conservative_dilate::DilateDrawDispatch,
     Option<&'a Buffer>,
 );
 
-fn plan_draw_dilate<'a>(
+pub(super) fn plan_draw_dilate_indirect<'a>(
     d: &'a Draw<'_, Metal>,
     vp_w: f64,
     vp_h: f64,
-) -> Result<PlannedDilate<'a>, crate::conservative_dilate::DilateFallbackReason> {
+) -> Result<
+    (
+        &'a crate::conservative_dilate::ConservativeDilate,
+        crate::conservative_dilate::DilateIndirectDispatch,
+        Option<&'a Buffer>,
+    ),
+    crate::conservative_dilate::DilateFallbackReason,
+> {
     use crate::conservative_dilate::DilateFallbackReason;
     let Some(dilate) = d.pipeline.conservative_dilate.as_ref() else {
         return Err(DilateFallbackReason::NoPipeline);
@@ -9520,8 +9551,54 @@ fn plan_draw_dilate<'a>(
     if !conservative_dilate_enabled() {
         return Err(DilateFallbackReason::NoPipeline);
     }
-    if d.indirect.is_some() {
+    if d.indirect.is_none() {
         return Err(DilateFallbackReason::Indirect);
+    }
+    if !conservative_viewport_ok(vp_w, vp_h, conservative_max_dim()) {
+        return Err(DilateFallbackReason::ViewportDim);
+    }
+    let planned = match d.call {
+        DrawCall::Arrays { .. } => crate::conservative_dilate::plan_indirect_dispatch(
+            dilate.vertex_output_size,
+            dilate.max_prims_per_mesh_tg,
+            d.topology,
+            false,
+            false,
+            0,
+        )
+        .map(|plan| (dilate, plan, None)),
+        DrawCall::Indexed { wide, .. } => d.index_buffer.and_then(|(b, title)| {
+            let ib_addr = b.buf.gpuAddress() + (title as u64 - b.base as u64);
+            crate::conservative_dilate::plan_indirect_dispatch(
+                dilate.vertex_output_size,
+                dilate.max_prims_per_mesh_tg,
+                d.topology,
+                true,
+                wide,
+                ib_addr,
+            )
+            .map(|plan| (dilate, plan, Some(b)))
+        }),
+        _ => None,
+    };
+    planned.ok_or(DilateFallbackReason::IndexedStripOrUnsupported)
+}
+
+fn plan_draw_dilate<'a>(
+    d: &'a Draw<'_, Metal>,
+    vp_w: f64,
+    vp_h: f64,
+) -> Result<PlannedDilate<'a>, crate::conservative_dilate::DilateFallbackReason> {
+    use crate::conservative_dilate::{DilateDrawDispatch, DilateFallbackReason};
+    if d.indirect.is_some() {
+        return plan_draw_dilate_indirect(d, vp_w, vp_h)
+            .map(|(dilate, plan, ib)| (dilate, DilateDrawDispatch::Indirect(plan), ib));
+    }
+    let Some(dilate) = d.pipeline.conservative_dilate.as_ref() else {
+        return Err(DilateFallbackReason::NoPipeline);
+    };
+    if !conservative_dilate_enabled() {
+        return Err(DilateFallbackReason::NoPipeline);
     }
     if !conservative_viewport_ok(vp_w, vp_h, conservative_max_dim()) {
         return Err(DilateFallbackReason::ViewportDim);
@@ -9545,7 +9622,7 @@ fn plan_draw_dilate<'a>(
             0,
             first_instance,
         )
-        .map(|plan| (dilate, plan, None)),
+        .map(|plan| (dilate, DilateDrawDispatch::Direct(plan), None)),
         DrawCall::Indexed {
             index_count,
             instance_count,
@@ -9568,7 +9645,7 @@ fn plan_draw_dilate<'a>(
                 base_vertex,
                 first_instance,
             )
-            .map(|plan| (dilate, plan, Some(b)))
+            .map(|plan| (dilate, DilateDrawDispatch::Direct(plan), Some(b)))
         }),
         _ => None,
     };
@@ -9633,7 +9710,6 @@ fn targetless_pass_sample_count(
             checks.push(crate::conservative_dilate::TargetlessDrawDilateCheck {
                 has_dilate_pso_1x,
                 reads_coverage,
-                indirect: d.indirect.is_some(),
                 dilate_plan_ok,
             });
         }
@@ -9771,7 +9847,16 @@ pub(crate) fn encode_render_draws_slice(
         if scissor.width == 0 || scissor.height == 0 {
             continue;
         }
-        let dilate_res = plan_draw_dilate(d, viewport.width, viewport.height);
+        let dilate_res = plan_draw_dilate(d, viewport.width, viewport.height).and_then(|planned| {
+            // Indirect dilate requires the pre-pass GATE record (`kind == GATE_KIND_DILATE_INDIRECT`).
+            if matches!(planned.1, crate::conservative_dilate::DilateDrawDispatch::Indirect(_))
+                && (gated.is_none() || gates[k].is_none())
+            {
+                Err(crate::conservative_dilate::DilateFallbackReason::Indirect)
+            } else {
+                Ok(planned)
+            }
+        });
         if targetless && conservative_dilate_enabled() && uses_conservative_emulation(d.pipeline) {
             match &dilate_res {
                 Ok(_) => crate::conservative_dilate::record_targetless_dilate_hit(
@@ -9872,7 +9957,7 @@ pub(crate) fn encode_render_draws_slice(
             }
         }
         use_render_resources_batched(e, &mut use_scratch, res_usage, res_stages);
-        if let Some((dilate, plan, ib_buf)) = dilate_plan {
+        if let Some((dilate, dispatch, ib_buf)) = dilate_plan {
             if let Some(b) = ib_buf
                 && names(b)
             {
@@ -9881,42 +9966,94 @@ pub(crate) fn encode_render_draws_slice(
                     e.useResource_usage_stages(res, MTLResourceUsage::Read, MTLRenderStages::Object);
                 }
             }
-            let mesh_u = crate::conservative_dilate::DilateUniforms::new(
-                viewport.width,
-                viewport.height,
-                plan.is_strip,
-                r.depth_clip,
-                cull,
-                r.front_ccw,
-                dilate.max_prims_per_mesh_tg,
-            );
-            // SAFETY: setObjectBytes/setMeshBytes copy the POD structs before returning.
-            unsafe {
-                e.setObjectBytes_length_atIndex(
-                    NonNull::from(&plan.draw_params).cast(),
-                    std::mem::size_of_val(&plan.draw_params),
-                    DRAW_ARGUMENTS,
-                );
-                e.setObjectBytes_length_atIndex(
-                    NonNull::from(&plan.draw_info).cast(),
-                    std::mem::size_of_val(&plan.draw_info),
-                    UNIFORMS,
-                );
-                e.setMeshBytes_length_atIndex(
-                    NonNull::from(&mesh_u).cast(),
-                    std::mem::size_of_val(&mesh_u),
-                    0,
-                );
+            match dispatch {
+                crate::conservative_dilate::DilateDrawDispatch::Direct(plan) => {
+                    let mesh_u = crate::conservative_dilate::DilateUniforms::new(
+                        viewport.width,
+                        viewport.height,
+                        plan.is_strip,
+                        r.depth_clip,
+                        cull,
+                        r.front_ccw,
+                        dilate.max_prims_per_mesh_tg,
+                    );
+                    // SAFETY: setObjectBytes/setMeshBytes copy the POD structs before returning.
+                    unsafe {
+                        e.setObjectBytes_length_atIndex(
+                            NonNull::from(&plan.draw_params).cast(),
+                            std::mem::size_of_val(&plan.draw_params),
+                            DRAW_ARGUMENTS,
+                        );
+                        e.setObjectBytes_length_atIndex(
+                            NonNull::from(&plan.draw_info).cast(),
+                            std::mem::size_of_val(&plan.draw_info),
+                            UNIFORMS,
+                        );
+                        e.setMeshBytes_length_atIndex(
+                            NonNull::from(&mesh_u).cast(),
+                            std::mem::size_of_val(&mesh_u),
+                            0,
+                        );
+                    }
+                    if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                        emit_targetless_uav_barrier(e);
+                    }
+                    emitted_draws += 1;
+                    e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        plan.object_threadgroups,
+                        plan.object_threads,
+                        plan.mesh_threads,
+                    );
+                }
+                crate::conservative_dilate::DilateDrawDispatch::Indirect(plan) => {
+                    let (args, at) = match (gated, gates[k]) {
+                        (Some((g, base_off)), Some(off)) => (g, base_off + off),
+                        _ => unreachable!("indirect dilate gated check verified above"),
+                    };
+                    let mesh_u = crate::conservative_dilate::DilateUniforms::new(
+                        viewport.width,
+                        viewport.height,
+                        false,
+                        r.depth_clip,
+                        cull,
+                        r.front_ccw,
+                        dilate.max_prims_per_mesh_tg,
+                    );
+                    // SAFETY: `args` is the live GATE output buffer (`at + 0` holds the 12-byte
+                    // `MTLDispatchThreadgroupsIndirectArguments`, `at + 16` holds the 20-byte gated
+                    // `MTLDraw[Indexed]PrimitivesIndirectArguments`); setObjectBytes/setMeshBytes copy PODs.
+                    unsafe {
+                        e.setObjectBuffer_offset_atIndex(
+                            Some(args),
+                            at + crate::conservative_dilate::INDIRECT_DILATE_DRAW_ARGS_OFFSET,
+                            DRAW_ARGUMENTS,
+                        );
+                        e.setObjectBytes_length_atIndex(
+                            NonNull::from(&plan.draw_info).cast(),
+                            std::mem::size_of_val(&plan.draw_info),
+                            UNIFORMS,
+                        );
+                        e.setMeshBytes_length_atIndex(
+                            NonNull::from(&mesh_u).cast(),
+                            std::mem::size_of_val(&mesh_u),
+                            0,
+                        );
+                    }
+                    if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                        emit_targetless_uav_barrier(e);
+                    }
+                    emitted_draws += 1;
+                    // SAFETY: `args` at `at` holds the validated 12-byte indirect mesh threadgroup count.
+                    unsafe {
+                        e.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            args,
+                            at,
+                            plan.object_threads,
+                            plan.mesh_threads,
+                        );
+                    }
+                }
             }
-            if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                emit_targetless_uav_barrier(e);
-            }
-            emitted_draws += 1;
-            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                plan.object_threadgroups,
-                plan.object_threads,
-                plan.mesh_threads,
-            );
             frame_time::count(Metric::Draws, 1);
             continue;
         }
@@ -10525,7 +10662,7 @@ mod conservative_tests {
     }
 
     #[test]
-    fn conservative_mode_parses_dilate_and_keeps_4corner_fallback_offsets() {
+    fn conservative_mode_parses_dilate_and_uses_3x3_fallback_offsets() {
         assert_eq!(parse_conservative_mode(""), ConservativeMode::Off);
         assert_eq!(parse_conservative_mode("0"), ConservativeMode::Off);
         assert_eq!(parse_conservative_mode("1"), ConservativeMode::Off);
@@ -10537,8 +10674,21 @@ mod conservative_tests {
         set_conservative_mode_for_test(Some(ConservativeMode::Dilate));
         let fallback = conservative_offsets();
         set_conservative_mode_for_test(None);
-        assert_eq!(fallback.len(), 4);
-        assert!(fallback.contains(&(-0.5, -0.5)) && fallback.contains(&(0.5, 0.5)));
+        assert_eq!(
+            fallback.len(),
+            8,
+            "dilate fallback must use 3x3 Grid(3) (8 offsets + center = 9-point coverage)"
+        );
+        assert!(
+            fallback.contains(&(-0.5, -0.5))
+                && fallback.contains(&(0.5, 0.5))
+                && fallback.contains(&(0.0, 0.5))
+                && fallback.contains(&(0.0, -0.5))
+                && fallback.contains(&(0.5, 0.0))
+                && fallback.contains(&(-0.5, 0.0)),
+            "3x3 fallback must include both corners and edge midpoints: {fallback:?}"
+        );
+        assert!(!fallback.contains(&(0.0, 0.0)), "center (0, 0) is already covered by primary draw");
     }
 
     #[test]
@@ -14279,9 +14429,9 @@ mod unaligned_typed_view_tests {
         let p1 = b1.base as *const u8;
         let p2 = b2.base as *const u8;
         let gate_records = [
-            GateRecord { count: Some((&b1, p1, 0)), record: (&b1, p1), words: 3, kind: 2, pipe: 1 },
-            GateRecord { count: Some((&b1, p1, 1)), record: (&b2, p2), words: 3, kind: 2, pipe: 2 },
-            GateRecord { count: None, record: (&b1, p1), words: 3, kind: 2, pipe: 3 },
+            GateRecord { count: Some((&b1, p1, 0)), record: (&b1, p1), words: 3, kind: 2, pipe: 1, extra: 0 },
+            GateRecord { count: Some((&b1, p1, 1)), record: (&b2, p2), words: 3, kind: 2, pipe: 2, extra: 0 },
+            GateRecord { count: None, record: (&b1, p1), words: 3, kind: 2, pipe: 3, extra: 0 },
         ];
         let (out, base_off) = m.gate_buffer(gate_records.len()).unwrap();
         m.encode_gates_into(&e, &gate_records, false, (&out, base_off, 0), None, true).unwrap();
@@ -14493,7 +14643,7 @@ mod unaligned_typed_view_tests {
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let p = buf.base as *const u8;
         let many: Vec<_> = (0..120)
-            .map(|i| GateRecord { count: Some((&buf, p, i)), record: (&buf, p), words: 3, kind: 2, pipe: i })
+            .map(|i| GateRecord { count: Some((&buf, p, i)), record: (&buf, p), words: 3, kind: 2, pipe: i, extra: 0 })
             .collect();
         let q = m.create_queue().unwrap();
         let cb = q.0.commandBuffer().unwrap();
@@ -14572,6 +14722,7 @@ mod unaligned_typed_view_tests {
             words: 3,
             kind,
             pipe: i as u32,
+            extra: 0,
         };
         let records = [
             rec(0, 6),

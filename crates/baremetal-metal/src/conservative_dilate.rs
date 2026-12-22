@@ -18,9 +18,9 @@
 //! 3. **Fragment stage**: the title's unmodified MSC-converted fragment shader, now running **1×**
 //!    per covered pixel instead of **5×**.
 //!
-//! Any unsupported pipeline or draw shape (stage-in attributes, unsupported outputs, indirect
-//! draws, non-triangle topology, indexed triangle strips, viewport > `max_dim`, or MSC/Metal
-//! refusal) fails closed cleanly back to 4-corner `conservative_repeat`.
+//! Any unsupported pipeline or draw shape (stage-in attributes, unsupported outputs, non-triangle
+//! indirect draws, non-triangle topology, indexed triangle strips, viewport > `max_dim`, or
+//! MSC/Metal refusal) fails closed cleanly back to 3×3 (`Grid(3)`) `conservative_repeat`.
 
 use crate::resources::{Cull, Format, RenderPipelineDesc, Topology};
 use baremetal_core::fast_hash::HashMap as FastMap;
@@ -143,14 +143,13 @@ pub(crate) fn ps_reads_coverage_or_sample(ps_dxil: Option<&[u8]>, alpha_to_cover
 pub(crate) struct TargetlessDrawDilateCheck {
     pub has_dilate_pso_1x: bool,
     pub reads_coverage: bool,
-    pub indirect: bool,
     pub dilate_plan_ok: bool,
 }
 
 /// Chooses the `defaultRasterSampleCount` for a targetless render pass.
 /// Returns `1` iff `BAREMETAL_CONSERVATIVE_RASTER=dilate` and `BAREMETAL_CONSERVATIVE_DILATE_1X=1`
 /// are both active, there is at least one active draw, and every active draw hits 1× `dilate` with
-/// a compiled `pso_1x` and no `SV_Coverage` / indirect / fallback. Fails closed to `base_samples`.
+/// a compiled `pso_1x` and no `SV_Coverage` / fallback. Fails closed to `base_samples`.
 pub(crate) fn dilate_1x_sample_count(
     base_samples: usize,
     dilate_enabled: bool,
@@ -162,13 +161,21 @@ pub(crate) fn dilate_1x_sample_count(
     }
     if active_draws
         .iter()
-        .all(|d| d.has_dilate_pso_1x && !d.reads_coverage && !d.indirect && d.dilate_plan_ok)
+        .all(|d| d.has_dilate_pso_1x && !d.reads_coverage && d.dilate_plan_ok)
     {
         1
     } else {
         base_samples
     }
 }
+
+/// `GateRecord::kind` value for indirect 1× conservative triangle-list dilation prep in `GATE`.
+pub(crate) const GATE_KIND_DILATE_INDIRECT: u32 = 7;
+
+/// Byte offset inside each 40-byte `GATE_STRIDE` output slot where `kind == GATE_KIND_DILATE_INDIRECT`
+/// writes the gated 5-word `MTLDraw[Indexed]PrimitivesIndirectArguments` read by MSC's object shader
+/// (`offset +0` holds the 12-byte `MTLDispatchThreadgroupsIndirectArguments` `[tg_x, tg_y, tg_z]`).
+pub(crate) const INDIRECT_DILATE_DRAW_ARGS_OFFSET: usize = 16;
 
 /// Byte layout of MSC's `%payload_struct_t = { i32, i32, i32, i32, i32, [16236 x i8] }`.
 pub(crate) const PAYLOAD_HEADER_BYTES: usize = 20;
@@ -256,6 +263,104 @@ pub(crate) struct ConservativeDilate {
     pub(crate) reads_coverage: bool,
     pub(crate) vertex_output_size: u32,
     pub(crate) max_prims_per_mesh_tg: u32,
+}
+
+/// Static dispatch metadata computed on the CPU for one indirect triangle-list draw using
+/// [`ConservativeDilate`]. The pre-pass `GATE` compute kernel (`kind = GATE_KIND_DILATE_INDIRECT`)
+/// computes `[ceil((count / 3) / max_prims_per_obj_tg), instance_count, 1]` (or `[0, 0, 0]` when
+/// gated off, `count < 3`, or `instance_count == 0`) at slot offset `+0`, and writes the gated
+/// 5-word `MTLDraw[Indexed]PrimitivesIndirectArguments` to slot offset `+16` for the object shader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DilateIndirectDispatch {
+    pub draw_info: IrRuntimeDrawInfo,
+    pub object_threads: MTLSize,
+    pub mesh_threads: MTLSize,
+    pub max_prims_per_obj_tg: u32,
+}
+
+/// Dispatch plan for either a direct or indirect 1× conservative dilation draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DilateDrawDispatch {
+    Direct(DilateDispatch),
+    Indirect(DilateIndirectDispatch),
+}
+
+/// Pure CPU mirror of `GATE`'s indirect dilate grid computation (`kind == GATE_KIND_DILATE_INDIRECT`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compute_indirect_dilate_grid(
+    count: u32,
+    instance_count: u32,
+    max_prims_per_obj_tg: u32,
+    gated_run: bool,
+) -> [u32; 3] {
+    let prims = count / 3;
+    let within_limits = instance_count <= (1u32 << 20)
+        && u64::from(count) * u64::from(instance_count) <= (1u64 << 26);
+    if !gated_run
+        || !within_limits
+        || max_prims_per_obj_tg == 0
+        || prims == 0
+        || instance_count == 0
+    {
+        return [0, 0, 0];
+    }
+    let tg_x = (prims - 1) / max_prims_per_obj_tg + 1;
+    [tg_x, instance_count, 1]
+}
+
+/// Computes static `drawMeshThreadgroupsWithIndirectBuffer` parameters and MSC object-shader
+/// `IrRuntimeDrawInfo` for an indirect triangle-list draw (`DrawIndirect` / `DrawIndexedIndirect`).
+/// Non-triangle-list topologies fail closed (`None`) back to 3×3 `conservative_repeat`.
+pub(crate) fn plan_indirect_dispatch(
+    vertex_output_size: u32,
+    max_prims_per_mesh_tg: u32,
+    topology: Topology,
+    indexed: bool,
+    wide_index: bool,
+    index_buffer_gpu_addr: u64,
+) -> Option<DilateIndirectDispatch> {
+    if vertex_output_size == 0 || max_prims_per_mesh_tg == 0 || topology != Topology::Triangles {
+        return None;
+    }
+    let max_verts_in_payload = (PAYLOAD_VERTEX_BYTES as u32) / vertex_output_size;
+    let max_prims_payload = max_verts_in_payload / 3;
+    let max_prims_tg = MAX_OBJECT_THREADS_PER_TG / 3;
+    let max_prims = max_prims_payload.min(max_prims_tg);
+    if max_prims == 0 {
+        return None;
+    }
+    let obj_stride = max_prims * 3;
+    let (index_type, ib_addr) = if indexed {
+        (if wide_index { 2u16 } else { 1u16 }, index_buffer_gpu_addr)
+    } else {
+        (0u16, 0u64)
+    };
+    let draw_info = IrRuntimeDrawInfo {
+        index_type,
+        primitive_topology: IR_PRIM_TRIANGLE,
+        threads_per_patch: 3,
+        max_input_primitives_per_mesh_threadgroup: max_prims_per_mesh_tg as u16,
+        object_threadgroup_vertex_stride: obj_stride as u16,
+        mesh_threadgroup_primitive_stride: max_prims_per_mesh_tg as u16,
+        gs_instance_count: 1,
+        patches_per_object_threadgroup: max_prims as u16,
+        input_control_points_per_patch: 3,
+        index_buffer: ib_addr,
+    };
+    Some(DilateIndirectDispatch {
+        draw_info,
+        object_threads: MTLSize {
+            width: obj_stride as usize,
+            height: 1,
+            depth: 1,
+        },
+        mesh_threads: MTLSize {
+            width: max_prims_per_mesh_tg as usize,
+            height: 1,
+            depth: 1,
+        },
+        max_prims_per_obj_tg: max_prims,
+    })
 }
 
 /// Dispatch geometry computed for one direct draw call using [`ConservativeDilate`].
@@ -850,8 +955,8 @@ void baremetal_conservative_dilate_mesh(
                     bool deg_unclipped = (hn == 3u) && (
                         all(p[0] == p[1]) || all(p[1] == p[2]) || all(p[2] == p[0])
                     );
-                    if (!deg_unclipped && isfinite(signed_area2) && signed_area2 != 0.0f) {{
-                        is_ccw = (signed_area2 > 0.0f);
+                    if (!deg_unclipped && isfinite(signed_area2) && (signed_area2 != 0.0f || cull_mode == 0u)) {{
+                        is_ccw = (signed_area2 >= 0.0f);
                         bool is_front = front_ccw ? is_ccw : !is_ccw;
                         bool culled = (cull_mode == 1u && is_front) || (cull_mode == 2u && !is_front);
                         if (!culled) {{
@@ -2243,8 +2348,21 @@ mod tests {
         let clip_hits = bit_hits(&got_dilate, 7);
         assert!(!clip_hits.is_empty(), "w<0 clipped triangle must still rasterize visible portion");
 
-        // Degenerate / collinear / NaN / Inf stress triangles (bits 8..=11) MUST hit 0 tiles!
-        for stress_bit in 8..=11 {
+        // Edge-on collinear triangle (bit 8) under Cull::None keeps its clamped expanded AABB
+        // covering tiles along y=8 from x=15..=21 without exploding outside [14..=21, 7..=8].
+        let collinear_hits = bit_hits(&got_dilate, 8);
+        assert!(
+            !collinear_hits.is_empty(),
+            "edge-on collinear triangle under Cull::None must produce expanded AABB"
+        );
+        for &(x, y) in &collinear_hits {
+            assert!(
+                (14..=21).contains(&x) && (7..=8).contains(&y),
+                "collinear expanded AABB exploded outside expected bounds at ({x}, {y})"
+            );
+        }
+        // Identical-vertex degenerate / NaN / Inf stress triangles (bits 9..=11) MUST hit 0 tiles!
+        for stress_bit in 9..=11 {
             assert!(
                 bit_hits(&got_dilate, stress_bit).is_empty(),
                 "stress triangle bit {stress_bit} must not explode: {:?}",
@@ -2334,7 +2452,6 @@ mod tests {
         let ok_draw = TargetlessDrawDilateCheck {
             has_dilate_pso_1x: true,
             reads_coverage: false,
-            indirect: false,
             dilate_plan_ok: true,
         };
         // Positive control: flag ON + dilate ON + every draw hits 1x dilate -> 1.
@@ -2345,10 +2462,7 @@ mod tests {
         assert_eq!(dilate_1x_sample_count(4, false, true, &[ok_draw]), 4);
         // Empty pass -> fails closed to 4.
         assert_eq!(dilate_1x_sample_count(4, true, true, &[]), 4);
-        // Any indirect draw -> fails closed to 4.
-        let indirect_draw = TargetlessDrawDilateCheck { indirect: true, ..ok_draw };
-        assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, indirect_draw]), 4);
-        // Any non-dilate / fallback draw -> fails closed to 4.
+        // Any non-dilate / fallback draw (including unsupported indirect) -> fails closed to 4.
         let fallback_draw = TargetlessDrawDilateCheck { dilate_plan_ok: false, ..ok_draw };
         assert_eq!(dilate_1x_sample_count(4, true, true, &[ok_draw, fallback_draw]), 4);
         // Any SV_Coverage draw -> fails closed to 4.
@@ -2842,5 +2956,385 @@ mod tests {
             area2 += cross2(sub(q[i], q[0]), sub(q[i + 1], q[0]));
         }
         assert!(area2.abs() > 1.9, "dilated unit square must keep full area, got {}", area2.abs() * 0.5);
+    }
+
+    #[test]
+    fn plan_indirect_dispatch_and_grid_handles_edges_and_fails_closed() {
+        // Non-indexed triangle list (`stride = 32` -> 85 tris/obj-tg, 255 threads).
+        let arr = plan_indirect_dispatch(32, 32, Topology::Triangles, false, false, 0).unwrap();
+        assert_eq!(arr.max_prims_per_obj_tg, 85);
+        assert_eq!(arr.draw_info.index_type, 0);
+        assert_eq!(arr.draw_info.primitive_topology, IR_PRIM_TRIANGLE);
+        assert_eq!(arr.draw_info.object_threadgroup_vertex_stride, 255);
+        assert_eq!(arr.draw_info.patches_per_object_threadgroup, 85);
+        assert_eq!(arr.draw_info.index_buffer, 0);
+        assert_eq!(arr.object_threads.width, 255);
+        assert_eq!(arr.mesh_threads.width, 32);
+
+        // Indexed u16 and u32 triangle lists carry `index_type` and `index_buffer`.
+        let ix16 = plan_indirect_dispatch(32, 32, Topology::Triangles, true, false, 0x2000).unwrap();
+        assert_eq!(ix16.draw_info.index_type, 1);
+        assert_eq!(ix16.draw_info.index_buffer, 0x2000);
+        let ix32 = plan_indirect_dispatch(32, 32, Topology::Triangles, true, true, 0x4000).unwrap();
+        assert_eq!(ix32.draw_info.index_type, 2);
+        assert_eq!(ix32.draw_info.index_buffer, 0x4000);
+
+        // Non-triangle-list topologies and invalid sizes fail closed.
+        for topo in [
+            Topology::TriangleStrip,
+            Topology::Lines,
+            Topology::LineStrip,
+            Topology::Points,
+            Topology::Rectangles,
+        ] {
+            assert!(
+                plan_indirect_dispatch(32, 32, topo, false, false, 0).is_none(),
+                "topology {topo:?} must fail closed"
+            );
+            assert!(
+                plan_indirect_dispatch(32, 32, topo, true, false, 0x1000).is_none(),
+                "indexed topology {topo:?} must fail closed"
+            );
+        }
+        assert!(plan_indirect_dispatch(0, 32, Topology::Triangles, false, false, 0).is_none());
+        assert!(plan_indirect_dispatch(32, 0, Topology::Triangles, false, false, 0).is_none());
+
+        // Grid computation: 0, <3, exact multiple, remainder, instanced, gated-off, over-limit.
+        assert_eq!(compute_indirect_dilate_grid(0, 1, 85, true), [0, 0, 0]);
+        assert_eq!(compute_indirect_dilate_grid(1, 1, 85, true), [0, 0, 0]);
+        assert_eq!(compute_indirect_dilate_grid(2, 1, 85, true), [0, 0, 0]);
+        assert_eq!(compute_indirect_dilate_grid(9, 0, 85, true), [0, 0, 0]);
+        assert_eq!(compute_indirect_dilate_grid(9, 1, 85, false), [0, 0, 0]);
+        assert_eq!(compute_indirect_dilate_grid(9, 1, 0, true), [0, 0, 0]);
+        assert_eq!(compute_indirect_dilate_grid(3, 1, 85, true), [1, 1, 1]);
+        assert_eq!(compute_indirect_dilate_grid(255, 1, 85, true), [1, 1, 1]); // exact 85 tris
+        assert_eq!(compute_indirect_dilate_grid(256, 1, 85, true), [1, 1, 1]); // 85 tris + 1 trailing vert
+        assert_eq!(compute_indirect_dilate_grid(258, 1, 85, true), [2, 1, 1]); // 86 tris (remainder 1)
+        assert_eq!(compute_indirect_dilate_grid(258, 4, 85, true), [2, 4, 1]); // instanced
+        assert_eq!(compute_indirect_dilate_grid(3, (1 << 20) + 1, 85, true), [0, 0, 0]); // over instance cap
+        assert_eq!(compute_indirect_dilate_grid((1 << 26) + 3, 1, 85, true), [0, 0, 0]); // over vertex cap
+    }
+
+    #[test]
+    fn gpu_indirect_conservative_dilate_arrays_indexed_counted_and_zero_args() {
+        use crate::backend::{ComputeBackend, Heaps, RootArgs};
+        use crate::gfx::{ConservativeMode, set_conservative_mode_for_test};
+        use crate::metal::Metal;
+        use crate::resources::{
+            Draw, DrawCall, DrawState, GraphicsBackend, HeapKind, Pass, PassSubmission, Raster,
+            RenderPass, ResourceBackend, Viewport,
+        };
+
+        if crate::msc::converter_for_test().is_none() {
+            return;
+        }
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+
+        const W: usize = 30;
+        const H: usize = 17;
+        const TILES: usize = W * H;
+
+        let (vs_host, ps_host) = emit_test_vs_and_ps();
+        let vs_layout = host_root_layout(&vs_host);
+        let ps_layout = host_root_layout(&ps_host);
+
+        let mut verts: Vec<TestVertex> = Vec::new();
+        // Bit 0: sub-pixel TL corner triangle via DrawIndirect (Arrays).
+        push_px_tri(&mut verts, (3.10, 2.10), (3.14, 2.10), (3.10, 2.14), W, H, 0);
+        // Bit 1: diagonal sliver via DrawIndirect (Arrays).
+        push_px_tri(&mut verts, (10.1, 2.1), (18.9, 9.9), (18.9, 9.91), W, H, 1);
+        // Bit 2: exact collinear edge-on triangle (`signed_area2 == 0.0f`) at y=12, x=4..10.
+        push_px_tri(&mut verts, (4.0, 12.0), (7.0, 12.0), (10.0, 12.0), W, H, 2);
+        let arr_count = verts.len() as u32; // 9 verts (3 tris)
+
+        // Bits 3 & 4: instanced DrawIndexedIndirect (u16, instance_count = 2, first_index = 2).
+        let inst_base = verts.len() as u32;
+        push_px_tri(&mut verts, (22.15, 2.15), (22.20, 2.15), (22.15, 2.20), W, H, 3);
+        push_px_tri(&mut verts, (23.85, 2.85), (23.90, 2.85), (23.85, 2.90), W, H, 4);
+
+        // Bit 5: wide u32 DrawIndexedIndirect (`first_index = 1`).
+        let wide_base = verts.len() as u32;
+        push_px_tri(&mut verts, (26.85, 13.85), (26.90, 13.85), (26.85, 13.90), W, H, 5);
+
+        // Bit 6: counted DrawIndirect slot 0 (runs: count == 1).
+        let cnt0_base = verts.len() as u32;
+        push_px_tri(&mut verts, (2.15, 14.15), (2.20, 14.15), (2.15, 14.20), W, H, 6);
+
+        // Bit 7: counted DrawIndirect slot 1 (gated off: index 1 >= count 1 -> MUST NOT hit!).
+        let cnt1_base = verts.len() as u32;
+        push_px_tri(&mut verts, (14.15, 14.15), (14.20, 14.15), (14.15, 14.20), W, H, 7);
+
+        // Bit 9: non-triangle-list indirect draw (Topology::TriangleStrip) fails closed cleanly to 3x3 repeat.
+        let strip_verts: Vec<TestVertex> = [
+            (20.1f32, 14.1f32),
+            (20.9, 14.1),
+            (20.1, 14.9),
+            (21.9, 15.1),
+        ]
+        .into_iter()
+        .map(|(px, py)| {
+            let [nx, ny] = px_to_ndc(px, py, W, H);
+            TestVertex { pos: [nx, ny, 0.5, 1.0], light_id: 9, _pad: [0; 3] }
+        })
+        .collect();
+        let strip_bytes = strip_verts.len() * std::mem::size_of::<TestVertex>();
+        let (strip_buf, strip_ptr) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `strip_ptr` owns 4096 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(strip_verts.as_ptr().cast::<u8>(), strip_ptr, strip_bytes) };
+
+        // Bit 8: zero / <3 vertex count & 0 instance count draws -> MUST NOT hit!
+        // Placed in its own SRV at heap slot 2 so 0-based SV_VertexID would hit bit 8 if NOT gated!
+        let mut zero_verts: Vec<TestVertex> = Vec::new();
+        push_px_tri(&mut zero_verts, (16.15, 14.15), (16.20, 14.15), (16.15, 14.20), W, H, 8);
+        let z_bytes = zero_verts.len() * std::mem::size_of::<TestVertex>();
+        let (zbuf, zptr) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `zptr` owns 4096 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(zero_verts.as_ptr().cast::<u8>(), zptr, z_bytes) };
+
+        let v_bytes = verts.len() * std::mem::size_of::<TestVertex>();
+        let (vbuf, vptr) = metal.host_buffer(v_bytes.max(4096)).unwrap();
+        // SAFETY: `vptr` owns at least `v_bytes` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vptr, v_bytes) };
+
+        let idx16: [u16; 5] = [99, 99, inst_base as u16, (inst_base + 1) as u16, (inst_base + 2) as u16];
+        let (ibuf16, iptr16) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `iptr16` owns 4096 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(idx16.as_ptr().cast::<u8>(), iptr16, std::mem::size_of_val(&idx16)) };
+
+        let idx32: [u32; 10] = [
+            0,
+            wide_base,
+            wide_base + 1,
+            wide_base + 2,
+            cnt0_base,
+            cnt0_base + 1,
+            cnt0_base + 2,
+            cnt1_base,
+            cnt1_base + 1,
+            cnt1_base + 2,
+        ];
+        let (ibuf32, iptr32) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `iptr32` owns 4096 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(idx32.as_ptr().cast::<u8>(), iptr32, std::mem::size_of_val(&idx32)) };
+
+        // Indirect argument records (32-byte stride for clean alignment).
+        let (ind_buf, ind_ptr) = metal.host_buffer(4096).unwrap();
+        let write_ind = |slot: usize, words: &[u32]| {
+            // SAFETY: `slot * 32 + words.len() * 4 <= 4096`.
+            unsafe {
+                let dst = ind_ptr.add(slot * 32).cast::<u32>();
+                std::ptr::copy_nonoverlapping(words.as_ptr(), dst, words.len());
+            }
+        };
+        write_ind(0, &[arr_count, 1, 0, 0]); // Arrays: 9 verts, 1 inst
+        write_ind(1, &[3, 2, 2, 0, 0]); // Indexed u16: 3 indices, 2 insts, first_index=2
+        write_ind(2, &[3, 1, 1, 0, 0]); // Indexed u32: 3 indices, 1 inst, first_index=1
+        write_ind(3, &[3, 1, 4, 0, 0]); // Counted Indexed u32 slot 0 (runs: first_index=4 -> cnt0_base)
+        write_ind(4, &[3, 1, 7, 0, 0]); // Counted Indexed u32 slot 1 (gated off: first_index=7 -> cnt1_base)
+        write_ind(5, &[0, 1, 0, 0]); // vertex_count = 0
+        write_ind(6, &[2, 1, 0, 0]); // vertex_count = 2 (< 3)
+        write_ind(7, &[3, 0, 0, 0]); // instance_count = 0
+        write_ind(8, &[4, 1, 0, 0]); // TriangleStrip fallback: 4 verts, 1 inst
+
+        let (cnt_buf, cnt_ptr) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `cnt_ptr` owns 4096 bytes; count = 1 lets slot 0 run and gates off slot 1.
+        unsafe { cnt_ptr.cast::<u32>().write(1) };
+
+        let (ubuf, uptr) = metal.host_buffer((TILES * 4).max(4096)).unwrap();
+        let (sbuf, sptr) = metal.host_buffer(4096).unwrap();
+        let strides_va = metal.gpu_address(&sbuf, sptr);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        metal.write_buffer(&heap, 0, &vbuf, vptr, v_bytes as u32);
+        metal.write_buffer(&heap, 1, &ubuf, uptr, (TILES * 4) as u32);
+        metal.write_buffer(&heap, 2, &zbuf, zptr, z_bytes as u32);
+        metal.write_buffer(&heap, 3, &strip_buf, strip_ptr, strip_bytes as u32);
+
+        let make_root = |s: &baremetal_shader::emit::HostShader, consts: &[u32]| -> RootArgs {
+            let mut r = RootArgs::default().constants(consts);
+            let extra = s.root_cbvs.len()
+                + s.root_srvs.len()
+                + s.root_uavs.len()
+                + usize::from(s.memory)
+                + usize::from(s.view_addresses);
+            for _ in 0..extra {
+                r = r.address(strides_va);
+            }
+            r
+        };
+
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let mut fence_val = 0u64;
+
+        let mut run_indirect = |mode: ConservativeMode, cull: Cull| -> Vec<u32> {
+            // SAFETY: `uptr` owns `TILES * 4` bytes.
+            unsafe { std::ptr::write_bytes(uptr, 0, TILES * 4) };
+            set_conservative_mode_for_test(Some(mode));
+            let pipe = metal
+                .create_render_pipeline(&RenderPipelineDesc {
+                    vs: &vs_host.dxil,
+                    ps: Some(&ps_host.dxil),
+                    vs_layout: Some(&vs_layout),
+                    ps_layout: Some(&ps_layout),
+                    color: &[],
+                    depth: None,
+                    cull,
+                    raster: Raster {
+                        front_ccw: false,
+                        conservative: true,
+                        depth_clip: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .expect("indirect conservative pipeline must compile");
+            if mode == ConservativeMode::Dilate {
+                assert!(pipe.conservative_dilate.is_some());
+            }
+            let state = DrawState {
+                viewport: Some(Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: W as f32,
+                    height: H as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }),
+                ..Default::default()
+            };
+            let ind_at = |slot: usize| -> *const u8 {
+                // SAFETY: `slot * 32 < 4096`.
+                unsafe { ind_ptr.add(slot * 32) }
+            };
+            let mk_draw = |slot: usize,
+                           call: DrawCall,
+                           srv_byte_off: u32,
+                           verts_per_inst: u32,
+                           ib_kind: u8,
+                           cnt_idx: Option<u32>| {
+                let index_buffer = match ib_kind {
+                    1 => Some((&ibuf16, iptr16.cast_const())),
+                    2 => Some((&ibuf32, iptr32.cast_const())),
+                    _ => None,
+                };
+                let count = cnt_idx.map(|idx| (&cnt_buf, cnt_ptr.cast_const(), idx));
+                Draw {
+                    pipeline: &pipe,
+                    topology: Topology::Triangles,
+                    state,
+                    root: make_root(&vs_host, &[srv_byte_off, verts_per_inst]),
+                    fragment_root: Some(make_root(&ps_host, &[0])),
+                    object_root: None,
+                    heaps: Heaps { resource: Some(&heap), sampler: None },
+                    heap_access: Default::default(),
+                    resources: vec![&vbuf, &zbuf, &strip_buf, &ubuf, &sbuf],
+                    vertex_buffers: vec![],
+                    index_buffer,
+                    indirect: Some((&ind_buf, ind_at(slot))),
+                    count,
+                    call,
+                }
+            };
+            let dummy_arr = DrawCall::Arrays {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let dummy_ix = |wide| DrawCall::Indexed {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+                wide,
+            };
+            let mut strip_draw = mk_draw(8, dummy_arr, 96, 0, 0, None);
+            strip_draw.topology = Topology::TriangleStrip;
+            let draws = vec![
+                mk_draw(0, dummy_arr, 0, 0, 0, None),
+                mk_draw(1, dummy_ix(false), 0, 3, 1, None),
+                mk_draw(2, dummy_ix(true), 0, 0, 2, None),
+                mk_draw(3, dummy_ix(true), 0, 0, 2, Some(0)),
+                mk_draw(4, dummy_ix(true), 0, 0, 2, Some(1)),
+                mk_draw(5, dummy_arr, 64, 0, 0, None),
+                mk_draw(6, dummy_arr, 64, 0, 0, None),
+                mk_draw(7, dummy_arr, 64, 0, 0, None),
+                strip_draw,
+            ];
+            fence_val += 1;
+            metal
+                .submit_passes(
+                    &queue,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[Pass::Render(RenderPass {
+                            color: vec![],
+                            depth: None,
+                            draws,
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        })],
+                        signals: &[(&fence, fence_val)],
+                    },
+                )
+                .unwrap();
+            set_conservative_mode_for_test(None);
+            assert!(metal.wait(&fence, fence_val, 5_000), "indirect dilate pass timed out");
+            // SAFETY: GPU completed.
+            unsafe { std::slice::from_raw_parts(uptr.cast::<u32>(), TILES) }.to_vec()
+        };
+
+        let bit_hits = |buf: &[u32], bit: u32| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            for y in 0..H {
+                for x in 0..W {
+                    if (buf[y * W + x] >> bit) & 1 != 0 {
+                        out.push((x, y));
+                    }
+                }
+            }
+            out
+        };
+
+        let ref_3x3 = run_indirect(ConservativeMode::Grid(3), Cull::None);
+        let got_dilate = run_indirect(ConservativeMode::Dilate, Cull::None);
+
+        // 100% coverage parity against 3x3 Grid(3).
+        for y in 0..H {
+            for x in 0..W {
+                let idx = y * W + x;
+                let miss = ref_3x3[idx] & !got_dilate[idx];
+                assert_eq!(miss, 0, "indirect dilate missed 3x3 tile ({x},{y}) mask={miss:#x}");
+            }
+        }
+        assert!(bit_hits(&got_dilate, 0).contains(&(3, 2)), "indirect Arrays corner missed");
+        assert!(bit_hits(&got_dilate, 1).len() >= 6, "indirect Arrays sliver missed");
+        // Edge-on collinear triangle under Cull::None produces bounded expanded AABB.
+        let col_none = bit_hits(&got_dilate, 2);
+        assert!(!col_none.is_empty(), "collinear Cull::None indirect triangle must hit expanded AABB");
+        assert!(col_none.iter().all(|&(x, y)| (3..=10).contains(&x) && (11..=12).contains(&y)));
+        // Indexed u16 instanced + Indexed u32 + Counted slot 0 all hit!
+        assert!(bit_hits(&got_dilate, 3).contains(&(22, 2)), "indirect Indexed u16 inst0 missed");
+        assert!(bit_hits(&got_dilate, 4).contains(&(23, 2)), "indirect Indexed u16 inst1 missed");
+        assert!(bit_hits(&got_dilate, 5).contains(&(26, 13)), "indirect Indexed u32 missed");
+        assert!(bit_hits(&got_dilate, 6).contains(&(2, 14)), "counted indirect slot 0 missed");
+        // Counted slot 1 (index >= count) and zero/<3/0-instance draws MUST produce 0 hits!
+        assert!(bit_hits(&got_dilate, 7).is_empty(), "counted indirect slot 1 must be gated off");
+        assert!(bit_hits(&got_dilate, 8).is_empty(), "zero/<3/0-instance indirect draws must produce 0 hits");
+        // Non-triangle-list indirect draw (TriangleStrip) fails closed cleanly to 3x3 repeat.
+        assert!(
+            bit_hits(&got_dilate, 9).contains(&(20, 14)) && bit_hits(&got_dilate, 9).contains(&(21, 15)),
+            "indirect TriangleStrip fallback missed: {:?}",
+            bit_hits(&got_dilate, 9)
+        );
+
+        // Under Cull::Back, collinear triangle (bit 2) is dropped while front-facing draws still hit.
+        let got_cull = run_indirect(ConservativeMode::Dilate, Cull::Back);
+        assert!(bit_hits(&got_cull, 2).is_empty(), "collinear triangle must be dropped under Cull::Back");
+        assert!(bit_hits(&got_cull, 0).contains(&(3, 2)), "front-facing indirect draw must still hit under Cull::Back");
     }
 }

@@ -654,7 +654,7 @@ pub(crate) fn encode_gates_core(
         }
         table.extend(count.gpu_address_at(at).to_le_bytes());
         table.extend(r.record.0.gpu_address_at(r.record.1).to_le_bytes());
-        for word in [index, r.words, counted, r.kind, r.pipe, 0] {
+        for word in [index, r.words, counted, r.kind, r.pipe, r.extra] {
             table.extend(word.to_le_bytes());
         }
     }
