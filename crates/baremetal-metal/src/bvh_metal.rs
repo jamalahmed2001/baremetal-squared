@@ -1083,6 +1083,7 @@ fn inspect_geom_deps_with_work_done(
 /// - Decoded uploads stay O(1) (`DECODED_IMMUTABLE_WRITE_GEN`).
 /// - Shared title buffers (verts/indices/transforms) combine exact GPU write-range tracking with
 ///   quiescent `blake3` content digests, failing closed on any overlapping/in-flight/unbounded write.
+#[cfg(test)]
 pub(crate) fn infer_geom_write_gens_with_work_done(
     cache: &BvhMetalCache,
     g: &LiveTriangleGeom<'_>,
