@@ -2288,6 +2288,7 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         flights: job_flights,
         held,
         has_external_signal: _,
+        signaled_events: _,
         use_queue_fence,
         cb_has_encoder: _,
     } = open;
