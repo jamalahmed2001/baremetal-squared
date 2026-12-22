@@ -2159,11 +2159,34 @@ fn probe_hash(
     known_partial: bool,
     scratch: &mut Vec<u8>,
 ) -> crate::native::content_hash::Hash {
+    probe_hash_checked(memory, at, size, layout, whole, known_partial, scratch).0
+}
+
+/// [`probe_hash`] paired with `all_unreadable`: `true` ONLY when `[at, at + size)` had zero
+/// overlapping `PoolTable` pages and every `safe_read` sample returned `false`.
+fn probe_hash_checked(
+    memory: Option<&PoolTable>,
+    at: usize,
+    size: usize,
+    layout: Option<&Layout>,
+    whole: bool,
+    known_partial: bool,
+    scratch: &mut Vec<u8>,
+) -> (crate::native::content_hash::Hash, bool) {
     let mut hasher = crate::native::content_hash::Hasher::new();
-    probe_read(memory, at, size, layout, whole, known_partial, scratch, |b| {
-        hasher.update(b);
-    });
-    hasher.finalize()
+    let all_unreadable = probe_read_checked(
+        memory,
+        at,
+        size,
+        layout,
+        whole,
+        known_partial,
+        scratch,
+        |b| {
+            hasher.update(b);
+        },
+    );
+    (hasher.finalize(), all_unreadable)
 }
 
 /// Volatile 8-byte (then 1-byte) copy out of a live pool mapping held under `PoolTable`'s lock.
@@ -2231,8 +2254,20 @@ fn probe_nonzero(
     layout: &Layout,
     scratch: &mut Vec<u8>,
 ) -> bool {
+    probe_nonzero_checked(memory, at, size, layout, scratch).0
+}
+
+/// [`probe_nonzero`] paired with `all_unreadable` (`true` ONLY when `[at, at + size)` had zero
+/// overlapping `PoolTable` pages and every `safe_read` sample returned `false`).
+fn probe_nonzero_checked(
+    memory: Option<&PoolTable>,
+    at: usize,
+    size: usize,
+    layout: &Layout,
+    scratch: &mut Vec<u8>,
+) -> (bool, bool) {
     if size == 0 {
-        return false;
+        return (false, false);
     }
     let mut offsets = [0usize; 4];
     let mut count = 0usize;
@@ -2275,11 +2310,12 @@ fn probe_nonzero(
                 std::ops::ControlFlow::Continue(())
             }
         }) {
-            return found;
+            return (found, false);
         }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = memory;
+    let mut any_readable = false;
     for &off in &offsets[..count] {
         let n = PROBE_SAMPLE.min(size - off);
         #[cfg(target_os = "macos")]
@@ -2287,11 +2323,14 @@ fn probe_nonzero(
             || super::safe_read((at + off) as *const u8, &mut scratch[..n]);
         #[cfg(not(target_os = "macos"))]
         let read = super::safe_read((at + off) as *const u8, &mut scratch[..n]);
-        if read && !is_all_zero(&scratch[..n]) {
-            return true;
+        if read {
+            any_readable = true;
+            if !is_all_zero(&scratch[..n]) {
+                return (true, false);
+            }
         }
     }
-    false
+    (false, !any_readable && count > 0)
 }
 
 /// Hands `seen` the bytes a probe of `size` bytes at `at` reads: all of them if `whole`, else
@@ -2303,7 +2342,7 @@ fn probe_nonzero(
 /// or streams mip by mip (reverse-mip GFX10 layout, where mip 0 sits at the top of the buffer) is
 /// caught at once without forcing immediate unchanged whole re-reads.
 #[allow(clippy::too_many_arguments)]
-fn probe_read(
+fn probe_read_checked(
     memory: Option<&PoolTable>,
     at: usize,
     size: usize,
@@ -2312,11 +2351,11 @@ fn probe_read(
     known_partial: bool,
     scratch: &mut Vec<u8>,
     mut seen: impl FnMut(&[u8]),
-) {
+) -> bool {
     if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
         #[cfg(target_os = "macos")]
         if super::plain_reads() && memory.is_some_and(|mem| visit_plain_l1(mem, at, size, scratch, |b| { seen(b); std::ops::ControlFlow::Continue(()) })) {
-            return;
+            return false;
         }
         const CHUNK: usize = 1 << 20;
         let cap = size.min(CHUNK);
@@ -2328,7 +2367,7 @@ fn probe_read(
             read_bytes(memory, at + off, &mut scratch[..n], known_partial);
             seen(&scratch[..n]);
         }
-        return;
+        return false;
     }
     const PAGE: usize = 4096;
     let pages = size.div_ceil(PAGE);
@@ -2369,8 +2408,9 @@ fn probe_read(
             std::ops::ControlFlow::Continue(())
         })
     {
-        return;
+        return false;
     }
+    let mut any_readable = false;
     for &off in &offsets[..count] {
         let n = PROBE_SAMPLE.min(size - off);
         #[cfg(target_os = "macos")]
@@ -2378,11 +2418,14 @@ fn probe_read(
             || super::safe_read((at + off) as *const u8, &mut scratch[..n]);
         #[cfg(not(target_os = "macos"))]
         let read = super::safe_read((at + off) as *const u8, &mut scratch[..n]);
-        if !read {
+        if read {
+            any_readable = true;
+        } else {
             scratch[..n].fill(0);
         }
         seen(&scratch[..n]);
     }
+    !any_readable && count > 0
 }
 
 /// Whether any byte of the `size` bytes at `at` is non-zero (#229, path 3: a blank glyph atlas's
@@ -2658,8 +2701,12 @@ fn probe_round<B: ResourceBackend>(
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum ProbeSample {
     Hot(crate::native::content_hash::Hash),
+    #[cfg(target_os = "macos")]
+    HotUnmapped(crate::native::content_hash::Hash),
     Whole(crate::native::content_hash::Hash),
     Blank(bool),
+    #[cfg(target_os = "macos")]
+    BlankUnmapped,
 }
 
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
@@ -3578,6 +3625,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let share = switch::on(switch::SHARE);
         self.budget.forget_layout(key);
         self.budget.lru.remove(key);
+        #[cfg(target_os = "macos")]
+        self.budget.unmapped_probe_keys.remove(&key);
         let was_sharer = self.copies_of.remove(&key).map(|(owner, _)| owner);
         if let Some(owner) = was_sharer {
             self.budget.alias_index.remove_sharer(key, owner);
@@ -4699,6 +4748,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _snapshot = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncSnapshot);
         let serial = self.sync_serial;
+        let pool_gen = self.host.memory().generation();
+        self.budget.sync_unmapped_probes(pool_gen);
         self.hot_keys.retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };
             if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
@@ -4825,6 +4876,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(t) = self.textures.get(&key) else {
                     continue;
                 };
+                if self.budget.is_unmapped_probe(key, pool_gen) {
+                    continue;
+                }
                 if watch_guard.can_skip(t, key) {
                     probe_watch::note_write_watch_skipped();
                     if hot && t.hot_until <= serial {
@@ -4895,6 +4949,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let frame = crate::frame::current();
         let serial = self.sync_serial;
+        let pool_gen = self.host.memory().generation();
+        self.budget.sync_unmapped_probes(pool_gen);
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = blank_every_submit_cap(budget);
         let len = self.blank_keys.len();
@@ -4906,7 +4962,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .take(len)
             .filter_map(|key| {
                 let t = self.textures.get(key)?;
-                if !t.blank || t.kept_from_memory() {
+                if !t.blank || t.kept_from_memory() || self.budget.is_unmapped_probe(*key, pool_gen) {
                     return None;
                 }
                 Some(ProbeJob {
@@ -4968,6 +5024,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
         }
+        let cur_pool_gen = self.host.memory().generation();
+        self.budget.sync_unmapped_probes(cur_pool_gen);
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
             let mut remove = FastSet::default();
@@ -4980,8 +5038,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
                     continue;
                 };
+                let (sample, unmapped_sample) = match sample {
+                    ProbeSample::BlankUnmapped => (ProbeSample::Blank(false), true),
+                    ProbeSample::HotUnmapped(h) => (ProbeSample::Hot(h), true),
+                    other => (other, false),
+                };
                 if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut whole, &mut spare) {
                     remove.insert(job.key);
+                } else if unmapped_sample && cur_pool_gen == results.mem_gen && !dirty.contains(&job.key) {
+                    self.budget.note_unmapped_probe(job.key, cur_pool_gen);
                 }
             }
             let (keys, cursor) = if round == 0 { (&mut self.hot_keys, &mut self.hot_cursor) }
@@ -6103,6 +6168,70 @@ fn probe_nonzero_and_probe_hash_use_scatter_pool_and_fail_closed_for_non_pool() 
     assert_eq!(host_via_table, host_direct);
     let _ = (p1_mem, p2_mem, expected_buf, host_buf);
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn unmapped_probe_skips_repeat_syscalls_until_pool_gen_advances_and_keeps_non_pool_probed() {
+    use super::memory::{PoolInfo, PoolObserver as _};
+
+    const SIZE: usize = 0x1_0000;
+    let host_buf = vec![0u8; SIZE];
+    let mut t = offlock_probe_tests::fixture(&host_buf, 2);
+    let va = 0x7200_0000usize;
+    for key in 0..2 {
+        let tr = t.textures.get_mut(&key).unwrap();
+        tr.hot_until = 0;
+        tr.blank = true;
+    }
+    t.textures.get_mut(&0).unwrap().info.memory = va as *const u8;
+    t.hot_keys.clear();
+    t.blank_keys = vec![0, 1];
+
+    // Round 1: both key 0 (100% unmapped VA) and key 1 (readable non-pool zeros) are probed.
+    let (_, snap1) = t.probe_jobs_for_frame(1);
+    let keys1: Vec<usize> = snap1.rounds[1].iter().map(|j| j.key).collect();
+    assert_eq!(keys1, vec![0, 1]);
+    let res1 = read_probes(snap1);
+    assert_eq!(res1.rounds[1][0].1, ProbeSample::BlankUnmapped);
+    assert_eq!(res1.rounds[1][1].1, ProbeSample::Blank(false));
+    assert!(t.apply_probes(res1).is_empty());
+
+    // Round 2 (unchanged pool_gen): key 0 is skipped (0 syscalls), key 1 is STILL probed!
+    let (_, snap2) = t.probe_jobs_for_frame(2);
+    let keys2: Vec<usize> = snap2.rounds[1].iter().map(|j| j.key).collect();
+    assert_eq!(keys2, vec![1], "100%-unmapped key 0 skipped; readable non-pool key 1 kept");
+    let (_, blank2) = t.blank_probe_jobs();
+    let blank_keys2: Vec<usize> = blank2
+        .expect("blank drip active")
+        .rounds[1]
+        .iter()
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(blank_keys2, vec![1]);
+
+    // Mapping pages into key 0's VA advances `PoolTable::generation()` -> immediately wakes key 0.
+    let pool_mem = vec![0x42u8; 0x8000];
+    let pool = PoolInfo {
+        id: 7,
+        base: pool_mem.as_ptr() as usize,
+        len: pool_mem.len(),
+        memory_entry: None,
+    };
+    let mem = t.host.memory();
+    mem.pool_created(&pool);
+    mem.mapped(va + 0x8000, 0x8000, &pool, 0);
+
+    let (_, snap3) = t.probe_jobs_for_frame(3);
+    let keys3: Vec<usize> = snap3.rounds[1].iter().map(|j| j.key).collect();
+    assert!(keys3.contains(&0) && keys3.contains(&1), "pool map must wake unmapped key 0");
+    let res3 = read_probes(snap3);
+    let dirty3 = t.apply_probes(res3);
+    assert!(
+        dirty3.iter().any(|j| j.key == 0),
+        "newly mapped non-zero key 0 must immediately queue for upload"
+    );
+    let _ = (host_buf, pool_mem);
+}
 #[cfg(target_os = "macos")]
 struct ProbeJob {
     key: usize,
@@ -6134,6 +6263,7 @@ pub(super) struct ProbeJobs {
 pub(super) struct ProbeResults {
     serial: u64,
     frame: u64,
+    mem_gen: u64,
     elapsed: [std::time::Duration; 2],
     glyphs: Vec<(ProbeJob, ProbeSample)>,
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
@@ -6178,9 +6308,28 @@ const PARALLEL_PROBES_MIN: usize = 16;
 #[cfg(target_os = "macos")]
 fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec<u8>) -> ProbeSample {
     if round == 0 {
-        ProbeSample::Hot(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), false, job.partial, scratch))
+        let (hash, unmapped) = probe_hash_checked(
+            Some(memory),
+            job.at,
+            job.size,
+            Some(&job.layout),
+            false,
+            job.partial,
+            scratch,
+        );
+        if unmapped {
+            ProbeSample::HotUnmapped(hash)
+        } else {
+            ProbeSample::Hot(hash)
+        }
     } else {
-        ProbeSample::Blank(probe_nonzero(Some(memory), job.at, job.size, &job.layout, scratch))
+        let (nonzero, unmapped) =
+            probe_nonzero_checked(Some(memory), job.at, job.size, &job.layout, scratch);
+        if !nonzero && unmapped {
+            ProbeSample::BlankUnmapped
+        } else {
+            ProbeSample::Blank(nonzero)
+        }
     }
 }
 
@@ -6199,6 +6348,8 @@ fn probe_glyph_one(memory: &PoolTable, job: &ProbeJob, scratch: &mut Vec<u8>) ->
 /// [`read_probes`], its rounds spread over the kept helpers or not.
 #[cfg(target_os = "macos")]
 fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
+    // Capture generation BEFORE probing so any concurrent pool map invalidates `BlankUnmapped`/`HotUnmapped`.
+    let mem_gen = jobs.memory.generation();
     let mut scratch = Vec::new();
     let mut elapsed = [std::time::Duration::ZERO; 2];
     let glyphs: Vec<(ProbeJob, ProbeSample)> = if spread && jobs.glyphs.len() >= 2 {
@@ -6256,7 +6407,7 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeReads, rounds[round].len() as u64);
     }
-    ProbeResults { serial: jobs.serial, frame: jobs.frame, elapsed, glyphs, rounds }
+    ProbeResults { serial: jobs.serial, frame: jobs.frame, mem_gen, elapsed, glyphs, rounds }
 }
 
 /// A texture whose memory a submission reads: what the reading needs, taken under the host's lock
@@ -6927,6 +7078,14 @@ pub struct Budget {
     /// Reusable scratch of covered keys hit in `ensure_sources_fast_on` that need `heap_read` stamps.
     #[cfg(target_os = "macos")]
     pub(super) ensure_touch_scratch: Vec<usize>,
+    /// `PoolTable::generation()` for [`Self::unmapped_probe_keys`] (cleared O(1) on any pool map).
+    #[cfg(target_os = "macos")]
+    unmapped_probe_epoch: u64,
+    /// Texture keys observed 100% unreadable (0 pool pages and 0 readable `safe_read` samples)
+    /// at [`Self::unmapped_probe_epoch`]; skipped from probe snapshots until `PoolTable::generation()`
+    /// advances (readable non-pool host buffers never enter this set).
+    #[cfg(target_os = "macos")]
+    unmapped_probe_keys: FastSet<usize>,
 }
 
 impl Default for Budget {
@@ -6947,11 +7106,33 @@ impl Default for Budget {
             lru: LruList::default(),
             #[cfg(target_os = "macos")]
             ensure_touch_scratch: Vec::new(),
+            #[cfg(target_os = "macos")]
+            unmapped_probe_epoch: u64::MAX,
+            #[cfg(target_os = "macos")]
+            unmapped_probe_keys: FastSet::default(),
         }
     }
 }
 
 impl Budget {
+    #[cfg(target_os = "macos")]
+    fn sync_unmapped_probes(&mut self, pool_gen: u64) {
+        if self.unmapped_probe_epoch != pool_gen {
+            self.unmapped_probe_keys.clear();
+            self.unmapped_probe_epoch = pool_gen;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn note_unmapped_probe(&mut self, key: usize, pool_gen: u64) {
+        self.sync_unmapped_probes(pool_gen);
+        self.unmapped_probe_keys.insert(key);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_unmapped_probe(&self, key: usize, pool_gen: u64) -> bool {
+        self.unmapped_probe_epoch == pool_gen && self.unmapped_probe_keys.contains(&key)
+    }
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
         env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
