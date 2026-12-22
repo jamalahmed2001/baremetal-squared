@@ -7260,27 +7260,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     None
                 };
-                #[cfg(target_os = "macos")]
-                let offlock_prep = super::offlock_prep::unlock_enabled()
-                    && (end.saturating_sub(*at) >= 128 || super::offlock_prep::unlock_checking());
-                #[cfg(not(target_os = "macos"))]
-                let offlock_prep = false;
-                let ordered_batch = batch.as_ref().and_then(|b| {
+                let ordered_slice = batch.as_ref().and_then(|b| {
                     self.clean_tables
                         .ordered_slots(table, dependencies)
-                        .map(|ord| (b, ord))
+                        .map(|ord| {
+                            let all = b.ordered_slots(table.1, ord);
+                            let lo = all.partition_point(|&i| i < *at);
+                            let hi = all.partition_point(|&i| i < end);
+                            &all[lo..hi]
+                        })
                 });
+                let slots_to_scan = ordered_slice.map_or(end.saturating_sub(*at), <[usize]>::len);
+                #[cfg(target_os = "macos")]
+                let offlock_prep = super::offlock_prep::should_use_offlock_select(
+                    super::offlock_prep::unlock_enabled(),
+                    super::offlock_prep::unlock_checking(),
+                    slots_to_scan,
+                );
+                #[cfg(not(target_os = "macos"))]
+                let offlock_prep = {
+                    let _ = slots_to_scan;
+                    false
+                };
                 #[cfg(target_os = "macos")]
                 let use_parallel_tiled_guest = super::offlock_prep::prefer_parallel_tiled_guest(
                     super::offlock_prep::unlock_checking(),
                     loads,
                     guest_heap,
                     end <= h.count,
-                    ordered_batch.is_some(),
+                    ordered_slice.is_some(),
                 );
                 #[cfg(not(target_os = "macos"))]
                 let use_parallel_tiled_guest =
-                    loads && guest_heap && end <= h.count && ordered_batch.is_none();
+                    loads && guest_heap && end <= h.count && ordered_slice.is_none();
                 if use_parallel_tiled_guest {
                     // Restores 6-thread `classify_changes_tiled_guest` + worker `pre_cached`
                     // `mirror_cache` lookups even when `OFFLOCK_PREP=1` / `TITLE_SPLIT=1` is on
@@ -7288,13 +7300,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved, fast);
                 } else if offlock_prep {
                     // s334: stamp-select on owned snaps with TITLE released; classify only hits.
-                    let indices: Vec<usize> = if let Some((batch, ordered)) = ordered_batch {
-                        let all = batch.ordered_slots(table.1, ordered);
-                        let lo = all.partition_point(|&i| i < *at);
-                        let hi = all.partition_point(|&i| i < end);
-                        all[lo..hi].to_vec()
-                    } else {
-                        (*at..end).collect()
+                    let indices: Vec<usize> = match ordered_slice {
+                        Some(slice) => slice.to_vec(),
+                        None => (*at..end).collect(),
                     };
                     let records: Vec<[u8; 12]> =
                         indices.iter().map(|&i| record_of(i).0).collect();
@@ -7316,11 +7324,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         saved,
                         record_of,
                     );
-                } else if let Some((batch, ordered)) = ordered_batch {
-                    let all = batch.ordered_slots(table.1, ordered);
-                    let lo = all.partition_point(|&i| i < *at);
-                    let hi = all.partition_point(|&i| i < end);
-                    self.classify_changes(h, all[lo..hi].iter().copied(), dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
+                } else if let Some(slice) = ordered_slice {
+                    self.classify_changes(h, slice.iter().copied(), dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 }
@@ -14067,6 +14072,179 @@ mod tests {
         assert!(quick_par
             .iter()
             .any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Empty, .. })));
+        for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
+            assert_eq!(i_a, i_b);
+            assert_eq!(r_a, r_b);
+            assert_eq!(tag(k_a), tag(k_b), "slot {i_a} kind mismatch");
+            if let (Quick::Cached(a), Quick::Cached(b)) = (k_a, k_b) {
+                assert!(Rc::ptr_eq(&hits_par[*a as usize], &hits_ser[*b as usize]));
+            }
+        }
+        let _ = slots;
+    }
+
+    /// 12 small 64-slot tables (each < 256 min_slots, total = 768 >= 256) batched via
+    /// `classify_spans_guest` under `OFFLOCK_PREP` / `TITLE_SPLIT` unlock must match serial
+    /// per-table `classify_changes_tiled_guest` bit-for-bit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn classify_spans_guest_twelve_small_tables_matches_serial_under_title_unlock() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use crate::native::offlock_prep::with_unlock_for_test;
+        use mirror_cache::PrepMode;
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::On);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        h.memory.mapped(
+            0x7400_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3400_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const TABLES: usize = 12;
+        const TABLE_LEN: usize = 64;
+        const STRIDE: usize = 96; // 64 used + 32 gap → 12 disjoint small tables (total = 768 >= 256)
+        const N: usize = TABLES * STRIDE;
+        let mut slots = vec![0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let tex_key = 0xCACE_0012usize;
+        h.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            start,
+        );
+        let cached_rec: [u8; 12] = unsafe { std::slice::from_raw_parts(start as *const u8, 12) }
+            .try_into()
+            .unwrap();
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&binding));
+
+        let write_rec = |i: usize, r: [u8; 12]| {
+            let dst = unsafe { std::slice::from_raw_parts_mut((start as *mut u8).add(i * 32), 12) };
+            dst.copy_from_slice(&r);
+        };
+
+        let uncached_tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+            .unwrap();
+        let uncached_key = 0xCACE_9012usize;
+        h.register_texture(uncached_key, &Rc::new(uncached_tex));
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+        let mut spans = Vec::with_capacity(TABLES);
+        for t in 0..TABLES {
+            let base = t * STRIDE;
+            spans.push(base..base + TABLE_LEN);
+            for off in 0..TABLE_LEN {
+                let i = base + off;
+                let at = start + (i as u64) * 32;
+                match off % 6 {
+                    0 => write_rec(i, cached_rec),
+                    1 => record(at, View::Constant(0x7400_0000, 256)),
+                    2 => {
+                        crate::descriptor::create_srv(
+                            std::ptr::null(),
+                            uncached_key as crate::object::This,
+                            &srv,
+                            at,
+                        );
+                    }
+                    3 => {
+                        write_rec(i, [0xEF, 0xBE, 0xAD, 0xDE, 7, 0, 0, 0, 0, 0, 0, 0]);
+                        heap.clear_cleared_zero(i);
+                    }
+                    4 => {
+                        write_rec(i, [0u8; 12]);
+                        heap.mirrored.borrow_mut().insert(
+                            i,
+                            MirrorStamp::new([0x22; 12], deps.memory, deps.resources, false, false, false, None),
+                        );
+                    }
+                    _ => write_rec(i, [0u8; 12]),
+                }
+            }
+        }
+
+        // Serial baseline: 12 separate 64-slot calls (each < 256 min_slots → single-threaded).
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        for span in &spans {
+            h.classify_changes_tiled_guest(
+                &heap,
+                span.start,
+                span.end,
+                deps,
+                &mut quick_ser,
+                &mut hits_ser,
+                None,
+                PrepMode::On,
+            );
+        }
+
+        // Parallel batched path: 1 call over all 12 spans (768 >= 256) with TITLE unlocked.
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        with_unlock_for_test(true, || {
+            h.classify_spans_guest(
+                &heap,
+                &spans,
+                deps,
+                &mut quick_par,
+                &mut hits_par,
+                None,
+                PrepMode::On,
+            );
+        });
+
+        fn tag(q: &Quick) -> u8 {
+            match q {
+                Quick::Cached(_) => 0,
+                Quick::Buffer { .. } => 1,
+                Quick::Nothing { kind: Nothing::Empty, .. } => 2,
+                Quick::Nothing { kind: Nothing::Foreign, .. } => 3,
+                Quick::Nothing { .. } => 4,
+                Quick::General => 5,
+                Quick::VerifyForeign => 6,
+            }
+        }
+        assert_eq!(quick_par.len(), quick_ser.len());
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Foreign, .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Empty, .. })));
         for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
             assert_eq!(i_a, i_b);
             assert_eq!(r_a, r_b);
