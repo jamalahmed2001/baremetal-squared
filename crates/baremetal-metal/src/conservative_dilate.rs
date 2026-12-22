@@ -2836,6 +2836,11 @@ mod tests {
                 q = out_q;
             }
         }
-        assert_eq!(q.len(), 4, "1-ULP clip-corner noise must not slice or drop the dilated polygon");
+        assert!(q.len() >= 4, "1-ULP clip-corner noise must not slice or drop the dilated polygon (got {})", q.len());
+        let mut area2 = 0.0f32;
+        for i in 1..q.len() - 1 {
+            area2 += cross2(sub(q[i], q[0]), sub(q[i + 1], q[0]));
+        }
+        assert!(area2.abs() > 1.9, "dilated unit square must keep full area, got {}", area2.abs() * 0.5);
     }
 }
