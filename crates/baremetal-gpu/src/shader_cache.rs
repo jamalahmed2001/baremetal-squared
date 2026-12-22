@@ -16,8 +16,9 @@
 //! The entry is our own encoding of [`HostShader`]; this file's text is part
 //! of the key, so changing the encoding invalidates every entry.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use baremetal_pipeline::{Cache, Converter};
@@ -416,19 +417,56 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
-fn cached(
+struct InFlightSlot<T> {
+    state: Mutex<Option<T>>,
+    done: Condvar,
+}
+
+fn shader_inflight() -> &'static Mutex<HashMap<PathBuf, Arc<InFlightSlot<Option<Result<HostShader, String>>>>>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<InFlightSlot<Option<Result<HostShader, String>>>>>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightGuard {
+    key: PathBuf,
+    slot: Arc<InFlightSlot<Option<Result<HostShader, String>>>>,
+    published: bool,
+}
+
+impl InFlightGuard {
+    fn publish(&mut self, value: Result<HostShader, String>) {
+        *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(value));
+        self.published = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.published {
+            // Leader unwound without producing a result; wake waiters so one can retry.
+            *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+        }
+        shader_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.slot.done.notify_all();
+    }
+}
+
+fn cached_inner(
     cache: &Cache,
-    build: &[u8; 32],
+    input: &[u8],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: &(impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync),
 ) -> (Result<HostShader, String>, bool) {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = match cache.get_or_convert(&converter, &input) {
+        let path = match cache.get_or_convert(&converter, input) {
             Ok(path) => path,
             Err(e) => {
                 tracing::warn!(error = format!("{e:#}"), "shader cache entry not written");
@@ -450,7 +488,66 @@ fn cached(
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    ((converter.translate)(container), false)
+    (translate(container), false)
+}
+
+fn cached(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool) {
+    let input = [&build[..], container].concat();
+    let probe = Translate {
+        translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
+        ran: AtomicBool::new(false),
+    };
+    let path = cache.path_for(&baremetal_pipeline::CacheKey::new(&probe, &input));
+    // Lock-free fast path for warm cache hits.
+    if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(path = %path.display(), "shader from the cache");
+        return (shader, true);
+    }
+    // Singleflight dedup across concurrent misses for the exact same `(cache, build, settings, container)`.
+    loop {
+        let existing = {
+            let mut map = shader_inflight().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get(&path) {
+                Ok(Arc::clone(slot))
+            } else {
+                let slot = Arc::new(InFlightSlot {
+                    state: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                map.insert(path.clone(), Arc::clone(&slot));
+                Err(slot)
+            }
+        };
+        match existing {
+            Ok(slot) => {
+                let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.is_none() {
+                    guard = slot.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(res) = guard.as_ref().and_then(Option::as_ref) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    return (res.clone(), true);
+                }
+                // Leader panicked before publishing: loop to become the new leader.
+            }
+            Err(slot) => {
+                let mut guard = InFlightGuard {
+                    key: path,
+                    slot,
+                    published: false,
+                };
+                let (res, hit) = cached_inner(cache, &input, container, &translate);
+                guard.publish(res.clone());
+                return (res, hit);
+            }
+        }
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH3";
@@ -981,5 +1078,80 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    #[test]
+    fn concurrent_misses_translate_once_via_singleflight() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path()).unwrap());
+        let build = [0x5Au8; 32];
+        let container: Arc<[u8]> = Arc::from(b"concurrent-ps-container".as_slice());
+        let runs = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let container = Arc::clone(&container);
+            let runs = Arc::clone(&runs);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                cached(&cache, &build, &container, |_| {
+                    runs.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    Ok(shader())
+                })
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            1,
+            "concurrent misses for the same shader key must translate exactly once"
+        );
+        for (res, _) in &results {
+            assert_eq!(res, &Ok(shader()));
+        }
+        assert_eq!(
+            results.iter().filter(|(_, hit)| !*hit).count(),
+            1,
+            "exactly one leader thread should report hit=false"
+        );
+        assert_eq!(
+            results.iter().filter(|(_, hit)| *hit).count(),
+            3,
+            "all follower threads should receive hit=true from singleflight"
+        );
+
+        // A leader panic must clean up the in-flight slot and allow a waiter to retry cleanly.
+        let panic_container: Arc<[u8]> = Arc::from(b"panic-ps-container".as_slice());
+        let panic_runs = Arc::new(AtomicU64::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let c1 = Arc::clone(&cache);
+        let pc1 = Arc::clone(&panic_container);
+        let pr1 = Arc::clone(&panic_runs);
+        let e1 = Arc::clone(&entered);
+        let t_panic = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cached(&c1, &build, &pc1, |_| {
+                    pr1.fetch_add(1, Ordering::Relaxed);
+                    e1.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    panic!("simulated translator panic");
+                })
+            }));
+        });
+        entered.wait();
+        let (recovered, hit) = cached(&cache, &build, &panic_container, |_| {
+            panic_runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        });
+        t_panic.join().unwrap();
+        assert_eq!(recovered, Ok(shader()));
+        assert!(!hit, "follower promoted after leader panic translates and reports hit=false");
+        assert_eq!(panic_runs.load(Ordering::Relaxed), 2);
     }
 }

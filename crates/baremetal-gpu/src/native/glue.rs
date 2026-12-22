@@ -6302,6 +6302,22 @@ fn make_host_pipe(
             stage_pre_al = true;
             needs_atomic_locks = true;
             pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
+        } else if *stage == "pixel" && integer != 0 {
+            if let Some(pre) = take_pretranslated_targets(shader, integer) {
+                pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
+            } else if can_defer && !spent {
+                schedule_cold_work(ColdWork::TranslateTargets(shader.clone(), integer));
+                return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+            } else {
+                if spent && !shader.targets_cached(integer) {
+                    let s = shader.clone();
+                    put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
+                    // Counted as put off, so `pipe` does not keep the refusal.
+                    t.shaders.put_off += 1;
+                    return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                }
+                shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
+            }
         } else {
             if rectangle {
                 if !shader.rect_ready() {
@@ -6320,27 +6336,7 @@ fn make_host_pipe(
                 schedule_cold_work(ColdWork::Translate(vec![shader.clone()]));
                 return Pipe::Refused(why::PUT_OFF_TRANSLATION);
             }
-            let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
-            match made {
-                Ok(_) if *stage == "pixel" && integer != 0 => {
-                    if let Some(pre) = take_pretranslated_targets(shader, integer) {
-                        pre.map_err(|e| format!("integer targets {integer:#b}: {e}"))
-                    } else if can_defer && !spent {
-                        schedule_cold_work(ColdWork::TranslateTargets(shader.clone(), integer));
-                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-                    } else {
-                        if spent && !shader.targets_cached(integer) {
-                            let s = shader.clone();
-                            put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
-                            // Counted as put off, so `pipe` does not keep the refusal.
-                            t.shaders.put_off += 1;
-                            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-                        }
-                        shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
-                    }
-                }
-                made => made,
-            }
+            (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned)
         };
         let made = match made {
             Ok(h) if !stage_pre_al && graphics.is_some() && super::shaders::needs_atomic_locks_for_msc(&h) => {

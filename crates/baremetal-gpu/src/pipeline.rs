@@ -844,7 +844,12 @@ impl Shader {
     /// container, so it does not need the title to hold the container still (pixel containers
     /// cost ~110 MB of host memory).
     pub(crate) fn translate_targets(&self, integer: u8) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
-        crate::native::shaders::translate_targets(&self.container_again()?, integer).map(Arc::new)
+        let kept = crate::prewarm::kept_dir();
+        let container = self.container_from(kept.as_deref())?;
+        crate::native::shaders::keep(&container);
+        let made = crate::native::shaders::translate_targets(&container, integer).map(Arc::new);
+        self.release_if_kept(kept.as_deref());
+        made
     }
 
     /// Host translation with F16_PACKED forced off; cached in `native_no_f16`, bypasses disk cache.
@@ -2488,6 +2493,15 @@ mod pieces_tests {
         assert_eq!(s.at.load(std::sync::atomic::Ordering::Relaxed), 0, "not in title memory");
         s.native().expect("translates");
         s.translate_targets(0b10).expect("translated for an integer mrt1");
+
+        // Integer-target pixel shaders translate directly without first translating `integer_targets: 0`.
+        let direct = Shader::for_test("pixel", &c);
+        assert!(!direct.native_in_memory());
+        direct.translate_targets(0b10).expect("direct integer mrt1 translation");
+        assert!(
+            !direct.native_in_memory(),
+            "translate_targets must not trigger an unused integer_targets=0 native() translation"
+        );
     }
 
     /// On the native host's path (the container made from the title's pieces, translated with
