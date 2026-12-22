@@ -210,6 +210,8 @@ pub(crate) struct Order<'a> {
     prev_wave_render_only: Cell<bool>,
     /// Wave-mode current wave / single-fence last signal is render-only (empty starts true).
     curr_wave_render_only: Cell<bool>,
+    /// Number of fence updates emitted by encoders on this `Order` instance.
+    updates: Cell<u32>,
 }
 
 impl<'a> Order<'a> {
@@ -223,6 +225,7 @@ impl<'a> Order<'a> {
             curr_wave: RefCell::new(Vec::new()),
             prev_wave_render_only: Cell::new(false),
             curr_wave_render_only: Cell::new(true),
+            updates: Cell::new(0),
         }
     }
 
@@ -243,11 +246,16 @@ impl<'a> Order<'a> {
             curr_wave: RefCell::new(Vec::new()),
             prev_wave_render_only: Cell::new(false),
             curr_wave_render_only: Cell::new(prior_render_only),
+            updates: Cell::new(0),
         }
     }
 
     fn is_started(&self) -> bool {
         self.single.as_ref().is_some_and(|(_, s)| s.get())
+    }
+
+    pub(super) fn updates(&self) -> u32 {
+        self.updates.get()
     }
 
     fn with_fence_pool(mut self, fence_pool: &'a RefCell<Vec<MtlFence>>) -> Self {
@@ -361,11 +369,13 @@ impl<'a> Order<'a> {
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
+            self.updates.set(self.updates.get().wrapping_add(1));
             return true;
         }
         if let Some(f) = self.next_fence() {
             e.updateFence(&f);
             self.curr_wave.borrow_mut().push(f);
+            self.updates.set(self.updates.get().wrapping_add(1));
             return true;
         }
         false
@@ -388,11 +398,13 @@ impl<'a> Order<'a> {
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
+            self.updates.set(self.updates.get().wrapping_add(1));
             return;
         }
         if let Some(f) = self.next_fence() {
             e.updateFence(&f);
             self.curr_wave.borrow_mut().push(f);
+            self.updates.set(self.updates.get().wrapping_add(1));
         }
     }
 
@@ -423,11 +435,13 @@ impl<'a> Order<'a> {
             e.updateFence_afterStages(f, MTLRenderStages::Fragment);
             started.set(true);
             self.curr_wave_render_only.set(true);
+            self.updates.set(self.updates.get().wrapping_add(1));
             return;
         }
         if let Some(f) = self.next_fence() {
             e.updateFence_afterStages(&f, MTLRenderStages::Fragment);
             self.curr_wave.borrow_mut().push(f);
+            self.updates.set(self.updates.get().wrapping_add(1));
         }
     }
 }

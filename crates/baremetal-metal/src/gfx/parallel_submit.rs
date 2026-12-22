@@ -1755,6 +1755,7 @@ pub(super) fn encode_and_commit_chunk_ex(
 
 /// Encodes one async job onto an already-open command buffer (`BAREMETAL_ASYNC_CB_BATCH`).
 /// Uses one shared intra-CB `MTLFence`; does **not** signal the queue shared event (caller commits).
+/// Returns `(ended_started, ended_render_only, encoded_any_encoder, owed, held)`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn encode_chunk_into_open_cb(
     shared: &WorkerShared<'_>,
@@ -1767,9 +1768,11 @@ pub(super) fn encode_chunk_into_open_cb(
     fence: &ProtocolObject<dyn MTLFence>,
     started: bool,
     prior_render_only: bool,
+    use_queue_fence: bool,
+    cb_has_encoder: bool,
     signals: Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
     signal_count: usize,
-) -> (bool, bool, std::sync::Arc<Owed>, bool) {
+) -> (bool, bool, bool, std::sync::Arc<Owed>, bool) {
     let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
     let order = shared.set_on_queue.then(|| {
         Order::with_persistent_fence(shared.dev, fence.retain(), started, prior_render_only)
@@ -1801,10 +1804,25 @@ pub(super) fn encode_chunk_into_open_cb(
             |_| {},
         )
         .is_err();
-    let ended_started = order.as_ref().is_some_and(|o| o.is_started());
-    let ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
+    let mut encoded_any = order.as_ref().is_some_and(|o| o.updates() > 0);
+    let mut ended_started = order.as_ref().is_some_and(|o| o.is_started());
+    let mut ended_render_only = order.as_ref().is_some_and(|o| o.ends_render_only());
     drop(order);
     ctx.fence_pool = local_fence_pool.into_inner();
+
+    // Exact QFO fence relay: if this fresh CB has emitted 0 encoders (0 passes or all passes elided
+    // as no-op) while prior CBs updated `fence`, wait+update `fence` via a blit encoder BEFORE any
+    // `encodeSignalEvent` so external fences never fire ahead of prior CB work.
+    if use_queue_fence && started && !cb_has_encoder && !encoded_any && !signals.is_empty() {
+        if let Some(blit) = cb.blitCommandEncoder() {
+            blit.waitForFence(fence);
+            blit.updateFence(fence);
+            blit.endEncoding();
+            ended_started = true;
+            ended_render_only = false;
+            encoded_any = true;
+        }
+    }
 
     let mut events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
         Vec::with_capacity(signals.len());
@@ -1821,7 +1839,13 @@ pub(super) fn encode_chunk_into_open_cb(
     } else {
         Owed::of(events, &passes[range.clone()], signal_count)
     };
-    (ended_started, ended_render_only, std::sync::Arc::new(owed), held)
+    (
+        ended_started,
+        ended_render_only,
+        encoded_any,
+        std::sync::Arc::new(owed),
+        held,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
