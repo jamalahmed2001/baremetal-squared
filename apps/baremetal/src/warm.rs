@@ -401,9 +401,13 @@ fn progress_text(
     ))
 }
 
-/// The kept containers to prepare before the title: those used within [`RECENT`] of the newest,
-/// the ones in the list of first binds (`first`, in its order) first, then the others by name.
-fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBuf, u64)> {
+/// The kept containers to prepare before the title: those used within [`RECENT`] of the newest
+/// (or explicitly named in `required`, e.g. `BAREMETAL_PSO_MANIFEST`), ordered by `first` then name.
+fn select_with_required(
+    files: Vec<(PathBuf, SystemTime, u64)>,
+    first: &[&str],
+    required: &HashSet<&str>,
+) -> Vec<(PathBuf, u64)> {
     let Some(newest) = files.iter().map(|f| f.1).max() else {
         return Vec::new();
     };
@@ -411,7 +415,13 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
         first.iter().enumerate().map(|(i, h)| (*h, i)).collect();
     let mut recent: Vec<_> = files
         .into_iter()
-        .filter(|f| newest.duration_since(f.1).is_ok_and(|age| age <= RECENT))
+        .filter(|f| {
+            newest.duration_since(f.1).is_ok_and(|age| age <= RECENT)
+                || f.0
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| required.contains(n))
+        })
         .map(|(p, _, size)| {
             (
                 p.file_name()
@@ -426,6 +436,13 @@ fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBu
         .collect();
     recent.sort();
     recent.into_iter().map(|(_, p, size)| (p, size)).collect()
+}
+
+/// The kept containers to prepare before the title: those used within [`RECENT`] of the newest,
+/// the ones in the list of first binds (`first`, in its order) first, then the others by name.
+#[cfg(test)]
+fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBuf, u64)> {
+    select_with_required(files, first, &HashSet::new())
 }
 
 #[cfg(target_os = "macos")]
@@ -447,14 +464,34 @@ fn parse_pso_manifest_entries(_text: &str) -> Vec<ManifestEntry> {
     Vec::new()
 }
 
+#[cfg(test)]
 fn parse_pso_manifest(text: &str) -> Vec<String> {
+    hashes_of_entries(&parse_pso_manifest_entries(text))
+}
+
+/// Entries from `BAREMETAL_PSO_MANIFEST` (`compute`/`render`/`mesh` lines); empty if unset/missing.
+fn pso_manifest_entries() -> Vec<ManifestEntry> {
+    let Ok(path) = std::env::var("BAREMETAL_PSO_MANIFEST") else {
+        return Vec::new();
+    };
+    let path = path.trim();
+    if path.is_empty() || path == "0" {
+        return Vec::new();
+    }
+    match std::fs::read_to_string(path) {
+        Ok(t) => parse_pso_manifest_entries(&t),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn hashes_of_entries(entries: &[ManifestEntry]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for entry in parse_pso_manifest_entries(text) {
+    for entry in entries {
         #[cfg(target_os = "macos")]
         let hashes = entry.stages.iter().map(|s| s.hash.clone());
         #[cfg(not(target_os = "macos"))]
-        let hashes = entry.hashes.into_iter();
+        let hashes = entry.hashes.iter().cloned();
         for hash in hashes {
             if seen.insert(hash.clone()) {
                 out.push(hash);
@@ -464,19 +501,54 @@ fn parse_pso_manifest(text: &str) -> Vec<String> {
     out
 }
 
-/// Hashes from `BAREMETAL_PSO_MANIFEST` (`compute`/`render`/`mesh` lines); empty if unset/missing.
-fn pso_manifest_hashes() -> Vec<String> {
-    let Ok(path) = std::env::var("BAREMETAL_PSO_MANIFEST") else {
-        return Vec::new();
-    };
-    let path = path.trim();
-    if path.is_empty() || path == "0" {
-        return Vec::new();
+/// Unique `(mesh, pixel)` kept-container paths directly named by `ManifestKind::Mesh` entries.
+#[cfg(target_os = "macos")]
+fn manifest_mesh_pairs(
+    entries: &[ManifestEntry],
+    containers: &std::collections::HashMap<String, PathBuf>,
+) -> Vec<(PathBuf, Option<PathBuf>)> {
+    use baremetal_gpu::native::pipeline_manifest::ManifestKind;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.kind != ManifestKind::Mesh {
+            continue;
+        }
+        let Some(mesh_hash) = entry.primary_hash() else {
+            continue;
+        };
+        let Some(mesh_path) = containers.get(mesh_hash) else {
+            continue;
+        };
+        let pixel_hash = entry.pixel_hash();
+        let pixel_path = match pixel_hash {
+            Some(ph) => match containers.get(ph) {
+                Some(p) => Some(p.clone()),
+                None if entry.requires_pixel() => continue,
+                None => None,
+            },
+            None => None,
+        };
+        let key = (mesh_hash.to_owned(), pixel_hash.map(str::to_owned));
+        if seen.insert(key) {
+            out.push((mesh_path.clone(), pixel_path));
+        }
     }
-    match std::fs::read_to_string(path) {
-        Ok(t) => parse_pso_manifest(&t),
-        Err(_) => Vec::new(),
+    out
+}
+
+fn merge_unique_pairs(
+    existing: Vec<(PathBuf, Option<PathBuf>)>,
+    extra: Vec<(PathBuf, Option<PathBuf>)>,
+) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut seen: HashSet<(PathBuf, Option<PathBuf>)> = existing.iter().cloned().collect();
+    let mut out = existing;
+    for pair in extra {
+        if seen.insert(pair.clone()) {
+            out.push(pair);
+        }
     }
+    out
 }
 
 /// One shard ≥32 MiB, or ≥256 MiB across `pipelines-*.metalarchive` files, counts as warm.
@@ -511,14 +583,17 @@ fn pipeline_archive_is_warm() -> bool {
     archive_sizes_are_warm(&sizes)
 }
 
-/// Skip startup compute prewarm only when a manifest is active, the archive is warm, AND every
-/// bound compute shader already has its converted library in the MSC disk cache.
+/// Skip startup compute prewarm ONLY when a manifest is active, the archive is warm, every
+/// bound compute shader has its converted library in the MSC disk cache, AND every bound compute
+/// PSO's membership in the loaded `.metalarchive` has been verified (fail closed on unverified
+/// archive membership so startup never silently skips missing archive entries).
 fn should_skip_compute_prewarm(
     has_manifest: bool,
     archive_warm: bool,
     all_msc_cached: bool,
+    all_archive_verified: bool,
 ) -> bool {
-    has_manifest && archive_warm && all_msc_cached
+    has_manifest && archive_warm && all_msc_cached && all_archive_verified
 }
 
 /// Whether `bytes` is a console shader container holding a compute stage (`HwStage::Cs`).
@@ -582,7 +657,8 @@ pub fn before_title() {
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
-    let manifest = pso_manifest_hashes();
+    let manifest_entries = pso_manifest_entries();
+    let manifest = hashes_of_entries(&manifest_entries);
     if !manifest.is_empty() {
         let mut known: HashSet<String> = first_owned.iter().cloned().collect();
         let mut added = 0usize;
@@ -598,7 +674,14 @@ pub fn before_title() {
             "PSO manifest hashes merged into first-binds for prewarm"
         );
         let want: HashSet<&str> = manifest.iter().map(String::as_str).collect();
-        let pairs: Vec<_> = shaders::linked_pairs()
+        let kept_map: std::collections::HashMap<String, PathBuf> = shaders::kept()
+            .into_iter()
+            .filter_map(|p| {
+                let name = p.file_name()?.to_str()?.to_owned();
+                want.contains(name.as_str()).then_some((name, p))
+            })
+            .collect();
+        let existing_pairs: Vec<_> = shaders::linked_pairs()
             .into_iter()
             .filter(|(mesh, pixel)| {
                 fn name(p: &PathBuf) -> Option<&str> {
@@ -608,6 +691,10 @@ pub fn before_title() {
                     || pixel.as_ref().and_then(name).is_some_and(|h| want.contains(h))
             })
             .collect();
+        let pairs = merge_unique_pairs(
+            existing_pairs,
+            manifest_mesh_pairs(&manifest_entries, &kept_map),
+        );
         if !pairs.is_empty() {
             let link_workers = cores().min(pairs.len()).max(1);
             let [cached, linked, refused, damaged] = link(&pairs, link_workers);
@@ -622,7 +709,11 @@ pub fn before_title() {
         }
     }
     let first: Vec<&str> = first_owned.iter().map(String::as_str).collect();
-    let (files, sizes): (Vec<_>, Vec<_>) = select(dated.collect(), &first).into_iter().unzip();
+    let required: HashSet<&str> = manifest.iter().map(String::as_str).collect();
+    let (files, sizes): (Vec<_>, Vec<_>) =
+        select_with_required(dated.collect(), &first, &required)
+            .into_iter()
+            .unzip();
     if files.is_empty() {
         return;
     }
@@ -648,25 +739,31 @@ pub fn before_title() {
         secs = started.elapsed().as_secs(),
         "shaders translated before the title"
     );
-    // Manifest + already-warm `.metalarchive` + all bound compute MSC libraries present on disk:
-    // skip the compute compile pass so startup does not block; otherwise compile any missing ones.
-    if !manifest.is_empty() && pipeline_archive_is_warm() {
-        let all_msc_cached = shaders::all_compute_msc_cached(&compute);
-        if should_skip_compute_prewarm(true, true, all_msc_cached) {
-            *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            tracing::info!(
-                manifest = manifest.len(),
-                compute = compute.len(),
-                total_secs = started.elapsed().as_secs(),
-                "pipeline archive already warm and compute MSC cache complete; skipping compute prewarm before the title"
-            );
-            return;
-        }
-        tracing::info!(
-            manifest = manifest.len(),
-            compute = compute.len(),
-            "pipeline archive exists but compute shaders are missing from MSC cache; running compute prewarm"
-        );
+    let msc_stats = shaders::compute_msc_cache_stats(&compute);
+    let archive_warm = pipeline_archive_is_warm();
+    // `pipeline_archive_is_warm()` checks shard byte size, not per-shader archive membership, so
+    // `all_archive_verified` is false: always run `prepare_compute` to prove every bound compute
+    // PSO hits the archive (or compile any missing ones) before the title starts.
+    let skip = should_skip_compute_prewarm(
+        !manifest.is_empty(),
+        archive_warm,
+        msc_stats.all_cached(),
+        false,
+    );
+    tracing::info!(
+        manifest = manifest.len(),
+        compute = compute.len(),
+        archive_warm,
+        msc_hits = msc_stats.hits,
+        msc_misses = msc_stats.misses,
+        msc_unsupported = msc_stats.unsupported,
+        converter_ready = msc_stats.converter_ready,
+        skip,
+        "compute prewarm readiness before the title"
+    );
+    if skip {
+        *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
     }
     let compiling = Instant::now();
     let shaders = compute.len();
@@ -676,6 +773,7 @@ pub fn before_title() {
     tracing::info!(
         shaders,
         made = p.made,
+        unsupported = p.unsupported,
         failed = p.failed,
         conversions_hit = p.conversions_hit,
         conversions_miss = p.conversions_miss,
@@ -737,7 +835,15 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
     let ([_cached_ok, translated, _refused, _damaged, _cached_refused], _compute) =
         translate(&kept, threads, true, &progress, Some(&bound), &jobs_plan);
 
-    let pairs: Vec<_> = shaders::linked_pairs()
+    let containers: std::collections::HashMap<String, PathBuf> = shaders::kept()
+        .into_iter()
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_owned();
+            want.contains(&name).then_some((name, p))
+        })
+        .collect();
+
+    let existing_pairs: Vec<_> = shaders::linked_pairs()
         .into_iter()
         .filter(|(mesh, pixel)| {
             fn name(p: &PathBuf) -> Option<&str> {
@@ -747,17 +853,12 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
                 || pixel.as_ref().and_then(name).is_some_and(|h| want.contains(h))
         })
         .collect();
+    let pairs = merge_unique_pairs(existing_pairs, manifest_mesh_pairs(&entries, &containers));
     if !pairs.is_empty() {
         let _ = link(&pairs, threads.min(pairs.len()).max(1));
     }
 
-    let containers: std::collections::HashMap<String, PathBuf> = shaders::kept()
-        .into_iter()
-        .filter_map(|p| {
-            let name = p.file_name()?.to_str()?.to_owned();
-            want.contains(&name).then_some((name, p))
-        })
-        .collect();
+    let (conv_h0, conv_m0, arch_h0, arch_m0) = shaders::metal_cache_counts();
 
     // One Offline → one MTLBinaryArchive run. `--jobs N` used to open N Offlines (each a separate
     // archive run × timed flushes → 24+ shards), which filled the 64-file cap and evicted 66–178 MiB
@@ -786,11 +887,16 @@ pub fn manifest(path: &std::path::Path, jobs: Option<usize>) -> anyhow::Result<(
         eprintln!("metal: {left} pipelines still queued after manifest prewarm flush");
         stats.waiting += left;
     }
+    let (conv_h1, conv_m1, arch_h1, arch_m1) = shaders::metal_cache_counts();
     println!(
-        "manifest entries={}, shaders_translated={}, metal_psos_archived={}, missing={}, unsupported={}, failed={}, translation={}, linking={}, compilation={}, waiting={}, elapsed={:.1}s",
+        "manifest entries={}, shaders_translated={}, metal_psos_archived={}, msc_hit={}, msc_miss={}, archive_hit={}, archive_miss={}, missing={}, unsupported={}, failed={}, translation={}, linking={}, compilation={}, waiting={}, elapsed={:.1}s",
         entries.len(),
         translated,
         stats.archived,
+        conv_h1.saturating_sub(conv_h0),
+        conv_m1.saturating_sub(conv_m0),
+        arch_h1.saturating_sub(arch_h0),
+        arch_m1.saturating_sub(arch_m0),
         stats.missing,
         stats.unsupported,
         stats.failed,
@@ -818,7 +924,7 @@ pub fn all_compute(jobs: Option<usize>) -> anyhow::Result<()> {
     let total = cs_files.len();
     if total == 0 {
         println!(
-            "all-compute total=0, archived=0, failed=0, elapsed={:.1}s",
+            "all-compute total=0, archived=0, unsupported=0, failed=0, msc_hit=0, msc_miss=0, archive_hit=0, archive_miss=0, elapsed={:.1}s",
             started.elapsed().as_secs_f64()
         );
         return Ok(());
@@ -849,16 +955,43 @@ pub fn all_compute(jobs: Option<usize>) -> anyhow::Result<()> {
     );
     let translate_failed = refused + cached_refused + damaged;
 
+    let (conv_h0, conv_m0, arch_h0, arch_m0) = shaders::metal_cache_counts();
     progress.start(2, compute.len(), None);
     let prepared = baremetal_gpu::native::prepare_compute(compute, &progress.done);
+    let mut recovered = 0usize;
+    if !prepared.failed_names.is_empty() {
+        let by_name: std::collections::HashMap<String, &PathBuf> = cs_files
+            .iter()
+            .filter_map(|p| Some((p.file_name()?.to_str()?.to_owned(), p)))
+            .collect();
+        if let Ok(mut offline) = baremetal_gpu::native::offline::Offline::new() {
+            for label in &prepared.failed_names {
+                let Some(hash) = label.strip_prefix("compute ") else {
+                    continue;
+                };
+                if let Some(path) = by_name.get(hash)
+                    && let Some(bytes) = shaders::read_kept(path)
+                    && offline.compute(&bytes, label).is_ok()
+                {
+                    recovered += 1;
+                }
+            }
+        }
+    }
     let left = baremetal_gpu::save_pipeline_archives(Duration::from_secs(120));
     if left > 0 {
         eprintln!("metal: {left} pipelines still queued after all-compute prewarm flush");
     }
-    let archived = prepared.made.saturating_sub(left);
-    let failed = translate_failed + prepared.failed;
+    let (conv_h1, conv_m1, arch_h1, arch_m1) = shaders::metal_cache_counts();
+    let archived = (prepared.made + recovered).saturating_sub(left);
+    let failed = translate_failed + prepared.failed.saturating_sub(recovered);
     println!(
-        "all-compute total={total}, archived={archived}, failed={failed}, elapsed={:.1}s",
+        "all-compute total={total}, archived={archived}, unsupported={}, failed={failed}, msc_hit={}, msc_miss={}, archive_hit={}, archive_miss={}, elapsed={:.1}s",
+        prepared.unsupported,
+        conv_h1.saturating_sub(conv_h0),
+        conv_m1.saturating_sub(conv_m0),
+        arch_h1.saturating_sub(arch_h0),
+        arch_m1.saturating_sub(arch_m0),
         started.elapsed().as_secs_f64()
     );
     Ok(())
@@ -1043,14 +1176,84 @@ mesh aabbccddeeff0011 color=[] depth=Some(D32FloatS8)
     }
 
     #[test]
-    fn compute_prewarm_does_not_skip_when_msc_entries_are_missing() {
-        assert!(should_skip_compute_prewarm(true, true, true));
+    fn compute_prewarm_does_not_skip_when_msc_or_archive_entries_are_missing() {
+        assert!(should_skip_compute_prewarm(true, true, true, true));
         assert!(
-            !should_skip_compute_prewarm(true, true, false),
+            !should_skip_compute_prewarm(true, true, true, false),
+            "warm archive size alone must not skip prepare_compute when archive membership is unverified"
+        );
+        assert!(
+            !should_skip_compute_prewarm(true, true, false, true),
             "warm archive must not skip prepare_compute when a compute shader is missing from MSC cache"
         );
-        assert!(!should_skip_compute_prewarm(true, false, true));
-        assert!(!should_skip_compute_prewarm(false, true, true));
+        assert!(!should_skip_compute_prewarm(true, false, true, true));
+        assert!(!should_skip_compute_prewarm(false, true, true, true));
+    }
+
+    #[test]
+    fn select_with_required_keeps_old_manifest_containers_and_preserves_order() {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let file =
+            |name: &str, age: u32| (PathBuf::from("kept").join(name), now - hour * age, 1024);
+        let files = vec![
+            file("00000000000000dd", 0),
+            file("00000000000000aa", 1),
+            // 30 hours old: dropped without manifest, kept when explicitly required by manifest.
+            file("00000000000000ee", 30),
+        ];
+        let required: HashSet<&str> = ["00000000000000ee"].into_iter().collect();
+        let names: Vec<String> = select_with_required(
+            files,
+            &["00000000000000ee", "00000000000000aa"],
+            &required,
+        )
+        .iter()
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            names,
+            ["00000000000000ee", "00000000000000aa", "00000000000000dd"]
+        );
+    }
+
+    #[test]
+    fn manifest_mesh_pairs_extracts_unique_pairs_and_skips_missing_required_pixel() {
+        let text = "\
+v2 mesh stages=mesh:aaaaaaaaaaaaaaaa,pixel:bbbbbbbbbbbbbbbb rect=0 one=0 exact=1 color=[Rgba8Unorm] depth=Some(D32Float)
+v2 mesh stages=mesh:aaaaaaaaaaaaaaaa,pixel:bbbbbbbbbbbbbbbb rect=0 one=0 exact=1 color=[Rgba16Float] depth=None
+v2 mesh stages=mesh:aaaaaaaaaaaaaaaa rect=0 one=0 exact=1 color=[] depth=Some(D32Float)
+v2 mesh stages=mesh:aaaaaaaaaaaaaaaa,pixel:cccccccccccccccc rect=0 one=0 exact=1 color=[Rgba8Unorm] depth=None
+v2 compute stages=compute:dddddddddddddddd rect=0 one=0 exact=1
+";
+        let entries = parse_pso_manifest_entries(text);
+        let containers: std::collections::HashMap<String, PathBuf> = [
+            ("aaaaaaaaaaaaaaaa".into(), PathBuf::from("k/aaaaaaaaaaaaaaaa")),
+            ("bbbbbbbbbbbbbbbb".into(), PathBuf::from("k/bbbbbbbbbbbbbbbb")),
+            ("dddddddddddddddd".into(), PathBuf::from("k/dddddddddddddddd")),
+        ]
+        .into_iter()
+        .collect();
+        let pairs = manifest_mesh_pairs(&entries, &containers);
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    PathBuf::from("k/aaaaaaaaaaaaaaaa"),
+                    Some(PathBuf::from("k/bbbbbbbbbbbbbbbb"))
+                ),
+                (PathBuf::from("k/aaaaaaaaaaaaaaaa"), None),
+            ]
+        );
+        // Merging with an already-known pair keeps deduplication exact.
+        let merged = merge_unique_pairs(
+            vec![(
+                PathBuf::from("k/aaaaaaaaaaaaaaaa"),
+                Some(PathBuf::from("k/bbbbbbbbbbbbbbbb")),
+            )],
+            pairs,
+        );
+        assert_eq!(merged.len(), 2);
     }
 
     #[test]
