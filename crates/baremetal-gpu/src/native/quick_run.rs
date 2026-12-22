@@ -6,6 +6,164 @@ type Classified = (usize, [u8; 12], Quick);
 pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
 type TableWords = ([u32; 8], u32);
 
+/// Minimum table-write batch size before waking `textures::helpers::run` for parallel disjoint
+/// `addresses` + `strides` side-table writes.
+const PARALLEL_QUICK_TABLE_MIN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct TableWrite {
+    index: usize,
+    address: [u32; 8],
+    stride: u32,
+    image: u32,
+    /// Skip read-before-write compare on newly mirrored `Quick::Cached` slots (record changed, so
+    /// a blind volatile store avoids 3 dependent shared-memory reads per slot).
+    blind: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RawTable {
+    base: *mut u32,
+    dwords: usize,
+}
+// SAFETY: `RawTable` borrows a `Pages<B>` buffer solely for the duration of `flush_table_writes`
+// while the caller holds the `Ref<Option<Rc<Pages<B>>>>` guard; callers guarantee unique indices
+// (`is_strictly_increasing`), so worker threads write disjoint slots.
+unsafe impl Send for RawTable {}
+unsafe impl Sync for RawTable {}
+
+impl RawTable {
+    #[inline]
+    fn from_pages<B: DescriptorBackend>(pages: &Pages<B>) -> Self {
+        Self {
+            base: pages.ptr().cast::<u32>(),
+            dwords: pages.byte_len() / 4,
+        }
+    }
+}
+
+thread_local! {
+    static QUICK_TABLE_WRITES: Cell<Vec<TableWrite>> = const { Cell::new(Vec::new()) };
+}
+
+#[inline]
+fn is_strictly_increasing(entries: &[Classified]) -> bool {
+    entries.windows(2).all(|w| w[0].0 < w[1].0)
+}
+
+/// Coalesced volatile 32-byte address-table store matching `addr::Pages::write_at`.
+///
+/// # Safety
+/// `dst..dst.add(8)` must be live, writable, and 4-byte aligned.
+#[inline]
+unsafe fn write_address_volatile(dst: *mut u32, words: &[u32; 8]) {
+    #[cfg(target_endian = "little")]
+    {
+        let align = dst as usize;
+        if align & 15 == 0 {
+            let lo = u128::from(words[0])
+                | (u128::from(words[1]) << 32)
+                | (u128::from(words[2]) << 64)
+                | (u128::from(words[3]) << 96);
+            let hi = u128::from(words[4])
+                | (u128::from(words[5]) << 32)
+                | (u128::from(words[6]) << 64)
+                | (u128::from(words[7]) << 96);
+            let p = dst.cast::<u128>();
+            // SAFETY: `dst` is 16-byte aligned and covers 32 bytes (`8 * 4`).
+            unsafe {
+                p.write_volatile(lo);
+                p.add(1).write_volatile(hi);
+            }
+            return;
+        }
+        if align & 7 == 0 {
+            let p = dst.cast::<u64>();
+            for k in 0..4 {
+                let q = u64::from(words[k * 2]) | (u64::from(words[k * 2 + 1]) << 32);
+                // SAFETY: `dst` is 8-byte aligned and covers 32 bytes.
+                unsafe { p.add(k).write_volatile(q) };
+            }
+            return;
+        }
+    }
+    for (i, &w) in words.iter().enumerate() {
+        // SAFETY: caller guarantees `dst..dst.add(8)` is live and 4-byte aligned.
+        unsafe { dst.add(i).write_volatile(w) };
+    }
+}
+
+#[inline]
+fn apply_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Option<RawTable>) {
+    let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+    for w in writes {
+        if let Some(table) = addr {
+            let at = 8 * w.index;
+            assert!(
+                at + 8 <= table.dwords,
+                "address table index {} out of bounds",
+                w.index
+            );
+            // SAFETY: `at + 8 <= table.dwords` inside the 4-byte-aligned backing `Pages<B>` buffer;
+            // every `w.index` in `writes` is unique so concurrent workers touch disjoint ranges.
+            let dst = unsafe { table.base.add(at) };
+            let same = !w.blind
+                && unsafe {
+                    let cur = dst.cast::<[u64; 4]>().read_unaligned();
+                    let want: [u64; 4] = std::mem::transmute(w.address);
+                    ((cur[0] ^ want[0])
+                        | (cur[1] ^ want[1])
+                        | (cur[2] ^ want[2])
+                        | (cur[3] ^ want[3]))
+                        == 0
+                };
+            if !same {
+                // SAFETY: `dst..dst.add(8)` is live, writable, and 4-byte aligned.
+                unsafe { write_address_volatile(dst, &w.address) };
+            }
+        }
+        if let Some(table) = stride
+            && w.index < nviews
+        {
+            assert!(
+                nviews + w.index < table.dwords,
+                "stride table index {} out of bounds",
+                w.index
+            );
+            // SAFETY: `w.index` and `nviews + w.index` are in bounds of the 4-byte-aligned
+            // backing `Pages<B>` buffer and unique across concurrent workers.
+            unsafe {
+                let p0 = table.base.add(w.index);
+                let p1 = table.base.add(nviews + w.index);
+                if w.blind || p0.read() != w.stride || p1.read() != w.image {
+                    p0.write_volatile(w.stride);
+                    p1.write_volatile(w.image);
+                }
+            }
+        }
+    }
+}
+
+fn flush_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Option<RawTable>) {
+    if writes.len() >= PARALLEL_QUICK_TABLE_MIN {
+        let threads = crate::native::textures::helpers::HELPERS + 1;
+        let chunk = writes.len().div_ceil(threads).max(16);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || loop {
+            let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+            if start >= writes.len() {
+                break;
+            }
+            let end = (start + chunk).min(writes.len());
+            apply_table_writes(&writes[start..end], addr, stride);
+        };
+        if crate::native::textures::helpers::run(&work) {
+            return;
+        }
+    }
+    apply_table_writes(writes, addr, stride);
+}
+
 #[inline(always)]
 #[allow(dead_code)] // remirror-fast foreign helper; call sites inline today
 pub(super) fn reusable_foreign<B: GraphicsBackend>(
@@ -367,8 +525,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let has_tables = addresses.is_some() || strides.is_some();
         let addr_ptr: Option<*mut u32> = addresses.as_deref().map(|p| p.ptr().cast::<u32>());
         let stride_ptr: Option<*mut u32> = strides.as_deref().map(|p| p.ptr().cast::<u32>());
+        // Defer side-table writes (`addresses` + `strides`) for parallel 6-thread flush when the
+        // batch is large enough and indices are strictly increasing (fail-closed to serial on any
+        // duplicate/unsorted index or in `FAST == 2` verify mode).
+        let defer_tables = has_tables
+            && FAST != 2
+            && entries.len() >= PARALLEL_QUICK_TABLE_MIN
+            && is_strictly_increasing(entries);
+        let mut deferred_tables = if defer_tables {
+            let mut v = QUICK_TABLE_WRITES.with(Cell::take);
+            v.clear();
+            v
+        } else {
+            Vec::new()
+        };
         // Skip volatile table stores when the destination dwords already match (common on
-        // repeated Cached remirrors and already-zeroed Nothing slots).
+        // unflagged already-zeroed Nothing/Buffer slots).
         let write_addresses = |pages: &Pages<B>, base: *mut u32, index: usize, address: &[u32; 8]| {
             let at = 8 * index;
             // SAFETY: address tables allocate 8 dwords per heap slot; `base` is that table.
@@ -462,11 +634,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         false
                     };
                     clear_bit(&mut cleared_zero, index);
-                    if let (Some(pages), Some(base)) = (addresses.as_deref(), addr_ptr) {
-                        write_addresses(pages, base, index, &c.address);
-                    }
-                    if let (Some(pages), Some(base)) = (strides.as_deref(), stride_ptr) {
-                        write_strides(pages, base, index, c.stride, c.image_word);
+                    if has_tables {
+                        if defer_tables {
+                            deferred_tables.push(TableWrite {
+                                index,
+                                address: c.address,
+                                stride: c.stride,
+                                image: c.image_word,
+                                blind: true,
+                            });
+                        } else {
+                            // Cached slots already passed classify's change check; blind volatile
+                            // stores skip 3 dependent GPU-shared reads per slot on serial too.
+                            if let Some(pages) = addresses.as_deref() {
+                                pages.write_at(8 * index, &c.address);
+                            }
+                            if let Some(pages) = strides.as_deref() {
+                                Self::write_stride_words(pages, index, c.stride, c.image_word);
+                            }
+                        }
                     }
                     if c.has_aux {
                         let a = aux.get_or_insert_with(|| AuxViews::borrow(heap));
@@ -573,7 +759,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     if has_tables {
-                        tables(index, kind);
+                        if defer_tables {
+                            let (address, stride) = self.quick_table_words(index, kind, views);
+                            deferred_tables.push(TableWrite {
+                                index,
+                                address,
+                                stride,
+                                image: 0,
+                                blind: false,
+                            });
+                        } else {
+                            tables(index, kind);
+                        }
                     }
                     if let Some(sig) = buffer.sig {
                         title.insert(index, (addr, u64::from(size), Some(sig)));
@@ -676,7 +873,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         set_slot_view_bit(&mut cleared_zero, index);
                     } else {
                         if has_tables {
-                            tables(index, kind);
+                            if defer_tables {
+                                let (address, stride) = self.quick_table_words(index, kind, views);
+                                deferred_tables.push(TableWrite {
+                                    index,
+                                    address,
+                                    stride,
+                                    image: 0,
+                                    blind: false,
+                                });
+                            } else {
+                                tables(index, kind);
+                            }
                         }
                         let no_aux = slot_views
                             .get(index >> 6)
@@ -708,6 +916,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 _ => break,
             }
             processed += 1;
+        }
+        if !deferred_tables.is_empty() {
+            flush_table_writes(
+                &deferred_tables,
+                addresses.as_deref().map(RawTable::from_pages),
+                strides.as_deref().map(RawTable::from_pages),
+            );
+        }
+        if defer_tables {
+            deferred_tables.clear();
+            QUICK_TABLE_WRITES.with(|cell| cell.set(deferred_tables));
         }
         drop(writer);
         if local_entry_hits != 0 {
@@ -1418,5 +1637,334 @@ mod tests {
             "Empty zero record must not leave pending"
         );
         let _ = slots;
+    }
+
+    #[test]
+    fn quick_run_parallel_tables_bit_identical_to_serial_across_mixed_slots() {
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::Off);
+        host.cache_mirrors = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        // Seed two distinct CachedMirror entries (typed placed buffer + texture SRV).
+        let mut seed_slots = [0u32; 16];
+        let seed_heap = host
+            .heap(HeapKind::Resource, seed_slots.as_mut_ptr() as u64, 2)
+            .unwrap();
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000, 0);
+        record(seed_heap.start, View::Placed(false, res, desc));
+        assert!(host.mirror(seed_heap.start).unwrap());
+        let binding = Binding {
+            table_entries: vec![(0, 2)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        host.materialize_typed_buffers(&[Some(Root::Table(seed_heap.clone(), 0))], Some(&binding), None);
+        let typed_rec = super::super::record_at(seed_heap.start);
+        let typed_hit = Rc::clone(
+            host.mirror_cache
+                .borrow()
+                .get(&typed_rec)
+                .expect("typed CachedMirror"),
+        );
+        assert_ne!(typed_hit.address, [0; 8], "positive control: typed hit has non-zero address words");
+
+        let tex_key = 0xCACE_0101usize;
+        let tex = host
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        host.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            seed_heap.start + 32,
+        );
+        assert!(host.mirror(seed_heap.start + 32).unwrap());
+        let srv_rec = super::super::record_at(seed_heap.start + 32);
+        let srv_hit = Rc::clone(
+            host.mirror_cache
+                .borrow()
+                .get(&srv_rec)
+                .expect("SRV CachedMirror"),
+        );
+
+        const N: usize = 320;
+        assert!(N >= 256 && N >= PARALLEL_QUICK_TABLE_MIN);
+        let mut slots_s = vec![0u32; 8 * N];
+        let mut slots_p = vec![0u32; 8 * N];
+        let heap_s = host
+            .heap(HeapKind::Resource, slots_s.as_mut_ptr() as u64, N)
+            .unwrap();
+        let heap_p = host
+            .heap(HeapKind::Resource, slots_p.as_mut_ptr() as u64, N)
+            .unwrap();
+        let addr_s = host.view_addresses(&heap_s).unwrap();
+        let stride_s = host.view_strides(&heap_s).unwrap();
+        let addr_p = host.view_addresses(&heap_p).unwrap();
+        let stride_p = host.view_strides(&heap_p).unwrap();
+
+        // Seed non-zero stale words and clear `cleared_zero` so every non-pre-cleared slot must
+        // write through; keep `i % 8 == 7` pre-cleared to exercise the `already_zeroed` skip path.
+        heap_s.cleared_zero.borrow_mut().fill(0);
+        heap_p.cleared_zero.borrow_mut().fill(0);
+        for i in 0..N {
+            if i % 8 == 7 {
+                heap_s.cleared_zero.borrow_mut()[i >> 6] |= 1u64 << (i & 63);
+                heap_p.cleared_zero.borrow_mut()[i >> 6] |= 1u64 << (i & 63);
+            } else {
+                addr_s.write_at(8 * i, &[0xA5A5_5A5A; 8]);
+                addr_p.write_at(8 * i, &[0xA5A5_5A5A; 8]);
+                NativeHost::<Recording>::write_stride_words(&stride_s, i, 0x1357_2468, 0x2468_1357);
+                NativeHost::<Recording>::write_stride_words(&stride_p, i, 0x1357_2468, 0x2468_1357);
+            }
+        }
+
+        let foreign_rec = |i: usize| {
+            let mut r = [0u8; 12];
+            r[0..4].copy_from_slice(&(0xDEAD_0000u32 | i as u32).to_le_bytes());
+            r
+        };
+        let empty = [0u8; 12];
+        let entries: Vec<Classified> = (0..N)
+            .map(|i| match i % 4 {
+                0 => (i, typed_rec, Quick::Cached(0)),
+                1 => (i, srv_rec, Quick::Cached(1)),
+                2 => (
+                    i,
+                    empty,
+                    Quick::Nothing {
+                        kind: Nothing::Empty,
+                        words: Some(([0; 8], 0)),
+                    },
+                ),
+                _ => (
+                    i,
+                    foreign_rec(i),
+                    Quick::Nothing {
+                        kind: Nothing::Foreign,
+                        words: Some(([0; 8], 0)),
+                    },
+                ),
+            })
+            .collect();
+        assert!(is_strictly_increasing(&entries));
+
+        let cached_hits = vec![typed_hit.clone(), srv_hit.clone()];
+        let views = Views::new();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+
+        // Serial reference: chunks of 32 (< PARALLEL_QUICK_TABLE_MIN = 64) force inline serial path.
+        let typed_before_s = host.typed_views();
+        let mut done_s = 0;
+        for chunk in entries.chunks(32) {
+            done_s += host.run_quick_batch_promoted(
+                &heap_s,
+                chunk,
+                &cached_hits,
+                &views,
+                deps,
+                PrepMode::Off,
+                TypedPromote::All,
+            );
+        }
+        let typed_delta_s = host.typed_views() - typed_before_s;
+
+        // Parallel path: single 320-slot call (>= PARALLEL_QUICK_TABLE_MIN) flushes via 6 helpers.
+        let typed_before_p = host.typed_views();
+        let done_p = host.run_quick_batch_promoted(
+            &heap_p,
+            &entries,
+            &cached_hits,
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::All,
+        );
+        let typed_delta_p = host.typed_views() - typed_before_p;
+
+        assert_eq!(done_s, N);
+        assert_eq!(done_p, N);
+        assert_eq!(typed_delta_s, typed_delta_p);
+        assert_eq!(
+            *heap_s.heap.borrow(),
+            *heap_p.heap.borrow(),
+            "backend descriptor slots must be bit-identical between serial and parallel runs"
+        );
+        // SAFETY: `addr_*` hold `>= 8 * N` dwords and `stride_*` hold `2 * HEAP_VIEWS` dwords.
+        unsafe {
+            let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+            let a_s = std::slice::from_raw_parts(addr_s.ptr().cast::<u32>(), 8 * N);
+            let a_p = std::slice::from_raw_parts(addr_p.ptr().cast::<u32>(), 8 * N);
+            assert_eq!(a_s, a_p, "address table dwords must be bit-identical");
+            assert_eq!(&a_p[0..8], &typed_hit.address, "positive control: slot 0 wrote typed address");
+            assert_eq!(&a_p[16..24], &[0u32; 8], "positive control: Empty slot 2 cleared stale words");
+            assert_eq!(&a_p[24..32], &[0u32; 8], "positive control: Foreign slot 3 cleared stale words");
+
+            let s_s = std::slice::from_raw_parts(stride_s.ptr().cast::<u32>(), N);
+            let s_p = std::slice::from_raw_parts(stride_p.ptr().cast::<u32>(), N);
+            assert_eq!(s_s, s_p, "stride dwords must be bit-identical");
+            let im_s = std::slice::from_raw_parts(stride_s.ptr().cast::<u32>().add(nviews), N);
+            let im_p = std::slice::from_raw_parts(stride_p.ptr().cast::<u32>().add(nviews), N);
+            assert_eq!(im_s, im_p, "image metadata dwords must be bit-identical");
+            assert_eq!(s_p[0], typed_hit.stride);
+            assert_eq!(s_p[2], 0);
+            assert_eq!(im_p[2], 0);
+        }
+        {
+            let ms = heap_s.mirrored.borrow();
+            let mp = heap_p.mirrored.borrow();
+            let ps = heap_s.pending_mirror.borrow();
+            let pp = heap_p.pending_mirror.borrow();
+            for i in 0..N {
+                assert_eq!(ms.get(&i), mp.get(&i), "mirrored stamp mismatch at slot {i}");
+                assert_eq!(ps.get(&i), pp.get(&i), "pending_mirror mismatch at slot {i}");
+            }
+        }
+        assert_eq!(
+            *heap_s.cleared_zero.borrow(),
+            *heap_p.cleared_zero.borrow(),
+            "cleared_zero bitsets must be bit-identical"
+        );
+        let _ = (seed_slots, slots_s, slots_p);
+    }
+
+    #[test]
+    fn quick_run_duplicate_indices_fail_closed_to_serial_order() {
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::Off);
+        host.cache_mirrors = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        let mut seed_slots = [0u32; 8];
+        let seed_heap = host
+            .heap(HeapKind::Resource, seed_slots.as_mut_ptr() as u64, 1)
+            .unwrap();
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000, 0);
+        record(seed_heap.start, View::Placed(false, res, desc));
+        assert!(host.mirror(seed_heap.start).unwrap());
+        let typed_rec = super::super::record_at(seed_heap.start);
+        let typed_hit = Rc::clone(
+            host.mirror_cache
+                .borrow()
+                .get(&typed_rec)
+                .expect("typed CachedMirror"),
+        );
+
+        const N: usize = 80;
+        let mut slots = vec![0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        let addr_pages = host.view_addresses(&heap).unwrap();
+        let stride_pages = host.view_strides(&heap).unwrap();
+        heap.cleared_zero.borrow_mut().fill(0);
+
+        let empty = [0u8; 12];
+        let mut entries: Vec<Classified> = (0..N)
+            .map(|i| (i, typed_rec, Quick::Cached(0)))
+            .collect();
+        // Duplicate slot 10: Cached(0) first, then Empty must win deterministically.
+        entries.push((
+            10,
+            empty,
+            Quick::Nothing {
+                kind: Nothing::Empty,
+                words: Some(([0; 8], 0)),
+            },
+        ));
+        // Duplicate slot 40: make the first entry Empty, then append Cached(0) so Cached wins.
+        entries[40] = (
+            40,
+            empty,
+            Quick::Nothing {
+                kind: Nothing::Empty,
+                words: Some(([0; 8], 0)),
+            },
+        );
+        entries.push((40, typed_rec, Quick::Cached(0)));
+
+        assert!(entries.len() >= PARALLEL_QUICK_TABLE_MIN);
+        assert!(
+            !is_strictly_increasing(&entries),
+            "duplicate indices must fail closed out of parallel table flush"
+        );
+
+        let cached_hits = vec![typed_hit.clone()];
+        let views = Views::new();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &cached_hits,
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::None,
+        );
+        assert_eq!(done, entries.len());
+
+        // SAFETY: `addr_pages` has `8 * N` dwords and `stride_pages` has `2 * HEAP_VIEWS` dwords.
+        unsafe {
+            let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+            let a = std::slice::from_raw_parts(addr_pages.ptr().cast::<u32>(), 8 * N);
+            let s = std::slice::from_raw_parts(stride_pages.ptr().cast::<u32>(), N);
+            let im = std::slice::from_raw_parts(stride_pages.ptr().cast::<u32>().add(nviews), N);
+            assert_eq!(&a[80..88], &[0u32; 8], "slot 10: later Empty must overwrite earlier Cached");
+            assert_eq!(s[10], 0);
+            assert_eq!(im[10], 0);
+            assert!(!heap.mirrored.borrow().contains_key(&10));
+
+            assert_eq!(
+                &a[320..328],
+                &typed_hit.address,
+                "slot 40: later Cached must overwrite earlier Empty"
+            );
+            assert_eq!(s[40], typed_hit.stride);
+            assert_eq!(im[40], typed_hit.image_word);
+            assert!(heap.mirrored.borrow().contains_key(&40));
+        }
+        let _ = (seed_slots, slots);
     }
 }
