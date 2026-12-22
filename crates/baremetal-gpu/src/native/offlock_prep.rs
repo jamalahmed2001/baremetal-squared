@@ -97,6 +97,18 @@ pub(crate) fn prefer_parallel_tiled_guest(
     !checking && loads && guest_heap && in_bounds && !has_ordered
 }
 
+/// Whether `remirror_tables` should run the owned-snapshot `select_changed_offlock` path:
+/// gates on the *actual* slot count to scan (`ordered_slice.len()` on `mark_partial` tables, else
+/// `end - at`), so 1–3-slot `ordered_batch` tables never pay Vec allocs + TITLE/PREP_GATE bounce.
+#[inline]
+pub(crate) fn should_use_offlock_select(
+    unlock_on: bool,
+    checking: bool,
+    slots_to_scan: usize,
+) -> bool {
+    unlock_on && (slots_to_scan >= 128 || checking)
+}
+
 struct PrepGate {
     /// Nested off-lock prep sections currently active.
     active: Mutex<u32>,
@@ -570,5 +582,16 @@ mod tests {
             0,
             "fixed acquire must never hold TITLE while prep_active"
         );
+    }
+
+    #[test]
+    fn offlock_select_uses_ordered_slot_count_not_full_table_span() {
+        assert!(!should_use_offlock_select(true, false, 1));
+        assert!(!should_use_offlock_select(true, false, 3));
+        assert!(!should_use_offlock_select(true, false, 127));
+        assert!(should_use_offlock_select(true, false, 128));
+        assert!(should_use_offlock_select(true, true, 1));
+        assert!(!should_use_offlock_select(false, false, 512));
+        assert!(!should_use_offlock_select(false, true, 512));
     }
 }
