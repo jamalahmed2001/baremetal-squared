@@ -691,7 +691,7 @@ static inline void clip_poly_2d(
     float offset
 ) {{
     if (qn < 3u) {{ qn = 0u; return; }}
-    float2 out_q[12];
+    float2 out_q[16];
     uint out_n = 0u;
     for (uint i = 0u; i < qn; ++i) {{
         uint j = (i + 1u < qn) ? (i + 1u) : 0u;
@@ -701,10 +701,10 @@ static inline void clip_poly_2d(
         float db = dot(nrm, b - origin) - offset;
         bool in_a = (da <= 0.0f);
         bool in_b = (db <= 0.0f);
-        if (in_a && out_n < 12u) {{
+        if (in_a && out_n < 16u) {{
             out_q[out_n++] = a;
         }}
-        if (in_a != in_b && out_n < 12u) {{
+        if (in_a != in_b && out_n < 16u) {{
             float denom = da - db;
             float t = (fabs(denom) > 1e-20f) ? clamp(da / denom, 0.0f, 1.0f) : 0.5f;
             out_q[out_n++] = mix(a, b, t);
@@ -734,14 +734,13 @@ void baremetal_conservative_dilate_mesh(
     float2 p[12];
     float z_ndc[12];
     float inv_w[12];
-    float2 q[12];
+    float2 q[16];
     uint qn = 0u;
     uint ba = 1u, bb = 2u;
     bool is_ccw = true;
     float min_z = 0.0f, max_z = 1.0f;
     float min_inv_w = 1.0f, max_inv_w = 1.0f;
     float tri_area = 0.0f;
-    float orig_inv_w[3] = {{ 1.0f, 1.0f, 1.0f }};
 
     bool is_strip = (uniforms.flags & 1u) != 0u;
     bool depth_clip = (uniforms.flags & 2u) != 0u;
@@ -803,10 +802,6 @@ void baremetal_conservative_dilate_mesh(
                     clip_poly_4d(hpos, hbar, hn, 6u, gx, gy);
                 }}
             }}
-
-            orig_inv_w[0] = (c0.w > 1e-6f) ? (1.0f / c0.w) : 1.0f;
-            orig_inv_w[1] = (c1.w > 1e-6f) ? (1.0f / c1.w) : 1.0f;
-            orig_inv_w[2] = (c2.w > 1e-6f) ? (1.0f / c2.w) : 1.0f;
 
             if (hn >= 3u) {{
                 bool ok = true;
@@ -875,24 +870,35 @@ void baremetal_conservative_dilate_mesh(
                                 // Edge-on / near-zero-area triangles under Cull::None keep the
                                 // clamped expanded AABB directly so thin light-volume faces never drop.
                                 if (fabs(signed_area2) > 1e-10f || cull_mode != 0u) {{
+                                    float2 pc = float2(0.0f);
+                                    for (uint i = 0u; i < hn; ++i) {{
+                                        pc += p[i];
+                                    }}
+                                    pc /= float(hn);
                                     for (uint k = 0u; k < hn; ++k) {{
                                         uint kn = (k + 1u < hn) ? (k + 1u) : 0u;
                                         float2 e = p[kn] - p[k];
                                         float len2 = dot(e, e);
-                                        if (len2 > 1e-24f) {{
+                                        // Skip 1-ULP clip-corner micro-edges (<1e-5 NDC) and verify
+                                        // the normal points strictly outward from `p` so FP32
+                                        // rounding never slices or drops a clipped triangle.
+                                        if (len2 > 1e-10f) {{
                                             float inv_len = rsqrt(len2);
                                             float2 nrm = is_ccw
                                                 ? float2(e.y * inv_len, -e.x * inv_len)
                                                 : float2(-e.y * inv_len, e.x * inv_len);
-                                            float offset = fabs(nrm.x) * hx + fabs(nrm.y) * hy;
-                                            clip_poly_2d(q, qn, nrm, p[k], offset);
-                                            if (qn < 3u) {{
-                                                qn = 0u;
-                                                break;
+                                            if (dot(nrm, pc - p[k]) <= 1e-5f) {{
+                                                float offset = fabs(nrm.x) * hx + fabs(nrm.y) * hy;
+                                                clip_poly_2d(q, qn, nrm, p[k], offset);
+                                                if (qn < 3u) {{
+                                                    break;
+                                                }}
                                             }}
                                         }}
                                     }}
-                                    if (qn > 8u) {{
+                                    // Minkowski sum of a non-empty polygon is never empty; fall back
+                                    // to the clamped expanded AABB if FP32 clipping under/overflowed.
+                                    if (qn < 3u || qn > 8u) {{
                                         q[0] = float2(x_min, y_min);
                                         q[1] = float2(x_max, y_min);
                                         q[2] = float2(x_max, y_max);
@@ -986,15 +992,16 @@ void baremetal_conservative_dilate_mesh(
                 }}
             }}
             float z_out = clamp(u0 * z_ndc[0] + u1 * z_ndc[ba] + u2 * z_ndc[bb], min_z, max_z);
-            float3 cb = max(float3(u0, u1, u2), float3(0.0f));
-            float csum = cb.x + cb.y + cb.z;
-            cb = (csum > 1e-12f) ? (cb / csum) : float3(1.0f / 3.0f);
-            float inv_w_out = clamp(cb.x * inv_w[0] + cb.y * inv_w[ba] + cb.z * inv_w[bb], min_inv_w, max_inv_w);
+            // Both `1/w` and `hbar / w` are exact affine functions of `(x_ndc, y_ndc)` across the
+            // entire clipped polygon `p[0..hn]`: evaluate them with unclamped `(u0, u1, u2)` first
+            // so vertices outside sub-triangle `(p[0], p[ba], p[bb])` reconstruct exact perspective
+            // weights without double-dividing by `c.w`, then clamp only outside `(c0, c1, c2)`.
+            float inv_w_out = clamp(u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb], min_inv_w, max_inv_w);
             float w_out = (inv_w_out > 1e-12f) ? (1.0f / inv_w_out) : 1.0f;
-            float3 orig_b = cb.x * hbar[0] + cb.y * hbar[ba] + cb.z * hbar[bb];
-            float3 pw = orig_b * float3(orig_inv_w[0], orig_inv_w[1], orig_inv_w[2]);
-            float pw_sum = pw.x + pw.y + pw.z;
-            float3 pb = (pw_sum > 1e-12f) ? (pw / pw_sum) : orig_b;
+            float3 hb_w = u0 * (hbar[0] * inv_w[0]) + u1 * (hbar[ba] * inv_w[ba]) + u2 * (hbar[bb] * inv_w[bb]);
+            hb_w = max(hb_w, float3(0.0f));
+            float hb_sum = hb_w.x + hb_w.y + hb_w.z;
+            float3 pb = (hb_sum > 1e-12f) ? (hb_w / hb_sum) : float3(1.0f / 3.0f);
 
             DilateVertexOut vo;
             vo.sv_position0 = float4(qj.x * w_out, qj.y * w_out, z_out * w_out, w_out);"#
@@ -2437,7 +2444,7 @@ mod tests {
         assert!(msl.contains("v.y + gy * v.w"), "missing -y 4D guard-band plane");
         assert!(msl.contains("gy * v.w - v.y"), "missing +y 4D guard-band plane");
         assert!(msl.contains("float4 out_p[12];"), "4D clip buffer must hold >= 12 verts");
-        assert!(msl.contains("float2 out_q[12];"), "2D clip buffer must hold >= 12 verts");
+        assert!(msl.contains("float2 out_q[16];"), "2D clip buffer must hold >= 16 verts");
         assert!(
             msl.contains("dot(nrm, a - origin) - offset"),
             "2D clip must use relative edge offset for full FP32 precision"
@@ -2667,17 +2674,168 @@ mod tests {
         };
         let layout = DilateVertexLayout {
             entry: "main".into(),
-            stride: 32,
+            stride: 48,
             position_offset: 0,
-            varyings: vec![VertexOutputField {
-                name: "texcoord3".into(),
-                ty: ScalarType::Uint32,
-                cols: 1,
-                offset: 16,
-            }],
+            varyings: vec![
+                VertexOutputField {
+                    name: "texcoord3".into(),
+                    ty: ScalarType::Uint32,
+                    cols: 1,
+                    offset: 16,
+                },
+                VertexOutputField {
+                    name: "texcoord4".into(),
+                    ty: ScalarType::Float,
+                    cols: 4,
+                    offset: 32,
+                },
+                VertexOutputField {
+                    name: "texcoord5".into(),
+                    ty: ScalarType::Half,
+                    cols: 2,
+                    offset: 20,
+                },
+            ],
         };
         let msl = generate_dilate_mesh_msl(&layout);
+        assert!(msl.contains("if (len2 > 1e-10f)"));
+        assert!(msl.contains("dot(nrm, pc - p[k]) <= 1e-5f"));
+        assert!(msl.contains("if (qn < 3u || qn > 8u)"));
+        assert!(msl.contains("u0 * (hbar[0] * inv_w[0])"));
+        assert!(!msl.contains("orig_inv_w"));
         cached_dilate_mesh_function(&metal.dev, &msl)
             .expect("4D guard-band conservative dilate mesh MSL must compile on Metal 3.0+");
+    }
+
+    #[test]
+    fn dilate_clipped_polygon_micro_edge_and_perspective_varyings_exact() {
+        // 1. Exact perspective-correct `pb` and `inv_w_out` across ALL vertices of a 4D-clipped
+        //    quad (camera inside light volume: c2.w = -2.0 behind eye, c0.w = 0.25, c1.w = 4.0).
+        //    Verify vertex `p[3]` (outside sub-triangle `(p[0], p[ba], p[bb])`) recovers `hbar[3]`
+        //    and `inv_w[3]` exactly via affine `hbar * inv_w` interpolation.
+        let c = [
+            [-0.1f32, -0.1, 0.2, 0.25],
+            [2.0, -0.4, 0.8, 4.0],
+            [0.0, 2.0, -0.5, -2.0],
+        ];
+        // Clip against `w >= 1e-6` -> 4-vertex quad `hpos[0..4]` with exact `hbar[0..4]`.
+        let mut hpos = vec![c[0], c[1], c[2]];
+        let mut hbar = vec![[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let clip_w = |pos: &mut Vec<[f32; 4]>, bar: &mut Vec<[f32; 3]>| {
+            let mut out_p = Vec::new();
+            let mut out_b = Vec::new();
+            for i in 0..pos.len() {
+                let j = (i + 1) % pos.len();
+                let (a, b) = (pos[i], pos[j]);
+                let (da, db) = (a[3] - 1e-6f32, b[3] - 1e-6f32);
+                if da >= 0.0 {
+                    out_p.push(a);
+                    out_b.push(bar[i]);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    let t = (da / (da - db)).clamp(0.0, 1.0);
+                    out_p.push([
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                        a[3] + (b[3] - a[3]) * t,
+                    ]);
+                    out_b.push([
+                        bar[i][0] + (bar[j][0] - bar[i][0]) * t,
+                        bar[i][1] + (bar[j][1] - bar[i][1]) * t,
+                        bar[i][2] + (bar[j][2] - bar[i][2]) * t,
+                    ]);
+                }
+            }
+            *pos = out_p;
+            *bar = out_b;
+        };
+        clip_w(&mut hpos, &mut hbar);
+        assert_eq!(hpos.len(), 4);
+
+        let p: Vec<[f32; 2]> = hpos.iter().map(|v| [v[0] / v[3], v[1] / v[3]]).collect();
+        let inv_w: Vec<f32> = hpos.iter().map(|v| 1.0 / v[3]).collect();
+        let cross2 = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+        let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
+        let (mut ba, mut bb, mut tri_area) = (1usize, 2usize, 0.0f32);
+        for i in 1..hpos.len() - 1 {
+            let a2 = cross2(sub(p[i], p[0]), sub(p[i + 1], p[0]));
+            if a2.abs() > tri_area.abs() {
+                tri_area = a2;
+                ba = i;
+                bb = i + 1;
+            }
+        }
+        // Test every vertex of the clipped quad (including the one NOT in `(0, ba, bb)`).
+        for k in 0..hpos.len() {
+            let qj = p[k];
+            let inv_a = 1.0 / tri_area;
+            let u0 = cross2(sub(p[ba], qj), sub(p[bb], qj)) * inv_a;
+            let u1 = cross2(sub(p[bb], qj), sub(p[0], qj)) * inv_a;
+            let u2 = 1.0 - u0 - u1;
+            let hb_w = [
+                (u0 * hbar[0][0] * inv_w[0] + u1 * hbar[ba][0] * inv_w[ba] + u2 * hbar[bb][0] * inv_w[bb]).max(0.0),
+                (u0 * hbar[0][1] * inv_w[0] + u1 * hbar[ba][1] * inv_w[ba] + u2 * hbar[bb][1] * inv_w[bb]).max(0.0),
+                (u0 * hbar[0][2] * inv_w[0] + u1 * hbar[ba][2] * inv_w[ba] + u2 * hbar[bb][2] * inv_w[bb]).max(0.0),
+            ];
+            let sum = hb_w[0] + hb_w[1] + hb_w[2];
+            let pb = [hb_w[0] / sum, hb_w[1] / sum, hb_w[2] / sum];
+            for ch in 0..3 {
+                assert!(
+                    (pb[ch] - hbar[k][ch]).abs() < 2.5e-3,
+                    "vertex {k} ch {ch}: got pb={pb:?}, expected hbar={:?}",
+                    hbar[k]
+                );
+            }
+        }
+
+        // 2. A 1-ULP backward micro-edge (~1e-7 NDC, len2 = 1e-14) on a CCW polygon must be skipped
+        //    by `len2 > 1e-10f` and the outward-normal centroid guard instead of slicing/dropping `q`.
+        let p_noise = [
+            [-0.5f32, -0.5],
+            [0.5, -0.5],
+            [0.5, 0.5],
+            [0.5 + 1e-7, 0.5 - 1e-7], // 1-ULP reversed clip-corner noise
+            [-0.5, 0.5],
+        ];
+        let pc = [
+            p_noise.iter().map(|v| v[0]).sum::<f32>() / p_noise.len() as f32,
+            p_noise.iter().map(|v| v[1]).sum::<f32>() / p_noise.len() as f32,
+        ];
+        let (hx, hy) = (1.004f32 / 40.0, 1.004f32 / 23.0);
+        let mut q = vec![
+            [-0.5 - hx, -0.5 - hy],
+            [0.5 + hx, -0.5 - hy],
+            [0.5 + hx, 0.5 + hy],
+            [-0.5 - hx, 0.5 + hy],
+        ];
+        for k in 0..p_noise.len() {
+            let kn = (k + 1) % p_noise.len();
+            let e = sub(p_noise[kn], p_noise[k]);
+            let len2 = e[0] * e[0] + e[1] * e[1];
+            if len2 > 1e-10f32 {
+                let inv_len = len2.sqrt().recip();
+                let nrm = [e[1] * inv_len, -e[0] * inv_len];
+                let d_pc = nrm[0] * (pc[0] - p_noise[k][0]) + nrm[1] * (pc[1] - p_noise[k][1]);
+                assert!(d_pc <= 1e-5f32, "valid edge {k} normal must face outward");
+                let offset = nrm[0].abs() * hx + nrm[1].abs() * hy;
+                let mut out_q = Vec::new();
+                for i in 0..q.len() {
+                    let j = (i + 1) % q.len();
+                    let (a, b) = (q[i], q[j]);
+                    let da = nrm[0] * (a[0] - p_noise[k][0]) + nrm[1] * (a[1] - p_noise[k][1]) - offset;
+                    let db = nrm[0] * (b[0] - p_noise[k][0]) + nrm[1] * (b[1] - p_noise[k][1]) - offset;
+                    if da <= 0.0 {
+                        out_q.push(a);
+                    }
+                    if (da <= 0.0) != (db <= 0.0) {
+                        let t = (da / (da - db)).clamp(0.0, 1.0);
+                        out_q.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                    }
+                }
+                q = out_q;
+            }
+        }
+        assert_eq!(q.len(), 4, "1-ULP clip-corner noise must not slice or drop the dilated polygon");
     }
 }

@@ -9641,6 +9641,27 @@ fn targetless_pass_sample_count(
     crate::conservative_dilate::dilate_1x_sample_count(base, dilate_on, dilate_1x_on, &checks)
 }
 
+/// Targetless render passes have no color/depth attachments and communicate exclusively via UAVs.
+/// Metal TBDR provides no implicit Fragment->Fragment UAV visibility between consecutive draws in
+/// the same render encoder, so emit a lightweight `Fragment -> Fragment` memory barrier before
+/// every draw after the first.
+#[inline]
+pub(crate) const fn targetless_inter_draw_uav_barrier(
+    is_targetless: bool,
+    draw_idx: usize,
+) -> bool {
+    is_targetless && draw_idx > 0
+}
+
+#[inline]
+pub(super) fn emit_targetless_uav_barrier(e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+    e.memoryBarrierWithScope_afterStages_beforeStages(
+        MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
+        MTLRenderStages::Fragment,
+        MTLRenderStages::Fragment,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_render_draws_slice(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -9670,6 +9691,7 @@ pub(crate) fn encode_render_draws_slice(
     };
     // Hoisted: one `useResources:count:usage:stages:` per draw when len > 1 (no per-draw alloc).
     let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
+    let mut emitted_draws = 0usize;
     for (k, d) in draws.iter().enumerate() {
         let first = match (d.pipeline.mesh.is_some(), d.call) {
             (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
@@ -9886,6 +9908,10 @@ pub(crate) fn encode_render_draws_slice(
                     0,
                 );
             }
+            if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                emit_targetless_uav_barrier(e);
+            }
+            emitted_draws += 1;
             e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                 plan.object_threadgroups,
                 plan.object_threads,
@@ -9935,6 +9961,10 @@ pub(crate) fn encode_render_draws_slice(
                     frame_time::count(Metric::Draws, 1);
                 }
             };
+            if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                emit_targetless_uav_barrier(e);
+            }
+            emitted_draws += 1;
             emit_mesh(e, &mut sent, false);
             let reset = !m.more.is_empty();
             conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
@@ -10031,6 +10061,10 @@ pub(crate) fn encode_render_draws_slice(
                 frame_time::count(Metric::Draws, 1);
                 Ok(())
             };
+            if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                emit_targetless_uav_barrier(e);
+            }
+            emitted_draws += 1;
             emit_indirect(e, &mut sent)?;
             let mut err = None;
             conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
@@ -10088,6 +10122,10 @@ pub(crate) fn encode_render_draws_slice(
                     };
                     frame_time::count(Metric::Draws, 1);
                 };
+                if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                    emit_targetless_uav_barrier(e);
+                }
+                emitted_draws += 1;
                 emit_arrays(e);
                 conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, _| emit_arrays(e));
             }
@@ -10157,6 +10195,10 @@ pub(crate) fn encode_render_draws_slice(
                     };
                     frame_time::count(Metric::Draws, 1);
                 };
+                if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                    emit_targetless_uav_barrier(e);
+                }
+                emitted_draws += 1;
                 emit_indexed(e);
                 conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, _| emit_indexed(e));
             }
@@ -10453,7 +10495,10 @@ fn is_depth(f: MTLPixelFormat) -> bool {
 
 #[cfg(test)]
 mod conservative_tests {
-    use super::{ConservativeMode, conservative_grid, conservative_offsets, parse_conservative_mode, set_conservative_mode_for_test};
+    use super::{
+        ConservativeMode, conservative_grid, conservative_offsets, emit_targetless_uav_barrier,
+        parse_conservative_mode, set_conservative_mode_for_test, targetless_inter_draw_uav_barrier,
+    };
 
     #[test]
     fn conservative_grid_covers_the_pixel_square() {
@@ -10494,6 +10539,44 @@ mod conservative_tests {
         set_conservative_mode_for_test(None);
         assert_eq!(fallback.len(), 4);
         assert!(fallback.contains(&(-0.5, -0.5)) && fallback.contains(&(0.5, 0.5)));
+    }
+
+    #[test]
+    fn targetless_inter_draw_uav_barrier_gates_only_subsequent_targetless_draws() {
+        use objc2_metal::{
+            MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+            MTLDevice, MTLRenderPassDescriptor,
+        };
+
+        assert!(!targetless_inter_draw_uav_barrier(false, 0));
+        assert!(!targetless_inter_draw_uav_barrier(false, 1));
+        assert!(!targetless_inter_draw_uav_barrier(false, 4));
+        assert!(!targetless_inter_draw_uav_barrier(true, 0));
+        assert!(targetless_inter_draw_uav_barrier(true, 1));
+        assert!(targetless_inter_draw_uav_barrier(true, 2));
+
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.dev.newCommandQueue().expect("command queue");
+        let cb = queue.commandBuffer().expect("command buffer");
+        let desc = MTLRenderPassDescriptor::new();
+        desc.setRenderTargetWidth(40);
+        desc.setRenderTargetHeight(23);
+        desc.setDefaultRasterSampleCount(1);
+        let e = cb
+            .renderCommandEncoderWithDescriptor(&desc)
+            .expect("targetless render encoder");
+        emit_targetless_uav_barrier(&e);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "targetless Fragment->Fragment UAV barrier must encode and complete cleanly: {:?}",
+            cb.error()
+        );
     }
 }
 

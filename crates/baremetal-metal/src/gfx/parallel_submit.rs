@@ -4690,6 +4690,9 @@ fn encode_render_worker(
     for (tail, (t_gates, record_base, record_count)) in
         merged_tail.iter().zip(tail_gate_slices.iter())
     {
+        if targetless && !rp.draws.is_empty() && !tail.draws.is_empty() {
+            emit_targetless_uav_barrier(&e);
+        }
         let patched_tail = bind_render_rt_vrt1(&e, &tail.draws, shared.rt_vrt1);
         encode_render_draws_slice(
             &e,
