@@ -28,6 +28,11 @@ impl HeapRead {
     pub(crate) fn matches<B: GraphicsBackend>(self, heap: &NativeHeap<B>) -> bool {
         self == Self::new(heap)
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(start: u64, count: usize) -> Self {
+        Self { start, count, identity: start as usize }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,11 +54,84 @@ impl<'a> ReadRoot<'a> {
     }
 }
 
+#[inline]
+pub(crate) fn is_direct_guest_rec(record: &[u8; 12]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::descriptor::is_direct_guest_record(record)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = record;
+        false
+    }
+}
+
+/// Decodes a 32-byte direct-guest resource descriptor slot into `(addr, size, is_cbv)` without
+/// locking the global view table (exact parity with `textures::bake::read_direct_guest_buf`).
+#[inline]
+pub(crate) fn decode_direct_guest_buf(slot: &[u8; 32]) -> Option<(u64, u32, bool)> {
+    #[cfg(target_os = "macos")]
+    {
+        let View::DirectBuffer(v, false) = crate::descriptor::direct_guest_view(slot)? else {
+            return None;
+        };
+        let (addr, size, _) = baremetal_backend::guest_descriptor::vsharp_range(v);
+        let is_cbv = v[3] == baremetal_backend::guest_descriptor::CONSTANT_DWORD3;
+        (addr != 0 && size != 0 && size <= u64::from(u32::MAX))
+            .then_some((addr, size as u32, is_cbv))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = slot;
+        None
+    }
+}
+
 pub(crate) trait ReadViews {
     fn record(&self, table: HeapRead, index: usize) -> [u8; 12];
 
     fn records(&self, table: HeapRead, start: usize, end: usize, out: &mut Vec<[u8; 12]>) {
         out.extend((start..end).map(|index| self.record(table, index)));
+    }
+
+    /// Reads one 32-byte resource slot (`table[index]`) when available (for `is_direct_guest` V#).
+    fn slot(&self, _table: HeapRead, _index: usize) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Reads `table[index]` once, returning its 12-byte record header and (when `is_direct_guest`)
+    /// its decoded `(addr, size, is_cbv)` buffer.
+    fn record_and_direct(&self, table: HeapRead, index: usize) -> ([u8; 12], Option<(u64, u32, bool)>) {
+        let rec = self.record(table, index);
+        let direct = if is_direct_guest_rec(&rec) {
+            self.slot(table, index).and_then(|s| decode_direct_guest_buf(&s))
+        } else {
+            None
+        };
+        (rec, direct)
+    }
+
+    /// Reads `start..end` slots, pushing 12-byte headers into `out` and decoded direct-guest
+    /// buffers `(offset_from_start, (addr, size, is_cbv))` into `direct`.
+    fn records_with_direct(
+        &self,
+        table: HeapRead,
+        start: usize,
+        end: usize,
+        out: &mut Vec<[u8; 12]>,
+        direct: &mut Vec<(usize, (u64, u32, bool))>,
+    ) {
+        let base = out.len();
+        self.records(table, start, end, out);
+        for (k, rec) in out[base..].iter().enumerate() {
+            if is_direct_guest_rec(rec)
+                && let Some(slot) = self.slot(table, start + k)
+                && let Some(buf) = decode_direct_guest_buf(&slot)
+            {
+                direct.push((k, buf));
+            }
+        }
     }
 
     fn bytes(&self, memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
@@ -77,7 +155,12 @@ fn texture_index_address<'a>(
     let raw_view = |slot: u8, entry: u32, constant: bool| {
         let ReadRoot::Table(table, start) = root(slot)? else { return None };
         let entry = start.checked_add(entry as usize)?;
-        match crate::descriptor::view_record(reads.record(table, entry))? {
+        let (rec, direct) = reads.record_and_direct(table, entry);
+        if is_direct_guest_rec(&rec) {
+            let (address, size, is_cbv) = direct?;
+            return (!is_cbv || constant).then_some((address, size));
+        }
+        match crate::descriptor::view_record(rec)? {
             View::Constant(address, size) if constant && address != 0 && size != 0 => Some((address, size)),
             view @ (View::Shader(..) | View::Placed(false, ..)) => reads.buffer(&view),
             _ => None,
@@ -163,8 +246,9 @@ pub(crate) type DrawSources = HashMap<HeapRead, (Vec<usize>, String, u64), FxBui
 pub(crate) struct ReadScan {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
-    /// Scratch of a bound table's span: its records and the buffers they name.
+    /// Scratch of a bound table's span: its records, decoded direct-guest buffers, and table sources.
     records: Vec<[u8; 12]>,
+    direct: Vec<(usize, (u64, u32, bool))>,
     found: Vec<TableSource>,
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
     seen_texture_words: HashSet<(u64, u64), FxBuild>,
@@ -180,6 +264,7 @@ impl ReadScan {
             memory,
             buf: Vec::new(),
             records: Vec::new(),
+            direct: Vec::new(),
             found: Vec::new(),
             seen_buffers: HashSet::default(),
             seen_texture_words: HashSet::default(),
@@ -205,7 +290,7 @@ impl ReadScan {
         if self.since.is_none() {
             self.since = Some(std::time::Instant::now());
         }
-        let Self { memory, buf, records, found, seen_buffers, seen_texture_words, seen_tables, seen_indices, by_heap, .. } = self;
+        let Self { memory, buf, records, direct, found, seen_buffers, seen_texture_words, seen_tables, seen_indices, by_heap, .. } = self;
         let entry = by_heap
             .entry(heap)
             .or_insert_with(|| (Vec::new(), b.name.to_string(), 0));
@@ -287,11 +372,26 @@ impl ReadScan {
                     // for each record were most of this loop's time (#345). Buffers are read
                     // after the lock is dropped.
                     records.clear();
-                    reads.records(th, at, end, records);
+                    direct.clear();
+                    reads.records_with_direct(th, at, end, records, direct);
                     found.clear();
+                    for &(k, (addr, size, is_cbv)) in direct.iter() {
+                        if is_cbv {
+                            found.push(TableSource::Constant(addr, (size as usize).min(CBV_BYTES)));
+                        } else if is_sbuf_offset(b, slot, k, sbuf_mask) && (size as usize) <= SBUF_BYTES {
+                            found.push(TableSource::Constant(addr, size as usize));
+                        }
+                    }
+                    let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+                    if records
+                        .iter()
+                        .any(|rec| rec[..4] == view_tag && !is_direct_guest_rec(rec))
                     {
                         let views = crate::descriptor::view_records();
                         for (k, rec) in records.iter().enumerate() {
+                            if rec[..4] != view_tag || is_direct_guest_rec(rec) {
+                                continue;
+                            }
                             let Ok(view) = views.get(*rec) else { continue };
                             match &*view {
                                 View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
