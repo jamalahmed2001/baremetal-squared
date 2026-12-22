@@ -4903,10 +4903,15 @@ fn apply_realize(
             }
             if (placement || !t.host.knows(key))
                 && let Some(info) = crate::resource::placed_info(address, &res)
-                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+                && let Some(pool_id) = t
+                    .host
+                    .memory()
+                    .resolve(address, 1)
+                    .map(|(p, _)| p.id)
+                    .or_else(|| t.host.memory().first_pool_in(address, info.size as u64))
             {
                 let _realize = Timer::new(Metric::Realize);
-                t.placed_view(address, key, pool.id, info, placement);
+                t.placed_view(address, key, pool_id, info, placement);
             }
         }
         // A view of a texture object that no list has used yet.
