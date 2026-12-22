@@ -633,31 +633,42 @@ static inline float cross2(float2 a, float2 b) {{
     return a.x * b.y - a.y * b.x;
 }}
 
-static inline float eval_clip_dist(float4 v, uint mode) {{
+static inline float eval_clip_dist(float4 v, uint mode, float gx, float gy) {{
     if (mode == 0u) return v.w - 1e-6f;
-    if (mode == 1u) return v.z;
+    if (mode == 1u) return v.x + gx * v.w;
+    if (mode == 2u) return gx * v.w - v.x;
+    if (mode == 3u) return v.y + gy * v.w;
+    if (mode == 4u) return gy * v.w - v.y;
+    if (mode == 5u) return v.z;
     return v.w - v.z;
 }}
 
-static inline void clip_poly_4d(thread float4* pos, thread float3* bar, thread uint& n, uint mode) {{
+static inline void clip_poly_4d(
+    thread float4* pos,
+    thread float3* bar,
+    thread uint& n,
+    uint mode,
+    float gx,
+    float gy
+) {{
     if (n < 3u) {{ n = 0u; return; }}
-    float4 out_p[8];
-    float3 out_b[8];
+    float4 out_p[12];
+    float3 out_b[12];
     uint out_n = 0u;
     for (uint i = 0u; i < n; ++i) {{
         uint j = (i + 1u < n) ? (i + 1u) : 0u;
         float4 a = pos[i];
         float4 b = pos[j];
-        float da = eval_clip_dist(a, mode);
-        float db = eval_clip_dist(b, mode);
+        float da = eval_clip_dist(a, mode, gx, gy);
+        float db = eval_clip_dist(b, mode, gx, gy);
         bool in_a = (da >= 0.0f);
         bool in_b = (db >= 0.0f);
-        if (in_a && out_n < 8u) {{
+        if (in_a && out_n < 12u) {{
             out_p[out_n] = a;
             out_b[out_n] = bar[i];
             ++out_n;
         }}
-        if (in_a != in_b && out_n < 8u) {{
+        if (in_a != in_b && out_n < 12u) {{
             float denom = da - db;
             float t = (fabs(denom) > 1e-20f) ? clamp(da / denom, 0.0f, 1.0f) : 0.5f;
             out_p[out_n] = mix(a, b, t);
@@ -672,22 +683,28 @@ static inline void clip_poly_4d(thread float4* pos, thread float3* bar, thread u
     }}
 }}
 
-static inline void clip_poly_2d(thread float2* q, thread uint& qn, float2 nrm, float d) {{
+static inline void clip_poly_2d(
+    thread float2* q,
+    thread uint& qn,
+    float2 nrm,
+    float2 origin,
+    float offset
+) {{
     if (qn < 3u) {{ qn = 0u; return; }}
-    float2 out_q[8];
+    float2 out_q[12];
     uint out_n = 0u;
     for (uint i = 0u; i < qn; ++i) {{
         uint j = (i + 1u < qn) ? (i + 1u) : 0u;
         float2 a = q[i];
         float2 b = q[j];
-        float da = dot(nrm, a) - d;
-        float db = dot(nrm, b) - d;
+        float da = dot(nrm, a - origin) - offset;
+        float db = dot(nrm, b - origin) - offset;
         bool in_a = (da <= 0.0f);
         bool in_b = (db <= 0.0f);
-        if (in_a && out_n < 8u) {{
+        if (in_a && out_n < 12u) {{
             out_q[out_n++] = a;
         }}
-        if (in_a != in_b && out_n < 8u) {{
+        if (in_a != in_b && out_n < 12u) {{
             float denom = da - db;
             float t = (fabs(denom) > 1e-20f) ? clamp(da / denom, 0.0f, 1.0f) : 0.5f;
             out_q[out_n++] = mix(a, b, t);
@@ -711,14 +728,15 @@ void baremetal_conservative_dilate_mesh(
     bool active = (tid < {MAX_PRIMS_PER_MESH_TG}u) && (local_prim < payload.prim_count);
 
     uint i0 = 0u, i1 = 0u, i2 = 0u;
-    float4 hpos[8];
-    float3 hbar[8];
+    float4 hpos[12];
+    float3 hbar[12];
     uint hn = 0u;
-    float2 p[8];
-    float z_ndc[8];
-    float inv_w[8];
-    float2 q[8];
+    float2 p[12];
+    float z_ndc[12];
+    float inv_w[12];
+    float2 q[12];
     uint qn = 0u;
+    uint ba = 1u, bb = 2u;
     bool is_ccw = true;
     float min_z = 0.0f, max_z = 1.0f;
     float min_inv_w = 1.0f, max_inv_w = 1.0f;
@@ -729,6 +747,10 @@ void baremetal_conservative_dilate_mesh(
     bool depth_clip = (uniforms.flags & 2u) != 0u;
     uint cull_mode = (uniforms.flags >> 2u) & 3u;
     bool front_ccw = (uniforms.flags & 16u) != 0u;
+    float hx = uniforms.half_px_ndc.x;
+    float hy = uniforms.half_px_ndc.y;
+    float gx = 1.0f + 2.0f * hx;
+    float gy = 1.0f + 2.0f * hy;
 
     if (active) {{
         if (!is_strip) {{
@@ -759,17 +781,26 @@ void baremetal_conservative_dilate_mesh(
             hn = 3u;
 
             bool need_w = (c0.w < 1e-6f) || (c1.w < 1e-6f) || (c2.w < 1e-6f);
+            bool need_xy = need_w
+                || (fabs(c0.x) > gx * c0.w) || (fabs(c1.x) > gx * c1.w) || (fabs(c2.x) > gx * c2.w)
+                || (fabs(c0.y) > gy * c0.w) || (fabs(c1.y) > gy * c1.w) || (fabs(c2.y) > gy * c2.w);
             bool need_z = depth_clip && (
                 (c0.z < 0.0f) || (c1.z < 0.0f) || (c2.z < 0.0f) ||
                 (c0.z > c0.w) || (c1.z > c1.w) || (c2.z > c2.w)
             );
             if (need_w) {{
-                clip_poly_4d(hpos, hbar, hn, 0u);
+                clip_poly_4d(hpos, hbar, hn, 0u, gx, gy);
+            }}
+            if (need_xy && hn >= 3u) {{
+                clip_poly_4d(hpos, hbar, hn, 1u, gx, gy);
+                if (hn >= 3u) {{ clip_poly_4d(hpos, hbar, hn, 2u, gx, gy); }}
+                if (hn >= 3u) {{ clip_poly_4d(hpos, hbar, hn, 3u, gx, gy); }}
+                if (hn >= 3u) {{ clip_poly_4d(hpos, hbar, hn, 4u, gx, gy); }}
             }}
             if (need_z && hn >= 3u) {{
-                clip_poly_4d(hpos, hbar, hn, 1u);
+                clip_poly_4d(hpos, hbar, hn, 5u, gx, gy);
                 if (hn >= 3u) {{
-                    clip_poly_4d(hpos, hbar, hn, 2u);
+                    clip_poly_4d(hpos, hbar, hn, 6u, gx, gy);
                 }}
             }}
 
@@ -810,10 +841,17 @@ void baremetal_conservative_dilate_mesh(
 
                 if (ok) {{
                     float signed_area2 = 0.0f;
+                    float best_tri_area = 0.0f;
                     for (uint i = 1u; i + 1u < hn; ++i) {{
-                        signed_area2 += cross2(p[i] - p[0], p[i + 1u] - p[0]);
+                        float a2 = cross2(p[i] - p[0], p[i + 1u] - p[0]);
+                        signed_area2 += a2;
+                        if (fabs(a2) > fabs(best_tri_area)) {{
+                            best_tri_area = a2;
+                            ba = i;
+                            bb = i + 1u;
+                        }}
                     }}
-                    tri_area = cross2(p[1] - p[0], p[2] - p[0]);
+                    tri_area = best_tri_area;
                     bool deg_unclipped = (hn == 3u) && (
                         all(p[0] == p[1]) || all(p[1] == p[2]) || all(p[2] == p[0])
                     );
@@ -822,10 +860,6 @@ void baremetal_conservative_dilate_mesh(
                         bool is_front = front_ccw ? is_ccw : !is_ccw;
                         bool culled = (cull_mode == 1u && is_front) || (cull_mode == 2u && !is_front);
                         if (!culled) {{
-                            float hx = uniforms.half_px_ndc.x;
-                            float hy = uniforms.half_px_ndc.y;
-                            float gx = 1.0f + 2.0f * hx;
-                            float gy = 1.0f + 2.0f * hy;
                             x_min = max(x_min - hx, -gx);
                             x_max = min(x_max + hx,  gx);
                             y_min = max(y_min - hy, -gy);
@@ -838,7 +872,9 @@ void baremetal_conservative_dilate_mesh(
                                 q[2] = float2(x_max, y_max);
                                 q[3] = float2(x_min, y_max);
                                 qn = 4u;
-                                if (hn <= 4u) {{
+                                // Edge-on / near-zero-area triangles under Cull::None keep the
+                                // clamped expanded AABB directly so thin light-volume faces never drop.
+                                if (fabs(signed_area2) > 1e-10f || cull_mode != 0u) {{
                                     for (uint k = 0u; k < hn; ++k) {{
                                         uint kn = (k + 1u < hn) ? (k + 1u) : 0u;
                                         float2 e = p[kn] - p[k];
@@ -848,13 +884,20 @@ void baremetal_conservative_dilate_mesh(
                                             float2 nrm = is_ccw
                                                 ? float2(e.y * inv_len, -e.x * inv_len)
                                                 : float2(-e.y * inv_len, e.x * inv_len);
-                                            float d = dot(nrm, p[k]) + fabs(nrm.x) * hx + fabs(nrm.y) * hy;
-                                            clip_poly_2d(q, qn, nrm, d);
+                                            float offset = fabs(nrm.x) * hx + fabs(nrm.y) * hy;
+                                            clip_poly_2d(q, qn, nrm, p[k], offset);
                                             if (qn < 3u) {{
                                                 qn = 0u;
                                                 break;
                                             }}
                                         }}
+                                    }}
+                                    if (qn > 8u) {{
+                                        q[0] = float2(x_min, y_min);
+                                        q[1] = float2(x_max, y_min);
+                                        q[2] = float2(x_max, y_max);
+                                        q[3] = float2(x_min, y_max);
+                                        qn = 4u;
                                     }}
                                 }}
                             }}
@@ -865,8 +908,8 @@ void baremetal_conservative_dilate_mesh(
         }}
     }}
 
-    uint nv = (qn >= 3u) ? qn : 0u;
-    uint nt = (qn >= 3u) ? (qn - 2u) : 0u;
+    uint nv = (qn >= 3u && qn <= 8u) ? qn : 0u;
+    uint nt = (nv >= 3u) ? (nv - 2u) : 0u;
 
     threadgroup uint tg_v[{MAX_PRIMS_PER_MESH_TG}];
     threadgroup uint tg_t[{MAX_PRIMS_PER_MESH_TG}];
@@ -935,20 +978,20 @@ void baremetal_conservative_dilate_mesh(
             float u0 = 1.0f / 3.0f, u1 = 1.0f / 3.0f, u2 = 1.0f / 3.0f;
             if (fabs(tri_area) > 1e-24f) {{
                 float inv_a = 1.0f / tri_area;
-                float tu0 = cross2(p[1] - qj, p[2] - qj) * inv_a;
-                float tu1 = cross2(p[2] - qj, p[0] - qj) * inv_a;
+                float tu0 = cross2(p[ba] - qj, p[bb] - qj) * inv_a;
+                float tu1 = cross2(p[bb] - qj, p[0] - qj) * inv_a;
                 float tu2 = 1.0f - tu0 - tu1;
                 if (isfinite(tu0) && isfinite(tu1) && isfinite(tu2)) {{
                     u0 = tu0; u1 = tu1; u2 = tu2;
                 }}
             }}
-            float z_out = clamp(u0 * z_ndc[0] + u1 * z_ndc[1] + u2 * z_ndc[2], min_z, max_z);
+            float z_out = clamp(u0 * z_ndc[0] + u1 * z_ndc[ba] + u2 * z_ndc[bb], min_z, max_z);
             float3 cb = max(float3(u0, u1, u2), float3(0.0f));
             float csum = cb.x + cb.y + cb.z;
             cb = (csum > 1e-12f) ? (cb / csum) : float3(1.0f / 3.0f);
-            float inv_w_out = clamp(cb.x * inv_w[0] + cb.y * inv_w[1] + cb.z * inv_w[2], min_inv_w, max_inv_w);
+            float inv_w_out = clamp(cb.x * inv_w[0] + cb.y * inv_w[ba] + cb.z * inv_w[bb], min_inv_w, max_inv_w);
             float w_out = (inv_w_out > 1e-12f) ? (1.0f / inv_w_out) : 1.0f;
-            float3 orig_b = cb.x * hbar[0] + cb.y * hbar[1] + cb.z * hbar[2];
+            float3 orig_b = cb.x * hbar[0] + cb.y * hbar[ba] + cb.z * hbar[bb];
             float3 pw = orig_b * float3(orig_inv_w[0], orig_inv_w[1], orig_inv_w[2]);
             float pw_sum = pw.x + pw.y + pw.z;
             float3 pb = (pw_sum > 1e-12f) ? (pw / pw_sum) : orig_b;
@@ -2373,5 +2416,268 @@ mod tests {
         assert!(ps_reads_coverage_or_sample(Some(b"NOT_DXBC"), false));
         let no_isg = mk_dxbc(&[(b"OSG1", &empty_osg)]);
         assert!(ps_reads_coverage_or_sample(Some(&no_isg), false));
+    }
+
+    #[test]
+    fn dilate_4d_guard_band_clip_prevents_camera_inside_light_volume_cancellation() {
+        let layout = DilateVertexLayout {
+            entry: "main".into(),
+            stride: 32,
+            position_offset: 0,
+            varyings: vec![VertexOutputField {
+                name: "texcoord3".into(),
+                ty: ScalarType::Uint32,
+                cols: 1,
+                offset: 16,
+            }],
+        };
+        let msl = generate_dilate_mesh_msl(&layout);
+        assert!(msl.contains("v.x + gx * v.w"), "missing -x 4D guard-band plane");
+        assert!(msl.contains("gx * v.w - v.x"), "missing +x 4D guard-band plane");
+        assert!(msl.contains("v.y + gy * v.w"), "missing -y 4D guard-band plane");
+        assert!(msl.contains("gy * v.w - v.y"), "missing +y 4D guard-band plane");
+        assert!(msl.contains("float4 out_p[12];"), "4D clip buffer must hold >= 12 verts");
+        assert!(msl.contains("float2 out_q[12];"), "2D clip buffer must hold >= 12 verts");
+        assert!(
+            msl.contains("dot(nrm, a - origin) - offset"),
+            "2D clip must use relative edge offset for full FP32 precision"
+        );
+        assert!(
+            msl.contains("fabs(signed_area2) > 1e-10f || cull_mode != 0u"),
+            "edge-on Cull::None fallback missing"
+        );
+
+        // Exact f32 Rust mirror of the generated mesh shader's 4D guard-band clip + 2D relative dilation.
+        fn cross2(a: [f32; 2], b: [f32; 2]) -> f32 {
+            a[0] * b[1] - a[1] * b[0]
+        }
+        fn dot2(a: [f32; 2], b: [f32; 2]) -> f32 {
+            a[0] * b[0] + a[1] * b[1]
+        }
+        fn eval_clip_dist(v: [f32; 4], mode: u32, gx: f32, gy: f32) -> f32 {
+            match mode {
+                0 => v[3] - 1e-6f32,
+                1 => v[0] + gx * v[3],
+                2 => gx * v[3] - v[0],
+                3 => v[1] + gy * v[3],
+                4 => gy * v[3] - v[1],
+                5 => v[2],
+                _ => v[3] - v[2],
+            }
+        }
+        fn clip_4d(poly: &mut Vec<[f32; 4]>, mode: u32, gx: f32, gy: f32) {
+            if poly.len() < 3 {
+                poly.clear();
+                return;
+            }
+            let mut out = Vec::with_capacity(12);
+            for i in 0..poly.len() {
+                let j = if i + 1 < poly.len() { i + 1 } else { 0 };
+                let (a, b) = (poly[i], poly[j]);
+                let da = eval_clip_dist(a, mode, gx, gy);
+                let db = eval_clip_dist(b, mode, gx, gy);
+                let (in_a, in_b) = (da >= 0.0, db >= 0.0);
+                if in_a && out.len() < 12 {
+                    out.push(a);
+                }
+                if in_a != in_b && out.len() < 12 {
+                    let denom = da - db;
+                    let t = if denom.abs() > 1e-20 {
+                        (da / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    out.push([
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                        a[3] + (b[3] - a[3]) * t,
+                    ]);
+                }
+            }
+            *poly = out;
+        }
+        fn clip_2d(q: &mut Vec<[f32; 2]>, nrm: [f32; 2], origin: [f32; 2], offset: f32) {
+            if q.len() < 3 {
+                q.clear();
+                return;
+            }
+            let mut out = Vec::with_capacity(12);
+            for i in 0..q.len() {
+                let j = if i + 1 < q.len() { i + 1 } else { 0 };
+                let (a, b) = (q[i], q[j]);
+                let da = dot2(nrm, [a[0] - origin[0], a[1] - origin[1]]) - offset;
+                let db = dot2(nrm, [b[0] - origin[0], b[1] - origin[1]]) - offset;
+                let (in_a, in_b) = (da <= 0.0, db <= 0.0);
+                if in_a && out.len() < 12 {
+                    out.push(a);
+                }
+                if in_a != in_b && out.len() < 12 {
+                    let denom = da - db;
+                    let t = if denom.abs() > 1e-20 {
+                        (da / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                }
+            }
+            *q = out;
+        }
+        let run_dilate = |tri: [[f32; 4]; 3], vp_w: f64, vp_h: f64, depth_clip: bool, cull_mode: u32| -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+            let u = DilateUniforms::new(vp_w, vp_h, false, depth_clip, MTLCullMode::None, false, MAX_PRIMS_PER_MESH_TG);
+            let (hx, hy) = (u.half_px_ndc[0], u.half_px_ndc[1]);
+            let (gx, gy) = (1.0 + 2.0 * hx, 1.0 + 2.0 * hy);
+            let mut hpos = tri.to_vec();
+            clip_4d(&mut hpos, 0, gx, gy);
+            for mode in 1..=4 {
+                clip_4d(&mut hpos, mode, gx, gy);
+            }
+            if depth_clip {
+                clip_4d(&mut hpos, 5, gx, gy);
+                clip_4d(&mut hpos, 6, gx, gy);
+            }
+            let p: Vec<[f32; 2]> = hpos.iter().map(|v| [v[0] / v[3], v[1] / v[3]]).collect();
+            for pt in &p {
+                assert!(pt[0].is_finite() && pt[1].is_finite());
+                assert!(pt[0].abs() <= gx + 1e-4, "p.x={} exceeded gx={gx}", pt[0]);
+                assert!(pt[1].abs() <= gy + 1e-4, "p.y={} exceeded gy={gy}", pt[1]);
+            }
+            let mut x_min = f32::INFINITY;
+            let mut x_max = f32::NEG_INFINITY;
+            let mut y_min = f32::INFINITY;
+            let mut y_max = f32::NEG_INFINITY;
+            for pt in &p {
+                x_min = x_min.min(pt[0]);
+                x_max = x_max.max(pt[0]);
+                y_min = y_min.min(pt[1]);
+                y_max = y_max.max(pt[1]);
+            }
+            let mut signed_area2 = 0.0f32;
+            for i in 1..p.len().saturating_sub(1) {
+                signed_area2 += cross2(
+                    [p[i][0] - p[0][0], p[i][1] - p[0][1]],
+                    [p[i + 1][0] - p[0][0], p[i + 1][1] - p[0][1]],
+                );
+            }
+            assert!(signed_area2.is_finite() && signed_area2 != 0.0);
+            let is_ccw = signed_area2 > 0.0;
+            x_min = (x_min - hx).max(-gx);
+            x_max = (x_max + hx).min(gx);
+            y_min = (y_min - hy).max(-gy);
+            y_max = (y_max + hy).min(gy);
+            let mut q = vec![[x_min, y_min], [x_max, y_min], [x_max, y_max], [x_min, y_max]];
+            if signed_area2.abs() > 1e-10 || cull_mode != 0 {
+                for k in 0..p.len() {
+                    let kn = if k + 1 < p.len() { k + 1 } else { 0 };
+                    let e = [p[kn][0] - p[k][0], p[kn][1] - p[k][1]];
+                    let len2 = dot2(e, e);
+                    if len2 > 1e-24 {
+                        let inv_len = len2.sqrt().recip();
+                        let nrm = if is_ccw {
+                            [e[1] * inv_len, -e[0] * inv_len]
+                        } else {
+                            [-e[1] * inv_len, e[0] * inv_len]
+                        };
+                        let offset = nrm[0].abs() * hx + nrm[1].abs() * hy;
+                        clip_2d(&mut q, nrm, p[k], offset);
+                    }
+                }
+                if q.len() > 8 {
+                    q = vec![[x_min, y_min], [x_max, y_min], [x_max, y_max], [x_min, y_max]];
+                }
+            }
+            (p, q)
+        };
+        let point_in_ccw_poly = |poly: &[[f32; 2]], pt: [f32; 2]| -> bool {
+            for i in 0..poly.len() {
+                let j = if i + 1 < poly.len() { i + 1 } else { 0 };
+                let e = [poly[j][0] - poly[i][0], poly[j][1] - poly[i][1]];
+                let d = [pt[0] - poly[i][0], pt[1] - poly[i][1]];
+                if cross2(e, d) < -1e-5 {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // 1. 40x23 light-cluster triangle straddling camera plane (`w = -1.0`, `depth_clip = false`).
+        let (_, q) = run_dilate(
+            [
+                [-0.5, -0.5, 0.5, 1.0],
+                [0.5, -0.5, 0.5, 1.0],
+                [0.0, 2.0, -0.5, -1.0],
+            ],
+            40.0,
+            23.0,
+            false,
+            0,
+        );
+        assert!((3..=8).contains(&q.len()), "emitted polygon must fit 8-vert mesh budget: {}", q.len());
+        // Check 40x23 tile centers across the interior and outward-dilated bottom edge (`y = -0.5 - hy*0.5`).
+        let mut covered = 0usize;
+        for ty in 0..23usize {
+            for tx in 0..40usize {
+                let cx = ((tx as f32 + 0.5) / 40.0) * 2.0 - 1.0;
+                let cy = 1.0 - ((ty as f32 + 0.5) / 23.0) * 2.0;
+                if point_in_ccw_poly(&q, [cx, cy]) {
+                    covered += 1;
+                }
+            }
+        }
+        assert!(covered >= 400, "camera-inside light volume must cover >=400/920 40x23 tiles, got {covered}");
+        assert!(point_in_ccw_poly(&q, [0.0, -0.5 - 0.02]), "bottom edge must dilate outward cleanly");
+        assert!(point_in_ccw_poly(&q, [0.0, 0.95]), "top of wedge must reach viewport top cleanly");
+
+        // 2. Extreme behind-camera vertex (`w = -1e4`, `x = 1e4`) must still stay bounded & cover tiles.
+        let (_, q_ext) = run_dilate(
+            [
+                [-0.2, -0.2, 0.5, 1.0],
+                [0.2, -0.2, 0.5, 1.0],
+                [1e4, 1e4, -1.0, -1e4],
+            ],
+            40.0,
+            23.0,
+            false,
+            0,
+        );
+        assert!((3..=8).contains(&q_ext.len()));
+        assert!(point_in_ccw_poly(&q_ext, [0.0, 0.0]));
+
+        // 3. Edge-on near-zero-area triangle (`0 < |signed_area2| = 2e-11 <= 1e-10`) under Cull::None keeps 4-vert AABB.
+        let (_, q_edge) = run_dilate(
+            [
+                [-1e-4, 0.0, 0.5, 1.0],
+                [1e-4, 0.0, 0.5, 1.0],
+                [0.0, 1e-7, 0.5, 1.0],
+            ],
+            40.0,
+            23.0,
+            false,
+            0,
+        );
+        assert_eq!(q_edge.len(), 4, "edge-on Cull::None sliver must keep 4-vertex expanded AABB");
+        assert!(point_in_ccw_poly(&q_edge, [0.0, 0.0]));
+    }
+
+    #[test]
+    fn dilate_4d_guard_band_msl_compiles_on_metal_device() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let layout = DilateVertexLayout {
+            entry: "main".into(),
+            stride: 32,
+            position_offset: 0,
+            varyings: vec![VertexOutputField {
+                name: "texcoord3".into(),
+                ty: ScalarType::Uint32,
+                cols: 1,
+                offset: 16,
+            }],
+        };
+        let msl = generate_dilate_mesh_msl(&layout);
+        cached_dilate_mesh_function(&metal.dev, &msl)
+            .expect("4D guard-band conservative dilate mesh MSL must compile on Metal 3.0+");
     }
 }
