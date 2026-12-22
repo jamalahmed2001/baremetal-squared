@@ -402,6 +402,37 @@ struct GpuTime {
     n: AtomicU64,
 }
 
+/// Filters noisy/phantom `inputs.reset` storms from submission-time TAAU CBV races (e.g.
+/// overwritten ring-buffer CBV header returning `jitter=[0,0], reset=true` or non-monotonic
+/// frame-counter / disocclusion flags firing repeatedly without GPU-measured scene cuts),
+/// while honoring genuine isolated camera-cut resets and always keeping GPU `CutDetector` active.
+#[derive(Default)]
+struct UpscaleResetFilter {
+    /// True once any frame has carried nonzero subpixel jitter (real TAAU/FSR stream).
+    saw_nonzero_jitter: bool,
+    /// Sliding 16-frame window of `inputs.reset` bits (LSB = newest frame).
+    recent_resets: u16,
+    /// Latched true when `>= 3` `inputs.reset` fire within 16 frames; clears after 16 quiet frames.
+    suppressed: bool,
+}
+
+impl UpscaleResetFilter {
+    fn accept(&mut self, reset: bool, jitter: [f32; 2]) -> bool {
+        let nonzero_jitter = jitter[0] != 0.0 || jitter[1] != 0.0;
+        let zero_jitter_cbv_fallback = reset && !nonzero_jitter && self.saw_nonzero_jitter;
+        if nonzero_jitter {
+            self.saw_nonzero_jitter = true;
+        }
+        self.recent_resets = (self.recent_resets << 1) | u16::from(reset);
+        if self.recent_resets == 0 {
+            self.suppressed = false;
+        } else if self.recent_resets.count_ones() >= 3 {
+            self.suppressed = true;
+        }
+        reset && !zero_jitter_cbv_fallback && !self.suppressed
+    }
+}
+
 /// Frame interpolation state of one surface.
 pub(crate) struct FrameInterp {
     pair: PresentPair,
@@ -411,6 +442,8 @@ pub(crate) struct FrameInterp {
     window: Option<(Instant, Counters)>,
     /// The largest cut metric read in the log window.
     diff_max: f32,
+    /// Guards against phantom upscaler reset storms without suppressing isolated cuts or GPU CutDetector.
+    reset_filter: UpscaleResetFilter,
 }
 
 impl FrameInterp {
@@ -421,6 +454,7 @@ impl FrameInterp {
             time: Arc::default(),
             window: None,
             diff_max: 0.0,
+            reset_filter: UpscaleResetFilter::default(),
         }
     }
 
@@ -508,7 +542,7 @@ impl FrameInterp {
                 self.pair.cut();
             }
         }
-        if inputs.reset {
+        if self.reset_filter.accept(inputs.reset, inputs.jitter) {
             self.pair.reset();
         }
         let step = self.pair.real_frame(now, picture);
