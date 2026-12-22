@@ -8,8 +8,11 @@
 //! - `1` / `on` / `all`: 56-shader heavy `HwStage::Cs` allowlist (`native_f16 + native_wave32`).
 //! - `f16` / `w32`: same 56-shader CS allowlist with only `native_f16` or `native_wave32`.
 //! - `denylist_cs`: all `HwStage::Cs` shaders outside [`EXCLUDED_SHADERS`] (`native_f16 + native_wave32`).
-//! - `denylist_cs_ps`: all `HwStage::Cs` (`native_f16 + native_wave32`) and `HwStage::Ps`
-//!   (`native_f16` only; Metal PS already runs at native SIMD width) outside [`EXCLUDED_SHADERS`].
+//! - `denylist_cs_w32`: all `HwStage::Cs` shaders outside [`EXCLUDED_SHADERS`] (`native_wave32` only,
+//!   keeping shadow/water/sky/foliage compute math in FP32 while still gaining Apple9 wave32 occupancy).
+//! - `denylist_cs_ps`: downgraded with a warning to `denylist_cs` (blanket PS `native_f16` flushes
+//!   skin/SSS subnormals under `HOST_DAZ=1` causing chalky-white skin and invalidates linked PS caches);
+//!   use `denylist_cs_ps_unsafe` only for explicit PS FP16 bisection.
 //! - comma-separated hex prefixes (`[f16:|w32:|both:]<hex>`): custom CS-only override list.
 
 use std::sync::OnceLock;
@@ -130,7 +133,7 @@ enum ContainerStage {
 enum Policy {
     Off,
     Allowlist { f16: bool, w32: bool },
-    Denylist { include_ps: bool },
+    Denylist { f16: bool, w32: bool, include_ps: bool, downgraded_ps: bool },
     Custom(Vec<(String, bool, bool)>),
 }
 
@@ -158,10 +161,18 @@ fn parse_policy(value: Option<&str>) -> Policy {
         return Policy::Allowlist { f16: false, w32: true };
     }
     if raw.eq_ignore_ascii_case("denylist_cs") {
-        return Policy::Denylist { include_ps: false };
+        return Policy::Denylist { f16: true, w32: true, include_ps: false, downgraded_ps: false };
+    }
+    if raw.eq_ignore_ascii_case("denylist_cs_w32") {
+        return Policy::Denylist { f16: false, w32: true, include_ps: false, downgraded_ps: false };
     }
     if raw.eq_ignore_ascii_case("denylist_cs_ps") {
-        return Policy::Denylist { include_ps: true };
+        // Guardrail: blanket PS `native_f16` causes chalky-white skin under DAZ/SSS and misses
+        // warm linked mesh+pixel caches; isolate PS and downgrade to CS-only unless explicitly unsafe.
+        return Policy::Denylist { f16: true, w32: true, include_ps: false, downgraded_ps: true };
+    }
+    if raw.eq_ignore_ascii_case("denylist_cs_ps_unsafe") {
+        return Policy::Denylist { f16: true, w32: true, include_ps: true, downgraded_ps: false };
     }
     let mut entries = Vec::new();
     for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -202,12 +213,23 @@ fn env_policy() -> &'static Policy {
                     "BAREMETAL_SELECTIVE_F16_W32: selective CS ISA allowlist active"
                 );
             }
-            Policy::Denylist { include_ps } => {
-                tracing::info!(
-                    include_ps,
-                    excluded = EXCLUDED_SHADERS.len(),
-                    "BAREMETAL_SELECTIVE_F16_W32: denylist ISA mode active"
-                );
+            Policy::Denylist { f16, w32, include_ps, downgraded_ps } => {
+                if *downgraded_ps {
+                    tracing::warn!(
+                        f16,
+                        w32,
+                        excluded = EXCLUDED_SHADERS.len(),
+                        "BAREMETAL_SELECTIVE_F16_W32=denylist_cs_ps downgraded to CS-only (PS native_f16 causes chalky skin under HOST_DAZ; use denylist_cs_ps_unsafe only for bisection)"
+                    );
+                } else {
+                    tracing::info!(
+                        f16,
+                        w32,
+                        include_ps,
+                        excluded = EXCLUDED_SHADERS.len(),
+                        "BAREMETAL_SELECTIVE_F16_W32: denylist ISA mode active"
+                    );
+                }
             }
             Policy::Custom(entries) => {
                 tracing::info!(
@@ -273,14 +295,14 @@ fn match_policy_for_stage(
             let prefix = hash.get(..16)?;
             ALLOWLIST.binary_search(&prefix).ok().map(|_| (*f16, *w32))
         }
-        Policy::Denylist { include_ps } => {
+        Policy::Denylist { f16, w32, include_ps, .. } => {
             if is_excluded(hash) {
                 return None;
             }
             match stage {
-                ContainerStage::Cs => Some((true, true)),
+                ContainerStage::Cs => Some((*f16, *w32)),
                 // Metal PS already runs at native SIMD width and `native_wave32` is CS-only.
-                ContainerStage::Ps if *include_ps => Some((true, false)),
+                ContainerStage::Ps if *include_ps && *f16 => Some((true, false)),
                 ContainerStage::Ps => None,
             }
         }
@@ -431,11 +453,19 @@ mod tests {
         assert_eq!(parse_policy(Some("w32")), Policy::Allowlist { f16: false, w32: true });
         assert_eq!(
             parse_policy(Some("denylist_cs")),
-            Policy::Denylist { include_ps: false }
+            Policy::Denylist { f16: true, w32: true, include_ps: false, downgraded_ps: false }
+        );
+        assert_eq!(
+            parse_policy(Some("denylist_cs_w32")),
+            Policy::Denylist { f16: false, w32: true, include_ps: false, downgraded_ps: false }
         );
         assert_eq!(
             parse_policy(Some("DENYLIST_CS_PS")),
-            Policy::Denylist { include_ps: true }
+            Policy::Denylist { f16: true, w32: true, include_ps: false, downgraded_ps: true }
+        );
+        assert_eq!(
+            parse_policy(Some("DENYLIST_CS_PS_UNSAFE")),
+            Policy::Denylist { f16: true, w32: true, include_ps: true, downgraded_ps: false }
         );
         assert_eq!(
             parse_policy(Some("f16:52f01bcb9deb1536, w32:E2A55BC9FD02A4EF, c77856cbc8c1e306, bogus")),
@@ -521,17 +551,34 @@ mod tests {
         let o_dcs_vs = configure_with(&p_deny_cs, &vs, base);
         assert!(!o_dcs_vs.native_f16 && !o_dcs_vs.native_wave32, "denylist_cs must leave VS untouched");
 
-        // `denylist_cs_ps`: enables f16+w32 on CS, f16-only on PS, leaves VS untouched.
-        let p_deny_cs_ps = parse_policy(Some("denylist_cs_ps"));
+        // `denylist_cs_w32`: enables w32-only on CS (FP32 preserved), leaves PS & VS untouched.
+        let p_deny_cs_w32 = parse_policy(Some("denylist_cs_w32"));
+        let o_w32_cs = configure_with(&p_deny_cs_w32, &cs_a, base);
+        assert!(!o_w32_cs.native_f16 && o_w32_cs.native_wave32, "denylist_cs_w32 must keep CS FP32");
+        let o_w32_ps = configure_with(&p_deny_cs_w32, &ps, base);
+        assert!(!o_w32_ps.native_f16 && !o_w32_ps.native_wave32, "denylist_cs_w32 must leave PS untouched");
+
+        // `denylist_cs_ps`: guardrail downgrades to CS-only so blanket PS FP16 never causes chalky skin.
+        let p_deny_cs_ps_safe = parse_policy(Some("denylist_cs_ps"));
+        let o_safe_cs = configure_with(&p_deny_cs_ps_safe, &cs_a, base);
+        assert!(o_safe_cs.native_f16 && o_safe_cs.native_wave32);
+        let o_safe_ps = configure_with(&p_deny_cs_ps_safe, &ps, base);
+        assert!(
+            !o_safe_ps.native_f16 && !o_safe_ps.native_wave32,
+            "denylist_cs_ps must downgrade and keep PS FP32 untouched"
+        );
+
+        // `denylist_cs_ps_unsafe`: explicit bisection opt-in enables f16+w32 on CS, f16-only on PS, leaves VS untouched.
+        let p_deny_cs_ps = parse_policy(Some("denylist_cs_ps_unsafe"));
         let o_dcsp_cs = configure_with(&p_deny_cs_ps, &cs_a, base);
         assert!(o_dcsp_cs.native_f16 && o_dcsp_cs.native_wave32);
         let o_dcsp_ps = configure_with(&p_deny_cs_ps, &ps, base);
         assert!(
             o_dcsp_ps.native_f16 && !o_dcsp_ps.native_wave32,
-            "denylist_cs_ps must enable native_f16 only (not native_wave32) on PS"
+            "denylist_cs_ps_unsafe must enable native_f16 only (not native_wave32) on PS"
         );
         let o_dcsp_vs = configure_with(&p_deny_cs_ps, &vs, base);
-        assert!(!o_dcsp_vs.native_f16 && !o_dcsp_vs.native_wave32, "denylist_cs_ps must never touch VS");
+        assert!(!o_dcsp_vs.native_f16 && !o_dcsp_vs.native_wave32, "denylist_cs_ps_unsafe must never touch VS");
 
         // Custom policy targeting both `cs_a` and `ps`: ONLY `cs_a` changes; `ps` and `cs_b` stay untouched.
         let p_both = parse_policy(Some(&format!("{hash_cs_a},{hash_ps}")));
