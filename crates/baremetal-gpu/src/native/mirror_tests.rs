@@ -1955,7 +1955,7 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
         root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0),
         index: None, blit: (0, 0), indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
-        heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
+        heap_ranges_complete: true, untracked_resources: false, untracked_writes: false, root_cbv_reads: (0, 0),
     };
     let mut bufs = Vec::new();
     h.view_address_args(Some(&heap), &mut p, &mut bufs, None).unwrap();
@@ -1996,7 +1996,7 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
         root: RootArgs::default(), ps_root: None, bufs: (0, 0), vertex: (0, 0),
         index: None, blit: (0, 0), indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
-        heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
+        heap_ranges_complete: true, untracked_resources: false, untracked_writes: false, root_cbv_reads: (0, 0),
     };
     let mut bufs = Vec::new();
     h.view_address_args(Some(&heap), &mut p, &mut bufs, None).unwrap();
@@ -5809,6 +5809,7 @@ fn push_stage_heap_ranges_resolves_exact_root_pair_slot_without_pool_pairs() {
         heap_ranges: (0, 0),
         heap_ranges_complete: true,
         untracked_resources: false,
+        untracked_writes: false,
         root_cbv_reads: (0, 0),
     };
 

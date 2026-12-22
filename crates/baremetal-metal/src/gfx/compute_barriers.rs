@@ -451,6 +451,7 @@ mod tests {
             unbounded_textures: false,
             va_aliases: false,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: &[],
         };
         let tex_uav = HeapAccess {

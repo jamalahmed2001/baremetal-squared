@@ -776,6 +776,9 @@ pub(super) struct Prep<B: GraphicsBackend> {
     /// Whether `bufs` contains any writable or untracked root buffer (excluding read-only host
     /// tables and root CBVs recorded in `root_cbv_reads`).
     untracked_resources: bool,
+    /// Whether `bufs` contains any writable untracked root buffer (root `View::Uav`, lock words,
+    /// or unknown root views without a binding — excluding read-only root `View::Srv`).
+    untracked_writes: bool,
     /// Contiguous `[start, end)` range inside `PrepArena::root_cbv_reads`.
     root_cbv_reads: (usize, usize),
 }
@@ -1330,6 +1333,7 @@ struct ParallelPrepVerifySnap {
     heap_all_stages: u8,
     heap_all_writes: bool,
     untracked_resources: bool,
+    untracked_writes: bool,
     root_cbv_reads: Vec<(u64, u64)>,
 }
 
@@ -7810,6 +7814,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         root_cbv_reads.push((gpu, 65536));
                     } else {
                         p.untracked_resources = true;
+                        if kind != super::list::View::Srv {
+                            p.untracked_writes = true;
+                        }
                     }
                     args = args.address(gpu);
                 }
@@ -7861,6 +7868,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         root_cbv_reads.push((gpu, 65536));
                     } else {
                         p.untracked_resources = true;
+                        if kind != super::list::View::Srv {
+                            p.untracked_writes = true;
+                        }
                     }
                     args = args.address(gpu);
                 }
@@ -8173,6 +8183,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
         bufs.push(locks.buf.clone());
         p.untracked_resources = true;
+        p.untracked_writes = true;
         p.root = std::mem::take(&mut p.root).address(gpu);
         Ok(())
     }
@@ -8505,6 +8516,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let gpu = self.backend.gpu_address(&buf, ptr);
                     bufs.push(buf);
                     p.untracked_resources = true;
+                    p.untracked_writes = true;
                     args.address(gpu)
                 }
                 Root::Table(h, at) => args.address(self.backend.heap_address(&h.heap, *at)),
@@ -9539,6 +9551,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         out_cbv: &mut Vec<(u64, u64)>,
         needs_heap: &mut bool,
         untracked: &mut bool,
+        untracked_writes: &mut bool,
     ) -> Result<(), ()> {
         use baremetal_shader::emit::{
             DISPATCH_THREADS, HW_RT_TLAS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET,
@@ -9637,6 +9650,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 out_cbv.push((*gpu, 65536));
             } else {
                 *untracked = true;
+                if kind != super::list::View::Srv {
+                    *untracked_writes = true;
+                }
             }
             Self::parallel_prep_append_gpu(args, *gpu);
         }
@@ -9709,6 +9725,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: (0, 0),
         }
     }
@@ -10088,6 +10105,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 let cbv_start = slab.cbv_reads.len();
                                 let mut needs_heap = false;
                                 let mut untracked = false;
+                                let mut untracked_writes = false;
                                 Self::parallel_fill_binding(
                                     root,
                                     b,
@@ -10103,6 +10121,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     &mut slab.cbv_reads,
                                     &mut needs_heap,
                                     &mut untracked,
+                                    &mut untracked_writes,
                                 )?;
                                 if b.memory {
                                     needs_heap = true;
@@ -10112,6 +10131,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                                 if b.atomic_locks {
                                     untracked = true;
+                                    untracked_writes = true;
                                 }
                                 let root_start = slab.root_bytes.len() as u32;
                                 slab.root_bytes.extend_from_slice(&scratch_root.0);
@@ -10131,6 +10151,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     heap_ranges: (0, 0),
                                     heap_ranges_complete: true,
                                     untracked_resources: untracked,
+                                    untracked_writes,
                                     root_cbv_reads: (0, 0),
                                 };
                                 let ranges_start = slab.ranges.len();
@@ -10156,6 +10177,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     heap_ranges_complete: stub.heap_ranges_complete,
                                     needs_heap,
                                     untracked_resources: untracked,
+                                    untracked_writes,
                                 };
                                 scratch_root.0 = std::mem::take(&mut stub.root.0);
                                 scratch_root.0.clear();
@@ -10181,6 +10203,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 let cbv_start = slab.cbv_reads.len();
                                 let mut needs_heap = false;
                                 let mut untracked = false;
+                                let mut untracked_writes = false;
                                 Self::parallel_fill_binding(
                                     root,
                                     b,
@@ -10196,6 +10219,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     &mut slab.cbv_reads,
                                     &mut needs_heap,
                                     &mut untracked,
+                                    &mut untracked_writes,
                                 )?;
                                 if b.memory {
                                     needs_heap = true;
@@ -10205,6 +10229,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                                 if b.atomic_locks {
                                     untracked = true;
+                                    untracked_writes = true;
                                 }
                                 let root_start = slab.root_bytes.len() as u32;
                                 slab.root_bytes.extend_from_slice(&scratch_root.0);
@@ -10215,6 +10240,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 if let Some(ps) = &b.ps {
                                     let mut ps_needs = needs_heap;
                                     let mut ps_untracked = untracked;
+                                    let mut ps_untracked_writes = untracked_writes;
                                     Self::parallel_fill_binding(
                                         root,
                                         ps,
@@ -10230,6 +10256,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         &mut slab.cbv_reads,
                                         &mut ps_needs,
                                         &mut ps_untracked,
+                                        &mut ps_untracked_writes,
                                     )?;
                                     if ps.memory {
                                         ps_needs = true;
@@ -10239,9 +10266,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     }
                                     if ps.atomic_locks {
                                         ps_untracked = true;
+                                        ps_untracked_writes = true;
                                     }
                                     needs_heap = ps_needs;
                                     untracked = ps_untracked;
+                                    untracked_writes = ps_untracked_writes;
                                     let ps0 = slab.root_bytes.len() as u32;
                                     slab.root_bytes.extend_from_slice(&scratch_ps.0);
                                     ps_root_span = (ps0, slab.root_bytes.len() as u32);
@@ -10265,6 +10294,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     heap_ranges: (0, 0),
                                     heap_ranges_complete: true,
                                     untracked_resources: untracked,
+                                    untracked_writes,
                                     root_cbv_reads: (0, 0),
                                 };
                                 let ranges_start = slab.ranges.len();
@@ -10305,6 +10335,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     heap_ranges_complete: stub.heap_ranges_complete,
                                     needs_heap,
                                     untracked_resources: untracked,
+                                    untracked_writes,
                                 };
                                 scratch_root.0 = std::mem::take(&mut stub.root.0);
                                 scratch_root.0.clear();
@@ -10508,6 +10539,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 copy_root(&mut p.root, pod.root_span);
                 p.ps_root = None;
                 p.untracked_resources = pod.untracked_resources;
+                p.untracked_writes = pod.untracked_writes;
                 p.heap_all_stages = pod.heap_all_stages;
                 p.heap_all_writes = pod.heap_all_writes;
                 p.heap_ranges_complete = pod.heap_ranges_complete;
@@ -10602,6 +10634,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 copy_root(&mut p.root, pod.root_span);
                 p.untracked_resources = pod.untracked_resources;
+                p.untracked_writes = pod.untracked_writes;
                 p.heap_all_stages = pod.heap_all_stages;
                 p.heap_all_writes = pod.heap_all_writes;
                 p.heap_ranges_complete = pod.heap_ranges_complete;
@@ -10725,6 +10758,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_all_stages: p.heap_all_stages,
             heap_all_writes: p.heap_all_writes,
             untracked_resources: p.untracked_resources,
+            untracked_writes: p.untracked_writes,
             root_cbv_reads: prep_arena.root_cbv_reads[cbv_start..].to_vec(),
         }
     }
@@ -10768,6 +10802,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if parallel.untracked_resources != serial.untracked_resources {
             fields.push("untracked_resources");
+        }
+        if parallel.untracked_writes != serial.untracked_writes {
+            fields.push("untracked_writes");
         }
         if parallel.root_cbv_reads != serial.root_cbv_reads {
             fields.push("root_cbv_reads");
@@ -10884,6 +10921,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_ranges: (range_start, range_start),
             heap_ranges_complete: true,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: (cbv_start, cbv_start),
         };
         let res = {
@@ -10944,6 +10982,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             heap_ranges: (range_start, range_start),
                             heap_ranges_complete: true,
                             untracked_resources: false,
+                            untracked_writes: false,
                             root_cbv_reads: (cbv_start, cbv_start),
                         };
                         let serial_res = self.prep_into(
@@ -11889,6 +11928,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             ),
                             va_aliases,
                             untracked_resources: prep.untracked_resources,
+                            untracked_writes: prep.untracked_writes,
                             root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
                         },
                         root_heap_views,
@@ -12250,6 +12290,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 ),
                                 va_aliases,
                                 untracked_resources: prep.untracked_resources,
+                                untracked_writes: prep.untracked_writes,
                                 root_cbv_reads: &root_cbv_reads[prep.root_cbv_reads.0..prep.root_cbv_reads.1],
                             },
                             resources,
@@ -12804,6 +12845,7 @@ mod tests {
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: (0, 0),
         };
         let mut bufs = Vec::new();
@@ -12852,6 +12894,7 @@ mod tests {
                 heap_ranges: (0, 0),
                 heap_ranges_complete: true,
                 untracked_resources: false,
+                untracked_writes: false,
                 root_cbv_reads: (0, 0),
             };
             let mut bufs = Vec::new();
@@ -12925,6 +12968,7 @@ mod tests {
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: (0, 0),
         };
         let mut bufs = Vec::new();
@@ -15236,6 +15280,7 @@ mod tests {
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
             untracked_resources: false,
+            untracked_writes: false,
             root_cbv_reads: (0, 0),
         }
     }

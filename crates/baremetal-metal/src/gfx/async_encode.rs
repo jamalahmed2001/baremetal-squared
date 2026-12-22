@@ -3043,7 +3043,7 @@ mod tests {
             buffer_only_synthetic: vec![false, true, false],
             planned_scope: vec![
                 compute_hazards::PlannedScope::None,
-                compute_hazards::PlannedScope::Buffers,
+                compute_hazards::PlannedScope::BuffersScopePlusTexResources,
                 compute_hazards::PlannedScope::None,
             ],
             resource_barriers: vec![None, Some(vec![r0.clone(), r1.clone()]), None],
@@ -3083,7 +3083,7 @@ mod tests {
             rebuilt_plan.planned_scope,
             vec![
                 compute_hazards::PlannedScope::None,
-                compute_hazards::PlannedScope::Buffers,
+                compute_hazards::PlannedScope::BuffersScopePlusTexResources,
                 compute_hazards::PlannedScope::None,
             ]
         );
