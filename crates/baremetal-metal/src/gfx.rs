@@ -3771,8 +3771,8 @@ impl ResourceBackend for Metal {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let words = [0, t.gpu_id, min_lod.to_bits() as u64];
         let has_view = t.meta.is_buffer || t.meta.has_parent;
-        if t.meta.has_parent && !t.alive.has_child_views() {
-            t.alive.mark_has_child_views();
+        if t.meta.has_parent {
+            t.alive.register_child_view(&t.tex);
         }
         if let Some(dense_cell) = &heap.dense {
             assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
@@ -4219,7 +4219,7 @@ impl ResourceBackend for Metal {
         let can_write = tex.usage().contains(MTLTextureUsage::ShaderWrite);
         let has_parent = !t.meta.is_buffer && tex.parentTexture().is_some();
         if has_parent {
-            t.alive.mark_has_child_views();
+            t.alive.register_child_view(&tex);
         }
         let meta = TextureMeta {
             ty,

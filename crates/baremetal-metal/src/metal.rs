@@ -4,6 +4,7 @@
 use crate::backend::{ComputeBackend, RootLayout, Submission};
 use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
@@ -28,12 +29,22 @@ pub(crate) fn frame_epoch() -> u64 {
     FRAME_EPOCH.load(Ordering::Relaxed)
 }
 
+/// Max distinct child `MTLTexture` views (`parentTexture().is_some()`) tracked per root texture
+/// so `resolve_tex_resource_barrier_plan` can list every aliasing view under `unbounded_textures`.
+/// Exceeding this cap transitions to `ChildViews::Overflow` (fail closed to full scope barrier).
+pub(crate) const MAX_TRACKED_CHILD_VIEWS: usize = 16;
+
+enum ChildViews {
+    Tracked(Vec<crate::gfx::Res>),
+    Overflow,
+}
+
 struct AliveState {
     alive: std::cell::Cell<bool>,
-    /// Monotonic flag: set `true` once any child `MTLTexture` view (`parentTexture().is_some()`)
-    /// is created on this root texture. Lets `resolve_tex_resource_barrier` prove a root texture
-    /// has no bindless child SRV views whose AGX view-cache would miss a root resource barrier.
-    has_child_views: AtomicBool,
+    /// Bounded set of every child `MTLTexture` view (`parentTexture().is_some()`) created on this
+    /// root texture. Lets `resolve_tex_resource_barrier_plan` invalidate AGX view caches for every
+    /// aliasing child view under `unbounded_textures`, failing closed on `Overflow`.
+    child_views: std::cell::RefCell<ChildViews>,
 }
 
 /// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
@@ -45,17 +56,17 @@ impl Alive {
     pub(crate) fn new() -> Self {
         Self(std::rc::Rc::new(AliveState {
             alive: std::cell::Cell::new(true),
-            has_child_views: AtomicBool::new(false),
+            child_views: std::cell::RefCell::new(ChildViews::Tracked(Vec::new())),
         }))
     }
 
     /// Inert token for transient snapshots/scratch objects never tracked in a descriptor heap:
     /// `mark_dead()` sees `false` and never increments `EVICTED_GEN`. Fails closed on
-    /// `has_child_views` so untracked objects never claim to be childless.
+    /// `child_views` (`Overflow`) so untracked objects never claim complete child-view tracking.
     pub(crate) fn inert() -> Self {
         Self(std::rc::Rc::new(AliveState {
             alive: std::cell::Cell::new(false),
-            has_child_views: AtomicBool::new(true),
+            child_views: std::cell::RefCell::new(ChildViews::Overflow),
         }))
     }
 
@@ -67,17 +78,60 @@ impl Alive {
     pub(crate) fn mark_dead(&self) {
         if self.0.alive.replace(false) {
             EVICTED_GEN.fetch_add(1, Ordering::Relaxed);
+            // Release retained child views immediately when the owning root texture dies.
+            *self.0.child_views.borrow_mut() = ChildViews::Overflow;
         }
     }
 
-    #[inline]
-    pub(crate) fn mark_has_child_views(&self) {
-        self.0.has_child_views.store(true, Ordering::Release);
+    /// Record a child `MTLTexture` view (`parentTexture().is_some()`) on this root texture.
+    pub(crate) fn register_child_view(&self, view: &ProtocolObject<dyn MTLTexture>) {
+        if !self.is_alive() {
+            return;
+        }
+        let mut guard = self.0.child_views.borrow_mut();
+        let ChildViews::Tracked(views) = &mut *guard else {
+            return;
+        };
+        let ptr = (view as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize;
+        if views.iter().any(|r| {
+            (Retained::as_ptr(r) as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
+                == ptr
+        }) {
+            return;
+        }
+        if views.len() >= MAX_TRACKED_CHILD_VIEWS {
+            *guard = ChildViews::Overflow;
+            return;
+        }
+        let res: crate::gfx::Res = ProtocolObject::from_ref(view).retain();
+        views.push(res);
     }
 
-    #[inline]
-    pub(crate) fn has_child_views(&self) -> bool {
-        self.0.has_child_views.load(Ordering::Acquire)
+    /// Force fail-closed overflow state when child-view completeness cannot be proven.
+    #[cfg(test)]
+    pub(crate) fn mark_child_views_overflow(&self) {
+        *self.0.child_views.borrow_mut() = ChildViews::Overflow;
+    }
+
+    /// Visit every tracked child view of this root texture; returns `false` (fail closed) on
+    /// dead/inert/overflowed roots or if `visit` returns `false`.
+    pub(crate) fn for_each_tracked_child_view(
+        &self,
+        mut visit: impl FnMut(crate::gfx::Res) -> bool,
+    ) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let guard = self.0.child_views.borrow();
+        let ChildViews::Tracked(views) = &*guard else {
+            return false;
+        };
+        for r in views {
+            if !visit(r.clone()) {
+                return false;
+            }
+        }
+        true
     }
 }
 
