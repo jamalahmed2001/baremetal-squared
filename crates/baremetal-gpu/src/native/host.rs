@@ -455,7 +455,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     direct_typed_cache: RefCell<guest_descriptors::DirectTypedCache<B::Descriptor>>,
     direct_pool_mru: RefCell<direct_vsharp::DirectPoolMru>,
-    direct_vsharp_scratch: Cell<direct_vsharp::DirectVsharpScratch>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -1839,7 +1838,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             direct_typed_cache: RefCell::default(),
             direct_pool_mru: RefCell::default(),
-            direct_vsharp_scratch: Cell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -4613,7 +4611,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let mut direct_batch = self
                 .direct_pool_slots(heap)
-                .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
+                .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
             // `claim_loaded_slot` borrows `heap.mirrored` / `pending_mirror`, so only hoist when
             // the direct-pool batch path is idle.
             let hoist_stamps = direct_batch.is_none();
@@ -5648,10 +5646,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         guest_state.sync_promoted_memory(dependencies.memory);
         let mut batch_ready = FAST != 1;
         let mut direct_batch = (FAST != 1)
-            .then(|| {
-                self.direct_pool_slots(heap)
-                    .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c))
-            })
+            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
             .flatten();
         let mut views = None;
         let mut stamps = mirrored.cursor();
@@ -5662,9 +5657,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let has_pending = !pending.is_empty();
         let slot_views = heap.slot_has_views.borrow();
-        let cleared_zero = heap.cleared_zero.borrow();
-        let foreign_miss = self.foreign_miss.borrow();
-        let cz_skip = cleared_zero_skip_enabled();
         type PreCached<E> = Option<*const Rc<mirror_cache::CachedMirror<E>>>;
         #[cfg(target_os = "macos")]
         let parallel_hits = {
@@ -5672,6 +5664,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (parallel_on, min_slots) = parallel_remirror_config();
             if TILE_SLOTS == 512 && parallel_on && total_slots >= min_slots {
                 const PARTS: usize = arena::PARALLEL_PREP_WORKERS;
+                let cleared_zero = heap.cleared_zero.borrow();
+                let foreign_miss = self.foreign_miss.borrow();
+                let cz_skip = cleared_zero_skip_enabled();
                 // Keep these borrows alive through process_slot so workers can return Rc pointers.
                 resource_versions = Some(self.resource_versions.borrow());
                 if self.cache_mirrors {
@@ -6112,17 +6107,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let claim = if is_guest {
                 if FAST == 1 && !batch_ready {
                     batch_ready = true;
-                    direct_batch = self
-                        .direct_pool_slots(heap)
-                        .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
+                    direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
                 }
                 match origin {
                     SlotOrigin::ParallelGuest { tail, check_ok } => {
                         if let Some(b) = direct_batch.as_mut() {
                             let Some((c, t)) = b.claim_known_tail(
                                 self, heap, index, head, tail, check_ok, stamps.get(index),
-                                has_pending && pending.contains_key(&index), tile_has_guest,
-                                &mut guest_state, dependencies,
+                                has_pending && pending.contains_key(&index), &mut guest_state, dependencies,
                             ) else { return };
                             guest_tail = t;
                             c
@@ -6131,9 +6123,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             if check_ok {
                                 guest_state.claim_verified_slot_parts(index, head, tail, self.guest_mode)
                             } else {
-                                if tile_has_guest {
-                                    guest_state.deactivate(index);
-                                }
+                                guest_state.deactivate(index);
                                 GuestClaim::Cpu
                             }
                         }
@@ -6143,8 +6133,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if let Some(b) = direct_batch.as_mut() {
                             let Some((c, tail)) = b.claim_tile_slot(
                                 self, heap, index, head, tail_ptr, stamps.get(index),
-                                has_pending && pending.contains_key(&index), tile_has_guest,
-                                &mut guest_state, dependencies,
+                                has_pending && pending.contains_key(&index), &mut guest_state, dependencies,
                             ) else { return };
                             guest_tail = tail;
                             c
@@ -6193,16 +6182,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let slot_has_views = slot_views
                 .get(index >> 6)
                 .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
-            let is_cz = cleared_zero
-                .get(index >> 6)
-                .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
-            if cz_skip
+            if cleared_zero_skip_enabled()
                 && cleared_zero_non_view_skip(
                     &record,
                     has_stamp.is_some(),
                     direct_guest,
                     cleared_guest,
-                    is_cz,
+                    heap.is_cleared_zero(index),
                     slot_has_views,
                 )
             {
@@ -6213,7 +6199,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && !direct_guest
                 && !cleared_guest
                 && !slot_has_views
-                && foreign_miss.contains(&record)
+                && self.foreign_miss_hit(&record)
             {
                 return;
             }
@@ -6499,16 +6485,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         drop(process_slot);
-        drop((
-            slot_views,
-            cleared_zero,
-            foreign_miss,
-            mirrored,
-            pending,
-            views,
-            guest_state,
-            resource_versions,
-        ));
+        drop((slot_views, mirrored, pending, views, guest_state, resource_versions));
         if let Some(batch) = direct_batch { batch.finish(self, heap); }
         if let Some(mut to_clear) = to_clear {
             for &index in &to_clear { self.clear_guest_entry(heap, index); }
@@ -6677,7 +6654,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn count_quick(&self, record: [u8; 12], nothing: Option<Nothing>, constant: bool) {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
-        if matches!(nothing, Some(Nothing::Foreign)) {
+        if matches!(nothing, Some(Nothing::Foreign | Nothing::Empty)) {
             self.note_foreign_miss(&record);
         }
         #[cfg(target_os = "macos")]
@@ -16667,8 +16644,6 @@ mod tests {
             )),
             memory: Cell::new(memory),
             observed_frame: Cell::new(u64::MAX),
-            #[cfg(target_os = "macos")]
-            working_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: desc,
             typed: std::cell::OnceCell::new(),

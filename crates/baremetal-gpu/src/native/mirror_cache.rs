@@ -559,10 +559,6 @@ pub(super) struct CachedMirror<E> {
     pub(super) memory: Cell<u64>,
     /// Last-touch generation (`MirrorCacheMap::touch_gen`) for hot-preserving limit eviction.
     pub(super) observed_frame: Cell<u64>,
-    /// Last frame recorded in `NativeHost::cache_working` so repeat hits within one frame skip
-    /// `cache_working.borrow_mut().1.insert(record)` while preserving exact `CacheWorking` counts.
-    #[cfg(target_os = "macos")]
-    pub(super) working_frame: Cell<u64>,
     pub(super) kind: HeapKind,
     pub(super) entry: E,
     pub(super) typed: std::cell::OnceCell<(E, bool)>,
@@ -927,8 +923,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let c = Rc::new(CachedMirror {
             memory: Cell::new(stamp.memory),
             observed_frame: Cell::new(0),
-            #[cfg(target_os = "macos")]
-            working_frame: Cell::new(u64::MAX),
             stamp: stamp.clone(),
             kind: heap.kind,
             entry: self.backend.capture_descriptor(&heap.heap, index),
@@ -988,29 +982,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         };
-        #[cfg(target_os = "macos")]
-        let frame = crate::frame::current();
-        #[cfg(not(target_os = "macos"))]
-        let frame = 0u64;
-        self.observe_cached_record_in(c, record, touch, frame);
-    }
-
-    #[inline(always)]
-    pub(super) fn observe_cached_record_in(
-        &self,
-        c: &CachedMirror<B::Descriptor>,
-        record: [u8; 12],
-        touch: u64,
-        frame: u64,
-    ) {
         c.observed_frame.set(touch);
         #[cfg(target_os = "macos")]
-        if self.trace_mirrors && c.working_frame.get() != frame {
-            c.working_frame.set(frame);
+        if self.trace_mirrors {
             self.observe_cache_record(record);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (record, frame);
+        let _ = record;
     }
 
     pub(super) fn observe_cache_record(&self, record: [u8; 12]) {
@@ -1142,8 +1120,6 @@ mod mirror_cache_map_tests {
             stamp: Rc::new(MirrorStamp::new(record, 1, 1, false, true, false, None)),
             memory: Cell::new(1),
             observed_frame: Cell::new(u64::MAX),
-            #[cfg(target_os = "macos")]
-            working_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: tag,
             typed: std::cell::OnceCell::new(),
@@ -1220,8 +1196,6 @@ mod mirror_cache_map_tests {
             )),
             memory: Cell::new(memory),
             observed_frame: Cell::new(u64::MAX),
-            #[cfg(target_os = "macos")]
-            working_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: 0,
             typed: std::cell::OnceCell::new(),
