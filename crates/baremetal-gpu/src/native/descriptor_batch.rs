@@ -1024,6 +1024,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.quick_cached.replace(cached_hits);
             quick.clear();
             self.quick.replace(quick);
+            scratch.blocked.sort_unstable_by_key(|r| r.start);
+            scratch.blocked.dedup();
+            if check.dependencies.is_none() {
+                self.batch_materialize_typed_heap(
+                    heap,
+                    &scratch.merged,
+                    &scratch.blocked,
+                    hb.promote_all,
+                    &hb.promote_slots,
+                );
+            }
             #[cfg(test)]
             {
                 if TEST_BUMP_RESOURCES_BEFORE_MARK.get() {
@@ -1042,8 +1053,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
                 continue;
             };
-            scratch.blocked.sort_unstable_by_key(|r| r.start);
-            scratch.blocked.dedup();
             if !scratch.blocked.is_empty() || !scratch.ordered.is_empty() {
                 batch_all_covered = false;
             }
@@ -3059,6 +3068,100 @@ mod tests {
             check.ordered_slots(table.1, ordered),
             &[5],
             "only the single blocked slot should remain for ordered remirror_tables"
+        );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn batch_tables_guest_pre_materializes_pending_typed_slots_and_clears_needs_typed() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 4;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc0 = [0u32; 16];
+        (desc0[0], desc0[1], desc0[6]) = (2, 1, 8);
+        (desc0[10], desc0[11]) = (0x7000_0000, 0);
+        let mut desc2 = desc0;
+        desc2[10] = 0x7000_0400;
+
+        // Pre-mirror slots 0 and 2 from an earlier submission so both stay unchanged in `typed_pending`.
+        record(heap.start, View::Placed(false, res, desc0));
+        record(heap.start + 64, View::Placed(false, res, desc2));
+        assert!(host.mirror(heap.start).unwrap());
+        assert!(host.mirror(heap.start + 64).unwrap());
+        assert!(heap.typed_pending.borrow().contains(0));
+        assert!(heap.typed_pending.borrow().contains(2));
+
+        let mut masks = [0u64; 16];
+        masks[0] = 1u64 << 0; // only slot 0 selected by shader
+        let binding_masked = Binding {
+            table_entries: vec![(0, N)],
+            typed_buffers: true,
+            typed_buf_masks: Some(masks),
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding_masked.clone()),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let typed_before = host.typed_views();
+        let _scope = host.clean_tables.begin(true);
+        let _ = host.batch_tables(&[&list]);
+
+        assert!(
+            !heap.typed_pending.borrow().contains(0),
+            "batch_tables_guest must pre-materialize selected pending slot 0"
+        );
+        assert!(
+            heap.typed_pending.borrow().contains(2),
+            "unselected pending slot 2 must remain unmaterialized"
+        );
+        assert!(
+            host.typed_views() > typed_before,
+            "pre-materialization must promote slot 0's typed view"
+        );
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        assert!(
+            !NativeHost::<Recording>::needs_typed_materialize(&root, Some(&binding_masked), None),
+            "per-draw needs_typed_materialize must now short-circuit in O(1)"
         );
         let _ = slots;
     }

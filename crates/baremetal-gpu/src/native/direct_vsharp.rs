@@ -51,7 +51,32 @@ fn record_of(head: [u8; 16]) -> [u8; 12] {
     head[..12].try_into().expect("12 bytes")
 }
 
+/// Single-hash classification of a direct-guest candidate slot: returns `None` when the slot is a
+/// no-op (incomplete `direct_record` or unchanged `direct_pool` stamp), or `Some(check_ok)` when
+/// the slot needs main-thread handling (`check_ok == true` means `slot_check` matched).
+#[inline]
+pub(super) fn direct_guest_tile_classify(
+    head: [u8; 16],
+    tail: [u8; 16],
+    prev_stamp: Option<&MirrorStamp>,
+    mem_dep_floor: u64,
+    memory: u64,
+) -> Option<bool> {
+    let record = record_of(head);
+    let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+    if check != slot_check(&head[4..12], &tail) {
+        return (!guest_descriptors::direct_record(&record)).then_some(false);
+    }
+    let unchanged = prev_stamp.is_some_and(|s| {
+        s.direct_pool_eq(tail)
+            && s.record == record
+            && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
+    });
+    (!unchanged).then_some(true)
+}
+
 /// `claim_parts` early-`None` (incomplete direct_record or unchanged direct_pool stamp); pure reads.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(super) fn direct_guest_tile_noop(
     head: [u8; 16],
@@ -60,16 +85,7 @@ pub(super) fn direct_guest_tile_noop(
     mem_dep_floor: u64,
     memory: u64,
 ) -> bool {
-    let record = record_of(head);
-    let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
-    if check != slot_check(&head[4..12], &tail) {
-        return guest_descriptors::direct_record(&record);
-    }
-    prev_stamp.is_some_and(|s| {
-        s.direct_pool_eq(tail)
-            && s.record == record
-            && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
-    })
+    direct_guest_tile_classify(head, tail, prev_stamp, mem_dep_floor, memory).is_none()
 }
 
 /// Deferred host metadata updates accumulated while `heap.mirrored` is immutably borrowed during
@@ -147,6 +163,39 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         self.claim_parts(host, heap, index, head, tail, prev, has_pending, guest_state, memory, resources)
     }
 
+    /// Handles a candidate guest slot whose `tail` and `check_ok` were already verified by
+    /// `FilterCtx` workers via [`direct_guest_tile_classify`] (zero repeat volatile read or hash).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn claim_known_tail(
+        &mut self,
+        host: &NativeHost<B>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        head: [u8; 16],
+        tail: [u8; 16],
+        check_ok: bool,
+        prev_stamp: Option<&MirrorStamp>,
+        has_pending_at_index: bool,
+        guest_state: &mut GuestHeap,
+        dependencies: table_clean::Dependencies,
+    ) -> Option<(GuestClaim, Option<[u8; 16]>)> {
+        self.claim_classified(
+            host,
+            heap,
+            index,
+            head,
+            tail,
+            check_ok,
+            prev_stamp,
+            has_pending_at_index,
+            guest_state,
+            dependencies.memory,
+            dependencies.resources,
+        )
+        .map(|c| (c, Some(tail)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn claim_parts(
@@ -162,13 +211,47 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         memory: u64,
         resources: u64,
     ) -> Option<GuestClaim> {
-        if direct_guest_tile_noop(head, tail, prev_stamp, host.mem_dep_floor.get(), memory) {
-            return None;
-        }
+        let check_ok = direct_guest_tile_classify(
+            head,
+            tail,
+            prev_stamp,
+            host.mem_dep_floor.get(),
+            memory,
+        )?;
+        self.claim_classified(
+            host,
+            heap,
+            index,
+            head,
+            tail,
+            check_ok,
+            prev_stamp,
+            has_pending_at_index,
+            guest_state,
+            memory,
+            resources,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn claim_classified(
+        &mut self,
+        host: &NativeHost<B>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        head: [u8; 16],
+        tail: [u8; 16],
+        check_ok: bool,
+        prev_stamp: Option<&MirrorStamp>,
+        has_pending_at_index: bool,
+        guest_state: &mut GuestHeap,
+        memory: u64,
+        resources: u64,
+    ) -> Option<GuestClaim> {
         let record = record_of(head);
-        let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
-        if check != slot_check(&head[4..12], &tail) {
-            // `direct_record` incompletes already returned via `direct_guest_tile_noop`.
+        if !check_ok {
+            // `direct_record` incompletes already returned `None` from `direct_guest_tile_classify`.
             if guest_state.deactivate(index) {
                 host.backend.clear_guest_active(&heap.heap, index);
             }

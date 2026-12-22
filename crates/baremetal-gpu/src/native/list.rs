@@ -163,6 +163,62 @@ impl PendingTyped {
         false
     }
 
+    /// O(1) bitset probe: any pending typed bit at `start + o` where `o < 64`,
+    /// `(mask >> o) & 1 != 0`, and `start + o < end`. Read-only mirror of [`Self::drain_mask`].
+    #[inline]
+    pub(super) fn has_any_in_mask(&self, start: usize, end: usize, mut mask: u64) -> bool {
+        if self.typed_count == 0 || mask == 0 {
+            return false;
+        }
+        let end = end.min(self.typed.len() * 64);
+        if start >= end {
+            return false;
+        }
+        let span = end - start;
+        if span < 64 {
+            mask &= (1u64 << span) - 1;
+            if mask == 0 {
+                return false;
+            }
+        }
+        let w = start >> 6;
+        let shift = start & 63;
+        if (self.typed[w] & (mask << shift)) != 0 {
+            return true;
+        }
+        if shift != 0 {
+            let hi_mask = mask >> (64 - shift);
+            if hi_mask != 0 && w + 1 < self.typed.len() && (self.typed[w + 1] & hi_mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clears and returns whether `index` had a pending typed bit (`typed` and `explicit` cleared;
+    /// `batch_ordered` untouched, matching [`Self::drain_mask`] / [`Self::drain_range`]).
+    #[inline]
+    pub(super) fn take_slot(&mut self, index: usize) -> bool {
+        if self.typed_count == 0 {
+            return false;
+        }
+        let word = index >> 6;
+        if word >= self.typed.len() {
+            return false;
+        }
+        let bit = 1u64 << (index & 63);
+        if (self.typed[word] & bit) == 0 {
+            return false;
+        }
+        self.typed[word] &= !bit;
+        self.typed_count -= 1;
+        if (self.explicit[word] & bit) != 0 {
+            self.explicit[word] &= !bit;
+            self.explicit_count -= 1;
+        }
+        true
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         self.typed
             .get(index >> 6)

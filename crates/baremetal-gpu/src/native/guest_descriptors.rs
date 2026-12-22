@@ -130,6 +130,37 @@ impl Bits {
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn has_any_in_mask(&self, start: usize, end: usize, mut mask: u64) -> bool {
+        if mask == 0 {
+            return false;
+        }
+        let end = end.min(self.0.len() * 64);
+        if start >= end {
+            return false;
+        }
+        let span = end - start;
+        if span < 64 {
+            mask &= (1u64 << span) - 1;
+            if mask == 0 {
+                return false;
+            }
+        }
+        let w = start >> 6;
+        let shift = start & 63;
+        if (self.0[w] & (mask << shift)) != 0 {
+            return true;
+        }
+        if shift != 0 {
+            let hi_mask = mask >> (64 - shift);
+            if hi_mask != 0 && w + 1 < self.0.len() && (self.0[w + 1] & hi_mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +498,12 @@ impl GuestHeap {
     #[inline]
     pub(super) fn has_typed_candidates_in_range(&self, start: usize, end: usize) -> bool {
         self.typed_candidates_count != 0 && self.typed_candidates.has_any_in_range(start, end)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn has_typed_candidates_in_mask(&self, start: usize, end: usize, mask: u64) -> bool {
+        self.typed_candidates_count != 0 && self.typed_candidates.has_any_in_mask(start, end, mask)
     }
 
     #[inline]
@@ -1520,6 +1557,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             });
         }
+        self.promote_direct_guest_typed_list(heap, to_promote, memory, epoch);
+    }
+
+    /// Promotes an explicit sorted list of direct-guest `stride in {4, 8, 16}` candidate slots
+    /// once per heap during `batch_tables_guest`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn promote_direct_guest_typed_slots(
+        &self,
+        heap: &NativeHeap<B>,
+        slots: &[usize],
+        memory: u64,
+        epoch: u64,
+    ) {
+        if slots.is_empty() || self.guest_mode != PrepMode::On || !self.guest_heap(heap) {
+            return;
+        }
+        let mut to_promote: Vec<(usize, Slot)> = Vec::new();
+        {
+            let mut guest = heap.guest.borrow_mut();
+            guest.sync_promoted_memory(memory);
+            if guest.typed_candidates_count == 0 {
+                return;
+            }
+            for &index in slots {
+                if index < heap.count
+                    && guest.typed_candidates.contains(index)
+                    && let Some(&slot) = guest.last.get(index)
+                {
+                    to_promote.push((index, slot));
+                }
+            }
+        }
+        self.promote_direct_guest_typed_list(heap, to_promote, memory, epoch);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn promote_direct_guest_typed_list(
+        &self,
+        heap: &NativeHeap<B>,
+        to_promote: Vec<(usize, Slot)>,
+        memory: u64,
+        epoch: u64,
+    ) {
         if to_promote.is_empty() {
             return;
         }
