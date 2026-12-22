@@ -967,6 +967,9 @@ impl Metal {
             cb.computeCommandEncoder()
                 .ok_or("no guest descriptor encoder")?,
         );
+        if let Some(order) = order {
+            order.wait_compute(&e);
+        }
         Self::encode_guest_dispatches_with_kernels(cb, &e, pending, kernels)?;
         if let Some(order) = order {
             if !order.update_compute(&e) {

@@ -94,23 +94,28 @@ fn async_cb_same_queue_merge_enabled() -> bool {
 }
 
 /// Whether a submission can append into the worker-owned open batch CB (HW-RT binds allowed via
-/// coordinator VRT1 heap-slot patching + explicit `hw_rt_wait` + RT residency set).
+/// coordinator VRT1 heap-slot patching + explicit `hw_rt_wait` + RT residency set; persistent
+/// `BAREMETAL_QUEUE_FENCE_ORDER=1` allowed when the queue fence is active and not leaving fence mode).
 fn should_use_worker_batch(
     batch_enabled: bool,
     set_on_queue: bool,
     fence_on_barrier: bool,
     queue_fence_order: bool,
+    has_queue_fence: bool,
+    leaving_queue_fence: bool,
     side_min_dispatches: usize,
 ) -> bool {
     batch_enabled
         && set_on_queue
         && !fence_on_barrier
-        && !queue_fence_order
+        && !leaving_queue_fence
+        && (!queue_fence_order || has_queue_fence)
         && side_min_dispatches == 0
 }
 
 /// Commit-before-append decision for open batch CBs (`allow_same_queue_signal_wait` keeps
-/// same-queue signal→wait chains in one CB when `last_signal_seq == wait_seq`).
+/// same-queue signal→wait chains in one CB when the queue ordering timeline is contiguous).
+#[allow(clippy::too_many_arguments)]
 fn open_batch_must_commit_before_job(
     passes_encoded: usize,
     passes_len: usize,
@@ -120,8 +125,17 @@ fn open_batch_must_commit_before_job(
     has_external_signal: bool,
     has_initial_waits: bool,
     allow_same_queue_signal_wait: bool,
+    open_use_queue_fence: bool,
+    job_use_queue_fence: bool,
 ) -> bool {
-    if passes_encoded + passes_len > max_passes || last_signal_seq != wait_seq {
+    if open_use_queue_fence != job_use_queue_fence || passes_encoded + passes_len > max_passes {
+        return true;
+    }
+    if open_use_queue_fence {
+        if wait_seq > 0 {
+            return true;
+        }
+    } else if last_signal_seq != wait_seq {
         return true;
     }
     // Same-CB signal→wait is valid on Metal's FIFO queue; CPU wait/drain still Flush.
@@ -1734,6 +1748,9 @@ struct AsyncBatchPayload {
     final_signals: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
     signal_count: usize,
     pass_count: usize,
+    use_queue_fence: bool,
+    queue_fence: Option<SendObj<dyn MTLFence>>,
+    fence_seed: (bool, bool),
 }
 
 enum CbTarget {
@@ -1777,6 +1794,8 @@ struct OpenBatchCb {
     flights: Vec<(u64, Arc<Owed>)>,
     held: bool,
     has_external_signal: bool,
+    use_queue_fence: bool,
+    cb_has_encoder: bool,
 }
 
 fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
@@ -1962,6 +1981,9 @@ fn run_worker_batch_job(
         final_signals,
         signal_count,
         pass_count,
+        use_queue_fence,
+        queue_fence,
+        fence_seed,
     } = batch;
     let passes_len = pass_count;
 
@@ -2013,6 +2035,8 @@ fn run_worker_batch_job(
                 open.has_external_signal,
                 !initial_waits.is_empty(),
                 allow_same_queue_signal_wait,
+                open.use_queue_fence,
+                use_queue_fence,
             )
         });
         if need_commit {
@@ -2031,22 +2055,54 @@ fn run_worker_batch_job(
                 ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
                 return;
             };
-            let Some(fence) = owned_shared.dev.0.newFence() else {
-                drop(plans);
-                scratch.reclaim_passes(&mut passes);
-                scratch.reclaim_compute(&mut compute_storage);
-                return_recycled_bundle(bundle);
-                single_ctx.retire_rings(end_serial);
-                ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
-                return;
-            };
+            let (fence, started, last_render_only, effective_wait_seq, initial_signal_seq) =
+                if use_queue_fence {
+                    let Some(qf) = queue_fence.map(SendObj::into_inner) else {
+                        drop(plans);
+                        scratch.reclaim_passes(&mut passes);
+                        scratch.reclaim_compute(&mut compute_storage);
+                        return_recycled_bundle(bundle);
+                        single_ctx.retire_rings(end_serial);
+                        ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+                        return;
+                    };
+                    let (st, _prior_render) = {
+                        let mut map = worker_fence_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *map.entry(queue_id).or_insert(fence_seed)
+                    };
+                    let pending_event = worker_event_seq()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&queue_id)
+                        .unwrap_or(0);
+                    let eff_wait = wait_seq.max(pending_event);
+                    let eff_sig = signal_seq.max(eff_wait.saturating_add(1));
+                    // Cross-CB boundary starts with `last_render_only = false` (matching PreAllocated).
+                    (qf, st, false, eff_wait, eff_sig)
+                } else {
+                    let Some(fence) = owned_shared.dev.0.newFence() else {
+                        drop(plans);
+                        scratch.reclaim_passes(&mut passes);
+                        scratch.reclaim_compute(&mut compute_storage);
+                        return_recycled_bundle(bundle);
+                        single_ctx.retire_rings(end_serial);
+                        ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+                        return;
+                    };
+                    (fence, false, true, wait_seq, 0)
+                };
             let mut attached_sets = Vec::with_capacity(sets.len());
             for set in &sets {
                 cb.useResidencySet(&set.0);
                 attached_sets.push(Retained::as_ptr(&set.0) as *const _ as usize);
             }
-            if wait_seq > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue_event.0), wait_seq);
+            if effective_wait_seq > 0 {
+                cb.encodeWaitForEvent_value(
+                    ProtocolObject::from_ref(&*queue_event.0),
+                    effective_wait_seq,
+                );
             }
             open_cbs.insert(
                 queue_id,
@@ -2054,9 +2110,9 @@ fn run_worker_batch_job(
                     cb,
                     fence,
                     queue_event: queue_event.0.clone(),
-                    started: false,
-                    last_render_only: true,
-                    last_signal_seq: 0,
+                    started,
+                    last_render_only,
+                    last_signal_seq: initial_signal_seq,
                     end_serial,
                     passes_encoded: 0,
                     jobs_merged: 0,
@@ -2064,6 +2120,8 @@ fn run_worker_batch_job(
                     flights: Vec::new(),
                     held: false,
                     has_external_signal: false,
+                    use_queue_fence,
+                    cb_has_encoder: false,
                 },
             );
             ASYNC_OPEN_CBS.fetch_add(1, AtomicOrdering::Release);
@@ -2100,12 +2158,33 @@ fn run_worker_batch_job(
                 );
                 open.started = true;
                 open.last_render_only = false;
+                open.cb_has_encoder = true;
             }
         }
 
         if let Some((ev, val)) = &hw_rt_wait {
             open.cb
                 .encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *val);
+        }
+
+        // Empty / no-op signal-only QFO job on a fresh CB: wait+update the persistent queue fence
+        // before any `encodeSignalEvent` so external fences never fire ahead of a prior CB's work
+        // and the persistent fence is never left consumed.
+        let passes_have_work = passes.iter().any(|p| match p {
+            Pass::Compute(d) => !d.is_empty(),
+            Pass::Render(rp) => !rp.draws.is_empty() || !rp.color.is_empty() || rp.depth.is_some(),
+            Pass::Blit(ops) => !ops.is_empty(),
+            _ => true,
+        });
+        if open.use_queue_fence && open.started && !open.cb_has_encoder && !passes_have_work {
+            if let Some(blit) = open.cb.blitCommandEncoder() {
+                blit.waitForFence(&open.fence);
+                blit.updateFence(&open.fence);
+                blit.endEncoding();
+                open.started = true;
+                open.last_render_only = false;
+                open.cb_has_encoder = true;
+            }
         }
 
         let had_external_signal = !final_signals.is_empty();
@@ -2127,7 +2206,14 @@ fn run_worker_batch_job(
         );
         open.started = ended_started;
         open.last_render_only = ended_render_only;
-        open.last_signal_seq = signal_seq;
+        if passes_have_work {
+            open.cb_has_encoder = true;
+        }
+        if open.use_queue_fence {
+            open.last_signal_seq = open.last_signal_seq.max(signal_seq);
+        } else {
+            open.last_signal_seq = signal_seq;
+        }
         open.end_serial = end_serial;
         open.passes_encoded += passes_len;
         open.jobs_merged += 1;
@@ -2157,8 +2243,8 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         cb,
         fence: _,
         queue_event,
-        started: _,
-        last_render_only: _,
+        started,
+        last_render_only,
         last_signal_seq,
         end_serial,
         passes_encoded: _,
@@ -2167,13 +2253,39 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         flights: job_flights,
         held,
         has_external_signal: _,
+        use_queue_fence,
+        cb_has_encoder: _,
     } = open;
 
-    if !held && last_signal_seq > 0 {
+    let signal_queue_event = if use_queue_fence {
+        held && last_signal_seq > 0
+    } else {
+        last_signal_seq > 0
+    };
+    if !held && signal_queue_event {
         cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue_event), last_signal_seq);
-    } else if held {
+    } else if held && last_signal_seq > 0 {
         if let Some((_, last_owed)) = job_flights.last() {
             last_owed.attach_refund(Vec::new(), vec![(queue_event.clone(), last_signal_seq)]);
+        }
+    }
+    if use_queue_fence {
+        if held {
+            worker_fence_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(queue_id, (false, false));
+            if last_signal_seq > 0 {
+                worker_event_seq()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(queue_id, last_signal_seq);
+            }
+        } else {
+            worker_fence_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(queue_id, (started, last_render_only));
         }
     }
 
@@ -2215,7 +2327,9 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
             for owed in &owed_list {
                 owed.recover();
             }
-            raise_at_least(&queue_event_for_handler, last_signal_seq);
+            if signal_queue_event {
+                raise_at_least(&queue_event_for_handler, last_signal_seq);
+            }
         } else {
             for owed in &owed_list {
                 owed.completed
@@ -2234,7 +2348,9 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         for (_, owed) in &job_flights {
             owed.recover();
         }
-        raise_at_least(&queue_event, last_signal_seq);
+        if signal_queue_event {
+            raise_at_least(&queue_event, last_signal_seq);
+        }
         ASYNC_OPEN_CBS.fetch_sub(1, AtomicOrdering::Release);
         single_ctx.retire_rings(end_serial);
         ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
@@ -2652,13 +2768,15 @@ impl Metal {
                 clear_worker_fence_state(queue_id);
             }
         }
-        let fence_seed = (queue.fence_started(), queue.last_enc_render());
+        let mut fence_seed = (queue.fence_started(), queue.last_enc_render());
 
         let want_worker_batch = should_use_worker_batch(
             async_cb_batch_enabled(),
             set_on_queue,
             fence_on_barrier,
             self.queue_fence_order,
+            use_queue_fence && queue_fence.is_some(),
+            leave_queue_fence.is_some(),
             self.side_min_dispatches,
         );
 
@@ -2669,8 +2787,8 @@ impl Metal {
                 initial_waits.push(pair);
             }
         }
-        let pending_event = queue.pending_event_seq();
-        let base_seq = queue.3.get();
+        let mut pending_event = queue.pending_event_seq();
+        let mut base_seq = queue.3.get();
 
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
@@ -2777,10 +2895,22 @@ impl Metal {
             }
             let base_serial = SERIAL.fetch_add(1, AtomicOrdering::AcqRel);
             let end_serial = base_serial + 1;
-            let prev = queue.3.get();
-            let next = queue.next_event_seq();
-            let wait_seq = prev;
-            let signal_seq = next;
+            let (wait_seq, signal_seq) = if use_queue_fence {
+                let wait = if pending_event > 0 {
+                    queue.mark_event_drained(pending_event);
+                    pending_event
+                } else {
+                    0
+                };
+                if has_passes || had_guest {
+                    queue.set_fence_started(true);
+                }
+                (wait, queue.3.get().saturating_add(1))
+            } else {
+                let prev = queue.3.get();
+                let next = queue.next_event_seq();
+                (prev, next)
+            };
             CbTarget::WorkerBatch(AsyncBatchPayload {
                 queue: SendObj(queue.0.clone()),
                 sets: batch_sets,
@@ -2795,6 +2925,9 @@ impl Metal {
                 final_signals: wrap(final_signals),
                 signal_count: work.signals.len(),
                 pass_count: work.passes.len(),
+                use_queue_fence,
+                queue_fence,
+                fence_seed,
             })
         } else {
             // PreAllocated: drain open batch CBs first so FIFO enqueue order on queue.0 is preserved.
@@ -2803,6 +2936,10 @@ impl Metal {
                     && ASYNC_PENDING.load(AtomicOrdering::Acquire) > 0)
             {
                 drain();
+                sync_queue_fence_state(queue);
+                fence_seed = (queue.fence_started(), queue.last_enc_render());
+                pending_event = queue.pending_event_seq();
+                base_seq = queue.3.get();
             }
 
             // 3. Coordinator: allocate 1 CB, attach residency sets + HW-RT wait, encode guest, enqueue.
@@ -3631,19 +3768,19 @@ mod tests {
         // v374/v375 smoking gun: every submit had final_signals (has_external_signal) and the
         // next often Wait'd that fence — old rule forced commit → cbs≈submits.
         assert!(
-            !open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, true),
+            !open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, true, false, false),
             "COALESCE: signal then wait must append into the open CB"
         );
         assert!(
-            open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, false),
+            open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, false, false, false),
             "without COALESCE, external signal+wait still splits CBs"
         );
         // Sequential queue-event timeline coalesces; a seq gap forces commit.
-        assert!(!open_batch_must_commit_before_job(0, 1, 160, 1, 1, false, false, true));
-        assert!(open_batch_must_commit_before_job(0, 1, 160, 1, 2, false, false, true));
+        assert!(!open_batch_must_commit_before_job(0, 1, 160, 1, 1, false, false, true, false, false));
+        assert!(open_batch_must_commit_before_job(0, 1, 160, 1, 2, false, false, true, false, false));
         // Pass cap and explicit flush path: over-cap commits; Flush is separate (drain/wait).
-        assert!(open_batch_must_commit_before_job(155, 10, 160, 5, 5, true, true, true));
-        assert!(!open_batch_must_commit_before_job(150, 6, 160, 5, 5, true, true, true));
+        assert!(open_batch_must_commit_before_job(155, 10, 160, 5, 5, true, true, true, false, false));
+        assert!(!open_batch_must_commit_before_job(150, 6, 160, 5, 5, true, true, true, false, false));
     }
 
     #[test]
@@ -3668,6 +3805,8 @@ mod tests {
                 has_ext && passes_encoded > 0,
                 has_waits,
                 true,
+                false,
+                false,
             ) {
                 commits += 1;
                 passes_encoded = 0;
@@ -3698,6 +3837,8 @@ mod tests {
                 has_ext,
                 has_waits,
                 false,
+                false,
+                false,
             ) {
                 commits += 1;
                 passes_encoded = 0;
@@ -3718,10 +3859,10 @@ mod tests {
         // across a 150-pass burst; only an over-cap append forces a split.
         let max_passes = 160;
         assert!(!open_batch_must_commit_before_job(
-            150, 10, max_passes, 5, 5, true, true, true
+            150, 10, max_passes, 5, 5, true, true, true, false, false
         ));
         assert!(open_batch_must_commit_before_job(
-            155, 10, max_passes, 5, 5, true, true, true
+            155, 10, max_passes, 5, 5, true, true, true, false, false
         ));
         // Simulate 211 passes in ~10-pass submits under COALESCE: at most 2 commits + Flush.
         let mut passes_encoded = 0usize;
@@ -3738,6 +3879,8 @@ mod tests {
                 true,
                 passes_encoded > 0,
                 true,
+                false,
+                false,
             ) {
                 commits += 1;
                 passes_encoded = 0;
@@ -3755,13 +3898,16 @@ mod tests {
     #[test]
     fn hw_rt_submits_append_into_worker_batch_without_draining_or_splitting() {
         // HW-RT submits stay inside WorkerBatch instead of draining to PreAllocated.
-        assert!(should_use_worker_batch(true, true, false, false, 0));
+        assert!(should_use_worker_batch(true, true, false, false, false, false, 0));
+        // QUEUE_FENCE_ORDER=1 is allowed when the persistent queue fence is active and not leaving.
+        assert!(should_use_worker_batch(true, true, false, true, true, false, 0));
         // Fail-closed exclusions stay intact.
-        assert!(!should_use_worker_batch(false, true, false, false, 0));
-        assert!(!should_use_worker_batch(true, false, false, false, 0));
-        assert!(!should_use_worker_batch(true, true, true, false, 0));
-        assert!(!should_use_worker_batch(true, true, false, true, 0));
-        assert!(!should_use_worker_batch(true, true, false, false, 1));
+        assert!(!should_use_worker_batch(false, true, false, false, false, false, 0));
+        assert!(!should_use_worker_batch(true, false, false, false, false, false, 0));
+        assert!(!should_use_worker_batch(true, true, true, false, false, false, 0));
+        assert!(!should_use_worker_batch(true, true, false, true, false, false, 0)); // missing qf
+        assert!(!should_use_worker_batch(true, true, false, true, true, true, 0)); // leaving qf
+        assert!(!should_use_worker_batch(true, true, false, false, false, false, 1));
 
         // Interleaved HW-RT submits (carrying `hw_rt_wait`, not guest `initial_waits`) append into
         // the open WorkerBatch CB even when `COALESCE=0` and `SAME_QUEUE_MERGE=0`.
@@ -3776,6 +3922,21 @@ mod tests {
             true,
             false,
             false,
+            false,
+            false,
+        ));
+        // Same under QUEUE_FENCE_ORDER=1 (`wait_seq == 0` steady state).
+        assert!(!open_batch_must_commit_before_job(
+            12,
+            8,
+            max_passes,
+            1,
+            0,
+            true,
+            false,
+            false,
+            true,
+            true,
         ));
     }
 
@@ -3792,13 +3953,34 @@ mod tests {
         let (max_passes, wait_us, min_inflight) = async_cb_batch_defaults_for(false, true);
         assert_eq!((max_passes, wait_us, min_inflight), (96, 1500, 1));
         assert!(!open_batch_must_commit_before_job(
-            16, 8, max_passes, 7, 7, true, true, true
+            16, 8, max_passes, 7, 7, true, true, true, false, false
         ));
         assert!(open_batch_must_commit_before_job(
-            16, 8, max_passes, 7, 8, true, true, true
+            16, 8, max_passes, 7, 8, true, true, true, false, false
         ));
         assert!(open_batch_must_commit_before_job(
-            90, 8, max_passes, 7, 7, true, true, true
+            90, 8, max_passes, 7, 7, true, true, true, false, false
+        ));
+
+        // Queue-fence-ordered batch rules: steady-state `wait_seq == 0` merges even with
+        // `last_signal_seq > 0`, while mode flips, `wait_seq > 0` drains, and pass caps split.
+        assert!(!open_batch_must_commit_before_job(
+            16, 8, max_passes, 1, 0, true, true, true, true, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            16, 8, max_passes, 1, 0, true, true, false, true, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            16, 8, max_passes, 1, 1, false, false, true, true, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            16, 8, max_passes, 1, 0, false, false, true, true, false
+        ));
+        assert!(open_batch_must_commit_before_job(
+            16, 8, max_passes, 1, 0, false, false, true, false, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            90, 8, max_passes, 1, 0, false, false, true, true, true
         ));
 
         // Thread-local override round-trip.
@@ -3807,5 +3989,166 @@ mod tests {
         TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(Some(false)));
         assert!(!async_cb_same_queue_merge_enabled());
         TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(None));
+    }
+
+    /// `BAREMETAL_QUEUE_FENCE_ORDER=1` + `BAREMETAL_ASYNC_CB_BATCH=1`:
+    /// 1. Consecutive dependent compute submits coalesce in WorkerBatch without raising `queue.2`.
+    /// 2. Cross-queue wait commits queue 1's open QFO batch CB before queue 2 waits (zero deadlock).
+    /// 3. Empty signal-only submit relays `qf` cleanly (fresh CB and open CB) without dropping work.
+    /// 4. `drain()` + `sync_queue_fence_state()` reflects exact `(fence_started, last_enc_render)`.
+    #[test]
+    fn async_encode_worker_batch_under_queue_fence_order_merges_orders_and_syncs_state() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{ColorTarget, GraphicsBackend, Pass, PassSubmission, RenderPass};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 4096;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q1 = m.create_queue().unwrap();
+        let q2 = m.create_queue().unwrap();
+        if !q1.is_ordered() || !q2.is_ordered() {
+            return;
+        }
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let mid = m.create_fence(0).unwrap();
+        let relay = m.create_fence(0).unwrap();
+        let done = m.create_fence(0).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 3, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let set = |i: usize, f: &dyn Fn(usize) -> u32| {
+            // SAFETY: GPU idle before submit.
+            (0..N).for_each(|j| unsafe { at(i).add(j).write_volatile(f(j)) });
+        };
+        let get = |i: usize, j: usize| -> u32 {
+            // SAFETY: after fence wait.
+            unsafe { at(i).add(j).read_volatile() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let step = |src: usize, dst: usize, mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(src))
+                .address(gpu(dst)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        set(0, &(|i| i as u32));
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+
+        let merged_before = BATCH_JOBS_MERGED.load(AtomicOrdering::Relaxed);
+        let committed_before = BATCH_COMMITTED.load(AtomicOrdering::Relaxed);
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        TEST_ASYNC_CB_BATCH.with(|c| c.set(Some(true)));
+
+        // 1. 4 dependent submits on q1 under QFO + WorkerBatch.
+        let d1 = [step(0, 1, 2, 1)]; // b = 2a + 1
+        let d2 = [step(1, 2, 3, 0)]; // c = 3b
+        let d3 = [step(2, 1, 1, 0)]; // b = c
+        let d4 = [step(1, 2, 1, 0)]; // c = b
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d1)], signals: &[] }).unwrap();
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d2)], signals: &[] }).unwrap();
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d3)], signals: &[] }).unwrap();
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d4)], signals: &[(&done, 1)] }).unwrap();
+        assert!(m.wait(&done, 1, 5_000), "QFO WorkerBatch compute chain timed out");
+        drain();
+        sync_queue_fence_state(&q1);
+
+        let merged_delta = BATCH_JOBS_MERGED.load(AtomicOrdering::Relaxed) - merged_before;
+        let committed_delta = BATCH_COMMITTED.load(AtomicOrdering::Relaxed) - committed_before;
+        assert_eq!(merged_delta, 4, "all 4 QFO submits must route through WorkerBatch");
+        assert!(
+            committed_delta < merged_delta,
+            "QFO WorkerBatch must coalesce consecutive submits (committed={committed_delta}, merged={merged_delta})"
+        );
+        assert_eq!(q1.order_state().1, 0, "QFO WorkerBatch must not raise queue.2 shared event");
+        assert!(q1.fence_started(), "sync_queue_fence_state must report fence_started=true");
+        assert!(!q1.last_enc_render(), "compute-ending batch must report last_enc_render=false");
+        for j in 0..N {
+            let expect = 3 * (2 * j as u32 + 1);
+            assert_eq!(get(1, j), expect, "b[{j}]");
+            assert_eq!(get(2, j), expect, "c[{j}]");
+        }
+
+        // 2. Empty signal-only submit on a fresh QFO WorkerBatch CB (must relay qf via blit)
+        //    followed by dependent compute work!
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+        let d_pre = [step(0, 1, 2, 1)]; // b = 2a + 1
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d_pre)], signals: &[] }).unwrap();
+        drain(); // Commit CB so the next empty signal-only submit opens a fresh CB with started=true!
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[], signals: &[(&relay, 1)] }).unwrap();
+        let d_post = [step(1, 2, 4, 0)]; // c = 4b
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d_post)], signals: &[(&done, 2)] }).unwrap();
+        assert!(m.wait(&relay, 1, 5_000), "QFO WorkerBatch empty signal relay timed out");
+        assert!(m.wait(&done, 2, 5_000), "QFO WorkerBatch work after empty signal timed out");
+        drain();
+        sync_queue_fence_state(&q1);
+        assert_eq!(q1.order_state().1, 0, "empty signal relay must not raise queue.2");
+        assert!(q1.fence_started());
+        for j in 0..N {
+            assert_eq!(get(2, j), 4 * (2 * j as u32 + 1), "c[{j}] after relay");
+        }
+
+        // 3. Cross-queue wait: q1 writes b = 2a + 1 and signals `mid` (open QFO batch CB),
+        //    q2 waits on `mid` and computes c = 5b (must commit q1's open CB first -> zero deadlock).
+        set(1, &(|_| 0));
+        set(2, &(|_| 0));
+        let d_q1 = [step(0, 1, 2, 1)];
+        let d_q2 = [step(1, 2, 5, 0)];
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d_q1)], signals: &[(&mid, 1)] }).unwrap();
+        m.submit_passes(&q2, &PassSubmission { waits: &[(&mid, 1)], passes: &[Pass::Compute(&d_q2)], signals: &[(&done, 3)] }).unwrap();
+        assert!(m.wait(&done, 3, 5_000), "cross-queue wait on QFO WorkerBatch deadlocked/timed out");
+        drain();
+        sync_queue_fence_state(&q1);
+        sync_queue_fence_state(&q2);
+        assert_eq!(q1.order_state().1, 0);
+        assert_eq!(q2.order_state().1, 0);
+        for j in 0..N {
+            assert_eq!(get(2, j), 5 * (2 * j as u32 + 1), "cross-queue c[{j}]");
+        }
+
+        // 4. Render-ending QFO WorkerBatch CB carries `last_enc_render = true` through drain + sync.
+        let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let clear = Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &tex, clear: Some([0.0, 0.0, 1.0, 1.0]) }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        });
+        m.submit_passes(&q1, &PassSubmission { waits: &[], passes: &[clear], signals: &[(&done, 4)] }).unwrap();
+        assert!(m.wait(&done, 4, 5_000), "render-ending QFO WorkerBatch timed out");
+        drain();
+        sync_queue_fence_state(&q1);
+        assert!(q1.fence_started(), "render-ending QFO batch must keep fence_started=true");
+        assert!(q1.last_enc_render(), "render-ending QFO batch must sync last_enc_render=true");
+        let mut px = vec![0u8; 4 * 4 * 4];
+        m.read_texture(&tex, 0, 0, &mut px, 16, 0);
+        assert_eq!(&px[..4], &[0, 0, 255, 255]);
+
+        TEST_ASYNC_CB_BATCH.with(|c| c.set(None));
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
     }
 }
