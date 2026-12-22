@@ -4629,7 +4629,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.shared_table_dedup = Some(dedup);
     }
 
-    fn held_textures_epoch(&self) -> u64 {
+    pub(in crate::native) fn held_textures_epoch(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |v: u64| {
             h ^= v;
@@ -6097,7 +6097,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 tracing::warn!(index, key, "BAREMETAL_ENSURE_FAST=verify: cached non-texture became texture");
             }
             let mut would_change = false;
-            let shown = heap.shows_at(index) == Some(key)
+            let shows_key = heap.shows_at(index) == Some(key);
+            let shown = shows_key
                 && self.host.texture_at(key).is_some()
                 && mir == "mir=ok";
             if !shown {
@@ -6106,7 +6107,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
                 self.make_for_heap_read(key, placed);
-                let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                // Do not clobber a slot currently showing a different live texture for an in-flight
+                // GPU frame; `batch_tables` mirrors `mir=rec_stale` in submission order.
+                let skip_stale_mirror =
+                    mir == "mir=rec_stale" && !covered && !evicted && !shows_key;
+                let now = if skip_stale_mirror {
+                    false
+                } else {
+                    self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
+                };
                 found.made += usize::from(now);
                 found.still_null += usize::from(!now);
                 let n = bake[2].fetch_add(1, Relaxed);
@@ -6145,26 +6154,33 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.heap_read.insert(key, stamp);
             let serial = self.budget.serial.saturating_add(1);
             let mut queue_upload = false;
+            let mut owner_size = 0u64;
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
                 self.budget.touch_lru(owner, serial);
                 let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                 if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                     queue_upload = true;
-                    found.not_uploaded += 1;
-                    let n = bake[3].fetch_add(1, Relaxed);
-                    if n < 64 || n.is_power_of_two() {
-                        tracing::warn!(
-                            pipeline,
-                            index,
-                            key = format!("{key:#x}"),
-                            not_uploaded = n + 1,
-                            "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
-                        );
-                    }
+                    owner_size = t.info.size as u64;
                 }
             }
+            if queue_upload
+                && placed.is_some_and(|(pa, _)| self.overlaps_live_gpu_written(owner, pa, owner_size))
+            {
+                queue_upload = false;
+            }
             if queue_upload {
+                found.not_uploaded += 1;
+                let n = bake[3].fetch_add(1, Relaxed);
+                if n < 64 || n.is_power_of_two() {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        not_uploaded = n + 1,
+                        "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
+                    );
+                }
                 would_change = true;
                 self.unloaded.insert(owner);
             }
@@ -6458,7 +6474,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
                     self.make_for_heap_read(key, placed);
-                    let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                    // Do not clobber a slot currently showing a different live texture for an
+                    // in-flight GPU frame; `batch_tables` mirrors `mir=rec_stale` in submit order.
+                    let skip_stale_mirror =
+                        mir == "mir=rec_stale" && !covered && !evicted && !shows_key;
+                    let now = if skip_stale_mirror {
+                        false
+                    } else {
+                        self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
+                    };
                     found.made += usize::from(now);
                     found.still_null += usize::from(!now);
                     let n = bake[2].fetch_add(1, Relaxed);
@@ -6500,26 +6524,35 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.heap_read.insert(key, stamp);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
+                let mut owner_size = 0u64;
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = serial;
                     self.budget.touch_lru(owner, serial);
                     let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                     if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                         queue_upload = true;
-                        found.not_uploaded += 1;
-                        let n = bake[3].fetch_add(1, Relaxed);
-                        if n < 64 || n.is_power_of_two() {
-                            tracing::warn!(
-                                pipeline,
-                                index,
-                                key = format!("{key:#x}"),
-                                not_uploaded = n + 1,
-                                "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
-                            );
-                        }
+                        owner_size = t.info.size as u64;
                     }
                 }
+                if queue_upload
+                    && placed.is_some_and(|(pa, _)| {
+                        self.overlaps_live_gpu_written(owner, pa, owner_size)
+                    })
+                {
+                    queue_upload = false;
+                }
                 if queue_upload {
+                    found.not_uploaded += 1;
+                    let n = bake[3].fetch_add(1, Relaxed);
+                    if n < 64 || n.is_power_of_two() {
+                        tracing::warn!(
+                            pipeline,
+                            index,
+                            key = format!("{key:#x}"),
+                            not_uploaded = n + 1,
+                            "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
+                        );
+                    }
                     self.unloaded.insert(owner);
                 }
                 let version = self.host.resource_version(key);
@@ -6586,6 +6619,31 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         found
     }
 
+    /// Whether `[address, address + size)` overlaps any live GPU-written or render-target texture
+    /// (other than `skip_key`), so CPU upload from title memory would overwrite live GPU contents.
+    fn overlaps_live_gpu_written(&self, skip_key: usize, address: u64, size: u64) -> bool {
+        let end = address.saturating_add(size.max(1));
+        if self.at_memory.get(&(address as usize)).is_some_and(|ks| {
+            ks.iter().any(|&ok| {
+                ok != skip_key
+                    && self
+                        .textures
+                        .get(&ok)
+                        .is_some_and(|t| t.gpu_written || t.info.render_target())
+            })
+        }) {
+            return true;
+        }
+        self.textures.iter().any(|(&ok, t)| {
+            if ok == skip_key || !(t.gpu_written || t.info.render_target()) {
+                return false;
+            }
+            let o = t.info.memory as u64;
+            let o_end = o.saturating_add(t.info.size.max(1) as u64);
+            o < end && o_end > address
+        })
+    }
+
     /// Texture `key` (a placed description at `placed`'s address, or a resource object) on the
     /// host again for a heap-indexed read: a covered copy is placed again (the title still reads
     /// it, so the placement that covered it does not cover it again), an evicted or pending one
@@ -6618,6 +6676,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     return;
                 };
+                if self.alias_placed(address, key, &info) {
+                    let owner = *self.placed.entry(address).or_insert((key, pool_id));
+                    self.placed_reach = self.placed_reach.max(info.size as u64);
+                    if owner.0 != key {
+                        self.covered.insert(key, owner.0);
+                    }
+                    return;
+                }
+                // Never create or queue a CPU upload from title memory for a placed view whose
+                // range overlaps a live GPU-written or render-target texture: title memory lacks
+                // GPU results and an unfenced CPU `replaceRegion` would clobber live GPU contents.
+                if self.overlaps_live_gpu_written(key, address, info.size as u64) {
+                    return;
+                }
                 // Released with its pool like any placement, unless another owns the address now
                 // (then it goes as a covered copy once no heap-indexed draw names it).
                 let owner = *self.placed.entry(address).or_insert((key, pool_id));
@@ -6625,12 +6697,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if owner.0 != key {
                     self.covered.insert(key, owner.0);
                 }
-                if !self.alias_placed(address, key, &info) {
-                    if !self.textures.contains_key(&key) && !self.copies_of.contains_key(&key) {
-                        self.texture_created(key, info);
-                    }
-                    self.realize(key);
+                if !self.textures.contains_key(&key) && !self.copies_of.contains_key(&key) {
+                    self.texture_created(key, info);
                 }
+                self.realize(key);
             }
             Some(_) => {}
             None => {
@@ -9054,5 +9124,111 @@ mod tests {
         assert_eq!(t.held_scanned.len(), SEG_COUNT);
 
         drop((bufs, views));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_sources_skips_out_of_order_mirror_index_on_rec_stale_different_key() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let tex_a = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let tex_b =
+            crate::resource::test_texture_at(base + 2048, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key_a = tex_a as usize;
+        let key_b = tex_b as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let index = 2usize;
+        let handle = start + index as u64 * 32;
+
+        t.host.register_texture(key_a, &Rc::new(11));
+        t.host.register_texture(key_b, &Rc::new(22));
+        crate::descriptor::record(handle, View::Shader(key_a, None));
+        assert!(t.host.mirror(handle).is_ok_and(|done| done));
+        assert_eq!(heap.shows_at(index), Some(key_a));
+
+        // Title CPU overwrites slot 2 with a different texture `key_b` before `batch_tables` runs.
+        crate::descriptor::record(handle, View::Shader(key_b, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, index, Some(key_b)).1, "mir=rec_stale");
+        assert!(!t.host.is_covered(key_b) && !t.host.is_evicted(key_b));
+
+        // Both FastMode::On and FastMode::Off must leave `key_a` intact (no out-of-order clobber).
+        let on = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on.made, 0);
+        assert_eq!(heap.shows_at(index), Some(key_a), "FastMode::On must not clobber live key_a on mir=rec_stale");
+        let off = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(off.made, 0);
+        assert_eq!(heap.shows_at(index), Some(key_a), "FastMode::Off must not clobber live key_a on mir=rec_stale");
+
+        // Positive control: a covered texture IS still revived and mirrored.
+        let words_b = crate::resource::texture_desc(tex_b).unwrap();
+        let info_b = crate::resource::placed_info(base + 2048, &words_b).unwrap();
+        t.host.cover_texture(key_b);
+        t.pending.insert(key_b, info_b);
+        assert!(t.host.is_covered(key_b));
+        let revived = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(revived.made, 1);
+        assert_eq!(heap.shows_at(index), Some(key_b), "covered texture must still revive and mirror");
+
+        drop((memory, slots));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn make_for_heap_read_skips_unloaded_upload_overlapping_live_gpu_written_target() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_formats::texture::Swizzle;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut pool_mem = vec![0u8; 128 * 1024];
+        let va = 0x40_0000usize;
+        let pool = PoolInfo {
+            id: 31,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: pool_mem.len(),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let rt_res = crate::resource::test_texture_at(va as u64, (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let rt_words = crate::resource::texture_desc(rt_res).unwrap();
+        let rt_info = crate::resource::placed_info(va as u64, &rt_words).unwrap();
+        let rt_key = rt_res as usize;
+        t.texture_created(rt_key, rt_info);
+        assert!(t.realize(rt_key));
+        t.gpu_written(rt_key);
+
+        // Non-aliasable placed view overlapping the live GPU-written range `[va, va + 4096)`.
+        let overlap_va = (va + 1024) as u64;
+        let pl_res = crate::resource::test_texture_at(overlap_va, (32, 32), 1, 41, Swizzle::LINEAR.0, 0);
+        let pl_words = crate::resource::texture_desc(pl_res).unwrap();
+        let pl_key = super::super::placed_key(overlap_va, &pl_words);
+        t.make_for_heap_read(pl_key, Some((overlap_va, pl_words)));
+        assert!(
+            t.host.texture_at(pl_key).is_none(),
+            "placed view overlapping live GPU-written texture must not be created from title memory"
+        );
+        assert!(!t.textures.contains_key(&pl_key));
+        assert!(!t.unloaded.contains(&pl_key));
+
+        // Positive control: a disjoint placed view in the same pool still realizes cleanly.
+        let clean_va = (va + 65536) as u64;
+        let ok_res = crate::resource::test_texture_at(clean_va, (32, 32), 1, 41, Swizzle::LINEAR.0, 0);
+        let ok_words = crate::resource::texture_desc(ok_res).unwrap();
+        let ok_key = super::super::placed_key(clean_va, &ok_words);
+        t.make_for_heap_read(ok_key, Some((clean_va, ok_words)));
+        assert!(
+            t.host.texture_at(ok_key).is_some(),
+            "positive control: non-overlapping placed texture must still realize"
+        );
+
+        drop(pool_mem);
     }
 }
