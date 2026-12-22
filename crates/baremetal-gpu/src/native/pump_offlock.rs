@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Mode {
@@ -57,9 +57,11 @@ pub(super) fn leave_flush() {
 }
 
 static DEFERRED: AtomicBool = AtomicBool::new(false);
+/// Process-wide active `submit_now` coalesce depth (paired with `DEFERRED` via `SeqCst` so no
+/// unrelated thread steals a deferred refresh mid-submit and no flush is lost across threads).
+static COALESCE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static COALESCE_DEPTH: Cell<u32> = const { Cell::new(0) };
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static TEST_MODE: Cell<Option<Mode>> = const { Cell::new(None) };
@@ -68,40 +70,39 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn set_test_mode(mode: Option<Mode>) {
     TEST_MODE.with(|c| c.set(mode));
-    DEFERRED.store(false, Ordering::Release);
-    COALESCE_DEPTH.with(|d| d.set(0));
+    DEFERRED.store(false, Ordering::SeqCst);
+    COALESCE_ACTIVE.store(0, Ordering::SeqCst);
     FLUSHING.with(|f| f.set(false));
 }
 
 pub(super) fn mark_deferred() {
-    DEFERRED.store(true, Ordering::Release);
+    DEFERRED.store(true, Ordering::SeqCst);
 }
 
 pub(super) fn clear_deferred() {
-    DEFERRED.store(false, Ordering::Release);
+    DEFERRED.store(false, Ordering::SeqCst);
 }
 
 pub(super) fn deferred() -> bool {
     DEFERRED.load(Ordering::Acquire)
 }
 
-/// Begin coalescing deferred pumps for one `submit_now` (nested-safe).
-pub(super) fn begin_coalesce() {
+/// Begin coalescing deferred pumps for one `submit_now` (nested-safe, cross-thread visible).
+/// Returns `true` when this guard incremented `COALESCE_ACTIVE` and must pair with [`end_coalesce`].
+pub(super) fn begin_coalesce() -> bool {
     if !enabled() {
-        return;
+        return false;
     }
-    COALESCE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    COALESCE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    true
 }
 
 pub(super) fn end_coalesce() {
-    if !enabled() {
-        return;
-    }
-    COALESCE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    let _ = COALESCE_ACTIVE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
 }
 
-fn coalesce_active() -> bool {
-    COALESCE_DEPTH.with(|d| d.get() > 0)
+pub(super) fn coalesce_active() -> bool {
+    COALESCE_ACTIVE.load(Ordering::SeqCst) > 0
 }
 
 /// Take a deferred refresh if coalesce is not holding it. False when nothing to do, or when
@@ -113,7 +114,7 @@ pub(super) fn take_deferred_for_flush() -> bool {
     if coalesce_active() {
         return false;
     }
-    DEFERRED.swap(false, Ordering::AcqRel)
+    DEFERRED.swap(false, Ordering::SeqCst)
 }
 
 /// Pure model of locked vs offlock refresh timing for offline check + synthetic hold estimate.
@@ -413,7 +414,7 @@ mod tests {
     fn coalesce_depth_defers_flush_until_end() {
         set_test_mode(Some(Mode::On));
         assert!(should_defer());
-        begin_coalesce();
+        assert!(begin_coalesce());
         mark_deferred();
         assert!(!take_deferred_for_flush(), "coalesce holds the bit");
         assert!(deferred());
@@ -421,5 +422,38 @@ mod tests {
         assert!(take_deferred_for_flush());
         assert!(!deferred());
         set_test_mode(None);
+    }
+
+    #[test]
+    fn coalesce_is_visible_across_threads_so_other_threads_never_steal_deferred_pump() {
+        set_test_mode(Some(Mode::On));
+        assert!(begin_coalesce());
+        assert!(coalesce_active());
+        let stolen = std::thread::spawn(|| {
+            set_test_mode_thread_only(Some(Mode::On));
+            mark_deferred();
+            let took = take_deferred_for_flush();
+            set_test_mode_thread_only(None);
+            took
+        })
+        .join()
+        .expect("worker thread");
+        assert!(
+            !stolen,
+            "unrelated thread must not steal deferred refresh while submit_now coalesce is active"
+        );
+        assert!(deferred());
+        end_coalesce();
+        assert!(!coalesce_active());
+        assert!(
+            take_deferred_for_flush(),
+            "ending submit coalesce must observe and flush the deferred refresh"
+        );
+        assert!(!deferred());
+        set_test_mode(None);
+    }
+
+    fn set_test_mode_thread_only(mode: Option<Mode>) {
+        TEST_MODE.with(|c| c.set(mode));
     }
 }

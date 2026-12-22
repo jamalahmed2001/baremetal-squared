@@ -233,7 +233,13 @@ impl Drop for TitleGuard {
                 && let Some(t) = guard.as_mut()
             {
                 if super::pump_offlock::should_defer() {
-                    // s344: charge Hold* without refresh/pump; flush after unlock (or coalesce).
+                    // Publish completed fence values before unlock (<5 us, no pump/remirror) so
+                    // fence waiters never starve while heavy `pump()` is deferred or coalesced.
+                    let _fences = Timer::new(Metric::TimerFences);
+                    for (fence, value) in t.0.completed() {
+                        crate::fence::sync_host(fence as This, value);
+                    }
+                    note_timer_fence_sync();
                     let _ = REFRESH_DUE.swap(false, Ordering::AcqRel);
                     REFRESH_DEFERS.store(0, Ordering::Release);
                     super::pump_offlock::mark_deferred();
@@ -299,8 +305,9 @@ impl Drop for TitleGuard {
     }
 }
 
-/// After TITLE unlock: run one deferred `refresh` under HoldTimer, unless `submit_now` coalesce
-/// still holds the bit for a single end-of-submit flush.
+/// After TITLE unlock: run one deferred `refresh` under HoldTimer when uncontended, unless
+/// `submit_now` coalesce still holds the bit for the submit boundary. Never blocks a title thread
+/// on a contended `TITLE`: re-arms `REFRESH_DUE` and wakes the timer so the active holder services it.
 fn flush_deferred_pump() {
     if !super::pump_offlock::take_deferred_for_flush() {
         return;
@@ -313,7 +320,11 @@ fn flush_deferred_pump() {
     }
     super::pump_offlock::enter_flush();
     let _leave = LeaveFlush;
-    let mut guard = lock(Metric::HoldTimer);
+    let Some(mut guard) = try_lock_kind(Metric::HoldTimer) else {
+        REFRESH_DUE.store(true, Ordering::Release);
+        super::timer_wake::wake();
+        return;
+    };
     if let Some(t) = guard.as_mut() {
         frame_time::count(Metric::TimerTicks, 1);
         refresh(&mut t.0);
@@ -321,11 +332,13 @@ fn flush_deferred_pump() {
 }
 
 /// Coalesce deferred offlock pumps for the duration of [`submit_now`].
-struct SubmitPumpCoalesce;
+struct SubmitPumpCoalesce(bool);
 impl Drop for SubmitPumpCoalesce {
     fn drop(&mut self) {
-        super::pump_offlock::end_coalesce();
-        flush_deferred_pump();
+        if self.0 {
+            super::pump_offlock::end_coalesce();
+            flush_deferred_pump();
+        }
     }
 }
 
@@ -2347,8 +2360,7 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
     drop(order_wait);
     // s344: coalesce REFRESH_DUE offlock flushes across HoldSync takes into one end flush
     // (submit_synced already pumps under HoldSubmit before we return to the guest).
-    super::pump_offlock::begin_coalesce();
-    let _coalesce = SubmitPumpCoalesce;
+    let _coalesce = SubmitPumpCoalesce(super::pump_offlock::begin_coalesce());
     // Cap mid-frame global CB flights strictly outside `TITLE.lock()` (single atomic load fast path
     // below 42; drains to 38 when a single heavy frame approaches AGX's ~48-CB cliff).
     baremetal_metal::gfx::pace_submit_flights();
@@ -2554,6 +2566,20 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
         } else {
             // Coalesced Signals only arrive from the submit worker (unlocked sync already done).
             t.submit_with_signals(queue as usize, segments, signals);
+        }
+        // `submit_*` above already ran `t.pump()`. When PUMP_OFFLOCK deferred a refresh during
+        // `HoldSync` (or `REFRESH_DUE` arrived mid-submit), publish completed fences here and
+        // clear `DEFERRED` so `SubmitPumpCoalesce::drop` skips a duplicate `HoldTimer` re-lock.
+        if super::pump_offlock::enabled()
+            && (super::pump_offlock::deferred() || REFRESH_DUE.load(Ordering::Acquire))
+        {
+            let _fences = Timer::new(Metric::TimerFences);
+            for (fence, value) in t.completed() {
+                crate::fence::sync_host(fence as This, value);
+            }
+            note_timer_fence_sync();
+            REFRESH_DUE.store(false, Ordering::Release);
+            super::pump_offlock::clear_deferred();
         }
         t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
@@ -3451,6 +3477,77 @@ fn pump_offlock_refresh_after_unlock_still_syncs_fence() {
         11,
         "PUMP_OFFLOCK must sync fences after unlock before returning to the guest"
     );
+    assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn pump_offlock_publishes_fences_during_coalesce_and_does_not_block_contended_flush() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REFRESH_DUE.store(false, Ordering::Release);
+            super::pump_offlock::set_test_mode(None);
+            super::pump_offlock::clear_deferred();
+        }
+    }
+    let _reset = Reset;
+    super::pump_offlock::set_test_mode(Some(super::pump_offlock::Mode::On));
+    let iid = crate::object::guid(
+        0x0a753dcf,
+        0xc4d8,
+        0x4b91,
+        [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    );
+    let mut fence = std::ptr::null();
+    assert_eq!(
+        crate::fence::create(std::ptr::null(), 0, 0, &iid, &mut fence),
+        crate::object::S_OK
+    );
+
+    // 1. While submit_now coalesce is active, dropping a HoldSync-like lock with REFRESH_DUE
+    //    must STILL publish completed fence values immediately (zero fence-waiter starvation)
+    //    while keeping `deferred == true` so heavy `pump()` stays coalesced until submit end.
+    let active = super::pump_offlock::begin_coalesce();
+    assert!(active);
+    with_title(|t| {
+        t.signal_cpu(fence as usize, 0, 23);
+        assert_eq!(crate::fence::value(fence), 0);
+        REFRESH_DUE.store(true, Ordering::Release);
+    });
+    assert_eq!(
+        crate::fence::value(fence),
+        23,
+        "deferred drop during coalesce must still publish completed fences immediately"
+    );
+    assert!(
+        super::pump_offlock::deferred(),
+        "heavy pump must remain deferred while submit coalesce is active"
+    );
+    super::pump_offlock::end_coalesce();
+
+    // 2. When TITLE is contended, `flush_deferred_pump()` must NOT block waiting on `TITLE`:
+    //    it re-arms `REFRESH_DUE` so the active holder services it on drop.
+    let holder = lock(Metric::HoldResource);
+    let flushed_without_blocking = std::thread::spawn(|| {
+        super::pump_offlock::set_test_mode(Some(super::pump_offlock::Mode::On));
+        super::pump_offlock::mark_deferred();
+        flush_deferred_pump();
+        let rearmed = REFRESH_DUE.load(Ordering::Acquire);
+        super::pump_offlock::set_test_mode(None);
+        rearmed
+    })
+    .join()
+    .expect("contended flush must return immediately without deadlocking on TITLE");
+    assert!(
+        flushed_without_blocking,
+        "contended flush_deferred_pump must re-arm REFRESH_DUE when TITLE is held"
+    );
+    drop(holder);
     assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }
 
