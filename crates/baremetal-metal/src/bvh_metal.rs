@@ -675,17 +675,37 @@ const MAX_TRACKED_WRITE_SPANS: usize = 4096;
 /// Result of querying [`GpuBufferWriteTracker`] for a byte range `[gpu_start, gpu_end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RangeWriteStatus {
-    /// True if any overlapping GPU write (or unbounded/evicted write) occurred after `since_epoch`.
+    /// True if any overlapping GPU write (explicit, unbounded, or evicted) occurred after `since_epoch`.
     pub(crate) written_since: bool,
     /// Highest submission completion serial (`crate::gfx::work_done` mark) among all overlapping
-    /// (or unbounded/evicted) GPU writes across tracker history (`0` if never GPU-written).
+    /// (explicit, unbounded, or evicted) GPU writes across tracker history (`0` if never GPU-written).
     pub(crate) latest_serial: u64,
+    /// True if an overlapping **explicit bounded** (or evicted) GPU write occurred after `since_epoch`.
+    pub(crate) explicit_written_since: bool,
+    /// Highest completion serial among overlapping **explicit bounded** (or evicted) GPU writes (`0` if none).
+    pub(crate) explicit_latest_serial: u64,
+}
+
+/// Consecutive completed unbounded GPU write cycles with bit-for-bit identical quiescent digests
+/// required before a dynamic BLAS is proven untouched by unrelated unbounded compute passes.
+const UNBOUNDED_STABLE_CYCLES: u32 = 2;
+
+/// Per-BLAS post-GPU-completion stability state used when unrelated unbounded GPU writes occur
+/// every frame (e.g., raw-bindless lighting/culling/GI compute passes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BlasUnboundedProof {
+    /// Unbounded GPU write serial we wait to complete before crediting the next clean cycle.
+    pending_serial: u64,
+    /// Consecutive completed unbounded GPU cycles with bit-for-bit identical digests.
+    clean_cycles: u32,
 }
 
 /// Fail-closed GPU buffer write-span tracker keyed on Metal GPU virtual address ranges `[start, end)`.
 ///
-/// Unbounded/untracked writes and evicted spans advance monotonic watermarks so queries fail closed
-/// rather than skipping a refit when a GPU write could overlap or still be in flight.
+/// Deduplicates repeated writes to the same `(gpu_start, gpu_end)` interval so steady-state frame
+/// loops do not trigger false ring eviction. Unbounded/untracked writes and evicted spans advance
+/// monotonic watermarks so queries fail closed rather than skipping a refit when a GPU write could
+/// overlap or still be in flight.
 #[derive(Default)]
 pub(crate) struct GpuBufferWriteTracker {
     epoch: u64,
@@ -693,14 +713,19 @@ pub(crate) struct GpuBufferWriteTracker {
     unbounded_serial: u64,
     evicted_epoch: u64,
     evicted_serial: u64,
-    /// `(gpu_start, gpu_end, epoch, submit_mark)`
-    spans: VecDeque<(u64, u64, u64, u64)>,
+    /// Deduplicated `(gpu_start, gpu_end) -> (epoch, submit_mark)` table.
+    spans: HashMap<(u64, u64), (u64, u64)>,
 }
 
 impl GpuBufferWriteTracker {
     #[inline]
     pub(crate) fn current_epoch(&self) -> u64 {
         self.epoch
+    }
+
+    #[inline]
+    pub(crate) fn unbounded_serial(&self) -> u64 {
+        self.unbounded_serial
     }
 
     pub(crate) fn record_spans(&mut self, spans: &[(u64, u64)], submit_mark: u64) {
@@ -713,13 +738,20 @@ impl GpuBufferWriteTracker {
                 self.epoch = self.epoch.wrapping_add(1).max(1);
                 bumped = true;
             }
-            while self.spans.len() >= MAX_TRACKED_WRITE_SPANS {
-                if let Some((_, _, ep, ser)) = self.spans.pop_front() {
-                    self.evicted_epoch = self.evicted_epoch.max(ep);
-                    self.evicted_serial = self.evicted_serial.max(ser);
-                }
+            if let Some(entry) = self.spans.get_mut(&(start, end)) {
+                entry.0 = self.epoch;
+                entry.1 = entry.1.max(submit_mark);
+                continue;
             }
-            self.spans.push_back((start, end, self.epoch, submit_mark));
+            if self.spans.len() >= MAX_TRACKED_WRITE_SPANS
+                && let Some((&oldest_key, &(ep, ser))) =
+                    self.spans.iter().min_by_key(|(_, v)| v.0)
+            {
+                self.spans.remove(&oldest_key);
+                self.evicted_epoch = self.evicted_epoch.max(ep);
+                self.evicted_serial = self.evicted_serial.max(ser);
+            }
+            self.spans.insert((start, end), (self.epoch, submit_mark));
         }
     }
 
@@ -745,22 +777,27 @@ impl GpuBufferWriteTracker {
             return RangeWriteStatus {
                 written_since: false,
                 latest_serial: 0,
+                explicit_written_since: false,
+                explicit_latest_serial: 0,
             };
         }
-        let mut written_since =
-            self.unbounded_epoch > since_epoch || self.evicted_epoch > since_epoch;
-        let mut latest_serial = self.unbounded_serial.max(self.evicted_serial);
-        for &(s, e, ep, ser) in self.spans.iter().rev() {
+        let mut explicit_written_since = self.evicted_epoch > since_epoch;
+        let mut explicit_latest_serial = self.evicted_serial;
+        for (&(s, e), &(ep, ser)) in &self.spans {
             if s < gpu_end && gpu_start < e {
-                latest_serial = latest_serial.max(ser);
+                explicit_latest_serial = explicit_latest_serial.max(ser);
                 if ep > since_epoch {
-                    written_since = true;
+                    explicit_written_since = true;
                 }
             }
         }
+        let written_since = explicit_written_since || self.unbounded_epoch > since_epoch;
+        let latest_serial = explicit_latest_serial.max(self.unbounded_serial);
         RangeWriteStatus {
             written_since,
             latest_serial,
+            explicit_written_since,
+            explicit_latest_serial,
         }
     }
 }
@@ -879,35 +916,166 @@ fn hash_shared_buf_range(
     })
 }
 
+/// Resolved write-gen and GPU-write status for one title buffer dependency.
+struct DepResolution {
+    /// Strict write-gen (`Unknown` whenever any overlapping OR unbounded GPU write is still in flight).
+    strict_gen: BlasDepWriteGen,
+    /// Explicit-quiescent write-gen (`Unknown` whenever any overlapping explicit/evicted GPU write is
+    /// still in flight; hashes CPU bytes when only unrelated unbounded GPU work is in flight).
+    explicit_gen: BlasDepWriteGen,
+    /// True if any overlapping explicit, evicted, or unbounded write happened since `prev_epoch`.
+    written_since: bool,
+    /// True if an overlapping explicit or evicted write happened since `prev_epoch`.
+    explicit_written_since: bool,
+}
+
 /// Resolve one title-buffer dependency `[offset, offset + byte_len)`:
-/// - Checks [`GpuBufferWriteTracker`] for any overlapping GPU write since `prev_epoch`.
-/// - Requires GPU quiescence (`latest_serial == 0 || work_done(latest_serial)`) before reading CPU bytes.
-/// - Fails closed (`Unknown`) on private storage, out-of-bounds, >1 MiB, or in-flight GPU writes.
-fn resolve_title_dep_write_gen(
+/// - Checks [`GpuBufferWriteTracker`] for overlapping explicit, evicted, and unbounded writes.
+/// - Requires GPU quiescence before trusting CPU bytes; explicit overlapping writes always fail closed.
+fn resolve_title_dep(
     tracker: &GpuBufferWriteTracker,
     buf: &ProtocolObject<dyn MTLBuffer>,
     offset: usize,
     byte_len: usize,
     prev_epoch: Option<u64>,
     work_done: impl Fn(u64) -> bool,
-) -> (BlasDepWriteGen, bool) {
+) -> DepResolution {
     let Some(end) = offset.checked_add(byte_len) else {
-        return (BlasDepWriteGen::Unknown, true);
+        return DepResolution {
+            strict_gen: BlasDepWriteGen::Unknown,
+            explicit_gen: BlasDepWriteGen::Unknown,
+            written_since: true,
+            explicit_written_since: true,
+        };
     };
     if end > buf.length() {
-        return (BlasDepWriteGen::Unknown, true);
+        return DepResolution {
+            strict_gen: BlasDepWriteGen::Unknown,
+            explicit_gen: BlasDepWriteGen::Unknown,
+            written_since: true,
+            explicit_written_since: true,
+        };
     }
     let gpu_start = buf.gpuAddress().saturating_add(offset as u64);
     let gpu_end = gpu_start.saturating_add(byte_len as u64);
     let status = tracker.query_range(gpu_start, gpu_end, prev_epoch.unwrap_or(0));
     let written_since = prev_epoch.is_some() && status.written_since;
-    let quiescent = status.latest_serial == 0 || work_done(status.latest_serial);
-    if !quiescent {
-        return (BlasDepWriteGen::Unknown, written_since);
+    let explicit_written_since = prev_epoch.is_some() && status.explicit_written_since;
+    let explicit_quiescent =
+        status.explicit_latest_serial == 0 || work_done(status.explicit_latest_serial);
+    if !explicit_quiescent {
+        return DepResolution {
+            strict_gen: BlasDepWriteGen::Unknown,
+            explicit_gen: BlasDepWriteGen::Unknown,
+            written_since,
+            explicit_written_since,
+        };
     }
-    match hash_shared_buf_range(buf, offset, byte_len) {
-        Some(digest) => (BlasDepWriteGen::Known(digest), written_since),
-        None => (BlasDepWriteGen::Unknown, written_since),
+    let strict_quiescent = status.latest_serial == 0 || work_done(status.latest_serial);
+    let digest = match hash_shared_buf_range(buf, offset, byte_len) {
+        Some(d) => BlasDepWriteGen::Known(d),
+        None => BlasDepWriteGen::Unknown,
+    };
+    DepResolution {
+        strict_gen: if strict_quiescent {
+            digest
+        } else {
+            BlasDepWriteGen::Unknown
+        },
+        explicit_gen: digest,
+        written_since,
+        explicit_written_since,
+    }
+}
+
+struct GeomDepSummary {
+    strict_gens: BlasGeomWriteGens,
+    explicit_gens: BlasGeomWriteGens,
+    any_written_since: bool,
+    any_explicit_written_since: bool,
+}
+
+fn inspect_geom_deps_with_work_done(
+    cache: &BvhMetalCache,
+    g: &LiveTriangleGeom<'_>,
+    prev_epoch: Option<u64>,
+    work_done: impl Fn(u64) -> bool + Copy,
+) -> GeomDepSummary {
+    let mut any_written_since = false;
+    let mut any_explicit_written_since = false;
+    let (v_strict, v_explicit) = if g.vertex_count == 0 {
+        (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent)
+    } else if cache.is_decoded_vertex_buf(g.vertex) {
+        let k = BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN);
+        (k, k)
+    } else if let Some(vlen) = vertex_span_bytes(g) {
+        let r = resolve_title_dep(
+            &cache.gpu_writes,
+            g.vertex,
+            g.vertex_offset,
+            vlen,
+            prev_epoch,
+            work_done,
+        );
+        any_written_since |= r.written_since;
+        any_explicit_written_since |= r.explicit_written_since;
+        (r.strict_gen, r.explicit_gen)
+    } else {
+        (BlasDepWriteGen::Unknown, BlasDepWriteGen::Unknown)
+    };
+    let (i_strict, i_explicit) = if g.index_count < 3 || g.index.is_none() {
+        (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent)
+    } else if g
+        .index
+        .as_ref()
+        .is_some_and(|(b, _)| cache.is_decoded_index_buf(b))
+    {
+        let k = BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN);
+        (k, k)
+    } else if let (Some((ibuf, ioff)), Some(ilen)) = (g.index, index_span_bytes(g)) {
+        let r = resolve_title_dep(
+            &cache.gpu_writes,
+            ibuf,
+            ioff,
+            ilen,
+            prev_epoch,
+            work_done,
+        );
+        any_written_since |= r.written_since;
+        any_explicit_written_since |= r.explicit_written_since;
+        (r.strict_gen, r.explicit_gen)
+    } else {
+        (BlasDepWriteGen::Unknown, BlasDepWriteGen::Unknown)
+    };
+    let (t_strict, t_explicit) = match g.transform {
+        None => (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent),
+        Some((tbuf, toff)) => {
+            let r = resolve_title_dep(
+                &cache.gpu_writes,
+                tbuf,
+                toff,
+                48,
+                prev_epoch,
+                work_done,
+            );
+            any_written_since |= r.written_since;
+            any_explicit_written_since |= r.explicit_written_since;
+            (r.strict_gen, r.explicit_gen)
+        }
+    };
+    GeomDepSummary {
+        strict_gens: BlasGeomWriteGens {
+            vertex: v_strict,
+            index: i_strict,
+            transform: t_strict,
+        },
+        explicit_gens: BlasGeomWriteGens {
+            vertex: v_explicit,
+            index: i_explicit,
+            transform: t_explicit,
+        },
+        any_written_since,
+        any_explicit_written_since,
     }
 }
 
@@ -921,70 +1089,8 @@ pub(crate) fn infer_geom_write_gens_with_work_done(
     prev_epoch: Option<u64>,
     work_done: impl Fn(u64) -> bool + Copy,
 ) -> (BlasGeomWriteGens, bool) {
-    let mut any_gpu_written = false;
-    let vertex = if g.vertex_count == 0 {
-        BlasDepWriteGen::Absent
-    } else if cache.is_decoded_vertex_buf(g.vertex) {
-        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
-    } else if let Some(vlen) = vertex_span_bytes(g) {
-        let (dep_gen, written) = resolve_title_dep_write_gen(
-            &cache.gpu_writes,
-            g.vertex,
-            g.vertex_offset,
-            vlen,
-            prev_epoch,
-            work_done,
-        );
-        any_gpu_written |= written;
-        dep_gen
-    } else {
-        BlasDepWriteGen::Unknown
-    };
-    let index = if g.index_count < 3 || g.index.is_none() {
-        BlasDepWriteGen::Absent
-    } else if g
-        .index
-        .as_ref()
-        .is_some_and(|(b, _)| cache.is_decoded_index_buf(b))
-    {
-        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
-    } else if let (Some((ibuf, ioff)), Some(ilen)) = (g.index, index_span_bytes(g)) {
-        let (dep_gen, written) = resolve_title_dep_write_gen(
-            &cache.gpu_writes,
-            ibuf,
-            ioff,
-            ilen,
-            prev_epoch,
-            work_done,
-        );
-        any_gpu_written |= written;
-        dep_gen
-    } else {
-        BlasDepWriteGen::Unknown
-    };
-    let transform = match g.transform {
-        None => BlasDepWriteGen::Absent,
-        Some((tbuf, toff)) => {
-            let (dep_gen, written) = resolve_title_dep_write_gen(
-                &cache.gpu_writes,
-                tbuf,
-                toff,
-                48,
-                prev_epoch,
-                work_done,
-            );
-            any_gpu_written |= written;
-            dep_gen
-        }
-    };
-    (
-        BlasGeomWriteGens {
-            vertex,
-            index,
-            transform,
-        },
-        any_gpu_written,
-    )
+    let summary = inspect_geom_deps_with_work_done(cache, g, prev_epoch, work_done);
+    (summary.strict_gens, summary.any_written_since)
 }
 
 /// Infer write gens from decoded-upload identity only (fail-closed `Unknown` for title buffers).
@@ -1215,6 +1321,8 @@ pub struct BvhMetalCache {
     blas_live_sig: HashMap<u64, u64>,
     /// `gpu_writes.current_epoch()` at the last proven build/refit/skip of each BLAS guest VA.
     blas_build_epoch: HashMap<u64, u64>,
+    /// Per-BLAS post-completion stability proof across unrelated unbounded GPU writes.
+    blas_unbounded_proof: HashMap<u64, BlasUnboundedProof>,
     /// Fail-closed GPU buffer write-range tracker for unchanged PERFORM_UPDATE reuse.
     gpu_writes: GpuBufferWriteTracker,
     /// Cached meshlet-only index uploads + `used` vertex count (`max_idx + 1`), bounded.
@@ -1465,6 +1573,7 @@ impl BvhMetalCache {
         self.blas_write_gens.remove(&guest_va);
         self.blas_live_sig.remove(&guest_va);
         self.blas_build_epoch.remove(&guest_va);
+        self.blas_unbounded_proof.remove(&guest_va);
         self.blas_refit_pool.remove(&guest_va);
         if let Some(hash) = self.top_generation.remove(&guest_va) {
             self.top.remove(&(guest_va, hash));
@@ -2883,39 +2992,78 @@ impl BvhMetalCache {
                 .expect("live sig hit"));
         }
         let current_write_epoch = self.gpu_writes.current_epoch();
+        let current_unbounded_serial = self.gpu_writes.unbounded_serial();
         let prev_epoch = self.blas_build_epoch.get(&guest_va).copied();
         let live_sig = live_geom_sig(geometries);
-        let mut next_write_gens = Vec::with_capacity(geometries.len());
-        let mut any_gpu_written_since = false;
+        let mut strict_write_gens = Vec::with_capacity(geometries.len());
+        let mut explicit_write_gens = Vec::with_capacity(geometries.len());
+        let mut any_strict_written_since = false;
+        let mut any_explicit_written_since = false;
         for g in geometries {
-            let (dep_gen, written) = infer_geom_write_gens_with_work_done(
+            let summary = inspect_geom_deps_with_work_done(
                 self,
                 g,
                 prev_epoch,
                 crate::gfx::work_done,
             );
-            next_write_gens.push(dep_gen);
-            any_gpu_written_since |= written;
+            strict_write_gens.push(summary.strict_gens);
+            explicit_write_gens.push(summary.explicit_gens);
+            any_strict_written_since |= summary.any_written_since;
+            any_explicit_written_since |= summary.any_explicit_written_since;
         }
-        // Unchanged proven deps: skip GPU sanitize/refit (keeps RID → TLAS dedup).
-        // Requires matching geom_sig, structural live_sig, content_hash, zero overlapping GPU
-        // writes since last build, and matching quiescent write gens; Unknown fails closed.
-        if is_update
-            && !any_gpu_written_since
+        let structural_match = is_update
             && self.blas_sig.get(&guest_va) == Some(&geom_sig)
             && self.blas_live_sig.get(&guest_va) == Some(&live_sig)
             && self.bottom_generation.get(&guest_va) == Some(&content_hash)
-            && self.bottom.contains_key(&key)
+            && self.bottom.contains_key(&key);
+        let strict_skip = structural_match
+            && !any_strict_written_since
             && self
                 .blas_write_gens
                 .get(&guest_va)
-                .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &next_write_gens))
-        {
+                .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &strict_write_gens));
+        let explicit_digest_match = structural_match
+            && !any_explicit_written_since
+            && self
+                .blas_write_gens
+                .get(&guest_va)
+                .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &explicit_write_gens));
+        let unbounded_proven_skip = if !strict_skip && explicit_digest_match {
+            let proof = self
+                .blas_unbounded_proof
+                .entry(guest_va)
+                .or_insert(BlasUnboundedProof {
+                    pending_serial: current_unbounded_serial,
+                    clean_cycles: 0,
+                });
+            if proof.pending_serial == 0 || crate::gfx::work_done(proof.pending_serial) {
+                proof.clean_cycles = proof.clean_cycles.saturating_add(1);
+                proof.pending_serial = current_unbounded_serial;
+            }
+            proof.clean_cycles >= UNBOUNDED_STABLE_CYCLES
+        } else {
+            false
+        };
+        // Unchanged proven deps: skip GPU sanitize/refit (keeps RID → TLAS dedup).
+        // Explicit overlapping GPU writes, CPU/GPU byte edits, geometry/flag changes, or any
+        // `Unknown` dep fail closed and force refit.
+        if strict_skip || unbounded_proven_skip {
             self.refit_skipped = self.refit_skipped.wrapping_add(1);
             self.cached = self.cached.wrapping_add(1);
             self.blas_build_epoch.insert(guest_va, current_write_epoch);
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("unchanged hit"));
+        }
+        // Reset unbounded stability proof whenever structural metadata, explicit spans, or byte
+        // digests changed (animated/GPU-skinned/edited meshes stay at clean_cycles = 0).
+        if !explicit_digest_match {
+            self.blas_unbounded_proof.insert(
+                guest_va,
+                BlasUnboundedProof {
+                    pending_serial: current_unbounded_serial,
+                    clean_cycles: 0,
+                },
+            );
         }
         // PERFORM_UPDATE: refit/rebuild into a 4-deep ring slot (never mutating an in-flight BLAS).
         if is_update
@@ -2933,7 +3081,7 @@ impl BvhMetalCache {
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
             self.blas_live_sig.insert(guest_va, live_sig);
-            self.blas_write_gens.insert(guest_va, next_write_gens);
+            self.blas_write_gens.insert(guest_va, explicit_write_gens);
             self.blas_build_epoch.insert(guest_va, current_write_epoch);
             self.bottom.insert(key, updated);
             self.touch_blas(guest_va);
@@ -2946,12 +3094,19 @@ impl BvhMetalCache {
             guest_va,
             content_hash,
             geom_sig,
-            next_write_gens,
+            explicit_write_gens,
             Rc::new(bvh),
             max_live_blas(),
         );
         self.blas_live_sig.insert(guest_va, live_sig);
         self.blas_build_epoch.insert(guest_va, current_write_epoch);
+        self.blas_unbounded_proof.insert(
+            guest_va,
+            BlasUnboundedProof {
+                pending_serial: current_unbounded_serial,
+                clean_cycles: 0,
+            },
+        );
         if let Some(structure) = structure {
             self.enqueue_compact_size_query(queue, guest_va, content_hash, &structure);
         }
@@ -3210,6 +3365,7 @@ impl BvhMetalCache {
             self.blas_write_gens.remove(&old_va);
             self.blas_live_sig.remove(&old_va);
             self.blas_build_epoch.remove(&old_va);
+            self.blas_unbounded_proof.remove(&old_va);
             if let Some(ring) = self.blas_refit_pool.remove(&old_va) {
                 for s in ring.structures.into_iter().flatten() {
                     self.retire_as(s);
