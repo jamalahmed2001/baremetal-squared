@@ -1841,6 +1841,8 @@ struct HeldSkipFinger {
     resources_epoch: u64,
     mem_gen: u64,
     held_count: u64,
+    held_ptrs_hash: u64,
+    textures_epoch: u64,
 }
 
 #[cfg(test)]
@@ -1857,12 +1859,23 @@ fn should_scan_held(t: &MetalTitle) -> bool {
             resources_epoch: u64::MAX,
             mem_gen: u64::MAX,
             held_count: u64::MAX,
+            held_ptrs_hash: u64::MAX,
+            textures_epoch: u64::MAX,
         });
+        let mut held_count = 0u64;
+        let mut held_ptrs_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for seg in t.held.segments() {
+            held_count += 1;
+            held_ptrs_hash ^= Rc::as_ptr(seg) as u64;
+            held_ptrs_hash = held_ptrs_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
         let current = HeldSkipFinger {
             frame: crate::frame::current(),
             resources_epoch: t.host.resources_epoch(),
             mem_gen: t.host.memory().generation(),
-            held_count: t.held.segments().count() as u64,
+            held_count,
+            held_ptrs_hash,
+            textures_epoch: t.held_textures_epoch(),
         };
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if current.frame != 0 && *last == current {
@@ -5445,6 +5458,55 @@ mod tests {
             t.held = prev_held;
             t.held_scanned = prev_scanned;
             drop((held_rc, views));
+        })
+        .expect("title");
+    }
+
+    #[test]
+    fn should_scan_held_detects_same_count_segment_swap_aba() {
+        use crate::hold::Item;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        if crate::frame::current() == 0 {
+            let mut token = 0u64;
+            let _ = crate::frame::wait(
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                2, // TOKEN_ON_TIMEOUT
+                &mut token,
+            );
+        }
+        assert_ne!(crate::frame::current(), 0);
+
+        glue::with_title(|t| {
+            let prev_held = std::mem::take(&mut t.held);
+            let seg_a = Rc::new(NativeList::default());
+            let seg_b = Rc::new(NativeList::default());
+            assert_ne!(Rc::as_ptr(&seg_a), Rc::as_ptr(&seg_b));
+
+            t.held.push(1, Item::Segment(seg_a.clone(), Vec::new()));
+            assert!(should_scan_held(t), "first scan of [seg_a] must run");
+            if crate::native::textures::bake::held_reval_once_a_frame() {
+                assert!(!should_scan_held(t), "unchanged [seg_a] in same frame skips");
+            }
+
+            // Swap [seg_a] -> [seg_b] keeping `held_count == 1` and all other epochs identical.
+            t.held = Default::default();
+            t.held.push(1, Item::Segment(seg_b.clone(), Vec::new()));
+            assert!(
+                should_scan_held(t),
+                "same-count segment swap [seg_a] -> [seg_b] must defeat HeldSkipFinger ABA"
+            );
+            if crate::native::textures::bake::held_reval_once_a_frame() {
+                assert!(!should_scan_held(t), "settled [seg_b] in same frame skips");
+            }
+
+            t.held = prev_held;
+            drop((seg_a, seg_b));
         })
         .expect("title");
     }

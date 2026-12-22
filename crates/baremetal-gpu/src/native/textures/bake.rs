@@ -528,7 +528,7 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
         let record = host.entry_record(table, entry);
         if let Some(d) = deps {
             let dep_rec = dep_record(host, table, entry, record, None, None);
-            d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&dep_rec))));
+            d.push_record(table, entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&dep_rec)));
         }
         if is_direct_guest(&record) {
             let (address, size, is_cbv) = read_direct_guest_buf(host, table, entry, None)?;
@@ -844,7 +844,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                     .as_deref_mut()
                     .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
             {
-                d.records.push((table.clone(), entry, entry + 1, cached.rec_hash));
+                d.push_record(table, entry, entry + 1, cached.rec_hash);
             }
             return cached.resolved;
         }
@@ -858,7 +858,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 .as_deref_mut()
                 .is_none_or(|s| s.insert((table.start, entry, entry + 1)))
         {
-            d.records.push((table.clone(), entry, entry + 1, rec_hash));
+            d.push_record(table, entry, entry + 1, rec_hash);
         }
         if is_direct_guest(&record) {
             let resolved = read_direct_guest_buf(host, table, entry, None)
@@ -1547,6 +1547,10 @@ fn held_found_heap_epoch<B: PresentBackend + DescriptorBackend>(found: &HeapFoun
 /// texture-index words it read (address, the word, `None` if unreadable).
 pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
+    /// Deferred raw heap pointers populated on parallel worker threads (no `Rc::clone` off main
+    /// thread); upgraded into `records` on the main thread after `helpers::run` joins.
+    records_raw: Vec<(*const NativeHeap<B>, usize, usize, HeldHash)>,
+    worker_mode: bool,
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
     /// Pool generation at last scan/revalidation. `Cell` so an unrelated remap can bump it on a
@@ -1558,6 +1562,47 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     /// Last `(frame, seg_hash, heap_epoch, textures_epoch)` at which this held segment's cached
     /// `HeapFound` was absorbed and cleanly ensured (`finish_heap_draw_scan`).
     ensured: std::cell::Cell<Option<HeldEnsuredStamp>>,
+}
+
+impl<B: PresentBackend + DescriptorBackend> HeldDeps<B> {
+    fn new(hash_mode: HeldHashMode, pool_gen: u64, validated_frame: u64, worker_mode: bool) -> Self {
+        Self {
+            records: Vec::new(),
+            records_raw: Vec::new(),
+            worker_mode,
+            words: Vec::new(),
+            hash_mode,
+            pool_gen: std::cell::Cell::new(pool_gen),
+            validated_frame: std::cell::Cell::new(validated_frame),
+            ensured: std::cell::Cell::new(None),
+        }
+    }
+
+    #[inline]
+    fn push_record(&mut self, heap: &Rc<NativeHeap<B>>, at: usize, end: usize, hash: HeldHash) {
+        if self.worker_mode {
+            self.records_raw.push((Rc::as_ptr(heap), at, end, hash));
+        } else {
+            self.records.push((heap.clone(), at, end, hash));
+        }
+    }
+
+    /// Upgrade worker-captured raw heap pointers to `Rc` on the main thread after `helpers::run`.
+    fn upgrade_worker_records(&mut self) {
+        if !self.records_raw.is_empty() {
+            self.records.reserve(self.records_raw.len());
+            for (ptr, at, end, hash) in self.records_raw.drain(..) {
+                // SAFETY: `ptr` came from `Rc::as_ptr` on a held `NativeList` that stays owned
+                // on the main thread until after `helpers::run` joins and this upgrade completes.
+                let heap = unsafe {
+                    Rc::increment_strong_count(ptr);
+                    Rc::from_raw(ptr)
+                };
+                self.records.push((heap, at, end, hash));
+            }
+        }
+        self.worker_mode = false;
+    }
 }
 
 /// Same 64 KiB page overlap test as `host.rs::refresh_spans`'s `pool_touched`.
@@ -1739,7 +1784,8 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: std::cell::Cell::new(0), validated_frame: std::cell::Cell::new(0), ensured: std::cell::Cell::new(None) };
+        let mut deps = HeldDeps::<baremetal_metal::metal::Metal>::new(HeldHashMode::Legacy, 0, 0, false);
+        deps.words.push((0x10, word));
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -1785,6 +1831,28 @@ struct CachedRawView {
 /// What a scan found for each heap and kind of work: the heap, its candidate indices, the
 /// pipeline name, the draws or dispatches, and which of the two.
 pub(crate) type HeapFound<B> = Vec<(Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64, Work)>;
+
+/// Worker-safe raw-pointer mirror of [`HeapFound`]: upgraded on the main thread after join.
+type WorkerHeapFound<B> = Vec<(*const NativeHeap<B>, Vec<usize>, *const str, u64, Work)>;
+
+type WorkerFreshResult<B> = (WorkerHeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>);
+
+fn upgrade_worker_found<B: PresentBackend + DescriptorBackend>(
+    raw: WorkerHeapFound<B>,
+) -> HeapFound<B> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (heap_ptr, indices, pipe_ptr, n, work) in raw {
+        // SAFETY: `heap_ptr` and `pipe_ptr` came from `Rc::as_ptr` on held `NativeList`s that
+        // stay alive on the main thread until after `helpers::run` joins and upgrade completes.
+        let (heap, pipe) = unsafe {
+            Rc::increment_strong_count(heap_ptr);
+            Rc::increment_strong_count(pipe_ptr);
+            (Rc::from_raw(heap_ptr), Rc::from_raw(pipe_ptr))
+        };
+        out.push((heap, indices, pipe, n, work));
+    }
+    out
+}
 
 #[inline]
 fn push_bit_index(idx: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>, count: usize) {
@@ -2838,6 +2906,22 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.shared_table_dedup = Some(shared_table_dedup);
     }
 
+    /// Like [`Self::prepare_worker_reuse`], but with `shared_table_dedup = None` so independent
+    /// per-segment held scans never skip tables claimed by another segment.
+    fn prepare_worker_reuse_isolated(
+        &mut self,
+        memory: std::sync::Arc<PoolTable>,
+        fast: bool,
+        readable_cache_ptr: *const HashMap<u64, bool>,
+        resources_lock: *const std::sync::Mutex<()>,
+    ) {
+        self.clear_reuse(memory, fast);
+        self.worker = true;
+        self.readable_cache_ptr = Some(readable_cache_ptr);
+        self.resources_lock = Some(resources_lock);
+        self.shared_table_dedup = None;
+    }
+
     pub(crate) fn clear_reuse(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
         self.memory = memory;
         // Keep `self.map_cache` (`PoolTlb`) warm across submissions: `PoolTlb::sync` validates
@@ -3510,7 +3594,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     fp.set(fp_val);
                                 }
                                 if seen_dep_records.insert((th.start, at, end)) {
-                                    d.records.push((th.clone(), at, end, rec_hash));
+                                    d.push_record(th, at, end, rec_hash);
                                 }
                             } else if readable && !guest_on {
                                 // Tight single-pass scan when guest descriptors are off: avoids
@@ -3774,7 +3858,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             if let Some(d) = deps.as_mut()
                                 && seen_dep_records.insert((th.start, at, end))
                             {
-                                d.records.push((th.clone(), at, end, d.hash_mode.records(hash_slice)));
+                                d.push_record(th, at, end, d.hash_mode.records(hash_slice));
                             }
                             if any_vvie {
                                 let mut need_views = false;
@@ -4090,6 +4174,23 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 let indices = std::mem::take(&mut slot.indices);
                 let n = std::mem::take(&mut slot.draws);
                 out.push((heap, indices, slot.pipeline.clone(), n, work));
+            }
+        }
+        out
+    }
+
+    /// Worker-safe variant of [`Self::take_found`]: extracts deferred raw heap/pipeline pointers
+    /// without touching any `Rc` refcount off the main thread.
+    fn take_found_worker(&mut self) -> WorkerHeapFound<B> {
+        let mut out = Vec::new();
+        for (part, work) in [(&mut self.draws, Work::Draws), (&mut self.dispatches, Work::Dispatches)] {
+            for slot in &mut part.heaps {
+                let Some(heap_raw) = slot.heap_raw.take() else { continue };
+                let Some(pipe_raw) = slot.pipeline_raw.take() else { continue };
+                slot.clear_bits();
+                let indices = std::mem::take(&mut slot.indices);
+                let n = std::mem::take(&mut slot.draws);
+                out.push((heap_raw, indices, pipe_raw, n, work));
             }
         }
         out
@@ -4528,7 +4629,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.shared_table_dedup = Some(dedup);
     }
 
-    fn held_textures_epoch(&self) -> u64 {
+    pub(in crate::native) fn held_textures_epoch(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |v: u64| {
             h ^= v;
@@ -4966,6 +5067,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 pool_since,
             );
         }
+        let mut fresh_indices: Vec<usize> = Vec::new();
+        let mut fresh_keys: HashSet<usize> = HashSet::default();
         for (n, list) in held.iter().enumerate() {
             if !list.has_heap_work() {
                 continue;
@@ -5050,13 +5153,40 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 continue;
             }
-            scanned += 1;
-            let (found, fp, bufs, deps) =
-                self.fresh_found(&mut sub, list, hash_mode);
-            scan.absorb(self, &found);
-            cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
-            if skip_same_frame && !self.cold_heap_evict {
-                scan.held_ensured_candidates.push(key);
+            if fresh_keys.insert(key) {
+                fresh_indices.push(n);
+            }
+        }
+        if fresh_indices.len() >= 2 && !probe && !verify && parallel_held_reval_enabled() {
+            let fresh_lists: Vec<&NativeList<B>> =
+                fresh_indices.iter().map(|&idx| &*held[idx]).collect();
+            let results = self.fresh_found_parallel(
+                &fresh_lists,
+                hash_mode,
+                sub_fast,
+                &mut scan.readable_cache,
+            );
+            for (&idx, (found, fp, bufs, deps)) in fresh_indices.iter().zip(results) {
+                let list = &held[idx];
+                let key = Rc::as_ptr(list) as usize;
+                scanned += 1;
+                scan.absorb(self, &found);
+                cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+                if skip_same_frame && !self.cold_heap_evict {
+                    scan.held_ensured_candidates.push(key);
+                }
+            }
+        } else {
+            for &idx in &fresh_indices {
+                let list = &held[idx];
+                let key = Rc::as_ptr(list) as usize;
+                scanned += 1;
+                let (found, fp, bufs, deps) = self.fresh_found(&mut sub, list, hash_mode);
+                scan.absorb(self, &found);
+                cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
+                if skip_same_frame && !self.cold_heap_evict {
+                    scan.held_ensured_candidates.push(key);
+                }
             }
         }
         std::mem::swap(&mut scan.static_record_buf_cache, &mut sub.static_record_buf_cache);
@@ -5125,14 +5255,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     ) -> (HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>) {
         sub.clear_reuse_keep_caches();
         sub.bufs = Some(Vec::new());
-        sub.deps = Some(HeldDeps {
-            records: Vec::new(),
-            words: Vec::new(),
+        sub.deps = Some(HeldDeps::new(
             hash_mode,
-            pool_gen: std::cell::Cell::new(self.host.memory().generation()),
-            validated_frame: std::cell::Cell::new(crate::frame::current()),
-            ensured: std::cell::Cell::new(None),
-        });
+            self.host.memory().generation(),
+            crate::frame::current(),
+            false,
+        ));
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
         sub.visit_native_list(self, list);
@@ -5140,6 +5268,147 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let fp = deps_fp(sub.fp.get(), &deps);
         let bufs = sub.bufs.take().unwrap_or_default();
         (sub.take_found(), fp, bufs, deps)
+    }
+
+    /// Worker-safe variant of [`Self::fresh_found`]: performs zero `Rc::clone` and defers
+    /// `deps_fp` + `Rc` upgrades to the main thread after `helpers::run` joins.
+    fn fresh_found_worker(
+        &self,
+        sub: &mut HeapDrawScan<B>,
+        list: &NativeList<B>,
+        hash_mode: HeldHashMode,
+    ) -> WorkerFreshResult<B> {
+        sub.clear_reuse_keep_caches();
+        sub.bufs = Some(Vec::new());
+        sub.deps = Some(HeldDeps::new(
+            hash_mode,
+            self.host.memory().generation(),
+            crate::frame::current(),
+            true,
+        ));
+        sub.since = Some(std::time::Instant::now());
+        sub.visit_native_list(self, list);
+        let deps = sub.deps.take().expect("set above");
+        let raw_fp = sub.fp.get();
+        let bufs = sub.bufs.take().unwrap_or_default();
+        (sub.take_found_worker(), raw_fp, bufs, deps)
+    }
+
+    /// Parallel fresh held-segment scan across the 6 persistent `bake_scan_workers`, preserving
+    /// exact per-segment isolation (`shared_table_dedup = None`) and deterministic output order.
+    fn fresh_found_parallel(
+        &mut self,
+        lists: &[&NativeList<B>],
+        hash_mode: HeldHashMode,
+        fast: bool,
+        readable_cache: &mut HashMap<u64, bool>,
+    ) -> Vec<(HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>)> {
+        const SLOTS: usize = 6;
+
+        self.host.begin_mirror_scope();
+        if readable_cache.capacity() < 8 {
+            *readable_cache = HashMap::with_capacity_and_hasher(8, Default::default());
+        } else {
+            readable_cache.clear();
+        }
+        for &list in lists {
+            warm_native_list_readable(self, list, readable_cache);
+        }
+
+        let resources_lock = std::sync::Mutex::new(());
+        let memory = self.host.memory();
+        let mut workers = self.take_bake_scan_workers(fast);
+        let readable_ptr = readable_cache as *const HashMap<u64, bool>;
+        let lock_ptr = &resources_lock as *const std::sync::Mutex<()>;
+        for w in workers.iter_mut() {
+            w.prepare_worker_reuse_isolated(memory.clone(), fast, readable_ptr, lock_ptr);
+        }
+
+        use std::cell::UnsafeCell;
+        let worker_cells: [UnsafeCell<HeapDrawScan<B>>; SLOTS] = (*workers).map(UnsafeCell::new);
+        let result_cells: Vec<UnsafeCell<Option<WorkerFreshResult<B>>>> =
+            (0..lists.len()).map(|_| UnsafeCell::new(None)).collect();
+
+        struct WorkerOuts<B: PresentBackend + DescriptorBackend>(
+            *const [UnsafeCell<HeapDrawScan<B>>; SLOTS],
+        );
+        // SAFETY: each slot index `0..SLOTS` is claimed at most once; pointee lives until join.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for WorkerOuts<B> {}
+
+        struct FreshOuts<B: PresentBackend + DescriptorBackend>(
+            *const [UnsafeCell<Option<WorkerFreshResult<B>>>],
+        );
+        // SAFETY: each item index `0..lists.len()` is claimed at most once; pointee lives until join.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for FreshOuts<B> {}
+
+        struct FreshCtx<B: PresentBackend + DescriptorBackend> {
+            title: *const Title<B>,
+            lists: *const [*const NativeList<B>],
+        }
+        // SAFETY: TITLE held; held `NativeList`s remain immutable and live until after join + upgrade.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for FreshCtx<B> {}
+
+        let list_ptrs: Vec<*const NativeList<B>> = lists.iter().map(|&l| l as *const _).collect();
+        let worker_outs = WorkerOuts(&worker_cells);
+        let fresh_outs = FreshOuts(result_cells.as_slice() as *const _);
+        let ctx = FreshCtx {
+            title: self as *const Title<B>,
+            lists: list_ptrs.as_slice() as *const _,
+        };
+        let next_slot = AtomicUsize::new(0);
+        let next_item = AtomicUsize::new(0);
+        let work = || {
+            let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+            if slot >= SLOTS {
+                return;
+            }
+            let (w_ref, r_ref, ctx_ref) = (&worker_outs, &fresh_outs, &ctx);
+            // SAFETY: `slot` is exclusive to this worker; `ctx` and `r_ref` outlive `helpers::run`.
+            let (local, title, ptrs) = unsafe {
+                (
+                    &mut *(*w_ref.0)[slot].get(),
+                    &*ctx_ref.title,
+                    &*ctx_ref.lists,
+                )
+            };
+            loop {
+                let i = next_item.fetch_add(1, Ordering::Relaxed);
+                let Some(&list_ptr) = ptrs.get(i) else { break };
+                // SAFETY: `list_ptr` points to a live held `NativeList` owned by the caller;
+                // output slot `i` is claimed exclusively by this `fetch_add`.
+                let res = unsafe { title.fresh_found_worker(local, &*list_ptr, hash_mode) };
+                unsafe {
+                    *(*r_ref.0)[i].get() = Some(res);
+                }
+            }
+        };
+        if !super::helpers::run(&work) {
+            for _ in 0..SLOTS {
+                work();
+            }
+        }
+
+        let mut reused = worker_cells.map(|cell| cell.into_inner());
+        for w in &mut reused {
+            w.worker = false;
+            w.readable_cache_ptr = None;
+            w.resources_lock = None;
+        }
+        self.put_bake_scan_workers(Box::new(reused));
+        drop(resources_lock);
+        drop(list_ptrs);
+
+        // Main thread: upgrade deferred raw pointers to `Rc` and fold `deps_fp` in exact order.
+        let mut out = Vec::with_capacity(result_cells.len());
+        for cell in result_cells {
+            let (raw_found, raw_fp, bufs, mut deps) =
+                cell.into_inner().expect("every fresh segment scanned");
+            deps.upgrade_worker_records();
+            let fp = deps_fp(raw_fp, &deps);
+            let found = upgrade_worker_found(raw_found);
+            out.push((found, fp, bufs, deps));
+        }
+        out
     }
 
     /// Prefill `records_hashed`/`hashed` from eligible held cache spans (main-thread validate, ≤4 workers hash).
@@ -5527,14 +5796,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.probe_only = true;
         // The texture-index records and words (#797's base view among them) are not in the
         // buffers' hash: fold them in as `fresh_found` does.
-        sub.deps = Some(HeldDeps {
-            records: Vec::new(),
-            words: Vec::new(),
-            hash_mode: HeldHashMode::Legacy,
-            pool_gen: std::cell::Cell::new(self.host.memory().generation()),
-            validated_frame: std::cell::Cell::new(0),
-            ensured: std::cell::Cell::new(None),
-        });
+        sub.deps = Some(HeldDeps::new(
+            HeldHashMode::Legacy,
+            self.host.memory().generation(),
+            0,
+            false,
+        ));
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
     }
@@ -5830,7 +6097,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 tracing::warn!(index, key, "BAREMETAL_ENSURE_FAST=verify: cached non-texture became texture");
             }
             let mut would_change = false;
-            let shown = heap.shows_at(index) == Some(key)
+            let shows_key = heap.shows_at(index) == Some(key);
+            let shown = shows_key
                 && self.host.texture_at(key).is_some()
                 && mir == "mir=ok";
             if !shown {
@@ -5839,7 +6107,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
                 self.make_for_heap_read(key, placed);
-                let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                // Do not clobber a slot currently showing a different live texture for an in-flight
+                // GPU frame; `batch_tables` mirrors `mir=rec_stale` in submission order.
+                let skip_stale_mirror =
+                    mir == "mir=rec_stale" && !covered && !evicted && !shows_key;
+                let now = if skip_stale_mirror {
+                    false
+                } else {
+                    self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
+                };
                 found.made += usize::from(now);
                 found.still_null += usize::from(!now);
                 let n = bake[2].fetch_add(1, Relaxed);
@@ -5878,26 +6154,33 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.heap_read.insert(key, stamp);
             let serial = self.budget.serial.saturating_add(1);
             let mut queue_upload = false;
+            let mut owner_size = 0u64;
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
                 self.budget.touch_lru(owner, serial);
                 let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                 if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                     queue_upload = true;
-                    found.not_uploaded += 1;
-                    let n = bake[3].fetch_add(1, Relaxed);
-                    if n < 64 || n.is_power_of_two() {
-                        tracing::warn!(
-                            pipeline,
-                            index,
-                            key = format!("{key:#x}"),
-                            not_uploaded = n + 1,
-                            "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
-                        );
-                    }
+                    owner_size = t.info.size as u64;
                 }
             }
+            if queue_upload
+                && placed.is_some_and(|(pa, _)| self.overlaps_live_gpu_written(owner, pa, owner_size))
+            {
+                queue_upload = false;
+            }
             if queue_upload {
+                found.not_uploaded += 1;
+                let n = bake[3].fetch_add(1, Relaxed);
+                if n < 64 || n.is_power_of_two() {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        not_uploaded = n + 1,
+                        "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
+                    );
+                }
                 would_change = true;
                 self.unloaded.insert(owner);
             }
@@ -6191,7 +6474,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
                     self.make_for_heap_read(key, placed);
-                    let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                    // Do not clobber a slot currently showing a different live texture for an
+                    // in-flight GPU frame; `batch_tables` mirrors `mir=rec_stale` in submit order.
+                    let skip_stale_mirror =
+                        mir == "mir=rec_stale" && !covered && !evicted && !shows_key;
+                    let now = if skip_stale_mirror {
+                        false
+                    } else {
+                        self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
+                    };
                     found.made += usize::from(now);
                     found.still_null += usize::from(!now);
                     let n = bake[2].fetch_add(1, Relaxed);
@@ -6233,26 +6524,35 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.heap_read.insert(key, stamp);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
+                let mut owner_size = 0u64;
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = serial;
                     self.budget.touch_lru(owner, serial);
                     let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                     if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                         queue_upload = true;
-                        found.not_uploaded += 1;
-                        let n = bake[3].fetch_add(1, Relaxed);
-                        if n < 64 || n.is_power_of_two() {
-                            tracing::warn!(
-                                pipeline,
-                                index,
-                                key = format!("{key:#x}"),
-                                not_uploaded = n + 1,
-                                "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
-                            );
-                        }
+                        owner_size = t.info.size as u64;
                     }
                 }
+                if queue_upload
+                    && placed.is_some_and(|(pa, _)| {
+                        self.overlaps_live_gpu_written(owner, pa, owner_size)
+                    })
+                {
+                    queue_upload = false;
+                }
                 if queue_upload {
+                    found.not_uploaded += 1;
+                    let n = bake[3].fetch_add(1, Relaxed);
+                    if n < 64 || n.is_power_of_two() {
+                        tracing::warn!(
+                            pipeline,
+                            index,
+                            key = format!("{key:#x}"),
+                            not_uploaded = n + 1,
+                            "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
+                        );
+                    }
                     self.unloaded.insert(owner);
                 }
                 let version = self.host.resource_version(key);
@@ -6319,6 +6619,31 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         found
     }
 
+    /// Whether `[address, address + size)` overlaps any live GPU-written or render-target texture
+    /// (other than `skip_key`), so CPU upload from title memory would overwrite live GPU contents.
+    fn overlaps_live_gpu_written(&self, skip_key: usize, address: u64, size: u64) -> bool {
+        let end = address.saturating_add(size.max(1));
+        if self.at_memory.get(&(address as usize)).is_some_and(|ks| {
+            ks.iter().any(|&ok| {
+                ok != skip_key
+                    && self
+                        .textures
+                        .get(&ok)
+                        .is_some_and(|t| t.gpu_written || t.info.render_target())
+            })
+        }) {
+            return true;
+        }
+        self.textures.iter().any(|(&ok, t)| {
+            if ok == skip_key || !(t.gpu_written || t.info.render_target()) {
+                return false;
+            }
+            let o = t.info.memory as u64;
+            let o_end = o.saturating_add(t.info.size.max(1) as u64);
+            o < end && o_end > address
+        })
+    }
+
     /// Texture `key` (a placed description at `placed`'s address, or a resource object) on the
     /// host again for a heap-indexed read: a covered copy is placed again (the title still reads
     /// it, so the placement that covered it does not cover it again), an evicted or pending one
@@ -6351,6 +6676,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     return;
                 };
+                if self.alias_placed(address, key, &info) {
+                    let owner = *self.placed.entry(address).or_insert((key, pool_id));
+                    self.placed_reach = self.placed_reach.max(info.size as u64);
+                    if owner.0 != key {
+                        self.covered.insert(key, owner.0);
+                    }
+                    return;
+                }
+                // Never create or queue a CPU upload from title memory for a placed view whose
+                // range overlaps a live GPU-written or render-target texture: title memory lacks
+                // GPU results and an unfenced CPU `replaceRegion` would clobber live GPU contents.
+                if self.overlaps_live_gpu_written(key, address, info.size as u64) {
+                    return;
+                }
                 // Released with its pool like any placement, unless another owns the address now
                 // (then it goes as a covered copy once no heap-indexed draw names it).
                 let owner = *self.placed.entry(address).or_insert((key, pool_id));
@@ -6358,12 +6697,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if owner.0 != key {
                     self.covered.insert(key, owner.0);
                 }
-                if !self.alias_placed(address, key, &info) {
-                    if !self.textures.contains_key(&key) && !self.copies_of.contains_key(&key) {
-                        self.texture_created(key, info);
-                    }
-                    self.realize(key);
+                if !self.textures.contains_key(&key) && !self.copies_of.contains_key(&key) {
+                    self.texture_created(key, info);
                 }
+                self.realize(key);
             }
             Some(_) => {}
             None => {
@@ -7195,14 +7532,7 @@ mod tests {
         // 4) Held-scan (`deps.is_some()`): texture-only mask records 0 deps, and narrow mask
         // trims `deps.records` span end to the highest buffer slot instead of all 16 slots.
         let mut held_scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
-        held_scan.deps = Some(HeldDeps {
-            records: Vec::new(),
-            words: Vec::new(),
-            hash_mode: HeldHashMode::Fast,
-            pool_gen: std::cell::Cell::new(0),
-            validated_frame: std::cell::Cell::new(0),
-            ensured: std::cell::Cell::new(None),
-        });
+        held_scan.deps = Some(HeldDeps::new(HeldHashMode::Fast, 0, 0, false));
         held_scan.visit_draw(
             &title,
             &tex_only,
@@ -7214,14 +7544,7 @@ mod tests {
         assert!(deps_tex.records.is_empty(), "texture-only mask must record zero held table deps");
 
         held_scan.clear_reuse_keep_caches();
-        held_scan.deps = Some(HeldDeps {
-            records: Vec::new(),
-            words: Vec::new(),
-            hash_mode: HeldHashMode::Fast,
-            pool_gen: std::cell::Cell::new(0),
-            validated_frame: std::cell::Cell::new(0),
-            ensured: std::cell::Cell::new(None),
-        });
+        held_scan.deps = Some(HeldDeps::new(HeldHashMode::Fast, 0, 0, false));
         held_scan.visit_draw(
             &title,
             &b0,
@@ -8681,5 +9004,231 @@ mod tests {
         assert_eq!(stats, (0, 1, 0));
 
         drop((buf_a, views));
+    }
+
+    #[test]
+    fn fresh_held_segments_parallel_matches_serial_bit_for_bit() {
+        use crate::descriptor::{View as DescView, record};
+        use crate::hold::Item;
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Binding, NativeList, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_backend::resources::Topology;
+        use std::rc::Rc;
+
+        const SEG_COUNT: usize = 8;
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut bufs: Vec<[u32; 1024]> = (0..SEG_COUNT).map(|_| [0u32; 1024]).collect();
+        let mut vas = Vec::with_capacity(SEG_COUNT);
+        for (k, buf) in bufs.iter_mut().enumerate() {
+            // Distinct resource-heap texture index per segment (valid indices 1..=SEG_COUNT).
+            buf[1023] = (k as u32) + 1;
+            let va = 0x20_0000usize + k * 0x1_0000;
+            vas.push(va);
+            let pool = PoolInfo {
+                id: 100 + k,
+                base: buf.as_mut_ptr() as usize,
+                len: std::mem::size_of::<[u32; 1024]>(),
+                memory_entry: None,
+            };
+            mem.mapped(va, pool.len, &pool, 0);
+        }
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut views = vec![0u32; 8 * 16];
+        let records_addr = views.as_mut_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, records_addr, 16).unwrap();
+        // Put each segment's CBV into heap slot `k` so `visit_draw` scans table records too
+        // (exercises both `upgrade_worker_found` and `HeldDeps::upgrade_worker_records`).
+        for (k, &va) in vas.iter().enumerate() {
+            record(
+                records_addr + (k as u64) * 32,
+                DescView::Constant(va as u64, std::mem::size_of::<[u32; 1024]>() as u32),
+            );
+        }
+
+        let lists: Vec<Rc<NativeList<Recording>>> = (0..SEG_COUNT)
+            .map(|k| {
+                let mut list = NativeList::<Recording>::default();
+                list.set_heaps(Some(&heap), None);
+                list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+                list.set_graphics_binding(Some(Rc::new(Binding {
+                    heap: true,
+                    views: vec![(1, ListView::Cbv)],
+                    table_entries: vec![(0, 1)],
+                    ..Default::default()
+                })));
+                list.set_graphics_root_table(0, &heap, k);
+                list.set_graphics_root_view(1, vas[k] as u64);
+                list.draw_instanced(3, 1, 0, 0).unwrap();
+                Rc::new(list)
+            })
+            .collect();
+
+        // 1. Direct serial `fresh_found` vs parallel `fresh_found_parallel` comparison.
+        let mut sub_ser = HeapDrawScan::new_fast(mem.clone(), true);
+        let serial_res: Vec<_> = lists
+            .iter()
+            .map(|l| t.fresh_found(&mut sub_ser, l, HeldHashMode::Fast))
+            .collect();
+        let list_refs: Vec<&NativeList<Recording>> = lists.iter().map(|l| &**l).collect();
+        let mut readable = HashMap::default();
+        let parallel_res =
+            t.fresh_found_parallel(&list_refs, HeldHashMode::Fast, true, &mut readable);
+
+        assert_eq!(parallel_res.len(), serial_res.len());
+        for (k, (par, ser)) in parallel_res.iter().zip(serial_res.iter()).enumerate() {
+            let (ref pf, pfp, ref pbufs, ref pdeps) = *par;
+            let (ref sf, sfp, ref sbufs, ref sdeps) = *ser;
+            assert_eq!(pfp, sfp, "segment {k} fp mismatch");
+            let norm_found = |f: &HeapFound<Recording>| {
+                f.iter()
+                    .map(|(h, ix, pipe, n, w)| {
+                        let mut s = ix.clone();
+                        s.sort_unstable();
+                        (h.start, s, pipe.as_ref().to_owned(), *n, *w)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(norm_found(pf), norm_found(sf), "segment {k} found mismatch");
+            let norm_bufs = |b: &[BufRec]| {
+                b.iter()
+                    .map(|r| (r.addr, r.len, r.fallback, r.hash, r.src, r.pool))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(norm_bufs(pbufs), norm_bufs(sbufs), "segment {k} bufs mismatch");
+            assert!(pdeps.records_raw.is_empty(), "worker records_raw must be drained after upgrade");
+            assert!(!pdeps.worker_mode, "worker_mode must be cleared after upgrade");
+            let norm_recs = |d: &HeldDeps<Recording>| {
+                d.records
+                    .iter()
+                    .map(|(h, at, end, hash)| (h.start, *at, *end, *hash))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(norm_recs(pdeps), norm_recs(sdeps), "segment {k} deps.records mismatch");
+            assert!(!pdeps.records.is_empty(), "segment {k} must have upgraded table record deps");
+            assert_eq!(pdeps.words, sdeps.words, "segment {k} deps.words mismatch");
+        }
+
+        // 2. End-to-end `scan_held_in_stats` with 8 fresh segments -> parallel path + cache populate.
+        for (k, seg) in lists.iter().enumerate() {
+            t.held.push(k + 1, Item::Segment(Rc::clone(seg), Vec::new()));
+        }
+        t.sync_serial += 1;
+        let mut scan = HeapDrawScan::new_fast(mem.clone(), true);
+        let stats = t.scan_held_in_stats(&mut scan, Some(false), None, HeldHashMode::Fast);
+        assert_eq!(stats, (SEG_COUNT as u64, 0, 0));
+        let mut found = scan.found().0;
+        found.sort_unstable();
+        assert_eq!(found, (1..=SEG_COUNT).collect::<Vec<_>>());
+        assert_eq!(t.held_scanned.len(), SEG_COUNT);
+
+        drop((bufs, views));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_sources_skips_out_of_order_mirror_index_on_rec_stale_different_key() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let memory = vec![0u32; 4096];
+        let base = memory.as_ptr() as u64;
+        let tex_a = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let tex_b =
+            crate::resource::test_texture_at(base + 2048, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key_a = tex_a as usize;
+        let key_b = tex_b as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let index = 2usize;
+        let handle = start + index as u64 * 32;
+
+        t.host.register_texture(key_a, &Rc::new(11));
+        t.host.register_texture(key_b, &Rc::new(22));
+        crate::descriptor::record(handle, View::Shader(key_a, None));
+        assert!(t.host.mirror(handle).is_ok_and(|done| done));
+        assert_eq!(heap.shows_at(index), Some(key_a));
+
+        // Title CPU overwrites slot 2 with a different texture `key_b` before `batch_tables` runs.
+        crate::descriptor::record(handle, View::Shader(key_b, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, index, Some(key_b)).1, "mir=rec_stale");
+        assert!(!t.host.is_covered(key_b) && !t.host.is_evicted(key_b));
+
+        // Both FastMode::On and FastMode::Off must leave `key_a` intact (no out-of-order clobber).
+        let on = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on.made, 0);
+        assert_eq!(heap.shows_at(index), Some(key_a), "FastMode::On must not clobber live key_a on mir=rec_stale");
+        let off = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(off.made, 0);
+        assert_eq!(heap.shows_at(index), Some(key_a), "FastMode::Off must not clobber live key_a on mir=rec_stale");
+
+        // Positive control: a covered texture IS still revived and mirrored.
+        let words_b = crate::resource::texture_desc(tex_b).unwrap();
+        let info_b = crate::resource::placed_info(base + 2048, &words_b).unwrap();
+        t.host.cover_texture(key_b);
+        t.pending.insert(key_b, info_b);
+        assert!(t.host.is_covered(key_b));
+        let revived = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(revived.made, 1);
+        assert_eq!(heap.shows_at(index), Some(key_b), "covered texture must still revive and mirror");
+
+        drop((memory, slots));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn make_for_heap_read_skips_unloaded_upload_overlapping_live_gpu_written_target() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_formats::texture::Swizzle;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut pool_mem = vec![0u8; 128 * 1024];
+        let va = 0x40_0000usize;
+        let pool = PoolInfo {
+            id: 31,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: pool_mem.len(),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let rt_res = crate::resource::test_texture_at(va as u64, (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let rt_words = crate::resource::texture_desc(rt_res).unwrap();
+        let rt_info = crate::resource::placed_info(va as u64, &rt_words).unwrap();
+        let rt_key = rt_res as usize;
+        t.texture_created(rt_key, rt_info);
+        assert!(t.realize(rt_key));
+        t.gpu_written(rt_key);
+
+        // Non-aliasable placed view overlapping the live GPU-written range `[va, va + 4096)`.
+        let overlap_va = (va + 1024) as u64;
+        let pl_res = crate::resource::test_texture_at(overlap_va, (32, 32), 1, 41, Swizzle::LINEAR.0, 0);
+        let pl_words = crate::resource::texture_desc(pl_res).unwrap();
+        let pl_key = super::super::placed_key(overlap_va, &pl_words);
+        t.make_for_heap_read(pl_key, Some((overlap_va, pl_words)));
+        assert!(
+            t.host.texture_at(pl_key).is_none(),
+            "placed view overlapping live GPU-written texture must not be created from title memory"
+        );
+        assert!(!t.textures.contains_key(&pl_key));
+        assert!(!t.unloaded.contains(&pl_key));
+
+        // Positive control: a disjoint placed view in the same pool still realizes cleanly.
+        let clean_va = (va + 65536) as u64;
+        let ok_res = crate::resource::test_texture_at(clean_va, (32, 32), 1, 41, Swizzle::LINEAR.0, 0);
+        let ok_words = crate::resource::texture_desc(ok_res).unwrap();
+        let ok_key = super::super::placed_key(clean_va, &ok_words);
+        t.make_for_heap_read(ok_key, Some((clean_va, ok_words)));
+        assert!(
+            t.host.texture_at(ok_key).is_some(),
+            "positive control: non-overlapping placed texture must still realize"
+        );
+
+        drop(pool_mem);
     }
 }
