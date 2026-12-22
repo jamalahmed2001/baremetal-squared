@@ -281,6 +281,17 @@ struct BarrierWhyCounters {
     pt_next_flag: std::sync::atomic::AtomicU64,
     pt_next_slot_unk: std::sync::atomic::AtomicU64,
     pt_next_conflict: std::sync::atomic::AtomicU64,
+    trb_ok_res: std::sync::atomic::AtomicU64,
+    trb_ok_split: std::sync::atomic::AtomicU64,
+    trb_fail_prior_buf: std::sync::atomic::AtomicU64,
+    trb_fail_prior_tex: std::sync::atomic::AtomicU64,
+    trb_fail_prior_typed: std::sync::atomic::AtomicU64,
+    trb_fail_next_flag: std::sync::atomic::AtomicU64,
+    trb_fail_next_buf: std::sync::atomic::AtomicU64,
+    trb_fail_next_tex: std::sync::atomic::AtomicU64,
+    trb_fail_next_typed: std::sync::atomic::AtomicU64,
+    trb_fail_next_srv: std::sync::atomic::AtomicU64,
+    trb_fail_overflow_views: std::sync::atomic::AtomicU64,
 }
 
 static BARRIER_WHY: BarrierWhyCounters = BarrierWhyCounters {
@@ -302,6 +313,17 @@ static BARRIER_WHY: BarrierWhyCounters = BarrierWhyCounters {
     pt_next_flag: std::sync::atomic::AtomicU64::new(0),
     pt_next_slot_unk: std::sync::atomic::AtomicU64::new(0),
     pt_next_conflict: std::sync::atomic::AtomicU64::new(0),
+    trb_ok_res: std::sync::atomic::AtomicU64::new(0),
+    trb_ok_split: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_prior_buf: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_prior_tex: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_prior_typed: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_next_flag: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_next_buf: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_next_tex: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_next_typed: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_next_srv: std::sync::atomic::AtomicU64::new(0),
+    trb_fail_overflow_views: std::sync::atomic::AtomicU64::new(0),
 };
 
 fn record_barrier_why_blocked(
@@ -403,6 +425,17 @@ fn record_barrier_why_and_maybe_log(
             pt_next_flag = BARRIER_WHY.pt_next_flag.load(Relaxed),
             pt_next_slot_unk = BARRIER_WHY.pt_next_slot_unk.load(Relaxed),
             pt_next_conflict = BARRIER_WHY.pt_next_conflict.load(Relaxed),
+            trb_ok_res = BARRIER_WHY.trb_ok_res.load(Relaxed),
+            trb_ok_split = BARRIER_WHY.trb_ok_split.load(Relaxed),
+            trb_fail_prior_buf = BARRIER_WHY.trb_fail_prior_buf.load(Relaxed),
+            trb_fail_prior_tex = BARRIER_WHY.trb_fail_prior_tex.load(Relaxed),
+            trb_fail_prior_typed = BARRIER_WHY.trb_fail_prior_typed.load(Relaxed),
+            trb_fail_next_flag = BARRIER_WHY.trb_fail_next_flag.load(Relaxed),
+            trb_fail_next_buf = BARRIER_WHY.trb_fail_next_buf.load(Relaxed),
+            trb_fail_next_tex = BARRIER_WHY.trb_fail_next_tex.load(Relaxed),
+            trb_fail_next_typed = BARRIER_WHY.trb_fail_next_typed.load(Relaxed),
+            trb_fail_next_srv = BARRIER_WHY.trb_fail_next_srv.load(Relaxed),
+            trb_fail_overflow_views = BARRIER_WHY.trb_fail_overflow_views.load(Relaxed),
             total = n,
             "compute barrier why"
         );
@@ -2065,8 +2098,12 @@ fn plan_with_mode_scratch<'d, 'r>(
             start = end;
         }
     }
-    let resource_barriers =
-        resolve_resource_barriers(&active, &buffer_only_synthetic, &mut planned_scope);
+    let resource_barriers = resolve_resource_barriers(
+        &active,
+        &buffer_only_synthetic,
+        &mut planned_scope,
+        why_trace,
+    );
     PlannedPass {
         active,
         buffer_only_synthetic,
@@ -2188,6 +2225,11 @@ fn root_texture_identity_retained_alive(
 ) -> (SlotTexId, Option<Res>, Option<crate::metal::Alive>) {
     if index >= heap.count {
         return (SlotTexId::UnknownFailClosed, None, None);
+    }
+    // Active guest slots in `HeapState` are strictly raw/constant V# buffer descriptors
+    // (`texture == 0` in `guest.rs`), never textures or typed buffers.
+    if heap.guest.is_active_slot(index) {
+        return (SlotTexId::NotATexture, None, None);
     }
     let Some([gpu, texture, _]) = heap.effective_argument_words(index) else {
         return (SlotTexId::UnknownFailClosed, None, None);
@@ -2447,13 +2489,15 @@ fn heap_slot_buffer(heap: &Heap, index: usize) -> Option<HeapSlotBuf> {
     if heap.guest.is_active_slot(index) {
         return None;
     }
-    let [_, texture, _] = heap.effective_argument_words(index)?;
+    let [gpu, texture, _] = heap.effective_argument_words(index)?;
     let texture = if texture != 0 {
         texture
     } else {
         heap.argument_words(index)[1]
     };
-    if texture != 0 {
+    // Texture/typed slot or null/unbound descriptor `[0, 0, 0]` (`clear_entry` removes `dense`
+    // entry, and no live `MTLBuffer` ever has `gpuAddress() == 0`): not a buffer target.
+    if texture != 0 || gpu == 0 {
         return Some(HeapSlotBuf::Skip);
     }
     if let Some(dense) = &heap.dense {
@@ -2834,7 +2878,16 @@ fn collect_dispatch_buffers_status(
     let ok = for_each_buf_slot(d, writes_only, false, |index| {
         match heap_slot_buffer(heap, index) {
             None => {
-                status = CollectBufs::FailClosed;
+                // Active guest slots in `HeapState` are strictly GPU-translated raw/constant V#
+                // buffer descriptors (`texture == 0` in `guest.rs`): they cannot be listed in a
+                // single-list buffer resource barrier (`collect_dispatch_buffers` still returns
+                // `false`), while `resolve_tex_resource_barrier_plan` safely covers them via
+                // `MTLBarrierScope::Buffers` (`BuffersScopePlusTexResources`).
+                if index < heap.count && heap.guest.is_active_slot(index) {
+                    status = CollectBufs::OverflowOrUnbounded;
+                } else {
+                    status = CollectBufs::FailClosed;
+                }
                 false
             }
             Some(HeapSlotBuf::Skip) => true,
@@ -2868,6 +2921,11 @@ enum HeapSlotTyped {
 fn heap_slot_typed_view(heap: &Heap, index: usize) -> Option<HeapSlotTyped> {
     if index >= heap.count {
         return None;
+    }
+    // Active guest slots in `HeapState` are strictly raw/constant V# buffer descriptors
+    // (`texture == 0` in `guest.rs`), never typed-buffer views.
+    if heap.guest.is_active_slot(index) {
+        return Some(HeapSlotTyped::NotTyped);
     }
     let [gpu, texture, metadata] = heap.effective_argument_words(index)?;
     let texture = if texture != 0 {
@@ -2937,7 +2995,7 @@ fn collect_dispatch_typed_views(
         match heap_slot_typed_view(heap, index) {
             None => false,
             Some(HeapSlotTyped::NotTyped) => {
-                if !writes_only {
+                if !writes_only && !heap.guest.is_active_slot(index) {
                     let Some([gpu, texture, _]) = heap.effective_argument_words(index) else {
                         return false;
                     };
@@ -3077,7 +3135,9 @@ fn resolve_tex_resource_barrier_plan(
     ws: usize,
     end: usize,
     tex_only_scope: bool,
+    why_trace: bool,
 ) -> Option<(Vec<Res>, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
     let prior = &active[last_scope_barrier_start..ws];
     let next = &active[ws..end];
     let mut owed_tex_roots: Vec<usize> = Vec::new();
@@ -3092,6 +3152,9 @@ fn resolve_tex_resource_barrier_plan(
         false,
     );
     if owed_tex_unknown {
+        if why_trace {
+            BARRIER_WHY.trb_fail_prior_tex.fetch_add(1, Relaxed);
+        }
         return None;
     }
     let next_reads_typed = next
@@ -3100,9 +3163,15 @@ fn resolve_tex_resource_barrier_plan(
     let raw_to_typed = owed_tex_roots.is_empty() && !owed_typed_write && next_reads_typed;
     // Textures-only scope never covers raw→typed (#211 buffer→texture L1); fail closed.
     if tex_only_scope && raw_to_typed {
+        if why_trace {
+            BARRIER_WHY.trb_fail_next_flag.fetch_add(1, Relaxed);
+        }
         return None;
     }
     if owed_tex_roots.is_empty() && !owed_typed_write && !raw_to_typed {
+        if why_trace {
+            BARRIER_WHY.trb_fail_prior_tex.fetch_add(1, Relaxed);
+        }
         return None;
     }
     // Match overlapping `next` typed-buffer read views against `prior` write intervals when exact;
@@ -3127,6 +3196,9 @@ fn resolve_tex_resource_barrier_plan(
     let mut owed_alives_state = (Vec::<(usize, crate::metal::Alive)>::new(), false);
     for &(d, _) in prior {
         if tex_only_scope && d.heap_access.unbounded_buffer_writes() {
+            if why_trace {
+                BARRIER_WHY.trb_fail_prior_buf.fetch_add(1, Relaxed);
+            }
             return None;
         }
         if !tex_only_scope {
@@ -3135,16 +3207,27 @@ fn resolve_tex_resource_barrier_plan(
                 CollectBufs::OverflowOrUnbounded => {
                     needs_buf_scope = true;
                 }
-                CollectBufs::FailClosed => return None,
+                CollectBufs::FailClosed => {
+                    if why_trace {
+                        BARRIER_WHY.trb_fail_prior_buf.fetch_add(1, Relaxed);
+                    }
+                    return None;
+                }
             }
         }
         if !collect_dispatch_root_tex_writes_checked(d, &mut tex_res, Some(&mut owed_alives_state)) {
+            if why_trace {
+                BARRIER_WHY.trb_fail_prior_tex.fetch_add(1, Relaxed);
+            }
             return None;
         }
         if owed_typed_write
             && (d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes())
             && !collect_dispatch_typed_views(d, true, false, None, &mut tex_res)
         {
+            if why_trace {
+                BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
+            }
             return None;
         }
     }
@@ -3153,10 +3236,12 @@ fn resolve_tex_resource_barrier_plan(
     // Under `unbounded_textures`, include every tracked child `MTLTexture` view of every owed
     // root (`Alive::for_each_tracked_child_view`) in `tex_res` so AGX invalidates all aliasing
     // view caches; fail closed if any root overflowed `MAX_TRACKED_CHILD_VIEWS` or `tex_res > 32`.
+    // Prior typed-buffer UAVs (`owed_typed_write`) are already listed in `tex_res` (backing buffer
+    // + `TypeTextureBuffer` view), so they do not block `allow_unbounded_tex`.
     let mut all_owed_views_tracked = false;
+    let mut views_overflowed = false;
     if next_has_unbounded_tex
-        && !owed_tex_roots.is_empty()
-        && !owed_typed_write
+        && (!owed_tex_roots.is_empty() || owed_typed_write)
         && !any_missing_alive
         && owed_tex_roots
             .iter()
@@ -3166,6 +3251,7 @@ fn resolve_tex_resource_barrier_plan(
         for (_, alive) in &tracked_alives {
             if !alive.for_each_tracked_child_view(|v| push_unique_res(&mut tex_res, v)) {
                 views_ok = false;
+                views_overflowed = true;
                 break;
             }
         }
@@ -3176,14 +3262,23 @@ fn resolve_tex_resource_barrier_plan(
     // next-wave root/UAV textures, bound child SRV views of owed roots, and overlapping typed views.
     for &(d, _) in next {
         let a = d.heap_access;
+        // Bounded typed-buffer SRVs (`reads_typed_buffers && !unbounded_buffers`) are collected
+        // below by `collect_dispatch_typed_views`; only bindless typed reads fail closed.
         let allow_unbounded_tex =
-            all_owed_views_tracked && !a.reads_typed_buffers && !owed_typed_write;
+            all_owed_views_tracked && !(a.reads_typed_buffers && a.unbounded_buffers);
         if (a.untracked_resources && d.resources.is_empty())
             || (tex_only_scope && a.unbounded_buffer_writes())
             || a.unbounded_texture_writes()
             || (a.unbounded_textures && !allow_unbounded_tex)
             || !a.ranges_complete
         {
+            if why_trace {
+                if a.unbounded_textures && views_overflowed {
+                    BARRIER_WHY.trb_fail_overflow_views.fetch_add(1, Relaxed);
+                } else {
+                    BARRIER_WHY.trb_fail_next_flag.fetch_add(1, Relaxed);
+                }
+            }
             return None;
         }
         if !tex_only_scope && !needs_buf_scope {
@@ -3192,33 +3287,62 @@ fn resolve_tex_resource_barrier_plan(
                 CollectBufs::OverflowOrUnbounded => {
                     needs_buf_scope = true;
                 }
-                CollectBufs::FailClosed => return None,
+                CollectBufs::FailClosed => {
+                    if why_trace {
+                        BARRIER_WHY.trb_fail_next_buf.fetch_add(1, Relaxed);
+                    }
+                    return None;
+                }
             }
         }
         if !collect_dispatch_root_tex_writes(d, &mut tex_res) {
+            if why_trace {
+                BARRIER_WHY.trb_fail_next_tex.fetch_add(1, Relaxed);
+            }
             return None;
         }
         if !a.unbounded_textures
             && !collect_dispatch_srv_child_tex_views(d, &owed_tex_roots, &mut tex_res)
         {
+            if why_trace {
+                BARRIER_WHY.trb_fail_next_srv.fetch_add(1, Relaxed);
+            }
             return None;
         }
         if (a.writes_textures || a.unbounded_texture_writes())
             && !collect_dispatch_typed_views(d, true, false, None, &mut tex_res)
         {
+            if why_trace {
+                BARRIER_WHY.trb_fail_next_typed.fetch_add(1, Relaxed);
+            }
             return None;
         }
         if a.reads_typed_buffers
             && !collect_dispatch_typed_views(d, false, false, overlap_filter, &mut tex_res)
         {
+            if why_trace {
+                BARRIER_WHY.trb_fail_next_typed.fetch_add(1, Relaxed);
+            }
             return None;
         }
     }
     if tex_res.len() > RESOURCE_BARRIER_MAX {
+        if why_trace {
+            BARRIER_WHY.trb_fail_overflow_views.fetch_add(1, Relaxed);
+        }
         return None;
     }
     if tex_only_scope {
-        return (!tex_res.is_empty()).then_some((tex_res, false));
+        if tex_res.is_empty() {
+            if why_trace {
+                BARRIER_WHY.trb_fail_overflow_views.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+        if why_trace {
+            BARRIER_WHY.trb_ok_res.fetch_add(1, Relaxed);
+        }
+        return Some((tex_res, false));
     }
     if !needs_buf_scope {
         let mut combined = buf_res;
@@ -3230,13 +3354,22 @@ fn resolve_tex_resource_barrier_plan(
             }
         }
         if fits && !combined.is_empty() && combined.len() <= RESOURCE_BARRIER_MAX {
+            if why_trace {
+                BARRIER_WHY.trb_ok_res.fetch_add(1, Relaxed);
+            }
             return Some((combined, false));
         }
     }
     // Buffers overflowed or wave has unbounded buffers: emit `MTLBarrierScope::Buffers` +
     // exact `memoryBarrierWithResources(&tex_res)` so Texture L1 is never flushed wholesale.
     if tex_res.is_empty() {
+        if why_trace {
+            BARRIER_WHY.trb_fail_overflow_views.fetch_add(1, Relaxed);
+        }
         return None;
+    }
+    if why_trace {
+        BARRIER_WHY.trb_ok_split.fetch_add(1, Relaxed);
     }
     Some((tex_res, true))
 }
@@ -3249,8 +3382,15 @@ fn resolve_tex_resource_barrier(
     end: usize,
     tex_only_scope: bool,
 ) -> Option<Vec<Res>> {
-    resolve_tex_resource_barrier_plan(active, last_scope_barrier_start, ws, end, tex_only_scope)
-        .map(|(res, _)| res)
+    resolve_tex_resource_barrier_plan(
+        active,
+        last_scope_barrier_start,
+        ws,
+        end,
+        tex_only_scope,
+        false,
+    )
+    .map(|(res, _)| res)
 }
 
 /// Advance separate buffer/texture resource-barrier debt windows so a buffer-only barrier
@@ -3275,6 +3415,7 @@ fn resolve_resource_barriers(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     buffer_only_synthetic: &[bool],
     planned_scope: &mut [PlannedScope],
+    why_trace: bool,
 ) -> Vec<Option<Vec<Res>>> {
     let mut out = vec![None; active.len()];
     let buf_res = resource_barriers_enabled();
@@ -3318,6 +3459,7 @@ fn resolve_resource_barriers(
                     ws,
                     end,
                     tex_only_scope,
+                    why_trace,
                 ) {
                     out[ws] = Some(resources);
                     if needs_buf_scope && let Some(slot) = planned_scope.get_mut(ws) {
@@ -13157,5 +13299,365 @@ mod tests {
             ),
             "negative control: reads_typed_buffers against prior unbounded buffer writes must fail closed"
         );
+    }
+
+    #[test]
+    fn tex_resource_barrier_skips_null_slots_and_splits_guest_buffer_slots() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+        // Slot 5: explicit null/empty descriptor `[0, 0, 0]` (removed from `dense`).
+        metal.clear_entry(&heap, 5);
+        // Slot 6: corrupt non-zero GPU VA with no `dense` entry -> must still fail closed (`None`).
+        // SAFETY: slot 6 is within heap bounds (`count = 8`).
+        unsafe {
+            heap.contents_ptr().add(6).write([0x1000_0000u64, 0, 64]);
+        }
+        assert!(
+            matches!(heap_slot_buffer(&heap, 5), Some(HeapSlotBuf::Skip)),
+            "null/empty descriptor [0, 0, 0] must resolve to Skip, not FailClosed"
+        );
+        assert!(
+            heap_slot_buffer(&heap, 6).is_none(),
+            "negative control: non-zero gpu VA without dense entry must fail closed (None)"
+        );
+        assert!(
+            heap_slot_buffer(&heap, 8).is_none(),
+            "negative control: out-of-bounds slot must fail closed (None)"
+        );
+
+        let root_ptr = Retained::as_ptr(&tex.tex) as *const _ as usize;
+        let pool_ptr = Retained::as_ptr(&pool.buf) as *const _ as usize;
+        let resolve = pool_resolver(&[&pool]);
+
+        // 1. Prior & next ranges containing null slot 5 alongside real tex + buffer must resolve!
+        let prior_null_ranges = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let next_null_ranges = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 6, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let next_corrupt_ranges = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 6, end: 7, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let mk = |pipe, ranges, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        let null_chain = [
+            mk(&p1, &prior_null_ranges, true, None),
+            mk(&p2, &next_null_ranges, false, Title),
+        ];
+        let (planned_null, _) = plan_with_mode(
+            &metal,
+            &null_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        let corrupt_chain = [
+            mk(&p1, &prior_null_ranges, true, None),
+            mk(&p2, &next_corrupt_ranges, false, Title),
+        ];
+        let (planned_corrupt, _) = plan_with_mode(
+            &metal,
+            &corrupt_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+
+        // 2. Active guest buffer slot 3 must upgrade to `BuffersScopePlusTexResources` (NOT Full
+        //    and NOT resource-only!), while `heap_slot_buffer` still returns `None`.
+        let entries = [GuestCompactEntry {
+            index: 3,
+            v: buffer_words(0x10_0000_0000u64, 0, 64, buffer_dword3(false)),
+        }];
+        heap.guest
+            .stage_entries_compact(&entries, 3, &empty_table.buf, 6, 8);
+        assert!(
+            heap_slot_buffer(&heap, 3).is_none(),
+            "heap_slot_buffer must still return None on active guest slot"
+        );
+        let next_guest_ranges = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 3, end: 4, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let next_guest = mk(&p2, &next_guest_ranges, false, Title);
+        let mut scratch = Vec::new();
+        assert!(
+            collect_dispatch_buffers_status(&next_guest, false, &mut scratch)
+                == CollectBufs::OverflowOrUnbounded,
+            "active guest buffer slot must classify as OverflowOrUnbounded, not FailClosed"
+        );
+        let guest_chain = [mk(&p1, &prior_null_ranges, true, None), next_guest];
+        let (planned_guest, _) = plan_with_mode(
+            &metal,
+            &guest_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+
+        let null_res = planned_null.resource_barriers[1]
+            .as_ref()
+            .expect("null descriptor slot in range must not fail closed");
+        let null_ptrs: Vec<usize> = null_res
+            .iter()
+            .map(|r| Retained::as_ptr(r) as *const _ as usize)
+            .collect();
+        assert!(null_ptrs.contains(&root_ptr) && null_ptrs.contains(&pool_ptr));
+        assert!(
+            planned_corrupt.resource_barriers[1].is_none(),
+            "negative control: corrupt non-null missing dense slot must fail closed to Full"
+        );
+
+        assert_eq!(
+            planned_guest.planned_scope[1],
+            PlannedScope::BuffersScopePlusTexResources,
+            "active guest buffer slot with bounded texture must split to BuffersScopePlusTexResources"
+        );
+        let guest_res = planned_guest.resource_barriers[1]
+            .as_ref()
+            .expect("guest split barrier must carry exact owed texture list");
+        assert_eq!(guest_res.len(), 1);
+        assert_eq!(Retained::as_ptr(&guest_res[0]) as *const _ as usize, root_ptr);
+    }
+
+    #[test]
+    fn tex_resource_barrier_unbounded_textures_allows_owed_typed_write_and_bounded_typed_reads() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        // Slot 1: typed buffer UAV on pool [0..64)
+        assert!(metal.write_typed_buffer(&heap, 1, &pool, base, 64, Format::R32Float, true));
+        // Slot 2: overlapping typed buffer SRV on pool [0..64)
+        assert!(metal.write_typed_buffer(&heap, 2, &pool, base, 64, Format::R32Uint, false));
+        // Slot 4: raw buffer on pool [0..64)
+        metal.write_buffer(&heap, 4, &pool, base, 64);
+
+        let root_ptr = Retained::as_ptr(&tex.tex) as *const _ as usize;
+        let pool_ptr = Retained::as_ptr(&pool.buf) as *const _ as usize;
+        let resolve = pool_resolver(&[&pool]);
+
+        let prior_typed_only = [
+            HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let prior_tex_and_buf = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false },
+        ];
+        let next_buf_only = [
+            HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let next_typed_srv = [
+            HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false },
+        ];
+
+        let mk_prior = |ranges| Dispatch {
+            pipeline: &p1,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: true,
+                reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let mk_next = |ranges, reads_typed, unbounded_buf| Dispatch {
+            pipeline: &p2,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0xff,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: unbounded_buf,
+                unbounded_textures: true,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: Title,
+        };
+
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        // 1. Fix #3: prior typed-only UAV write (`owed_typed_write && owed_tex_roots.is_empty()`) +
+        //    next `unbounded_textures && unbounded_buffers && !reads_typed_buffers` -> split barrier!
+        let typed_uav_chain = [
+            mk_prior(&prior_typed_only),
+            mk_next(&next_buf_only, false, true),
+        ];
+        let (planned_typed_uav, _) = plan_with_mode(
+            &metal,
+            &typed_uav_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        // 2. Fix #4: prior tex+buf write + next `unbounded_textures && !unbounded_buffers && reads_typed_buffers`
+        //    (bounded typed-buffer SRV) -> resolves with root tex + pool + typed SRV view!
+        let bounded_typed_chain = [
+            mk_prior(&prior_tex_and_buf),
+            mk_next(&next_typed_srv, true, false),
+        ];
+        let (planned_bounded_typed, _) = plan_with_mode(
+            &metal,
+            &bounded_typed_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        // 3. Negative control: `unbounded_textures && unbounded_buffers && reads_typed_buffers`
+        //    (bindless typed reads) must still fail closed to Full!
+        let bindless_typed_chain = [
+            mk_prior(&prior_tex_and_buf),
+            mk_next(&next_typed_srv, true, true),
+        ];
+        let (planned_bindless_typed, _) = plan_with_mode(
+            &metal,
+            &bindless_typed_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+
+        assert_eq!(
+            planned_typed_uav.planned_scope[1],
+            PlannedScope::BuffersScopePlusTexResources,
+            "owed_typed_write with unbounded_textures + unbounded_buffers must split to BuffersScopePlusTexResources"
+        );
+        let typed_uav_res = planned_typed_uav.resource_barriers[1]
+            .as_ref()
+            .expect("owed_typed_write split barrier must list backing buffer + TypeTextureBuffer view");
+        assert!(
+            typed_uav_res.len() >= 2
+                && typed_uav_res
+                    .iter()
+                    .any(|r| Retained::as_ptr(r) as *const _ as usize == pool_ptr),
+            "owed_typed_write resource list must include backing MTLBuffer + texture-buffer view"
+        );
+
+        let bounded_res = planned_bounded_typed.resource_barriers[1]
+            .as_ref()
+            .expect("bounded reads_typed_buffers + unbounded_textures must resolve resource barrier");
+        let bounded_ptrs: Vec<usize> = bounded_res
+            .iter()
+            .map(|r| Retained::as_ptr(r) as *const _ as usize)
+            .collect();
+        assert!(
+            bounded_ptrs.contains(&root_ptr)
+                && bounded_ptrs.contains(&pool_ptr)
+                && bounded_res.len() >= 3,
+            "bounded typed SRV + unbounded_textures must include root tex, pool, and typed SRV view"
+        );
+
+        assert_eq!(
+            planned_bindless_typed.planned_scope[1],
+            PlannedScope::Full,
+            "negative control: reads_typed_buffers && unbounded_buffers must fail closed to Full"
+        );
+        assert!(planned_bindless_typed.resource_barriers[1].is_none());
     }
 }
