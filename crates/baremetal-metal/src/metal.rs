@@ -1282,6 +1282,13 @@ impl Metal {
         self
     }
 
+    /// Pass timing with `BAREMETAL_PASS_TIMING_SPLIT_COMPUTE=1` for tests.
+    #[cfg(test)]
+    pub(crate) fn with_pass_timing_split_compute(mut self) -> Metal {
+        self.pass_timing = crate::pass_timing::PassTiming::on_with_split(&self.dev, true);
+        self
+    }
+
     /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
     /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
     pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {

@@ -5177,8 +5177,31 @@ impl Metal {
         // later pieces still run and nothing is paid twice.
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // BAREMETAL_PASS_TIMING: the passes' samples (not for a submission split into pieces).
+        let split_compute_timing = self.pass_timing.as_ref().is_some_and(|t| t.split_compute());
         *self.samples.borrow_mut() = match (&self.pass_timing, &pieces) {
-            (Some(t), None) => t.samples(&self.dev, work.passes.len()),
+            (Some(t), None) => {
+                let slots = if split_compute_timing {
+                    work.passes
+                        .iter()
+                        .map(|p| match p {
+                            Pass::Compute(dispatches) => crate::pass_timing::contiguous_active_runs(
+                                dispatches,
+                                |d| d.indirect.is_some() || !d.groups.contains(&0),
+                                |d| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize,
+                            )
+                            .len()
+                            .max(1),
+                            Pass::Render(rp) => {
+                                1 + usize::from(rp.draws.iter().any(|d| d.indirect.is_some()))
+                            }
+                            _ => 1,
+                        })
+                        .sum()
+                } else {
+                    work.passes.len()
+                };
+                t.samples(&self.dev, slots)
+            }
             (Some(t), Some(_)) => {
                 t.unsampled();
                 None
@@ -5246,7 +5269,7 @@ impl Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
-                    let run = if self.inline_compute_fills {
+                    let run = if self.inline_compute_fills && !split_compute_timing {
                         inline_fill_run_len(work.passes, n, per)
                     } else {
                         0
@@ -8481,8 +8504,37 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
-        guest: Vec<guest::Pending>,
+        mut guest: Vec<guest::Pending>,
     ) -> Result<(), String> {
+        if self.pass_timing.as_ref().is_some_and(|t| t.split_compute())
+            && self.samples.borrow().is_some()
+        {
+            let runs = crate::pass_timing::contiguous_active_runs(
+                dispatches,
+                |d| d.indirect.is_some() || !d.groups.contains(&0),
+                |d| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize,
+            );
+            if runs.len() > 1 {
+                for (idx, range) in runs.into_iter().enumerate() {
+                    if idx > 0
+                        && let Some(o) = order
+                    {
+                        o.barrier();
+                    }
+                    let run_guest = std::mem::take(&mut guest);
+                    self.encode_compute_ex(
+                        cb,
+                        &dispatches[range],
+                        set_on_queue,
+                        order,
+                        attached_heaps,
+                        run_guest,
+                        None,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         self.encode_compute_ex(cb, dispatches, set_on_queue, order, attached_heaps, guest, None)
     }
 
@@ -11855,6 +11907,95 @@ mod owed_tests {
         assert!(big.1 > three.1, "64 MiB takes longer than the 24-byte pass: {keys:?}");
         // SAFETY: inside the region; the GPU is done with it.
         assert_eq!(unsafe { *region.ptr.add(BIG - 1) }, 7, "the passes still ran");
+    }
+
+    /// `BAREMETAL_PASS_TIMING=1` + `BAREMETAL_PASS_TIMING_SPLIT_COMPUTE=1`: splits a multi-program
+    /// compute pass into one timed encoder per contiguous pipeline run so `pass timing by program:`
+    /// reports exact individual GPU time per shader (`shared == 0`).
+    #[test]
+    fn pass_timing_split_compute_samples_each_program_run_individually() {
+        use crate::backend::{BarrierBefore, Dispatch};
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_pass_timing_split_compute();
+        let Some(timing) = &m.pass_timing else {
+            eprintln!("no timestamp counters at stage boundaries; skipped");
+            return;
+        };
+        const AFFINE: &[u8] = include_bytes!("../tests/affine.dxil");
+        const N: usize = 4096;
+        let p_a = m.create_compute_pipeline(AFFINE).unwrap();
+        let p_b = m.create_compute_pipeline(AFFINE).unwrap();
+        m.name_pipeline(&p_a, "prog_a");
+        m.name_pipeline(&p_b, "prog_b");
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(2 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 2, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        for j in 0..N {
+            // SAFETY: GPU idle before submit.
+            unsafe {
+                at(0).add(j).write_volatile(j as u32);
+                at(1).add(j).write_volatile(0);
+            }
+        }
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        let mk = |pipe, mul: u32, add: u32| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(0))
+                .address(gpu(1)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+        // One multi-program compute pass: [A, A, B, A] -> 3 contiguous runs.
+        let dispatches = [
+            mk(&p_a, 1, 0),
+            mk(&p_a, 2, 1),
+            mk(&p_b, 3, 2),
+            mk(&p_a, 4, 3),
+        ];
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Compute(&dispatches)],
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        let start = std::time::Instant::now();
+        let (progs, shared, buffers) = loop {
+            let snap = timing.program_snapshot();
+            if snap.2 > 0 || start.elapsed().as_secs() > 5 {
+                break snap;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(buffers, 1);
+        assert_eq!(shared, 0, "split compute runs must have 0 shared multi-program ticks");
+        let a = progs.iter().find(|p| p.0 == "prog_a").expect("prog_a timed");
+        let b = progs.iter().find(|p| p.0 == "prog_b").expect("prog_b timed");
+        assert_eq!(a.1, 3, "prog_a ran 3 dispatches across 2 runs");
+        assert_eq!(b.1, 1, "prog_b ran 1 dispatch");
+        assert!(a.2 > 0.0 && b.2 > 0.0, "both programs recorded GPU ticks: {progs:?}");
+        // SAFETY: GPU completed `fence = 1`.
+        assert_eq!(unsafe { at(1).add(5).read_volatile() }, 4 * 5 + 3);
     }
 
     /// A submission of more passes than a command buffer takes goes in several, in order: every
