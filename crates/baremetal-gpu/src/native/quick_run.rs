@@ -8,7 +8,7 @@ type TableWords = ([u32; 8], u32);
 
 /// Minimum table-write batch size before waking `textures::helpers::run` for parallel disjoint
 /// `addresses` + `strides` side-table writes.
-const PARALLEL_QUICK_TABLE_MIN: usize = 64;
+const PARALLEL_QUICK_TABLE_MIN: usize = 512;
 
 #[derive(Clone, Copy)]
 struct TableWrite {
