@@ -494,6 +494,8 @@ pub struct Queue(
     pub(crate) std::cell::Cell<bool>,
     /// Highest `.3` value already waited on by a fence-ordered CB (`event_drained_seq`).
     pub(crate) std::cell::Cell<u64>,
+    /// Monotonic count of committed submissions on this queue (for QFO `queue_commit_progress`).
+    pub(crate) std::cell::Cell<u64>,
 );
 
 impl Queue {
@@ -559,6 +561,17 @@ impl Queue {
         n
     }
 
+    /// Records one committed submission on this queue for QFO per-queue commit progress.
+    #[inline]
+    pub(crate) fn note_submitted(&self) {
+        self.10.set(self.10.get().wrapping_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn submitted_count(&self) -> u64 {
+        self.10.get()
+    }
+
     /// Number of committed command buffers on this queue not yet completed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_cbs(&self) -> u64 {
@@ -566,6 +579,7 @@ impl Queue {
             if self.fence_started() {
                 let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
                 crate::gfx::queue_flights_in_flight(queue_id)
+                    .saturating_add(crate::gfx::async_encode::queued_for_queue(queue_id))
             } else {
                 self.3.get().saturating_sub(self.2.signaledValue())
             }
@@ -637,6 +651,9 @@ impl Queue {
         event: &ProtocolObject<dyn MTLSharedEvent>,
         val: u64,
     ) -> SignalEventOutcome {
+        if let Some(outcome) = crate::gfx::async_encode::try_enqueue_signal_event(self, event, val) {
+            return outcome;
+        }
         let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
         objc2::rc::autoreleasepool(|_| {
             crate::gfx::async_encode::drain();
@@ -1265,6 +1282,13 @@ impl Metal {
         self
     }
 
+    /// Pass timing with `BAREMETAL_PASS_TIMING_SPLIT_COMPUTE=1` for tests.
+    #[cfg(test)]
+    pub(crate) fn with_pass_timing_split_compute(mut self) -> Metal {
+        self.pass_timing = crate::pass_timing::PassTiming::on_with_split(&self.dev, true);
+        self
+    }
+
     /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
     /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
     pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {
@@ -1707,6 +1731,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             Default::default(),
             std::cell::Cell::new(false),
             std::cell::Cell::new(0),
+            std::cell::Cell::new(0),
         );
         if crate::mtl4::mtl4_enabled() {
             // Eager create so residency mirroring and first submit share one fail-closed path.
@@ -1755,7 +1780,18 @@ impl ComputeBackend for Metal {
     }
 
     fn queue_commit_progress(&self, queue: &Self::Queue) -> Option<(u64, u64)> {
-        queue.1.get().then(|| (queue.3.get(), queue.2.signaledValue()))
+        if !queue.1.get() {
+            return None;
+        }
+        if self.queue_fence_order || queue.fence_started() {
+            let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+            let committed = queue.submitted_count();
+            let in_flight = crate::gfx::queue_flights_in_flight(queue_id)
+                .saturating_add(crate::gfx::async_encode::queued_for_queue(queue_id));
+            Some((committed, committed.saturating_sub(in_flight)))
+        } else {
+            Some((queue.3.get(), queue.2.signaledValue()))
+        }
     }
 
     fn global_in_flight(&self) -> u64 {

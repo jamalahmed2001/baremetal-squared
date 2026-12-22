@@ -217,7 +217,7 @@ type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type AccelEncoder = Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>;
 type ComputeEncoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 
-/// Queued BLAS build/refit deferred while a sanitize compute encoder stays open (batch Compute→BLAS).
+/// Queued BLAS build/refit/size-query deferred while a sanitize compute encoder stays open (batch Compute→BLAS).
 enum PendingBlasOp {
     Build {
         structure: AccelerationStructure,
@@ -229,6 +229,11 @@ enum PendingBlasOp {
         dest: AccelerationStructure,
         desc: Retained<MTLAccelerationStructureDescriptor>,
         scratch_len: usize,
+    },
+    WriteCompactedSize {
+        structure: AccelerationStructure,
+        buf: SharedBuffer,
+        offset: usize,
     },
 }
 
@@ -500,12 +505,68 @@ pub struct LiveInstance {
 const BLAS_COMPACT_MIN_BYTES: usize = 4096;
 /// Minimum byte savings required to perform a GPU `copyAndCompactAccelerationStructure`.
 const BLAS_COMPACT_MIN_SAVINGS: usize = 2048;
-/// Cap compacted BLAS bytes encoded per frame drain so world-load bursts never spike frame time.
-const BLAS_COMPACT_BUDGET_PER_DRAIN: usize = 64 * 1024 * 1024;
+/// Default byte cap per frame drain so world-load bursts compact smoothly without frame-time hitches.
+const BLAS_COMPACT_BUDGET_PER_DRAIN_DEFAULT: usize = 4 * 1024 * 1024;
+/// Default max static BLASes compacted per drain (avoids multi-thousand AS alloc + copy spikes).
+const BLAS_COMPACT_MAX_COUNT_PER_DRAIN_DEFAULT: usize = 32;
 /// Number of 4-byte `u32` compacted-size query slots per shared buffer batch.
 const BLAS_COMPACT_SLOTS_PER_BUF: usize = 2048;
 /// Drain ready static-BLAS compact copies every N TLAS content-hash misses (transform hashes miss every frame).
 const BLAS_COMPACT_DRAIN_CADENCE_DEFAULT: u64 = 4;
+
+fn parse_blas_compact_budget_bytes(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .map_or(BLAS_COMPACT_BUDGET_PER_DRAIN_DEFAULT, |mb| {
+            mb.clamp(1, 256).saturating_mul(1024 * 1024)
+        })
+}
+
+fn blas_compact_budget_per_drain() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        parse_blas_compact_budget_bytes(
+            std::env::var("BAREMETAL_METAL_BLAS_COMPACT_BUDGET_MB")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_blas_compact_max_count(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or(BLAS_COMPACT_MAX_COUNT_PER_DRAIN_DEFAULT, |n| {
+            n.clamp(1, 4096)
+        })
+}
+
+fn blas_compact_max_count_per_drain() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        parse_blas_compact_max_count(
+            std::env::var("BAREMETAL_METAL_BLAS_COMPACT_MAX_PER_DRAIN")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// True when the per-drain static BLAS compaction throttle (count or byte budget) is reached.
+/// Always allows at least 1 entry even if a single giant BLAS exceeds `max_bytes`.
+#[inline]
+pub(crate) fn should_stop_compact_drain(
+    compacted_count: usize,
+    budget_used: usize,
+    next_size: usize,
+    max_count: usize,
+    max_bytes: usize,
+) -> bool {
+    if compacted_count >= max_count {
+        return true;
+    }
+    budget_used > 0 && budget_used.saturating_add(next_size) > max_bytes
+}
 
 /// `BAREMETAL_METAL_BLAS_COMPACT`: two-phase async static BLAS compaction (default ON; `0` off).
 pub fn blas_compact_enabled() -> bool {
@@ -1779,11 +1840,25 @@ impl BvhMetalCache {
         queue: &CommandQueue,
         op: PendingBlasOp,
     ) -> Result<(), Fallback> {
+        if let PendingBlasOp::WriteCompactedSize {
+            structure,
+            buf,
+            offset,
+        } = op
+        {
+            self.begin_as_encoder_phase(AsEncoderPhase::Blas);
+            let encoder = self.pending_encoder_for(queue)?;
+            encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
+                &structure, &buf, offset,
+            );
+            return Ok(());
+        }
         let dev = queue.device();
         let scratch_len = match &op {
             PendingBlasOp::Build { scratch_len, .. } | PendingBlasOp::Refit { scratch_len, .. } => {
                 *scratch_len
             }
+            PendingBlasOp::WriteCompactedSize { .. } => unreachable!(),
         };
         if rt_scratch_per_job_enabled() {
             let (offset, _) =
@@ -1824,6 +1899,7 @@ impl BvhMetalCache {
                         );
                     }
                 }
+                PendingBlasOp::WriteCompactedSize { .. } => unreachable!(),
             }
         }
         self.pending_blas_count = self.pending_blas_count.saturating_add(1);
@@ -2181,21 +2257,34 @@ impl BvhMetalCache {
             });
             (buf.clone(), slot)
         };
-        // Compact size queries need an AS encoder; flush batched sanitize→BLAS first.
-        let _ = self.drain_pending_blas_ops(queue);
+        let offset = slot * std::mem::size_of::<u32>();
+        // Keep sanitize compute encoder open across bursts of static BLAS builds: queue the
+        // compacted-size query right behind its deferred Build op in `pending_blas_ops`.
+        if self.pending_compute_encoder.is_some() || !self.pending_blas_ops.is_empty() {
+            if self.pending_drain_queue.is_none() {
+                self.pending_drain_queue = Some(queue.retain());
+            }
+            self.pending_blas_ops.push(PendingBlasOp::WriteCompactedSize {
+                structure: structure.clone(),
+                buf,
+                offset,
+            });
+            return;
+        }
         self.begin_as_encoder_phase(AsEncoderPhase::Blas);
         if let Ok(encoder) = self.pending_encoder_for(queue) {
             encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
                 structure,
                 &buf,
-                slot * std::mem::size_of::<u32>(),
+                offset,
             );
         }
     }
 
     /// Two-phase async static BLAS compaction (srt54558 #153): reads GPU-completed compacted sizes
-    /// without stalling CPU and encodes up to 64 MiB/drain of `copyAndCompactAccelerationStructure`
-    /// onto `build_queue` ahead of the frame's TLAS builds.
+    /// without stalling CPU and encodes a bounded budget of `copyAndCompactAccelerationStructure`
+    /// onto `build_queue` ahead of the frame's TLAS builds (throttled by both byte budget and
+    /// BLAS count so world-load bursts never hitch frames).
     pub fn drain_ready_compactions(&mut self, queue: &CommandQueue) {
         if !blas_compact_enabled()
             || (self.inflight_compact_batches.is_empty() && self.ready_compact_entries.is_empty())
@@ -2236,12 +2325,22 @@ impl BvhMetalCache {
             return;
         }
         let dev = queue.device();
+        let max_bytes = blas_compact_budget_per_drain();
+        let max_count = blas_compact_max_count_per_drain();
         let mut budget_used = 0usize;
+        let mut drained_count = 0usize;
         let prev_compacted = self.compacted;
+        let mut compacted_roots: HashMap<u64, (u64, Rc<MetalBvh>)> = HashMap::new();
         while let Some((guest_va, content_hash, src, orig_size, compact_size)) =
             self.ready_compact_entries.front().cloned()
         {
-            if budget_used > 0 && budget_used.saturating_add(compact_size) > BLAS_COMPACT_BUDGET_PER_DRAIN {
+            if should_stop_compact_drain(
+                drained_count,
+                budget_used,
+                compact_size,
+                max_count,
+                max_bytes,
+            ) {
                 break;
             }
             self.ready_compact_entries.pop_front();
@@ -2264,9 +2363,7 @@ impl BvhMetalCache {
                 break;
             };
             encoder.copyAndCompactAccelerationStructure_toAccelerationStructure(&src, &dst);
-            // SAFETY: MTLAccelerationStructure is an NSObject subclass; retain source until CB commit.
-            let hold_src: Retained<AnyObject> = unsafe { Retained::cast_unchecked(src) };
-            self.pending_hold.push(hold_src);
+            self.retire_as(src);
             let compacted_bvh = Rc::new(MetalBvh {
                 structure: dst,
                 primitive_nodes: Vec::new(),
@@ -2276,23 +2373,28 @@ impl BvhMetalCache {
             });
             self.bottom
                 .insert((guest_va, content_hash), compacted_bvh.clone());
-            // Keep compact/copy aliases pointing at the compacted AS too.
-            let alias_targets: Vec<u64> = self
-                .blas_alias
-                .iter()
-                .filter_map(|(&dst_va, &root_va)| (root_va == guest_va).then_some(dst_va))
-                .collect();
-            for alias_va in alias_targets {
-                if self.bottom_generation.get(&alias_va) == Some(&content_hash) {
-                    self.bottom
-                        .insert((alias_va, content_hash), compacted_bvh.clone());
-                }
-            }
+            compacted_roots.insert(guest_va, (content_hash, compacted_bvh));
             budget_used = budget_used.saturating_add(compact_size);
+            drained_count += 1;
             self.compacted += 1;
             self.compacted_saved_bytes = self
                 .compacted_saved_bytes
                 .saturating_add((orig_size - compact_size) as u64);
+        }
+        // Keep compact/copy aliases pointing at their compacted roots in a single O(|blas_alias|) pass.
+        if !compacted_roots.is_empty() && !self.blas_alias.is_empty() {
+            let updates: Vec<(u64, u64, Rc<MetalBvh>)> = self
+                .blas_alias
+                .iter()
+                .filter_map(|(&dst_va, &root_va)| {
+                    let (hash, bvh) = compacted_roots.get(&root_va)?;
+                    (self.bottom_generation.get(&dst_va) == Some(hash))
+                        .then(|| (dst_va, *hash, bvh.clone()))
+                })
+                .collect();
+            for (alias_va, hash, bvh) in updates {
+                self.bottom.insert((alias_va, hash), bvh);
+            }
         }
         if self.compacted > prev_compacted && (prev_compacted / 512 != self.compacted / 512 || prev_compacted == 0) {
             tracing::info!(
@@ -3384,26 +3486,28 @@ impl crate::metal::Metal {
             let mut seen: HashSet<usize> = HashSet::with_capacity(cap_hint);
             let mut retained: Vec<Retained<AnyObject>> = Vec::with_capacity(cap_hint);
             let mut push_alloc =
-                |a: &ProtocolObject<dyn MTLAllocation>, obj: Retained<AnyObject>| {
+                |a: &ProtocolObject<dyn MTLAllocation>, retain: &dyn Fn() -> Retained<AnyObject>| {
                     let key = a as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
                     if seen.insert(key) {
                         keys.push(key);
                         ptrs.push(NonNull::from(a));
-                        retained.push(obj);
+                        retained.push(retain());
                     }
                 };
             if let Some(h) = cache.vrt1_headers.as_ref() {
-                let obj: Retained<AnyObject> = unsafe { Retained::cast_unchecked(h.clone()) };
-                push_alloc(ProtocolObject::from_ref(&**h), obj);
+                push_alloc(ProtocolObject::from_ref(&**h), &|| {
+                    unsafe { Retained::cast_unchecked(h.clone()) }
+                });
             }
             if let Some(h) = cache.ir_as_header.as_ref() {
-                let obj: Retained<AnyObject> = unsafe { Retained::cast_unchecked(h.clone()) };
-                push_alloc(ProtocolObject::from_ref(&**h), obj);
+                push_alloc(ProtocolObject::from_ref(&**h), &|| {
+                    unsafe { Retained::cast_unchecked(h.clone()) }
+                });
             }
             if let Some(empty) = cache.empty_top.as_ref() {
-                let obj: Retained<AnyObject> =
-                    unsafe { Retained::cast_unchecked(empty.structure.clone()) };
-                push_alloc(ProtocolObject::from_ref(&*empty.structure), obj);
+                push_alloc(ProtocolObject::from_ref(&*empty.structure), &|| {
+                    unsafe { Retained::cast_unchecked(empty.structure.clone()) }
+                });
             }
             for slot in 1..=TOP_SLOTS {
                 let Some(guest) = cache.slot_to_guest[slot] else {
@@ -3415,26 +3519,26 @@ impl crate::metal::Metal {
                 let Some(tlas) = cache.top.get(&(guest, hash)) else {
                     continue;
                 };
-                let tobj: Retained<AnyObject> =
-                    unsafe { Retained::cast_unchecked(tlas.structure.clone()) };
-                push_alloc(ProtocolObject::from_ref(&*tlas.structure), tobj);
+                push_alloc(ProtocolObject::from_ref(&*tlas.structure), &|| {
+                    unsafe { Retained::cast_unchecked(tlas.structure.clone()) }
+                });
                 for child in &tlas.children {
-                    let cobj: Retained<AnyObject> =
-                        unsafe { Retained::cast_unchecked(child.clone()) };
-                    push_alloc(ProtocolObject::from_ref(&**child), cobj);
+                    push_alloc(ProtocolObject::from_ref(&**child), &|| {
+                        unsafe { Retained::cast_unchecked(child.clone()) }
+                    });
                 }
             }
             // Also keep latest_top resident for non-VRT1 fallback paths.
             if let Some(key) = cache.latest_top
                 && let Some(tlas) = cache.top.get(&key)
             {
-                let tobj: Retained<AnyObject> =
-                    unsafe { Retained::cast_unchecked(tlas.structure.clone()) };
-                push_alloc(ProtocolObject::from_ref(&*tlas.structure), tobj);
+                push_alloc(ProtocolObject::from_ref(&*tlas.structure), &|| {
+                    unsafe { Retained::cast_unchecked(tlas.structure.clone()) }
+                });
                 for child in &tlas.children {
-                    let cobj: Retained<AnyObject> =
-                        unsafe { Retained::cast_unchecked(child.clone()) };
-                    push_alloc(ProtocolObject::from_ref(&**child), cobj);
+                    push_alloc(ProtocolObject::from_ref(&**child), &|| {
+                        unsafe { Retained::cast_unchecked(child.clone()) }
+                    });
                 }
             }
             keys.sort_unstable();
@@ -4096,15 +4200,17 @@ fn encode_sanitize_jobs(
         (pass.scan.clone(), pass.write.clone())
     };
     // Keep one compute encoder open across ~50 dynamic BLAS sanitizes; do not endEncoding yet.
+    // Batch all `vf6_scan` dispatches before `vf6_write` so multi-geometry BLASes switch PSO twice
+    // instead of 2*N times (each job has disjoint output + record slots).
     let mut hold_recs: Vec<Retained<AnyObject>> = Vec::with_capacity(jobs.len());
     {
         let encoder = cache.pending_compute_encoder_for(queue)?;
-        for (geom_i, job, rec_buf) in jobs {
-            let g = &geometries[*geom_i];
-            let s = overrides[*geom_i].as_ref().expect("job has override");
-            let params = job.params.bytes();
-            for (pso, is_write) in [(&scan, false), (&write, true)] {
-                encoder.setComputePipelineState(pso);
+        for (pso, is_write) in [(&scan, false), (&write, true)] {
+            encoder.setComputePipelineState(pso);
+            for (geom_i, job, rec_buf) in jobs {
+                let g = &geometries[*geom_i];
+                let s = overrides[*geom_i].as_ref().expect("job has override");
+                let params = job.params.bytes();
                 // SAFETY: offsets within resolved title / staging buffers.
                 unsafe {
                     encoder.setBuffer_offset_atIndex(
@@ -4165,6 +4271,8 @@ fn encode_sanitize_jobs(
                     },
                 );
             }
+        }
+        for (_, _, rec_buf) in jobs {
             // SAFETY: MTLBuffer is an NSObject subclass.
             hold_recs.push(unsafe { Retained::cast_unchecked(rec_buf.clone()) });
         }
@@ -4595,7 +4703,11 @@ fn resource_id(id: MTLResourceID) -> u64 {
 
 #[cfg(test)]
 mod compact_drain_cadence_tests {
-    use super::should_drain_compactions_on_tlas_miss;
+    use super::{
+        BLAS_COMPACT_BUDGET_PER_DRAIN_DEFAULT, BLAS_COMPACT_MAX_COUNT_PER_DRAIN_DEFAULT,
+        parse_blas_compact_budget_bytes, parse_blas_compact_max_count,
+        should_drain_compactions_on_tlas_miss, should_stop_compact_drain,
+    };
 
     #[test]
     fn new_tlas_va_always_drains_rebuilds_follow_cadence() {
@@ -4609,6 +4721,24 @@ mod compact_drain_cadence_tests {
         assert!(!should_drain_compactions_on_tlas_miss(false, 5, 0));
         assert!(should_drain_compactions_on_tlas_miss(false, 1, 1));
         assert!(should_drain_compactions_on_tlas_miss(false, 7, 1));
+    }
+
+    #[test]
+    fn compact_drain_throttles_by_both_count_and_byte_budget() {
+        assert_eq!(parse_blas_compact_budget_bytes(None), BLAS_COMPACT_BUDGET_PER_DRAIN_DEFAULT);
+        assert_eq!(parse_blas_compact_budget_bytes(Some("0")), BLAS_COMPACT_BUDGET_PER_DRAIN_DEFAULT);
+        assert_eq!(parse_blas_compact_budget_bytes(Some("8")), 8 * 1024 * 1024);
+        assert_eq!(parse_blas_compact_max_count(None), BLAS_COMPACT_MAX_COUNT_PER_DRAIN_DEFAULT);
+        assert_eq!(parse_blas_compact_max_count(Some("0")), BLAS_COMPACT_MAX_COUNT_PER_DRAIN_DEFAULT);
+        assert_eq!(parse_blas_compact_max_count(Some("64")), 64);
+
+        // First giant BLAS is always allowed even if > byte budget.
+        assert!(!should_stop_compact_drain(0, 0, 10 << 20, 32, 4 << 20));
+        // Second BLAS exceeding byte budget stops.
+        assert!(should_stop_compact_drain(1, 3 << 20, 2 << 20, 32, 4 << 20));
+        // Reaching count cap stops even when well below byte budget.
+        assert!(!should_stop_compact_drain(31, 512 << 10, 16 << 10, 32, 4 << 20));
+        assert!(should_stop_compact_drain(32, 512 << 10, 16 << 10, 32, 4 << 20));
     }
 }
 

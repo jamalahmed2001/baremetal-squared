@@ -41,6 +41,19 @@ pub(crate) fn asked() -> bool {
     asked_value(std::env::var("BAREMETAL_PASS_TIMING").ok().as_deref())
 }
 
+/// Whether `BAREMETAL_PASS_TIMING_SPLIT_COMPUTE=1` is on (default off, only active alongside
+/// `BAREMETAL_PASS_TIMING=1`).
+pub(crate) fn split_compute_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        asked_value(
+            std::env::var("BAREMETAL_PASS_TIMING_SPLIT_COMPUTE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// Whether the switch is on for `v`, its value: anything but unset, empty or `0`. A value meant as
 /// an interval or a repeat count (`=12`) turns it on rather than off without a word.
 fn asked_value(v: Option<&str>) -> bool {
@@ -96,6 +109,8 @@ pub(crate) struct PassTiming {
     totals: Arc<Mutex<Totals>>,
     /// The device's CPU (ns) and GPU clocks when timing started.
     start: (u64, u64),
+    /// Split compute passes by contiguous pipeline run (`BAREMETAL_PASS_TIMING_SPLIT_COMPUTE=1`).
+    split_compute: bool,
 }
 
 /// Two clocks read together: CPU in nanoseconds, GPU in its ticks.
@@ -115,11 +130,19 @@ impl PassTiming {
         if !asked() {
             return None;
         }
-        Self::on(dev)
+        Self::on_with_split(dev, split_compute_asked())
     }
 
     /// [`Self::new`] whatever the switch says.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on(dev: &ProtocolObject<dyn MTLDevice>) -> Option<PassTiming> {
+        Self::on_with_split(dev, false)
+    }
+
+    pub(crate) fn on_with_split(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        split_compute: bool,
+    ) -> Option<PassTiming> {
         if !dev.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
             tracing::warn!("pass timing: this GPU samples no counters at stage boundaries; nothing is timed");
             return None;
@@ -132,8 +155,21 @@ impl PassTiming {
             tracing::warn!("pass timing: this GPU has no timestamp counter set; nothing is timed");
             return None;
         };
-        tracing::info!("pass timing: on (BAREMETAL_PASS_TIMING); a line about every {}s", EVERY.as_secs());
-        Some(PassTiming { set, totals: Arc::default(), start: clocks(dev) })
+        if split_compute {
+            tracing::info!(
+                "pass timing: on (BAREMETAL_PASS_TIMING + BAREMETAL_PASS_TIMING_SPLIT_COMPUTE); a line about every {}s",
+                EVERY.as_secs()
+            );
+        } else {
+            tracing::info!("pass timing: on (BAREMETAL_PASS_TIMING); a line about every {}s", EVERY.as_secs());
+        }
+        Some(PassTiming { set, totals: Arc::default(), start: clocks(dev), split_compute })
+    }
+
+    /// Whether compute passes are split into one timed encoder per contiguous pipeline run.
+    #[inline]
+    pub(crate) fn split_compute(&self) -> bool {
+        self.split_compute
     }
 
     /// A sample buffer for a command buffer of `passes` passes.
@@ -168,6 +204,17 @@ impl PassTiming {
     pub(crate) fn snapshot(&self) -> (Vec<(String, u64, u64)>, u64) {
         let t = self.totals.lock().unwrap();
         (t.passes.iter().map(|(k, &(n, ticks))| (k.clone(), n, ticks)).collect(), t.buffers.1)
+    }
+
+    /// Per-program `(name, dispatches_or_draws, ticks)` plus `shared` ticks from multi-program passes.
+    #[cfg(test)]
+    pub(crate) fn program_snapshot(&self) -> (Vec<(String, u64, f64)>, u64, u64) {
+        let t = self.totals.lock().unwrap();
+        (
+            t.programs.iter().map(|(k, &(n, ticks))| (k.clone(), n, ticks)).collect(),
+            t.shared,
+            t.buffers.1,
+        )
     }
 
     /// What to move into a command buffer's completed handler.
@@ -377,6 +424,39 @@ pub(crate) fn tally(ids: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
     seen
 }
 
+/// Splits `items` into contiguous index ranges where every active item in a range has the same
+/// key (inactive items stay absorbed into the current range or skipped between ranges).
+pub(crate) fn contiguous_active_runs<T>(
+    items: &[T],
+    mut is_active: impl FnMut(&T) -> bool,
+    mut key_of: impl FnMut(&T) -> usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut cur: Option<(usize, usize, usize)> = None; // (start, end_excl, key)
+    for (i, item) in items.iter().enumerate() {
+        if !is_active(item) {
+            continue;
+        }
+        let k = key_of(item);
+        match cur {
+            Some((start, _, cur_k)) if cur_k == k => {
+                cur = Some((start, i + 1, cur_k));
+            }
+            Some((start, end, _)) => {
+                runs.push(start..end);
+                cur = Some((i, i + 1, k));
+            }
+            None => {
+                cur = Some((i, i + 1, k));
+            }
+        }
+    }
+    if let Some((start, end, _)) = cur {
+        runs.push(start..end);
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +521,25 @@ mod tests {
     fn ticks_convert_by_the_two_clocks() {
         assert_eq!(ns_per_tick((100, 10), (300, 110)), 2.0);
         assert_eq!(ns_per_tick((100, 10), (300, 10)), 1.0);
+    }
+
+    #[test]
+    fn contiguous_active_runs_groups_same_program_and_skips_inactive() {
+        // (active, program_id)
+        let items = [
+            (false, 9),
+            (true, 1),
+            (true, 1),
+            (false, 2),
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (true, 3),
+            (false, 3),
+            (true, 1),
+        ];
+        let runs = contiguous_active_runs(&items, |x| x.0, |x| x.1);
+        assert_eq!(runs, vec![1..5, 5..6, 6..8, 9..10]);
+        assert!(contiguous_active_runs(&[(false, 1), (false, 2)], |x| x.0, |x| x.1).is_empty());
     }
 }

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-const QUEUE_CAPACITY: usize = 24;
+const QUEUE_CAPACITY: usize = 64;
 
 static ASYNC_PENDING: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_COMMITTED_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +38,8 @@ static WORKER_TX: OnceLock<mpsc::SyncSender<WorkerMsg>> = OnceLock::new();
 static WORKER_FENCE_STATE: OnceLock<Mutex<HashMap<usize, (bool, bool)>>> = OnceLock::new();
 /// Last `queue.2` signal seq from a refuse-fill event fallback on a fence-ordered async CB.
 static WORKER_EVENT_SEQ: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+/// Per-queue count of async jobs queued in the worker channel or held in an uncommitted `OpenBatchCb`.
+static WORKER_QUEUED_JOBS: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
 
 fn worker_fence_state() -> &'static Mutex<HashMap<usize, (bool, bool)>> {
     WORKER_FENCE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -45,6 +47,62 @@ fn worker_fence_state() -> &'static Mutex<HashMap<usize, (bool, bool)>> {
 
 fn worker_event_seq() -> &'static Mutex<HashMap<usize, u64>> {
     WORKER_EVENT_SEQ.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn worker_queued_jobs() -> &'static Mutex<HashMap<usize, u64>> {
+    WORKER_QUEUED_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn add_queued_for_queue(queue_id: usize, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let mut map = worker_queued_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *map.entry(queue_id).or_insert(0) += n;
+}
+
+fn sub_queued_for_queue(queue_id: usize, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let mut map = worker_queued_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = map.get_mut(&queue_id) {
+        *slot = slot.saturating_sub(n);
+        if *slot == 0 {
+            map.remove(&queue_id);
+        }
+    }
+}
+
+/// Number of async submissions for `queue_id` not yet pushed into `FLIGHTS`.
+#[inline]
+pub(crate) fn queued_for_queue(queue_id: usize) -> u64 {
+    if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0
+        && ASYNC_OPEN_CBS.load(AtomicOrdering::Acquire) == 0
+    {
+        return 0;
+    }
+    worker_queued_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&queue_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn has_worker_fence_state(queue_id: usize) -> bool {
+    worker_fence_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&queue_id)
+        || worker_event_seq()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&queue_id)
 }
 
 #[cfg(test)]
@@ -254,6 +312,13 @@ pub(crate) fn is_busy() -> bool {
 /// Blocks until all in-flight async encode jobs have pushed their `Flight`s and called `cb.commit()`.
 #[inline]
 pub fn drain() {
+    // Fast path: `ASYNC_OPEN_CBS` is raised before `ASYNC_PENDING` drops to 0 on the worker,
+    // so reading `ASYNC_PENDING` then `ASYNC_OPEN_CBS` (both Acquire) is race-free when idle.
+    if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0
+        && ASYNC_OPEN_CBS.load(AtomicOrdering::Acquire) == 0
+    {
+        return;
+    }
     loop {
         let mut flushed = false;
         // Flush open batch CBs so drain never returns while a CB sits on the idle timeout.
@@ -804,7 +869,7 @@ unsafe impl Send for OwnedPassBundle {}
 static RECYCLE_BUNDLES: OnceLock<Mutex<Vec<OwnedPassBundle>>> = OnceLock::new();
 
 fn take_recycled_bundle() -> OwnedPassBundle {
-    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
     pool.lock()
         .ok()
         .and_then(|mut v| v.pop())
@@ -813,9 +878,9 @@ fn take_recycled_bundle() -> OwnedPassBundle {
 
 fn return_recycled_bundle(mut bundle: OwnedPassBundle) {
     bundle.clear();
-    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
     if let Ok(mut v) = pool.lock()
-        && v.len() < 8
+        && v.len() < 16
     {
         v.push(bundle);
     }
@@ -1804,9 +1869,92 @@ struct AsyncJob {
     target: CbTarget,
 }
 
+struct AsyncSignalEvent {
+    queue_id: usize,
+    queue: SendObj<dyn MTLCommandQueue>,
+    queue_event: SendObj<dyn MTLSharedEvent>,
+    event: SendObj<dyn MTLSharedEvent>,
+    val: u64,
+    use_queue_fence: bool,
+    queue_fence: Option<SendObj<dyn MTLFence>>,
+    fence_seed: (bool, bool),
+    wait_seq: u64,
+}
+
 enum WorkerMsg {
     Job(AsyncJob),
+    SignalEvent(AsyncSignalEvent),
     Flush,
+}
+
+/// Non-blocking async fast path for [`Queue::signal_event_gpu`]: enqueues an ordered GPU event
+/// signal onto the single FIFO async encode worker (piggybacking on the queue's open `WorkerBatch`
+/// CB when present and committing it immediately) so callers like `hw_rt_order_after_queue` never
+/// stall `TITLE` in `async_encode::drain()`.
+pub(crate) fn try_enqueue_signal_event(
+    queue: &Queue,
+    event: &ProtocolObject<dyn MTLSharedEvent>,
+    val: u64,
+) -> Option<crate::metal::SignalEventOutcome> {
+    if !enabled() || !queue.1.get() {
+        return None;
+    }
+    let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+    let use_queue_fence = queue.fence_started();
+    let wait_seq = if use_queue_fence {
+        let pending = queue.pending_event_seq();
+        if pending > 0 {
+            queue.mark_event_drained(pending);
+        }
+        pending
+    } else {
+        queue.3.get()
+    };
+    if !use_queue_fence
+        && (wait_seq == 0 || queue.2.signaledValue() >= wait_seq)
+        && !is_busy()
+    {
+        return Some(crate::metal::SignalEventOutcome::AlreadyIdle);
+    }
+    let queue_fence = if use_queue_fence {
+        queue.7.borrow().clone().map(SendObj)
+    } else {
+        None
+    };
+    if use_queue_fence && queue_fence.is_none() {
+        return None;
+    }
+    let fence_seed = (use_queue_fence, queue.last_enc_render());
+    queue.clear_last_enc_render();
+    {
+        let (lock, _) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
+        ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+    }
+    let tx = worker_tx();
+    let msg = WorkerMsg::SignalEvent(AsyncSignalEvent {
+        queue_id,
+        queue: SendObj(queue.0.clone()),
+        queue_event: SendObj(queue.2.clone()),
+        event: SendObj(event.retain()),
+        val,
+        use_queue_fence,
+        queue_fence,
+        fence_seed,
+        wait_seq,
+    });
+    if tx.send(msg).is_err() {
+        let (lock, cv) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+        if *pending == 0 {
+            cv.notify_all();
+        }
+        return Some(crate::metal::SignalEventOutcome::Failed);
+    }
+    Some(crate::metal::SignalEventOutcome::Signaled)
 }
 
 struct OpenBatchCb {
@@ -1821,6 +1969,8 @@ struct OpenBatchCb {
     jobs_merged: usize,
     attached_sets: Vec<usize>,
     flights: Vec<(u64, Arc<Owed>)>,
+    /// Standalone GPU signals attached via `WorkerMsg::SignalEvent` (recovered on error/shutdown).
+    extra_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     held: bool,
     has_external_signal: bool,
     signaled_events: Vec<(usize, u64)>,
@@ -1914,6 +2064,9 @@ fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
                                 }
                             }
                         }
+                        WorkerMsg::SignalEvent(sig) => {
+                            run_signal_event_job(sig, &mut single_ctx, &mut open_cbs);
+                        }
                         WorkerMsg::Job(job) => {
                             let job_qid = job.queue_id;
                             handle_async_job(
@@ -1954,6 +2107,128 @@ fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
             .expect("spawn metal-async-encode worker thread");
         tx
     })
+}
+
+fn run_signal_event_job(
+    sig: AsyncSignalEvent,
+    single_ctx: &mut EncodeContext,
+    open_cbs: &mut HashMap<usize, OpenBatchCb>,
+) {
+    let _pool = SubmitPool::push();
+    let AsyncSignalEvent {
+        queue_id,
+        queue,
+        queue_event,
+        event,
+        val,
+        use_queue_fence,
+        queue_fence,
+        fence_seed,
+        wait_seq,
+    } = sig;
+    if let Some(mut open) = open_cbs.remove(&queue_id) {
+        if open.use_queue_fence && open.started && !open.cb_has_encoder {
+            if let Some(blit) = open.cb.blitCommandEncoder() {
+                blit.waitForFence(&open.fence);
+                blit.updateFence(&open.fence);
+                blit.endEncoding();
+                open.started = true;
+                open.last_render_only = false;
+                open.cb_has_encoder = true;
+            }
+        }
+        open.cb
+            .encodeSignalEvent_value(ProtocolObject::from_ref(&*event.0), val);
+        open.extra_signals.push((event.0, val));
+        commit_open_cb(queue_id, open, single_ctx);
+        return;
+    }
+    let Some(commit_gate) = RESIDENCY.changes() else {
+        raise_at_least(&event.0, val);
+        return;
+    };
+    if use_queue_fence {
+        let (started, _prior_render) = {
+            let mut map = worker_fence_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *map.entry(queue_id).or_insert(fence_seed)
+        };
+        let pending_event = worker_event_seq()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&queue_id)
+            .unwrap_or(0);
+        let eff_wait = wait_seq.max(pending_event);
+        let need_event_wait = eff_wait > 0 && queue_event.0.signaledValue() < eff_wait;
+        if !started && !need_event_wait {
+            drop(commit_gate);
+            raise_at_least(&event.0, val);
+            return;
+        }
+        let Some(cb) = queue.0.commandBuffer() else {
+            drop(commit_gate);
+            raise_at_least(&event.0, val);
+            return;
+        };
+        if need_event_wait {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue_event.0), eff_wait);
+        }
+        if started
+            && let Some(qf) = queue_fence
+            && let Some(blit) = cb.blitCommandEncoder()
+        {
+            blit.waitForFence(&qf.0);
+            blit.updateFence(&qf.0);
+            blit.endEncoding();
+            worker_fence_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(queue_id, (true, false));
+        }
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*event.0), val);
+        let ev_for_err = event.0.clone();
+        let handler = block2::RcBlock::new(
+            move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the completed command buffer.
+                let done = unsafe { done.as_ref() };
+                if crate::encode_parallel::cb_failed(done) {
+                    raise_at_least(&ev_for_err, val);
+                }
+            },
+        );
+        // SAFETY: Metal retains the completion handler block until execution finishes.
+        unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        cb.commit();
+        drop(commit_gate);
+    } else {
+        if wait_seq == 0 || queue_event.0.signaledValue() >= wait_seq {
+            drop(commit_gate);
+            raise_at_least(&event.0, val);
+            return;
+        }
+        let Some(cb) = queue.0.commandBuffer() else {
+            drop(commit_gate);
+            raise_at_least(&event.0, val);
+            return;
+        };
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue_event.0), wait_seq);
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*event.0), val);
+        let ev_for_err = event.0.clone();
+        let handler = block2::RcBlock::new(
+            move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the completed command buffer.
+                let done = unsafe { done.as_ref() };
+                if crate::encode_parallel::cb_failed(done) {
+                    raise_at_least(&ev_for_err, val);
+                }
+            },
+        );
+        // SAFETY: Metal retains the completion handler block until execution finishes.
+        unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
+        cb.commit();
+        drop(commit_gate);
+    }
 }
 
 fn handle_async_job(
@@ -2153,6 +2428,7 @@ fn run_worker_batch_job(
                 scratch.reclaim_passes(&mut passes);
                 scratch.reclaim_compute(&mut compute_storage);
                 return_recycled_bundle(bundle);
+                sub_queued_for_queue(queue_id, 1);
                 single_ctx.retire_rings(end_serial);
                 ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
                 return;
@@ -2164,6 +2440,7 @@ fn run_worker_batch_job(
                         scratch.reclaim_passes(&mut passes);
                         scratch.reclaim_compute(&mut compute_storage);
                         return_recycled_bundle(bundle);
+                        sub_queued_for_queue(queue_id, 1);
                         single_ctx.retire_rings(end_serial);
                         ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
                         return;
@@ -2189,6 +2466,7 @@ fn run_worker_batch_job(
                         scratch.reclaim_passes(&mut passes);
                         scratch.reclaim_compute(&mut compute_storage);
                         return_recycled_bundle(bundle);
+                        sub_queued_for_queue(queue_id, 1);
                         single_ctx.retire_rings(end_serial);
                         ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
                         return;
@@ -2220,6 +2498,7 @@ fn run_worker_batch_job(
                     jobs_merged: 0,
                     attached_sets,
                     flights: Vec::new(),
+                    extra_signals: Vec::new(),
                     held: false,
                     has_external_signal: false,
                     signaled_events: Vec::new(),
@@ -2382,6 +2661,7 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         jobs_merged,
         attached_sets: _,
         flights: job_flights,
+        extra_signals,
         held,
         has_external_signal: _,
         signaled_events: _,
@@ -2412,6 +2692,7 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
     });
     let completed_commit = committed.clone();
     let queue_event_for_handler = queue_event.clone();
+    let extra_signals_for_handler = extra_signals.clone();
     let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         // SAFETY: Metal passes the command buffer that completed.
@@ -2442,6 +2723,9 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
             for owed in &owed_list {
                 owed.recover();
             }
+            for (ev, val) in &extra_signals_for_handler {
+                raise_at_least(ev, *val);
+            }
             if signal_queue_event {
                 raise_at_least(&queue_event_for_handler, last_signal_seq);
             }
@@ -2463,9 +2747,13 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         for (_, owed) in &job_flights {
             owed.recover();
         }
+        for (ev, val) in &extra_signals {
+            raise_at_least(ev, *val);
+        }
         if signal_queue_event {
             raise_at_least(&queue_event, last_signal_seq);
         }
+        sub_queued_for_queue(queue_id, jobs_merged as u64);
         ASYNC_OPEN_CBS.fetch_sub(1, AtomicOrdering::Release);
         single_ctx.retire_rings(end_serial);
         ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
@@ -2504,6 +2792,7 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
         }
         update_min_in_flight(&flying, true);
     }
+    sub_queued_for_queue(queue_id, jobs_merged as u64);
     let commit = Timer::counted(Metric::Commit, Metric::Cbs);
     if let (Some(stamp), Some(started_at)) = (&committed, commit.started()) {
         let _ = stamp.set(frame_time::GpuSubmission::begin(started_at));
@@ -2636,6 +2925,7 @@ fn run_async_job(
                         let flying = flights();
                         update_min_in_flight(&flying, true);
                     }
+                    sub_queued_for_queue(queue_id, 1);
                     ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
                     return;
                 }
@@ -2752,6 +3042,7 @@ fn run_async_job(
             let flying = flights();
             update_min_in_flight(&flying, true);
         }
+        sub_queued_for_queue(queue_id, 1);
         ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
     });
 }
@@ -2892,7 +3183,9 @@ impl Metal {
                     clear_worker_fence_state(queue_id);
                 }
             }
-        } else if self.queue_fence_order {
+        } else if self.queue_fence_order
+            && (queue.fence_started() || has_worker_fence_state(queue_id))
+        {
             // Race-free leave: drain in-flight fence-ordered jobs, sync carry, wait once via pre_fence.
             drain();
             sync_queue_fence_state(queue);
@@ -3213,6 +3506,7 @@ impl Metal {
             *pending += 1;
             ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
         }
+        add_queued_for_queue(queue_id, 1);
         let tx = worker_tx();
         let send_res = tx.send(WorkerMsg::Job(AsyncJob {
             shared: owned_shared,
@@ -3224,6 +3518,7 @@ impl Metal {
             target,
         }));
         if send_res.is_err() {
+            sub_queued_for_queue(queue_id, 1);
             let (lock, cv) = idle_sync();
             let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
             *pending = pending.saturating_sub(1);
@@ -4514,5 +4809,139 @@ mod tests {
         TEST_ASYNC_CB_SAME_QUEUE_MERGE.with(|c| c.set(None));
         TEST_ASYNC_CB_BATCH.with(|c| c.set(None));
         ASYNC_ENCODE_TEST.with(|c| c.set(None));
+    }
+
+    /// `BAREMETAL_QUEUE_FENCE_ORDER=1` + `BAREMETAL_ASYNC_CB_BATCH=1` non-draining fast paths:
+    /// 1. `queue_commit_progress` tracks monotonic `(committed, completed)` accurately under QFO
+    ///    while `queue.order_state().1` stays 0 (preventing unbounded `Title::pump` lowering bursts).
+    /// 2. `Queue::signal_event_gpu` stays async/non-draining (piggybacks on an open QFO batch CB
+    ///    and also handles fresh CBs) while strictly ordering prior GPU writes ahead of waiters.
+    #[test]
+    fn qfo_worker_batch_progress_and_signal_event_gpu_stay_async() {
+        use crate::backend::{ComputeBackend, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::metal::SignalEventOutcome;
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 2048;
+
+        let Some(m) = Metal::for_shader_test() else { return };
+        let m = m.with_heap_sets().with_queue_fence_order(true);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        if !q.is_ordered() {
+            return;
+        }
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let gate = m.create_fence(0).unwrap();
+        let done = m.create_fence(0).unwrap();
+
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(2 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize| -> *mut u32 {
+            // SAFETY: i < 2, inside the region.
+            unsafe { region.ptr.add(i * part).cast() }
+        };
+        let gpu = |i: usize| m.gpu_address(&buf, at(i).cast());
+        for j in 0..N {
+            // SAFETY: GPU idle before submit.
+            unsafe {
+                at(0).add(j).write_volatile(j as u32);
+                at(1).add(j).write_volatile(0);
+            }
+        }
+        let step = |mul: u32, add: u32| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default()
+                .constants(&[mul, add])
+                .address(gpu(0))
+                .address(gpu(1)),
+            resources: vec![&buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [N / 64, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+
+        struct ResetFlags;
+        impl Drop for ResetFlags {
+            fn drop(&mut self) {
+                TEST_ASYNC_CB_BATCH.with(|c| c.set(None));
+                ASYNC_ENCODE_TEST.with(|c| c.set(None));
+            }
+        }
+        let _reset = ResetFlags;
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        TEST_ASYNC_CB_BATCH.with(|c| c.set(Some(true)));
+
+        // 1. Gated QFO submissions must report real `(committed, completed)` backlog (> 0 ahead)
+        //    rather than `(0, 0)`, while keeping `queue.2` untouched (`order_state().1 == 0`).
+        let d_gated = [step(2, 1)];
+        let d_next = [step(3, 2)];
+        m.submit_passes(&q, &PassSubmission { waits: &[(&gate, 1)], passes: &[Pass::Compute(&d_gated)], signals: &[] }).unwrap();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[Pass::Compute(&d_next)], signals: &[(&done, 1)] }).unwrap();
+        let (committed, completed) = m.queue_commit_progress(&q).expect("ordered queue progress");
+        assert_eq!(committed, 2, "two QFO submissions recorded");
+        assert!(
+            committed.saturating_sub(completed) >= 1,
+            "QFO queue_commit_progress must report in-flight backlog while gated: committed={committed} completed={completed}"
+        );
+        assert!(q.in_flight_cbs() >= 1, "QFO in_flight_cbs must include queued/in-flight jobs");
+        assert_eq!(q.order_state().1, 0, "QFO must not raise queue.2");
+
+        // 2. `signal_event_gpu` stays async/non-draining under QFO+WorkerBatch: even while `q`
+        //    is gated on `gate=1`, enqueuing `signal_event_gpu` returns immediately without blocking
+        //    on GPU completion, and only signals `ev` AFTER `q`'s prior compute work finishes.
+        let ev = m.dev.newSharedEvent().expect("shared event");
+        let t0 = std::time::Instant::now();
+        let outcome = q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 1);
+        assert_eq!(outcome, SignalEventOutcome::Signaled);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "async signal_event_gpu must not stall waiting on gated GPU work"
+        );
+        assert_eq!(ev.signaledValue(), 0, "event must not fire before gated prior work runs");
+
+        // Release `gate` -> prior work runs -> `ev` signals 1 -> `done` signals 1.
+        m.signal(&gate, 1);
+        assert!(
+            ev.waitUntilSignaledValue_timeoutMS(1, 5_000),
+            "async signal_event_gpu on open QFO CB did not signal"
+        );
+        assert!(m.wait(&done, 1, 5_000), "gated QFO chain did not complete");
+        drain();
+
+        // Wait briefly for Metal completion handler to retire flights and verify progress catches up.
+        let wait_done = std::time::Instant::now() + Duration::from_secs(5);
+        while m.queue_commit_progress(&q) != Some((2, 2)) && std::time::Instant::now() < wait_done {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(m.queue_commit_progress(&q), Some((2, 2)));
+        for j in 0..N {
+            // SAFETY: GPU completed `done = 1`.
+            let got = unsafe { at(1).add(j).read_volatile() };
+            assert_eq!(got, 3 * j as u32 + 2, "result[{j}]");
+        }
+
+        // 3. `signal_event_gpu` on a fresh CB (no open batch CB on `q`, `fence_started == true`)
+        //    must still relay `qf` and signal `ev = 2` cleanly.
+        assert_eq!(
+            q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 2),
+            SignalEventOutcome::Signaled
+        );
+        assert!(
+            ev.waitUntilSignaledValue_timeoutMS(2, 5_000),
+            "async signal_event_gpu on fresh QFO CB did not signal"
+        );
+        drain();
+        sync_queue_fence_state(&q);
+        assert!(q.fence_started());
+        assert_eq!(q.order_state().1, 0);
     }
 }
