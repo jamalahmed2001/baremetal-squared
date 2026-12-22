@@ -417,19 +417,26 @@ struct UpscaleResetFilter {
 }
 
 impl UpscaleResetFilter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn accept(&mut self, reset: bool, jitter: [f32; 2]) -> bool {
         let nonzero_jitter = jitter[0] != 0.0 || jitter[1] != 0.0;
         let zero_jitter_cbv_fallback = reset && !nonzero_jitter && self.saw_nonzero_jitter;
         if nonzero_jitter {
             self.saw_nonzero_jitter = true;
         }
-        self.recent_resets = (self.recent_resets << 1) | u16::from(reset);
+        // Only track non-fallback resets in the storm window so recurring zero-jitter CBV
+        // overwrites never latch `suppressed` and swallow genuine jittered camera cuts.
+        let candidate = reset && !zero_jitter_cbv_fallback;
+        self.recent_resets = (self.recent_resets << 1) | u16::from(candidate);
         if self.recent_resets == 0 {
             self.suppressed = false;
         } else if self.recent_resets.count_ones() >= 3 {
             self.suppressed = true;
         }
-        reset && !zero_jitter_cbv_fallback && !self.suppressed
+        candidate && !self.suppressed
     }
 }
 
@@ -508,6 +515,7 @@ impl FrameInterp {
             if let Some(g) = &mut self.gpu {
                 g.compared = None;
             }
+            self.reset_filter.reset();
             self.pair.bypass_movie(now);
             return None;
         }
@@ -515,6 +523,7 @@ impl FrameInterp {
             if let Some(g) = &mut self.gpu {
                 g.compared = None;
             }
+            self.reset_filter.reset();
             self.pair.bypass_no_inputs(now);
             self.log(now);
             return None;
@@ -525,6 +534,7 @@ impl FrameInterp {
             if let Some(g) = &mut self.gpu {
                 g.compared = None;
             }
+            self.reset_filter.reset();
             self.pair.bypass_no_inputs(now);
             self.log(now);
             return None;

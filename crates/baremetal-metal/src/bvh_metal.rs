@@ -692,12 +692,18 @@ const UNBOUNDED_STABLE_CYCLES: u32 = 2;
 
 /// Per-BLAS post-GPU-completion stability state used when unrelated unbounded GPU writes occur
 /// every frame (e.g., raw-bindless lighting/culling/GI compute passes).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BlasUnboundedProof {
     /// Unbounded GPU write serial we wait to complete before crediting the next clean cycle.
+    /// Zero when waiting for a strictly newer unbounded epoch (`> last_seen_epoch`) to arrive.
     pending_serial: u64,
+    /// Highest `gpu_writes.unbounded_epoch()` already credited, armed, or present at build/reset.
+    last_seen_epoch: u64,
     /// Consecutive completed unbounded GPU cycles with bit-for-bit identical digests.
     clean_cycles: u32,
+    /// Last digest recorded when explicit overlapping GPU writes were quiescent. Kept separate
+    /// from `blas_write_gens` so an in-flight unbounded write can never poison `strict_skip`.
+    explicit_gens: Vec<BlasGeomWriteGens>,
 }
 
 /// Fail-closed GPU buffer write-span tracker keyed on Metal GPU virtual address ranges `[start, end)`.
@@ -721,6 +727,11 @@ impl GpuBufferWriteTracker {
     #[inline]
     pub(crate) fn current_epoch(&self) -> u64 {
         self.epoch
+    }
+
+    #[inline]
+    pub(crate) fn unbounded_epoch(&self) -> u64 {
+        self.unbounded_epoch
     }
 
     #[inline]
@@ -897,12 +908,34 @@ fn hash_shared_buf_range(
     if end > buf.length() {
         return None;
     }
-    // SAFETY: `StorageModeShared` buffer contents are CPU-readable and `[offset, end)` is within `buf.length()`.
-    let slice = unsafe {
-        let base = buf.contents().as_ptr().cast::<u8>().add(offset);
-        std::slice::from_raw_parts(base, byte_len)
-    };
-    let digest = blake3::hash(slice);
+    // SAFETY: `StorageModeShared` buffer contents are CPU-readable and `[offset, end)` is within
+    // `buf.length()`. Copy through volatile reads into a local stack buffer before hashing so a
+    // concurrently executing unrelated GPU pass cannot cause a Rust data-race UB on `&[u8]`.
+    let mut hasher = blake3::Hasher::new();
+    let base = unsafe { buf.contents().as_ptr().cast::<u8>().add(offset) };
+    let mut chunk = [0u8; 4096];
+    let mut pos = 0usize;
+    while pos < byte_len {
+        let take = (byte_len - pos).min(chunk.len());
+        let words = take / 8;
+        let dst_u64 = chunk.as_mut_ptr().cast::<u64>();
+        let src_u64 = unsafe { base.add(pos).cast::<u64>() };
+        for i in 0..words {
+            unsafe {
+                dst_u64
+                    .add(i)
+                    .write(std::ptr::read_volatile(src_u64.add(i)));
+            }
+        }
+        for i in (words * 8)..take {
+            unsafe {
+                chunk[i] = std::ptr::read_volatile(base.add(pos + i));
+            }
+        }
+        hasher.update(&chunk[..take]);
+        pos += take;
+    }
+    let digest = hasher.finalize();
     let mut lo = [0u8; 8];
     lo.copy_from_slice(&digest.as_bytes()[..8]);
     let mut hi = [0u8; 8];
@@ -2993,6 +3026,7 @@ impl BvhMetalCache {
                 .expect("live sig hit"));
         }
         let current_write_epoch = self.gpu_writes.current_epoch();
+        let current_unbounded_epoch = self.gpu_writes.unbounded_epoch();
         let current_unbounded_serial = self.gpu_writes.unbounded_serial();
         let prev_epoch = self.blas_build_epoch.get(&guest_va).copied();
         let live_sig = live_geom_sig(geometries);
@@ -3026,20 +3060,38 @@ impl BvhMetalCache {
         let explicit_digest_match = structural_match
             && !any_explicit_written_since
             && self
-                .blas_write_gens
+                .blas_unbounded_proof
                 .get(&guest_va)
-                .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &explicit_write_gens));
+                .is_some_and(|proof| {
+                    blas_write_gens_allow_unchanged_reuse(&proof.explicit_gens, &explicit_write_gens)
+                });
         let unbounded_proven_skip = if !strict_skip && explicit_digest_match {
             let proof = self
                 .blas_unbounded_proof
-                .entry(guest_va)
-                .or_insert(BlasUnboundedProof {
-                    pending_serial: current_unbounded_serial,
-                    clean_cycles: 0,
-                });
-            if proof.pending_serial == 0 || crate::gfx::work_done(proof.pending_serial) {
+                .get_mut(&guest_va)
+                .expect("explicit_digest_match requires proof entry");
+            if proof.pending_serial != 0 && crate::gfx::work_done(proof.pending_serial) {
                 proof.clean_cycles = proof.clean_cycles.saturating_add(1);
-                proof.pending_serial = current_unbounded_serial;
+                if current_unbounded_epoch > proof.last_seen_epoch {
+                    proof.last_seen_epoch = current_unbounded_epoch;
+                    proof.pending_serial = if current_unbounded_serial != 0
+                        && !crate::gfx::work_done(current_unbounded_serial)
+                    {
+                        current_unbounded_serial
+                    } else {
+                        0
+                    };
+                } else {
+                    proof.pending_serial = 0;
+                }
+            } else if proof.pending_serial == 0 && current_unbounded_epoch > proof.last_seen_epoch {
+                proof.last_seen_epoch = current_unbounded_epoch;
+                if current_unbounded_serial == 0 || crate::gfx::work_done(current_unbounded_serial)
+                {
+                    proof.clean_cycles = proof.clean_cycles.saturating_add(1);
+                } else {
+                    proof.pending_serial = current_unbounded_serial;
+                }
             }
             proof.clean_cycles >= UNBOUNDED_STABLE_CYCLES
         } else {
@@ -3057,12 +3109,22 @@ impl BvhMetalCache {
         }
         // Reset unbounded stability proof whenever structural metadata, explicit spans, or byte
         // digests changed (animated/GPU-skinned/edited meshes stay at clean_cycles = 0).
+        // Only arm `pending_serial` on a still-in-flight unbounded submit so already-completed
+        // or pre-build submits never get free off-by-one cycle credit.
+        let armed_serial =
+            if current_unbounded_serial != 0 && !crate::gfx::work_done(current_unbounded_serial) {
+                current_unbounded_serial
+            } else {
+                0
+            };
         if !explicit_digest_match {
             self.blas_unbounded_proof.insert(
                 guest_va,
                 BlasUnboundedProof {
-                    pending_serial: current_unbounded_serial,
+                    pending_serial: armed_serial,
+                    last_seen_epoch: current_unbounded_epoch,
                     clean_cycles: 0,
+                    explicit_gens: explicit_write_gens.clone(),
                 },
             );
         }
@@ -3082,7 +3144,7 @@ impl BvhMetalCache {
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
             self.blas_live_sig.insert(guest_va, live_sig);
-            self.blas_write_gens.insert(guest_va, explicit_write_gens);
+            self.blas_write_gens.insert(guest_va, strict_write_gens);
             self.blas_build_epoch.insert(guest_va, current_write_epoch);
             self.bottom.insert(key, updated);
             self.touch_blas(guest_va);
@@ -3095,7 +3157,7 @@ impl BvhMetalCache {
             guest_va,
             content_hash,
             geom_sig,
-            explicit_write_gens,
+            strict_write_gens,
             Rc::new(bvh),
             max_live_blas(),
         );
@@ -3104,8 +3166,10 @@ impl BvhMetalCache {
         self.blas_unbounded_proof.insert(
             guest_va,
             BlasUnboundedProof {
-                pending_serial: current_unbounded_serial,
+                pending_serial: armed_serial,
+                last_seen_epoch: current_unbounded_epoch,
                 clean_cycles: 0,
+                explicit_gens: explicit_write_gens,
             },
         );
         if let Some(structure) = structure {

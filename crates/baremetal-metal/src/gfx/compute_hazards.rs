@@ -3487,33 +3487,34 @@ fn resolve_tex_resource_barrier_plan(
         (tex_only_scope || (prior_writes_exact && prior_writes.writes.is_empty())) && !owed_typed_write;
     let has_later_waves = end < active.len();
     let prior_may_write_raw_buf = !no_prior_buf_writes
-        && !owed_typed_write
         && prior.iter().any(|&(d, _)| dispatch_has_buf_writes(d, false));
-    // If `prior` may have written raw buffers, narrowing this barrier to per-resource texture views
-    // advances `last_buf_barrier_start` / clears `owed_buf_for_typed` without flushing AGX Texture L1
-    // for later waves' typed-buffer SRVs (`#211`) or `next_writes_tex` + `unbounded_textures`; fail closed.
+    // If `prior` may have written raw buffers (even if it also wrote a typed-buffer UAV or
+    // standalone texture), narrowing this barrier to per-resource texture views advances
+    // `last_buf_barrier_start` / clears `owed_buf_for_typed` without flushing AGX Texture L1
+    // for later waves' typed-buffer SRVs (`#211`) or `next` `unbounded_textures`; fail closed.
     if prior_may_write_raw_buf
         && (active[end..].iter().any(|&(d, _)| {
             d.heap_access.reads_typed_buffers
                 || d.heap_access.unbounded_textures
                 || !d.heap_access.ranges_complete
-        }) || (owed_tex_roots.is_empty()
-            && !raw_to_typed
-            && next.iter().any(|&(d, _)| d.heap_access.unbounded_textures)))
+        }) || (!raw_to_typed
+            && next.iter().any(|&(d, _)| {
+                d.heap_access.unbounded_textures
+                    && ((owed_tex_roots.is_empty() && !owed_typed_write)
+                        || (d.heap_access.reads_typed_buffers
+                            && (d.heap_access.unbounded_buffers
+                                || d.heap_access.unbounded_typed_buffers)))
+            })))
     {
         if why_trace {
             BARRIER_WHY.trb_nf_raw_typed.fetch_add(1, Relaxed);
         }
         return None;
     }
-    // Texture-WAR-only (`next_writes_tex` with no prior texture/typed writes): fail closed if
-    // `prior` may have read typed buffers (`collect_prior_tex_reads` skips `SlotTexId::TypedBuffer`).
-    if next_writes_tex
-        && owed_tex_roots.is_empty()
-        && !owed_typed_write
-        && !raw_to_typed
-        && prior.iter().any(|&(d, _)| d.heap_access.reads_typed_buffers)
-    {
+    // Texture-WAR (`next_writes_tex`): fail closed whenever `prior` may have read typed buffers,
+    // because `collect_prior_tex_reads` skips `SlotTexId::TypedBuffer` and a distinct SRV view
+    // aliasing `next`'s typed-buffer UAV backing buffer would miss its Texture-L1 WAR flush.
+    if next_writes_tex && prior.iter().any(|&(d, _)| d.heap_access.reads_typed_buffers) {
         if why_trace {
             BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
         }

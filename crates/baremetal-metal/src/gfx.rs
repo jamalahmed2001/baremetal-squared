@@ -5169,7 +5169,7 @@ impl Metal {
     fn record_hw_rt_gpu_writes(&self, passes: &[Pass<'_, Self>], submit_mark: u64) {
         let mut spans: Vec<(u64, u64)> = Vec::new();
         let mut unbounded = false;
-        'passes: for pass in passes {
+        for pass in passes {
             match pass {
                 Pass::Blit(ops) => {
                     for op in ops {
@@ -5192,7 +5192,6 @@ impl Metal {
                     for d in *dispatches {
                         if !compute_hazards::collect_dispatch_write_spans(d, &mut spans) {
                             unbounded = true;
-                            break 'passes;
                         }
                     }
                 }
@@ -5200,21 +5199,20 @@ impl Metal {
                     for d in &rp.draws {
                         if !compute_hazards::collect_draw_write_spans(d, &mut spans) {
                             unbounded = true;
-                            break 'passes;
                         }
                     }
                 }
                 Pass::Ambient(_) | Pass::Upscale(_) | Pass::ClearColorRects { .. } => {}
             }
         }
-        if unbounded {
-            self.bvh_metal
-                .borrow_mut()
-                .record_gpu_write_unbounded(submit_mark);
-        } else if !spans.is_empty() {
-            self.bvh_metal
-                .borrow_mut()
-                .record_gpu_write_spans(&spans, submit_mark);
+        if !spans.is_empty() || unbounded {
+            let mut bvh = self.bvh_metal.borrow_mut();
+            if !spans.is_empty() {
+                bvh.record_gpu_write_spans(&spans, submit_mark);
+            }
+            if unbounded {
+                bvh.record_gpu_write_unbounded(submit_mark);
+            }
         }
     }
 
@@ -5962,7 +5960,7 @@ fn ps_outputs_sv_coverage(ps_dxil: Option<&[u8]>) -> bool {
 /// D3D12-faithful `alphaToCoverageEnabled` for a Metal render/mesh pipeline descriptor:
 /// disabled when there is no pixel shader, no color attachment 0, or the pixel shader writes
 /// `SV_Coverage` (D3D12 §17.18).
-fn effective_alpha_to_coverage(d: &RenderPipelineDesc<'_>) -> bool {
+pub(crate) fn effective_alpha_to_coverage(d: &RenderPipelineDesc<'_>) -> bool {
     d.raster.alpha_to_coverage
         && d.ps.is_some()
         && !d.color.is_empty()

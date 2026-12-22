@@ -764,9 +764,11 @@ fn upscale_reset_filter_suppresses_phantom_storms_and_rearms_after_quiet_window(
         !f.accept(true, [0.0, 0.0]),
         "zero-jitter CBV-overwrite reset after jittered frame must be rejected"
     );
-    // Genuine isolated camera cut with valid jitter is honored.
+    // Genuine isolated camera cuts with valid jitter are honored (rejected zero-jitter
+    // CBV-overwrite fallbacks above must not poison the storm window).
     assert!(f.accept(true, [-0.25, 0.125]));
-    // Reset storm (3rd reset within 16 frames) latches suppression.
+    assert!(f.accept(true, [0.15, -0.15]));
+    // Reset storm (3rd non-fallback reset within 16 frames) latches suppression.
     assert!(!f.accept(true, [0.1, -0.1]));
     for _ in 0..30 {
         assert!(!f.accept(true, [0.1, -0.1]), "storm must remain suppressed");

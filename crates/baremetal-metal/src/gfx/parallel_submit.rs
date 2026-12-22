@@ -3285,11 +3285,15 @@ fn blit_buf_access(buf: (&Buffer, *const u8), len: usize, is_write: bool) -> Opt
     Some((ptr, start, start.saturating_add(len), is_write))
 }
 
+fn blit_tex_unmergeable(t: &Texture) -> bool {
+    t.meta.is_buffer || t.tex.heap().is_some()
+}
+
 fn collect_blit_pass_accesses(
     ops: &[BlitOp<'_, Metal>],
     bufs: &mut Vec<(usize, usize, usize, bool)>,
     texs: &mut Vec<(usize, bool)>,
-) {
+) -> bool {
     for op in ops {
         match op {
             BlitOp::Copy { src, dst, len } => {
@@ -3306,27 +3310,40 @@ fn collect_blit_pass_accesses(
                 }
             }
             BlitOp::CopyBufferToTexture { src, len, dst, .. } => {
+                if blit_tex_unmergeable(dst) {
+                    return false;
+                }
                 if let Some(a) = blit_buf_access(*src, *len, false) {
                     bufs.push(a);
                 }
                 texs.push((attachment_key(dst).0, true));
             }
             BlitOp::CopyTextureToBuffer { src, dst, len, .. } => {
+                if blit_tex_unmergeable(src) {
+                    return false;
+                }
                 texs.push((attachment_key(src).0, false));
                 if let Some(a) = blit_buf_access(*dst, *len, true) {
                     bufs.push(a);
                 }
             }
             BlitOp::CopyTexture { src, dst, .. } => {
+                if blit_tex_unmergeable(src) || blit_tex_unmergeable(dst) {
+                    return false;
+                }
                 texs.push((attachment_key(src).0, false));
                 texs.push((attachment_key(dst).0, true));
             }
             BlitOp::CopyDepthPlane { texture, color, .. } => {
+                if blit_tex_unmergeable(texture) || blit_tex_unmergeable(color) {
+                    return false;
+                }
                 texs.push((attachment_key(texture).0, true));
                 texs.push((attachment_key(color).0, true));
             }
         }
     }
+    true
 }
 
 /// True iff merging `next_ops` into an `MTLBlitCommandEncoder` already containing `prior_bufs` /
@@ -3374,7 +3391,9 @@ fn blit_merge_run_end(
     let mut prior_texs = Vec::new();
     let mut next_bufs = Vec::new();
     let mut next_texs = Vec::new();
-    collect_blit_pass_accesses(first_ops, &mut prior_bufs, &mut prior_texs);
+    if !collect_blit_pass_accesses(first_ops, &mut prior_bufs, &mut prior_texs) {
+        return (start + 1).min(range_end);
+    }
     let mut end = start + 1;
     while end < range_end {
         if ambient.get(end).copied().unwrap_or(false) {
@@ -3383,8 +3402,9 @@ fn blit_merge_run_end(
         if let Pass::Blit(ops) = &passes[end] {
             next_bufs.clear();
             next_texs.clear();
-            collect_blit_pass_accesses(ops, &mut next_bufs, &mut next_texs);
-            if !blit_ops_hazard_free(&prior_bufs, &prior_texs, &next_bufs, &next_texs) {
+            if !collect_blit_pass_accesses(ops, &mut next_bufs, &mut next_texs)
+                || !blit_ops_hazard_free(&prior_bufs, &prior_texs, &next_bufs, &next_texs)
+            {
                 break;
             }
             prior_bufs.extend_from_slice(&next_bufs);
@@ -3414,7 +3434,9 @@ fn blit_merge_run_end_ambient(
     let mut prior_texs = Vec::new();
     let mut next_bufs = Vec::new();
     let mut next_texs = Vec::new();
-    collect_blit_pass_accesses(first_ops, &mut prior_bufs, &mut prior_texs);
+    if !collect_blit_pass_accesses(first_ops, &mut prior_bufs, &mut prior_texs) {
+        return (start + 1).min(range_end);
+    }
     let mut end = start + 1;
     while end < range_end {
         if is_prepared_ambient(ambient_passes, end) {
@@ -3423,8 +3445,9 @@ fn blit_merge_run_end_ambient(
         if let Pass::Blit(ops) = &passes[end] {
             next_bufs.clear();
             next_texs.clear();
-            collect_blit_pass_accesses(ops, &mut next_bufs, &mut next_texs);
-            if !blit_ops_hazard_free(&prior_bufs, &prior_texs, &next_bufs, &next_texs) {
+            if !collect_blit_pass_accesses(ops, &mut next_bufs, &mut next_texs)
+                || !blit_ops_hazard_free(&prior_bufs, &prior_texs, &next_bufs, &next_texs)
+            {
                 break;
             }
             prior_bufs.extend_from_slice(&next_bufs);

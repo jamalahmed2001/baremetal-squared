@@ -1123,22 +1123,24 @@ void baremetal_conservative_dilate_mesh(
             r#"            // Both `1/w` and `hbar / w` are exact affine functions of `(x_ndc, y_ndc)` across the
             // entire clipped polygon `p[0..hn]`: evaluate them with unclamped `(u0, u1, u2)` first
             // so vertices outside sub-triangle `(p[0], p[ba], p[bb])` reconstruct exact perspective
-            // weights without double-dividing by `c.w`, then normalize homogeneous `w` into
-            // `[1e-4, 1.0]` so `w ~ 1e-7` near-plane clipped vertices never hit Metal's small-w cliff.
+            // weights without double-dividing by `c.w`, and preserve exact clip `w` (clamping only
+            // near-plane `w < 1e-4` to avoid Metal's tiny-w cliff) so PS `SV_Position.w` stays exact.
             float inv_w_out = clamp(u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb], min_inv_w, max_inv_w);
-            float w_norm = (inv_w_out > 1e-12f && min_inv_w > 0.0f) ? clamp(min_inv_w / inv_w_out, 1e-4f, 1.0f) : 1.0f;
+            float w_out = (inv_w_out > 1e-12f) ? max(1.0f / inv_w_out, 1e-4f) : 1.0f;
             float3 hb_w = u0 * (hbar[0] * inv_w[0]) + u1 * (hbar[ba] * inv_w[ba]) + u2 * (hbar[bb] * inv_w[bb]);
             hb_w = max(hb_w, float3(0.0f));
             float hb_sum = hb_w.x + hb_w.y + hb_w.z;
             float3 pb = (hb_sum > 1e-12f) ? (hb_w / hb_sum) : float3(1.0f / 3.0f);
-            vo.sv_position0 = float4(qj.x * w_norm, qj.y * w_norm, z_out * w_norm, w_norm);"#
+            vo.sv_position0 = float4(qj.x * w_out, qj.y * w_out, z_out * w_out, w_out);"#
         );
     } else {
-        // No perspective-interpolated float varyings: emit exact `w = 1.0` NDC coordinates directly
-        // so camera-inside-light-volume (`w ~ 1e-7`) triangles never lose precision in HW clipping.
+        // Preserve clip `w` (`SV_Position.w = 1/w`) while clamping extreme near-plane `w < 1e-4`
+        // so camera-inside-light-volume (`w ~ 1e-7`) triangles never lose HW clipper precision.
         let _ = writeln!(
             out,
-            r#"            vo.sv_position0 = float4(qj.x, qj.y, z_out, 1.0f);"#
+            r#"            float inv_w_out = clamp(u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb], min_inv_w, max_inv_w);
+            float w_out = (inv_w_out > 1e-12f) ? max(1.0f / inv_w_out, 1e-4f) : 1.0f;
+            vo.sv_position0 = float4(qj.x * w_out, qj.y * w_out, z_out * w_out, w_out);"#
         );
     }
     for (i, f) in layout.varyings.iter().enumerate() {
@@ -1299,7 +1301,7 @@ pub(crate) fn try_compile_conservative_dilate(
         // SAFETY: `targetless_sample_count` is a device-supported sample count (1 or 4).
         unsafe { pd.setRasterSampleCount(targetless_sample_count) };
     }
-    pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
+    pd.setAlphaToCoverageEnabled(crate::gfx::effective_alpha_to_coverage(d));
     // Check stencil pixel format consistency if depth is D32FloatS8.
     let _ = Format::D32FloatS8;
 
