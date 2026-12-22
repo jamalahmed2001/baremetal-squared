@@ -4,6 +4,7 @@
 use crate::backend::{ComputeBackend, RootLayout, Submission};
 use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
