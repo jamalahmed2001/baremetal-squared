@@ -114,7 +114,8 @@ fn should_use_worker_batch(
 }
 
 /// Commit-before-append decision for open batch CBs (`allow_same_queue_signal_wait` keeps
-/// same-queue signal→wait chains in one CB when the queue ordering timeline is contiguous).
+/// true self-signaled same-queue signal→wait chains in one CB while forcing a commit before any
+/// external/cross-queue/HW-RT wait that could deadlock with an uncommitted signal in `open`).
 #[allow(clippy::too_many_arguments)]
 fn open_batch_must_commit_before_job(
     passes_encoded: usize,
@@ -123,7 +124,8 @@ fn open_batch_must_commit_before_job(
     last_signal_seq: u64,
     wait_seq: u64,
     has_external_signal: bool,
-    has_initial_waits: bool,
+    has_external_wait: bool,
+    has_self_signaled_wait: bool,
     allow_same_queue_signal_wait: bool,
     open_use_queue_fence: bool,
     job_use_queue_fence: bool,
@@ -138,8 +140,13 @@ fn open_batch_must_commit_before_job(
     } else if last_signal_seq != wait_seq {
         return true;
     }
-    // Same-CB signal→wait is valid on Metal's FIFO queue; CPU wait/drain still Flush.
-    !allow_same_queue_signal_wait && has_initial_waits && has_external_signal
+    // Any external/cross-queue/HW-RT wait after an uncommitted signal in `open` MUST commit
+    // `open` first so the other queue / RT queue / CPU never deadlocks waiting on `open`'s signal.
+    if has_external_signal && has_external_wait {
+        return true;
+    }
+    // Same-CB self-signal→self-wait is valid on Metal's FIFO queue when merge is enabled.
+    !allow_same_queue_signal_wait && has_self_signaled_wait && has_external_signal
 }
 
 /// `(max_passes, wait_us, min_inflight)` defaults for `BAREMETAL_ASYNC_CB_BATCH` (± coalesce).
@@ -1797,6 +1804,7 @@ struct OpenBatchCb {
     flights: Vec<(u64, Arc<Owed>)>,
     held: bool,
     has_external_signal: bool,
+    signaled_events: Vec<(usize, u64)>,
     use_queue_fence: bool,
     cb_has_encoder: bool,
 }
@@ -2010,11 +2018,12 @@ fn run_worker_batch_job(
             rt_vrt1: owned_shared.rt_vrt1.as_ref().map(|(h, idx)| (&*h.0, *idx)),
         };
 
-        // Deadlock prevention: if this job waits on external events, commit every OTHER
+        // Deadlock prevention: if this job waits on external or HW-RT events, commit every OTHER
         // queue's open CB first so any cross-queue signal we wait on is already committed.
-        // Same-queue signal→wait may stay in one CB when `BAREMETAL_ASYNC_CB_COALESCE=1`
-        // (Metal signals at the encode point after commit; CPU waits still `drain()`/`Flush`).
-        if !initial_waits.is_empty() {
+        // Same-queue self-signal→self-wait may stay in one CB when `BAREMETAL_ASYNC_CB_COALESCE=1`
+        // or `BAREMETAL_ASYNC_CB_SAME_QUEUE_MERGE=1`, but ANY external/cross-queue/HW-RT wait
+        // after an uncommitted signal in `open` MUST commit `open` first to prevent A→B→A cycles.
+        if !initial_waits.is_empty() || hw_rt_wait.is_some() {
             let other_qids: Vec<usize> = open_cbs
                 .keys()
                 .copied()
@@ -2029,6 +2038,16 @@ fn run_worker_batch_job(
         let allow_same_queue_signal_wait =
             async_cb_coalesce_enabled() || async_cb_same_queue_merge_enabled();
         let need_commit = open_cbs.get(&queue_id).is_some_and(|open| {
+            let all_waits_self_signaled = hw_rt_wait.is_none()
+                && !initial_waits.is_empty()
+                && initial_waits.iter().all(|(ev, val)| {
+                    let ptr = Retained::as_ptr(&ev.0) as *const _ as usize;
+                    open.signaled_events
+                        .iter()
+                        .any(|&(sptr, sval)| sptr == ptr && sval >= *val)
+                });
+            let has_any_wait = !initial_waits.is_empty() || hw_rt_wait.is_some();
+            let has_external_wait = has_any_wait && !all_waits_self_signaled;
             open_batch_must_commit_before_job(
                 open.passes_encoded,
                 passes_len,
@@ -2036,7 +2055,8 @@ fn run_worker_batch_job(
                 open.last_signal_seq,
                 wait_seq,
                 open.has_external_signal,
-                !initial_waits.is_empty(),
+                has_external_wait,
+                all_waits_self_signaled,
                 allow_same_queue_signal_wait,
                 open.use_queue_fence,
                 use_queue_fence,
@@ -2123,6 +2143,7 @@ fn run_worker_batch_job(
                     flights: Vec::new(),
                     held: false,
                     has_external_signal: false,
+                    signaled_events: Vec::new(),
                     use_queue_fence,
                     cb_has_encoder: false,
                 },
@@ -2191,6 +2212,10 @@ fn run_worker_batch_job(
         }
 
         let had_external_signal = !final_signals.is_empty();
+        let new_signaled_events: Vec<(usize, u64)> = final_signals
+            .iter()
+            .map(|(ev, val)| (Retained::as_ptr(&ev.0) as *const _ as usize, *val))
+            .collect();
         single_ctx.reset_counters();
         let range = 0..pass_count;
         let (ended_started, ended_render_only, owed, held) = encode_chunk_into_open_cb(
@@ -2222,6 +2247,13 @@ fn run_worker_batch_job(
         open.jobs_merged += 1;
         if had_external_signal {
             open.has_external_signal = true;
+            for (ptr, val) in new_signaled_events {
+                if let Some(existing) = open.signaled_events.iter_mut().find(|(p, _)| *p == ptr) {
+                    existing.1 = existing.1.max(val);
+                } else {
+                    open.signaled_events.push((ptr, val));
+                }
+            }
         }
         open.flights.push((base_serial, owed));
         if held {
@@ -3769,26 +3801,30 @@ mod tests {
     #[test]
     fn coalesce_keeps_same_queue_signal_wait_in_one_cb() {
         // v374/v375 smoking gun: every submit had final_signals (has_external_signal) and the
-        // next often Wait'd that fence — old rule forced commit → cbs≈submits.
+        // next often Wait'd that same fence — old rule forced commit → cbs≈submits.
         assert!(
-            !open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, true, false, false),
-            "COALESCE: signal then wait must append into the open CB"
+            !open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, false, true, true, false, false),
+            "COALESCE: self-signaled same-queue signal then wait must append into the open CB"
         );
         assert!(
-            open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, false, false, false),
+            open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, false, true, false, false, false),
             "without COALESCE, external signal+wait still splits CBs"
         );
+        assert!(
+            open_batch_must_commit_before_job(4, 2, 160, 3, 3, true, true, false, true, false, false),
+            "cross-queue / HW-RT wait after an uncommitted signal must ALWAYS commit first"
+        );
         // Sequential queue-event timeline coalesces; a seq gap forces commit.
-        assert!(!open_batch_must_commit_before_job(0, 1, 160, 1, 1, false, false, true, false, false));
-        assert!(open_batch_must_commit_before_job(0, 1, 160, 1, 2, false, false, true, false, false));
+        assert!(!open_batch_must_commit_before_job(0, 1, 160, 1, 1, false, false, false, true, false, false));
+        assert!(open_batch_must_commit_before_job(0, 1, 160, 1, 2, false, false, false, true, false, false));
         // Pass cap and explicit flush path: over-cap commits; Flush is separate (drain/wait).
-        assert!(open_batch_must_commit_before_job(155, 10, 160, 5, 5, true, true, true, false, false));
-        assert!(!open_batch_must_commit_before_job(150, 6, 160, 5, 5, true, true, true, false, false));
+        assert!(open_batch_must_commit_before_job(155, 10, 160, 5, 5, true, false, true, true, false, false));
+        assert!(!open_batch_must_commit_before_job(150, 6, 160, 5, 5, true, false, true, true, false, false));
     }
 
     #[test]
     fn coalesce_simulates_many_signaled_submits_as_one_cb() {
-        // Model N consecutive WorkerBatch jobs: each signals a fence and the next waits it.
+        // Model N consecutive WorkerBatch jobs: each signals a fence and the next waits that same fence.
         let max_passes = 160;
         let mut passes_encoded = 0usize;
         let mut last_signal_seq = 0u64;
@@ -3806,6 +3842,7 @@ mod tests {
                 last_signal_seq,
                 wait_seq,
                 has_ext && passes_encoded > 0,
+                false,
                 has_waits,
                 true,
                 false,
@@ -3838,6 +3875,7 @@ mod tests {
                 last_signal_seq,
                 wait_seq,
                 has_ext,
+                false,
                 has_waits,
                 false,
                 false,
@@ -3862,10 +3900,10 @@ mod tests {
         // across a 150-pass burst; only an over-cap append forces a split.
         let max_passes = 160;
         assert!(!open_batch_must_commit_before_job(
-            150, 10, max_passes, 5, 5, true, true, true, false, false
+            150, 10, max_passes, 5, 5, true, false, true, true, false, false
         ));
         assert!(open_batch_must_commit_before_job(
-            155, 10, max_passes, 5, 5, true, true, true, false, false
+            155, 10, max_passes, 5, 5, true, false, true, true, false, false
         ));
         // Simulate 211 passes in ~10-pass submits under COALESCE: at most 2 commits + Flush.
         let mut passes_encoded = 0usize;
@@ -3880,6 +3918,7 @@ mod tests {
                 1,
                 1,
                 true,
+                false,
                 passes_encoded > 0,
                 true,
                 false,
@@ -3912,8 +3951,8 @@ mod tests {
         assert!(!should_use_worker_batch(true, true, false, true, true, true, 0)); // leaving qf
         assert!(!should_use_worker_batch(true, true, false, false, false, false, 1));
 
-        // Interleaved HW-RT submits (carrying `hw_rt_wait`, not guest `initial_waits`) append into
-        // the open WorkerBatch CB even when `COALESCE=0` and `SAME_QUEUE_MERGE=0`.
+        // HW-RT submits with no prior uncommitted signal append cleanly into the open WorkerBatch CB,
+        // while an uncommitted external signal + external/HW-RT wait commits first to avoid A→B→A deadlock.
         let (max_passes, _, min_inflight) = async_cb_batch_defaults_for(false, false);
         assert_eq!(min_inflight, 1);
         assert!(!open_batch_must_commit_before_job(
@@ -3922,9 +3961,23 @@ mod tests {
             max_passes,
             4,
             4,
+            false,
             true,
             false,
             false,
+            false,
+            false,
+        ));
+        assert!(open_batch_must_commit_before_job(
+            12,
+            8,
+            max_passes,
+            4,
+            4,
+            true,
+            true,
+            false,
+            true,
             false,
             false,
         ));
@@ -3935,9 +3988,23 @@ mod tests {
             max_passes,
             1,
             0,
+            false,
             true,
             false,
             false,
+            true,
+            true,
+        ));
+        assert!(open_batch_must_commit_before_job(
+            12,
+            8,
+            max_passes,
+            1,
+            0,
+            true,
+            true,
+            false,
+            true,
             true,
             true,
         ));
@@ -3952,38 +4019,43 @@ mod tests {
         assert_eq!(async_cb_batch_defaults_for(true, true), (160, 8000, 0));
 
         // Under SAME_QUEUE_MERGE=1 (`allow_same_queue_signal_wait = true`), sequential same-queue
-        // signal→wait submits stay in one CB up to the 96-pass cap, while seq gaps still split.
+        // self-signaled signal→wait submits stay in one CB up to the 96-pass cap, while seq gaps
+        // and external cross-queue waits still split.
         let (max_passes, wait_us, min_inflight) = async_cb_batch_defaults_for(false, true);
         assert_eq!((max_passes, wait_us, min_inflight), (96, 1500, 1));
         assert!(!open_batch_must_commit_before_job(
-            16, 8, max_passes, 7, 7, true, true, true, false, false
+            16, 8, max_passes, 7, 7, true, false, true, true, false, false
         ));
         assert!(open_batch_must_commit_before_job(
-            16, 8, max_passes, 7, 8, true, true, true, false, false
+            16, 8, max_passes, 7, 8, true, false, true, true, false, false
         ));
         assert!(open_batch_must_commit_before_job(
-            90, 8, max_passes, 7, 7, true, true, true, false, false
+            90, 8, max_passes, 7, 7, true, false, true, true, false, false
         ));
 
         // Queue-fence-ordered batch rules: steady-state `wait_seq == 0` merges even with
-        // `last_signal_seq > 0`, while mode flips, `wait_seq > 0` drains, and pass caps split.
+        // `last_signal_seq > 0`, while mode flips, `wait_seq > 0` drains, cross-queue waits,
+        // and pass caps split.
         assert!(!open_batch_must_commit_before_job(
-            16, 8, max_passes, 1, 0, true, true, true, true, true
+            16, 8, max_passes, 1, 0, true, false, true, true, true, true
         ));
         assert!(open_batch_must_commit_before_job(
-            16, 8, max_passes, 1, 0, true, true, false, true, true
+            16, 8, max_passes, 1, 0, true, true, false, true, true, true
         ));
         assert!(open_batch_must_commit_before_job(
-            16, 8, max_passes, 1, 1, false, false, true, true, true
+            16, 8, max_passes, 1, 0, true, false, true, false, true, true
         ));
         assert!(open_batch_must_commit_before_job(
-            16, 8, max_passes, 1, 0, false, false, true, true, false
+            16, 8, max_passes, 1, 1, false, false, false, true, true, true
         ));
         assert!(open_batch_must_commit_before_job(
-            16, 8, max_passes, 1, 0, false, false, true, false, true
+            16, 8, max_passes, 1, 0, false, false, false, true, true, false
         ));
         assert!(open_batch_must_commit_before_job(
-            90, 8, max_passes, 1, 0, false, false, true, true, true
+            16, 8, max_passes, 1, 0, false, false, false, true, false, true
+        ));
+        assert!(open_batch_must_commit_before_job(
+            90, 8, max_passes, 1, 0, false, false, false, true, true, true
         ));
 
         // Thread-local override round-trip.
