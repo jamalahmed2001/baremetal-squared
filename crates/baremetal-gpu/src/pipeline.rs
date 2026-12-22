@@ -491,13 +491,20 @@ pub(crate) fn link_cached_with_atomic_locks(
     mesh: &[u8],
     pixel: Option<&[u8]>,
 ) -> Result<baremetal_shader::emit::FittedMesh, String> {
-    let options = baremetal_shader::emit::Options {
+    let (mesh_base, pixel_base) = linked_options(pixel);
+    let mesh_options = baremetal_shader::emit::Options {
         atomic_locks: true,
-        ..linked_options(pixel)
+        ..mesh_base
+    };
+    let pixel_options = baremetal_shader::emit::Options {
+        atomic_locks: true,
+        ..pixel_base
     };
     let fit = crate::native::shaders::mesh_fit();
-    let settings = linked_settings(&options, fit);
-    crate::linked_cache::get_or_translate(mesh, pixel, &settings, || link_fitted(mesh, pixel, fit, options))
+    let settings = linked_settings(&mesh_options, &pixel_options, fit);
+    crate::linked_cache::get_or_translate(mesh, pixel, &settings, || {
+        link_fitted(mesh, pixel, fit, mesh_options, pixel_options)
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -621,11 +628,16 @@ impl Shader {
             Ok(ps) => ps,
             Err(_) => return false,
         };
-        let options = baremetal_shader::emit::Options {
+        let (mesh_base, pixel_base) = linked_options(ps.as_deref());
+        let mesh_options = baremetal_shader::emit::Options {
             atomic_locks: true,
-            ..linked_options(ps.as_deref())
+            ..mesh_base
         };
-        let settings = linked_settings(&options, crate::native::shaders::mesh_fit());
+        let pixel_options = baremetal_shader::emit::Options {
+            atomic_locks: true,
+            ..pixel_base
+        };
+        let settings = linked_settings(&mesh_options, &pixel_options, crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
 
