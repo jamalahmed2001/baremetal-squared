@@ -153,6 +153,27 @@ fn has_crc() -> bool {
     }
 }
 
+/// True when bytes `0..8` of a 32-byte resource slot hold a lock-free direct-guest V# header
+/// (`VIEW_TAG` + `DIRECT_GUEST_INDEX` / `DIRECT_GUEST_UAV_INDEX`). Direct-guest slots carry their
+/// check word and 16-byte V# payload in bytes `12..32`, so strided hashing must cover all 32 bytes.
+#[inline(always)]
+fn is_direct_guest_lo(lo: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const VIEW_TAG: u64 = baremetal_backend::guest_descriptor::VIEW_TAG as u64;
+        const DIRECT_SRV_LO: u64 =
+            VIEW_TAG | ((crate::descriptor::DIRECT_GUEST_INDEX as u64) << 32);
+        const DIRECT_UAV_LO: u64 =
+            VIEW_TAG | ((crate::descriptor::DIRECT_GUEST_UAV_INDEX as u64) << 32);
+        lo == DIRECT_SRV_LO || lo == DIRECT_UAV_LO
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = lo;
+        false
+    }
+}
+
 /// Dual-polynomial hardware CRC32 (Castagnoli + IEEE) giving a 64-bit digest.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
@@ -171,6 +192,18 @@ unsafe fn hash_source_crc<S: ByteSource>(src: &S, descriptor_stride: Option<usiz
             c1 = __crc32d(c1, lo0);
             c0 = __crc32cw(c0, hi0);
             c1 = __crc32w(c1, hi0);
+            if is_direct_guest_lo(lo0) && off + 32 <= len {
+                let chk0 = src.read_u32(off + 12);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let t0 = src.read_u64(off + 16);
+                let t1 = src.read_u64(off + 24);
+                c0 = __crc32cw(c0, chk0);
+                c1 = __crc32w(c1, chk0);
+                c0 = __crc32cd(c0, t0);
+                c1 = __crc32d(c1, t0);
+                c0 = __crc32cd(c0, t1);
+                c1 = __crc32d(c1, t1);
+            }
 
             let s1 = off + stride;
             let lo1 = src.read_u64(s1);
@@ -179,6 +212,18 @@ unsafe fn hash_source_crc<S: ByteSource>(src: &S, descriptor_stride: Option<usiz
             d1 = __crc32d(d1, lo1);
             d0 = __crc32cw(d0, hi1);
             d1 = __crc32w(d1, hi1);
+            if is_direct_guest_lo(lo1) && s1 + 32 <= len {
+                let chk1 = src.read_u32(s1 + 12);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let t0 = src.read_u64(s1 + 16);
+                let t1 = src.read_u64(s1 + 24);
+                d0 = __crc32cw(d0, chk1);
+                d1 = __crc32w(d1, chk1);
+                d0 = __crc32cd(d0, t0);
+                d1 = __crc32d(d1, t0);
+                d0 = __crc32cd(d0, t1);
+                d1 = __crc32d(d1, t1);
+            }
 
             off += step2;
         }
@@ -189,6 +234,18 @@ unsafe fn hash_source_crc<S: ByteSource>(src: &S, descriptor_stride: Option<usiz
             c1 = __crc32d(c1, lo);
             c0 = __crc32cw(c0, hi);
             c1 = __crc32w(c1, hi);
+            if is_direct_guest_lo(lo) && off + 32 <= len {
+                let chk = src.read_u32(off + 12);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let t0 = src.read_u64(off + 16);
+                let t1 = src.read_u64(off + 24);
+                c0 = __crc32cw(c0, chk);
+                c1 = __crc32w(c1, chk);
+                c0 = __crc32cd(c0, t0);
+                c1 = __crc32d(c1, t0);
+                c0 = __crc32cd(c0, t1);
+                c1 = __crc32d(c1, t1);
+            }
             off += stride;
         }
         if off < len {
@@ -267,18 +324,40 @@ fn hash_source_fx<S: ByteSource>(src: &S, descriptor_stride: Option<usize>) -> u
             let hi0 = u64::from(src.read_u32(off + 8));
             h0 = fx_fold(h0, lo0);
             h0 = fx_fold(h0, hi0);
+            if is_direct_guest_lo(lo0) && off + 32 <= len {
+                let chk0 = u64::from(src.read_u32(off + 12));
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                h0 = fx_fold(h0, chk0);
+                h0 = fx_fold(h0, src.read_u64(off + 16));
+                h0 = fx_fold(h0, src.read_u64(off + 24));
+            }
 
             let s1 = off + stride;
             let lo1 = src.read_u64(s1);
             let hi1 = u64::from(src.read_u32(s1 + 8));
             h1 = fx_fold(h1, lo1);
             h1 = fx_fold(h1, hi1);
+            if is_direct_guest_lo(lo1) && s1 + 32 <= len {
+                let chk1 = u64::from(src.read_u32(s1 + 12));
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                h1 = fx_fold(h1, chk1);
+                h1 = fx_fold(h1, src.read_u64(s1 + 16));
+                h1 = fx_fold(h1, src.read_u64(s1 + 24));
+            }
 
             off += step2;
         }
         if off + 12 <= len {
-            h0 = fx_fold(h0, src.read_u64(off));
+            let lo = src.read_u64(off);
+            h0 = fx_fold(h0, lo);
             h0 = fx_fold(h0, u64::from(src.read_u32(off + 8)));
+            if is_direct_guest_lo(lo) && off + 32 <= len {
+                let chk = u64::from(src.read_u32(off + 12));
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                h0 = fx_fold(h0, chk);
+                h0 = fx_fold(h0, src.read_u64(off + 16));
+                h0 = fx_fold(h0, src.read_u64(off + 24));
+            }
             off += stride;
         }
         if off < len {
@@ -430,7 +509,7 @@ impl Observations {
         if self.conflict && !check {
             return false;
         }
-        if !check && self.ranges.len() >= 16 {
+        if !check && self.ranges.len() >= 64 {
             let next = AtomicUsize::new(0);
             let mismatch = std::sync::atomic::AtomicBool::new(false);
             let ranges = &self.ranges;
@@ -515,19 +594,55 @@ fn merge_observations(pieces: &mut [Piece]) -> Observations {
 
 impl ReadViews for Input<'_> {
     fn record(&self, table: HeapRead, index: usize) -> [u8; 12] {
+        self.record_and_direct(table, index).0
+    }
+
+    fn slot(&self, table: HeapRead, index: usize) -> Option<[u8; 32]> {
         self.tables.borrow_mut().insert(table);
-        let mut record = [0; 12];
+        if index >= table.count {
+            return None;
+        }
+        let address = table.start + index as u64 * 32;
+        let mut slot = [0u8; 32];
+        let readable = read_title_bytes(&self.snap.memory, address, &mut slot);
+        self.observations
+            .borrow_mut()
+            .record(address, &slot, readable, Some(32));
+        readable.then_some(slot)
+    }
+
+    fn record_and_direct(&self, table: HeapRead, index: usize) -> ([u8; 12], Option<(u64, u32, bool)>) {
+        self.tables.borrow_mut().insert(table);
+        let mut slot = [0u8; 32];
+        let mut direct = None;
         if index < table.count {
             let address = table.start + index as u64 * 32;
-            let readable = read_title_bytes(&self.snap.memory, address, &mut record);
+            let readable = read_title_bytes(&self.snap.memory, address, &mut slot);
             self.observations
                 .borrow_mut()
-                .record(address, &record, readable, Some(32));
+                .record(address, &slot, readable, Some(32));
+            let rec: [u8; 12] = slot[..12].try_into().expect("12 bytes");
+            if readable && is_direct_guest_rec(&rec) {
+                direct = decode_direct_guest_buf(&slot);
+            }
+            return (rec, direct);
         }
-        record
+        ([0; 12], None)
     }
 
     fn records(&self, table: HeapRead, start: usize, end: usize, out: &mut Vec<[u8; 12]>) {
+        let mut direct = Vec::new();
+        self.records_with_direct(table, start, end, out, &mut direct);
+    }
+
+    fn records_with_direct(
+        &self,
+        table: HeapRead,
+        start: usize,
+        end: usize,
+        out: &mut Vec<[u8; 12]>,
+        direct: &mut Vec<(usize, (u64, u32, bool))>,
+    ) {
         if start >= end {
             return;
         }
@@ -539,13 +654,24 @@ impl ReadViews for Input<'_> {
             self.observations
                 .borrow_mut()
                 .record(address, &block, true, Some(32));
-            out.extend(
-                block
-                    .chunks_exact(32)
-                    .map(|slot| <[u8; 12]>::try_from(&slot[..12]).unwrap()),
-            );
+            for (k, raw_slot) in block.chunks_exact(32).enumerate() {
+                let rec: [u8; 12] = raw_slot[..12].try_into().expect("12 bytes");
+                if is_direct_guest_rec(&rec) {
+                    let slot32: &[u8; 32] = raw_slot.try_into().expect("32 bytes");
+                    if let Some(buf) = decode_direct_guest_buf(slot32) {
+                        direct.push((k, buf));
+                    }
+                }
+                out.push(rec);
+            }
         } else {
-            out.extend((start..end).map(|index| self.record(table, index)));
+            for (k, index) in (start..end).enumerate() {
+                let (rec, buf) = self.record_and_direct(table, index);
+                if let Some(buf) = buf {
+                    direct.push((k, buf));
+                }
+                out.push(rec);
+            }
         }
     }
 
@@ -803,6 +929,11 @@ pub(in crate::native) fn test_write_between_bake_capture_and_apply(
 pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
     if !prepare_enabled() {
         return None;
+    }
+    match lists {
+        Lists::Live(live) if live.iter().all(|list| list.is_null()) => return None,
+        Lists::Owned(owned) if owned.is_empty() => return None,
+        _ => {}
     }
     // Held segments are scanned under TITLE after apply; do not skip list capture for them.
     let snapshot = with_title(|title| snapshot(title))?;
@@ -1139,5 +1270,131 @@ mod tests {
         backing[cbv_off + 4] ^= 0x10;
         conflict.record(va + cbv_off as u64, &backing[cbv_off..cbv_off + 32], true, None);
         assert!(!conflict.unchanged(&mem, 1, 1, &mut scratch, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_guest_read_scan_and_observations_detect_tail_mutations() {
+        use crate::descriptor::{DIRECT_GUEST_INDEX, direct_guest_gen};
+        use crate::native::list::{Binding, StageHeapAccess, StageHeapElem};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_backend::guest_descriptor::{CONSTANT_DWORD3, VIEW_TAG, slot_check};
+
+        let make_direct_slot = |v: [u32; 4]| -> [u8; 32] {
+            let mut slot = [0u8; 32];
+            slot[0..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+            slot[4..8].copy_from_slice(&DIRECT_GUEST_INDEX.to_le_bytes());
+            slot[8..12].copy_from_slice(&direct_guest_gen(v).to_le_bytes());
+            for (i, w) in v.iter().enumerate() {
+                slot[16 + i * 4..20 + i * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let check = slot_check(&slot[4..12], &slot[16..32]);
+            slot[12..16].copy_from_slice(&check.to_le_bytes());
+            slot
+        };
+
+        let mut backing = vec![0u8; 4096];
+        let va: u64 = 0x6000_0000;
+        // Layout inside `backing`:
+        //   0..512:   16-slot descriptor heap (32B per slot)
+        //   512..768: CBV buffer containing bindless index 5
+        //   768..1024: raw SRV parameter buffer containing bindless index 11
+        let cbv_va = va + 512;
+        let sbuf_va = va + 768;
+        backing[512..516].copy_from_slice(&5u32.to_le_bytes());
+        backing[768..772].copy_from_slice(&11u32.to_le_bytes());
+
+        // Slot 0: direct-guest CBV (256B = 16 * 16B).
+        let cbv_v = [cbv_va as u32, ((cbv_va >> 32) as u32) & 0xffff, 16, CONSTANT_DWORD3];
+        // Slot 1: direct-guest raw buffer SRV (256B, unit=1 via top bits 0x3000_0000).
+        let sbuf_v = [sbuf_va as u32, ((sbuf_va >> 32) as u32) & 0xffff, 256, 0x3000_0000];
+        // Slot 2: direct-guest CBV in trailing odd slot (exercises trailing slot branch).
+        let odd_slot = make_direct_slot(cbv_v);
+        backing[0..32].copy_from_slice(&make_direct_slot(cbv_v));
+        backing[32..64].copy_from_slice(&make_direct_slot(sbuf_v));
+        backing[64..96].copy_from_slice(&odd_slot);
+
+        let pool = PoolInfo {
+            id: 2,
+            base: backing.as_ptr() as usize,
+            len: backing.len(),
+            memory_entry: None,
+        };
+        let mem = Arc::new(PoolTable::default());
+        mem.pool_created(&pool);
+        mem.mapped(va as usize, backing.len(), &pool, 0);
+
+        let snap = Snapshot {
+            memory: mem.clone(),
+            memory_epoch: mem.generation(),
+            resource_epoch: 1,
+            buffers: Arc::new(HashMap::new()),
+        };
+        let reads = Input {
+            snap: &snap,
+            tables: RefCell::default(),
+            block: RefCell::default(),
+            observations: RefCell::default(),
+        };
+        let heap = HeapRead::for_test(va, 16);
+        let binding = Binding {
+            name: "direct_guest_packet_prep".into(),
+            heap: true,
+            table_entries: vec![(0, 3)],
+            ps_heap_access: Some(StageHeapAccess {
+                unbounded_textures: true,
+                unbounded_buffers: true,
+                bounded: vec![StageHeapElem::Table { slot: 0, offset: 1, writes: false }],
+                unbounded: false,
+                unbounded_writes: false,
+            }),
+            ..Default::default()
+        };
+
+        let mut scan = ReadScan::new(mem.clone());
+        scan.visit(
+            &reads,
+            &binding,
+            heap,
+            std::iter::once((0usize, ReadRoot::Table(heap, 0))),
+            |_, _| {},
+            false,
+        );
+        let (indices, _) = scan.found();
+        assert_eq!(
+            indices,
+            vec![5, 11],
+            "ReadScan must decode both direct-guest CBV (5) and direct-guest parameter SRV (11)"
+        );
+
+        // Observations recorded by `Input` must detect mutations in bytes 12..32 of direct-guest slots!
+        let obs = reads.observations.into_inner();
+        let mut scratch = Vec::new();
+        assert!(obs.unchanged(&mem, 1, 1, &mut scratch, false));
+
+        // Mutate bytes 12..16 (check) and 16..32 (V# payload) in slot 0, slot 1, and odd slot 2.
+        for slot in [0usize, 1, 2] {
+            for b in [12usize, 15, 16, 20, 24, 31] {
+                let idx = slot * 32 + b;
+                backing[idx] ^= 0x01;
+                assert!(
+                    !obs.unchanged(&mem, 1, 1, &mut scratch, false),
+                    "mutating direct-guest slot {slot} byte {b} must invalidate Observations"
+                );
+                // Also verify portable Fx hasher detects the exact same tail mutation.
+                assert_ne!(
+                    hash_source_fx(&SliceSource(&backing[0..96]), Some(32)),
+                    {
+                        backing[idx] ^= 0x01;
+                        let orig = hash_source_fx(&SliceSource(&backing[0..96]), Some(32));
+                        backing[idx] ^= 0x01;
+                        orig
+                    },
+                    "hash_source_fx must detect direct-guest slot {slot} byte {b} mutation"
+                );
+                backing[idx] ^= 0x01;
+                assert!(obs.unchanged(&mem, 1, 1, &mut scratch, false));
+            }
+        }
     }
 }

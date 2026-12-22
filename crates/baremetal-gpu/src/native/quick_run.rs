@@ -8,7 +8,7 @@ type TableWords = ([u32; 8], u32);
 
 /// Minimum table-write batch size before waking `textures::helpers::run` for parallel disjoint
 /// `addresses` + `strides` side-table writes.
-const PARALLEL_QUICK_TABLE_MIN: usize = 64;
+const PARALLEL_QUICK_TABLE_MIN: usize = 512;
 
 #[derive(Clone, Copy)]
 struct TableWrite {
@@ -581,16 +581,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool = None;
         let mut cache = None;
         let mut pool_chunks = None;
+        let mut foreign_miss = None;
+        let mut cache_touch: Option<u64> = None;
+        #[cfg(target_os = "macos")]
+        let current_frame = if self.trace_mirrors { crate::frame::current() } else { 0 };
+        #[cfg(not(target_os = "macos"))]
+        let current_frame = 0u64;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let trace_mirrors = self.trace_mirrors;
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
+        #[cfg(test)]
+        let mut local_quick_mirrored = 0u64;
         #[cfg(target_os = "macos")]
         let mut local_pool_last = 0u64;
         #[cfg(target_os = "macos")]
         let mut local_mirror_cached = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_miss_foreign = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_miss_empty = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_miss_uncacheable = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_miss_disabled = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_mirror_quick = 0u64;
         for &(index, record, kind) in entries {
             let verify_foreign = FAST == 2 && matches!(kind, Quick::VerifyForeign);
             let kind = if verify_foreign {
@@ -604,7 +622,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
                     if trace_mirrors {
-                        self.observe_cached_record(c, record);
+                        let touch = match cache_touch {
+                            Some(t) => t,
+                            None => {
+                                let t = match self.mirror_cache.try_borrow() {
+                                    Ok(mc) => mc.touch(),
+                                    Err(_) => current_frame,
+                                };
+                                cache_touch = Some(t);
+                                t
+                            }
+                        };
+                        self.observe_cached_record_in(c, record, touch, current_frame);
                     }
                     // Field-wise copy with the current memory generation (avoids clone-then-mutate).
                     let extra = if c.title.is_none() { STAMP_NO_TITLE } else { 0 }
@@ -873,6 +902,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         set_slot_view_bit(&mut cleared_zero, index);
                     } else {
                         if has_tables {
+                            // Overwriting a live non-null view: tables are almost certainly non-zero,
+                            // so blind stores avoid 3 dependent reads from GPU-shared memory.
+                            let blind = previous.as_ref().is_some_and(|s| !s.fixed_null());
                             if defer_tables {
                                 let (address, stride) = self.quick_table_words(index, kind, views);
                                 deferred_tables.push(TableWrite {
@@ -880,8 +912,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     address,
                                     stride,
                                     image: 0,
-                                    blind: false,
+                                    blind,
                                 });
+                            } else if blind {
+                                let (address, stride) = self.quick_table_words(index, kind, views);
+                                if let Some(pages) = addresses.as_deref() {
+                                    pages.write_at(8 * index, &address);
+                                }
+                                if let Some(pages) = strides.as_deref() {
+                                    Self::write_stride_words(pages, index, stride, 0);
+                                }
                             } else {
                                 tables(index, kind);
                             }
@@ -911,12 +951,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         self.remirror_foreign_difference(heap, index);
                     }
-                    self.count_quick(record, Some(reason), false); // keeps #[cfg(test)] counter
+                    if zero_nothing {
+                        #[cfg(test)]
+                        {
+                            local_quick_mirrored += 1;
+                        }
+                        if matches!(reason, Nothing::Foreign)
+                            && !super::is_freelist_slot(&record, heap.count)
+                        {
+                            foreign_miss
+                                .get_or_insert_with(|| self.foreign_miss.borrow_mut())
+                                .insert(&record);
+                        }
+                        #[cfg(target_os = "macos")]
+                        if trace_mirrors {
+                            if self.cache_mirrors {
+                                local_miss_uncacheable += 1;
+                            } else {
+                                local_miss_disabled += 1;
+                            }
+                            if matches!(reason, Nothing::Foreign) {
+                                local_miss_foreign += 1;
+                            } else {
+                                local_miss_empty += 1;
+                            }
+                            local_mirror_quick += 1;
+                        }
+                    } else {
+                        self.count_quick(record, Some(reason), false); // keeps #[cfg(test)] counter
+                    }
                 }
                 _ => break,
             }
             processed += 1;
         }
+        drop(foreign_miss);
         if !deferred_tables.is_empty() {
             flush_table_writes(
                 &deferred_tables,
@@ -932,6 +1001,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if local_entry_hits != 0 {
             self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
         }
+        #[cfg(test)]
+        if local_quick_mirrored != 0 {
+            self.quick_mirrored
+                .set(self.quick_mirrored.get() + local_quick_mirrored);
+        }
         #[cfg(target_os = "macos")]
         if trace_mirrors {
             if processed != 0 {
@@ -945,6 +1019,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if local_pool_last != 0 {
                 frame_time::count(Metric::PoolLast, local_pool_last);
+            }
+            if local_miss_uncacheable != 0 {
+                frame_time::count(Metric::MissUncacheable, local_miss_uncacheable);
+            }
+            if local_miss_disabled != 0 {
+                frame_time::count(Metric::MissDisabled, local_miss_disabled);
+            }
+            if local_miss_foreign != 0 {
+                frame_time::count(Metric::MissForeign, local_miss_foreign);
+            }
+            if local_miss_empty != 0 {
+                frame_time::count(Metric::MissEmpty, local_miss_empty);
+            }
+            if local_mirror_quick != 0 {
+                frame_time::count(Metric::MirrorQuick, local_mirror_quick);
             }
         }
         processed
