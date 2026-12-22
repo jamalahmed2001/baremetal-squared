@@ -3026,14 +3026,10 @@ impl BvhMetalCache {
                 .expect("live sig hit"));
         }
         let current_write_epoch = self.gpu_writes.current_epoch();
-        let current_unbounded_epoch = self.gpu_writes.unbounded_epoch();
-        let current_unbounded_serial = self.gpu_writes.unbounded_serial();
         let prev_epoch = self.blas_build_epoch.get(&guest_va).copied();
         let live_sig = live_geom_sig(geometries);
         let mut strict_write_gens = Vec::with_capacity(geometries.len());
-        let mut explicit_write_gens = Vec::with_capacity(geometries.len());
         let mut any_strict_written_since = false;
-        let mut any_explicit_written_since = false;
         for g in geometries {
             let summary = inspect_geom_deps_with_work_done(
                 self,
@@ -3042,9 +3038,7 @@ impl BvhMetalCache {
                 crate::gfx::work_done,
             );
             strict_write_gens.push(summary.strict_gens);
-            explicit_write_gens.push(summary.explicit_gens);
             any_strict_written_since |= summary.any_written_since;
-            any_explicit_written_since |= summary.any_explicit_written_since;
         }
         let structural_match = is_update
             && self.blas_sig.get(&guest_va) == Some(&geom_sig)
@@ -3057,76 +3051,17 @@ impl BvhMetalCache {
                 .blas_write_gens
                 .get(&guest_va)
                 .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &strict_write_gens));
-        let explicit_digest_match = structural_match
-            && !any_explicit_written_since
-            && self
-                .blas_unbounded_proof
-                .get(&guest_va)
-                .is_some_and(|proof| {
-                    blas_write_gens_allow_unchanged_reuse(&proof.explicit_gens, &explicit_write_gens)
-                });
-        let unbounded_proven_skip = if !strict_skip && explicit_digest_match {
-            let proof = self
-                .blas_unbounded_proof
-                .get_mut(&guest_va)
-                .expect("explicit_digest_match requires proof entry");
-            if proof.pending_serial != 0 && crate::gfx::work_done(proof.pending_serial) {
-                proof.clean_cycles = proof.clean_cycles.saturating_add(1);
-                if current_unbounded_epoch > proof.last_seen_epoch {
-                    proof.last_seen_epoch = current_unbounded_epoch;
-                    proof.pending_serial = if current_unbounded_serial != 0
-                        && !crate::gfx::work_done(current_unbounded_serial)
-                    {
-                        current_unbounded_serial
-                    } else {
-                        0
-                    };
-                } else {
-                    proof.pending_serial = 0;
-                }
-            } else if proof.pending_serial == 0 && current_unbounded_epoch > proof.last_seen_epoch {
-                proof.last_seen_epoch = current_unbounded_epoch;
-                if current_unbounded_serial == 0 || crate::gfx::work_done(current_unbounded_serial)
-                {
-                    proof.clean_cycles = proof.clean_cycles.saturating_add(1);
-                } else {
-                    proof.pending_serial = current_unbounded_serial;
-                }
-            }
-            proof.clean_cycles >= UNBOUNDED_STABLE_CYCLES
-        } else {
-            false
-        };
-        // Unchanged proven deps: skip GPU sanitize/refit (keeps RID → TLAS dedup).
-        // Explicit overlapping GPU writes, CPU/GPU byte edits, geometry/flag changes, or any
-        // `Unknown` dep fail closed and force refit.
-        if strict_skip || unbounded_proven_skip {
+        // Unchanged proven deps: skip GPU sanitize/refit ONLY on `strict_skip` (zero overlapping
+        // or unbounded GPU writes since last quiescent build, and bit-for-bit identical quiescent
+        // digests). Never skip under in-flight unbounded GPU writes: dynamic skinned/animated
+        // shadow occluders mutated by raw-bindless compute shaders must refit every frame so
+        // RTGI and ray-traced shadows never pop or lag by 1-2 frames.
+        if strict_skip {
             self.refit_skipped = self.refit_skipped.wrapping_add(1);
             self.cached = self.cached.wrapping_add(1);
             self.blas_build_epoch.insert(guest_va, current_write_epoch);
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("unchanged hit"));
-        }
-        // Reset unbounded stability proof whenever structural metadata, explicit spans, or byte
-        // digests changed (animated/GPU-skinned/edited meshes stay at clean_cycles = 0).
-        // Only arm `pending_serial` on a still-in-flight unbounded submit so already-completed
-        // or pre-build submits never get free off-by-one cycle credit.
-        let armed_serial =
-            if current_unbounded_serial != 0 && !crate::gfx::work_done(current_unbounded_serial) {
-                current_unbounded_serial
-            } else {
-                0
-            };
-        if !explicit_digest_match {
-            self.blas_unbounded_proof.insert(
-                guest_va,
-                BlasUnboundedProof {
-                    pending_serial: armed_serial,
-                    last_seen_epoch: current_unbounded_epoch,
-                    clean_cycles: 0,
-                    explicit_gens: explicit_write_gens.clone(),
-                },
-            );
         }
         // PERFORM_UPDATE: refit/rebuild into a 4-deep ring slot (never mutating an in-flight BLAS).
         if is_update
@@ -3163,15 +3098,6 @@ impl BvhMetalCache {
         );
         self.blas_live_sig.insert(guest_va, live_sig);
         self.blas_build_epoch.insert(guest_va, current_write_epoch);
-        self.blas_unbounded_proof.insert(
-            guest_va,
-            BlasUnboundedProof {
-                pending_serial: armed_serial,
-                last_seen_epoch: current_unbounded_epoch,
-                clean_cycles: 0,
-                explicit_gens: explicit_write_gens,
-            },
-        );
         if let Some(structure) = structure {
             self.enqueue_compact_size_query(queue, guest_va, content_hash, &structure);
         }

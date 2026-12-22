@@ -923,66 +923,12 @@ fn title_buffer_perform_update_skips_unchanged_and_forces_refit_on_overlap_or_ed
         assert_eq!(cache.refitted(), 6, "changed geometry count must force refit");
     }
 
-    // 11. Unbounded GPU write MUST fail closed on the first unverified update and force refit.
+    // 11. Unbounded GPU writes MUST ALWAYS fail closed and force refit (never skip under
+    //     unbounded writes, because skinned/animated dynamic shadow occluders written by
+    //     raw-bindless compute passes otherwise lag/pop RTGI & ray-traced shadows by 1-2 frames).
     {
         let mut cache = metal.bvh_metal.borrow_mut();
-        cache.record_gpu_write_unbounded(0);
-        let _ = cache
-            .ensure_blas(
-                &queue,
-                VA,
-                HASH,
-                &[make_geom(0, false), make_geom(0, false)],
-                SIG,
-                true,
-                true,
-            )
-            .expect("refit after unbounded GPU write");
-        assert_eq!(cache.refitted(), 7, "first unverified unbounded GPU write must force refit");
-
-        // 12. Once 2 completed unbounded GPU cycles confirm bit-for-bit identical digests with zero
-        //     explicit overlapping writes, static/unchanged dynamic BLASes skip redundant refits.
-        cache.record_gpu_write_unbounded(0);
-        let bvh_skip = cache
-            .ensure_blas(
-                &queue,
-                VA,
-                HASH,
-                &[make_geom(0, false), make_geom(0, false)],
-                SIG,
-                true,
-                true,
-            )
-            .expect("unchanged dynamic BLAS skips after 2 verified unbounded cycles");
-        let rid_stable = resource_id_public(bvh_skip.structure.gpuResourceID());
-        assert_eq!(cache.refitted(), 7, "proven unchanged dynamic BLAS must skip refit");
-        assert_eq!(cache.refit_skipped(), 4);
-
-        // Subsequent frames with unrelated unbounded GPU writes keep skipping with the same RID.
-        cache.record_gpu_write_unbounded(0);
-        let bvh_skip2 = cache
-            .ensure_blas(
-                &queue,
-                VA,
-                HASH,
-                &[make_geom(0, false), make_geom(0, false)],
-                SIG,
-                true,
-                true,
-            )
-            .expect("subsequent unchanged frame keeps skipping");
-        assert_eq!(resource_id_public(bvh_skip2.structure.gpuResourceID()), rid_stable);
-        assert_eq!(cache.refitted(), 7);
-        assert_eq!(cache.refit_skipped(), 5);
-
-        // 13. Animated/skinned mesh (bytes change each frame under unbounded GPU writes) MUST NEVER skip.
-        for frame_i in 1..=4u32 {
-            let mut moved = verts;
-            moved[0] = frame_i as f32 * 0.25;
-            // SAFETY: `base_ptr` owns 36 writable bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(moved.as_ptr().cast::<u8>(), base_ptr, 36);
-            }
+        for expected_refit in 7..=9u64 {
             cache.record_gpu_write_unbounded(0);
             let _ = cache
                 .ensure_blas(
@@ -994,40 +940,14 @@ fn title_buffer_perform_update_skips_unchanged_and_forces_refit_on_overlap_or_ed
                     true,
                     true,
                 )
-                .expect("animated mesh must refit every frame");
+                .expect("refit after unbounded GPU write");
+            assert_eq!(
+                cache.refitted(),
+                expected_refit,
+                "unbounded GPU write must always fail closed and force refit"
+            );
+            assert_eq!(cache.refit_skipped(), 3, "unbounded GPU write must never increment skip");
         }
-        assert_eq!(cache.refitted(), 11, "all 4 animated frames must refit");
-        assert_eq!(cache.refit_skipped(), 5, "animated mesh must never skip");
-
-        // 14. Re-proving quiescence + explicit overlapping span immediately breaks proof and forces refit.
-        for _ in 0..2 {
-            cache.record_gpu_write_unbounded(0);
-            let _ = cache
-                .ensure_blas(
-                    &queue,
-                    VA,
-                    HASH,
-                    &[make_geom(0, false), make_geom(0, false)],
-                    SIG,
-                    true,
-                    true,
-                )
-                .expect("re-proving quiescence");
-        }
-        assert_eq!(cache.refit_skipped(), 6, "re-stabilized mesh resumes skipping");
-        cache.record_gpu_write_span(base_gpu, base_gpu + 12, 0);
-        let _ = cache
-            .ensure_blas(
-                &queue,
-                VA,
-                HASH,
-                &[make_geom(0, false), make_geom(0, false)],
-                SIG,
-                true,
-                true,
-            )
-            .expect("explicit overlapping span must immediately force refit");
-        assert_eq!(cache.refitted(), 13, "explicit overlapping write must break proof and refit");
         cache.flush_pending_builds();
     }
 }
