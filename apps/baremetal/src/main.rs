@@ -19,6 +19,7 @@ mod native_run;
 mod run;
 mod shader;
 mod translate_native;
+mod visual_guard;
 #[cfg(target_os = "macos")]
 mod warm;
 #[cfg(target_os = "macos")]
@@ -174,7 +175,14 @@ enum Command {
         title_args: Vec<String>,
     },
     /// Show the resolved configuration and check it.
-    Config,
+    Config {
+        /// Fail closed if banned/rejected visual flags are set in the environment or a launcher script.
+        #[arg(long)]
+        check_visual: bool,
+        /// Optional launcher shell script to lint with `--check-visual`.
+        #[arg(long, requires = "check_visual")]
+        launcher: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -493,8 +501,46 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Config => show_config(),
+        Command::Config {
+            check_visual,
+            launcher,
+        } => {
+            if check_visual {
+                check_visual_config(launcher.as_deref())
+            } else {
+                show_config()
+            }
+        }
     }
+}
+
+fn check_visual_config(launcher: Option<&std::path::Path>) -> Result<()> {
+    let violations = match launcher {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("reading launcher {}: {e}", path.display()))?;
+            visual_guard::check_launcher_script(&text)
+        }
+        None => {
+            let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+            visual_guard::check_env(&vars)
+        }
+    };
+    if violations.is_empty() {
+        if let Some(path) = launcher {
+            println!("visual-guard PASS: {}", path.display());
+        } else {
+            println!("visual-guard PASS: environment");
+        }
+        return Ok(());
+    }
+    for v in &violations {
+        eprintln!("visual-guard VIOLATION: {v}");
+    }
+    anyhow::bail!(
+        "visual-guard failed with {} banned/rejected visual flag violation(s)",
+        violations.len()
+    );
 }
 
 fn show_config() -> Result<()> {
