@@ -4748,8 +4748,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         #[cfg(target_os = "macos")]
         let _snapshot = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncSnapshot);
         let serial = self.sync_serial;
-        let pool_gen = self.host.memory().generation();
-        self.budget.sync_unmapped_probes(pool_gen);
+        let pools = self.host.memory();
+        let pool_gen = pools.generation();
+        self.budget.sync_unmapped_probes(&pools, pool_gen, frame);
         self.hot_keys.retain(|key| {
             let Some(t) = self.textures.get_mut(key) else { return false };
             if t.kept_from_memory() || t.hot_until == 0 || (t.hot_until < serial && !t.stay_hot(serial)) { t.hot_until = 0; }
@@ -4876,7 +4877,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(t) = self.textures.get(&key) else {
                     continue;
                 };
-                if self.budget.is_unmapped_probe(key, pool_gen) {
+                if self.budget.is_unmapped_probe(key, pool_gen, frame) {
                     continue;
                 }
                 if watch_guard.can_skip(t, key) {
@@ -4949,8 +4950,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let frame = crate::frame::current();
         let serial = self.sync_serial;
-        let pool_gen = self.host.memory().generation();
-        self.budget.sync_unmapped_probes(pool_gen);
+        let pools = self.host.memory();
+        let pool_gen = pools.generation();
+        self.budget.sync_unmapped_probes(&pools, pool_gen, frame);
         let budget = self.round_probe_budget(frame, probe_budget());
         let cap = blank_every_submit_cap(budget);
         let len = self.blank_keys.len();
@@ -4962,7 +4964,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .take(len)
             .filter_map(|key| {
                 let t = self.textures.get(key)?;
-                if !t.blank || t.kept_from_memory() || self.budget.is_unmapped_probe(*key, pool_gen) {
+                if !t.blank
+                    || t.kept_from_memory()
+                    || self.budget.is_unmapped_probe(*key, pool_gen, frame)
+                {
                     return None;
                 }
                 Some(ProbeJob {
@@ -5024,8 +5029,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
         }
-        let cur_pool_gen = self.host.memory().generation();
-        self.budget.sync_unmapped_probes(cur_pool_gen);
+        let pools = self.host.memory();
+        let cur_pool_gen = pools.generation();
+        self.budget.sync_unmapped_probes(&pools, cur_pool_gen, results.frame);
+        let mut since_probe: Option<Option<Vec<(usize, usize)>>> = None;
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
             let mut remove = FastSet::default();
@@ -5045,8 +5052,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut whole, &mut spare) {
                     remove.insert(job.key);
-                } else if unmapped_sample && cur_pool_gen == results.mem_gen && !dirty.contains(&job.key) {
-                    self.budget.note_unmapped_probe(job.key, cur_pool_gen);
+                } else if unmapped_sample && !dirty.contains(&job.key) {
+                    let still_unmapped = if cur_pool_gen == results.mem_gen {
+                        true
+                    } else if results.mem_gen < cur_pool_gen {
+                        since_probe
+                            .get_or_insert_with(|| pools.changed_since(results.mem_gen))
+                            .as_deref()
+                            .is_some_and(|changed| !range_overlaps_changed(job.at, job.size, changed))
+                    } else {
+                        false
+                    };
+                    if still_unmapped && results.frame != 0 {
+                        self.budget.note_unmapped_probe(
+                            job.key,
+                            job.at,
+                            job.size,
+                            results.frame,
+                            &pools,
+                            cur_pool_gen,
+                        );
+                    }
                 }
             }
             let (keys, cursor) = if round == 0 { (&mut self.hot_keys, &mut self.hot_cursor) }
@@ -6175,6 +6201,20 @@ fn unmapped_probe_skips_repeat_syscalls_until_pool_gen_advances_and_keeps_non_po
     use super::memory::{PoolInfo, PoolObserver as _};
 
     const SIZE: usize = 0x1_0000;
+    if crate::frame::current() == 0 {
+        let mut token = 0u64;
+        let _ = crate::frame::wait(
+            std::ptr::null_mut(),
+            0,
+            0,
+            std::ptr::null(),
+            2, // TOKEN_ON_TIMEOUT
+            &mut token,
+        );
+    }
+    let f0 = crate::frame::current();
+    assert_ne!(f0, 0);
+
     let host_buf = vec![0u8; SIZE];
     let mut t = offlock_probe_tests::fixture(&host_buf, 2);
     let va = 0x7200_0000usize;
@@ -6188,7 +6228,7 @@ fn unmapped_probe_skips_repeat_syscalls_until_pool_gen_advances_and_keeps_non_po
     t.blank_keys = vec![0, 1];
 
     // Round 1: both key 0 (100% unmapped VA) and key 1 (readable non-pool zeros) are probed.
-    let (_, snap1) = t.probe_jobs_for_frame(1);
+    let (_, snap1) = t.probe_jobs_for_frame(f0);
     let keys1: Vec<usize> = snap1.rounds[1].iter().map(|j| j.key).collect();
     assert_eq!(keys1, vec![0, 1]);
     let res1 = read_probes(snap1);
@@ -6197,7 +6237,7 @@ fn unmapped_probe_skips_repeat_syscalls_until_pool_gen_advances_and_keeps_non_po
     assert!(t.apply_probes(res1).is_empty());
 
     // Round 2 (unchanged pool_gen): key 0 is skipped (0 syscalls), key 1 is STILL probed!
-    let (_, snap2) = t.probe_jobs_for_frame(2);
+    let (_, snap2) = t.probe_jobs_for_frame(f0 + 1);
     let keys2: Vec<usize> = snap2.rounds[1].iter().map(|j| j.key).collect();
     assert_eq!(keys2, vec![1], "100%-unmapped key 0 skipped; readable non-pool key 1 kept");
     let (_, blank2) = t.blank_probe_jobs();
@@ -6209,7 +6249,49 @@ fn unmapped_probe_skips_repeat_syscalls_until_pool_gen_advances_and_keeps_non_po
         .collect();
     assert_eq!(blank_keys2, vec![1]);
 
-    // Mapping pages into key 0's VA advances `PoolTable::generation()` -> immediately wakes key 0.
+    // Mapping an UNRELATED pool VA advances `PoolTable::generation()` WITHOUT evicting key 0!
+    let unrelated_mem = vec![0x99u8; 0x8000];
+    let unrelated_pool = PoolInfo {
+        id: 6,
+        base: unrelated_mem.as_ptr() as usize,
+        len: unrelated_mem.len(),
+        memory_entry: None,
+    };
+    let mem = t.host.memory();
+    let gen_before = mem.generation();
+    mem.pool_created(&unrelated_pool);
+    mem.mapped(0x8000_0000, 0x8000, &unrelated_pool, 0);
+    assert_ne!(mem.generation(), gen_before, "unrelated map must advance PoolTable::generation()");
+
+    let (_, snap_unrelated) = t.probe_jobs_for_frame(f0 + 2);
+    let keys_unrelated: Vec<usize> = snap_unrelated.rounds[1].iter().map(|j| j.key).collect();
+    assert_eq!(
+        keys_unrelated,
+        vec![1],
+        "unrelated PoolTable::generation() bump must NOT evict unmapped key 0"
+    );
+    let (_, blank_unrelated) = t.blank_probe_jobs();
+    let blank_keys_unrelated: Vec<usize> = blank_unrelated
+        .expect("blank drip active")
+        .rounds[1]
+        .iter()
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(blank_keys_unrelated, vec![1]);
+
+    // Fail-safe 60-frame TTL: even with NO PoolTable change (e.g. plain VirtualAlloc reserve->commit),
+    // key 0 automatically wakes for re-probing after `UNMAPPED_PROBE_TTL_FRAMES` frames.
+    let f_ttl = f0 + UNMAPPED_PROBE_TTL_FRAMES;
+    let (_, snap_ttl) = t.probe_jobs_for_frame(f_ttl);
+    let keys_ttl: Vec<usize> = snap_ttl.rounds[1].iter().map(|j| j.key).collect();
+    assert!(
+        keys_ttl.contains(&0) && keys_ttl.contains(&1),
+        "60-frame TTL must expire unmapped key 0 even without PoolTable::generation() change"
+    );
+    let res_ttl = read_probes(snap_ttl);
+    assert!(t.apply_probes(res_ttl).is_empty());
+
+    // Mapping pages overlapping key 0's `[va, va + SIZE)` evicts key 0 immediately and sees 0x42.
     let pool_mem = vec![0x42u8; 0x8000];
     let pool = PoolInfo {
         id: 7,
@@ -6217,20 +6299,19 @@ fn unmapped_probe_skips_repeat_syscalls_until_pool_gen_advances_and_keeps_non_po
         len: pool_mem.len(),
         memory_entry: None,
     };
-    let mem = t.host.memory();
     mem.pool_created(&pool);
     mem.mapped(va + 0x8000, 0x8000, &pool, 0);
 
-    let (_, snap3) = t.probe_jobs_for_frame(3);
+    let (_, snap3) = t.probe_jobs_for_frame(f_ttl + 1);
     let keys3: Vec<usize> = snap3.rounds[1].iter().map(|j| j.key).collect();
-    assert!(keys3.contains(&0) && keys3.contains(&1), "pool map must wake unmapped key 0");
+    assert!(keys3.contains(&0) && keys3.contains(&1), "overlapping pool map must wake unmapped key 0");
     let res3 = read_probes(snap3);
     let dirty3 = t.apply_probes(res3);
     assert!(
         dirty3.iter().any(|j| j.key == 0),
         "newly mapped non-zero key 0 must immediately queue for upload"
     );
-    let _ = (host_buf, pool_mem);
+    let _ = (host_buf, unrelated_mem, pool_mem);
 }
 #[cfg(target_os = "macos")]
 struct ProbeJob {
@@ -7078,14 +7159,37 @@ pub struct Budget {
     /// Reusable scratch of covered keys hit in `ensure_sources_fast_on` that need `heap_read` stamps.
     #[cfg(target_os = "macos")]
     pub(super) ensure_touch_scratch: Vec<usize>,
-    /// `PoolTable::generation()` for [`Self::unmapped_probe_keys`] (cleared O(1) on any pool map).
+    /// `PoolTable::generation()` through which [`Self::unmapped_probe_keys`] was delta-synced.
     #[cfg(target_os = "macos")]
     unmapped_probe_epoch: u64,
-    /// Texture keys observed 100% unreadable (0 pool pages and 0 readable `safe_read` samples)
-    /// at [`Self::unmapped_probe_epoch`]; skipped from probe snapshots until `PoolTable::generation()`
-    /// advances (readable non-pool host buffers never enter this set).
+    /// Texture keys (`key -> (at, size, added_frame)`) observed 100% unreadable (0 pool pages and
+    /// 0 readable `safe_read` samples); skipped from probe snapshots until an overlapping range
+    /// changes in `PoolTable::changed_since` OR [`UNMAPPED_PROBE_TTL_FRAMES`] frames elapse
+    /// (fail-safe for plain non-`XMemVirtualAlloc` `VirtualAlloc` reserve->commit).
     #[cfg(target_os = "macos")]
-    unmapped_probe_keys: FastSet<usize>,
+    unmapped_probe_keys: FastMap<usize, (usize, usize, u64)>,
+}
+
+/// Maximum frames a 100%-unreadable texture stays suppressed without an overlapping `PoolTable`
+/// mapping change (fail-safe against plain `VirtualAlloc` reserve->commit outside `PoolTable`).
+#[cfg(target_os = "macos")]
+const UNMAPPED_PROBE_TTL_FRAMES: u64 = 60;
+
+/// Whether `[at, at + size)` overlaps any sorted coalesced `[s, e)` range in `changed`.
+/// Fail-closed (`true`) on empty or overflowing spans.
+#[cfg(target_os = "macos")]
+fn range_overlaps_changed(at: usize, size: usize, changed: &[(usize, usize)]) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let Some(end) = at.checked_add(size) else {
+        return true;
+    };
+    if changed.is_empty() {
+        return false;
+    }
+    let i = changed.partition_point(|&(_, e)| e <= at);
+    changed.get(i).is_some_and(|&(s, _)| s < end)
 }
 
 impl Default for Budget {
@@ -7109,29 +7213,63 @@ impl Default for Budget {
             #[cfg(target_os = "macos")]
             unmapped_probe_epoch: u64::MAX,
             #[cfg(target_os = "macos")]
-            unmapped_probe_keys: FastSet::default(),
+            unmapped_probe_keys: FastMap::default(),
         }
     }
 }
 
 impl Budget {
     #[cfg(target_os = "macos")]
-    fn sync_unmapped_probes(&mut self, pool_gen: u64) {
-        if self.unmapped_probe_epoch != pool_gen {
-            self.unmapped_probe_keys.clear();
-            self.unmapped_probe_epoch = pool_gen;
+    fn sync_unmapped_probes(&mut self, pools: &PoolTable, pool_gen: u64, frame: u64) {
+        if self.unmapped_probe_epoch == pool_gen {
+            return;
         }
+        if self.unmapped_probe_keys.is_empty() {
+            self.unmapped_probe_epoch = pool_gen;
+            return;
+        }
+        if self.unmapped_probe_epoch < pool_gen
+            && let Some(changed) = pools.changed_since(self.unmapped_probe_epoch)
+        {
+            self.unmapped_probe_keys.retain(|_, &mut (at, size, added)| {
+                frame != 0
+                    && frame >= added
+                    && frame.saturating_sub(added) < UNMAPPED_PROBE_TTL_FRAMES
+                    && !range_overlaps_changed(at, size, &changed)
+            });
+        } else {
+            self.unmapped_probe_keys.clear();
+        }
+        self.unmapped_probe_epoch = pool_gen;
     }
 
     #[cfg(target_os = "macos")]
-    fn note_unmapped_probe(&mut self, key: usize, pool_gen: u64) {
-        self.sync_unmapped_probes(pool_gen);
-        self.unmapped_probe_keys.insert(key);
+    fn note_unmapped_probe(
+        &mut self,
+        key: usize,
+        at: usize,
+        size: usize,
+        frame: u64,
+        pools: &PoolTable,
+        pool_gen: u64,
+    ) {
+        if frame == 0 {
+            return;
+        }
+        self.sync_unmapped_probes(pools, pool_gen, frame);
+        self.unmapped_probe_keys.insert(key, (at, size, frame));
     }
 
     #[cfg(target_os = "macos")]
-    fn is_unmapped_probe(&self, key: usize, pool_gen: u64) -> bool {
-        self.unmapped_probe_epoch == pool_gen && self.unmapped_probe_keys.contains(&key)
+    fn is_unmapped_probe(&self, key: usize, pool_gen: u64, frame: u64) -> bool {
+        self.unmapped_probe_epoch == pool_gen
+            && frame != 0
+            && self
+                .unmapped_probe_keys
+                .get(&key)
+                .is_some_and(|&(_, _, added)| {
+                    frame >= added && frame.saturating_sub(added) < UNMAPPED_PROBE_TTL_FRAMES
+                })
     }
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
