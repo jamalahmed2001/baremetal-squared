@@ -4926,6 +4926,9 @@ impl GraphicsBackend for Metal {
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         let track_rt_writes = self.bvh_metal.borrow().should_track_gpu_writes();
         let res = self.submit_passes_inner(queue, work);
+        if res.is_ok() || res.as_ref().is_err_and(|e| e.committed) {
+            queue.note_submitted();
+        }
         if track_rt_writes && !work.passes.is_empty() {
             let submit_mark = SERIAL.load(std::sync::atomic::Ordering::Acquire);
             self.record_hw_rt_gpu_writes(work.passes, submit_mark);
