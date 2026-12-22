@@ -346,6 +346,9 @@ impl Metal {
             )?;
             if let Some(o) = order {
                 o.update_render(&e);
+                if render_pass_writes_uav(rp) {
+                    o.mark_wave_non_render();
+                }
             }
             e.end();
             return Ok(());
@@ -407,6 +410,9 @@ impl Metal {
                 started.set(true);
             } else {
                 o.curr_wave.borrow_mut().extend(spawned_fences);
+            }
+            if render_pass_writes_uav(rp) {
+                o.mark_wave_non_render();
             }
         }
         parallel.end();
@@ -3090,7 +3096,7 @@ fn heap_access_may_write_uav(access: &HeapAccess<'_>) -> bool {
 
 /// True when any draw may write a buffer UAV (fail-closed: `HeapAccess::default` is all-writes,
 /// and incomplete range lists cannot prove the draw UAV-free).
-fn render_pass_writes_uav(rp: &RenderPass<'_, Metal>) -> bool {
+pub(super) fn render_pass_writes_uav(rp: &RenderPass<'_, Metal>) -> bool {
     rp.draws.iter().any(|d| heap_access_may_write_uav(&d.heap_access))
 }
 
@@ -3269,7 +3275,87 @@ fn is_prepared_ambient(ambient_passes: &[Option<ambient::PreparedAmbient>], n: u
     matches!(ambient_passes.get(n), Some(Some(_)))
 }
 
-/// Exclusive end of a consecutive non-ambient `Pass::Blit` run starting at `start`.
+#[inline]
+fn blit_buf_access(buf: (&Buffer, *const u8), len: usize, is_write: bool) -> Option<(usize, usize, usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    let ptr = Retained::as_ptr(&buf.0.buf) as *const u8 as usize;
+    let start = buf.1 as usize - buf.0.base as usize;
+    Some((ptr, start, start.saturating_add(len), is_write))
+}
+
+fn collect_blit_pass_accesses(
+    ops: &[BlitOp<'_, Metal>],
+    bufs: &mut Vec<(usize, usize, usize, bool)>,
+    texs: &mut Vec<(usize, bool)>,
+) {
+    for op in ops {
+        match op {
+            BlitOp::Copy { src, dst, len } => {
+                if let Some(a) = blit_buf_access(*src, *len, false) {
+                    bufs.push(a);
+                }
+                if let Some(a) = blit_buf_access(*dst, *len, true) {
+                    bufs.push(a);
+                }
+            }
+            BlitOp::Fill { dst, len, .. } => {
+                if let Some(a) = blit_buf_access(*dst, *len, true) {
+                    bufs.push(a);
+                }
+            }
+            BlitOp::CopyBufferToTexture { src, len, dst, .. } => {
+                if let Some(a) = blit_buf_access(*src, *len, false) {
+                    bufs.push(a);
+                }
+                texs.push((attachment_key(dst).0, true));
+            }
+            BlitOp::CopyTextureToBuffer { src, dst, len, .. } => {
+                texs.push((attachment_key(src).0, false));
+                if let Some(a) = blit_buf_access(*dst, *len, true) {
+                    bufs.push(a);
+                }
+            }
+            BlitOp::CopyTexture { src, dst, .. } => {
+                texs.push((attachment_key(src).0, false));
+                texs.push((attachment_key(dst).0, true));
+            }
+            BlitOp::CopyDepthPlane { texture, color, .. } => {
+                texs.push((attachment_key(texture).0, true));
+                texs.push((attachment_key(color).0, true));
+            }
+        }
+    }
+}
+
+/// True iff merging `next_ops` into an `MTLBlitCommandEncoder` already containing `prior_bufs` /
+/// `prior_texs` introduces zero RAW, WAW, or WAR hazards (essential on untracked/residency-set
+/// pool buffers where Metal does not serialize overlapping blits inside one encoder).
+fn blit_ops_hazard_free(
+    prior_bufs: &[(usize, usize, usize, bool)],
+    prior_texs: &[(usize, bool)],
+    next_bufs: &[(usize, usize, usize, bool)],
+    next_texs: &[(usize, bool)],
+) -> bool {
+    for &(b1, s1, e1, w1) in prior_bufs {
+        for &(b2, s2, e2, w2) in next_bufs {
+            if b1 == b2 && (w1 || w2) && s1 < e2 && s2 < e1 {
+                return false;
+            }
+        }
+    }
+    for &(t1, w1) in prior_texs {
+        for &(t2, w2) in next_texs {
+            if t1 == t2 && (w1 || w2) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Exclusive end of a consecutive non-ambient, hazard-free `Pass::Blit` run starting at `start`.
 /// `ambient[i] == true` marks a prepared ambient slot that breaks the run (must not be merged).
 fn blit_merge_run_end(
     passes: &[Pass<'_, Metal>],
@@ -3281,12 +3367,28 @@ fn blit_merge_run_end(
     if !merge_enabled || start >= range_end {
         return (start + 1).min(range_end);
     }
+    let Pass::Blit(first_ops) = &passes[start] else {
+        return (start + 1).min(range_end);
+    };
+    let mut prior_bufs = Vec::new();
+    let mut prior_texs = Vec::new();
+    let mut next_bufs = Vec::new();
+    let mut next_texs = Vec::new();
+    collect_blit_pass_accesses(first_ops, &mut prior_bufs, &mut prior_texs);
     let mut end = start + 1;
     while end < range_end {
         if ambient.get(end).copied().unwrap_or(false) {
             break;
         }
-        if matches!(&passes[end], Pass::Blit(_)) {
+        if let Pass::Blit(ops) = &passes[end] {
+            next_bufs.clear();
+            next_texs.clear();
+            collect_blit_pass_accesses(ops, &mut next_bufs, &mut next_texs);
+            if !blit_ops_hazard_free(&prior_bufs, &prior_texs, &next_bufs, &next_texs) {
+                break;
+            }
+            prior_bufs.extend_from_slice(&next_bufs);
+            prior_texs.extend_from_slice(&next_texs);
             end += 1;
         } else {
             break;
@@ -3305,12 +3407,28 @@ fn blit_merge_run_end_ambient(
     if !merge_enabled || start >= range_end {
         return (start + 1).min(range_end);
     }
+    let Pass::Blit(first_ops) = &passes[start] else {
+        return (start + 1).min(range_end);
+    };
+    let mut prior_bufs = Vec::new();
+    let mut prior_texs = Vec::new();
+    let mut next_bufs = Vec::new();
+    let mut next_texs = Vec::new();
+    collect_blit_pass_accesses(first_ops, &mut prior_bufs, &mut prior_texs);
     let mut end = start + 1;
     while end < range_end {
         if is_prepared_ambient(ambient_passes, end) {
             break;
         }
-        if matches!(&passes[end], Pass::Blit(_)) {
+        if let Pass::Blit(ops) = &passes[end] {
+            next_bufs.clear();
+            next_texs.clear();
+            collect_blit_pass_accesses(ops, &mut next_bufs, &mut next_texs);
+            if !blit_ops_hazard_free(&prior_bufs, &prior_texs, &next_bufs, &next_texs) {
+                break;
+            }
+            prior_bufs.extend_from_slice(&next_bufs);
+            prior_texs.extend_from_slice(&next_texs);
             end += 1;
         } else {
             break;
@@ -4797,6 +4915,9 @@ fn encode_render_worker(
     }
     if let Some(o) = order {
         o.update_render(&e);
+        if render_pass_writes_uav(rp) || merged_tail.iter().any(|t| render_pass_writes_uav(t)) {
+            o.mark_wave_non_render();
+        }
     }
     e.end();
     Ok(())
@@ -4853,8 +4974,10 @@ mod blit_merge_tests {
     fn non_blit_pass_breaks_merge_and_collect_preserves_ops() {
         let Ok(m) = Metal::new() else { return };
         let (buf, ptr) = m.host_buffer(64).unwrap();
+        // Disjoint ranges `[0..16)` and `[16..24)` are hazard-free and merge into one encoder.
         let blit0 = fill_blit((&buf, ptr), 16, 0xAB);
-        let blit1 = fill_blit((&buf, ptr), 8, 0xCD);
+        // SAFETY: `ptr + 16` lies within the 64-byte buffer.
+        let blit1 = fill_blit((&buf, unsafe { ptr.add(16) }), 8, 0xCD);
         let render = Pass::Render(baremetal_backend::resources::RenderPass {
             color: Vec::new(),
             depth: None,
@@ -4863,13 +4986,14 @@ mod blit_merge_tests {
             discard_color_mask: 0,
             discard_depth: false,
         });
-        let blit2 = fill_blit((&buf, ptr), 4, 0xEF);
+        // SAFETY: `ptr + 32` lies within the 64-byte buffer.
+        let blit2 = fill_blit((&buf, unsafe { ptr.add(32) }), 4, 0xEF);
         let passes = [blit0, blit1, render, blit2];
         let ambient = [false; 4];
         assert_eq!(
             blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
             2,
-            "Render pass must break consecutive Blit merging"
+            "Render pass must break consecutive Blit merging while disjoint blits merge"
         );
         let merged = collect_blit_ops(&passes, 0, 2);
         assert_eq!(merged.len(), 2);
@@ -4885,6 +5009,58 @@ mod blit_merge_tests {
             _ => panic!("collect_blit_ops must preserve Fill ops across the merged run"),
         }
         let _ = copy_blit_op(&merged[0]);
+    }
+
+    #[test]
+    fn overlapping_blit_passes_do_not_merge_across_raw_waw_war_hazards() {
+        let Ok(m) = Metal::new() else { return };
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let ambient = [false; 2];
+
+        // WAW: overlapping Fill -> Fill at [0..16) and [8..24) must keep separate encoders + MTLFence.
+        let waw = [
+            fill_blit((&buf, ptr), 16, 0x00),
+            fill_blit((&buf, unsafe { ptr.add(8) }), 16, 0xFF),
+        ];
+        assert_eq!(
+            blit_merge_run_end(&waw, &ambient, 0, waw.len(), true),
+            1,
+            "overlapping Fill -> Fill must break blit merge to preserve inter-pass MTLFence"
+        );
+
+        // RAW: Fill [0..16) -> Copy [0..16) to [32..48) must not merge.
+        let raw = [
+            fill_blit((&buf, ptr), 16, 0x11),
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&buf, ptr),
+                dst: (&buf, unsafe { ptr.add(32) }),
+                len: 16,
+            }]),
+        ];
+        assert_eq!(
+            blit_merge_run_end(&raw, &ambient, 0, raw.len(), true),
+            1,
+            "Fill -> Copy RAW overlap must break blit merge"
+        );
+
+        // Positive control: read-only Copy -> Copy from the same source to disjoint destinations merges.
+        let rar = [
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&buf, ptr),
+                dst: (&buf, unsafe { ptr.add(16) }),
+                len: 16,
+            }]),
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&buf, ptr),
+                dst: (&buf, unsafe { ptr.add(32) }),
+                len: 16,
+            }]),
+        ];
+        assert_eq!(
+            blit_merge_run_end(&rar, &ambient, 0, rar.len(), true),
+            2,
+            "shared read-only source with disjoint destinations is hazard-free and still merges"
+        );
     }
 }
 
