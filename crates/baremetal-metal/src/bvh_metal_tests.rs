@@ -968,3 +968,168 @@ fn gpu_buffer_write_tracker_deduplicates_repeated_spans_without_false_eviction()
     );
     assert_eq!(unrelated.explicit_latest_serial, 0);
 }
+
+#[test]
+fn inflight_unbounded_write_skips_cpu_blake3_hash_and_still_forces_refit() {
+    use crate::metal::Metal;
+    let Some(metal) = Metal::new().ok() else { return };
+    let queue = metal.hw_rt_build_queue().expect("build queue");
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return;
+    }
+    let pool = dev
+        .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+        .expect("shared buffer");
+    let base_ptr = pool.contents().as_ptr().cast::<u8>();
+    let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let idxs: [u16; 3] = [0, 1, 2];
+    unsafe {
+        std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), base_ptr, 36);
+        std::ptr::copy_nonoverlapping(idxs.as_ptr().cast::<u8>(), base_ptr.add(64), 6);
+    }
+    let make_geom = || LiveTriangleGeom {
+        vertex: pool.as_ref(),
+        vertex_offset: 0,
+        vertex_stride: 12,
+        vertex_count: 3,
+        vertex_format: 30,
+        index: Some((pool.as_ref(), 64)),
+        index_stride: 2,
+        index_count: 3,
+        transform: None,
+        opaque: true,
+    };
+
+    // 1. Static build (!is_update && !allow_update) must not waste CPU blake3 hashing.
+    let hashes_before_static = test_cpu_hash_calls();
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, 0x6000_0000, 1, &[make_geom()], 1, false, false)
+            .expect("static build");
+    }
+    assert_eq!(
+        test_cpu_hash_calls(),
+        hashes_before_static,
+        "static BLAS build must not run CPU blake3 hashing"
+    );
+
+    // 2. Dynamic ALLOW_UPDATE build + in-flight unbounded write: must skip CPU blake3 AND still refit.
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, 0x6000_1000, 2, &[make_geom()], 2, false, true)
+            .expect("dynamic initial build");
+        // Serial u64::MAX is never work_done -> models an in-flight unbounded compute shader.
+        cache.record_gpu_write_unbounded(u64::MAX);
+        let hashes_before_inflight = test_cpu_hash_calls();
+        let (gens, written) = infer_geom_write_gens_with_work_done(
+            &cache,
+            &make_geom(),
+            Some(0),
+            |s| s != u64::MAX,
+        );
+        assert_eq!(
+            test_cpu_hash_calls(),
+            hashes_before_inflight,
+            "in-flight unbounded write must skip CPU blake3 hashing"
+        );
+        assert_eq!(gens.vertex, BlasDepWriteGen::Unknown);
+        assert_eq!(gens.index, BlasDepWriteGen::Unknown);
+        assert!(written);
+
+        let refits_before = cache.refitted();
+        let skips_before = cache.refit_skipped();
+        let _ = cache
+            .ensure_blas(&queue, 0x6000_1000, 2, &[make_geom()], 2, true, true)
+            .expect("dynamic refit under unbounded write");
+        assert_eq!(
+            cache.refitted(),
+            refits_before + 1,
+            "unbounded write must STILL force refit (zero shadow pops)"
+        );
+        assert_eq!(cache.refit_skipped(), skips_before);
+        cache.flush_pending_builds();
+    }
+}
+
+#[test]
+fn decoded_immutable_perform_update_skips_refit_even_under_inflight_unbounded_gpu_writes() {
+    use crate::metal::Metal;
+    let Some(metal) = Metal::new().ok() else { return };
+    let queue = metal.hw_rt_build_queue().expect("build queue");
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return;
+    }
+    let verts: [f32; 9] = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+    let idxs: [u16; 3] = [0, 1, 2];
+    let vbytes = unsafe { std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), 36) };
+    let ibytes = unsafe { std::slice::from_raw_parts(idxs.as_ptr().cast::<u8>(), 6) };
+    let mut cache = metal.bvh_metal.borrow_mut();
+    let (vbuf, ibuf) = cache
+        .ensure_decoded_upload(&dev, 0xDEC0_DE01, vbytes, Some(ibytes))
+        .expect("decoded upload");
+    let ibuf = ibuf.expect("index upload");
+    let make_geom = || LiveTriangleGeom {
+        vertex: vbuf.as_ref(),
+        vertex_offset: 0,
+        vertex_stride: 12,
+        vertex_count: 3,
+        vertex_format: 30,
+        index: Some((ibuf.as_ref(), 0)),
+        index_stride: 2,
+        index_count: 3,
+        transform: None,
+        opaque: true,
+    };
+    let _ = cache
+        .ensure_blas(&queue, 0x7000_0000, 10, &[make_geom()], 10, false, true)
+        .expect("initial decoded dynamic build");
+    // Unbounded title compute shader is in flight — cannot address BareMetal's private decoded_uploads.
+    cache.record_gpu_write_unbounded(u64::MAX);
+    let skips_before = cache.refit_skipped();
+    let refits_before = cache.refitted();
+    let _ = cache
+        .ensure_blas(&queue, 0x7000_0000, 10, &[make_geom()], 10, true, true)
+        .expect("decoded PERFORM_UPDATE should strict_skip");
+    assert_eq!(
+        cache.refit_skipped(),
+        skips_before + 1,
+        "immutable decoded_uploads geometry is unreachable by title compute shaders and must strict_skip"
+    );
+    assert_eq!(cache.refitted(), refits_before);
+    cache.flush_pending_builds();
+}
+
+#[test]
+fn decoded_upload_lru_evicts_cold_entries_without_wiping_hot_meshlets() {
+    use crate::metal::Metal;
+    let Some(metal) = Metal::new().ok() else { return };
+    let queue = metal.hw_rt_build_queue().expect("build queue");
+    let dev = queue.device();
+    let mut cache = metal.bvh_metal.borrow_mut();
+    let idxs: [u16; 3] = [0, 1, 2];
+    let ibytes = unsafe { std::slice::from_raw_parts(idxs.as_ptr().cast::<u8>(), 6) };
+    for sig in 1..=16u64 {
+        let _ = cache
+            .ensure_decoded_index_upload(&dev, sig, ibytes, 3)
+            .expect("upload");
+    }
+    // Touch sigs 1..=8 so they become hot; 9..=16 stay cold relative to 1..=8.
+    for sig in 1..=8u64 {
+        assert!(cache.get_decoded_index_upload(sig).is_some());
+    }
+    cache.evict_cold_decoded_index_uploads(16, usize::MAX);
+    for sig in 1..=8u64 {
+        assert!(
+            cache.get_decoded_index_upload(sig).is_some(),
+            "hot decoded index upload {sig} must survive LRU eviction"
+        );
+    }
+    let evicted = (9..=16u64)
+        .filter(|&sig| cache.get_decoded_index_upload(sig).is_none())
+        .count();
+    assert!(evicted >= 4, "at least 25% coldest entries should evict, got {evicted}");
+}

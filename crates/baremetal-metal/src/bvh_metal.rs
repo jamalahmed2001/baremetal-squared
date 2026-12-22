@@ -8,7 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use baremetal_core::fast_hash::{FxHashMap as HashMap, FxHashSet as HashSet, FxHasher};
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,10 +39,13 @@ fn max_live_blas() -> usize {
     })
 }
 
-/// Cap cached CPU-decoded Xbox geometry upload buffers (static BLASes already retain their own
-/// Metal BVH; once built, keeping 20k raw upload buffers wastes ~1 GiB of unified memory).
-const MAX_DECODED_UPLOADS: usize = 512;
-const MAX_DECODED_INDEX_UPLOADS: usize = 1024;
+/// Cap cached CPU-decoded Xbox geometry upload buffers with LRU partial eviction + byte budgets
+/// so large outdoor scenes (>1,024 active M53 meshlets) never thrash and wipe the whole cache
+/// while bounding unified-memory footprint.
+const MAX_DECODED_UPLOADS: usize = 4096;
+const MAX_DECODED_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DECODED_INDEX_UPLOADS: usize = 8192;
+const MAX_DECODED_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Upper bound for the reusable private AS build scratch buffer (grows on demand up to this).
 const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
@@ -387,7 +392,7 @@ impl<'a> BvhBuilder<'a> {
         resolve: impl Fn(u64) -> Option<&'b MetalBvh>,
     ) -> Result<MetalTlas, Fallback> {
         let instances = bvh_decode::decode_top(Snapshot::read(bytes, false)?, self.mode)?;
-        let mut indices = HashMap::new();
+        let mut indices = HashMap::default();
         let mut children = Vec::new();
         let mut records = Vec::with_capacity(instances.len());
         let mut instance_nodes = Vec::with_capacity(instances.len());
@@ -686,26 +691,6 @@ pub(crate) struct RangeWriteStatus {
     pub(crate) explicit_latest_serial: u64,
 }
 
-/// Consecutive completed unbounded GPU write cycles with bit-for-bit identical quiescent digests
-/// required before a dynamic BLAS is proven untouched by unrelated unbounded compute passes.
-const UNBOUNDED_STABLE_CYCLES: u32 = 2;
-
-/// Per-BLAS post-GPU-completion stability state used when unrelated unbounded GPU writes occur
-/// every frame (e.g., raw-bindless lighting/culling/GI compute passes).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct BlasUnboundedProof {
-    /// Unbounded GPU write serial we wait to complete before crediting the next clean cycle.
-    /// Zero when waiting for a strictly newer unbounded epoch (`> last_seen_epoch`) to arrive.
-    pending_serial: u64,
-    /// Highest `gpu_writes.unbounded_epoch()` already credited, armed, or present at build/reset.
-    last_seen_epoch: u64,
-    /// Consecutive completed unbounded GPU cycles with bit-for-bit identical digests.
-    clean_cycles: u32,
-    /// Last digest recorded when explicit overlapping GPU writes were quiescent. Kept separate
-    /// from `blas_write_gens` so an in-flight unbounded write can never poison `strict_skip`.
-    explicit_gens: Vec<BlasGeomWriteGens>,
-}
-
 /// Fail-closed GPU buffer write-span tracker keyed on Metal GPU virtual address ranges `[start, end)`.
 ///
 /// Deduplicates repeated writes to the same `(gpu_start, gpu_end)` interval so steady-state frame
@@ -727,16 +712,6 @@ impl GpuBufferWriteTracker {
     #[inline]
     pub(crate) fn current_epoch(&self) -> u64 {
         self.epoch
-    }
-
-    #[inline]
-    pub(crate) fn unbounded_epoch(&self) -> u64 {
-        self.unbounded_epoch
-    }
-
-    #[inline]
-    pub(crate) fn unbounded_serial(&self) -> u64 {
-        self.unbounded_serial
     }
 
     pub(crate) fn record_spans(&mut self, spans: &[(u64, u64)], submit_mark: u64) {
@@ -861,7 +836,7 @@ fn index_span_bytes(g: &LiveTriangleGeom<'_>) -> Option<usize> {
 /// Structural signature of live Metal geometry bindings (catches offset/stride/count/format/flag/buffer changes).
 pub(crate) fn live_geom_sig(geometries: &[LiveTriangleGeom<'_>]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FxHasher::default();
     geometries.len().hash(&mut h);
     for g in geometries {
         g.vertex.gpuAddress().hash(&mut h);
@@ -892,12 +867,22 @@ pub(crate) fn live_geom_sig(geometries: &[LiveTriangleGeom<'_>]) -> u64 {
     h.finish()
 }
 
+#[cfg(test)]
+static TEST_CPU_HASH_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_cpu_hash_calls() -> u64 {
+    TEST_CPU_HASH_CALLS.load(Ordering::Relaxed)
+}
+
 /// Collision-resistant 64-bit content digest over a quiescent shared Metal buffer sub-range.
 fn hash_shared_buf_range(
     buf: &ProtocolObject<dyn MTLBuffer>,
     offset: usize,
     byte_len: usize,
 ) -> Option<u64> {
+    #[cfg(test)]
+    TEST_CPU_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
     if byte_len == 0 || byte_len > MAX_CPU_HASH_BYTES {
         return None;
     }
@@ -953,18 +938,15 @@ fn hash_shared_buf_range(
 struct DepResolution {
     /// Strict write-gen (`Unknown` whenever any overlapping OR unbounded GPU write is still in flight).
     strict_gen: BlasDepWriteGen,
-    /// Explicit-quiescent write-gen (`Unknown` whenever any overlapping explicit/evicted GPU write is
-    /// still in flight; hashes CPU bytes when only unrelated unbounded GPU work is in flight).
-    explicit_gen: BlasDepWriteGen,
     /// True if any overlapping explicit, evicted, or unbounded write happened since `prev_epoch`.
     written_since: bool,
-    /// True if an overlapping explicit or evicted write happened since `prev_epoch`.
-    explicit_written_since: bool,
 }
 
 /// Resolve one title-buffer dependency `[offset, offset + byte_len)`:
 /// - Checks [`GpuBufferWriteTracker`] for overlapping explicit, evicted, and unbounded writes.
-/// - Requires GPU quiescence before trusting CPU bytes; explicit overlapping writes always fail closed.
+/// - Requires strict GPU quiescence BEFORE running volatile `blake3` hashing so in-flight
+///   unbounded GPU work never wastes CPU cycles hashing dynamic vertex/index buffers whose
+///   digests would immediately be discarded as `Unknown`.
 fn resolve_title_dep(
     tracker: &GpuBufferWriteTracker,
     buf: &ProtocolObject<dyn MTLBuffer>,
@@ -976,56 +958,50 @@ fn resolve_title_dep(
     let Some(end) = offset.checked_add(byte_len) else {
         return DepResolution {
             strict_gen: BlasDepWriteGen::Unknown,
-            explicit_gen: BlasDepWriteGen::Unknown,
             written_since: true,
-            explicit_written_since: true,
         };
     };
     if end > buf.length() {
         return DepResolution {
             strict_gen: BlasDepWriteGen::Unknown,
-            explicit_gen: BlasDepWriteGen::Unknown,
             written_since: true,
-            explicit_written_since: true,
+        };
+    }
+    // Fast-fail before scanning `tracker.spans` or hashing when an unbounded GPU write is still in
+    // flight: `latest_serial >= unbounded_serial`, so `strict_quiescent` is mathematically false.
+    if tracker.unbounded_serial != 0 && !work_done(tracker.unbounded_serial) {
+        let written_since = prev_epoch.is_some_and(|pe| {
+            tracker.unbounded_epoch > pe || tracker.evicted_epoch > pe
+        });
+        return DepResolution {
+            strict_gen: BlasDepWriteGen::Unknown,
+            written_since,
         };
     }
     let gpu_start = buf.gpuAddress().saturating_add(offset as u64);
     let gpu_end = gpu_start.saturating_add(byte_len as u64);
     let status = tracker.query_range(gpu_start, gpu_end, prev_epoch.unwrap_or(0));
     let written_since = prev_epoch.is_some() && status.written_since;
-    let explicit_written_since = prev_epoch.is_some() && status.explicit_written_since;
-    let explicit_quiescent =
-        status.explicit_latest_serial == 0 || work_done(status.explicit_latest_serial);
-    if !explicit_quiescent {
+    let strict_quiescent = status.latest_serial == 0 || work_done(status.latest_serial);
+    if !strict_quiescent {
         return DepResolution {
             strict_gen: BlasDepWriteGen::Unknown,
-            explicit_gen: BlasDepWriteGen::Unknown,
             written_since,
-            explicit_written_since,
         };
     }
-    let strict_quiescent = status.latest_serial == 0 || work_done(status.latest_serial);
-    let digest = match hash_shared_buf_range(buf, offset, byte_len) {
+    let strict_gen = match hash_shared_buf_range(buf, offset, byte_len) {
         Some(d) => BlasDepWriteGen::Known(d),
         None => BlasDepWriteGen::Unknown,
     };
     DepResolution {
-        strict_gen: if strict_quiescent {
-            digest
-        } else {
-            BlasDepWriteGen::Unknown
-        },
-        explicit_gen: digest,
+        strict_gen,
         written_since,
-        explicit_written_since,
     }
 }
 
 struct GeomDepSummary {
     strict_gens: BlasGeomWriteGens,
-    explicit_gens: BlasGeomWriteGens,
     any_written_since: bool,
-    any_explicit_written_since: bool,
 }
 
 fn inspect_geom_deps_with_work_done(
@@ -1035,12 +1011,10 @@ fn inspect_geom_deps_with_work_done(
     work_done: impl Fn(u64) -> bool + Copy,
 ) -> GeomDepSummary {
     let mut any_written_since = false;
-    let mut any_explicit_written_since = false;
-    let (v_strict, v_explicit) = if g.vertex_count == 0 {
-        (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent)
+    let v_strict = if g.vertex_count == 0 {
+        BlasDepWriteGen::Absent
     } else if cache.is_decoded_vertex_buf(g.vertex) {
-        let k = BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN);
-        (k, k)
+        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
     } else if let Some(vlen) = vertex_span_bytes(g) {
         let r = resolve_title_dep(
             &cache.gpu_writes,
@@ -1051,20 +1025,18 @@ fn inspect_geom_deps_with_work_done(
             work_done,
         );
         any_written_since |= r.written_since;
-        any_explicit_written_since |= r.explicit_written_since;
-        (r.strict_gen, r.explicit_gen)
+        r.strict_gen
     } else {
-        (BlasDepWriteGen::Unknown, BlasDepWriteGen::Unknown)
+        BlasDepWriteGen::Unknown
     };
-    let (i_strict, i_explicit) = if g.index_count < 3 || g.index.is_none() {
-        (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent)
+    let i_strict = if g.index_count < 3 || g.index.is_none() {
+        BlasDepWriteGen::Absent
     } else if g
         .index
         .as_ref()
         .is_some_and(|(b, _)| cache.is_decoded_index_buf(b))
     {
-        let k = BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN);
-        (k, k)
+        BlasDepWriteGen::Known(DECODED_IMMUTABLE_WRITE_GEN)
     } else if let (Some((ibuf, ioff)), Some(ilen)) = (g.index, index_span_bytes(g)) {
         let r = resolve_title_dep(
             &cache.gpu_writes,
@@ -1075,13 +1047,12 @@ fn inspect_geom_deps_with_work_done(
             work_done,
         );
         any_written_since |= r.written_since;
-        any_explicit_written_since |= r.explicit_written_since;
-        (r.strict_gen, r.explicit_gen)
+        r.strict_gen
     } else {
-        (BlasDepWriteGen::Unknown, BlasDepWriteGen::Unknown)
+        BlasDepWriteGen::Unknown
     };
-    let (t_strict, t_explicit) = match g.transform {
-        None => (BlasDepWriteGen::Absent, BlasDepWriteGen::Absent),
+    let t_strict = match g.transform {
+        None => BlasDepWriteGen::Absent,
         Some((tbuf, toff)) => {
             let r = resolve_title_dep(
                 &cache.gpu_writes,
@@ -1092,8 +1063,7 @@ fn inspect_geom_deps_with_work_done(
                 work_done,
             );
             any_written_since |= r.written_since;
-            any_explicit_written_since |= r.explicit_written_since;
-            (r.strict_gen, r.explicit_gen)
+            r.strict_gen
         }
     };
     GeomDepSummary {
@@ -1102,13 +1072,7 @@ fn inspect_geom_deps_with_work_done(
             index: i_strict,
             transform: t_strict,
         },
-        explicit_gens: BlasGeomWriteGens {
-            vertex: v_explicit,
-            index: i_explicit,
-            transform: t_explicit,
-        },
         any_written_since,
-        any_explicit_written_since,
     }
 }
 
@@ -1187,7 +1151,7 @@ pub(crate) fn tlas_metal_fingerprint(
     blas_gens: &[u64],
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FxHasher::default();
     records.len().hash(&mut h);
     for r in records {
         for col in &r.transformationMatrix.columns {
@@ -1308,6 +1272,9 @@ pub struct BvhMetalCache {
     blas_touch_gen: u64,
     /// Compact/copy/rehydrate aliases: `dst → root` (chains resolve to the root VA).
     blas_alias: HashMap<u64, u64>,
+    /// Reverse ref-count of alias roots (`root → count` of `dst` entries pointing at `root`) so
+    /// `clear_blas_alias` is O(1) on dynamic BLAS refits instead of scanning all `blas_alias`.
+    blas_alias_targets: HashMap<u64, u32>,
     /// Guest VA → geometry-descriptor signature for static BLAS input dedup.
     blas_sig: HashMap<u64, u64>,
     top: HashMap<(u64, u64), MetalTlas>,
@@ -1343,24 +1310,26 @@ pub struct BvhMetalCache {
     scratch_generation: u64,
     /// Generation of `scratch` referenced by commands in the open `pending_cb` (if any).
     pending_scratch_gen: Option<u64>,
-    /// Cached Xbox-decoded vertex/index uploads (bounded so static uploads do not pin ~1 GiB).
-    decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>)>,
+    /// Cached Xbox-decoded vertex/index uploads with LRU ticks + byte budget.
+    decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>, Cell<u64>)>,
+    decoded_uploads_bytes: usize,
     /// O(1) set of live `decoded_uploads` vertex MTLBuffer pointers for `is_decoded_vertex_buf`.
     decoded_vertex_ptrs: HashSet<usize>,
     /// O(1) set of decoded index MTLBuffer pointers (paired uploads + meshlet-only).
     decoded_index_ptrs: HashSet<usize>,
+    /// Monotonic tick for LRU partial eviction of decoded uploads.
+    decoded_upload_tick: Cell<u64>,
     /// Last proven write gens per BLAS guest VA (unchanged PERFORM_UPDATE reuse).
     blas_write_gens: HashMap<u64, Vec<BlasGeomWriteGens>>,
     /// Structural signature of live Metal geometry bindings per BLAS guest VA.
     blas_live_sig: HashMap<u64, u64>,
     /// `gpu_writes.current_epoch()` at the last proven build/refit/skip of each BLAS guest VA.
     blas_build_epoch: HashMap<u64, u64>,
-    /// Per-BLAS post-completion stability proof across unrelated unbounded GPU writes.
-    blas_unbounded_proof: HashMap<u64, BlasUnboundedProof>,
     /// Fail-closed GPU buffer write-range tracker for unchanged PERFORM_UPDATE reuse.
     gpu_writes: GpuBufferWriteTracker,
-    /// Cached meshlet-only index uploads + `used` vertex count (`max_idx + 1`), bounded.
-    decoded_index_uploads: HashMap<u64, (SharedBuffer, u32)>,
+    /// Cached meshlet-only index uploads + `used` vertex count (`max_idx + 1`) + LRU tick.
+    decoded_index_uploads: HashMap<u64, (SharedBuffer, u32, Cell<u64>)>,
+    decoded_index_bytes: usize,
     /// Per-dynamic-VA 4-deep ring of refit destination BLASes (zero in-flight read/refit race).
     blas_refit_pool: HashMap<u64, BlasRefitRing>,
     /// Monotonic frame counter incremented by [`Self::advance_frame`] for idle refit-ring trimming.
@@ -1419,6 +1388,12 @@ pub struct BvhMetalCache {
     tlas_resolve_scratch: Vec<Option<Rc<MetalBvh>>>,
     /// Reused Metal instance-descriptor records for TLAS builds (grow-only).
     tlas_records_scratch: Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
+    /// Reused BLAS generation scratch for TLAS fingerprinting (avoids 5k-element alloc per TLAS).
+    tlas_blas_gens_scratch: Vec<u64>,
+    /// Reused child RID scratch for TLAS fingerprinting.
+    tlas_child_rids_scratch: Vec<u64>,
+    /// Reused BLAS VA → child index scratch map for `collect_live_tlas_records`.
+    tlas_indices_scratch: HashMap<u64, u32>,
     /// Guest VA → last Metal TLAS input fingerprint (instance descs + child RIDs + BLAS gens).
     tlas_input_fp: HashMap<u64, u64>,
     built: u64,
@@ -1602,12 +1577,11 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, hash));
         }
         self.bottom_lru.remove(&guest_va);
-        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
+        self.clear_blas_alias(guest_va);
         self.blas_sig.remove(&guest_va);
         self.blas_write_gens.remove(&guest_va);
         self.blas_live_sig.remove(&guest_va);
         self.blas_build_epoch.remove(&guest_va);
-        self.blas_unbounded_proof.remove(&guest_va);
         self.blas_refit_pool.remove(&guest_va);
         if let Some(hash) = self.top_generation.remove(&guest_va) {
             self.top.remove(&(guest_va, hash));
@@ -1908,7 +1882,7 @@ impl BvhMetalCache {
 
     /// Drop TLAS cache / ring entries for guest VAs that no longer own a VRT1 slot (or latest).
     fn prune_stale_tlas(&mut self) {
-        let mut keep: HashMap<u64, ()> = HashMap::new();
+        let mut keep: HashMap<u64, ()> = HashMap::default();
         for slot in 1..=TOP_SLOTS {
             if let Some(va) = self.slot_to_guest[slot] {
                 keep.insert(va, ());
@@ -2202,12 +2176,20 @@ impl BvhMetalCache {
         false
     }
 
+    #[inline]
+    fn next_decoded_tick(&self) -> u64 {
+        let t = self.decoded_upload_tick.get().wrapping_add(1);
+        self.decoded_upload_tick.set(t);
+        t
+    }
+
     /// Look up cached Xbox-decoded Float3 vertices (+ optional u16 indices) with exact element counts.
     pub fn get_decoded_upload(
         &self,
         sig: u64,
     ) -> Option<(SharedBuffer, u32, Option<SharedBuffer>, u32)> {
-        let (v, i) = self.decoded_uploads.get(&sig)?;
+        let (v, i, last) = self.decoded_uploads.get(&sig)?;
+        last.set(self.next_decoded_tick());
         let vc = (v.length() / 12) as u32;
         let ic = i.as_ref().map(|b| (b.length() / 2) as u32).unwrap_or(0);
         Some((v.clone(), vc, i.clone(), ic))
@@ -2215,7 +2197,8 @@ impl BvhMetalCache {
 
     /// Look up cached decoded meshlet u16 indices with `(ibuf, index_count, used_vertices)`.
     pub fn get_decoded_index_upload(&self, sig: u64) -> Option<(SharedBuffer, u32, u32)> {
-        let (i, used) = self.decoded_index_uploads.get(&sig)?;
+        let (i, used, last) = self.decoded_index_uploads.get(&sig)?;
+        last.set(self.next_decoded_tick());
         Some((i.clone(), (i.length() / 2) as u32, *used))
     }
 
@@ -2231,7 +2214,110 @@ impl BvhMetalCache {
         self.decoded_index_ptrs.contains(&ptr)
     }
 
-    /// Upload Xbox-decoded Float3 vertices (+ optional u16 indices); cached by `sig`.
+    fn rebuild_decoded_ptr_sets(&mut self) {
+        self.decoded_vertex_ptrs.clear();
+        self.decoded_index_ptrs.clear();
+        for (vbuf, ibuf, _) in self.decoded_uploads.values() {
+            let vptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(vbuf.as_ref())
+                as *const () as usize;
+            self.decoded_vertex_ptrs.insert(vptr);
+            if let Some(i) = ibuf {
+                let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(i.as_ref())
+                    as *const () as usize;
+                self.decoded_index_ptrs.insert(iptr);
+            }
+        }
+        for (ibuf, _, _) in self.decoded_index_uploads.values() {
+            let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(ibuf.as_ref())
+                as *const () as usize;
+            self.decoded_index_ptrs.insert(iptr);
+        }
+    }
+
+    fn evict_cold_decoded_uploads(&mut self, max_count: usize, max_bytes: usize) {
+        if self.decoded_uploads.len() < max_count && self.decoded_uploads_bytes < max_bytes {
+            return;
+        }
+        let n = self.decoded_uploads.len();
+        if n == 0 {
+            return;
+        }
+        let mut order: Vec<(u64, u64, usize)> = self
+            .decoded_uploads
+            .iter()
+            .map(|(&sig, (v, i, tick))| {
+                let sz = v.length() + i.as_ref().map_or(0, |b| b.length());
+                (tick.get(), sig, sz)
+            })
+            .collect();
+        let min_drop = (n / 4).max(1);
+        let target_bytes = (max_bytes / 4).saturating_mul(3);
+        if min_drop < n {
+            order.select_nth_unstable_by_key(min_drop, |&(t, _, _)| t);
+        }
+        let mut dropped = 0usize;
+        for &(_, sig, sz) in &order[..min_drop.min(n)] {
+            if self.decoded_uploads.remove(&sig).is_some() {
+                self.decoded_uploads_bytes = self.decoded_uploads_bytes.saturating_sub(sz);
+                dropped += 1;
+            }
+        }
+        if self.decoded_uploads_bytes > target_bytes && dropped < n {
+            let rest = &mut order[min_drop.min(n)..];
+            rest.sort_unstable_by_key(|&(t, _, _)| t);
+            for &(_, sig, sz) in rest.iter() {
+                if self.decoded_uploads_bytes <= target_bytes {
+                    break;
+                }
+                if self.decoded_uploads.remove(&sig).is_some() {
+                    self.decoded_uploads_bytes = self.decoded_uploads_bytes.saturating_sub(sz);
+                }
+            }
+        }
+        self.rebuild_decoded_ptr_sets();
+    }
+
+    fn evict_cold_decoded_index_uploads(&mut self, max_count: usize, max_bytes: usize) {
+        if self.decoded_index_uploads.len() < max_count && self.decoded_index_bytes < max_bytes {
+            return;
+        }
+        let n = self.decoded_index_uploads.len();
+        if n == 0 {
+            return;
+        }
+        let mut order: Vec<(u64, u64, usize)> = self
+            .decoded_index_uploads
+            .iter()
+            .map(|(&sig, (i, _, tick))| (tick.get(), sig, i.length()))
+            .collect();
+        let min_drop = (n / 4).max(1);
+        let target_bytes = (max_bytes / 4).saturating_mul(3);
+        if min_drop < n {
+            order.select_nth_unstable_by_key(min_drop, |&(t, _, _)| t);
+        }
+        let mut dropped = 0usize;
+        for &(_, sig, sz) in &order[..min_drop.min(n)] {
+            if self.decoded_index_uploads.remove(&sig).is_some() {
+                self.decoded_index_bytes = self.decoded_index_bytes.saturating_sub(sz);
+                dropped += 1;
+            }
+        }
+        if self.decoded_index_bytes > target_bytes && dropped < n {
+            let rest = &mut order[min_drop.min(n)..];
+            rest.sort_unstable_by_key(|&(t, _, _)| t);
+            for &(_, sig, sz) in rest.iter() {
+                if self.decoded_index_bytes <= target_bytes {
+                    break;
+                }
+                if self.decoded_index_uploads.remove(&sig).is_some() {
+                    self.decoded_index_bytes = self.decoded_index_bytes.saturating_sub(sz);
+                }
+            }
+        }
+        self.rebuild_decoded_ptr_sets();
+    }
+
+    /// Upload Xbox-decoded Float3 vertices (+ optional u16 indices); cached by `sig` with LRU eviction.
     pub fn ensure_decoded_upload(
         &mut self,
         dev: &Device,
@@ -2239,23 +2325,14 @@ impl BvhMetalCache {
         vertices: &[u8],
         indices: Option<&[u8]>,
     ) -> Result<(SharedBuffer, Option<SharedBuffer>), Fallback> {
-        if let Some(hit) = self.decoded_uploads.get(&sig) {
-            return Ok(hit.clone());
+        if let Some((v, i, last)) = self.decoded_uploads.get(&sig) {
+            last.set(self.next_decoded_tick());
+            return Ok((v.clone(), i.clone()));
         }
         if vertices.is_empty() {
             return Err(Fallback::Empty);
         }
-        if self.decoded_uploads.len() >= MAX_DECODED_UPLOADS {
-            self.decoded_uploads.clear();
-            self.decoded_vertex_ptrs.clear();
-            self.decoded_index_ptrs.clear();
-            // Re-seed meshlet index ptrs after the paired-upload clear.
-            for (ibuf, _) in self.decoded_index_uploads.values() {
-                let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(ibuf.as_ref())
-                    as *const () as usize;
-                self.decoded_index_ptrs.insert(iptr);
-            }
-        }
+        self.evict_cold_decoded_uploads(MAX_DECODED_UPLOADS, MAX_DECODED_UPLOAD_BYTES);
         let vbuf = upload_bytes(dev, vertices)?;
         let ibuf = match indices {
             Some(i) if !i.is_empty() => Some(upload_bytes(dev, i)?),
@@ -2267,12 +2344,15 @@ impl BvhMetalCache {
             let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(i.as_ref()) as *const () as usize;
             self.decoded_index_ptrs.insert(iptr);
         }
+        let added_bytes = vbuf.length() + ibuf.as_ref().map_or(0, |b| b.length());
+        self.decoded_uploads_bytes = self.decoded_uploads_bytes.saturating_add(added_bytes);
+        let tick = self.next_decoded_tick();
         self.decoded_uploads
-            .insert(sig, (vbuf.clone(), ibuf.clone()));
+            .insert(sig, (vbuf.clone(), ibuf.clone(), Cell::new(tick)));
         Ok((vbuf, ibuf))
     }
 
-    /// Upload decoded meshlet u16 indices only (recording `used` = `max_idx + 1`); cached by `sig`.
+    /// Upload decoded meshlet u16 indices only (recording `used` = `max_idx + 1`); cached by `sig` with LRU eviction.
     pub fn ensure_decoded_index_upload(
         &mut self,
         dev: &Device,
@@ -2280,28 +2360,21 @@ impl BvhMetalCache {
         indices: &[u8],
         used: u32,
     ) -> Result<SharedBuffer, Fallback> {
-        if let Some((hit, _)) = self.decoded_index_uploads.get(&sig) {
+        if let Some((hit, _, last)) = self.decoded_index_uploads.get(&sig) {
+            last.set(self.next_decoded_tick());
             return Ok(hit.clone());
         }
         if indices.is_empty() {
             return Err(Fallback::Empty);
         }
-        if self.decoded_index_uploads.len() >= MAX_DECODED_INDEX_UPLOADS {
-            self.decoded_index_uploads.clear();
-            // Drop meshlet ptrs; keep paired-upload index ptrs from decoded_uploads.
-            self.decoded_index_ptrs.clear();
-            for (_, ibuf) in self.decoded_uploads.values() {
-                if let Some(i) = ibuf {
-                    let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(i.as_ref())
-                        as *const () as usize;
-                    self.decoded_index_ptrs.insert(iptr);
-                }
-            }
-        }
+        self.evict_cold_decoded_index_uploads(MAX_DECODED_INDEX_UPLOADS, MAX_DECODED_INDEX_BYTES);
         let ibuf = upload_bytes(dev, indices)?;
         let iptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(ibuf.as_ref()) as *const () as usize;
         self.decoded_index_ptrs.insert(iptr);
-        self.decoded_index_uploads.insert(sig, (ibuf.clone(), used));
+        self.decoded_index_bytes = self.decoded_index_bytes.saturating_add(ibuf.length());
+        let tick = self.next_decoded_tick();
+        self.decoded_index_uploads
+            .insert(sig, (ibuf.clone(), used, Cell::new(tick)));
         Ok(ibuf)
     }
 
@@ -2473,7 +2546,7 @@ impl BvhMetalCache {
         let mut budget_used = 0usize;
         let mut drained_count = 0usize;
         let prev_compacted = self.compacted;
-        let mut compacted_roots: HashMap<u64, (u64, Rc<MetalBvh>)> = HashMap::new();
+        let mut compacted_roots: HashMap<u64, (u64, Rc<MetalBvh>)> = HashMap::default();
         while let Some((guest_va, content_hash, src, orig_size, compact_size)) =
             self.ready_compact_entries.front().cloned()
         {
@@ -2647,7 +2720,7 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, old));
         }
         // Fresh build at this VA: it is a root, not an alias of something else.
-        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
+        self.clear_blas_alias(guest_va);
         self.built += 1;
         self.bottom.insert(key, Rc::new(bvh));
         self.touch_blas(guest_va);
@@ -3027,18 +3100,31 @@ impl BvhMetalCache {
         }
         let current_write_epoch = self.gpu_writes.current_epoch();
         let prev_epoch = self.blas_build_epoch.get(&guest_va).copied();
-        let live_sig = live_geom_sig(geometries);
-        let mut strict_write_gens = Vec::with_capacity(geometries.len());
+        let refittable = allow_update || is_update;
+        let live_sig = if refittable {
+            live_geom_sig(geometries)
+        } else {
+            0
+        };
+        let mut strict_write_gens = if refittable {
+            Vec::with_capacity(geometries.len())
+        } else {
+            Vec::new()
+        };
         let mut any_strict_written_since = false;
-        for g in geometries {
-            let summary = inspect_geom_deps_with_work_done(
-                self,
-                g,
-                prev_epoch,
-                crate::gfx::work_done,
-            );
-            strict_write_gens.push(summary.strict_gens);
-            any_strict_written_since |= summary.any_written_since;
+        // Static builds (`!is_update && !allow_update`) dedup via `content_hash`/`geom_sig` above
+        // and never enter `strict_skip`, so skip CPU `blake3` hashing of static title buffers.
+        if refittable {
+            for g in geometries {
+                let summary = inspect_geom_deps_with_work_done(
+                    self,
+                    g,
+                    prev_epoch,
+                    crate::gfx::work_done,
+                );
+                strict_write_gens.push(summary.strict_gens);
+                any_strict_written_since |= summary.any_written_since;
+            }
         }
         let structural_match = is_update
             && self.blas_sig.get(&guest_va) == Some(&geom_sig)
@@ -3053,9 +3139,10 @@ impl BvhMetalCache {
                 .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &strict_write_gens));
         // Unchanged proven deps: skip GPU sanitize/refit ONLY on `strict_skip` (zero overlapping
         // or unbounded GPU writes since last quiescent build, and bit-for-bit identical quiescent
-        // digests). Never skip under in-flight unbounded GPU writes: dynamic skinned/animated
-        // shadow occluders mutated by raw-bindless compute shaders must refit every frame so
-        // RTGI and ray-traced shadows never pop or lag by 1-2 frames.
+        // digests — or purely immutable decoded uploads that no title shader can address). Never
+        // skip title buffers under in-flight unbounded GPU writes: dynamic skinned/animated shadow
+        // occluders mutated by raw-bindless compute shaders must refit every frame so RTGI and
+        // ray-traced shadows never pop or lag by 1-2 frames.
         if strict_skip {
             self.refit_skipped = self.refit_skipped.wrapping_add(1);
             self.cached = self.cached.wrapping_add(1);
@@ -3075,7 +3162,6 @@ impl BvhMetalCache {
             {
                 self.retire_as(old_bvh.structure.clone());
             }
-            clear_stale_blas_alias(&mut self.blas_alias, guest_va);
             self.refitted += 1;
             self.blas_sig.insert(guest_va, geom_sig);
             self.blas_live_sig.insert(guest_va, live_sig);
@@ -3085,7 +3171,6 @@ impl BvhMetalCache {
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("just inserted"));
         }
-        let refittable = allow_update || is_update;
         let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
         let structure = (!refittable).then(|| bvh.structure.clone());
         self.publish_fresh_blas_with_cap(
@@ -3096,8 +3181,13 @@ impl BvhMetalCache {
             Rc::new(bvh),
             max_live_blas(),
         );
-        self.blas_live_sig.insert(guest_va, live_sig);
-        self.blas_build_epoch.insert(guest_va, current_write_epoch);
+        if refittable {
+            self.blas_live_sig.insert(guest_va, live_sig);
+            self.blas_build_epoch.insert(guest_va, current_write_epoch);
+        } else {
+            self.blas_live_sig.remove(&guest_va);
+            self.blas_build_epoch.remove(&guest_va);
+        }
         if let Some(structure) = structure {
             self.enqueue_compact_size_query(queue, guest_va, content_hash, &structure);
         }
@@ -3124,10 +3214,14 @@ impl BvhMetalCache {
             self.retire_as(old_bvh.structure.clone());
         }
         // Fresh geometry build: this VA is a root again (clear any prior alias role).
-        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
+        self.clear_blas_alias(guest_va);
         self.built += 1;
         self.blas_sig.insert(guest_va, geom_sig);
-        self.blas_write_gens.insert(guest_va, next_write_gens);
+        if next_write_gens.is_empty() {
+            self.blas_write_gens.remove(&guest_va);
+        } else {
+            self.blas_write_gens.insert(guest_va, next_write_gens);
+        }
         self.bottom.insert((guest_va, content_hash), bvh);
         self.touch_blas(guest_va);
     }
@@ -3168,43 +3262,63 @@ impl BvhMetalCache {
             return Ok(self.top.get(&key).expect("contains"));
         }
 
-        // Resolve BLAS children + generations once; fingerprint may skip the GPU TLAS build when
-        // FEED_BLAS_EPOCH (or other) changes content_hash without touching Metal inputs.
+        // Resolve BLAS children + generations once; reuse scratch buffers to avoid 5k-element
+        // per-TLAS heap allocations during outdoor driving/shooting scenes.
         let mut resolved = std::mem::take(&mut self.tlas_resolve_scratch);
         resolved.clear();
         resolved.reserve(instances.len());
-        let mut blas_gens = Vec::with_capacity(instances.len());
+        let mut blas_gens = std::mem::take(&mut self.tlas_blas_gens_scratch);
+        blas_gens.clear();
+        blas_gens.reserve(instances.len());
+        let has_aliases = !self.blas_alias.is_empty();
         for inst in instances {
-            let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
-            let hash = self
-                .bottom_generation
-                .get(&inst.blas_va)
-                .copied()
-                .or_else(|| self.bottom_generation.get(&root).copied());
-            blas_gens.push(hash.unwrap_or(0));
-            let child = hash.and_then(|h| {
-                self.bottom
-                    .get(&(inst.blas_va, h))
-                    .or_else(|| self.bottom.get(&(root, h)))
-                    .cloned()
-            });
-            resolved.push(child);
+            let va = inst.blas_va;
+            if let Some(&h) = self.bottom_generation.get(&va) {
+                blas_gens.push(h);
+                let child = self.bottom.get(&(va, h)).cloned().or_else(|| {
+                    has_aliases.then(|| {
+                        let root = resolve_blas_alias_root(&self.blas_alias, va);
+                        self.bottom.get(&(root, h)).cloned()
+                    }).flatten()
+                });
+                resolved.push(child);
+            } else if has_aliases {
+                let root = resolve_blas_alias_root(&self.blas_alias, va);
+                let hash = self.bottom_generation.get(&root).copied();
+                blas_gens.push(hash.unwrap_or(0));
+                resolved.push(hash.and_then(|h| self.bottom.get(&(root, h)).cloned()));
+            } else {
+                blas_gens.push(0);
+                resolved.push(None);
+            }
         }
 
         let dev = queue.device();
-        let prepared = collect_live_tlas_records(instances, |i| {
-            resolved
-                .get(i)
-                .and_then(|o| o.as_deref())
-                .filter(|c| std::ptr::eq(&*c.structure.device(), &*dev))
-        });
+        let mut records_buf = std::mem::take(&mut self.tlas_records_scratch);
+        let mut indices_buf = std::mem::take(&mut self.tlas_indices_scratch);
+        let prepared = collect_live_tlas_records_into(
+            instances,
+            |i| {
+                resolved
+                    .get(i)
+                    .and_then(|o| o.as_deref())
+                    .filter(|c| std::ptr::eq(&*c.structure.device(), &*dev))
+            },
+            &mut records_buf,
+            &mut indices_buf,
+        );
+        self.tlas_indices_scratch = indices_buf;
         let (records, children, input_fp) = match prepared {
-            Ok((records, children)) => {
-                let child_rids: Vec<u64> = children
-                    .iter()
-                    .map(|c| resource_id_public(c.gpuResourceID()))
-                    .collect();
-                let fp = tlas_metal_fingerprint(&records, &child_rids, &blas_gens);
+            Ok(children) => {
+                let mut child_rids = std::mem::take(&mut self.tlas_child_rids_scratch);
+                child_rids.clear();
+                child_rids.reserve(children.len());
+                for c in &children {
+                    child_rids.push(resource_id_public(c.gpuResourceID()));
+                }
+                let fp = tlas_metal_fingerprint(&records_buf, &child_rids, &blas_gens);
+                self.tlas_child_rids_scratch = child_rids;
+                self.tlas_blas_gens_scratch = blas_gens;
                 if tlas_input_dedup_enabled()
                     && self.tlas_input_fp.get(&guest_va) == Some(&fp)
                     && let Some(&live_hash) = self.top_generation.get(&guest_va)
@@ -3215,7 +3329,7 @@ impl BvhMetalCache {
                         instance_nodes: existing.instance_nodes.clone(),
                         children: existing.children.clone(),
                     };
-                    self.tlas_records_scratch = records;
+                    self.tlas_records_scratch = records_buf;
                     self.tlas_resolve_scratch = resolved;
                     self.tlas_deduped = self.tlas_deduped.wrapping_add(1);
                     self.cached = self.cached.wrapping_add(1);
@@ -3223,9 +3337,11 @@ impl BvhMetalCache {
                     self.set_latest_tlas(guest_va, content_hash, clone);
                     return Ok(self.top.get(&key).expect("just remapped"));
                 }
-                (records, children, Some(fp))
+                (records_buf, children, Some(fp))
             }
             Err(e) => {
+                self.tlas_records_scratch = records_buf;
+                self.tlas_blas_gens_scratch = blas_gens;
                 self.tlas_resolve_scratch = resolved;
                 return Err(e);
             }
@@ -3263,12 +3379,28 @@ impl BvhMetalCache {
         let mut refs = self.tlas_blas_refs.remove(&tlas_va).unwrap_or_default();
         refs.clear();
         refs.reserve(instances.len());
+        self.blas_touch_gen = self.blas_touch_gen.saturating_add(1);
+        let tick = self.blas_touch_gen;
+        let has_aliases = !self.blas_alias.is_empty();
+        let mut last_va = u64::MAX;
         for inst in instances {
-            self.touch_blas(inst.blas_va);
-            refs.push(inst.blas_va);
-            let root = resolve_blas_alias_root(&self.blas_alias, inst.blas_va);
-            if root != inst.blas_va {
-                refs.push(root);
+            let va = inst.blas_va;
+            if va == last_va {
+                continue;
+            }
+            last_va = va;
+            let prev = self.bottom_lru.insert(va, tick);
+            if prev == Some(tick) {
+                // Already recorded in `refs` (and alias root touched) for this TLAS touch.
+                continue;
+            }
+            refs.push(va);
+            if has_aliases {
+                let root = resolve_blas_alias_root(&self.blas_alias, va);
+                if root != va {
+                    self.bottom_lru.insert(root, tick);
+                    refs.push(root);
+                }
             }
         }
         self.tlas_blas_refs.insert(tlas_va, refs);
@@ -3278,9 +3410,52 @@ impl BvhMetalCache {
         self.blas_touch_gen = self.blas_touch_gen.saturating_add(1);
         let tick = self.blas_touch_gen;
         self.bottom_lru.insert(guest_va, tick);
-        let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
-        if root != guest_va {
-            self.bottom_lru.insert(root, tick);
+        if !self.blas_alias.is_empty() {
+            let root = resolve_blas_alias_root(&self.blas_alias, guest_va);
+            if root != guest_va {
+                self.bottom_lru.insert(root, tick);
+            }
+        }
+    }
+
+    fn record_alias(&mut self, dest: u64, source: u64) {
+        let root = resolve_blas_alias_root(&self.blas_alias, source);
+        let old = self.blas_alias.get(&dest).copied();
+        if old == Some(root) && root != dest {
+            return;
+        }
+        if let Some(prev_root) = old {
+            if let Some(cnt) = self.blas_alias_targets.get_mut(&prev_root) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.blas_alias_targets.remove(&prev_root);
+                }
+            }
+        }
+        if root != dest {
+            self.blas_alias.insert(dest, root);
+            *self.blas_alias_targets.entry(root).or_insert(0) += 1;
+        } else {
+            self.blas_alias.remove(&dest);
+        }
+    }
+
+    /// O(1) fast-path alias cleanup on dynamic BLAS refits: avoids scanning thousands of static
+    /// `blas_alias` entries when `guest_va` is neither an alias nor an alias target.
+    fn clear_blas_alias(&mut self, guest_va: u64) {
+        let is_dst = self.blas_alias.contains_key(&guest_va);
+        let is_src = self.blas_alias_targets.contains_key(&guest_va);
+        if !is_dst && !is_src {
+            return;
+        }
+        clear_stale_blas_alias(&mut self.blas_alias, guest_va);
+        self.rebuild_blas_alias_targets();
+    }
+
+    fn rebuild_blas_alias_targets(&mut self) {
+        self.blas_alias_targets.clear();
+        for &root in self.blas_alias.values() {
+            *self.blas_alias_targets.entry(root).or_insert(0) += 1;
         }
     }
 
@@ -3351,12 +3526,11 @@ impl BvhMetalCache {
                 self.retire_as(bvh.structure.clone());
             }
             self.bottom_lru.remove(&old_va);
-            clear_stale_blas_alias(&mut self.blas_alias, old_va);
+            self.clear_blas_alias(old_va);
             self.blas_sig.remove(&old_va);
             self.blas_write_gens.remove(&old_va);
             self.blas_live_sig.remove(&old_va);
             self.blas_build_epoch.remove(&old_va);
-            self.blas_unbounded_proof.remove(&old_va);
             if let Some(ring) = self.blas_refit_pool.remove(&old_va) {
                 for s in ring.structures.into_iter().flatten() {
                     self.retire_as(s);
@@ -3445,7 +3619,7 @@ impl BvhMetalCache {
                     self.retire_as(old_bvh.structure.clone());
                 }
                 self.bottom.insert((dst, hash), bvh);
-                record_blas_alias(&mut self.blas_alias, dst, root);
+                self.record_alias(dst, root);
                 if let Some(sig) = self.blas_sig.get(&root).copied() {
                     self.blas_sig.insert(dst, sig);
                 }
@@ -3472,7 +3646,9 @@ impl BvhMetalCache {
             self.bottom.remove(&(guest_va, hash));
         }
         self.bottom_lru.remove(&guest_va);
-        self.blas_alias.remove(&guest_va);
+        if self.blas_alias.remove(&guest_va).is_some() {
+            self.rebuild_blas_alias_targets();
+        }
         self.blas_sig.remove(&guest_va);
     }
 
@@ -3630,7 +3806,8 @@ impl crate::metal::Metal {
             let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> =
                 Vec::with_capacity(cap_hint);
             let mut keys: Vec<usize> = Vec::with_capacity(cap_hint);
-            let mut seen: HashSet<usize> = HashSet::with_capacity(cap_hint);
+            let mut seen: HashSet<usize> =
+                HashSet::with_capacity_and_hasher(cap_hint, Default::default());
             let mut retained: Vec<Retained<AnyObject>> = Vec::with_capacity(cap_hint);
             let mut push_alloc =
                 |a: &ProtocolObject<dyn MTLAllocation>, retain: &dyn Fn() -> Retained<AnyObject>| {
@@ -3902,6 +4079,45 @@ impl crate::metal::Metal {
         self.bvh_metal.borrow().blas_is_dynamic(guest_va)
     }
 
+    /// Batched TLAS instance BLAS lookup under a single `RefCell` borrow: returns
+    /// `(present_count, missed_count)` and, when `need_dynamic`, fills `out_dynamic` 1:1 with
+    /// `blas_vas` (`false` for missing/static, `true` for dynamic/refittable).
+    pub fn hw_rt_classify_tlas_instances(
+        &self,
+        blas_vas: &[u64],
+        need_dynamic: bool,
+        out_dynamic: &mut Vec<bool>,
+    ) -> (u64, u64) {
+        let cache = self.bvh_metal.borrow();
+        let mut present = 0u64;
+        let mut missed = 0u64;
+        if need_dynamic {
+            out_dynamic.clear();
+            out_dynamic.reserve(blas_vas.len());
+            for &va in blas_vas {
+                match cache.blas_is_dynamic(va) {
+                    Some(d) => {
+                        present += 1;
+                        out_dynamic.push(d);
+                    }
+                    None => {
+                        missed += 1;
+                        out_dynamic.push(false);
+                    }
+                }
+            }
+        } else {
+            for &va in blas_vas {
+                if cache.has_blas(va) {
+                    present += 1;
+                } else {
+                    missed += 1;
+                }
+            }
+        }
+        (present, missed)
+    }
+
     /// `(blas_live, tlas_live, latest_instances, tlas_max_instances, blas_aliases)`.
     pub fn hw_rt_feed_stats(&self) -> (u64, u64, u64, u64, u64) {
         self.bvh_metal.borrow().feed_stats()
@@ -4026,7 +4242,11 @@ impl crate::metal::Metal {
 }
 
 /// Bounded walk (`dst → root`, ≤16 hops) so `A ← B ← C` resolves `C` to `A`.
+#[inline]
 fn resolve_blas_alias_root(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
+    if aliases.is_empty() {
+        return va;
+    }
     for _ in 0..16 {
         match aliases.get(&va).copied() {
             Some(root) if root != va => va = root,
@@ -4504,7 +4724,7 @@ fn update_live_blas(
     geometries: &[LiveTriangleGeom<'_>],
     existing: &Rc<MetalBvh>,
 ) -> Result<Rc<MetalBvh>, Fallback> {
-    clear_stale_blas_alias(&mut cache.blas_alias, guest_va);
+    cache.clear_blas_alias(guest_va);
     let dev = queue.device();
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
         return Err(Fallback::UnsupportedDevice);
@@ -4611,20 +4831,18 @@ fn write_instance_records(
     }
 }
 
-/// Build Metal instance descriptors + unique BLAS children (1:1 ordinal with guest instances).
-fn collect_live_tlas_records<'a>(
+/// Build Metal instance descriptors into reused `records`/`indices` scratch + unique BLAS children
+/// (1:1 ordinal with guest instances).
+fn collect_live_tlas_records_into<'a>(
     instances: &[LiveInstance],
     resolve: impl Fn(usize) -> Option<&'a MetalBvh>,
-) -> Result<
-    (
-        Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
-        Vec<AccelerationStructure>,
-    ),
-    Fallback,
-> {
-    let mut indices = HashMap::new();
-    let mut children = Vec::new();
-    let mut records = Vec::with_capacity(instances.len());
+    records: &mut Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
+    indices: &mut HashMap<u64, u32>,
+) -> Result<Vec<AccelerationStructure>, Fallback> {
+    indices.clear();
+    records.clear();
+    records.reserve(instances.len());
+    let mut children = Vec::with_capacity(instances.len().min(512));
     for (i, inst) in instances.iter().enumerate() {
         let child = resolve(i);
         if let Some(child) = child {
@@ -4657,6 +4875,24 @@ fn collect_live_tlas_records<'a>(
     if children.is_empty() {
         return Err(Fallback::Empty);
     }
+    Ok(children)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn collect_live_tlas_records<'a>(
+    instances: &[LiveInstance],
+    resolve: impl Fn(usize) -> Option<&'a MetalBvh>,
+) -> Result<
+    (
+        Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
+        Vec<AccelerationStructure>,
+    ),
+    Fallback,
+> {
+    let mut records = Vec::with_capacity(instances.len());
+    let mut indices = HashMap::default();
+    let children = collect_live_tlas_records_into(instances, resolve, &mut records, &mut indices)?;
     Ok((records, children))
 }
 
@@ -5601,8 +5837,8 @@ fn blas_eviction_protected(
     tlas_blas_refs: &HashMap<u64, Vec<u64>>,
     blas_alias: &HashMap<u64, u64>,
     keep_va: Option<u64>,
-) -> std::collections::HashSet<u64> {
-    let mut protected = std::collections::HashSet::new();
+) -> HashSet<u64> {
+    let mut protected = HashSet::default();
     for refs in tlas_blas_refs.values() {
         protected.extend(refs.iter().copied());
     }
@@ -5618,7 +5854,7 @@ fn blas_eviction_protected(
 fn select_blas_eviction_victims(
     bottom_generation: &HashMap<u64, u64>,
     bottom_lru: &HashMap<u64, u64>,
-    protected: &std::collections::HashSet<u64>,
+    protected: &HashSet<u64>,
     live_count: usize,
     cap: usize,
 ) -> Vec<u64> {
@@ -5649,19 +5885,21 @@ fn select_blas_eviction_victims(
 #[cfg(test)]
 mod blas_alias_tests {
     use super::{
-        MAX_LIVE_BLAS_DEFAULT, MAX_LIVE_BLAS_MAX, MAX_LIVE_BLAS_MIN, blas_eviction_protected,
-        clear_stale_blas_alias, parse_max_live_blas, record_blas_alias, resolve_blas_alias_root,
-        select_blas_eviction_victims,
+        HashMap, HashSet, MAX_LIVE_BLAS_DEFAULT, MAX_LIVE_BLAS_MAX, MAX_LIVE_BLAS_MIN,
+        blas_eviction_protected, clear_stale_blas_alias, parse_max_live_blas, record_blas_alias,
+        resolve_blas_alias_root, select_blas_eviction_victims,
     };
-    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn evict_blas_25k_never_drops_active_tlas_refs_and_bounds_pool() {
         let cap = 16_384usize;
-        let mut gens: HashMap<u64, u64> = HashMap::with_capacity(cap);
-        let mut lru: HashMap<u64, u64> = HashMap::with_capacity(cap);
+        let mut gens: HashMap<u64, u64> =
+            HashMap::with_capacity_and_hasher(cap, Default::default());
+        let mut lru: HashMap<u64, u64> =
+            HashMap::with_capacity_and_hasher(cap, Default::default());
         // 2,500 active scene BLASes (e.g. shoreline/boat geometry) registered early with low ticks.
-        let mut protected: HashSet<u64> = HashSet::with_capacity(2_500);
+        let mut protected: HashSet<u64> =
+            HashSet::with_capacity_and_hasher(2_500, Default::default());
         for i in 0..2_500u64 {
             let va = 0x1000_0000 + i * 0x1000;
             gens.insert(va, i + 1);
@@ -5706,7 +5944,7 @@ mod blas_alias_tests {
 
     #[test]
     fn chained_copy_aliases_resolve_to_root() {
-        let mut aliases = HashMap::new();
+        let mut aliases = HashMap::default();
         const A: u64 = 0xA000;
         const B: u64 = 0xB000;
         const C: u64 = 0xC000;
@@ -5722,7 +5960,7 @@ mod blas_alias_tests {
 
     #[test]
     fn self_alias_is_never_inserted() {
-        let mut aliases = HashMap::new();
+        let mut aliases = HashMap::default();
         const A: u64 = 0xA000;
         record_blas_alias(&mut aliases, A, A);
         assert!(aliases.is_empty());
@@ -5735,7 +5973,7 @@ mod blas_alias_tests {
 
     #[test]
     fn fresh_blas_at_alias_clears_stale_without_corrupting_others() {
-        let mut aliases = HashMap::new();
+        let mut aliases = HashMap::default();
         const A: u64 = 0xA000;
         const B: u64 = 0xB000;
         const C: u64 = 0xC000;
@@ -5764,7 +6002,7 @@ mod blas_alias_tests {
 
     #[test]
     fn root_overwrite_or_eviction_clears_dangling_aliases_to_old_root() {
-        let mut aliases = HashMap::new();
+        let mut aliases = HashMap::default();
         const A: u64 = 0xA000;
         const B: u64 = 0xB000;
         const C: u64 = 0xC000;
@@ -5789,8 +6027,8 @@ mod blas_alias_tests {
         const ROOT: u64 = 0x10_0000;
         const ALIAS: u64 = 0x20_0000;
         const FRESH: u64 = 0x30_0000;
-        let tlas_refs: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut aliases: HashMap<u64, u64> = HashMap::new();
+        let tlas_refs: HashMap<u64, Vec<u64>> = HashMap::default();
+        let mut aliases: HashMap<u64, u64> = HashMap::default();
         record_blas_alias(&mut aliases, ALIAS, ROOT);
 
         let protected = blas_eviction_protected(&tlas_refs, &aliases, Some(ALIAS));
@@ -5800,8 +6038,8 @@ mod blas_alias_tests {
         // Even with tick 0 (brand-new entry before touch_blas), a protected fresh VA must never
         // be chosen as an eviction victim when the cache hits cap.
         let cap = 128usize;
-        let mut gens: HashMap<u64, u64> = HashMap::new();
-        let mut lru: HashMap<u64, u64> = HashMap::new();
+        let mut gens: HashMap<u64, u64> = HashMap::default();
+        let mut lru: HashMap<u64, u64> = HashMap::default();
         for i in 0..cap as u64 {
             let va = 0x40_0000 + i * 0x1000;
             gens.insert(va, i + 1);
