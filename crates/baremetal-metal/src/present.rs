@@ -677,46 +677,66 @@ impl Metal {
             && mtl4.last_m3_epoch() == queue.m3_submit_epoch();
         if !same_mtl4_prev
             && !queue.1.get()
-            && prior_order_seq == 0
             && queue.m3_submit_epoch() != mtl4.last_m3_epoch()
         {
             return Ok(None);
         }
 
-        let mut allocs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+        let mut extra_allocs: Vec<crate::mtl4::ExtraAlloc> = Vec::new();
         let mut seen: baremetal_core::fast_hash::HashSet<usize> = Default::default();
         let mut retained: Vec<Retained<objc2::runtime::AnyObject>> = Vec::new();
-        let mut push_tex = |tex: &Retained<ProtocolObject<dyn MTLTexture>>| {
-            // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
-            retained.push(unsafe { Retained::cast_unchecked(tex.clone()) });
-            let mut push_alloc = |alloc: &ProtocolObject<dyn MTLAllocation>| {
-                let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
-                if seen.insert(key) {
-                    allocs.push(NonNull::from(alloc));
+        {
+            let pool_ids = self.pool_set_ids.borrow();
+            let mut push_tex = |tex: &Retained<ProtocolObject<dyn MTLTexture>>| {
+                // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
+                retained.push(unsafe { Retained::cast_unchecked(tex.clone()) });
+                let mut push_alloc = |alloc: &ProtocolObject<dyn MTLAllocation>,
+                                      obj: Retained<objc2::runtime::AnyObject>| {
+                    let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+                    if seen.insert(key) {
+                        extra_allocs.push((NonNull::from(alloc), obj));
+                    }
+                };
+                if let Some(h) = MTLResource::heap(&**tex) {
+                    // SAFETY: `MTLHeap` protocol object is an `AnyObject`.
+                    let obj: Retained<objc2::runtime::AnyObject> =
+                        unsafe { Retained::cast_unchecked(h.clone()) };
+                    push_alloc(ProtocolObject::from_ref(&*h), obj);
+                    retained.push(unsafe { Retained::cast_unchecked(h) });
+                    return;
                 }
+                if let Some(b) = tex.buffer() {
+                    let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b);
+                    let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+                    if !pool_ids.contains(&key) {
+                        // SAFETY: `MTLBuffer` protocol object is an `AnyObject`.
+                        let obj: Retained<objc2::runtime::AnyObject> =
+                            unsafe { Retained::cast_unchecked(b.clone()) };
+                        push_alloc(alloc, obj);
+                    }
+                    retained.push(unsafe { Retained::cast_unchecked(b) });
+                    return;
+                }
+                let mut root = tex.clone();
+                while let Some(p) = root.parentTexture() {
+                    root = p;
+                }
+                // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
+                let obj: Retained<objc2::runtime::AnyObject> =
+                    unsafe { Retained::cast_unchecked(root.clone()) };
+                push_alloc(ProtocolObject::from_ref(&*root), obj);
+                retained.push(unsafe { Retained::cast_unchecked(root) });
             };
-            if let Some(h) = MTLResource::heap(&**tex) {
-                push_alloc(ProtocolObject::from_ref(&*h));
-                retained.push(unsafe { Retained::cast_unchecked(h) });
-                return;
+            push_tex(src);
+            for v in &rest_views {
+                push_tex(v);
             }
-            if let Some(b) = tex.buffer() {
-                push_alloc(ProtocolObject::from_ref(&*b));
-                retained.push(unsafe { Retained::cast_unchecked(b) });
-                return;
-            }
-            let mut root = tex.clone();
-            while let Some(p) = root.parentTexture() {
-                root = p;
-            }
-            push_alloc(ProtocolObject::from_ref(&*root));
-            retained.push(unsafe { Retained::cast_unchecked(root) });
-        };
-        push_tex(target);
-        push_tex(src);
-        for v in &rest_views {
-            push_tex(v);
         }
+        // Keep the swapchain drawable's texture (`target`) per-CB in `transient_set` rather than
+        // pinning it in sticky `extra_retained`, so CoreAnimation can recycle drawables immediately.
+        // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
+        retained.push(unsafe { Retained::cast_unchecked(target.clone()) });
+        let target_transient = [NonNull::from(ProtocolObject::<dyn MTLAllocation>::from_ref(&**target))];
         for p in &states {
             // SAFETY: `MTLRenderPipelineState` protocol object is an `AnyObject`.
             retained.push(unsafe { Retained::cast_unchecked(p.clone()) });
@@ -785,16 +805,16 @@ impl Metal {
             );
         }
         mtl4.close_encoder(renc);
-        if !mtl4.prepare_transient_residency(&allocs) {
-            mtl4.abort_cb(mark);
-            return Ok(None);
-        }
-        mtl4.retain_batch_for_active_slot(retained);
-
         let Some(commit_gate) = crate::gfx::RESIDENCY.changes() else {
             mtl4.abort_cb(mark);
             return Ok(Some(false));
         };
+        mtl4.ensure_extra_allocations(&extra_allocs);
+        if !mtl4.prepare_transient_residency(&target_transient) {
+            mtl4.abort_cb(mark);
+            return Ok(None);
+        }
+        mtl4.retain_batch_for_active_slot(retained);
         crate::gfx::upload_rounds::wait(crate::gfx::upload_rounds::started());
         let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
         if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {

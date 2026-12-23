@@ -5026,18 +5026,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let unloaded = std::mem::take(&mut self.unloaded);
         let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
         let has_urgent = self.write_audit.has_urgent();
-        let frame = crate::frame::current();
-        let max_budget = probe_budget();
-        let blank_exhausted = self.probe_frame.0 == frame && self.probe_frame.1 >= max_budget;
-        let want_blank = on && !blank_exhausted && !self.blank_keys.is_empty();
-        if !want_blank && !has_urgent {
+        if (!on || self.blank_keys.is_empty()) && !has_urgent {
             return (initial, None);
         }
+        let frame = crate::frame::current();
         let serial = self.sync_serial;
         let pools = self.host.memory();
         let pool_gen = pools.generation();
         self.budget.sync_unmapped_probes(&pools, pool_gen, frame);
-        let budget = self.round_probe_budget(frame, max_budget);
+        let budget = self.round_probe_budget(frame, probe_budget());
         let cap = blank_every_submit_cap(budget);
         // Also drain confirmed `Mode::Hot` write-watch hits during non-primary submits so streaming
         // bursts (shoreline/terrain) upload within the same frame under `PROBE_ONCE_A_FRAME=1`.
@@ -5068,7 +5065,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             Vec::new()
         };
-        let blank: Vec<ProbeJob> = if want_blank {
+        let blank: Vec<ProbeJob> = if on && !self.blank_keys.is_empty() {
             let len = self.blank_keys.len();
             self.blank_keys
                 .iter()
@@ -6255,19 +6252,6 @@ fn blank_probe_jobs_caps_snapshot_and_uses_probe_budget() {
         "must not dump PROBE_JOBS blank reads every submit"
     );
     assert_eq!(snap.budget, probe_budget(), "must honor PROBE_BUDGET_US");
-
-    // Once the frame's probe budget is exhausted, non-urgent blank drips skip,
-    // while urgent write-hinted keys still drain.
-    let frame = crate::frame::current();
-    t.probe_frame = (frame, probe_budget());
-    let (_, skipped) = t.blank_probe_jobs();
-    assert!(skipped.is_none(), "exhausted frame budget must skip non-urgent blank drips");
-
-    t.write_audit.push_urgent(0);
-    let (_, urgent_only) = t.blank_probe_jobs();
-    let urgent_only = urgent_only.expect("urgent keys must still drain after blank budget exhausted");
-    assert_eq!(urgent_only.rounds[0].len(), 1, "urgent round must drain hinted key");
-    assert_eq!(urgent_only.rounds[1].len(), 0, "blank round must stay empty when budget exhausted");
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -6625,7 +6609,14 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut unvisited_urgent = Vec::new();
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         let started = std::time::Instant::now();
-        let round_budget = jobs.budget;
+        // Once-per-frame full `blank_keys` round (`entries.len() > MIN_SYNC_HOT`, non-zero budget)
+        // keeps a 2000 us floor so un-uploaded all-zero shorelines/terrain upload promptly under
+        // tight `hot` budgets; zero-budget throttled rounds and `MIN_SYNC_HOT` drips respect `jobs.budget`.
+        let round_budget = if round == 1 && entries.len() > MIN_SYNC_HOT && !jobs.budget.is_zero() {
+            jobs.budget.max(std::time::Duration::from_micros(2000))
+        } else {
+            jobs.budget
+        };
         if spread
             && entries.len() >= SPREAD_PROBES
             && let Some(samples) = helpers::spread_round(&jobs.memory, round, &entries, round_budget)

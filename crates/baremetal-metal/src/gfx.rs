@@ -4686,21 +4686,26 @@ fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: 
 }
 
 
-/// Collects non-pool `MTLAllocation` pointers for `MTL4` transient residency sets AND retains
-/// every allocation, view, pipeline, and residency set until GPU completion (Metal 4 is non-retaining).
+/// Collects non-pool `MTLAllocation` pointers for `MTL4` sticky `extra_set` (plus rare one-off
+/// uncached scratch in `transient_ptrs`) AND retains every allocation, view, pipeline, and
+/// residency set until GPU completion (Metal 4 is non-retaining).
 struct Mtl4TransientCollector {
-    ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>>,
+    extra_allocs: Vec<crate::mtl4::ExtraAlloc>,
+    transient_ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>>,
     retained: Vec<Retained<AnyObject>>,
-    seen_alloc: FastSet<usize>,
+    seen_extra: FastSet<usize>,
+    seen_transient: FastSet<usize>,
     seen_retained: FastSet<usize>,
 }
 
 impl Mtl4TransientCollector {
     fn new() -> Self {
         Self {
-            ptrs: Vec::new(),
+            extra_allocs: Vec::new(),
+            transient_ptrs: Vec::new(),
             retained: Vec::new(),
-            seen_alloc: FastSet::default(),
+            seen_extra: FastSet::default(),
+            seen_transient: FastSet::default(),
             seen_retained: FastSet::default(),
         }
     }
@@ -4719,8 +4724,22 @@ impl Mtl4TransientCollector {
         obj: &Retained<T>,
     ) {
         let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
-        if self.seen_alloc.insert(key) {
-            self.ptrs.push(NonNull::from(alloc));
+        if self.seen_extra.insert(key) {
+            // SAFETY: every objc2 `Message` object is an `AnyObject`.
+            let any: Retained<AnyObject> = unsafe { Retained::cast_unchecked(obj.clone()) };
+            self.extra_allocs.push((NonNull::from(alloc), any));
+        }
+        self.retain_obj(obj);
+    }
+
+    fn push_transient_alloc<T: Message>(
+        &mut self,
+        alloc: &ProtocolObject<dyn MTLAllocation>,
+        obj: &Retained<T>,
+    ) {
+        let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+        if self.seen_transient.insert(key) {
+            self.transient_ptrs.push(NonNull::from(alloc));
         }
         self.retain_obj(obj);
     }
@@ -4731,7 +4750,7 @@ impl Mtl4TransientCollector {
         }
     }
 
-    fn push_tex(&mut self, t: &Texture) {
+    fn push_tex(&mut self, t: &Texture, pool_set_ids: &FastSet<usize>) {
         // Retain the view/texture object itself (Metal 4 encoders do not retain attachment/blit views).
         self.retain_obj(&t.tex);
         if let Some(h) = MTLResource::heap(&*t.tex) {
@@ -4739,7 +4758,11 @@ impl Mtl4TransientCollector {
             return;
         }
         if let Some(b) = t.tex.buffer() {
-            self.push_alloc(ProtocolObject::from_ref(&*b), &b);
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b);
+            let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+            if !pool_set_ids.contains(&key) {
+                self.push_alloc(alloc, &b);
+            }
             return;
         }
         let mut root = t.tex.clone();
@@ -4753,12 +4776,14 @@ impl Mtl4TransientCollector {
         if let Some(table) = StaticSamplers::table(ss) {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(table);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
-            if self.seen_alloc.insert(key) {
+            if self.seen_extra.insert(key) {
                 let a: Retained<ProtocolObject<dyn MTLAllocation>> = alloc.retain();
-                self.ptrs.push(NonNull::from(&*a));
+                let ptr = NonNull::from(&*a);
+                // SAFETY: `MTLAllocation` protocol object is an `AnyObject`.
+                let any: Retained<AnyObject> = unsafe { Retained::cast_unchecked(a) };
+                self.extra_allocs.push((ptr, any.clone()));
                 if self.seen_retained.insert(key) {
-                    // SAFETY: `MTLAllocation` protocol object is an `AnyObject`.
-                    self.retained.push(unsafe { Retained::cast_unchecked(a) });
+                    self.retained.push(any);
                 }
             }
         }
@@ -4919,6 +4944,50 @@ fn prepare_mtl4_render_pass_desc(
     }
     let targetless_1x = targetless && targetless_sample_count == 1;
     Ok(Some((desc, rt_size, targetless, targetless_1x)))
+}
+
+fn apply_folded_clear_mtl4(
+    desc: &MTL4RenderPassDescriptor,
+    clear: &RenderPass<'_, Metal>,
+    rp: &RenderPass<'_, Metal>,
+) {
+    for c in &clear.color {
+        let Some(v) = c.clear else { continue };
+        for (i, n) in rp.color.iter().enumerate() {
+            if n.clear.is_none()
+                && same_attachment_tex(n.texture, c.texture)
+                && n.texture.target_layers == c.texture.target_layers
+            {
+                // SAFETY: colour attachment index below 8.
+                let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearColor(parallel_submit::clamp_clear_color(
+                    n.texture.tex.pixelFormat(),
+                    v,
+                ));
+            }
+        }
+    }
+    if let (Some(cd), Some(nd)) = (&clear.depth, &rp.depth)
+        && same_attachment_tex(cd.texture, nd.texture)
+        && cd.texture.target_layers == nd.texture.target_layers
+    {
+        if let Some(v) = cd.clear
+            && nd.clear.is_none()
+        {
+            let da = desc.depthAttachment();
+            da.setLoadAction(MTLLoadAction::Clear);
+            da.setClearDepth(f64::from(v));
+        }
+        if let Some(v) = cd.clear_stencil
+            && nd.clear_stencil.is_none()
+            && nd.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+        {
+            let sa = desc.stencilAttachment();
+            sa.setLoadAction(MTLLoadAction::Clear);
+            sa.setClearStencil(u32::from(v));
+        }
+    }
 }
 
 #[inline]
@@ -5704,7 +5773,9 @@ fn flush_mtl4_batch_commit(
         return Ok(true);
     };
 
-    // Commit slot.transient_set ONCE for the entire batched CB (includes overflow TLAB buffers).
+    // Ensure sticky queue-level residency for non-pool/non-heap allocations (0 commits in steady state).
+    mtl4.ensure_extra_allocations(&batch.extra_allocs);
+    // Commit slot.transient_set ONLY when one-off scratch or overflow TLAB buffers were used.
     if !mtl4.prepare_transient_residency(&batch.transient_ptrs) {
         mtl4.abort_cb(batch.mark);
         drop(batch.serial_guard.take());
@@ -6012,6 +6083,7 @@ impl Metal {
                 bridge_cb.addCompletedHandler(&*bridge_block as *const _ as *mut _);
             }
             bridge_cb.commit();
+            queue.bump_m3_submit_epoch();
             queue.set_fence_started(false);
             queue.clear_last_enc_render();
             if let Some(batch) = mtl4.open_batch.as_mut() {
@@ -6055,6 +6127,9 @@ impl Metal {
 
         // Item 2: Handle 0-pass wait/signal directly on `mtl4.queue` with ZERO CBs allocated.
         if work.passes.is_empty() && guest.is_empty() {
+            if work.waits.is_empty() && work.signals.is_empty() {
+                return Some(Ok(()));
+            }
             if async_encode::enabled() {
                 async_encode::drain();
             }
@@ -6101,11 +6176,20 @@ impl Metal {
                 && mtl4.last_m3_epoch() == queue.m3_submit_epoch();
             if !same_mtl4_prev
                 && !queue.1.get()
-                && prior_order_seq == 0
                 && queue.m3_submit_epoch() != mtl4.last_m3_epoch()
             {
                 crate::mtl4::note_mtl4_fallback("zero_pass_unordered_m3_prior");
                 return None;
+            }
+            // Encode waits strictly BEFORE signals so a same-fence rewind (`wait(5)` + `signal(1)`)
+            // resolves against the pre-rewind epoch instead of self-deadlocking on the new one.
+            for (f, v) in work.waits {
+                if let Some((ev, raw)) = f.encode_wait(*v)
+                    && raw > 0
+                    && ev.signaledValue() < raw
+                {
+                    mtl4.wait_event(&ev, raw);
+                }
             }
             let mut signal_pairs = Vec::with_capacity(work.signals.len());
             let mut first_error: Option<String> = None;
@@ -6115,11 +6199,6 @@ impl Metal {
                     Err(e) => {
                         first_error.get_or_insert_with(|| e.to_string());
                     }
-                }
-            }
-            for (f, v) in work.waits {
-                if let Some((ev, raw)) = f.encode_wait(*v) {
-                    mtl4.wait_event(&ev, raw);
                 }
             }
             if prior_order_seq > 0 && !same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
@@ -6141,6 +6220,12 @@ impl Metal {
                 })),
                 None => Some(Ok(())),
             };
+        }
+
+        // Avoid cross-queue bounce for guest-only 0-pass submits when Metal 4 render is off or QFO is active.
+        if work.passes.is_empty() && !guest.is_empty() && (!render_on || queue.fence_started()) {
+            crate::mtl4::note_mtl4_fallback("guest_only_zero_pass");
+            return None;
         }
 
         // Check pass-kind compatibility before draining/mutating any state.
@@ -6201,6 +6286,7 @@ impl Metal {
         let mut prepared_clears: Vec<Option<PreparedClearRect>> =
             Vec::with_capacity(work.passes.len());
 
+        let pool_ids = self.pool_set_ids.borrow();
         for pass in work.passes {
             prepared_clears.push(None);
             match pass {
@@ -6235,8 +6321,8 @@ impl Metal {
                                 row_pitch,
                                 ..
                             } => {
-                                collector.push_tex(texture);
-                                collector.push_tex(color);
+                                collector.push_tex(texture, &pool_ids);
+                                collector.push_tex(color, &pool_ids);
                                 if copy_back::blit_op_encodes_work(op) {
                                     max_depth_scratch =
                                         max_depth_scratch.max(row_pitch.saturating_mul(size[1]));
@@ -6248,15 +6334,15 @@ impl Metal {
                                 collector.push_buf(dst.0);
                             }
                             BlitOp::CopyTexture { src, dst, .. } => {
-                                collector.push_tex(src);
-                                collector.push_tex(dst);
+                                collector.push_tex(src, &pool_ids);
+                                collector.push_tex(dst, &pool_ids);
                             }
                             BlitOp::CopyBufferToTexture { src, dst, .. } => {
                                 collector.push_buf(src.0);
-                                collector.push_tex(dst);
+                                collector.push_tex(dst, &pool_ids);
                             }
                             BlitOp::CopyTextureToBuffer { src, dst, .. } => {
-                                collector.push_tex(src);
+                                collector.push_tex(src, &pool_ids);
                                 collector.push_buf(dst.0);
                             }
                         }
@@ -6265,10 +6351,10 @@ impl Metal {
                 Pass::Render(rp) if render_on => {
                     has_render = true;
                     for c in &rp.color {
-                        collector.push_tex(c.texture);
+                        collector.push_tex(c.texture, &pool_ids);
                     }
                     if let Some(dp) = &rp.depth {
-                        collector.push_tex(dp.texture);
+                        collector.push_tex(dp.texture, &pool_ids);
                     }
                     for d in &rp.draws {
                         if d.topology == Topology::Rectangles
@@ -6414,7 +6500,7 @@ impl Metal {
                         }
                         cache.get(&cache_key).expect("scratch cached").tex.clone()
                     };
-                    collector.push_tex(target);
+                    collector.push_tex(target, &pool_ids);
                     collector.push_alloc(ProtocolObject::from_ref(&*scratch_tex), &scratch_tex);
                     let rpd = MTL4RenderPassDescriptor::new();
                     rpd.setRenderTargetWidth(scratch_w);
@@ -6432,12 +6518,13 @@ impl Metal {
                     });
                 }
                 Pass::Upscale(up) if up.capture_only => {
-                    collector.push_tex(&up.depth);
-                    collector.push_tex(&up.motion);
+                    collector.push_tex(&up.depth, &pool_ids);
+                    collector.push_tex(&up.motion, &pool_ids);
                 }
                 _ => return None,
             }
         }
+        drop(pool_ids);
 
         let depth_scratch = if max_depth_scratch > 0 {
             let Some(buf) = self.dev.newBufferWithLength_options(
@@ -6447,7 +6534,7 @@ impl Metal {
                 crate::mtl4::note_mtl4_fallback("depth_scratch_alloc");
                 return None;
             };
-            collector.push_alloc(ProtocolObject::from_ref(&*buf), &buf);
+            collector.push_transient_alloc(ProtocolObject::from_ref(&*buf), &buf);
             Some(buf)
         } else {
             None
@@ -6474,6 +6561,67 @@ impl Metal {
         } else {
             Vec::new()
         };
+        let dead_clear_only = if has_render {
+            parallel_submit::plan_dead_clear_only(work.passes, 0, work.passes.len())
+        } else {
+            Vec::new()
+        };
+        let fold_clears_on = has_render && parallel_submit::clear_fold_enabled();
+        let mut folded_away: Vec<bool> = Vec::new();
+        let mut folded_into: Vec<Vec<usize>> = Vec::new();
+        if fold_clears_on {
+            folded_away.resize(work.passes.len(), false);
+            folded_into.resize_with(work.passes.len(), Vec::new);
+            let mut pending_clears: Vec<usize> = Vec::new();
+            for n in 0..work.passes.len() {
+                if dead_clear_only.get(n).copied().unwrap_or(false) {
+                    continue;
+                }
+                if let Pass::Render(rp) = &work.passes[n] {
+                    if parallel_submit::is_clear_only_render(rp)
+                        && let Some((fold_start, _)) = parallel_submit::plan_multi_clear_fold(
+                            work.passes,
+                            n,
+                            work.passes.len(),
+                        )
+                        && fold_start == n
+                    {
+                        folded_away[n] = true;
+                        pending_clears.push(n);
+                        continue;
+                    }
+                    if !pending_clears.is_empty()
+                        && !parallel_submit::is_noop_empty_render_pass(
+                            rp.draws.len(),
+                            rp.color.iter().any(|c| c.clear.is_some()),
+                            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                            rp.depth
+                                .as_ref()
+                                .is_some_and(|d| d.clear_stencil.is_some()),
+                            false,
+                        )
+                    {
+                        let mut taken = Vec::new();
+                        pending_clears.retain(|&ci| {
+                            if let Pass::Render(c) = &work.passes[ci]
+                                && parallel_submit::clear_fold_compatible(c, rp)
+                            {
+                                taken.push(ci);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !taken.is_empty() {
+                            folded_into[n] = taken;
+                        }
+                    }
+                }
+            }
+            for ci in pending_clears {
+                folded_away[ci] = false;
+            }
+        }
 
         // Pre-build all MTL4RenderPassDescriptors BEFORE mutating any open batched CB so an
         // invalid pass descriptor falls back cleanly to Metal 3 with zero side effects.
@@ -6484,9 +6632,35 @@ impl Metal {
         if has_render {
             for (pass_idx, pass) in work.passes.iter().enumerate() {
                 if let Pass::Render(rp) = pass {
+                    let is_noop = parallel_submit::is_noop_empty_render_pass(
+                        rp.draws.len(),
+                        rp.color.iter().any(|c| c.clear.is_some()),
+                        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                        rp.depth
+                            .as_ref()
+                            .is_some_and(|d| d.clear_stencil.is_some()),
+                        false,
+                    );
+                    if is_noop
+                        || dead_clear_only.get(pass_idx).copied().unwrap_or(false)
+                        || folded_away.get(pass_idx).copied().unwrap_or(false)
+                    {
+                        prepared_renders.push(None);
+                        continue;
+                    }
                     let elide = elides.get(pass_idx).copied().unwrap_or_default();
                     match prepare_mtl4_render_pass_desc(&self.dev, rp, elide) {
-                        Ok(desc) => prepared_renders.push(desc),
+                        Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
+                            if let Some(clear_idxs) = folded_into.get(pass_idx) {
+                                for &ci in clear_idxs {
+                                    if let Pass::Render(clear) = &work.passes[ci] {
+                                        apply_folded_clear_mtl4(&desc, clear, rp);
+                                    }
+                                }
+                            }
+                            prepared_renders.push(Some((desc, rt_size, targetless, targetless_1x)));
+                        }
+                        Ok(None) => prepared_renders.push(None),
                         Err(_) => {
                             crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
                             return None;
@@ -6510,6 +6684,10 @@ impl Metal {
             async_encode::drain();
         }
         async_encode::sync_queue_fence_state(queue);
+        if work.passes.is_empty() && !guest.is_empty() && queue.fence_started() {
+            crate::mtl4::note_mtl4_fallback("guest_only_zero_pass_qfo");
+            return None;
+        }
 
         // Item 4.7: Only require VRT1 bind when `BAREMETAL_HW_RT` is `vrt1`/`3` (and treat
         // unbuilt headers as no-op bind matching M3); never trap non-RT runs.
@@ -6632,6 +6810,13 @@ impl Metal {
                 && prior_order_seq > 0
                 && prior_order_seq == mtl4.last_order_seq()
                 && mtl4.last_m3_epoch() == queue.m3_submit_epoch();
+            if !same_mtl4_prev
+                && !queue.1.get()
+                && queue.m3_submit_epoch() != mtl4.last_m3_epoch()
+            {
+                crate::mtl4::note_mtl4_fallback("unordered_m3_prior");
+                return None;
+            }
             let Some(mark) = mtl4.begin_cb() else {
                 crate::mtl4::note_mtl4_fallback("begin_cb_ring_exhausted");
                 return None;
@@ -6665,6 +6850,8 @@ impl Metal {
                 same_mtl4_prev,
                 prior_order_seq,
                 waits: incoming_waits,
+                extra_allocs: Vec::new(),
+                seen_extra: Default::default(),
                 transient_ptrs: Vec::new(),
                 seen_transient: Default::default(),
                 seen_residency_sets: Default::default(),
@@ -6676,7 +6863,8 @@ impl Metal {
         }
 
         let mut batch = mtl4.open_batch.take().expect("open_batch initialized");
-        batch.add_transient_ptrs(&collector.ptrs);
+        batch.add_extra_allocs(collector.extra_allocs);
+        batch.add_transient_ptrs(&collector.transient_ptrs);
         mtl4.retain_batch_for_active_slot(collector.retained);
         for set in &heap_sets {
             mtl4.ensure_queue_residency_set(set);
@@ -6982,6 +7170,19 @@ impl Metal {
                         let Some((rpd, rt_size, targetless, targetless_1x)) =
                             prepared_renders[pass_idx].take()
                         else {
+                            if rp.barrier_before {
+                                batch.pending_queue_render_only = false;
+                                batch.cb_ended_render_only = false;
+                                if batch.open_compute_enc.is_none()
+                                    && batch.pending_queue_stages == 0
+                                {
+                                    batch.pending_queue_stages =
+                                        crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
+                                }
+                                if batch.cb_last_stages == 0 {
+                                    batch.cb_last_stages = crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
+                                }
+                            }
                             continue;
                         };
                         let (gates, records) = collect_render_gate_records(rp, Some(rt_size));
@@ -7166,19 +7367,17 @@ impl Metal {
                             },
                         );
                         if let Some((depth_dst, motion_dst)) = captured {
-                            batch.add_transient_ptr(NonNull::from(ProtocolObject::from_ref(
-                                &*depth_dst,
-                            )));
-                            batch.add_transient_ptr(NonNull::from(ProtocolObject::from_ref(
-                                &*motion_dst,
-                            )));
+                            let depth_ptr = NonNull::from(ProtocolObject::from_ref(&*depth_dst));
+                            let motion_ptr = NonNull::from(ProtocolObject::from_ref(&*motion_dst));
                             // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
-                            mtl4.retain_for_active_slot(unsafe {
-                                Retained::cast_unchecked(depth_dst)
-                            });
-                            mtl4.retain_for_active_slot(unsafe {
-                                Retained::cast_unchecked(motion_dst)
-                            });
+                            let depth_any: Retained<AnyObject> =
+                                unsafe { Retained::cast_unchecked(depth_dst) };
+                            let motion_any: Retained<AnyObject> =
+                                unsafe { Retained::cast_unchecked(motion_dst) };
+                            batch.add_extra_alloc(depth_ptr, depth_any.clone());
+                            batch.add_extra_alloc(motion_ptr, motion_any.clone());
+                            mtl4.retain_for_active_slot(depth_any);
+                            mtl4.retain_for_active_slot(motion_any);
                             batch.enc_last_stage = crate::mtl4::STAGE_BLIT;
                             batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
                             batch.cb_last_stages = batch.enc_all_stages;

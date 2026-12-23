@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use baremetal_core::fast_hash::HashSet as FastSet;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -20,7 +21,7 @@ const ARGUMENT_BUFFER: usize = 2;
 
 const ALLOCATOR_RING: usize = 32;
 /// Per-allocator-slot TLAB partition. Each slot exclusively owns this many bytes of `tlab`.
-const SLOT_TLAB_BYTES: usize = 4 * 1024 * 1024;
+const SLOT_TLAB_BYTES: usize = 512 * 1024;
 /// Minimum size of an on-demand per-slot overflow buffer when a huge pass exceeds `SLOT_TLAB_BYTES`.
 const OVERFLOW_TLAB_MIN_BYTES: usize = 4 * 1024 * 1024;
 /// `ALLOCATOR_RING` × `SLOT_TLAB_BYTES` — one partition per allocator slot (no wrap-around).
@@ -29,7 +30,9 @@ const TLAB_ALIGN: usize = 16;
 /// Default pass cap before flushing an open batched Metal 4 command buffer.
 pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 32;
 /// Minimum remaining primary TLAB headroom required to keep appending into an open batched CB.
-pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 512 * 1024;
+pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 128 * 1024;
+/// Sweep sticky `extra_set` once retained entries reach this cap and all allocator slots are idle.
+const EXTRA_SET_SWEEP_THRESHOLD: usize = 4096;
 /// Static 48-byte buffer holding `[0u16, 1u16, 2u16]` at 16-byte offsets for `UNIFORMS` index-type binding.
 const INDEX_TYPE_CONST_STRIDE: usize = 16;
 const INDEX_TYPE_CONST_BYTES: usize = 3 * INDEX_TYPE_CONST_STRIDE;
@@ -379,6 +382,12 @@ impl Drop for OpenSerialGuard {
     }
 }
 
+/// `(MTLAllocation pointer, retained AnyObject)` pair for sticky queue-level `extra_set`.
+pub(crate) type ExtraAlloc = (
+    std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
+    Retained<AnyObject>,
+);
+
 /// State accumulated while an `MTL4CommandBuffer` stays open across consecutive
 /// same-queue Metal 4 submissions (`BAREMETAL_METAL4_BATCH`).
 pub(crate) struct OpenBatch {
@@ -397,9 +406,11 @@ pub(crate) struct OpenBatch {
     pub(crate) same_mtl4_prev: bool,
     pub(crate) prior_order_seq: u64,
     pub(crate) waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    pub(crate) extra_allocs: Vec<ExtraAlloc>,
+    pub(crate) seen_extra: FastSet<usize>,
     pub(crate) transient_ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>>,
-    pub(crate) seen_transient: baremetal_core::fast_hash::HashSet<usize>,
-    pub(crate) seen_residency_sets: baremetal_core::fast_hash::HashSet<usize>,
+    pub(crate) seen_transient: FastSet<usize>,
+    pub(crate) seen_residency_sets: FastSet<usize>,
     #[allow(clippy::type_complexity)]
     pub(crate) owed_fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
     pub(crate) guest_pending: Vec<crate::gfx::guest::Pending>,
@@ -408,6 +419,23 @@ pub(crate) struct OpenBatch {
 }
 
 impl OpenBatch {
+    pub(crate) fn add_extra_alloc(
+        &mut self,
+        ptr: std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
+        obj: Retained<AnyObject>,
+    ) {
+        let key = ptr.as_ptr() as *const () as usize;
+        if self.seen_extra.insert(key) {
+            self.extra_allocs.push((ptr, obj));
+        }
+    }
+
+    pub(crate) fn add_extra_allocs(&mut self, allocs: Vec<ExtraAlloc>) {
+        for (ptr, obj) in allocs {
+            self.add_extra_alloc(ptr, obj);
+        }
+    }
+
     pub(crate) fn add_transient_ptr(
         &mut self,
         ptr: std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
@@ -503,6 +531,13 @@ pub(crate) struct Mtl4Queue {
     /// Dedicated residency set containing `tlab` + `index_type_consts`, attached to the MTL4 queue.
     #[allow(dead_code)]
     tlab_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    /// Sticky queue-level residency set for non-pool/non-heap allocations (RTs, textures, guest bufs).
+    /// Attached ONCE to `self.queue`; committed ONLY when a brand-new allocation pointer is seen.
+    extra_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    extra_ids: FastSet<usize>,
+    extra_retained: Vec<Retained<AnyObject>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    extra_commits: u64,
     /// Long-lived heap/RT residency sets attached ONCE to `self.queue` (never per-CB!).
     queue_residency_sets: Vec<usize>,
     #[allow(dead_code)]
@@ -534,7 +569,7 @@ impl Drop for Mtl4Queue {
             self.abort_cb(batch.mark);
             drop(batch);
         }
-        // Clear non-retaining residency sets BEFORE dropping `slot.retained`.
+        // Clear non-retaining residency sets BEFORE dropping `slot.retained` / `self.extra_retained`.
         for slot in &mut self.allocators {
             if slot.transient_populated {
                 slot.transient_set.removeAllAllocations();
@@ -545,6 +580,12 @@ impl Drop for Mtl4Queue {
             slot.overflow_buf = None;
             slot.retained.clear();
         }
+        if !self.extra_ids.is_empty() {
+            self.extra_set.removeAllAllocations();
+            self.extra_set.commit();
+            self.extra_ids.clear();
+        }
+        self.extra_retained.clear();
         // Retained handles own the objects; raw copies are non-owning aliases for the shim.
         let _ = self.queue_raw;
         let _ = self.args_raw;
@@ -680,14 +721,17 @@ impl Mtl4Queue {
         tlab_set.addAllocation(ProtocolObject::from_ref(&*tlab));
         tlab_set.addAllocation(ProtocolObject::from_ref(&*index_type_consts));
         tlab_set.commit();
+        let extra_set = Self::new_residency_set(dev, "extra residency set failed")?;
+        extra_set.commit();
         let completion_event = crate::gfx::track_event(dev.newSharedEvent().or_else(|| {
             log_unavailable_once("completion shared event failed");
             None
         })?);
         let queue_raw = Retained::as_ptr(&queue) as *mut c_void;
-        // TLAB + index_type_consts are bound by GPU address; Metal 4 requires them in a queue residency set.
+        // TLAB + index_type_consts + sticky extra_set are attached ONCE to the MTL4 queue.
         unsafe {
             bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*tlab_set));
+            bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*extra_set));
         }
         Some(Self {
             dev: dev.retain(),
@@ -715,6 +759,10 @@ impl Mtl4Queue {
             tlab,
             index_type_consts,
             tlab_set,
+            extra_set,
+            extra_ids: FastSet::default(),
+            extra_retained: Vec::new(),
+            extra_commits: 0,
             queue_residency_sets: Vec::new(),
             retained_queue_sets: Vec::new(),
             completion_event,
@@ -848,6 +896,37 @@ impl Mtl4Queue {
         }
     }
 
+    /// Ensure non-pool/non-heap allocations sit in the sticky queue-level `extra_set`.
+    /// Only commits when at least one allocation pointer is unseen (0 commits in steady state).
+    pub(crate) fn ensure_extra_allocations(&mut self, allocs: &[ExtraAlloc]) {
+        if allocs.is_empty() {
+            return;
+        }
+        let mut to_add: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+        for (ptr, obj) in allocs {
+            let key = ptr.as_ptr() as *const () as usize;
+            if self.extra_ids.insert(key) {
+                to_add.push(*ptr);
+                self.extra_retained.push(obj.clone());
+            }
+        }
+        if !to_add.is_empty() {
+            if let Some(ptr) = std::ptr::NonNull::new(to_add.as_mut_ptr()) {
+                // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers retained in `self.extra_retained`.
+                unsafe {
+                    self.extra_set.addAllocations_count(ptr, to_add.len());
+                }
+            }
+            self.extra_set.commit();
+            self.extra_commits = self.extra_commits.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_set_commits(&self) -> u64 {
+        self.extra_commits
+    }
+
     #[allow(dead_code)]
     pub(crate) fn remove_residency_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
         // SAFETY: both pointers are live Metal objects; selector verified in MTL4CommandQueue.h.
@@ -875,6 +954,16 @@ impl Mtl4Queue {
                 }
                 slot.busy_until = 0;
             }
+        }
+        if self.extra_retained.len() >= EXTRA_SET_SWEEP_THRESHOLD
+            && self.active_slot.is_none()
+            && self.pending_slot.is_none()
+            && self.allocators.iter().all(|s| s.busy_until == 0)
+        {
+            self.extra_set.removeAllAllocations();
+            self.extra_set.commit();
+            self.extra_ids.clear();
+            self.extra_retained.clear();
         }
     }
 
@@ -1029,6 +1118,8 @@ impl Mtl4Queue {
     }
 
     /// Reset + populate the active slot's transient residency set and attach it to the CB.
+    /// Returns immediately with zero Metal calls when neither `allocations` nor `overflow_ptrs`
+    /// is populated (steady state).
     pub(crate) fn prepare_transient_residency(
         &mut self,
         allocations: &[std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>],
@@ -1036,16 +1127,18 @@ impl Mtl4Queue {
         let Some(idx) = self.active_slot else {
             return allocations.is_empty();
         };
-        let set = self.allocators[idx].transient_set.clone();
         let overflow_len = self.allocators[idx].overflow_ptrs.len();
-        set.removeAllAllocations();
         if allocations.is_empty() && overflow_len == 0 {
             if self.allocators[idx].transient_populated {
+                let set = self.allocators[idx].transient_set.clone();
+                set.removeAllAllocations();
                 set.commit();
                 self.allocators[idx].transient_populated = false;
             }
             return true;
         }
+        let set = self.allocators[idx].transient_set.clone();
+        set.removeAllAllocations();
         let mut ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> =
             Vec::with_capacity(allocations.len() + overflow_len);
         ptrs.extend_from_slice(allocations);
@@ -1786,10 +1879,6 @@ impl Queue {
         if slot.is_none() {
             match Mtl4Queue::try_create(&metal.dev) {
                 Some(q) => {
-                    // Pool set may already sit on the Metal 3 queue from an earlier make_resident.
-                    if let Some(set) = metal.pool_set.borrow().as_ref() {
-                        q.add_residency_set(set);
-                    }
                     *slot = Some(q);
                 }
                 None => {
@@ -1797,6 +1886,13 @@ impl Queue {
                     return None;
                 }
             }
+        }
+        // Pool set may already sit on another queue from an earlier make_resident; ensure it is
+        // attached ONCE to this MTL4 queue so `pool_set_ids` dedup stays sound across all queues.
+        if let Some(q) = slot.as_mut()
+            && let Some(set) = metal.pool_set.borrow().as_ref()
+        {
+            q.ensure_queue_residency_set(set);
         }
         Some(slot)
     }
@@ -1815,9 +1911,12 @@ impl Metal {
 }
 
 /// Mirror a residency set onto the queue's MTL4 command queue when present.
-pub(crate) fn mirror_add_residency(queue: &Queue, set: &ProtocolObject<dyn MTLResidencySet>) {
-    if let Some(mtl4) = queue.5.borrow().as_ref() {
-        mtl4.add_residency_set(set);
+pub(crate) fn mirror_add_residency(
+    queue: &Queue,
+    set: &Retained<ProtocolObject<dyn MTLResidencySet>>,
+) {
+    if let Some(mtl4) = queue.5.borrow_mut().as_mut() {
+        mtl4.ensure_queue_residency_set(set);
     }
 }
 
@@ -3299,5 +3398,119 @@ mod tests {
         // SAFETY: GPU finished; shared host buffer is readable.
         let out = unsafe { std::slice::from_raw_parts(c_base, 64) };
         assert!(out.iter().all(|&x| x == 0x5E), "got {:?}", &out[..8]);
+    }
+
+    #[test]
+    fn mtl4_zero_pass_wait_and_signal_same_fence_rewind_does_not_self_deadlock() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{GraphicsBackend as _, PassSubmission};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        // Warm up Mtl4Queue creation before timing the 0-pass submit + wait.
+        drop(q.ensure_mtl4(&m));
+        let fence = m.create_fence(0).expect("fence");
+        m.signal(&fence, 5);
+        assert_eq!(m.completed(&fence), 5);
+
+        let start = std::time::Instant::now();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[(&fence, 5)],
+                passes: &[],
+                signals: &[(&fence, 1)],
+            },
+        )
+        .expect("0-pass wait(5) + rewind signal(1) on MTL4");
+        assert!(
+            m.wait(&fence, 1, 2000),
+            "0-pass same-fence rewind signal(1) timed out"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "0-pass same-fence rewind took {:?} (must complete immediately, not 4.000s deadlock)",
+            elapsed
+        );
+        assert_eq!(m.completed(&fence), 1);
+    }
+
+    #[test]
+    fn mtl4_extra_set_zero_commits_in_steady_state() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let fence = m.create_fence(0).expect("fence");
+
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let rt_a = m.create_texture(&desc).expect("rt_a");
+        let rt_b = m.create_texture(&desc).expect("rt_b");
+
+        let m3_epoch_before = q.m3_submit_epoch();
+        for frame in 1u64..=10 {
+            let clear = RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt_a,
+                    clear: Some([0.1 * frame as f64, 0.25, 0.5, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            };
+            let blit = vec![BlitOp::CopyTexture {
+                src: &rt_a,
+                src_mip: 0,
+                src_slice: 0,
+                src_origin: [0, 0, 0],
+                size: [8, 8, 1],
+                dst: &rt_b,
+                dst_mip: 0,
+                dst_slice: 0,
+                dst_origin: [0, 0, 0],
+            }];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(clear), Pass::Blit(blit)],
+                    signals: &[(&fence, frame)],
+                },
+            )
+            .expect("steady-state MTL4 frame");
+
+            let mtl4_ref = q.5.borrow();
+            let mtl4 = mtl4_ref.as_ref().expect("mtl4 queue");
+            assert_eq!(
+                mtl4.extra_set_commits(),
+                1,
+                "extra_set must commit ONLY once (on first sight), saw {} on frame {frame}",
+                mtl4.extra_set_commits()
+            );
+            assert!(
+                mtl4.allocators.iter().all(|s| !s.transient_populated),
+                "slot.transient_populated must stay false on steady-state frame {frame}"
+            );
+        }
+        assert!(m.wait(&fence, 10, 5000), "all 10 frames must complete");
+        assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "zero Metal 3 fallbacks");
     }
 }

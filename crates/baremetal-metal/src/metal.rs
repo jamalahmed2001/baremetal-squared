@@ -148,6 +148,8 @@ pub struct Metal {
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
     pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Allocation pointers currently resident in `pool_set` (O(1) dedup for Metal 4 `extra_set`).
+    pub(crate) pool_set_ids: std::cell::RefCell<baremetal_core::fast_hash::HashSet<usize>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -693,14 +695,15 @@ impl Queue {
         event: &ProtocolObject<dyn MTLSharedEvent>,
         val: u64,
     ) -> SignalEventOutcome {
-        if let Some(outcome) = crate::gfx::async_encode::try_enqueue_signal_event(self, event, val) {
-            return outcome;
-        }
-        let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
-        objc2::rc::autoreleasepool(|_| {
-            crate::gfx::async_encode::drain();
-            crate::gfx::async_encode::sync_queue_fence_state(self);
-            if crate::mtl4::mtl4_enabled() && !self.fence_started() && self.5.borrow().is_some() {
+        if crate::mtl4::mtl4_enabled() && self.5.borrow().is_some() {
+            if let Some(outcome) = objc2::rc::autoreleasepool(|_| {
+                if crate::gfx::async_encode::enabled() {
+                    crate::gfx::async_encode::drain();
+                }
+                crate::gfx::async_encode::sync_queue_fence_state(self);
+                if self.fence_started() {
+                    return None;
+                }
                 crate::gfx::flush_mtl4_open_batch_on_queue(self);
                 if let Some(mtl4) = self.5.borrow().as_ref() {
                     let target = self.3.get();
@@ -709,16 +712,24 @@ impl Queue {
                         && mtl4.last_m3_epoch() == self.m3_submit_epoch();
                     if mtl4_owns_tip {
                         if self.2.signaledValue() >= target {
-                            return SignalEventOutcome::AlreadyIdle;
+                            return Some(SignalEventOutcome::AlreadyIdle);
                         }
                         mtl4.signal_event(event, val);
-                        return SignalEventOutcome::Signaled;
-                    }
-                    if self.1.get() && (target == 0 || self.2.signaledValue() >= target) {
-                        return SignalEventOutcome::AlreadyIdle;
+                        return Some(SignalEventOutcome::Signaled);
                     }
                 }
+                None
+            }) {
+                return outcome;
             }
+        }
+        if let Some(outcome) = crate::gfx::async_encode::try_enqueue_signal_event(self, event, val) {
+            return outcome;
+        }
+        let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
+        objc2::rc::autoreleasepool(|_| {
+            crate::gfx::async_encode::drain();
+            crate::gfx::async_encode::sync_queue_fence_state(self);
             if self.1.get() {
                 if self.fence_started()
                     && let Some(qf) = self.7.borrow().clone()
@@ -1225,6 +1236,7 @@ impl Metal {
             residency_sets,
             pool_sets,
             pool_set: Default::default(),
+            pool_set_ids: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
@@ -2085,6 +2097,10 @@ impl ComputeBackend for Metal {
                 unsafe { set.addAllocations_count(ptr, to_add.len()) };
             }
             set.commit();
+            let mut ids = self.pool_set_ids.borrow_mut();
+            for alloc in &to_add {
+                ids.insert(alloc.as_ptr() as *const () as usize);
+            }
         }
         if !queue.1.replace(true) {
             queue.0.addResidencySet(&set);
