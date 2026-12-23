@@ -126,7 +126,7 @@ pub(crate) fn should_unlock_bake_scan(unlock_on: bool, work_items: usize) -> boo
 /// build POD root args / heap ranges / CBV reads.
 #[inline]
 pub(crate) fn should_unlock_parallel_prep(unlock_on: bool, candidates: usize) -> bool {
-    unlock_on && candidates > 0
+    unlock_on && candidates >= 64
 }
 
 /// Minimum slots before `classify_changes_tiled_guest_with` releases `TITLE` under `PREP_GATE`
@@ -647,7 +647,8 @@ mod tests {
         assert!(!should_unlock_parallel_prep(false, 0));
         assert!(!should_unlock_parallel_prep(false, 64));
         assert!(!should_unlock_parallel_prep(true, 0));
-        assert!(should_unlock_parallel_prep(true, 1));
+        assert!(!should_unlock_parallel_prep(true, 1));
+        assert!(!should_unlock_parallel_prep(true, 63));
         assert!(should_unlock_parallel_prep(true, 64));
     }
 

@@ -2664,28 +2664,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
             }
-            if selective {
-                if let Some(changed) = pool_changed.as_ref() {
-                    for heap in self.heaps.borrow().iter() {
-                        let mut views = heap.title_views.borrow_mut();
-                        if views.is_empty() {
-                            continue;
-                        }
-                        let overlapping = views.near_overlapping(changed);
-                        if overlapping.is_empty() {
-                            continue;
-                        }
-                        let mut mirrored = heap.mirrored.borrow_mut();
-                        for index in overlapping {
-                            if let Some(&(addr, len, _)) = views.get(&index)
-                                && pool_touched(&(addr, len))
-                            {
-                                Self::invalidate_mem_stamp(&mut mirrored, index);
-                            }
-                        }
-                    }
-                }
-            } else {
+            // Selective pool_changed remaps do not raise `mem_dep_floor`: `follow_title_pages()`
+            // runs right after `refresh_spans()` in `execute()` and selectively invalidates +
+            // re-mirrors only `TitleViews` whose backing pages actually moved (avoiding a duplicate
+            // `views.near_overlapping` scan and 64 KiB over-invalidation here).
+            if !selective {
                 self.mem_dep_floor.set(generation);
             }
         }
@@ -7727,6 +7710,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        if self.memory.generation() > self.span_generation.get() {
+            self.refresh_spans();
+            if self.followed.get() != self.memory.generation() {
+                self.follow_title_pages();
+            }
+        }
         let pool_gen = self.memory.generation();
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
@@ -18722,6 +18711,7 @@ mod tests {
         let gen1 = h.memory.generation();
         assert!(gen1 > gen0);
         h.refresh_spans();
+        h.follow_title_pages();
         assert_eq!(h.mem_dep_floor.get(), gen0, "selective pool_changed must not raise mem_dep_floor");
         {
             let cache = h.mirror_cache.borrow();
@@ -18741,8 +18731,8 @@ mod tests {
                 "untouched buffer stamp stays valid without mem_dep_floor bump"
             );
             assert!(
-                !h.stamp_current(mirrored.get(&2).unwrap(), gen1, epoch0),
-                "touched buffer stamp must be invalidated on selective remap"
+                mirrored.get(&2).is_none_or(|s| s.memory != gen0),
+                "touched buffer stamp must be invalidated/remirrored by follow_title_pages on selective remap"
             );
         }
 

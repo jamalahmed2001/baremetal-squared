@@ -667,6 +667,16 @@ fn revalidate_mem_dep<E>(
     let mut i = 0;
     while i < mem_dep.len() {
         let e = mem_dep[i];
+        // Fast path on selective remaps (`own_same && !bump_memory`): skip untouched entries
+        // before touching the 16-24 MiB `direct` table or dereferencing `Rc<CachedMirror>`.
+        if own_same
+            && !bump_memory
+            && let Some(range) = e.range
+            && !pool_touched(&range)
+        {
+            i += 1;
+            continue;
+        }
         let keep = {
             let Some(c) = cache.get_mem_dep(&e) else {
                 mem_dep.swap_remove(i);

@@ -704,6 +704,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cache.freed_views = freed_views;
             }
         }
+        if self.memory.generation() > self.span_generation.get() {
+            self.refresh_spans();
+            if self.followed.get() != self.memory.generation() {
+                self.follow_title_pages();
+            }
+        }
         let dependencies = self.batch_dependencies();
         let fast = if self.remirror_fast.is_off() {
             mirror_cache::PrepMode::Off
