@@ -35,6 +35,9 @@ static TITLE_READY: AtomicBool = AtomicBool::new(false);
 static TITLE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REFRESH_DEFERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SUBMIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static SUBMIT_PACING: AtomicBool = AtomicBool::new(false);
+/// Bounds pre-lock `SubmitHandoff` timer skips to at most one tick between actual pumps (#721).
+static TIMER_PRELOCK_YIELDED: AtomicBool = AtomicBool::new(false);
 static TIMER_PENDING: AtomicBool = AtomicBool::new(true);
 /// Held queues / fills need `pump()` — timer must take `TITLE` on the short poll.
 static TIMER_PUMP_NEEDED: AtomicBool = AtomicBool::new(false);
@@ -246,15 +249,31 @@ impl Drop for TitleGuard {
                     offlock_refresh = true;
                 } else {
                     const MAX_CONSECUTIVE_DEFERS: u32 = 4;
-                    if TITLE_WAITERS.load(Ordering::Acquire) > 0
-                        && REFRESH_DEFERS.fetch_add(1, Ordering::AcqRel) < MAX_CONSECUTIVE_DEFERS
-                    {
-                        // Cooperative yield (bounded to avoid starvation): publish completed fence
-                        // values now and defer heavy `pump()` work for up to 4 contended lock drops.
+                    let all_fences_pending =
+                        super::fence_access::timer_pump_all_fences_pending();
+                    if all_fences_pending {
+                        // Every held queue head's Metal fence is still incomplete: publish any
+                        // completed fences (<50 us) and clear `REFRESH_DUE` without running `pump()`.
                         let _fences = Timer::new(Metric::TimerFences);
                         for (fence, value) in t.0.completed() {
                             crate::fence::sync_host(fence as This, value);
                         }
+                        note_timer_fence_sync();
+                        let _ = REFRESH_DUE.swap(false, Ordering::AcqRel);
+                        REFRESH_DEFERS.store(0, Ordering::Release);
+                    } else if (TITLE_WAITERS.load(Ordering::Acquire) > 0
+                        || (SUBMIT_IN_PROGRESS.load(Ordering::Acquire)
+                            && !matches!(self.kind, Metric::HoldTimer | Metric::HoldSubmit)))
+                        && REFRESH_DEFERS.fetch_add(1, Ordering::AcqRel) < MAX_CONSECUTIVE_DEFERS
+                    {
+                        // Cooperative yield (bounded to avoid starvation): publish completed fence
+                        // values now and defer heavy `pump()` work for up to 4 contended or
+                        // mid-submit lock drops so guest CPU threads are not hijacked for 15-20 ms.
+                        let _fences = Timer::new(Metric::TimerFences);
+                        for (fence, value) in t.0.completed() {
+                            crate::fence::sync_host(fence as This, value);
+                        }
+                        note_timer_fence_sync();
                         wake_timer = true;
                     } else if REFRESH_DUE.swap(false, Ordering::AcqRel) {
                         REFRESH_DEFERS.store(0, Ordering::Release);
@@ -1307,6 +1326,42 @@ fn with_title_untraced<R>(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerTickPlan {
+    /// Skip acquiring `TITLE` (nothing needs `pump()` and no fence sync is due).
+    Skip,
+    /// Acquire `TITLE` and publish completed fences only (<50 us, no `t.pump()`).
+    FenceOnly,
+    /// Acquire `TITLE`, publish completed fences, and run `t.pump()` if `refresh_should_pump`.
+    FullRefresh,
+}
+
+fn timer_tick_plan(
+    pending: bool,
+    refresh_due: bool,
+    pump_needed: bool,
+    all_fences_pending: bool,
+    fence_wait: bool,
+    fence_sync_due: bool,
+    coalesce_yield: bool,
+) -> TimerTickPlan {
+    if !pending && !refresh_due {
+        return TimerTickPlan::Skip;
+    }
+    if pump_needed && !all_fences_pending && !coalesce_yield {
+        return TimerTickPlan::FullRefresh;
+    }
+    if refresh_due || fence_wait || fence_sync_due {
+        TimerTickPlan::FenceOnly
+    } else {
+        TimerTickPlan::Skip
+    }
+}
+
+fn submit_worker_has_queued() -> bool {
+    submit_worker().is_some_and(|w| w.depth.load(Ordering::Acquire) > 0)
+}
+
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
 /// (titles read a fence's value from memory), without a call of the title's to drive it.
 /// Unless `BAREMETAL_TIMER_NONBLOCK=0`, a tick while another thread holds [`TITLE`] marks
@@ -1333,19 +1388,28 @@ fn start_timer() {
                     frame_time::count(Metric::TimerSkipped, 1);
                     continue;
                 }
-                // Skip TITLE when nothing needs pump and fence sync was recent (avoids
-                // hold_timer from 27× empty fence sweeps/frame). Never suppress a due refresh
-                // or an imminent-submit yield path that still needs pump.
-                if nonblock
-                    && pending
-                    && !REFRESH_DUE.load(Ordering::Acquire)
-                    && !TIMER_FENCE_WAIT.load(Ordering::Acquire)
-                    && !timer_fence_sync_due()
-                    && (!TIMER_PUMP_NEEDED.load(Ordering::Acquire)
-                        || super::fence_access::timer_pump_all_fences_pending()
-                        || (super::timer_wake::coalesce_pump()
-                            && super::timer_wake::SubmitHandoff::imminent()))
-                {
+                let refresh_due = REFRESH_DUE.load(Ordering::Acquire);
+                let pump_needed = TIMER_PUMP_NEEDED.load(Ordering::Acquire);
+                let all_fences_pending =
+                    pump_needed && super::fence_access::timer_pump_all_fences_pending();
+                let submit_active = super::timer_wake::coalesce_pump()
+                    && (super::timer_wake::SubmitHandoff::imminent()
+                        || (submit_worker_has_queued()
+                            && !SUBMIT_PACING.load(Ordering::Acquire)));
+                let coalesce_yield = submit_active
+                    && pump_needed
+                    && !all_fences_pending
+                    && !TIMER_PRELOCK_YIELDED.swap(true, Ordering::AcqRel);
+                let plan = timer_tick_plan(
+                    pending,
+                    refresh_due,
+                    pump_needed,
+                    all_fences_pending,
+                    TIMER_FENCE_WAIT.load(Ordering::Acquire),
+                    timer_fence_sync_due(),
+                    coalesce_yield,
+                );
+                if nonblock && plan == TimerTickPlan::Skip {
                     frame_time::count(Metric::TimerSkipped, 1);
                     continue;
                 }
@@ -1360,7 +1424,7 @@ fn start_timer() {
                     REFRESH_DUE.store(false, Ordering::Release);
                     if let Some(t) = guard.as_mut() {
                         frame_time::count(Metric::TimerTicks, 1);
-                        refresh(&mut t.0);
+                        refresh_with_mode(&mut t.0, plan == TimerTickPlan::FullRefresh);
                     }
                     drop(guard);
                     if lock_traced() {
@@ -1372,7 +1436,7 @@ fn start_timer() {
                     let got = std::time::Instant::now();
                     if let Some(t) = guard.as_mut() {
                         frame_time::count(Metric::TimerTicks, 1);
-                        refresh(&mut t.0);
+                        refresh_with_mode(&mut t.0, plan == TimerTickPlan::FullRefresh);
                     }
                     drop(guard);
                     if lock_traced() {
@@ -1386,8 +1450,9 @@ fn start_timer() {
 fn refresh_should_pump<B: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
     t: &mut Title<B>,
 ) -> bool {
-    !super::timer_wake::coalesce_pump()
-        || t.timer_should_pump(super::timer_wake::SubmitHandoff::imminent())
+    let submit_imminent = super::timer_wake::SubmitHandoff::imminent()
+        || (submit_worker_has_queued() && !SUBMIT_PACING.load(Ordering::Acquire));
+    !super::timer_wake::coalesce_pump() || t.timer_should_pump(submit_imminent)
 }
 
 /// Fence-only timer ticks may skip `TITLE` for a few ms when nothing is waiting on values.
@@ -1409,12 +1474,31 @@ fn note_timer_fence_sync() {
     TIMER_LAST_FENCE_NS.store(now, Ordering::Relaxed);
 }
 
+fn publish_completed_fences(t: &mut MetalTitle) {
+    let _fences = Timer::new(Metric::TimerFences);
+    for (fence, value) in t.completed() {
+        crate::fence::sync_host(fence as This, value);
+    }
+    note_timer_fence_sync();
+}
+
 fn refresh(t: &mut MetalTitle) {
+    refresh_with_mode(t, true);
+}
+
+fn refresh_with_mode(t: &mut MetalTitle, allow_pump: bool) {
     super::pump_offlock::clear_deferred();
-    let pumped = refresh_should_pump(t);
+    // Publish already-completed fences BEFORE `t.pump()` (<50 us) so CPU fence waiters never
+    // stall behind a 10-36 ms `t.pump()` execute pass.
+    let pre_fences = t.timer_fence_wait_needed() || timer_fence_sync_due();
+    if pre_fences {
+        publish_completed_fences(t);
+    }
+    let pumped = allow_pump && refresh_should_pump(t);
     if pumped {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
+        TIMER_PRELOCK_YIELDED.store(false, Ordering::Release);
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
@@ -1450,14 +1534,10 @@ fn refresh(t: &mut MetalTitle) {
             }
         }
     }
-    // After a pump, always publish fence values. Fence-only ticks rate-limit when nothing waits.
-    let fence_due = pumped || t.timer_fence_wait_needed() || timer_fence_sync_due();
-    if fence_due {
-        let _fences = Timer::new(Metric::TimerFences);
-        for (fence, value) in t.completed() {
-            crate::fence::sync_host(fence as This, value);
-        }
-        note_timer_fence_sync();
+    // Re-publish fences after `t.pump()` (CPU-paid fills or synchronous signals may have raised a
+    // fence), or when `!pre_fences` and a fence sync became due.
+    if pumped || (!pre_fences && (t.timer_fence_wait_needed() || timer_fence_sync_due())) {
+        publish_completed_fences(t);
     }
 }
 
@@ -2363,7 +2443,17 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
     let _coalesce = SubmitPumpCoalesce(super::pump_offlock::begin_coalesce());
     // Cap mid-frame global CB flights strictly outside `TITLE.lock()` (single atomic load fast path
     // below 42; drains to 38 when a single heavy frame approaches AGX's ~48-CB cliff).
-    baremetal_metal::gfx::pace_submit_flights();
+    {
+        struct SubmitPacingGuard;
+        impl Drop for SubmitPacingGuard {
+            fn drop(&mut self) {
+                SUBMIT_PACING.store(false, Ordering::Release);
+            }
+        }
+        SUBMIT_PACING.store(true, Ordering::Release);
+        let _pacing = SubmitPacingGuard;
+        baremetal_metal::gfx::pace_submit_flights();
+    }
     struct SubmitInProgressGuard;
     impl Drop for SubmitInProgressGuard {
         fn drop(&mut self) {
@@ -2373,7 +2463,10 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
     SUBMIT_IN_PROGRESS.store(true, Ordering::Release);
     let _submit_in_progress = SubmitInProgressGuard;
     fence_access::prepare_queue(queue as usize);
+    // Arm SubmitHandoff after `pace_submit_flights()` so the timer coalesces at most one tick
+    // across off-lock probe/prepare while never starving a submit waiting on GPU CB completions.
     let mut handoff = super::timer_wake::SubmitHandoff::default();
+    handoff.arm();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`), outside [`production_paths`].
@@ -2567,18 +2660,15 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
             // Coalesced Signals only arrive from the submit worker (unlocked sync already done).
             t.submit_with_signals(queue as usize, segments, signals);
         }
-        // `submit_*` above already ran `t.pump()`. When PUMP_OFFLOCK deferred a refresh during
-        // `HoldSync` (or `REFRESH_DUE` arrived mid-submit), publish completed fences here and
-        // clear `DEFERRED` so `SubmitPumpCoalesce::drop` skips a duplicate `HoldTimer` re-lock.
-        if super::pump_offlock::enabled()
-            && (super::pump_offlock::deferred() || REFRESH_DUE.load(Ordering::Acquire))
-        {
-            let _fences = Timer::new(Metric::TimerFences);
-            for (fence, value) in t.completed() {
-                crate::fence::sync_host(fence as This, value);
-            }
-            note_timer_fence_sync();
+        // `submit_*` above already ran `t.pump()`. Reset the pre-lock timer yield allowance, and
+        // when `REFRESH_DUE` (or a PUMP_OFFLOCK defer) arrived mid-submit, publish completed fences
+        // here and clear the flags so neither `TitleGuard::drop` nor `SubmitPumpCoalesce::drop`
+        // runs a duplicate `t.pump()`.
+        TIMER_PRELOCK_YIELDED.store(false, Ordering::Release);
+        if REFRESH_DUE.load(Ordering::Acquire) || super::pump_offlock::deferred() {
+            publish_completed_fences(t);
             REFRESH_DUE.store(false, Ordering::Release);
+            REFRESH_DEFERS.store(0, Ordering::Release);
             super::pump_offlock::clear_deferred();
         }
         t.finish_submission_names(named);
@@ -10726,6 +10816,108 @@ fn submit_handoff_suppresses_timer_pump_when_completion_wake_enabled() {
     t.pump();
     drop(handoff);
     assert!(!super::timer_wake::SubmitHandoff::imminent());
+}
+
+#[cfg(test)]
+#[test]
+fn timer_tick_plan_coalesces_pending_fences_and_bounds_submit_yield_without_starvation() {
+    // Idle with no due refresh: skip TITLE entirely.
+    assert_eq!(
+        timer_tick_plan(false, false, false, false, false, false, false),
+        TimerTickPlan::Skip
+    );
+    // All held queue heads still waiting on incomplete Metal fences, no fence sync due: skip.
+    assert_eq!(
+        timer_tick_plan(true, false, true, true, false, false, false),
+        TimerTickPlan::Skip
+    );
+    // All held queue heads still waiting on incomplete Metal fences, but guest fence wait or
+    // periodic sync is due: FenceOnly (publish completed fences without invoking `t.pump()`).
+    assert_eq!(
+        timer_tick_plan(true, false, true, true, true, false, false),
+        TimerTickPlan::FenceOnly
+    );
+    assert_eq!(
+        timer_tick_plan(true, false, true, true, false, true, false),
+        TimerTickPlan::FenceOnly
+    );
+    // Ready held queue head during the single bounded submit-handoff yield tick: FenceOnly when
+    // fences are due, Skip otherwise.
+    assert_eq!(
+        timer_tick_plan(true, false, true, false, true, false, true),
+        TimerTickPlan::FenceOnly
+    );
+    assert_eq!(
+        timer_tick_plan(true, false, true, false, false, false, true),
+        TimerTickPlan::Skip
+    );
+    // Once the single yield tick is consumed (`coalesce_yield == false`), FullRefresh runs
+    // immediately so held work can never starve or deadlock.
+    assert_eq!(
+        timer_tick_plan(true, false, true, false, true, false, false),
+        TimerTickPlan::FullRefresh
+    );
+    // Explicit REFRESH_DUE with all fences pending still publishes fences (FenceOnly), while
+    // ready held work runs FullRefresh.
+    assert_eq!(
+        timer_tick_plan(true, true, true, true, false, false, false),
+        TimerTickPlan::FenceOnly
+    );
+    assert_eq!(
+        timer_tick_plan(true, true, true, false, false, false, false),
+        TimerTickPlan::FullRefresh
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_with_mode_publishes_fences_in_fence_only_mode_and_resets_prelock_yield_on_pump() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let iid = crate::object::guid(
+        0x0a753dcf,
+        0xc4d8,
+        0x4b91,
+        [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    );
+    let mut fence = std::ptr::null();
+    assert_eq!(
+        crate::fence::create(std::ptr::null(), 0, 0, &iid, &mut fence),
+        crate::object::S_OK
+    );
+    let ran = with_title(|t| {
+        t.signal_cpu(fence as usize, 0, 77);
+        assert_eq!(crate::fence::value(fence), 0);
+
+        // Fence-only refresh (`allow_pump = false`) must still publish completed fences promptly
+        // without pumping a held queue or clearing `TIMER_PRELOCK_YIELDED`.
+        t.wait_queue(0x7210, fence as usize, 0, 78);
+        assert!(t.holds(), "unsatisfied fence wait must hold the queue");
+        TIMER_PRELOCK_YIELDED.store(true, Ordering::Release);
+        TIMER_LAST_FENCE_NS.store(0, Ordering::Release);
+        refresh_with_mode(t, false);
+        assert_eq!(
+            crate::fence::value(fence),
+            77,
+            "fence-only timer refresh must keep guest fence values fresh"
+        );
+        assert!(t.holds(), "unsatisfied wait stays held");
+
+        // Once the GPU raises the backend fence to 78, full refresh (`allow_pump = true`) pumps
+        // held work, publishes the new fence value, and resets `TIMER_PRELOCK_YIELDED`.
+        let backend_fence = t.fence(fence as usize, 0).unwrap();
+        baremetal_backend::backend::ComputeBackend::signal(&t.host.backend, &backend_fence, 78);
+        assert!(t.holds(), "queue remains held until refresh pumps it");
+        refresh_with_mode(t, true);
+        assert!(!t.holds(), "full refresh must pump satisfied held queue without deadlock");
+        assert_eq!(crate::fence::value(fence), 78, "full refresh must publish raised fence");
+        assert!(
+            !TIMER_PRELOCK_YIELDED.load(Ordering::Acquire),
+            "actual pump must reset TIMER_PRELOCK_YIELDED"
+        );
+        t.forget_fence(fence as usize);
+        fence_access::forget_fence(fence as usize);
+    });
+    assert!(ran.is_some());
 }
 
 #[cfg(test)]
