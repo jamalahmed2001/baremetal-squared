@@ -77,15 +77,15 @@ impl crate::dense::ViewKey for TextureObject {
 type HeapRef = (Res, Option<TextureObject>, crate::metal::Alive);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-const BUFFER_VIEWS: usize = 8192;
+const BUFFER_VIEWS: usize = 1024;
 const TEXTURE_VIEWS: usize = 128;
 const RETIRED_OBJECTS: usize = 4096;
 /// Upper bound for deferring dead sticky-residency reclamation mid-frame before forcing a sweep.
-const STICKY_DEFER_CAP: usize = 65536;
-/// Periodic sticky-residency sweep cadence (~120 frames at ~64 CBs/frame).
-const STICKY_SWEEP_INTERVAL: u32 = 120 * 64;
-/// Sweep sticky-retired entries when global Metal residency exceeds 80% of `recommendedMaxWorkingSetSize`.
-const STICKY_SWEEP_PCT: u64 = 80;
+const STICKY_DEFER_CAP: usize = 16384;
+/// Periodic sticky-residency sweep cadence (~8 frames at ~64 CBs/frame).
+const STICKY_SWEEP_INTERVAL: u32 = 8 * 64;
+/// Sweep sticky-retired entries when global Metal residency exceeds 60% of `recommendedMaxWorkingSetSize`.
+const STICKY_SWEEP_PCT: u64 = 60;
 pub(crate) const GATE_RING_ALIGN: usize = 256;
 const CLEAR_SCRATCH_CAP: usize = 64;
 type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
@@ -5631,7 +5631,6 @@ impl Metal {
         let render_on = crate::mtl4::mtl4_render_enabled();
         if !crate::mtl4::mtl4_enabled()
             || !guest.is_empty()
-            || self.trace_fails
             || self.pass_timing.is_some()
             || crate::pass_timing::asked()
             || self.gate_stats.is_some()

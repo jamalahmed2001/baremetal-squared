@@ -5404,7 +5404,10 @@ fn compile_wait_for(
 }
 
 fn compile_wait(t: &MetalTitle) -> std::time::Duration {
-    const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(20);
+    // Metal binary-archive deserialization takes 25-170 ms on complex mesh+pixel PSOs; 20 ms
+    // dropped 1,300+ mesh draws ("pop-in") whenever a single archived load exceeded 20 ms.
+    const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(200);
+    const MAX_PUT_OFF_BEFORE_CLIFF: u64 = 4;
     /// The frame last past its budget, and the pipelines put off before that.
     static PAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
     // BAREMETAL_PIPELINE_WAIT=1: wait like the BVH builder; crash-spent frames still get nothing.
@@ -5423,7 +5426,7 @@ fn compile_wait(t: &MetalTitle) -> std::time::Duration {
     if past.0 != frame {
         *past = (frame, t.shaders.put_off);
     }
-    if past.1 == t.shaders.put_off { ARCHIVED } else { left }
+    if t.shaders.put_off.saturating_sub(past.1) < MAX_PUT_OFF_BEFORE_CLIFF { ARCHIVED } else { left }
 }
 
 /// Whether a compile that crashed Metal's compiler spent the current frame ([`frame_left`] is

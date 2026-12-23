@@ -163,6 +163,7 @@ enum PsRange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PsPolicy {
+    cs_f16: bool,
     use_ps_denylist: bool,
     range: PsRange,
     extra_exclude: Vec<String>,
@@ -235,8 +236,17 @@ fn parse_ps_policy(raw: &str) -> Option<Policy> {
     } else {
         (raw, Vec::new())
     };
+    if base.eq_ignore_ascii_case("denylist_cs_w32_ps_safe") {
+        return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: false,
+            use_ps_denylist: true,
+            range: PsRange::All,
+            extra_exclude,
+        }));
+    }
     if base.eq_ignore_ascii_case("denylist_cs_ps_safe") {
         return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: true,
             use_ps_denylist: true,
             range: PsRange::All,
             extra_exclude,
@@ -244,6 +254,7 @@ fn parse_ps_policy(raw: &str) -> Option<Policy> {
     }
     if base.eq_ignore_ascii_case("denylist_cs_ps_unsafe") && !extra_exclude.is_empty() {
         return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: true,
             use_ps_denylist: false,
             range: PsRange::All,
             extra_exclude,
@@ -252,6 +263,7 @@ fn parse_ps_policy(raw: &str) -> Option<Policy> {
     if let Some(spec) = strip_prefix_ignore_ascii_case(base, "denylist_cs_ps_range:") {
         let range = parse_ps_range_percent(spec)?;
         return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: true,
             use_ps_denylist: false,
             range,
             extra_exclude,
@@ -260,6 +272,7 @@ fn parse_ps_policy(raw: &str) -> Option<Policy> {
     if let Some(spec) = strip_prefix_ignore_ascii_case(base, "denylist_cs_ps_hex:") {
         let range = parse_ps_range_hex(spec)?;
         return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: true,
             use_ps_denylist: false,
             range,
             extra_exclude,
@@ -274,6 +287,7 @@ fn parse_ps_policy(raw: &str) -> Option<Policy> {
             return None;
         };
         return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: true,
             use_ps_denylist: false,
             range,
             extra_exclude,
@@ -283,6 +297,7 @@ fn parse_ps_policy(raw: &str) -> Option<Policy> {
         && let Some(ex_raw) = strip_prefix_ignore_ascii_case(base, "ps_exclude:")
     {
         return Some(Policy::DenylistPs(PsPolicy {
+            cs_f16: true,
             use_ps_denylist: false,
             range: PsRange::All,
             extra_exclude: parse_hex_prefix_list(ex_raw)?,
@@ -333,6 +348,7 @@ fn parse_policy(value: Option<&str>) -> Policy {
     }
     // Fail closed on malformed PS selector syntax so a typo never falls through to Custom.
     if strip_prefix_ignore_ascii_case(raw, "denylist_cs_ps").is_some()
+        || strip_prefix_ignore_ascii_case(raw, "denylist_cs_w32_ps").is_some()
         || strip_prefix_ignore_ascii_case(raw, "ps_half:").is_some()
         || strip_prefix_ignore_ascii_case(raw, "ps_exclude:").is_some()
     {
@@ -397,6 +413,7 @@ fn env_policy() -> &'static Policy {
             }
             Policy::DenylistPs(ps) => {
                 tracing::info!(
+                    cs_f16 = ps.cs_f16,
                     use_ps_denylist = ps.use_ps_denylist,
                     range = ?ps.range,
                     excluded = EXCLUDED_SHADERS.len(),
@@ -504,7 +521,7 @@ fn match_policy_for_stage(
                 return None;
             }
             match stage {
-                ContainerStage::Cs => Some((true, true)),
+                ContainerStage::Cs => Some((ps.cs_f16, true)),
                 ContainerStage::Ps => {
                     if ps.use_ps_denylist && is_ps_excluded(hash) {
                         return None;

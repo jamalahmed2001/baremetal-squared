@@ -950,7 +950,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
-            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            cold_heap_evict: match std::env::var("BAREMETAL_COLD_HEAP_EVICT").ok().as_deref() {
+                Some("0") | Some("off") | Some("false") => false,
+                Some("1") | Some("on") | Some("true") => true,
+                _ => std::env::var("BAREMETAL_METAL_TEXTURE_BUDGET_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|mb| mb > 0),
+            },
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: Default::default(),
