@@ -1129,7 +1129,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: Option<&Rc<NativeHeap<B>>>,
         p: &mut super::Prep<B>,
         bufs: &mut Vec<Rc<B::Buffer>>,
+        cache: Option<&mut super::SubArgCache<B>>,
     ) -> Result<(), String> {
+        let heap_ptr = heap.map(Rc::as_ptr).unwrap_or(std::ptr::null());
+        if let Some(c) = cache.as_ref()
+            && let Some((ptr, buf, gpu)) = &c.sampler_words
+            && *ptr == heap_ptr
+        {
+            bufs.push(buf.clone());
+            p.root = std::mem::take(&mut p.root).address(*gpu);
+            return Ok(());
+        }
         let table = match heap {
             Some(h) => self.sampler_words(h)?,
             None => self.empty_sampler_words()?,
@@ -1137,6 +1147,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
+        if let Some(c) = cache {
+            c.sampler_words = Some((heap_ptr, table.buf.clone(), gpu));
+        }
         Ok(())
     }
 }
