@@ -503,6 +503,10 @@ pub(crate) struct Mtl4Queue {
     /// Dedicated residency set containing `tlab` + `index_type_consts`, attached to the MTL4 queue.
     #[allow(dead_code)]
     tlab_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    /// Long-lived heap/RT residency sets attached ONCE to `self.queue` (never per-CB!).
+    queue_residency_sets: Vec<usize>,
+    #[allow(dead_code)]
+    retained_queue_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     pub(crate) completion_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     completion_value: u64,
     /// Last `queue.2` order sequence signaled by this `MTL4CommandQueue` so consecutive Metal 4
@@ -711,6 +715,8 @@ impl Mtl4Queue {
             tlab,
             index_type_consts,
             tlab_set,
+            queue_residency_sets: Vec::new(),
+            retained_queue_sets: Vec::new(),
             completion_event,
             completion_value: 0,
             last_order_seq: 0,
@@ -825,6 +831,20 @@ impl Mtl4Queue {
         // SAFETY: both pointers are live Metal objects; selector verified in MTL4CommandQueue.h.
         unsafe {
             bm_mtl4_queue_add_residency_set(self.queue_raw, as_void(set));
+        }
+    }
+
+    /// Attach a long-lived residency set (`heap_set`, `rt_set`) ONCE to `self.queue` instead of
+    /// per-CB `useResidencySet:` (which forces AGX to page 10+ GiB on every command buffer).
+    pub(crate) fn ensure_queue_residency_set(
+        &mut self,
+        set: &Retained<ProtocolObject<dyn MTLResidencySet>>,
+    ) {
+        let key = Retained::as_ptr(set) as *const u8 as usize;
+        if !self.queue_residency_sets.contains(&key) {
+            self.add_residency_set(set);
+            self.queue_residency_sets.push(key);
+            self.retained_queue_sets.push(set.clone());
         }
     }
 
@@ -3108,27 +3128,29 @@ mod tests {
         let q = m.create_queue().expect("queue");
         let fence = m.create_fence(0).expect("fence");
         let (src, src_base) = m.host_buffer(64).expect("src");
+        let (mid, mid_base) = m.host_buffer(64).expect("mid");
         let (dst, dst_base) = m.host_buffer(64).expect("dst");
         // SAFETY: fresh 64-byte shared host buffers.
         unsafe {
-            std::ptr::write_bytes(src_base, 0, 64);
+            std::ptr::write_bytes(src_base, 0xAB, 64);
+            std::ptr::write_bytes(mid_base, 0, 64);
             std::ptr::write_bytes(dst_base, 0, 64);
         }
 
         let cbs_before = m.command_buffers();
         let m3_epoch_before = q.m3_submit_epoch();
 
-        // Submit 1 (no signals): stays open inside OpenBatch with zero CB commit yet.
-        let fill = [Pass::Blit(vec![BlitOp::Fill {
-            dst: (&src, src_base),
+        // Submit 1 (no signals, no WriteValue Fill): stays open inside OpenBatch with zero CB commit yet.
+        let copy1 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&mid, mid_base),
             len: 64,
-            value: 0xAB,
         }])];
         m.submit_passes(
             &q,
             &PassSubmission {
                 waits: &[],
-                passes: &fill,
+                passes: &copy1,
                 signals: &[],
             },
         )
@@ -3145,7 +3167,7 @@ mod tests {
 
         // Submit 2 (with signal): appends into the SAME CB and flushes immediately on signal.
         let copy = [Pass::Blit(vec![BlitOp::Copy {
-            src: (&src, src_base),
+            src: (&mid, mid_base),
             dst: (&dst, dst_base),
             len: 64,
         }])];

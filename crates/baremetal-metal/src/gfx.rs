@@ -6679,18 +6679,10 @@ impl Metal {
         batch.add_transient_ptrs(&collector.ptrs);
         mtl4.retain_batch_for_active_slot(collector.retained);
         for set in &heap_sets {
-            if batch.needs_residency_set(set) {
-                mtl4.use_residency_set_on_cb(set);
-                // SAFETY: `MTLResidencySet` protocol object is an `AnyObject`.
-                mtl4.retain_for_active_slot(unsafe { Retained::cast_unchecked(set.clone()) });
-            }
+            mtl4.ensure_queue_residency_set(set);
         }
-        if let Some((_, ref rt_set)) = rt_bind
-            && batch.needs_residency_set(rt_set)
-        {
-            mtl4.use_residency_set_on_cb(rt_set);
-            // SAFETY: `MTLResidencySet` protocol object is an `AnyObject`.
-            mtl4.retain_for_active_slot(unsafe { Retained::cast_unchecked(rt_set.clone()) });
+        if let Some((_, ref rt_set)) = rt_bind {
+            mtl4.ensure_queue_residency_set(rt_set);
         }
 
         let mut compute_dispatches_count: u64 = 0;
@@ -7215,10 +7207,12 @@ impl Metal {
         }
 
         // Accumulate CPU-recovery fills, take guest ownership, and advance pass count.
+        let mut has_fill = false;
         for pass in work.passes {
             if let Pass::Blit(ops) = pass {
                 for op in ops {
                     if let BlitOp::Fill { dst, len, value } = op {
+                        has_fill = true;
                         batch.owed_fills.push((
                             dst.0.buf.clone(),
                             dst.1 as usize - dst.0.base as usize,
@@ -7270,10 +7264,12 @@ impl Metal {
                 .set(self.gate_dispatches.get() + gate_dispatches_count);
         }
 
-        // Trigger #2: Immediately flush after encoding if `work.signals` is non-empty, if batching
-        // is disabled, or if leaving QFO (`queue.fence_started()`).
+        // Trigger #2: Immediately flush after encoding if `work.signals` is non-empty, if a
+        // `BlitOp::Fill` (`WriteValueImmediate` cross-queue sync) was encoded, if batching is
+        // disabled, or if leaving QFO (`queue.fence_started()`).
         let must_flush = !crate::mtl4::mtl4_batch_enabled()
             || !work.signals.is_empty()
+            || has_fill
             || queue.fence_started();
         if must_flush {
             match self.flush_mtl4_open_batch_locked(queue, mtl4, work.signals) {
