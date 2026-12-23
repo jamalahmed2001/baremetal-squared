@@ -124,6 +124,8 @@ impl HeapWriteBatch<'_> {
             }
             return;
         };
+        self.heap
+            .set_typed_range(index, Heap::typed_range_from_words(entry.words, new_view.is_some()));
         if wrote {
             self.entry_writes += 1;
             if self.trace_mirrors {
@@ -195,6 +197,7 @@ impl HeapWriteBatch<'_> {
             None,
             false,
         );
+        self.heap.set_typed_range(index, None);
         let overflow_metrics = (self.heap.set.is_some()
             && (dense.retired_views() > RETIRED_OBJECTS || dense.retired() > RETIRED_OBJECTS))
             .then(|| self.heap.capture_dense_metrics(dense))

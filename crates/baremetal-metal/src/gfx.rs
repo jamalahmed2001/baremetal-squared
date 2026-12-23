@@ -799,6 +799,151 @@ const UNIFORMS: usize = 5;
 const VERTEX_BUFFERS: usize = 6;
 const STAGE_IN_ATTRIBUTES: usize = 11;
 
+const TYPED_PAGE_SHIFT: u32 = 16;
+const TYPED_LARGE_MAX_PAGES: u64 = 16;
+const TYPED_QUERY_MAX_PAGES: u64 = 256;
+
+/// Spatial index of live `TypeTextureBuffer` heap slots (`words[0] != 0 && words[1] != 0`)
+/// keyed by 64 KiB GPU-VA pages (`<= 1 MiB`) plus a fallback map for `> 1 MiB` views.
+#[derive(Default)]
+pub(super) struct TypedRangeIndex {
+    slot_ranges: FastMap<usize, (u64, u64)>,
+    page_slots: FastMap<u64, Vec<usize>>,
+    large_slots: FastMap<usize, (u64, u64)>,
+}
+
+impl TypedRangeIndex {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.slot_ranges.len()
+    }
+
+    #[inline]
+    fn page_span(start: u64, end: u64) -> Option<(u64, u64, u64)> {
+        if end <= start {
+            return None;
+        }
+        let first = start >> TYPED_PAGE_SHIFT;
+        let last = (end - 1) >> TYPED_PAGE_SHIFT;
+        let count = last.saturating_sub(first).saturating_add(1);
+        Some((first, last, count))
+    }
+
+    fn remove_from_buckets(&mut self, slot: usize, old_s: u64, old_e: u64) {
+        let Some((first, last, count)) = Self::page_span(old_s, old_e) else {
+            return;
+        };
+        if count > TYPED_LARGE_MAX_PAGES {
+            self.large_slots.remove(&slot);
+            return;
+        }
+        for page in first..=last {
+            if let std::collections::hash_map::Entry::Occupied(mut occ) =
+                self.page_slots.entry(page)
+            {
+                let v = occ.get_mut();
+                if let Some(pos) = v.iter().position(|&s| s == slot) {
+                    v.swap_remove(pos);
+                }
+                if v.is_empty() {
+                    occ.remove();
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_slot(&mut self, slot: usize, range: Option<(u64, u64)>) {
+        // Zero-byte intervals cannot overlap any written range (`overlaps_sorted` rejects `s >= e`).
+        let range = range.filter(|&(s, e)| e > s);
+        if self.slot_ranges.get(&slot).copied() == range {
+            return;
+        }
+        if let Some((old_s, old_e)) = self.slot_ranges.remove(&slot) {
+            self.remove_from_buckets(slot, old_s, old_e);
+        }
+        let Some((s, e)) = range else {
+            return;
+        };
+        self.slot_ranges.insert(slot, (s, e));
+        if let Some((first, last, count)) = Self::page_span(s, e) {
+            if count > TYPED_LARGE_MAX_PAGES {
+                self.large_slots.insert(slot, (s, e));
+            } else {
+                for page in first..=last {
+                    self.page_slots.entry(page).or_default().push(slot);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear(&mut self) {
+        self.slot_ranges.clear();
+        self.page_slots.clear();
+        self.large_slots.clear();
+    }
+
+    /// Visits every typed-buffer slot whose `[ts, te)` overlaps sorted, non-overlapping `written`.
+    /// Fails closed (`false`) if `written` exceeds `TYPED_QUERY_MAX_PAGES` total pages or `f` returns `false`.
+    pub(super) fn for_each_overlapping_slot(
+        &self,
+        written: &[(u64, u64)],
+        mut f: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if self.slot_ranges.is_empty() || written.is_empty() {
+            return true;
+        }
+        let mut total_pages = 0u64;
+        for &(ws, we) in written {
+            let Some((_, _, count)) = Self::page_span(ws, we) else {
+                continue;
+            };
+            total_pages = total_pages.saturating_add(count);
+            if total_pages > TYPED_QUERY_MAX_PAGES {
+                return false;
+            }
+        }
+        if total_pages == 0 {
+            return true;
+        }
+        let mut seen: Vec<usize> = Vec::new();
+        for &(ws, we) in written {
+            let Some((first, last, _)) = Self::page_span(ws, we) else {
+                continue;
+            };
+            for page in first..=last {
+                let Some(slots) = self.page_slots.get(&page) else {
+                    continue;
+                };
+                for &slot in slots {
+                    let Some(&(ts, te)) = self.slot_ranges.get(&slot) else {
+                        return false;
+                    };
+                    if ts < we && ws < te && !seen.contains(&slot) {
+                        seen.push(slot);
+                        if !f(slot) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        for (&slot, &(ts, te)) in &self.large_slots {
+            if ts >= te {
+                continue;
+            }
+            let idx = written.partition_point(|&(_, iv_end)| iv_end <= ts);
+            if idx < written.len() && written[idx].0 < te && !seen.contains(&slot) {
+                seen.push(slot);
+                if !f(slot) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 pub struct Heap {
     buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     contents: NonNull<[u64; 3]>,
@@ -816,6 +961,10 @@ pub struct Heap {
     refs: RefCell<FastMap<usize, Rc<HeapRef>>>,
     /// Entries holding a typed buffer view.
     typed_views: Cell<usize>,
+    /// Spatial range index of live `TypeTextureBuffer` slots (`words[0] != 0 && words[1] != 0`).
+    typed_ranges: RefCell<TypedRangeIndex>,
+    /// Cached `typed_ranges.len()` so non-typed writes skip borrowing `typed_ranges` when empty.
+    typed_ranges_count: Cell<usize>,
     /// The distinct allocations `refs` names, by raw `MTLResource` pointer, with how many entries
     /// name each: the desired membership of `set`, reconciled only at commit.
     /// Removed objects stay in `retired` until commit; without a set each is named once per encoder.
@@ -939,6 +1088,32 @@ impl Heap {
     #[inline]
     pub(super) fn contents_ptr(&self) -> *mut [u64; 3] {
         self.contents.as_ptr()
+    }
+
+    #[inline]
+    pub(super) fn typed_range_from_words(words: [u64; 3], has_view: bool) -> Option<(u64, u64)> {
+        if has_view && words[0] != 0 && words[1] != 0 {
+            let start = words[0];
+            let end = start.saturating_add(u64::from(words[2] as u32));
+            (end > start).then_some((start, end))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_typed_range(&self, index: usize, range: Option<(u64, u64)>) {
+        if range.is_none() && self.typed_ranges_count.get() == 0 {
+            return;
+        }
+        let mut tr = self.typed_ranges.borrow_mut();
+        tr.set_slot(index, range);
+        self.typed_ranges_count.set(tr.len());
+    }
+
+    #[inline]
+    pub(super) fn has_typed_buffer_views(&self) -> bool {
+        self.typed_ranges_count.get() != 0
     }
 
     #[inline]
@@ -1078,6 +1253,8 @@ impl Heap {
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
+            typed_ranges: RefCell::default(),
+            typed_ranges_count: Cell::new(0),
             alloc_counts: RefCell::default(),
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
@@ -2876,6 +3053,7 @@ impl Metal {
             }
             any_ro |= dense.is_read_only(index);
             let change = dense.set_entry(index, None, || unreachable!("nothing is named"), None, false);
+            heap.set_typed_range(index, None);
             agg.added |= change.added;
             agg.retired |= change.retired;
             agg.needs_add |= change.needs_add;
@@ -2953,6 +3131,7 @@ impl Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return;
             };
+            heap.set_typed_range(index, Heap::typed_range_from_words(words, new_view.is_some()));
             if !view_changed
                 && !change.added
                 && !change.retired
@@ -2988,8 +3167,10 @@ impl Metal {
         unsafe { slot_ptr.write(words); }
         self.count(|c| c.entry_writes += 1);
         if heap.trace_mirrors { frame_time::count(kind, 1); }
+        let added_typed = keep.is_some_and(|r| r.1.is_some());
         if same_allocation && same_view {
             drop(refs);
+            heap.set_typed_range(index, Heap::typed_range_from_words(words, added_typed));
             heap.note_entry(index, new_id.is_some() && !can_write, false);
             return;
         }
@@ -3000,12 +3181,12 @@ impl Metal {
                 keep.map(|r| (new_id.expect("allocation"), &r.0)))
         };
         if let Some((id, _)) = &retired { heap.raw_buffers.borrow_mut().remove(id); }
-        let added_typed = keep.is_some_and(|r| r.1.is_some());
         let old = match keep {
             Some(r) => refs.insert(index, Rc::clone(r)),
             None => refs.remove(&index),
         };
         drop(refs);
+        heap.set_typed_range(index, Heap::typed_range_from_words(words, added_typed));
         heap.note_entry(index, new_id.is_some() && !can_write, added || retired.is_some());
         let removed_typed = old.as_ref().is_some_and(|r| r.1.is_some());
         if added_typed != removed_typed {
@@ -3088,6 +3269,8 @@ impl Metal {
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
+            typed_ranges: RefCell::default(),
+            typed_ranges_count: Cell::new(0),
             alloc_counts: RefCell::default(),
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
@@ -3812,6 +3995,7 @@ impl ResourceBackend for Metal {
                 return;
             }
             self.bind_dense_buffer(heap, index, allocation, id, &buffer.alive, dense);
+            heap.set_typed_range(index, None);
             return;
         }
         if heap.fast_buffers {
@@ -3855,7 +4039,16 @@ impl ResourceBackend for Metal {
     }
 
     fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
+        let had_typed_ranges = heap.has_typed_buffer_views();
+        let prev_typed = heap.typed_views.get();
         self.write_raw_batch(heap, entries);
+        if had_typed_ranges && heap.typed_views.get() != prev_typed {
+            let mut tr = heap.typed_ranges.borrow_mut();
+            for e in entries {
+                tr.set_slot(e.index, None);
+            }
+            heap.typed_ranges_count.set(tr.len());
+        }
     }
 
     fn write_typed_buffer(
@@ -3984,6 +4177,7 @@ impl ResourceBackend for Metal {
             if same_entry {
                 let changed = dense.set_read_only(index, false);
                 drop(dense);
+                heap.set_typed_range(index, Heap::typed_range_from_words(words, true));
                 if changed { heap.slices_dirty.set(true); }
                 return true;
             }
@@ -3997,6 +4191,7 @@ impl ResourceBackend for Metal {
             );
             let metrics = heap.capture_dense_metrics(&dense);
             drop(dense);
+            heap.set_typed_range(index, Heap::typed_range_from_words(words, true));
             heap.finish_dense_change(self, change, was_ro, metrics);
             return true;
         }
@@ -4052,6 +4247,7 @@ impl ResourceBackend for Metal {
             if same_ref {
                 let changed = dense.set_read_only(index, read_only);
                 drop(dense);
+                heap.set_typed_range(index, None);
                 if changed {
                     heap.slices_dirty.set(true);
                 }
@@ -4087,6 +4283,7 @@ impl ResourceBackend for Metal {
             );
             let metrics = heap.capture_dense_metrics(&dense);
             drop(dense);
+            heap.set_typed_range(index, None);
             heap.finish_dense_change(self, change, was_ro != read_only, metrics);
             return;
         }
