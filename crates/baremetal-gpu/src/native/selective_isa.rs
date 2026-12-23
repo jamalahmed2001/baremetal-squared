@@ -13,6 +13,13 @@
 //! - `denylist_cs_ps`: downgraded with a warning to `denylist_cs` (blanket PS `native_f16` flushes
 //!   skin/SSS subnormals under `HOST_DAZ=1` causing chalky-white skin and invalidates linked PS caches);
 //!   use `denylist_cs_ps_unsafe` only for explicit PS FP16 bisection.
+//! - `denylist_cs_ps_safe`: `denylist_cs` on `HwStage::Cs` + `native_f16` on `HwStage::Ps` excluding
+//!   both [`EXCLUDED_SHADERS`] and the curated [`PS_EXCLUDED_SHADERS`] skin/SSS/lighting/tonemap list.
+//! - PS bisection selectors (CS stays on `denylist_cs`; composable with `+ps_exclude:<hex>,...`):
+//!   - `denylist_cs_ps_range:<lo>..<hi>` (`0 <= lo < hi <= 100` uniform percentile buckets of PS hash).
+//!   - `denylist_cs_ps_hex:<lo>..<hi>` (hex prefix range, e.g. `00..80`, `45..46`, `8..` for `[0x8000.., u64::MAX]`).
+//!   - `ps_half:lo` / `ps_half:hi` (shorthand for `denylist_cs_ps_range:0..50` / `50..100`).
+//!   - `ps_exclude:<hex>,<hex>` (`denylist_cs_ps_unsafe` minus the listed PS hex prefixes).
 //! - comma-separated hex prefixes (`[f16:|w32:|both:]<hex>`): custom CS-only override list.
 
 use std::sync::OnceLock;
@@ -123,10 +130,42 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0xfa22_9615_e5c0_5580,
 ];
 
+/// Curated pixel-shader FP16 safety denylist (`denylist_cs_ps_safe`): character/ped skin & cloth
+/// G-buffer material passes (`textures/bake.rs`), 1x/frame fullscreen deferred lighting/SSS/sky
+/// passes, and HUD/compositor/tonemap passes whose FP16 subnormals flush under `HOST_DAZ=1`
+/// (chalky-white skin on frame 4500 seaplane cockpit) or overflow HDR/UI precision.
+/// Strictly sorted `u64` 16-hex BLAKE3 container prefixes, disjoint from [`EXCLUDED_SHADERS`].
+const PS_EXCLUDED_SHADERS: &[u64] = &[
+    0x08b1_3945_0415_cc8f, // 10.4 KB heavy material/character PS (~10x/frame)
+    0x111c_1918_f261_46c4, // ped/character skin & cloth G-buffer material PS (`textures/bake.rs`)
+    0x456f_02b5_2910_aabc, // 1x/frame fullscreen lighting/sky/SSS PS (`vertex e732a8b4bea4c0dd`)
+    0x6318_f669_e4f1_7d65, // 1x/frame 6.3 KB fullscreen lighting/SSS/post PS (`vertex 7affbd5bbaa830f3`)
+    0x87e1_b24c_2ba5_f304, // 1x/frame 21.6 KB fullscreen deferred lighting/SSS PS (`vertex dea09b0bb4ee04b3`)
+    0xa30d_2697_f0a0_f0b7, // ped/character skin & cloth G-buffer material PS (`textures/bake.rs`)
+    0xedc1_cad8_ffb7_9bc9, // HUD/compositor/tonemap UI PS (`vertex 58d926085fca4999`)
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContainerStage {
     Cs,
     Ps,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsRange {
+    /// Every non-excluded PS hash.
+    All,
+    /// Uniform percentile buckets `[lo, hi)` over the 64-bit hash space (`0 <= lo < hi <= 100`).
+    Percent(u8, u8),
+    /// Inclusive 64-bit hash-prefix interval `[lo, hi_inclusive]` for sub-1% bisection.
+    HexBounds { lo: u64, hi_inclusive: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PsPolicy {
+    use_ps_denylist: bool,
+    range: PsRange,
+    extra_exclude: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,7 +173,122 @@ enum Policy {
     Off,
     Allowlist { f16: bool, w32: bool },
     Denylist { f16: bool, w32: bool, include_ps: bool, downgraded_ps: bool },
+    /// CS uses `denylist_cs` (`f16+w32` outside `EXCLUDED_SHADERS`); PS uses `native_f16`
+    /// gated by [`PsPolicy`] (safe denylist and/or binary-search bisection selector).
+    DenylistPs(PsPolicy),
     Custom(Vec<(String, bool, bool)>),
+}
+
+fn parse_hex_prefix_list(raw: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !(8..=64).contains(&tok.len()) || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        out.push(tok.to_ascii_lowercase());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_hex_bound(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u64::from_str_radix(s, 16).ok()?;
+    let shift = (16 - s.len()) * 4;
+    Some(val << shift)
+}
+
+fn parse_ps_range_percent(spec: &str) -> Option<PsRange> {
+    let (lo_s, hi_s) = spec.split_once("..")?;
+    let lo: u8 = lo_s.trim().parse().ok()?;
+    let hi: u8 = hi_s.trim().parse().ok()?;
+    (lo < hi && hi <= 100).then_some(PsRange::Percent(lo, hi))
+}
+
+fn parse_ps_range_hex(spec: &str) -> Option<PsRange> {
+    let (lo_s, hi_s) = spec.split_once("..")?;
+    let lo = if lo_s.trim().is_empty() {
+        0
+    } else {
+        parse_hex_bound(lo_s)?
+    };
+    let hi_inclusive = if hi_s.trim().is_empty() {
+        u64::MAX
+    } else {
+        let hi_excl = parse_hex_bound(hi_s)?;
+        hi_excl.checked_sub(1)?
+    };
+    (lo <= hi_inclusive).then_some(PsRange::HexBounds { lo, hi_inclusive })
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+fn parse_ps_policy(raw: &str) -> Option<Policy> {
+    let (base, extra_exclude) = if let Some((b, rest)) = raw.split_once('+') {
+        let ex_raw = strip_prefix_ignore_ascii_case(rest.trim(), "ps_exclude:")?;
+        (b.trim(), parse_hex_prefix_list(ex_raw)?)
+    } else {
+        (raw, Vec::new())
+    };
+    if base.eq_ignore_ascii_case("denylist_cs_ps_safe") {
+        return Some(Policy::DenylistPs(PsPolicy {
+            use_ps_denylist: true,
+            range: PsRange::All,
+            extra_exclude,
+        }));
+    }
+    if base.eq_ignore_ascii_case("denylist_cs_ps_unsafe") && !extra_exclude.is_empty() {
+        return Some(Policy::DenylistPs(PsPolicy {
+            use_ps_denylist: false,
+            range: PsRange::All,
+            extra_exclude,
+        }));
+    }
+    if let Some(spec) = strip_prefix_ignore_ascii_case(base, "denylist_cs_ps_range:") {
+        let range = parse_ps_range_percent(spec)?;
+        return Some(Policy::DenylistPs(PsPolicy {
+            use_ps_denylist: false,
+            range,
+            extra_exclude,
+        }));
+    }
+    if let Some(spec) = strip_prefix_ignore_ascii_case(base, "denylist_cs_ps_hex:") {
+        let range = parse_ps_range_hex(spec)?;
+        return Some(Policy::DenylistPs(PsPolicy {
+            use_ps_denylist: false,
+            range,
+            extra_exclude,
+        }));
+    }
+    if let Some(half) = strip_prefix_ignore_ascii_case(base, "ps_half:") {
+        let range = if half.trim().eq_ignore_ascii_case("lo") {
+            PsRange::Percent(0, 50)
+        } else if half.trim().eq_ignore_ascii_case("hi") {
+            PsRange::Percent(50, 100)
+        } else {
+            return None;
+        };
+        return Some(Policy::DenylistPs(PsPolicy {
+            use_ps_denylist: false,
+            range,
+            extra_exclude,
+        }));
+    }
+    if extra_exclude.is_empty()
+        && let Some(ex_raw) = strip_prefix_ignore_ascii_case(base, "ps_exclude:")
+    {
+        return Some(Policy::DenylistPs(PsPolicy {
+            use_ps_denylist: false,
+            range: PsRange::All,
+            extra_exclude: parse_hex_prefix_list(ex_raw)?,
+        }));
+    }
+    None
 }
 
 fn parse_policy(value: Option<&str>) -> Policy {
@@ -173,6 +327,16 @@ fn parse_policy(value: Option<&str>) -> Policy {
     }
     if raw.eq_ignore_ascii_case("denylist_cs_ps_unsafe") {
         return Policy::Denylist { f16: true, w32: true, include_ps: true, downgraded_ps: false };
+    }
+    if let Some(p) = parse_ps_policy(raw) {
+        return p;
+    }
+    // Fail closed on malformed PS selector syntax so a typo never falls through to Custom.
+    if strip_prefix_ignore_ascii_case(raw, "denylist_cs_ps").is_some()
+        || strip_prefix_ignore_ascii_case(raw, "ps_half:").is_some()
+        || strip_prefix_ignore_ascii_case(raw, "ps_exclude:").is_some()
+    {
+        return Policy::Off;
     }
     let mut entries = Vec::new();
     for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -231,6 +395,16 @@ fn env_policy() -> &'static Policy {
                     );
                 }
             }
+            Policy::DenylistPs(ps) => {
+                tracing::info!(
+                    use_ps_denylist = ps.use_ps_denylist,
+                    range = ?ps.range,
+                    excluded = EXCLUDED_SHADERS.len(),
+                    ps_excluded = if ps.use_ps_denylist { PS_EXCLUDED_SHADERS.len() } else { 0 },
+                    extra_ps_excluded = ps.extra_exclude.len(),
+                    "BAREMETAL_SELECTIVE_F16_W32: selective CS+PS denylist/bisection ISA mode active"
+                );
+            }
             Policy::Custom(entries) => {
                 tracing::info!(
                     count = entries.len(),
@@ -271,14 +445,33 @@ fn is_compute_container(container: &[u8]) -> bool {
     container_stage(container) == Some(ContainerStage::Cs)
 }
 
+fn parse_hash_prefix_u64(hash: &str) -> Option<u64> {
+    let prefix = hash.get(..16)?;
+    u64::from_str_radix(prefix, 16).ok()
+}
+
 fn is_excluded(hash: &str) -> bool {
-    let Some(prefix) = hash.get(..16) else {
-        return false;
-    };
-    let Ok(val) = u64::from_str_radix(prefix, 16) else {
-        return false;
-    };
-    EXCLUDED_SHADERS.binary_search(&val).is_ok()
+    parse_hash_prefix_u64(hash).is_some_and(|val| EXCLUDED_SHADERS.binary_search(&val).is_ok())
+}
+
+fn is_ps_excluded(hash: &str) -> bool {
+    parse_hash_prefix_u64(hash).is_some_and(|val| PS_EXCLUDED_SHADERS.binary_search(&val).is_ok())
+}
+
+fn hash_in_ps_range(hash: &str, range: PsRange) -> bool {
+    match range {
+        PsRange::All => true,
+        PsRange::Percent(lo, hi) => {
+            let Some(val) = parse_hash_prefix_u64(hash) else {
+                return false;
+            };
+            let bucket = ((u128::from(val) * 100) >> 64) as u8;
+            bucket >= lo && bucket < hi
+        }
+        PsRange::HexBounds { lo, hi_inclusive } => {
+            parse_hash_prefix_u64(hash).is_some_and(|val| val >= lo && val <= hi_inclusive)
+        }
+    }
 }
 
 fn match_policy_for_stage(
@@ -304,6 +497,27 @@ fn match_policy_for_stage(
                 // Metal PS already runs at native SIMD width and `native_wave32` is CS-only.
                 ContainerStage::Ps if *include_ps && *f16 => Some((true, false)),
                 ContainerStage::Ps => None,
+            }
+        }
+        Policy::DenylistPs(ps) => {
+            if is_excluded(hash) {
+                return None;
+            }
+            match stage {
+                ContainerStage::Cs => Some((true, true)),
+                ContainerStage::Ps => {
+                    if ps.use_ps_denylist && is_ps_excluded(hash) {
+                        return None;
+                    }
+                    if ps
+                        .extra_exclude
+                        .iter()
+                        .any(|prefix| hash.starts_with(prefix.as_str()))
+                    {
+                        return None;
+                    }
+                    hash_in_ps_range(hash, ps.range).then_some((true, false))
+                }
             }
         }
         Policy::Custom(entries) => {
@@ -655,5 +869,161 @@ mod tests {
             linked_key_base,
             "denylist_cs must keep linked mesh+pixel cache key bit-identical to baseline"
         );
+
+        // `denylist_cs_ps_safe`: enables f16+w32 on CS, f16-only on non-excluded PS, leaves VS untouched.
+        let p_safe = parse_policy(Some("denylist_cs_ps_safe"));
+        let o_sp_cs = configure_with(&p_safe, &cs_a, base);
+        assert!(o_sp_cs.native_f16 && o_sp_cs.native_wave32);
+        let o_sp_ps = configure_with(&p_safe, &ps, base);
+        assert!(
+            o_sp_ps.native_f16 && !o_sp_ps.native_wave32,
+            "denylist_cs_ps_safe must enable native_f16 only on non-excluded PS"
+        );
+        let o_sp_vs = configure_with(&p_safe, &vs, base);
+        assert!(!o_sp_vs.native_f16 && !o_sp_vs.native_wave32);
+
+        // Composable `+ps_exclude:<hash_ps>` disables FP16 on that exact PS container while keeping CS active.
+        let p_safe_ex = parse_policy(Some(&format!("denylist_cs_ps_safe+ps_exclude:{hash_ps}")));
+        let o_ex_cs = configure_with(&p_safe_ex, &cs_a, base);
+        assert!(o_ex_cs.native_f16 && o_ex_cs.native_wave32);
+        let o_ex_ps = configure_with(&p_safe_ex, &ps, base);
+        assert!(
+            !o_ex_ps.native_f16 && !o_ex_ps.native_wave32,
+            "+ps_exclude must exclude the named PS hash while leaving CS enabled"
+        );
+    }
+
+    #[test]
+    fn ps_excluded_denylist_is_sorted_unique_and_disjoint() {
+        assert!(!PS_EXCLUDED_SHADERS.is_empty());
+        assert!(
+            PS_EXCLUDED_SHADERS.windows(2).all(|w| w[0] < w[1]),
+            "PS_EXCLUDED_SHADERS must be strictly sorted and unique for binary_search"
+        );
+        let p_safe = parse_policy(Some("denylist_cs_ps_safe"));
+        for &h in PS_EXCLUDED_SHADERS {
+            assert!(
+                EXCLUDED_SHADERS.binary_search(&h).is_err(),
+                "{h:016x} must not duplicate EXCLUDED_SHADERS"
+            );
+            let hex = format!("{h:016x}");
+            assert!(
+                ALLOWLIST.binary_search(&hex.as_str()).is_err(),
+                "{hex} must not appear in CS ALLOWLIST"
+            );
+            assert!(is_ps_excluded(&hex));
+            assert_eq!(
+                match_policy_for_stage(&p_safe, &hex, ContainerStage::Ps),
+                None,
+                "denylist_cs_ps_safe must exclude {hex} on PS"
+            );
+            assert_eq!(
+                match_policy_for_stage(&p_safe, &hex, ContainerStage::Cs),
+                Some((true, true)),
+                "PS_EXCLUDED_SHADERS must only block PS, not CS"
+            );
+        }
+        // Global EXCLUDED_SHADERS (e.g. targetless light-cluster PS) remain blocked on both stages.
+        for global in ["4273011b11446435", "5ad3a82b1c3cc63a", "c3f65a5eb6b8cbb3", "193dfd6c2b0480dd"] {
+            assert_eq!(match_policy_for_stage(&p_safe, global, ContainerStage::Ps), None);
+            assert_eq!(match_policy_for_stage(&p_safe, global, ContainerStage::Cs), None);
+        }
+        // Non-excluded G-buffer/foliage PS (e.g. fef8be53b868d7db, 2d0cace65bc05bb2) receives PS FP16.
+        for safe_ps in ["fef8be53b868d7db0000", "2d0cace65bc05bb20000", "62306a1922b106e80000"] {
+            assert_eq!(
+                match_policy_for_stage(&p_safe, safe_ps, ContainerStage::Ps),
+                Some((true, false)),
+                "denylist_cs_ps_safe must enable native_f16 (only) on safe PS {safe_ps}"
+            );
+        }
+    }
+
+    #[test]
+    fn ps_bisection_selectors_partition_cleanly_and_fail_closed() {
+        let lo = parse_policy(Some("denylist_cs_ps_range:0..50"));
+        let hi = parse_policy(Some("denylist_cs_ps_range:50..100"));
+        assert_eq!(parse_policy(Some("ps_half:lo")), lo);
+        assert_eq!(parse_policy(Some("PS_HALF:HI")), hi);
+
+        // Exact disjoint 100% partition across diverse hashes including boundary extremes.
+        let samples = [
+            "0000000000000000",
+            "08b139450415cc8f",
+            "2d0cace65bc05bb2",
+            "456f02b52910aabc",
+            "7fffffffffffffff",
+            "8000000000000000",
+            "87e1b24c2ba5f304",
+            "fef8be53b868d7db",
+            "ffffffffffffffff",
+        ];
+        let mut lo_hits = 0usize;
+        let mut hi_hits = 0usize;
+        for h in samples {
+            let in_lo = match_policy_for_stage(&lo, h, ContainerStage::Ps).is_some();
+            let in_hi = match_policy_for_stage(&hi, h, ContainerStage::Ps).is_some();
+            assert_ne!(in_lo, in_hi, "0..50 and 50..100 must partition {h} disjointly");
+            lo_hits += usize::from(in_lo);
+            hi_hits += usize::from(in_hi);
+            // CS stays enabled across both halves (outside EXCLUDED_SHADERS).
+            assert_eq!(match_policy_for_stage(&lo, h, ContainerStage::Cs), Some((true, true)));
+            assert_eq!(match_policy_for_stage(&hi, h, ContainerStage::Cs), Some((true, true)));
+        }
+        assert!(lo_hits > 0 && hi_hits > 0);
+
+        // Hex prefix bisection down to sub-1% bucket / single shader hash.
+        let hex_lo = parse_policy(Some("denylist_cs_ps_hex:00..80"));
+        let hex_hi = parse_policy(Some("denylist_cs_ps_hex:80.."));
+        for h in samples {
+            let in_lo = match_policy_for_stage(&hex_lo, h, ContainerStage::Ps).is_some();
+            let in_hi = match_policy_for_stage(&hex_hi, h, ContainerStage::Ps).is_some();
+            assert_ne!(in_lo, in_hi, "hex 00..80 and 80.. must partition {h} disjointly");
+        }
+        let narrow = parse_policy(Some("denylist_cs_ps_hex:456f..4570"));
+        assert_eq!(
+            match_policy_for_stage(&narrow, "456f02b52910aabc", ContainerStage::Ps),
+            Some((true, false))
+        );
+        assert_eq!(
+            match_policy_for_stage(&narrow, "456effffffffffff", ContainerStage::Ps),
+            None
+        );
+        assert_eq!(
+            match_policy_for_stage(&narrow, "4570000000000000", ContainerStage::Ps),
+            None
+        );
+
+        // Standalone `ps_exclude:` and composable `+ps_exclude:` on top of range/safe/unsafe.
+        let ex_only = parse_policy(Some("ps_exclude:456f02b52910aabc, 87E1B24C2BA5F304"));
+        assert_eq!(match_policy_for_stage(&ex_only, "456f02b52910aabc", ContainerStage::Ps), None);
+        assert_eq!(match_policy_for_stage(&ex_only, "87e1b24c2ba5f304", ContainerStage::Ps), None);
+        assert_eq!(
+            match_policy_for_stage(&ex_only, "fef8be53b868d7db", ContainerStage::Ps),
+            Some((true, false))
+        );
+        let range_ex = parse_policy(Some("denylist_cs_ps_range:0..50+ps_exclude:2d0cace65bc05bb2"));
+        assert_eq!(match_policy_for_stage(&range_ex, "2d0cace65bc05bb2", ContainerStage::Ps), None);
+        assert_eq!(
+            match_policy_for_stage(&range_ex, "456f02b52910aabc", ContainerStage::Ps),
+            Some((true, false))
+        );
+
+        // Fail-closed malformed syntax must never silently enable unsafe PS FP16 or Custom CS.
+        for bad in [
+            "denylist_cs_ps_range:50..50",
+            "denylist_cs_ps_range:60..40",
+            "denylist_cs_ps_range:0..101",
+            "denylist_cs_ps_range:abc..def",
+            "denylist_cs_ps_hex:80..40",
+            "denylist_cs_ps_hex:00..00",
+            "denylist_cs_ps_hex:zzzz..ffff",
+            "ps_half:mid",
+            "ps_exclude:",
+            "ps_exclude:1234",
+            "denylist_cs_ps_safe+bogus:456f02b52910aabc",
+            "denylist_cs_ps_safe+ps_exclude:",
+        ] {
+            assert_eq!(parse_policy(Some(bad)), Policy::Off, "malformed `{bad}` must fail closed");
+        }
     }
 }
