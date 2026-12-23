@@ -792,7 +792,8 @@ impl Metal {
     }
 }
 
-/// QFO present CB: wait+update the persistent queue fence before draw_planes (fail-closed).
+/// QFO / Metal 4 present CB: wait on either the persistent queue fence or pending `queue.2` event
+/// before draw_planes (fail-closed) so `present` never races a preceding Metal 3 QFO or Metal 4 pass.
 fn relay_queue_fence_into_cb(
     m: &Metal,
     queue: &Queue,
@@ -807,6 +808,15 @@ fn relay_queue_fence_into_cb(
             blit.endEncoding();
         }
         queue.clear_last_enc_render();
+        queue.bump_m3_submit_epoch();
+    } else if !queue.fence_started() {
+        let pending = queue.pending_event_seq();
+        if pending > 0 {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
+            queue.mark_event_drained(pending);
+            queue.clear_last_enc_render();
+            queue.bump_m3_submit_epoch();
+        }
     }
 }
 

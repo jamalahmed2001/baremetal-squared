@@ -55,10 +55,11 @@ const SCRATCH_ALIGN: usize = 256;
 /// Cap on summed per-job scratch ranges within one pending CB (`BAREMETAL_METAL_RT_SCRATCH_PER_JOB`).
 const SCRATCH_PER_JOB_CAP: usize = 64 * 1024 * 1024;
 
-/// In-flight frames that may still read a prior TLAS / instance buffer (4-deep ring).
-const TLAS_RING: usize = 4;
-/// Dedicated RT `MTLResidencySet` ring depth (matches `TLAS_RING` so in-flight CBs keep residency).
-const RT_RESIDENCY_RING: usize = 4;
+/// In-flight frames that may still read a prior TLAS / instance buffer (8-deep ring).
+const TLAS_RING: usize = 8;
+/// Dedicated RT `MTLResidencySet` ring depth (matches `VRT1_HEADER_RING = 16` so pipelined frames
+/// with multiple TLASes never evict live BLAS/TLAS residency under in-flight RayQuery CBs).
+const RT_RESIDENCY_RING: usize = 16;
 
 /// 8-deep sanitize ring so async `flush_pending_builds()` never overwrites in-flight GPU buffers.
 const SANITIZE_RING: usize = 8;
@@ -1603,7 +1604,8 @@ impl BvhMetalCache {
     }
 
     /// Signal + stamp + commit an AS command buffer into the frame-time / RT-queue trackers.
-    /// Trace-off leaves commit order identical (no handler, no IDs). Never waits to time work.
+    /// Always attaches a lightweight completion handler so a failed RT build CB CPU-advances
+    /// `build_event` instead of wedging subsequent Metal 3/4 waiters. Never waits to time work.
     fn commit_rt_command_buffer(&mut self, cb: CommandBuffer, scratch_wrap: bool) {
         let missing_event = self.build_event.is_none();
         let consumer_event = if let Some(event) = self.build_event.as_ref() {
@@ -1631,6 +1633,11 @@ impl BvhMetalCache {
         self.pending_blas_count = 0;
         self.pending_tlas_count = 0;
 
+        let fail_event = self
+            .build_event
+            .as_ref()
+            .filter(|_| consumer_event > 0)
+            .map(|ev| crate::encode_parallel::SendObj(ev.clone()));
         let traced = crate::frame_time::enabled().then(|| {
             let info = crate::frame_time::RtCommitInfo {
                 queue_id,
@@ -1650,12 +1657,30 @@ impl BvhMetalCache {
             );
             (submission, submit_id)
         });
-        if let Some((submission, submit_id)) = traced {
-            let done = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                // SAFETY: Metal passes the completed command buffer.
-                let done = unsafe { done.as_ref() };
-                let failed = done.error().is_some()
-                    || done.status() == MTLCommandBufferStatus::Error;
+        let done = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the completed command buffer.
+            let done = unsafe { done.as_ref() };
+            let err = done.error();
+            let failed = err.is_some() || done.status() == MTLCommandBufferStatus::Error;
+            if failed {
+                if let Some(ref ev) = fail_event
+                    && ev.0.signaledValue() < consumer_event
+                {
+                    ev.0.setSignaledValue(consumer_event);
+                }
+                static RT_ERR_LOGS: AtomicU64 = AtomicU64::new(0);
+                let n = RT_ERR_LOGS.fetch_add(1, Ordering::Relaxed);
+                if n < 20 || (n + 1).is_power_of_two() {
+                    tracing::warn!(
+                        consumer_event,
+                        blas_count,
+                        tlas_count,
+                        err = ?err.as_ref().map(|e| e.localizedDescription().to_string()),
+                        "bvh_metal: RT build command buffer failed; CPU-advanced build_event"
+                    );
+                }
+            }
+            if let Some((ref submission, submit_id)) = traced {
                 let completion_ns = crate::frame_time::rt_host_clock_ns();
                 if failed {
                     if let Some(id) = submit_id {
@@ -1665,7 +1690,7 @@ impl BvhMetalCache {
                     let start = done.GPUStartTime();
                     let end = done.GPUEndTime();
                     crate::frame_time::completed(
-                        &submission,
+                        submission,
                         start,
                         end,
                         done.kernelStartTime(),
@@ -1682,10 +1707,10 @@ impl BvhMetalCache {
                         );
                     }
                 }
-            });
-            // SAFETY: the block is retained by Metal until it has run.
-            unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
-        }
+            }
+        });
+        // SAFETY: the block is retained by Metal until it has run.
+        unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
 
         cb.commit();
         static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6284,12 +6309,13 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
         const VA_ACTIVE: u64 = 0xB200;
         const VA_ORPHAN: u64 = 0xB300;
 
+        const LAST_STEP: u64 = 1 + TLAS_RING as u64;
         let mut cache = metal.bvh_metal.borrow_mut();
         for va in [VA_IDLE, VA_ACTIVE, VA_ORPHAN] {
             let _ = cache
                 .ensure_blas(&queue, va, 1, &geoms, 0x111, false, true)
                 .expect("seed ALLOW_UPDATE");
-            for step in 2..=5u64 {
+            for step in 2..=LAST_STEP {
                 let _ = cache
                     .ensure_blas(&queue, va, step, &geoms, 0x111, true, true)
                     .expect("refit into ring slot");
@@ -6314,17 +6340,17 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
         let idle_active_ptr = Retained::as_ptr(
             &cache
                 .bottom
-                .get(&(VA_IDLE, 5))
+                .get(&(VA_IDLE, LAST_STEP))
                 .expect("active idle BLAS")
                 .structure,
         ) as usize;
 
         // Simulate an orphaned refit ring whose VA was dropped from `bottom_generation`.
         cache.bottom_generation.remove(&VA_ORPHAN);
-        cache.bottom.remove(&(VA_ORPHAN, 5));
+        cache.bottom.remove(&(VA_ORPHAN, LAST_STEP));
 
         // Advance 100 frames (crosses cadence tick 64 where idle age 64 < 120):
-        // orphan ring is removed + retired; both live rings stay at 4 slots.
+        // orphan ring is removed + retired; both live rings stay at TLAS_RING slots.
         let retired_before_orphan = cache.retired_as.len();
         for _ in 0..100 {
             cache.advance_frame();
@@ -6336,14 +6362,14 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
         assert_eq!(
             cache.retired_as.len(),
             retired_before_orphan + TLAS_RING,
-            "all 4 orphan ring slots must route through completion-safe retired_as"
+            "all orphan ring slots must route through completion-safe retired_as"
         );
         assert_eq!(slot_count(&cache, VA_IDLE), TLAS_RING);
         assert_eq!(slot_count(&cache, VA_ACTIVE), TLAS_RING);
 
         // Refresh VA_ACTIVE at frame 100 so at tick 128 its idle age is 28 (< 120).
         let _ = cache
-            .ensure_blas(&queue, VA_ACTIVE, 6, &geoms, 0x111, true, true)
+            .ensure_blas(&queue, VA_ACTIVE, LAST_STEP + 1, &geoms, 0x111, true, true)
             .expect("refresh active BLAS");
         assert_eq!(
             cache.blas_refit_pool[&VA_ACTIVE].last_refit_frame,
@@ -6351,8 +6377,8 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
         );
 
         // Advance 28 frames to tick 128 (2 * REFIT_TRIM_CADENCE):
-        // VA_IDLE (idle 128 >= 120) retires its 3 inactive slots via retired_as and keeps its active AS.
-        // VA_ACTIVE (idle 28 < 120) keeps all 4 slots untouched.
+        // VA_IDLE (idle 128 >= 120) retires its inactive slots via retired_as and keeps its active AS.
+        // VA_ACTIVE (idle 28 < 120) keeps all TLAS_RING slots untouched.
         let retired_before_idle = cache.retired_as.len();
         for _ in 0..28 {
             cache.advance_frame();
@@ -6360,7 +6386,7 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
         assert_eq!(
             cache.retired_as.len(),
             retired_before_idle + (TLAS_RING - 1),
-            "idle ring must retire exactly 3 inactive historical slots via retired_as"
+            "idle ring must retire exactly TLAS_RING - 1 inactive historical slots via retired_as"
         );
         assert_eq!(
             slot_count(&cache, VA_IDLE),
@@ -6379,14 +6405,14 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
             "kept ring slot must be the exact active bottom AS"
         );
         assert_eq!(
-            Retained::as_ptr(&cache.bottom[&(VA_IDLE, 5)].structure) as usize,
+            Retained::as_ptr(&cache.bottom[&(VA_IDLE, LAST_STEP)].structure) as usize,
             idle_active_ptr,
             "active bottom BLAS entry must remain intact"
         );
         assert_eq!(
             slot_count(&cache, VA_ACTIVE),
             TLAS_RING,
-            "active ring (<120 frames idle) must keep all 4 slots untouched"
+            "active ring (<120 frames idle) must keep all TLAS_RING slots untouched"
         );
         cache.flush_pending_builds();
     }

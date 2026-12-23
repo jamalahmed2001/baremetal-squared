@@ -161,6 +161,19 @@ impl Check {
         }
     }
 
+    #[inline]
+    pub(super) fn invalidate_range(&mut self, heap_start: u64, start: usize, end: usize) {
+        for slot in &mut self.last_clean[..self.last_clean_n as usize] {
+            if let Some(t) = *slot
+                && t.0 == heap_start
+                && t.2 < end
+                && start < t.3
+            {
+                *slot = None;
+            }
+        }
+    }
+
     fn covered_slots(&self, table: table_clean::Table) -> Option<&[usize]> {
         let range = self.covered.get(&table)?;
         if range.is_empty() {

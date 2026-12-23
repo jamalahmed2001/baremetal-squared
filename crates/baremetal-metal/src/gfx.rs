@@ -41,7 +41,7 @@ use parallel_submit::{
 };
 use objc2::Message;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::cell::{Cell, RefCell};
@@ -4685,15 +4685,950 @@ fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: 
 }
 
 
+/// Collects non-pool `MTLAllocation` pointers for `MTL4` transient residency sets AND retains
+/// every allocation, view, pipeline, and residency set until GPU completion (Metal 4 is non-retaining).
+struct Mtl4TransientCollector {
+    ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>>,
+    retained: Vec<Retained<AnyObject>>,
+    seen_alloc: FastSet<usize>,
+    seen_retained: FastSet<usize>,
+}
+
+impl Mtl4TransientCollector {
+    fn new() -> Self {
+        Self {
+            ptrs: Vec::new(),
+            retained: Vec::new(),
+            seen_alloc: FastSet::default(),
+            seen_retained: FastSet::default(),
+        }
+    }
+
+    fn retain_obj<T: Message>(&mut self, obj: &Retained<T>) {
+        let key = Retained::as_ptr(obj) as *const () as usize;
+        if self.seen_retained.insert(key) {
+            // SAFETY: every objc2 `Message` object is an `AnyObject`.
+            self.retained.push(unsafe { Retained::cast_unchecked(obj.clone()) });
+        }
+    }
+
+    fn push_alloc<T: Message>(
+        &mut self,
+        alloc: &ProtocolObject<dyn MTLAllocation>,
+        obj: &Retained<T>,
+    ) {
+        let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+        if self.seen_alloc.insert(key) {
+            self.ptrs.push(NonNull::from(alloc));
+        }
+        self.retain_obj(obj);
+    }
+
+    fn push_buf(&mut self, b: &Buffer) {
+        if !b.is_resident() {
+            self.push_alloc(ProtocolObject::from_ref(&*b.buf), &b.buf);
+        }
+    }
+
+    fn push_tex(&mut self, t: &Texture) {
+        // Retain the view/texture object itself (Metal 4 encoders do not retain attachment/blit views).
+        self.retain_obj(&t.tex);
+        if let Some(h) = MTLResource::heap(&*t.tex) {
+            self.push_alloc(ProtocolObject::from_ref(&*h), &h);
+            return;
+        }
+        if let Some(b) = t.tex.buffer() {
+            self.push_alloc(ProtocolObject::from_ref(&*b), &b);
+            return;
+        }
+        let mut root = t.tex.clone();
+        while let Some(p) = root.parentTexture() {
+            root = p;
+        }
+        self.push_alloc(ProtocolObject::from_ref(&*root), &root);
+    }
+
+    fn push_static_samplers(&mut self, ss: Option<&StaticSamplers>) {
+        if let Some(table) = StaticSamplers::table(ss) {
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(table);
+            let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+            if self.seen_alloc.insert(key) {
+                let a: Retained<ProtocolObject<dyn MTLAllocation>> = alloc.retain();
+                self.ptrs.push(NonNull::from(&*a));
+                if self.seen_retained.insert(key) {
+                    // SAFETY: `MTLAllocation` protocol object is an `AnyObject`.
+                    self.retained.push(unsafe { Retained::cast_unchecked(a) });
+                }
+            }
+        }
+    }
+}
+
+/// True if the first active dispatch (or any skipped empty dispatch before it) carries `Aliasing`.
+fn first_compute_needs_aliasing(dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+    for d in dispatches {
+        if d.barrier_before == crate::backend::BarrierBefore::Aliasing {
+            return true;
+        }
+        if d.indirect.is_some() || !d.groups.contains(&0) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Build an `MTL4RenderPassDescriptor` matching `prepare_render_pass_desc` + `store_elide`.
+#[allow(clippy::type_complexity)]
+fn prepare_mtl4_render_pass_desc(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    rp: &RenderPass<'_, Metal>,
+    elide: store_elide::StoreElide,
+) -> Result<Option<(Retained<MTL4RenderPassDescriptor>, (usize, usize), bool, bool)>, String> {
+    let mut samples = None;
+    let mut rt_size = (usize::MAX, usize::MAX);
+    for t in rp
+        .color
+        .iter()
+        .map(|c| &c.texture.tex)
+        .chain(rp.depth.as_ref().map(|d| &d.texture.tex))
+    {
+        let n = t.sampleCount();
+        if let Some(want) = samples
+            && want != n
+        {
+            return Err(format!(
+                "render targets of different sample counts: {want} and {n}"
+            ));
+        }
+        samples = Some(n);
+        rt_size = (rt_size.0.min(t.width()), rt_size.1.min(t.height()));
+    }
+    let targetless = rp.color.is_empty() && rp.depth.is_none();
+    let mut targetless_sample_count = 1usize;
+    if targetless {
+        const LARGEST: f32 = 16384.0;
+        let extent = rp
+            .draws
+            .iter()
+            .filter(|d| d.pipeline.targetless)
+            .filter_map(|d| d.state.viewport)
+            .filter(|v| v.width > 0.0 && v.height > 0.0 && v.x >= 0.0 && v.y >= 0.0)
+            .map(|v| {
+                (
+                    (v.x + v.width).min(LARGEST).ceil() as usize,
+                    (v.y + v.height).min(LARGEST).ceil() as usize,
+                )
+            })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let Some(extent) = extent else {
+            return Ok(None);
+        };
+        rt_size = extent;
+        targetless_sample_count = targetless_pass_sample_count(dev, rp, &[], rt_size);
+    }
+    let desc = MTL4RenderPassDescriptor::new();
+    let attachments = || {
+        rp.color
+            .iter()
+            .map(|c| c.texture)
+            .chain(rp.depth.iter().map(|d| d.texture))
+    };
+    let layers = attachments().map(|t| t.target_layers).max().unwrap_or(1);
+    if layers > 1 {
+        if attachments().any(|t| t.target_layers != layers) {
+            return Err("layered render attachments have different slice counts".into());
+        }
+        desc.setRenderTargetArrayLength(layers);
+    }
+    desc.setRenderTargetWidth(rt_size.0);
+    desc.setRenderTargetHeight(rt_size.1);
+    if targetless {
+        // SAFETY: `targetless_sample_count` is device-validated by `targetless_pass_sample_count`.
+        unsafe {
+            desc.setDefaultRasterSampleCount(targetless_sample_count);
+        }
+    }
+    static DISCARD_DONTCARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let discard_on = *DISCARD_DONTCARE
+        .get_or_init(|| std::env::var("BAREMETAL_DISCARD_DONTCARE").ok().as_deref() == Some("1"));
+    let allow_elide = parallel_submit::adjacent_clear_dontcare_enabled()
+        || parallel_submit::cross_gap_store_elide_enabled();
+    let kill_color_mask = if allow_elide { elide.color_mask() } else { 0 };
+    for (i, c) in rp.color.iter().enumerate() {
+        // SAFETY: colour attachment index below 8.
+        let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        a.setTexture(Some(&c.texture.tex));
+        let store = if i < 8 && (kill_color_mask & (1u8 << i)) != 0 {
+            MTLStoreAction::DontCare
+        } else {
+            MTLStoreAction::Store
+        };
+        a.setStoreAction(store);
+        match c.clear {
+            Some(v) => {
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearColor(parallel_submit::clamp_clear_color(
+                    c.texture.tex.pixelFormat(),
+                    v,
+                ));
+            }
+            None if discard_on && i < 8 && (rp.discard_color_mask & (1u8 << i)) != 0 => {
+                a.setLoadAction(MTLLoadAction::DontCare);
+            }
+            None => a.setLoadAction(MTLLoadAction::Load),
+        }
+    }
+    if let Some(dp) = &rp.depth {
+        let a = desc.depthAttachment();
+        a.setTexture(Some(&dp.texture.tex));
+        a.setStoreAction(if allow_elide && elide.depth {
+            MTLStoreAction::DontCare
+        } else {
+            MTLStoreAction::Store
+        });
+        match dp.clear {
+            Some(v) => {
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearDepth(v as f64);
+            }
+            None if discard_on && rp.discard_depth => {
+                a.setLoadAction(MTLLoadAction::DontCare);
+            }
+            None => a.setLoadAction(MTLLoadAction::Load),
+        }
+        if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+            let a = desc.stencilAttachment();
+            a.setTexture(Some(&dp.texture.tex));
+            a.setStoreAction(if allow_elide && elide.stencil {
+                MTLStoreAction::DontCare
+            } else {
+                MTLStoreAction::Store
+            });
+            match dp.clear_stencil {
+                Some(v) => {
+                    a.setLoadAction(MTLLoadAction::Clear);
+                    a.setClearStencil(u32::from(v));
+                }
+                None if discard_on && rp.discard_depth => {
+                    a.setLoadAction(MTLLoadAction::DontCare);
+                }
+                None => a.setLoadAction(MTLLoadAction::Load),
+            }
+        }
+    }
+    let targetless_1x = targetless && targetless_sample_count == 1;
+    Ok(Some((desc, rt_size, targetless, targetless_1x)))
+}
+
+#[inline]
+fn pod_bytes<T>(v: &T) -> &[u8] {
+    // SAFETY: POD uniform/draw-argument struct read as raw bytes for TLAB copy.
+    unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), std::mem::size_of_val(v)) }
+}
+
+fn conservative_repeat_mtl4(
+    renc: *mut std::ffi::c_void,
+    sent: &mut SentRender,
+    base: MTLViewport,
+    pipeline: &RenderPipeline,
+    mut emit: impl FnMut(*mut std::ffi::c_void, &mut SentRender),
+) {
+    if !uses_conservative_emulation(pipeline)
+        || !conservative_viewport_ok(base.width, base.height, conservative_max_dim())
+    {
+        return;
+    }
+    for &(dx, dy) in conservative_offsets() {
+        let mut shifted = base;
+        shifted.originX = base.originX + dx as f64;
+        shifted.originY = base.originY + dy as f64;
+        crate::mtl4::Mtl4Queue::renc_set_viewport(renc, shifted);
+        sent.viewport = Some(shifted);
+        emit(renc, sent);
+    }
+    crate::mtl4::Mtl4Queue::renc_set_viewport(renc, base);
+    sent.viewport = Some(base);
+}
+
+fn encode_render_gates_mtl4(
+    mtl4: &mut crate::mtl4::Mtl4Queue,
+    cenc: *mut std::ffi::c_void,
+    gates_pso: &ProtocolObject<dyn MTLComputePipelineState>,
+    records: &[GateRecord<'_>],
+    gate_table_bytes: &mut Vec<u8>,
+) -> Result<u64, ()> {
+    if records.iter().any(|r| r.words as usize * 8 > GATE_STRIDE) {
+        return Err(());
+    }
+    gate_table_bytes.clear();
+    gate_table_bytes.reserve(records.len() * GATE_STRIDE);
+    for r in records {
+        let counted = u32::from(r.count.is_some());
+        let (cnt_buf, cnt_at, idx) = r.count.unwrap_or((r.record.0, r.record.1, 0));
+        gate_table_bytes.extend(cnt_buf.gpu_address_at(cnt_at).to_le_bytes());
+        gate_table_bytes.extend(r.record.0.gpu_address_at(r.record.1).to_le_bytes());
+        for w in [idx, r.words, counted, r.kind, r.pipe, r.extra] {
+            gate_table_bytes.extend(w.to_le_bytes());
+        }
+    }
+    let tbl_gpu = mtl4.tlab_copy(gate_table_bytes).ok_or(())?;
+    let out_bytes = records.len().checked_mul(GATE_STRIDE).ok_or(())?;
+    let (out_gpu, _) = mtl4.tlab_alloc(out_bytes).ok_or(())?;
+    let trace_words: [u32; 4] = [0, 0, records.len() as u32, 0];
+    let trace_gpu = mtl4.tlab_copy(pod_bytes(&trace_words)).ok_or(())?;
+    let args = mtl4.args_raw();
+    crate::mtl4::Mtl4Queue::set_pipeline(cenc, gates_pso);
+    crate::mtl4::Mtl4Queue::arg_set_address(args, tbl_gpu, 20);
+    crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 22);
+    crate::mtl4::Mtl4Queue::arg_set_address(args, trace_gpu, 24);
+    crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 25);
+    crate::mtl4::Mtl4Queue::set_argument_table(cenc, args);
+    let width = records.len().min(64);
+    crate::mtl4::Mtl4Queue::dispatch_direct(
+        cenc,
+        [records.len().div_ceil(width), 1, 1],
+        [width, 1, 1],
+    );
+    Ok(out_gpu)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_render_draws_mtl4(
+    mtl4: &mut crate::mtl4::Mtl4Queue,
+    renc: *mut std::ffi::c_void,
+    draws: &[Draw<'_, Metal>],
+    gates: &[Option<usize>],
+    gated_gpu: Option<u64>,
+    default_depth: &ProtocolObject<dyn MTLDepthStencilState>,
+    rt_size: (usize, usize),
+    targetless: bool,
+    targetless_1x: bool,
+    rt_ring_idx: Option<usize>,
+) -> Result<(), ()> {
+    use crate::mtl4::Mtl4Queue;
+    let vs_ms_args = mtl4.vs_ms_args_raw();
+    let os_args = mtl4.os_args_raw();
+    let fs_args = mtl4.fs_args_raw();
+    let mesh_dilate_args = mtl4.mesh_dilate_args_raw();
+    let mut sent = SentRender::default();
+    let mut emitted_draws = 0usize;
+
+    for (k, d) in draws.iter().enumerate() {
+        let stage_ok = matches!(
+            (d.pipeline.mesh.is_some(), d.call),
+            (true, DrawCall::Mesh { .. })
+                | (
+                    false,
+                    DrawCall::Arrays { .. }
+                        | DrawCall::Indexed { .. }
+                        | DrawCall::Rects
+                        | DrawCall::InstancedRect,
+                )
+        );
+        if !stage_ok {
+            continue;
+        }
+        if d.indirect.is_none() && empty_draw(&d.call) {
+            continue;
+        }
+        if d.pipeline.targetless != targetless {
+            continue;
+        }
+        if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
+            return Err(());
+        }
+        let Some(cull) = d.pipeline.cull else {
+            continue;
+        };
+        let (tw, th) = rt_size;
+        let viewport = match d.state.viewport {
+            Some(v) if v.width <= 0.0 || v.height <= 0.0 => continue,
+            Some(v) => MTLViewport {
+                originX: v.x as f64,
+                originY: v.y as f64,
+                width: v.width as f64,
+                height: v.height as f64,
+                znear: v.min_depth as f64,
+                zfar: v.max_depth as f64,
+            },
+            None => MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: tw as f64,
+                height: th as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            },
+        };
+        let scissor = match d.state.scissor {
+            Some([l, t, r, b]) => {
+                let [l, t, r, b] = clamped_scissor([l, t, r, b], (tw, th));
+                MTLScissorRect {
+                    x: l,
+                    y: t,
+                    width: r.saturating_sub(l),
+                    height: b.saturating_sub(t),
+                }
+            }
+            None => MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: tw,
+                height: th,
+            },
+        };
+        if scissor.width == 0 || scissor.height == 0 {
+            continue;
+        }
+        let dilate_res = plan_draw_dilate(d, viewport.width, viewport.height).and_then(|planned| {
+            if matches!(
+                planned.1,
+                crate::conservative_dilate::DilateDrawDispatch::Indirect(_)
+            ) && (gated_gpu.is_none() || gates[k].is_none())
+            {
+                Err(crate::conservative_dilate::DilateFallbackReason::Indirect)
+            } else {
+                Ok(planned)
+            }
+        });
+        if targetless && conservative_dilate_enabled() && uses_conservative_emulation(d.pipeline) {
+            match &dilate_res {
+                Ok(_) => crate::conservative_dilate::record_targetless_dilate_hit(
+                    viewport.width,
+                    viewport.height,
+                    if targetless_1x { 1 } else { 4 },
+                ),
+                Err(reason) => crate::conservative_dilate::record_targetless_dilate_fallback(
+                    *reason,
+                    viewport.width,
+                    viewport.height,
+                ),
+            }
+        }
+        let dilate_plan = dilate_res.ok();
+        let active_pso = match dilate_plan.as_ref() {
+            Some((dilate, _, _)) => {
+                if targetless_1x {
+                    dilate.pso_1x.as_ref().unwrap_or(&dilate.pso)
+                } else {
+                    &dilate.pso
+                }
+            }
+            None => &d.pipeline.pso,
+        };
+        if set_if_changed(
+            &mut sent.pso,
+            Retained::as_ptr(active_pso) as *const u8 as usize,
+        ) {
+            Mtl4Queue::renc_set_pipeline(renc, active_pso);
+        }
+        if set_if_changed(&mut sent.cull, cull) {
+            Mtl4Queue::renc_set_cull_mode(renc, cull);
+        }
+        let r = &d.pipeline.raster;
+        let winding = if r.front_ccw {
+            MTLWinding::CounterClockwise
+        } else {
+            MTLWinding::Clockwise
+        };
+        if set_if_changed(&mut sent.winding, winding) {
+            Mtl4Queue::renc_set_front_facing(renc, winding);
+        }
+        let fill = if r.wireframe {
+            MTLTriangleFillMode::Lines
+        } else {
+            MTLTriangleFillMode::Fill
+        };
+        if set_if_changed(&mut sent.fill, fill) {
+            Mtl4Queue::renc_set_triangle_fill_mode(renc, fill);
+        }
+        let clip = if r.depth_clip {
+            MTLDepthClipMode::Clip
+        } else {
+            MTLDepthClipMode::Clamp
+        };
+        if set_if_changed(&mut sent.clip, clip) {
+            Mtl4Queue::renc_set_depth_clip_mode(renc, clip);
+        }
+        let (bias, slope, clamp) = r.depth_bias;
+        if set_if_changed(
+            &mut sent.bias,
+            [bias.to_bits(), slope.to_bits(), clamp.to_bits()],
+        ) {
+            Mtl4Queue::renc_set_depth_bias(renc, bias, slope, clamp);
+        }
+        let depth = match d.pipeline.depth.as_deref() {
+            Some(depth) => Some(depth),
+            None if sent.depth.is_some() => Some(default_depth),
+            None => None,
+        };
+        if let Some(depth) = depth
+            && set_if_changed(
+                &mut sent.depth,
+                std::ptr::from_ref(depth) as *const u8 as usize,
+            )
+        {
+            Mtl4Queue::renc_set_depth_stencil_state(renc, Some(depth));
+        }
+        if d.pipeline.stencil && set_if_changed(&mut sent.stencil_ref, d.state.stencil_ref) {
+            Mtl4Queue::renc_set_stencil_ref(renc, d.state.stencil_ref);
+        }
+        let blend = d.state.blend_factor;
+        if set_if_changed(&mut sent.blend, blend.map(f32::to_bits)) {
+            Mtl4Queue::renc_set_blend_color(renc, blend);
+        }
+        if set_if_changed(&mut sent.viewport, viewport) {
+            Mtl4Queue::renc_set_viewport(renc, viewport);
+        }
+        if set_if_changed(&mut sent.scissor, scissor) {
+            Mtl4Queue::renc_set_scissor(renc, scissor);
+        }
+
+        // Bind fragment root + heaps into `fs_args` (patching HW RT TLAS slot when needed).
+        let res_heap = d.heaps.resource.map(|h| &**h.buf());
+        let smp_heap = d.heaps.sampler.map(|h| &**h.buf());
+        let fragment = d.fragment_root.as_ref().unwrap_or(&d.root);
+        let hw_rt_off = d
+            .pipeline
+            .uses_hw_rt
+            .then_some(d.pipeline.tlas_root_offset)
+            .flatten();
+        let fs_bound = if let (Some(offset), Some(ring_idx)) = (hw_rt_off, rt_ring_idx) {
+            StaticSamplers::with_args(d.pipeline.ps_static.as_ref(), &fragment.0, |frag| {
+                with_root_mut_scratch(frag, offset as usize + 4, |scratch| {
+                    if let Some(heap) = d.heaps.resource {
+                        let base_slot = heap.count()
+                            + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                                * crate::bvh_metal::VRT1_HEADER_COUNT;
+                        let off = offset as usize;
+                        scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
+                    }
+                    mtl4.bind_root(fs_args, scratch, res_heap, smp_heap)
+                })
+            })
+        } else {
+            StaticSamplers::with_args(d.pipeline.ps_static.as_ref(), &fragment.0, |frag| {
+                mtl4.bind_root(fs_args, frag, res_heap, smp_heap)
+            })
+        };
+        if !fs_bound {
+            return Err(());
+        }
+        Mtl4Queue::renc_set_argument_table(renc, fs_args, MTLRenderStages::Fragment);
+
+        // Conservative dilate path (object + mesh stages).
+        if let Some((dilate, dispatch, _ib_buf)) = dilate_plan {
+            let os_bound =
+                StaticSamplers::with_args(d.pipeline.vs_static.as_ref(), &d.root.0, |root| {
+                    mtl4.bind_root(os_args, root, res_heap, smp_heap)
+                });
+            if !os_bound {
+                return Err(());
+            }
+            match dispatch {
+                crate::conservative_dilate::DilateDrawDispatch::Direct(plan) => {
+                    let mesh_u = crate::conservative_dilate::DilateUniforms::new(
+                        viewport.width,
+                        viewport.height,
+                        plan.is_strip,
+                        r.depth_clip,
+                        cull,
+                        r.front_ccw,
+                        dilate.max_prims_per_mesh_tg,
+                    );
+                    let params_gpu = mtl4.tlab_copy(pod_bytes(&plan.draw_params)).ok_or(())?;
+                    let info_gpu = mtl4.tlab_copy(pod_bytes(&plan.draw_info)).ok_or(())?;
+                    let mesh_u_gpu = mtl4.tlab_copy(pod_bytes(&mesh_u)).ok_or(())?;
+                    Mtl4Queue::arg_set_address(os_args, params_gpu, DRAW_ARGUMENTS);
+                    Mtl4Queue::arg_set_address(os_args, info_gpu, UNIFORMS);
+                    Mtl4Queue::arg_set_address(mesh_dilate_args, mesh_u_gpu, 0);
+                    Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
+                    Mtl4Queue::renc_set_argument_table(
+                        renc,
+                        mesh_dilate_args,
+                        MTLRenderStages::Mesh,
+                    );
+                    if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                        Mtl4Queue::barrier_stages(
+                            renc,
+                            crate::mtl4::STAGE_FRAGMENT,
+                            crate::mtl4::STAGE_FRAGMENT,
+                        );
+                    }
+                    emitted_draws += 1;
+                    Mtl4Queue::renc_draw_mesh(
+                        renc,
+                        plan.object_threadgroups,
+                        plan.object_threads,
+                        plan.mesh_threads,
+                    );
+                }
+                crate::conservative_dilate::DilateDrawDispatch::Indirect(plan) => {
+                    let ind_gpu = match (gated_gpu, gates[k]) {
+                        (Some(base), Some(off)) => base + off as u64,
+                        _ => return Err(()),
+                    };
+                    let mesh_u = crate::conservative_dilate::DilateUniforms::new(
+                        viewport.width,
+                        viewport.height,
+                        false,
+                        r.depth_clip,
+                        cull,
+                        r.front_ccw,
+                        dilate.max_prims_per_mesh_tg,
+                    );
+                    let info_gpu = mtl4.tlab_copy(pod_bytes(&plan.draw_info)).ok_or(())?;
+                    let mesh_u_gpu = mtl4.tlab_copy(pod_bytes(&mesh_u)).ok_or(())?;
+                    Mtl4Queue::arg_set_address(
+                        os_args,
+                        ind_gpu + crate::conservative_dilate::INDIRECT_DILATE_DRAW_ARGS_OFFSET as u64,
+                        DRAW_ARGUMENTS,
+                    );
+                    Mtl4Queue::arg_set_address(os_args, info_gpu, UNIFORMS);
+                    Mtl4Queue::arg_set_address(mesh_dilate_args, mesh_u_gpu, 0);
+                    Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
+                    Mtl4Queue::renc_set_argument_table(
+                        renc,
+                        mesh_dilate_args,
+                        MTLRenderStages::Mesh,
+                    );
+                    if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                        Mtl4Queue::barrier_stages(
+                            renc,
+                            crate::mtl4::STAGE_FRAGMENT,
+                            crate::mtl4::STAGE_FRAGMENT,
+                        );
+                    }
+                    emitted_draws += 1;
+                    Mtl4Queue::renc_draw_mesh_indirect(
+                        renc,
+                        ind_gpu,
+                        plan.object_threads,
+                        plan.mesh_threads,
+                    );
+                }
+            }
+            frame_time::count(Metric::Draws, 1);
+            continue;
+        }
+
+        // Mesh (+ optional Object) draw path.
+        if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
+            let ms_bound =
+                StaticSamplers::with_args(d.pipeline.vs_static.as_ref(), &d.root.0, |root| {
+                    mtl4.bind_root(vs_ms_args, root, res_heap, smp_heap)
+                });
+            if !ms_bound {
+                return Err(());
+            }
+            Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Mesh);
+            if m.object {
+                let object = d.object_root.as_ref().unwrap_or(&d.root);
+                let os_bound = StaticSamplers::with_args(
+                    d.pipeline.object_static.as_ref(),
+                    &object.0,
+                    |obj_root| mtl4.bind_root(os_args, obj_root, res_heap, smp_heap),
+                );
+                if !os_bound {
+                    return Err(());
+                }
+                Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
+            }
+            let indirect_addr = d.indirect.map(|(ab, title)| match (gated_gpu, gates[k]) {
+                (Some(base), Some(off)) => base + off as u64,
+                _ => ab.gpu_address_at(title),
+            });
+            let emit_mesh = |renc: *mut std::ffi::c_void,
+                             sent: &mut SentRender,
+                             reset_primary: bool| {
+                if reset_primary {
+                    Mtl4Queue::renc_set_pipeline(renc, &d.pipeline.pso);
+                    sent.pso = Some(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
+                }
+                for pass in std::iter::once(None).chain(m.more.iter().map(Some)) {
+                    if let Some(state) = pass {
+                        Mtl4Queue::renc_set_pipeline(renc, state);
+                        sent.pso = None;
+                    }
+                    match indirect_addr {
+                        Some(addr) => {
+                            Mtl4Queue::renc_draw_mesh_indirect(renc, addr, m.object_threads, m.threads)
+                        }
+                        None => Mtl4Queue::renc_draw_mesh(
+                            renc,
+                            size3(groups),
+                            m.object_threads,
+                            m.threads,
+                        ),
+                    }
+                    frame_time::count(Metric::Draws, 1);
+                }
+            };
+            if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                Mtl4Queue::barrier_stages(
+                    renc,
+                    crate::mtl4::STAGE_FRAGMENT,
+                    crate::mtl4::STAGE_FRAGMENT,
+                );
+            }
+            emitted_draws += 1;
+            emit_mesh(renc, &mut sent, false);
+            let reset = !m.more.is_empty();
+            conservative_repeat_mtl4(renc, &mut sent, viewport, d.pipeline, |renc, sent| {
+                emit_mesh(renc, sent, reset);
+            });
+            continue;
+        }
+
+        // Standard Vertex draw path.
+        let vs_bound =
+            StaticSamplers::with_args(d.pipeline.vs_static.as_ref(), &d.root.0, |root| {
+                mtl4.bind_root(vs_ms_args, root, res_heap, smp_heap)
+            });
+        if !vs_bound {
+            return Err(());
+        }
+        for &(slot, b, title) in &d.vertex_buffers {
+            let idx = VERTEX_BUFFERS + slot;
+            if idx >= 31 {
+                return Err(());
+            }
+            Mtl4Queue::arg_set_address(vs_ms_args, b.gpu_address_at(title), idx);
+        }
+        let prim = match d.topology {
+            Topology::Triangles | Topology::Rectangles => MTLPrimitiveType::Triangle,
+            Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
+            Topology::Lines => MTLPrimitiveType::Line,
+            Topology::LineStrip => MTLPrimitiveType::LineStrip,
+            Topology::Points => MTLPrimitiveType::Point,
+        };
+        if let Some((ab, title)) = d.indirect {
+            let ind_gpu = match (gated_gpu, gates[k]) {
+                (Some(base), Some(off)) => base + off as u64,
+                _ => ab.gpu_address_at(title),
+            };
+            Mtl4Queue::arg_set_address(vs_ms_args, ind_gpu, DRAW_ARGUMENTS);
+            match (d.call, d.index_buffer) {
+                (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
+                (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
+                    Mtl4Queue::arg_set_address(
+                        vs_ms_args,
+                        mtl4.index_type_gpu_address(0),
+                        UNIFORMS,
+                    );
+                    Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                    let emit = |renc: *mut std::ffi::c_void| {
+                        Mtl4Queue::renc_draw_primitives_indirect(renc, prim, ind_gpu);
+                        frame_time::count(Metric::Draws, 1);
+                    };
+                    if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                        Mtl4Queue::barrier_stages(
+                            renc,
+                            crate::mtl4::STAGE_FRAGMENT,
+                            crate::mtl4::STAGE_FRAGMENT,
+                        );
+                    }
+                    emitted_draws += 1;
+                    emit(renc);
+                    conservative_repeat_mtl4(renc, &mut sent, viewport, d.pipeline, |renc, _| {
+                        emit(renc);
+                    });
+                }
+                (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
+                    let width = if wide { 4usize } else { 2usize };
+                    let off = title as usize - b.base as usize;
+                    let ib_gpu = b.buf.gpuAddress() + off as u64;
+                    if ib_gpu % width as u64 != 0 {
+                        return Err(());
+                    }
+                    let ib_len = b.buf.length().saturating_sub(off) & !(width - 1);
+                    let index_type = if wide {
+                        MTLIndexType::UInt32
+                    } else {
+                        MTLIndexType::UInt16
+                    };
+                    Mtl4Queue::arg_set_address(
+                        vs_ms_args,
+                        mtl4.index_type_gpu_address(if wide { 2 } else { 1 }),
+                        UNIFORMS,
+                    );
+                    Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                    let emit = |renc: *mut std::ffi::c_void| {
+                        Mtl4Queue::renc_draw_indexed_indirect(
+                            renc, prim, index_type, ib_gpu, ib_len, ind_gpu,
+                        );
+                        frame_time::count(Metric::Draws, 1);
+                    };
+                    if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                        Mtl4Queue::barrier_stages(
+                            renc,
+                            crate::mtl4::STAGE_FRAGMENT,
+                            crate::mtl4::STAGE_FRAGMENT,
+                        );
+                    }
+                    emitted_draws += 1;
+                    emit(renc);
+                    conservative_repeat_mtl4(renc, &mut sent, viewport, d.pipeline, |renc, _| {
+                        emit(renc);
+                    });
+                }
+                (DrawCall::Indexed { .. }, None) => return Err(()),
+            }
+            continue;
+        }
+
+        // Direct Vertex draw.
+        match d.call {
+            DrawCall::Mesh { .. } => unreachable!("mesh handled above"),
+            DrawCall::Rects | DrawCall::InstancedRect => {
+                unreachable!("an indirect-only call, and so empty here")
+            }
+            DrawCall::Arrays {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
+                let args = [vertex_count, instance_count, first_vertex, first_instance];
+                let Some(args) = (if d.topology == Topology::Rectangles {
+                    rectangle_arguments(args)
+                } else {
+                    Some(args)
+                }) else {
+                    continue;
+                };
+                let [vertex_count, instance_count, first_vertex, first_instance] = args;
+                let min_v = match d.topology {
+                    Topology::Triangles | Topology::TriangleStrip => 3,
+                    Topology::Lines | Topology::LineStrip => 2,
+                    Topology::Points | Topology::Rectangles => 1,
+                };
+                if vertex_count < min_v || instance_count == 0 {
+                    continue;
+                }
+                let dp: [u32; 5] = [
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                    0,
+                ];
+                let dp_gpu = mtl4.tlab_copy(pod_bytes(&dp)).ok_or(())?;
+                Mtl4Queue::arg_set_address(vs_ms_args, dp_gpu, DRAW_ARGUMENTS);
+                Mtl4Queue::arg_set_address(vs_ms_args, mtl4.index_type_gpu_address(0), UNIFORMS);
+                Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                let emit = |renc: *mut std::ffi::c_void| {
+                    Mtl4Queue::renc_draw_primitives(
+                        renc,
+                        prim,
+                        first_vertex as usize,
+                        vertex_count as usize,
+                        instance_count as usize,
+                        first_instance as usize,
+                    );
+                    frame_time::count(Metric::Draws, 1);
+                };
+                if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                    Mtl4Queue::barrier_stages(
+                        renc,
+                        crate::mtl4::STAGE_FRAGMENT,
+                        crate::mtl4::STAGE_FRAGMENT,
+                    );
+                }
+                emitted_draws += 1;
+                emit(renc);
+                conservative_repeat_mtl4(renc, &mut sent, viewport, d.pipeline, |renc, _| {
+                    emit(renc);
+                });
+            }
+            DrawCall::Indexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+                wide,
+            } => {
+                let min_v = match d.topology {
+                    Topology::Triangles | Topology::TriangleStrip => 3,
+                    Topology::Lines | Topology::LineStrip => 2,
+                    Topology::Points | Topology::Rectangles => 1,
+                };
+                if index_count < min_v || instance_count == 0 {
+                    continue;
+                }
+                let Some((b, title)) = d.index_buffer else {
+                    continue;
+                };
+                let width = if wide { 4usize } else { 2usize };
+                let off = title as usize - b.base as usize + first_index as usize * width;
+                let ib_gpu = b.buf.gpuAddress() + off as u64;
+                if ib_gpu % width as u64 != 0 {
+                    return Err(());
+                }
+                let ib_len = b.buf.length().saturating_sub(off) & !(width - 1);
+                let dp: [u32; 5] = [
+                    index_count,
+                    instance_count,
+                    off as u32,
+                    base_vertex as u32,
+                    first_instance,
+                ];
+                let dp_gpu = mtl4.tlab_copy(pod_bytes(&dp)).ok_or(())?;
+                let index_type = if wide {
+                    MTLIndexType::UInt32
+                } else {
+                    MTLIndexType::UInt16
+                };
+                Mtl4Queue::arg_set_address(vs_ms_args, dp_gpu, DRAW_ARGUMENTS);
+                Mtl4Queue::arg_set_address(
+                    vs_ms_args,
+                    mtl4.index_type_gpu_address(if wide { 2 } else { 1 }),
+                    UNIFORMS,
+                );
+                Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                let emit = |renc: *mut std::ffi::c_void| {
+                    Mtl4Queue::renc_draw_indexed(
+                        renc,
+                        prim,
+                        index_count as usize,
+                        index_type,
+                        ib_gpu,
+                        ib_len,
+                        instance_count as usize,
+                        base_vertex as isize,
+                        first_instance as usize,
+                    );
+                    frame_time::count(Metric::Draws, 1);
+                };
+                if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
+                    Mtl4Queue::barrier_stages(
+                        renc,
+                        crate::mtl4::STAGE_FRAGMENT,
+                        crate::mtl4::STAGE_FRAGMENT,
+                    );
+                }
+                emitted_draws += 1;
+                emit(renc);
+                conservative_repeat_mtl4(renc, &mut sent, viewport, d.pipeline, |renc, _| {
+                    emit(renc);
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Metal {
-    /// Opt-in Metal 4 unified compute+blit path (`BAREMETAL_METAL4=1`). Returns `None` to keep
-    /// the Metal 3 path (fail-closed on any unsupported pass/op).
+    /// Opt-in Metal 4 unified compute+blit (+render when `BAREMETAL_METAL4_RENDER=1`) path.
+    /// Returns `None` to keep the Metal 3 path (fail-closed on any unsupported pass/op).
     fn try_submit_passes_mtl4(
         &self,
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         guest: &[guest::Pending],
     ) -> Option<Result<(), SubmitFailure>> {
+        let render_on = crate::mtl4::mtl4_render_enabled();
         if !crate::mtl4::mtl4_enabled()
             || !guest.is_empty()
             || self.trace_fails
@@ -4704,58 +5639,20 @@ impl Metal {
             || work.passes.is_empty()
             || !self.pool_sets
             || !self.residency_sets
-            || !work
-                .passes
-                .iter()
-                .all(|p| matches!(p, Pass::Compute(_) | Pass::Blit(_)))
+            || !queue.1.get()
+            || !work.passes.iter().all(|p| {
+                matches!(p, Pass::Compute(_) | Pass::Blit(_))
+                    || (render_on && matches!(p, Pass::Render(_)))
+            })
         {
             return None;
         }
-        // Non-resident allocs go into a per-slot transient residency set; fail closed otherwise.
-        // Always push root allocations (MTLHeap / backing MTLBuffer / root MTLTexture), never child views.
-        let mut transient: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
-        let mut retained_allocs: Vec<Retained<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
-        let mut seen_alloc: FastSet<usize> = FastSet::default();
-        let mut push_alloc = |p: NonNull<ProtocolObject<dyn MTLAllocation>>| {
-            let key = p.as_ptr() as usize;
-            if seen_alloc.insert(key) {
-                transient.push(p);
-            }
-        };
-        let push_buf =
-            |b: &Buffer, push: &mut dyn FnMut(NonNull<ProtocolObject<dyn MTLAllocation>>)| {
-                if !b.is_resident() {
-                    push(NonNull::from(ProtocolObject::from_ref(&*b.buf)));
-                }
-            };
-        let push_tex = |t: &Texture,
-                        retained: &mut Vec<Retained<ProtocolObject<dyn MTLAllocation>>>,
-                        push: &mut dyn FnMut(NonNull<ProtocolObject<dyn MTLAllocation>>)| {
-            if let Some(h) = MTLResource::heap(&*t.tex) {
-                let a: Retained<ProtocolObject<dyn MTLAllocation>> =
-                    ProtocolObject::from_ref(&*h).retain();
-                push(NonNull::from(&*a));
-                retained.push(a);
-                return;
-            }
-            if let Some(b) = t.tex.buffer() {
-                let a: Retained<ProtocolObject<dyn MTLAllocation>> =
-                    ProtocolObject::from_ref(&*b).retain();
-                push(NonNull::from(&*a));
-                retained.push(a);
-                return;
-            }
-            let mut root = t.tex.clone();
-            while let Some(p) = root.parentTexture() {
-                root = p;
-            }
-            let a: Retained<ProtocolObject<dyn MTLAllocation>> =
-                ProtocolObject::from_ref(&*root).retain();
-            push(NonNull::from(&*a));
-            retained.push(a);
-        };
+        // Non-resident allocs go into a per-slot transient residency set AND are retained on the
+        // active AllocSlot until GPU completion (Metal 4 residency sets & CBs are non-retaining).
+        let mut collector = Mtl4TransientCollector::new();
         let mut has_indirect = false;
         let mut has_hw_rt = false;
+        let mut has_render = false;
         for pass in work.passes {
             match pass {
                 Pass::Compute(dispatches) => {
@@ -4766,20 +5663,16 @@ impl Metal {
                         if d.pipeline.3 {
                             has_hw_rt = true;
                         }
-                        if let Some(table) = StaticSamplers::table(d.pipeline.1.as_ref()) {
-                            let a: Retained<ProtocolObject<dyn MTLAllocation>> =
-                                ProtocolObject::from_ref(table).retain();
-                            push_alloc(NonNull::from(&*a));
-                            retained_allocs.push(a);
-                        }
+                        collector.retain_obj(&d.pipeline.0);
+                        collector.push_static_samplers(d.pipeline.1.as_ref());
                         for b in &d.resources {
-                            push_buf(b, &mut push_alloc);
+                            collector.push_buf(b);
                         }
                         if let Some((b, _)) = d.indirect {
-                            push_buf(b, &mut push_alloc);
+                            collector.push_buf(b);
                         }
                         if let Some((b, _, _)) = d.count {
-                            push_buf(b, &mut push_alloc);
+                            collector.push_buf(b);
                         }
                     }
                 }
@@ -4787,28 +5680,104 @@ impl Metal {
                     for op in ops {
                         match op {
                             BlitOp::CopyDepthPlane { .. } => return None,
-                            BlitOp::Fill { dst, .. } => push_buf(dst.0, &mut push_alloc),
+                            BlitOp::Fill { dst, .. } => collector.push_buf(dst.0),
                             BlitOp::Copy { src, dst, .. } => {
-                                push_buf(src.0, &mut push_alloc);
-                                push_buf(dst.0, &mut push_alloc);
+                                collector.push_buf(src.0);
+                                collector.push_buf(dst.0);
                             }
                             BlitOp::CopyTexture { src, dst, .. } => {
-                                push_tex(src, &mut retained_allocs, &mut push_alloc);
-                                push_tex(dst, &mut retained_allocs, &mut push_alloc);
+                                collector.push_tex(src);
+                                collector.push_tex(dst);
                             }
                             BlitOp::CopyBufferToTexture { src, dst, .. } => {
-                                push_buf(src.0, &mut push_alloc);
-                                push_tex(dst, &mut retained_allocs, &mut push_alloc);
+                                collector.push_buf(src.0);
+                                collector.push_tex(dst);
                             }
                             BlitOp::CopyTextureToBuffer { src, dst, .. } => {
-                                push_tex(src, &mut retained_allocs, &mut push_alloc);
-                                push_buf(dst.0, &mut push_alloc);
+                                collector.push_tex(src);
+                                collector.push_buf(dst.0);
                             }
+                        }
+                    }
+                }
+                Pass::Render(rp) if render_on => {
+                    has_render = true;
+                    for c in &rp.color {
+                        collector.push_tex(c.texture);
+                    }
+                    if let Some(dp) = &rp.depth {
+                        collector.push_tex(dp.texture);
+                    }
+                    for d in &rp.draws {
+                        if d.topology == Topology::Rectangles
+                            && !matches!(d.call, DrawCall::Arrays { .. })
+                        {
+                            return None;
+                        }
+                        if d.indirect.is_some() || d.count.is_some() {
+                            has_indirect = true;
+                        }
+                        if d.pipeline.uses_hw_rt {
+                            has_hw_rt = true;
+                        }
+                        collector.retain_obj(&d.pipeline.pso);
+                        if let Some(ref m) = d.pipeline.mesh {
+                            for extra in &m.more {
+                                collector.retain_obj(extra);
+                            }
+                        }
+                        if let Some(ref dil) = d.pipeline.conservative_dilate {
+                            collector.retain_obj(&dil.pso);
+                            if let Some(ref p1) = dil.pso_1x {
+                                collector.retain_obj(p1);
+                            }
+                        }
+                        if let Some(ref dss) = d.pipeline.depth {
+                            collector.retain_obj(dss);
+                        }
+                        collector.push_static_samplers(d.pipeline.vs_static.as_ref());
+                        collector.push_static_samplers(d.pipeline.ps_static.as_ref());
+                        collector.push_static_samplers(d.pipeline.object_static.as_ref());
+                        for b in &d.resources {
+                            collector.push_buf(b);
+                        }
+                        for &(slot, b, _) in &d.vertex_buffers {
+                            if VERTEX_BUFFERS + slot >= 31 {
+                                return None;
+                            }
+                            collector.push_buf(b);
+                        }
+                        if let Some((b, title)) = d.index_buffer {
+                            if let DrawCall::Indexed {
+                                wide, first_index, ..
+                            } = d.call
+                            {
+                                let width = if wide { 4usize } else { 2usize };
+                                let extra = if d.indirect.is_some() {
+                                    0
+                                } else {
+                                    (first_index as usize).checked_mul(width)?
+                                };
+                                let off = (title as usize - b.base as usize).checked_add(extra)?;
+                                if (b.buf.gpuAddress() + off as u64) % width as u64 != 0 {
+                                    return None;
+                                }
+                            }
+                            collector.push_buf(b);
+                        }
+                        if let Some((b, _)) = d.indirect {
+                            collector.push_buf(b);
+                        }
+                        if let Some((b, _, _)) = d.count {
+                            collector.push_buf(b);
                         }
                     }
                 }
                 _ => return None,
             }
+        }
+        if has_render {
+            collector.retain_obj(&self.default_depth);
         }
 
         let gates_pso = if has_indirect {
@@ -4823,6 +5792,11 @@ impl Metal {
         } else {
             None
         };
+        let elides = if has_render {
+            store_elide::plan(work.passes)
+        } else {
+            Vec::new()
+        };
 
         // Commit all dirty heap residency sets UP FRONT before draining async Metal 3 encode work
         // and syncing QFO fence state: calling `use_heap_cb` inside an open MTL4 encoder could
@@ -4831,19 +5805,34 @@ impl Metal {
         let heap_sets = self.commit_heaps_and_collect_sets(work.passes);
         if let Some(((_, ring_idx, ref header_vas), _)) = rt_bind {
             let mut patched_heaps: Vec<*const Heap> = Vec::new();
+            let mut patch_heap = |h: &Heap| {
+                let key = h as *const Heap;
+                if !patched_heaps.contains(&key) {
+                    patched_heaps.push(key);
+                    self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                }
+            };
             for pass in work.passes {
-                if let Pass::Compute(dispatches) = pass {
-                    for d in *dispatches {
-                        if d.pipeline.3
-                            && let Some(h) = d.heaps.resource
-                        {
-                            let key = h as *const Heap;
-                            if !patched_heaps.contains(&key) {
-                                patched_heaps.push(key);
-                                self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        for d in *dispatches {
+                            if d.pipeline.3
+                                && let Some(h) = d.heaps.resource
+                            {
+                                patch_heap(h);
                             }
                         }
                     }
+                    Pass::Render(rp) => {
+                        for d in &rp.draws {
+                            if d.pipeline.uses_hw_rt
+                                && let Some(h) = d.heaps.resource
+                            {
+                                patch_heap(h);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4856,69 +5845,157 @@ impl Metal {
         let mtl4 = mtl4_slot.as_mut()?;
 
         // Same-queue consecutive Metal 4 submissions order via `barrierAfterQueueStages` instead
-        // of a shared-event `waitForEvent` stall on `queue.2`.
+        // of a shared-event `waitForEvent` stall on `queue.2`. Requiring `m3_submit_epoch` parity
+        // ensures no intervening Metal 3 submit (including 0-pass/elided) can be bypassed.
         let same_mtl4_prev = !queue.fence_started()
             && queue.3.get() > 0
-            && queue.3.get() == mtl4.last_order_seq();
+            && queue.3.get() == mtl4.last_order_seq()
+            && mtl4.last_m3_epoch() == queue.m3_submit_epoch();
 
         // Encode the unified command buffer BEFORE touching `mtl4.queue` (`wait_event`/`commit`)
         // or `queue.0` (QFO bridge) so any encode failure falls back to Metal 3 with zero side effects.
-        let (mark, enc, args) = mtl4.begin_unified()?;
-        if !mtl4.prepare_transient_residency(&transient) {
-            mtl4.abort_encode(enc, mark);
+        let mark = mtl4.begin_cb()?;
+        if !mtl4.prepare_transient_residency(&collector.ptrs) {
+            mtl4.abort_cb(mark);
             return None;
         }
-        drop(retained_allocs);
+        // Transfer retained ownership into AllocSlot::retained until GPU completion lands.
+        mtl4.retain_batch_for_active_slot(collector.retained);
         for set in &heap_sets {
             mtl4.use_residency_set_on_cb(set);
+            // SAFETY: `MTLResidencySet` protocol object is an `AnyObject`.
+            mtl4.retain_for_active_slot(unsafe { Retained::cast_unchecked(set.clone()) });
         }
         if let Some((_, ref rt_set)) = rt_bind {
             mtl4.use_residency_set_on_cb(rt_set);
+            // SAFETY: `MTLResidencySet` protocol object is an `AnyObject`.
+            mtl4.retain_for_active_slot(unsafe { Retained::cast_unchecked(rt_set.clone()) });
         }
-        if same_mtl4_prev {
-            crate::mtl4::Mtl4Queue::barrier_after_queue(
-                enc,
-                crate::mtl4::STAGE_ALL_UNIFIED,
-                crate::mtl4::STAGE_ALL_UNIFIED,
-            );
-        }
-        let mut last_stage: u64 = 0;
+
+        let (prev_q_stages, prev_q_render_only) = mtl4.last_queue_stages();
+        let mut pending_queue_stages: u64 = if same_mtl4_prev {
+            if prev_q_stages != 0 {
+                prev_q_stages
+            } else {
+                crate::mtl4::STAGE_ALL_UNIFIED_RENDER
+            }
+        } else {
+            0
+        };
+        let mut pending_queue_render_only: bool = same_mtl4_prev && prev_q_render_only;
+        let mut pending_aliasing: bool = false;
+        let mut open_compute_enc: Option<*mut std::ffi::c_void> = None;
+        let mut enc_last_stage: u64 = 0;
+        let mut enc_all_stages: u64 = 0;
+        let mut cb_last_stages: u64 = prev_q_stages;
+        let mut cb_ended_render_only: bool = prev_q_render_only;
+
         let mut compute_dispatches_count: u64 = 0;
         let mut gate_records_count: u64 = 0;
         let mut gate_dispatches_count: u64 = 0;
+        let mut render_passes_count: u64 = 0;
         let mut had_any_compute = false;
         let mut gate_table_bytes: Vec<u8> = Vec::new();
         let rt_ring_idx = rt_bind.as_ref().map(|((_, idx, _), _)| *idx);
+        let args = mtl4.args_raw();
 
         let encode_ok = (|| -> Result<(), ()> {
-            for pass in work.passes {
-                let next_stage = match pass {
-                    Pass::Compute(_) => crate::mtl4::STAGE_DISPATCH,
-                    Pass::Blit(_) => crate::mtl4::STAGE_BLIT,
-                    _ => return Err(()),
-                };
-                if last_stage != 0 {
-                    crate::mtl4::Mtl4Queue::barrier_stages(enc, last_stage, next_stage);
-                }
-
+            for (pass_idx, pass) in work.passes.iter().enumerate() {
                 match pass {
                     Pass::Compute(dispatches) => {
                         let planned = compute_hazards::plan_pass(self, dispatches, true, true);
                         let active = &planned.active;
+                        if active.is_empty() {
+                            if dispatches
+                                .iter()
+                                .any(|d| d.barrier_before == crate::backend::BarrierBefore::Aliasing)
+                            {
+                                pending_aliasing = true;
+                            }
+                            continue;
+                        }
+                        let needs_aliasing =
+                            pending_aliasing || first_compute_needs_aliasing(dispatches);
+                        pending_aliasing = false;
+
+                        let mut emitted_first_aliasing = false;
+                        let enc = match open_compute_enc {
+                            Some(enc) => {
+                                if enc_last_stage != 0 {
+                                    if needs_aliasing {
+                                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                            enc,
+                                            enc_last_stage,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                        emitted_first_aliasing = true;
+                                    } else {
+                                        crate::mtl4::Mtl4Queue::barrier_stages(
+                                            enc,
+                                            enc_last_stage,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                    }
+                                }
+                                enc
+                            }
+                            None => {
+                                let enc = mtl4.open_compute_encoder().ok_or(())?;
+                                if pending_queue_stages != 0 {
+                                    if needs_aliasing {
+                                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                            enc,
+                                            pending_queue_stages,
+                                            crate::mtl4::STAGE_ALL_UNIFIED,
+                                        );
+                                        emitted_first_aliasing = true;
+                                    } else {
+                                        crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                            enc,
+                                            pending_queue_stages,
+                                            crate::mtl4::STAGE_ALL_UNIFIED,
+                                        );
+                                    }
+                                    pending_queue_stages = 0;
+                                    pending_queue_render_only = false;
+                                } else if needs_aliasing {
+                                    crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                        enc,
+                                        crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
+                                    emitted_first_aliasing = true;
+                                }
+                                enc_last_stage = 0;
+                                enc_all_stages = 0;
+                                open_compute_enc = Some(enc);
+                                enc
+                            }
+                        };
+
                         let mut wave_end = 0usize;
                         let mut wave_gate_out_gpu: u64 = 0;
                         let mut wave_gate_idx = 0usize;
                         for (i, &(d, before)) in active.iter().enumerate() {
                             if before.is_set()
                                 && planned.planned_scope[i] != compute_hazards::PlannedScope::None
+                                && !(i == 0 && emitted_first_aliasing)
                             {
                                 if before == crate::backend::BarrierBefore::Aliasing {
-                                    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                                        enc,
-                                        crate::mtl4::STAGE_DISPATCH,
-                                        crate::mtl4::STAGE_DISPATCH,
-                                    );
-                                } else {
+                                    if i == 0 {
+                                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                            enc,
+                                            crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                    } else {
+                                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                            enc,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                    }
+                                } else if i > 0 {
                                     crate::mtl4::Mtl4Queue::barrier_stages(
                                         enc,
                                         crate::mtl4::STAGE_DISPATCH,
@@ -4955,25 +6032,12 @@ impl Metal {
                                 }
                                 if n_recs > 0 {
                                     let pso = gates_pso.ok_or(())?;
-                                    let (tbl_gpu, tbl_ptr) =
-                                        mtl4.tlab_alloc(gate_table_bytes.len()).ok_or(())?;
+                                    let tbl_gpu = mtl4.tlab_copy(&gate_table_bytes).ok_or(())?;
                                     let out_bytes = n_recs.checked_mul(GATE_STRIDE).ok_or(())?;
                                     let (out_gpu, _) = mtl4.tlab_alloc(out_bytes).ok_or(())?;
-                                    let (trace_gpu, trace_ptr) = mtl4.tlab_alloc(16).ok_or(())?;
                                     let trace_words: [u32; 4] = [0, 0, n_recs as u32, 0];
-                                    // SAFETY: TLAB slices are exclusively ours until GPU completion.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            gate_table_bytes.as_ptr(),
-                                            tbl_ptr,
-                                            gate_table_bytes.len(),
-                                        );
-                                        std::ptr::copy_nonoverlapping(
-                                            trace_words.as_ptr().cast::<u8>(),
-                                            trace_ptr,
-                                            16,
-                                        );
-                                    }
+                                    let trace_gpu =
+                                        mtl4.tlab_copy(pod_bytes(&trace_words)).ok_or(())?;
                                     crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
                                     crate::mtl4::Mtl4Queue::arg_set_address(args, tbl_gpu, 20);
                                     crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 22);
@@ -5066,33 +6130,251 @@ impl Metal {
                             }
                             compute_dispatches_count += 1;
                         }
-                        if !active.is_empty() {
-                            had_any_compute = true;
-                            last_stage = crate::mtl4::STAGE_DISPATCH;
-                        }
+                        had_any_compute = true;
+                        enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+                        enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+                        cb_last_stages = enc_all_stages;
+                        cb_ended_render_only = false;
                     }
                     Pass::Blit(ops) => {
+                        let any_live_op = ops.iter().any(|op| match op {
+                            BlitOp::Fill { len, .. } | BlitOp::Copy { len, .. } => *len > 0,
+                            BlitOp::CopyBufferToTexture { len, size, .. }
+                            | BlitOp::CopyTextureToBuffer { len, size, .. } => {
+                                *len > 0 && !size.contains(&0)
+                            }
+                            BlitOp::CopyTexture { .. } | BlitOp::CopyDepthPlane { .. } => true,
+                        });
+                        if !any_live_op {
+                            continue;
+                        }
+                        let enc = match open_compute_enc {
+                            Some(enc) => {
+                                if enc_last_stage != 0 {
+                                    if pending_aliasing {
+                                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                            enc,
+                                            enc_last_stage,
+                                            crate::mtl4::STAGE_BLIT,
+                                        );
+                                        pending_aliasing = false;
+                                    } else {
+                                        crate::mtl4::Mtl4Queue::barrier_stages(
+                                            enc,
+                                            enc_last_stage,
+                                            crate::mtl4::STAGE_BLIT,
+                                        );
+                                    }
+                                }
+                                enc
+                            }
+                            None => {
+                                let enc = mtl4.open_compute_encoder().ok_or(())?;
+                                if pending_queue_stages != 0 {
+                                    if pending_aliasing {
+                                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                            enc,
+                                            pending_queue_stages,
+                                            crate::mtl4::STAGE_ALL_UNIFIED,
+                                        );
+                                        pending_aliasing = false;
+                                    } else {
+                                        crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                            enc,
+                                            pending_queue_stages,
+                                            crate::mtl4::STAGE_ALL_UNIFIED,
+                                        );
+                                    }
+                                    pending_queue_stages = 0;
+                                    pending_queue_render_only = false;
+                                } else if pending_aliasing {
+                                    crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                        enc,
+                                        crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                                        crate::mtl4::STAGE_BLIT,
+                                    );
+                                    pending_aliasing = false;
+                                }
+                                enc_last_stage = 0;
+                                enc_all_stages = 0;
+                                open_compute_enc = Some(enc);
+                                enc
+                            }
+                        };
                         let Some(had_any_op) = self.encode_blit_mtl4(mtl4, enc, ops) else {
                             return Err(());
                         };
                         if had_any_op {
-                            last_stage = crate::mtl4::STAGE_BLIT;
+                            enc_last_stage = crate::mtl4::STAGE_BLIT;
+                            enc_all_stages |= crate::mtl4::STAGE_BLIT;
+                            cb_last_stages = enc_all_stages;
+                            cb_ended_render_only = false;
                         }
+                    }
+                    Pass::Render(rp) if render_on => {
+                        let elide = elides.get(pass_idx).copied().unwrap_or_default();
+                        let Some((rpd, rt_size, targetless, targetless_1x)) =
+                            prepare_mtl4_render_pass_desc(&self.dev, rp, elide).map_err(|_| ())?
+                        else {
+                            continue;
+                        };
+                        let (gates, records) = collect_render_gate_records(rp, Some(rt_size));
+                        let gated_gpu = if records.is_empty() {
+                            None
+                        } else {
+                            let pso = gates_pso.ok_or(())?;
+                            let cenc = match open_compute_enc {
+                                Some(enc) => {
+                                    if enc_last_stage != 0 {
+                                        if pending_aliasing {
+                                            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                                enc,
+                                                enc_last_stage,
+                                                crate::mtl4::STAGE_DISPATCH,
+                                            );
+                                            pending_aliasing = false;
+                                        } else {
+                                            crate::mtl4::Mtl4Queue::barrier_stages(
+                                                enc,
+                                                enc_last_stage,
+                                                crate::mtl4::STAGE_DISPATCH,
+                                            );
+                                        }
+                                    }
+                                    enc
+                                }
+                                None => {
+                                    let enc = mtl4.open_compute_encoder().ok_or(())?;
+                                    if pending_queue_stages != 0 {
+                                        if pending_aliasing {
+                                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                                enc,
+                                                pending_queue_stages,
+                                                crate::mtl4::STAGE_DISPATCH,
+                                            );
+                                            pending_aliasing = false;
+                                        } else {
+                                            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                                enc,
+                                                pending_queue_stages,
+                                                crate::mtl4::STAGE_DISPATCH,
+                                            );
+                                        }
+                                        pending_queue_stages = 0;
+                                        pending_queue_render_only = false;
+                                    } else if pending_aliasing {
+                                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                            enc,
+                                            crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                        pending_aliasing = false;
+                                    }
+                                    enc_last_stage = 0;
+                                    enc_all_stages = 0;
+                                    open_compute_enc = Some(enc);
+                                    enc
+                                }
+                            };
+                            let out_gpu = encode_render_gates_mtl4(
+                                mtl4,
+                                cenc,
+                                pso,
+                                &records,
+                                &mut gate_table_bytes,
+                            )?;
+                            enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+                            enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+                            gate_records_count += records.len() as u64;
+                            gate_dispatches_count += 1;
+                            Some(out_gpu)
+                        };
+                        if let Some(cenc) = open_compute_enc.take() {
+                            mtl4.close_encoder(cenc);
+                            if enc_all_stages != 0 {
+                                pending_queue_stages |= enc_all_stages;
+                                pending_queue_render_only = false;
+                            }
+                            enc_last_stage = 0;
+                            enc_all_stages = 0;
+                        }
+                        let renc = mtl4.open_render_encoder(&rpd).ok_or(())?;
+                        if pending_queue_stages != 0 {
+                            if pending_aliasing {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                    renc,
+                                    pending_queue_stages,
+                                    crate::mtl4::STAGE_RENDER_ALL,
+                                );
+                                pending_aliasing = false;
+                            } else if pending_queue_render_only
+                                && rr_frag_wait_enabled()
+                                && render_allows_rr_frag_wait(rp)
+                            {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                    renc,
+                                    crate::mtl4::STAGE_FRAGMENT,
+                                    crate::mtl4::STAGE_FRAGMENT,
+                                );
+                            } else {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                    renc,
+                                    pending_queue_stages,
+                                    crate::mtl4::STAGE_RENDER_ALL,
+                                );
+                            }
+                            pending_queue_stages = 0;
+                            pending_queue_render_only = false;
+                        } else if pending_aliasing {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                renc,
+                                crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                                crate::mtl4::STAGE_RENDER_ALL,
+                            );
+                            pending_aliasing = false;
+                        }
+                        encode_render_draws_mtl4(
+                            mtl4,
+                            renc,
+                            &rp.draws,
+                            &gates,
+                            gated_gpu,
+                            &self.default_depth,
+                            rt_size,
+                            targetless,
+                            targetless_1x,
+                            rt_ring_idx,
+                        )?;
+                        mtl4.close_encoder(renc);
+                        let writes_uav = parallel_submit::render_pass_writes_uav(rp);
+                        if writes_uav {
+                            pending_queue_stages = crate::mtl4::STAGE_RENDER_ALL;
+                            pending_queue_render_only = false;
+                        } else {
+                            pending_queue_stages = crate::mtl4::STAGE_FRAGMENT;
+                            pending_queue_render_only = true;
+                        }
+                        cb_last_stages = pending_queue_stages;
+                        cb_ended_render_only = pending_queue_render_only;
+                        render_passes_count += 1;
                     }
                     _ => return Err(()),
                 }
+            }
+            if let Some(cenc) = open_compute_enc.take() {
+                mtl4.close_encoder(cenc);
             }
             Ok(())
         })();
 
         if encode_ok.is_err() {
-            mtl4.abort_encode(enc, mark);
+            mtl4.abort_cb(mark);
             return None;
         }
 
         let Some(_commit_gate) = RESIDENCY.changes() else {
-            // stop_gpu: encoder still open — free the allocator slot before CPU-recovering owed.
-            mtl4.abort_encode(enc, mark);
+            // stop_gpu: CB still open — free the allocator slot before CPU-recovering owed.
+            mtl4.abort_cb(mark);
             let mut events = Vec::with_capacity(work.signals.len());
             for (f, v) in work.signals {
                 if let Ok(pairs) = f.encode_signal(&self.dev, *v) {
@@ -5117,11 +6399,11 @@ impl Metal {
         // `pending` drained once `blitCommandEncoder()` succeeds.
         if queue.fence_started() {
             let Some(qf) = queue.queue_fence(&self.dev) else {
-                mtl4.abort_encode(enc, mark);
+                mtl4.abort_cb(mark);
                 return None;
             };
             let Ok(bridge_cb) = self.new_command_buffer(queue) else {
-                mtl4.abort_encode(enc, mark);
+                mtl4.abort_cb(mark);
                 return None;
             };
             let pending = queue.pending_event_seq();
@@ -5129,7 +6411,7 @@ impl Metal {
                 bridge_cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
             }
             let Some(blit) = bridge_cb.blitCommandEncoder() else {
-                mtl4.abort_encode(enc, mark);
+                mtl4.abort_cb(mark);
                 return None;
             };
             if pending > 0 {
@@ -5181,12 +6463,9 @@ impl Metal {
         }
 
         // Capture prior order sequence on `queue.2`, then raise it so the next Metal 3 or
-        // Metal 4 submission on `queue` waits on us.
+        // Metal 4 submission on `queue` waits on us. (`queue.1` is already true, set by make_resident.)
         let prior_order_seq = queue.3.get();
         let new_order_seq = queue.next_event_seq();
-        if !queue.1.get() {
-            queue.1.set(true);
-        }
 
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         events.push((queue.2.clone(), new_order_seq));
@@ -5250,7 +6529,7 @@ impl Metal {
         }
 
         let owed_done = owed.clone();
-        mtl4.end_encode(enc);
+        mtl4.end_cb();
         mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(submission, gpu_start, gpu_end, 0.0, 0.0);
@@ -5274,6 +6553,9 @@ impl Metal {
         // Emit queue order + title fence signals before allocator-reclaim completion mark.
         mtl4.signal_event(&queue.2, new_order_seq);
         mtl4.set_last_order_seq(new_order_seq);
+        mtl4.set_last_m3_epoch(queue.m3_submit_epoch());
+        mtl4.set_last_queue_stages(cb_last_stages, cb_ended_render_only);
+        queue.clear_last_enc_render();
         for (ev, raw) in &signal_pairs {
             mtl4.signal_event(ev, *raw);
         }
@@ -5283,6 +6565,9 @@ impl Metal {
         if frame_time::enabled() {
             if had_any_compute {
                 frame_time::count(Metric::PassesCompute, 1);
+            }
+            if render_passes_count > 0 {
+                frame_time::count(Metric::PassesRender, render_passes_count);
             }
             if compute_dispatches_count > 0 {
                 frame_time::count(Metric::ComputeDispatches, compute_dispatches_count);
@@ -5638,6 +6923,10 @@ impl Metal {
         if let Some(res) = self.try_submit_passes_mtl4(queue, work, &guest) {
             return res;
         }
+        // Every remaining path submits via Metal 3 (async, parallel, or sync — including 0-pass
+        // and elided no-op renders). Bump the M3 epoch so the next Metal 4 submit cannot treat
+        // itself as `same_mtl4_prev` across intervening Metal 3 work.
+        queue.bump_m3_submit_epoch();
         let has_side = !self.side_programs.is_empty()
             && per == 0
             && self.samples.borrow().is_none()

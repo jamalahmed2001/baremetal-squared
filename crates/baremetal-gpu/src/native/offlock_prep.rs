@@ -97,6 +97,31 @@ pub(crate) fn prefer_parallel_tiled_guest(
     !checking && loads && guest_heap && in_bounds && !has_ordered
 }
 
+/// Minimum slots in a sorted `ordered_slice` before `remirror_tables` coalesces the sparse indices
+/// into contiguous `Range<usize>` runs and routes them through the 6-thread `classify_spans_guest`
+/// path (which also releases `TITLE` under `PREP_GATE` for `>= 512` slots).
+pub(crate) const PARALLEL_ORDERED_MIN_SLOTS: usize = 256;
+
+/// Whether `remirror_tables` should route a large `ordered_slice` (`>= 256` slots) through the
+/// 6-thread parallel `classify_spans_guest` path instead of single-threaded scanning.
+#[inline]
+pub(crate) fn prefer_parallel_ordered_guest(
+    checking: bool,
+    loads: bool,
+    guest_heap: bool,
+    in_bounds: bool,
+    ordered_len: usize,
+) -> bool {
+    !checking && loads && guest_heap && in_bounds && ordered_len >= PARALLEL_ORDERED_MIN_SLOTS
+}
+
+/// Whether parallel bake-source scans (`visit_lists_heap_draws`, `fresh_found_parallel`,
+/// `prehash_held_reval`) should release `TITLE` under `PREP_GATE` while worker threads run.
+#[inline]
+pub(crate) fn should_unlock_bake_scan(unlock_on: bool, work_items: usize) -> bool {
+    unlock_on && work_items >= 24
+}
+
 /// Whether `parallel_prep_fill_inner` should release `TITLE` under `PREP_GATE` while workers
 /// build POD root args / heap ranges / CBV reads.
 #[inline]
@@ -633,5 +658,26 @@ mod tests {
         assert!(!should_unlock_parallel_remirror(true, 511));
         assert!(should_unlock_parallel_remirror(true, 512));
         assert!(should_unlock_parallel_remirror(true, 768));
+    }
+
+    #[test]
+    fn prefer_parallel_ordered_guest_gates_on_threshold_and_safety() {
+        assert!(!prefer_parallel_ordered_guest(false, true, true, true, 0));
+        assert!(!prefer_parallel_ordered_guest(false, true, true, true, 255));
+        assert!(prefer_parallel_ordered_guest(false, true, true, true, 256));
+        assert!(prefer_parallel_ordered_guest(false, true, true, true, 1024));
+        assert!(!prefer_parallel_ordered_guest(true, true, true, true, 512));
+        assert!(!prefer_parallel_ordered_guest(false, false, true, true, 512));
+        assert!(!prefer_parallel_ordered_guest(false, true, false, true, 512));
+        assert!(!prefer_parallel_ordered_guest(false, true, true, false, 512));
+    }
+
+    #[test]
+    fn should_unlock_bake_scan_gates_on_flag_and_work_items() {
+        assert!(!should_unlock_bake_scan(false, 128));
+        assert!(!should_unlock_bake_scan(true, 0));
+        assert!(!should_unlock_bake_scan(true, 23));
+        assert!(should_unlock_bake_scan(true, 24));
+        assert!(should_unlock_bake_scan(true, 512));
     }
 }

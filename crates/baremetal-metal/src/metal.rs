@@ -496,6 +496,9 @@ pub struct Queue(
     pub(crate) std::cell::Cell<u64>,
     /// Monotonic count of committed submissions on this queue (for QFO `queue_commit_progress`).
     pub(crate) std::cell::Cell<u64>,
+    /// Monotonic epoch bumped on every Metal 3 submission path on this queue so `Mtl4Queue`
+    /// never mistakes an intervening Metal 3 submit (even 0-pass/elided) for `same_mtl4_prev`.
+    pub(crate) std::cell::Cell<u64>,
 );
 
 impl Queue {
@@ -570,6 +573,16 @@ impl Queue {
     #[inline]
     pub(crate) fn submitted_count(&self) -> u64 {
         self.10.get()
+    }
+
+    #[inline]
+    pub(crate) fn m3_submit_epoch(&self) -> u64 {
+        self.11.get()
+    }
+
+    #[inline]
+    pub(crate) fn bump_m3_submit_epoch(&self) {
+        self.11.set(self.11.get().wrapping_add(1));
     }
 
     /// Number of committed command buffers on this queue not yet completed.
@@ -1730,6 +1743,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             std::cell::Cell::new(false),
             Default::default(),
             std::cell::Cell::new(false),
+            std::cell::Cell::new(0),
             std::cell::Cell::new(0),
             std::cell::Cell::new(0),
         );

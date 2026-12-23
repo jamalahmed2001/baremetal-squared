@@ -1206,9 +1206,9 @@ fn hw_rt_blas_refit_and_tlas_pool_keep_allocated_size_flat_on_apple9() {
         cache.flush_pending_builds();
     }
 
-    // Drain any first-build autoreleases before sampling the baseline.
+    // Drain any first-build autoreleases; sample steady-state baseline once the 8-slot ring is warm.
     let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
-    let baseline = metal.dev.currentAllocatedSize();
+    let mut baseline = metal.dev.currentAllocatedSize();
     let mut peak_delta = 0usize;
 
     for i in 0..200u64 {
@@ -1248,7 +1248,10 @@ fn hw_rt_blas_refit_and_tlas_pool_keep_allocated_size_flat_on_apple9() {
             cb.commit();
             cb.waitUntilCompleted();
         }
-        if i >= 10 {
+        if i == TLAS_RING as u64 {
+            let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
+            baseline = metal.dev.currentAllocatedSize();
+        } else if i > TLAS_RING as u64 + 1 {
             let now = metal.dev.currentAllocatedSize();
             let delta = now.saturating_sub(baseline);
             peak_delta = peak_delta.max(delta);
@@ -1486,7 +1489,7 @@ fn hw_rt_five_tlas_jitter_instances_keep_allocated_size_flat_on_apple9() {
         // Fill every TLAS_RING slot at max instance count so steady-state never grows.
         // Per-ring translation so Metal instance descs differ (input-fp dedup must not skip slots).
         let mut instances = Vec::with_capacity(INST_HI);
-        for ring_i in 0..3u64 {
+        for ring_i in 0..TLAS_RING as u64 {
             for t in 0..TLAS_COUNT {
                 instances.clear();
                 for i in 0..INST_HI {
@@ -1748,9 +1751,9 @@ kernel void sanitize_probe(instance_acceleration_structure accel [[buffer(0)]],
     // Collapsed degenerate: miss (or a finite non-hit). Prefer miss.
     assert_eq!(words[2], INVALID, "NaN triangle should miss after sanitize collapse");
 
-    // (c): 100× sanitized BLAS build/refit — allocated size stays flat.
+    // (c): 100× sanitized BLAS build/refit — allocated size stays flat once TLAS_RING is warm.
     let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
-    let baseline = metal.dev.currentAllocatedSize();
+    let mut baseline = metal.dev.currentAllocatedSize();
     for i in 0..100u64 {
         // Nudge the clean triangle slightly so refit has work; keep NaN corner.
         let tx = (i % 10) as f32 * 0.01;
@@ -1786,7 +1789,10 @@ kernel void sanitize_probe(instance_acceleration_structure accel [[buffer(0)]],
             cb.commit();
             cb.waitUntilCompleted();
         }
-        if i >= 8 {
+        if i == TLAS_RING as u64 {
+            let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
+            baseline = metal.dev.currentAllocatedSize();
+        } else if i > TLAS_RING as u64 {
             let now = metal.dev.currentAllocatedSize();
             let delta = now.saturating_sub(baseline);
             assert!(

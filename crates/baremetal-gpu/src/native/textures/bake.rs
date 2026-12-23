@@ -824,6 +824,8 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
     seen_dep_words: Option<&mut HashSet<u64>>,
     mut raw_view_cache: Option<&mut HashMap<(u64, usize, bool), CachedRawView>>,
     mut record_buf_cache: Option<&mut HashMap<u64, CachedViewBuf>>,
+    readable_cache_ptr: Option<*const HashMap<u64, bool>>,
+    resources_lock: Option<*const std::sync::Mutex<()>>,
 ) -> Option<(u32, u64, u32)> {
     if source.wide && !super::switch::on(super::switch::TABLE_TEXTURE_INDICES_FROM_VIEWS) {
         return None;
@@ -848,9 +850,27 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             }
             return cached.resolved;
         }
-        let record = host.entry_record(table, entry);
+        let step = crate::native::host::NativeHost::<B>::step_bytes(table.kind);
+        let is_readable = if let Some(p) = readable_cache_ptr {
+            // SAFETY: main thread keeps `readable_cache` live until parallel `helpers::run` joins.
+            unsafe { (*p).get(&table.start).copied() }
+                .unwrap_or_else(|| crate::native::readable(table.start, table.count as u64 * step))
+        } else {
+            host.records_readable_heap(table)
+        };
+        let record = if entry >= table.count {
+            [0; 12]
+        } else {
+            let handle = table.start + entry as u64 * step;
+            if is_readable {
+                // SAFETY: `is_readable` verified the heap's full range and `entry < table.count`.
+                unsafe { crate::native::host::record_loaded(handle) }
+            } else {
+                crate::native::host::record_at(handle)
+            }
+        };
         let rec_hash = deps.as_ref().map_or(HeldHash::default(), |d| {
-            let dep_rec = dep_record(host, table, entry, record, None, None);
+            let dep_rec = dep_record(host, table, entry, record, None, Some(is_readable));
             d.hash_mode.records(std::slice::from_ref(&dep_rec))
         });
         if let Some(d) = deps.as_mut()
@@ -861,7 +881,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             d.push_record(table, entry, entry + 1, rec_hash);
         }
         if is_direct_guest(&record) {
-            let resolved = read_direct_guest_buf(host, table, entry, None)
+            let resolved = read_direct_guest_buf(host, table, entry, Some(is_readable))
                 .and_then(|(address, size, is_cbv)| (!is_cbv || constant).then_some((address, size)));
             if let Some(cache) = raw_view_cache.as_deref_mut() {
                 cache.insert((table.start, entry, constant), CachedRawView { resolved, rec_hash });
@@ -901,6 +921,10 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 constant.then_some((*address, *size)),
             ),
             _ => {
+                let _resources_guard = resources_lock.map(|p| {
+                    // SAFETY: lock lives until parallel `helpers::run` joins.
+                    unsafe { (*p).lock().unwrap_or_else(|e| e.into_inner()) }
+                });
                 let resources = host.resources_borrow();
                 let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
                 match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
@@ -3167,6 +3191,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         seen_word_arg,
                         raw_cache_arg,
                         Some(&mut *record_buf_cache),
+                        if worker { *readable_cache_ptr } else { None },
+                        *resources_lock,
                     ) else {
                         continue;
                     };
@@ -4832,7 +4858,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             title: *const Title<B>,
             work: *const [KeepListScanChunk<B>],
         }
-        // SAFETY: TITLE held; lists immutable for the duration of helpers::run.
+        // SAFETY: `TITLE` is held (or released exclusively under `PREP_GATE`, which blocks every
+        // other thread from entering `Title`); lists and warmed readable/resource tables stay
+        // immutable for the duration of `helpers::run`, and `resources_lock` serializes `RefCell`
+        // borrows of `host.resources` across workers.
         unsafe impl<B: PresentBackend + DescriptorBackend> Sync for Ctx<B> {}
 
         let outs_ptr = Outs(&outs);
@@ -4878,10 +4907,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
         };
-        if !super::helpers::run(&work) {
-            for _ in 0..SLOTS {
-                work();
+        let run_all = || {
+            if !super::helpers::run(&work) {
+                for _ in 0..SLOTS {
+                    work();
+                }
             }
+        };
+        // Under `BAREMETAL_OFFLOCK_PREP=1` / `BAREMETAL_TITLE_SPLIT=1`, release `TITLE` under
+        // `PREP_GATE` while the 6 workers walk immutable closed command lists.
+        if scan.fast
+            && !scan.probe_only
+            && !scan.has_trace_spec
+            && crate::native::offlock_prep::should_unlock_bake_scan(
+                crate::native::offlock_prep::unlock_enabled(),
+                total_cmds,
+            )
+        {
+            crate::native::glue::with_title_unlocked(run_all);
+        } else {
+            run_all();
         }
         let mut reused = outs.map(|cell| cell.into_inner());
         for (i, w) in reused.iter_mut().enumerate() {
@@ -5345,9 +5390,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             title: *const Title<B>,
             lists: *const [*const NativeList<B>],
         }
-        // SAFETY: TITLE held; held `NativeList`s remain immutable and live until after join + upgrade.
+        // SAFETY: `TITLE` is held (or released exclusively under `PREP_GATE`, blocking other
+        // threads from entering `Title`); held `NativeList`s remain immutable and live until join.
         unsafe impl<B: PresentBackend + DescriptorBackend> Sync for FreshCtx<B> {}
 
+        let total_cmds: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
         let list_ptrs: Vec<*const NativeList<B>> = lists.iter().map(|&l| l as *const _).collect();
         let worker_outs = WorkerOuts(&worker_cells);
         let fresh_outs = FreshOuts(result_cells.as_slice() as *const _);
@@ -5382,10 +5429,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
         };
-        if !super::helpers::run(&work) {
-            for _ in 0..SLOTS {
-                work();
+        let run_all = || {
+            if !super::helpers::run(&work) {
+                for _ in 0..SLOTS {
+                    work();
+                }
             }
+        };
+        if fast
+            && heap_draw_trace_spec().is_none()
+            && crate::native::offlock_prep::should_unlock_bake_scan(
+                crate::native::offlock_prep::unlock_enabled(),
+                total_cmds,
+            )
+        {
+            crate::native::glue::with_title_unlocked(run_all);
+        } else {
+            run_all();
         }
 
         let mut reused = worker_cells.map(|cell| cell.into_inner());
@@ -5588,7 +5648,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
         };
-        if !super::helpers::run(&work) {
+        let ran = if crate::native::offlock_prep::should_unlock_bake_scan(
+            crate::native::offlock_prep::unlock_enabled(),
+            items,
+        ) {
+            crate::native::glue::with_title_unlocked(|| super::helpers::run(&work))
+        } else {
+            super::helpers::run(&work)
+        };
+        if !ran {
             return;
         }
         for (i, job) in rec_jobs.iter().enumerate() {
@@ -8493,14 +8561,18 @@ mod tests {
                 "fixture must discover at least one heap index"
             );
 
-            for _ in 0..3 {
-                let mut parallel = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
-                title.visit_lists_heap_draws(lists, &mut parallel);
-                assert_eq!(
-                    parallel.found_sorted_by_work(),
-                    expected,
-                    "parallel keep scan must match serial visit_native_list"
-                );
+            for unlock_on in [false, true] {
+                for _ in 0..2 {
+                    let mut parallel = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+                    crate::native::offlock_prep::with_unlock_for_test(unlock_on, || {
+                        title.visit_lists_heap_draws(lists, &mut parallel);
+                    });
+                    assert_eq!(
+                        parallel.found_sorted_by_work(),
+                        expected,
+                        "parallel keep scan (unlock={unlock_on}) must match serial visit_native_list"
+                    );
+                }
             }
         };
 

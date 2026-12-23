@@ -198,8 +198,20 @@ pub(super) struct SubArgCache<B: DescriptorBackend> {
     locks: Option<(Rc<B::Buffer>, u64)>,
     /// Last `(memory_gen, pair_epoch)` already revalidated in `self.args_memo` during this execute.
     args_memo_validated: Option<(u64, u64)>,
-    /// 8-entry ring for consecutive draws sharing vertex/index/indirect heap buffers.
-    /// Outdoor draws commonly bind 2–4 VBs + 1 IB + indirect/count; 8 slots avoid thrashing.
+    /// 4-entry MRU for `args_memo.bufs` keys in `prep_commit_parallel`: `(mem_gen, addr, buf)`.
+    #[cfg(target_os = "macos")]
+    memo_buf_mru: [Option<(u64, u64, Rc<B::Buffer>)>; 4],
+    /// Next write slot in [`Self::memo_buf_mru`] (mod 4).
+    #[cfg(target_os = "macos")]
+    memo_buf_mru_cursor: u8,
+    /// 8-entry MRU for single-pool linear VB/IB mapping runs (matches `SpanMru` without RefCell):
+    /// `(mem_gen, spans_replaced, va_start, va_end, buf, ptr_base)`.
+    run_mru: [Option<(u64, u64, u64, u64, Rc<B::Buffer>, usize)>; 8],
+    /// Next write slot in [`Self::run_mru`] (mod 8).
+    run_mru_cursor: u8,
+    /// Most-recently-hit slot in [`Self::run_mru`] (checked first for consecutive same-pool draws).
+    run_mru_last: u8,
+    /// 8-entry ring for non-linear / alias / own-buffer VB/IB spans.
     /// Valid while `(memory.generation, spans_replaced)` match: `(g, replaced, addr, size, buf, ptr)`.
     span_mru: [Option<(u64, u64, u64, u32, Rc<B::Buffer>, *const u8)>; 8],
     /// Next write slot in [`Self::span_mru`] (mod 8).
@@ -216,6 +228,13 @@ impl<B: DescriptorBackend> Default for SubArgCache<B> {
             sampler_words: None,
             locks: None,
             args_memo_validated: None,
+            #[cfg(target_os = "macos")]
+            memo_buf_mru: std::array::from_fn(|_| None),
+            #[cfg(target_os = "macos")]
+            memo_buf_mru_cursor: 0,
+            run_mru: std::array::from_fn(|_| None),
+            run_mru_cursor: 0,
+            run_mru_last: 0,
             span_mru: std::array::from_fn(|_| None),
             span_mru_cursor: 0,
         }
@@ -483,6 +502,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     parallel_classify_parts:
         RefCell<Option<[Vec<std::ops::Range<usize>>; arena::PARALLEL_PREP_WORKERS]>>,
+    /// Reused contiguous range runs coalesced from large `ordered_slice` spans in `remirror_tables`.
+    #[cfg(target_os = "macos")]
+    ordered_ranges_scratch: RefCell<Vec<std::ops::Range<usize>>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
@@ -1508,6 +1530,73 @@ fn partition_remirror_spans_into<const PARTS: usize>(
     }
 }
 
+/// Coalesces a non-decreasing `ordered_slice` into deduplicated contiguous `Range<usize>` runs
+/// preserving exact slot membership and ascending order. Returns `false` if unsorted (fail-closed).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn ordered_slice_to_ranges(slice: &[usize], out: &mut Vec<std::ops::Range<usize>>) -> bool {
+    out.clear();
+    let mut prev: Option<usize> = None;
+    for &idx in slice {
+        match prev {
+            None => {
+                out.push(idx..idx + 1);
+                prev = Some(idx);
+            }
+            Some(p) if idx < p => {
+                out.clear();
+                return false;
+            }
+            Some(p) if idx == p => {}
+            Some(p) if idx == p + 1 => {
+                if let Some(last) = out.last_mut() {
+                    last.end = idx + 1;
+                }
+                prev = Some(idx);
+            }
+            Some(_) => {
+                out.push(idx..idx + 1);
+                prev = Some(idx);
+            }
+        }
+    }
+    true
+}
+
+/// Pushes `b` into `out` unless its pointer was already collected for this submission's
+/// `make_resident` call. Zero-alloc linear check for `<= 32` unique buffers; lazy `CacheSet` above.
+#[inline]
+fn push_unique_resident_buf<'a, Buf>(
+    b: &'a Buf,
+    out: &mut Vec<&'a Buf>,
+    last: &mut *const Buf,
+    overflow: &mut Option<CacheSet<usize>>,
+) {
+    let p = std::ptr::from_ref(b);
+    if p == *last {
+        return;
+    }
+    *last = p;
+    if let Some(seen) = overflow.as_mut() {
+        if seen.insert(p as usize) {
+            out.push(b);
+        }
+        return;
+    }
+    if out.iter().any(|&existing| std::ptr::from_ref(existing) == p) {
+        return;
+    }
+    if out.len() >= 32 {
+        let mut seen = CacheSet::default();
+        seen.reserve(out.len() + 8);
+        for &existing in out.iter() {
+            seen.insert(std::ptr::from_ref(existing) as usize);
+        }
+        seen.insert(p as usize);
+        *overflow = Some(seen);
+    }
+    out.push(b);
+}
+
 /// Packed bitflags for [`MirrorStamp`]; bit 0 is always 1 so `NonZeroU8` gives `Option<MirrorStamp>`
 /// a zero-byte niche (`size_of::<Option<MirrorStamp>>() == 48` vs 88 previously).
 const STAMP_PRESENT: u8 = 1 << 0;
@@ -1863,6 +1952,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             parallel_classify_out: RefCell::new(None),
             #[cfg(target_os = "macos")]
             parallel_classify_parts: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            ordered_ranges_scratch: RefCell::new(Vec::new()),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
@@ -2782,7 +2873,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok((buf, ptr))
     }
 
-    /// 4-entry SubArgCache ring over [`Self::resolve_span_fast`] for repeated VB/IB `(addr, size)`.
+    /// SubArgCache front-end over [`Self::resolve_span_fast`] for VB/IB `(addr, size)`: checks the
+    /// 8-entry single-pool linear run MRU first (starting at `run_mru_last` so consecutive draws in
+    /// the same geometry pool hit in 1 check with zero `RefCell` borrows or evictions), then the
+    /// 8-entry exact-span ring for alias/own buffers.
     #[inline]
     fn resolve_span_cached(
         &self,
@@ -2792,7 +2886,51 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
         let mem_gen = self.memory.generation();
         let replaced = self.spans_replaced.get();
-        if let Some(c) = cache.as_mut() {
+        self.resolve_span_cached_at(address, size, mem_gen, replaced, cache)
+    }
+
+    #[inline]
+    fn resolve_span_cached_at(
+        &self,
+        address: u64,
+        size: u32,
+        mem_gen: u64,
+        replaced: u64,
+        cache: &mut Option<&mut SubArgCache<B>>,
+    ) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
+        let len_eff = u64::from(size).max(1);
+        let rel_ok = self.release_generation.get() == mem_gen;
+        if let Some(c) = cache.as_deref_mut() {
+            if rel_ok && let Some(end) = address.checked_add(len_eff) {
+                let last = (c.run_mru_last as usize) & 7;
+                if let Some((g, r, va_start, va_end, buf, ptr_base)) = &c.run_mru[last]
+                    && *g == mem_gen
+                    && *r == replaced
+                    && address >= *va_start
+                    && end <= *va_end
+                {
+                    crate::native::freed::check(address, len_eff, "resolve");
+                    let ptr = ptr_base.wrapping_add((address - *va_start) as usize) as *const u8;
+                    return Ok((buf.clone(), ptr));
+                }
+                for (idx, e) in c.run_mru.iter().enumerate() {
+                    if idx == last {
+                        continue;
+                    }
+                    if let Some((g, r, va_start, va_end, buf, ptr_base)) = e
+                        && *g == mem_gen
+                        && *r == replaced
+                        && address >= *va_start
+                        && end <= *va_end
+                    {
+                        crate::native::freed::check(address, len_eff, "resolve");
+                        let ptr = ptr_base.wrapping_add((address - *va_start) as usize) as *const u8;
+                        let out = buf.clone();
+                        c.run_mru_last = idx as u8;
+                        return Ok((out, ptr));
+                    }
+                }
+            }
             for e in &c.span_mru {
                 if let Some((g, r, a, s, buf, ptr)) = e
                     && *g == mem_gen
@@ -2805,10 +2943,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let (buf, ptr) = self.resolve_span_fast(address, u64::from(size))?;
-        if let Some(c) = cache.as_mut() {
-            let i = (c.span_mru_cursor as usize) & 7;
-            c.span_mru[i] = Some((mem_gen, replaced, address, size, buf.clone(), ptr));
-            c.span_mru_cursor = c.span_mru_cursor.wrapping_add(1);
+        if let Some(c) = cache.as_deref_mut() {
+            let post_gen = self.memory.generation();
+            let post_replaced = self.spans_replaced.get();
+            if self.release_generation.get() == post_gen
+                && let Some(m) = self.memory.mapping_at(address)
+                && address
+                    .checked_add(len_eff)
+                    .is_some_and(|end| end <= m.at.saturating_add(m.len))
+            {
+                let va_start = m.at;
+                let va_end = m.at.saturating_add(m.len);
+                let ptr_base = (ptr as usize).wrapping_sub((address - va_start) as usize);
+                if let Some(pos) = c.run_mru.iter().position(|e| {
+                    e.as_ref().is_some_and(|(g, r, s, e_end, _, _)| {
+                        *g == post_gen && *r == post_replaced && *s == va_start && *e_end == va_end
+                    })
+                }) {
+                    c.run_mru[pos] =
+                        Some((post_gen, post_replaced, va_start, va_end, buf.clone(), ptr_base));
+                    c.run_mru_last = pos as u8;
+                } else {
+                    let i = (c.run_mru_cursor as usize) & 7;
+                    c.run_mru[i] =
+                        Some((post_gen, post_replaced, va_start, va_end, buf.clone(), ptr_base));
+                    c.run_mru_cursor = c.run_mru_cursor.wrapping_add(1);
+                    c.run_mru_last = i as u8;
+                }
+            } else {
+                let i = (c.span_mru_cursor as usize) & 7;
+                c.span_mru[i] = Some((post_gen, post_replaced, address, size, buf.clone(), ptr));
+                c.span_mru_cursor = c.span_mru_cursor.wrapping_add(1);
+            }
         }
         Ok((buf, ptr))
     }
@@ -7432,6 +7598,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             resources: self.resources_epoch.get(),
             spans: self.spans_replaced.get(),
         };
+        let start_deps = dependencies;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if mirrored_any {
@@ -7666,11 +7833,61 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 #[cfg(not(target_os = "macos"))]
                 let use_parallel_tiled_guest =
                     loads && guest_heap && end <= h.count && ordered_slice.is_none();
+                #[cfg(target_os = "macos")]
+                let use_parallel_ordered_guest = ordered_slice.is_some_and(|s| {
+                    parallel_remirror_config().0
+                        && super::offlock_prep::prefer_parallel_ordered_guest(
+                            super::offlock_prep::unlock_checking(),
+                            loads,
+                            guest_heap,
+                            end <= h.count,
+                            s.len(),
+                        )
+                });
+                #[cfg(not(target_os = "macos"))]
+                let use_parallel_ordered_guest = false;
                 if use_parallel_tiled_guest {
                     // Restores 6-thread `classify_changes_tiled_guest` + worker `pre_cached`
                     // `mirror_cache` lookups even when `OFFLOCK_PREP=1` / `TITLE_SPLIT=1` is on
                     // (`classify_changes_tiled_guest_with` unlocks TITLE under `PREP_GATE`).
                     self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved, fast);
+                } else if use_parallel_ordered_guest
+                    && let Some(slice) = ordered_slice
+                {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Coalesce sorted `ordered_slice` (>= 256 slots) into contiguous runs and
+                        // route through 6-thread `classify_spans_guest` (which also releases TITLE
+                        // under `PREP_GATE` for >= 512 slots while preserving exact slot order).
+                        let mut ranges = self.ordered_ranges_scratch.borrow_mut();
+                        if ordered_slice_to_ranges(slice, &mut ranges) {
+                            let spans = std::mem::take(&mut *ranges);
+                            drop(ranges);
+                            self.classify_spans_guest(
+                                h,
+                                &spans,
+                                dependencies,
+                                &mut quick,
+                                &mut cached_hits,
+                                saved,
+                                fast,
+                            );
+                            let mut back = spans;
+                            back.clear();
+                            *self.ordered_ranges_scratch.borrow_mut() = back;
+                        } else {
+                            drop(ranges);
+                            self.classify_changes(
+                                h,
+                                slice.iter().copied(),
+                                dependencies,
+                                &mut quick,
+                                Some(&mut cached_hits),
+                                saved,
+                                record_of,
+                            );
+                        }
+                    }
                 } else if offlock_prep {
                     #[cfg(target_os = "macos")]
                     {
@@ -7792,6 +8009,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
             // Fresh spans bump `spans_made` only (marks stay valid); replacements refuse.
+            if let Some(b) = batch.as_mut() {
+                b.invalidate_range(h.start, *at, end);
+            }
             if live
                 && complete
                 && whole_all
@@ -7819,7 +8039,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             v.clear();
             self.quick_views.replace(v);
         }
-        if mirrored_any && let Some(b) = batch.as_mut() {
+        let deps_moved = self.memory.generation() != start_deps.memory
+            || self.resources_epoch.get() != start_deps.resources
+            || self.spans_replaced.get() != start_deps.spans;
+        // Preserve unrelated clean tables in the MRU when a single-slot mirror did not move any
+        // dependency epoch (overlapping MRU entries were already invalidated per-table above).
+        if mirrored_any
+            && (deps_moved || !self.table_ranges)
+            && let Some(b) = batch.as_mut()
+        {
             b.clear_clean_mru();
         }
     }
@@ -10638,8 +10866,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     ps_root_span: (0, 0),
                                     ranges_span: (ranges_start as u32, slab.ranges.len() as u32),
                                     cbv_span: (cbv_start as u32, slab.cbv_reads.len() as u32),
-                                    keys_span: (keys_start as u32, slab.buf_keys.len() as u32),
-                                    resolved_span: (0, 0),
+                                    keys_span: (keys_start as u32, keys_start as u32),
+                                    resolved_span: (keys_start as u32, slab.buf_keys.len() as u32),
                                     heap_all_stages: stub.heap_all_stages,
                                     heap_all_writes: stub.heap_all_writes,
                                     heap_ranges_complete: stub.heap_ranges_complete,
@@ -10785,14 +11013,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         &mut slab.ranges,
                                     );
                                 }
+                                let vs_end = (keys_start as u32).saturating_add(vs_key_count);
                                 *pod = arena::ParallelPrepPod {
                                     worker: part as u8,
                                     root_span: (root_start, root_end),
                                     ps_root_span,
                                     ranges_span: (ranges_start as u32, slab.ranges.len() as u32),
                                     cbv_span: (cbv_start as u32, slab.cbv_reads.len() as u32),
-                                    keys_span: (keys_start as u32, slab.buf_keys.len() as u32),
-                                    resolved_span: (vs_key_count, 0),
+                                    keys_span: (keys_start as u32, vs_end),
+                                    resolved_span: (vs_end, slab.buf_keys.len() as u32),
                                     heap_all_stages: stub.heap_all_stages,
                                     heap_all_writes: stub.heap_all_writes,
                                     heap_ranges_complete: stub.heap_ranges_complete,
@@ -10852,99 +11081,90 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         drop(memo);
         drop(heap_gpus);
-        // Main thread: resolve memo buf keys into scratch.resolved_bufs (Rc clones stay here).
-        // Draw pods stash VS key count in resolved_span.0; after resolve, keys_span=(vs_lo,vs_hi)
-        // and resolved_span=(ps_lo,ps_hi) so commit can interleave view/samp like serial prep.
-        {
-            let memo = self.args_memo.borrow();
-            let key_total: usize = scratch.workers.iter().map(|w| w.buf_keys.len()).sum();
-            scratch.resolved_bufs.reserve(key_total);
-            let mut last_strides: Option<(*const (), Rc<B::Buffer>, u64)> = None;
-            // 4-entry MRU ring: outdoor draws bind 2–4 repeated CBVs (frame/pass/camera/material),
-            // where a 1-entry MRU thrashes on every key.
-            let mut memo_mru: [Option<(u64, &(Rc<B::Buffer>, u64))>; 4] = [None; 4];
-            let mut memo_mru_cursor: usize = 0;
-            for i in 0..scratch.pods.len() {
-                if !scratch.pods[i].is_parallel() {
+        // `pod.keys_span` (VS) and `pod.resolved_span` (PS / Dispatch) now slice `slab.buf_keys`
+        // directly; `prep_commit_parallel` resolves them straight into `prep_arena.prep_bufs`
+        // (single `Rc::clone`, avoiding the intermediate `scratch.resolved_bufs` clone/drop pass).
+        true
+    }
+
+    /// Resolves worker-emitted `buf_keys` directly into `prep_arena.prep_bufs` via `SubArgCache`
+    /// MRU + `args_memo.bufs` (at most one `Rc::clone` per draw buffer, zero `resolved_bufs` pass).
+    #[cfg(target_os = "macos")]
+    fn push_parallel_buf_keys(
+        &self,
+        keys: &[u64],
+        mem_gen: u64,
+        heaps: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>),
+        p: &mut Prep<B>,
+        bufs: &mut Vec<Rc<B::Buffer>>,
+        cache: &mut Option<&mut SubArgCache<B>>,
+    ) -> Result<(), PrepError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut memo_ref: Option<std::cell::Ref<'_, ArgsMemo<B>>> = None;
+        for &k in keys {
+            if k == PARALLEL_PREP_STRIDES_KEY {
+                let heap_ptr = p
+                    .heap
+                    .as_ref()
+                    .or(heaps.0.as_ref())
+                    .map(Rc::as_ptr)
+                    .unwrap_or(std::ptr::null());
+                if !heap_ptr.is_null()
+                    && let Some(c) = cache.as_deref()
+                    && let Some((ptr, buf, _)) = &c.view_strides
+                    && *ptr == heap_ptr
+                {
+                    bufs.push(buf.clone());
                     continue;
                 }
-                let worker = scratch.pods[i].worker as usize;
-                let (k0, k1) = scratch.pods[i].keys_span;
-                let vs_key_count = scratch.pods[i].resolved_span.0;
-                let start = scratch.resolved_bufs.len() as u32;
-                let mut ok = true;
-                for j in k0 as usize..k1 as usize {
-                    let k = scratch.workers[worker].buf_keys[j];
-                    if k == PARALLEL_PREP_STRIDES_KEY {
-                        // SAFETY: candidates held for this fill.
-                        let cmd = unsafe { &*scratch.candidates[i].cast::<Cmd<B>>() };
-                        let heap_opt = match cmd {
-                            Cmd::Dispatch { heaps, .. } | Cmd::Draw { heaps, .. } => {
-                                heaps.0.as_ref()
-                            }
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        };
-                        let heap_key = heap_opt
-                            .map(|h| Rc::as_ptr(h) as *const ())
-                            .unwrap_or(std::ptr::null());
-                        if let Some((cached_key, ref buf, gpu)) = last_strides
-                            && cached_key == heap_key
-                        {
-                            scratch.resolved_bufs.push((buf.clone(), gpu));
-                            continue;
-                        }
-                        let pages_res = match heap_opt {
-                            Some(h) => self.view_strides(h),
-                            None => self.host_heap().and_then(|h| self.view_strides(&h)),
-                        };
-                        match pages_res {
-                            Ok(pages) => {
-                                let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
-                                let buf = pages.buf.clone();
-                                scratch.resolved_bufs.push((buf.clone(), gpu));
-                                last_strides = Some((heap_key, buf, gpu));
-                            }
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    if let Some(hit) = memo_mru
-                        .iter()
-                        .find_map(|e| e.and_then(|(lk, h)| (lk == k).then_some(h)))
-                    {
-                        scratch.resolved_bufs.push(hit.clone());
-                        continue;
-                    }
-                    match memo.bufs.get(&k) {
-                        Some(hit) => {
-                            memo_mru[memo_mru_cursor & 3] = Some((k, hit));
-                            memo_mru_cursor = memo_mru_cursor.wrapping_add(1);
-                            scratch.resolved_bufs.push(hit.clone());
-                        }
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
+                let heap = match (&p.heap, &heaps.0) {
+                    (Some(h), _) | (None, Some(h)) => h.clone(),
+                    (None, None) => self.host_heap()?,
+                };
+                let heap_ptr = Rc::as_ptr(&heap);
+                let pages = self.view_strides(&heap)?;
+                let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                bufs.push(pages.buf.clone());
+                if let Some(c) = cache.as_deref_mut() {
+                    c.view_strides = Some((heap_ptr, pages.buf.clone(), gpu));
                 }
-                if !ok {
-                    scratch.resolved_bufs.truncate(start as usize);
-                    scratch.pods[i] = arena::ParallelPrepPod::serial();
-                } else {
-                    let end = scratch.resolved_bufs.len() as u32;
-                    let vs_end = (start + vs_key_count).min(end);
-                    scratch.pods[i].keys_span = (start, vs_end);
-                    scratch.pods[i].resolved_span = (vs_end, end);
-                }
+                continue;
             }
+            if let Some(c) = cache.as_deref()
+                && let Some(buf) = c.memo_buf_mru.iter().find_map(|e| {
+                    e.as_ref()
+                        .and_then(|(g, addr, b)| (*g == mem_gen && *addr == k).then_some(b))
+                })
+            {
+                bufs.push(buf.clone());
+                continue;
+            }
+            let hit = {
+                let memo = memo_ref.get_or_insert_with(|| self.args_memo.borrow());
+                memo.bufs.get(&k).map(|(b, _)| b.clone())
+            };
+            if let Some(buf) = hit {
+                if let Some(c) = cache.as_deref_mut() {
+                    let i = (c.memo_buf_mru_cursor as usize) & 3;
+                    c.memo_buf_mru[i] = Some((mem_gen, k, buf.clone()));
+                    c.memo_buf_mru_cursor = c.memo_buf_mru_cursor.wrapping_add(1);
+                }
+                bufs.push(buf);
+                continue;
+            }
+            // Rare fallback if a prior serial command evicted `args_memo.bufs` mid-submit.
+            memo_ref = None;
+            let (buf, _) = self.root_buffer(k)?;
+            if let Some(c) = cache.as_deref_mut() {
+                let i = (c.memo_buf_mru_cursor as usize) & 3;
+                c.memo_buf_mru[i] = Some((mem_gen, k, buf.clone()));
+                c.memo_buf_mru_cursor = c.memo_buf_mru_cursor.wrapping_add(1);
+            }
+            bufs.push(buf);
         }
-        true
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -11037,11 +11257,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 p.heap_all_stages = pod.heap_all_stages;
                 p.heap_all_writes = pod.heap_all_writes;
                 p.heap_ranges_complete = pod.heap_ranges_complete;
-                // Dispatch: all resolved bufs live in resolved_span (keys_span empty after resolve).
+                // Dispatch: all buf_keys live in resolved_span (keys_span empty).
                 let (r0, r1) = pod.resolved_span;
-                for (buf, _) in &scratch.resolved_bufs[r0 as usize..r1 as usize] {
-                    bufs.push(buf.clone());
-                }
+                self.push_parallel_buf_keys(
+                    &slab.buf_keys[r0 as usize..r1 as usize],
+                    scratch.fill_deps.memory,
+                    heaps,
+                    p,
+                    bufs,
+                    &mut cache,
+                )?;
                 let (c0, c1) = pod.cbv_span;
                 root_cbv_reads.extend_from_slice(&slab.cbv_reads[c0 as usize..c1 as usize]);
                 if let Some(b) = pso.binding.as_ref() {
@@ -11135,14 +11360,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 p.heap_ranges_complete = pod.heap_ranges_complete;
                 let (c0, c1) = pod.cbv_span;
                 root_cbv_reads.extend_from_slice(&slab.cbv_reads[c0 as usize..c1 as usize]);
-                let push_span = |bufs: &mut Vec<Rc<B::Buffer>>, span: (u32, u32)| {
-                    for (buf, _) in &scratch.resolved_bufs[span.0 as usize..span.1 as usize] {
-                        bufs.push(buf.clone());
-                    }
-                };
                 if let Some(b) = binding.as_deref() {
                     // Serial order: VS views → memory → view_addr → sampler → locks → PS…
-                    push_span(bufs, pod.keys_span);
+                    self.push_parallel_buf_keys(
+                        &slab.buf_keys[pod.keys_span.0 as usize..pod.keys_span.1 as usize],
+                        scratch.fill_deps.memory,
+                        heaps,
+                        p,
+                        bufs,
+                        &mut cache,
+                    )?;
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?;
                     }
@@ -11158,7 +11385,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Some(ps) = &b.ps {
                         let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
                         copy_root(&mut p.root, pod.ps_root_span);
-                        push_span(bufs, pod.resolved_span);
+                        self.push_parallel_buf_keys(
+                            &slab.buf_keys[pod.resolved_span.0 as usize..pod.resolved_span.1 as usize],
+                            scratch.fill_deps.memory,
+                            heaps,
+                            p,
+                            bufs,
+                            &mut cache,
+                        )?;
                         if ps.memory {
                             self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?;
                         }
@@ -11174,7 +11408,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                     } else {
                         p.ps_root = None;
-                        push_span(bufs, pod.resolved_span);
+                        self.push_parallel_buf_keys(
+                            &slab.buf_keys[pod.resolved_span.0 as usize..pod.resolved_span.1 as usize],
+                            scratch.fill_deps.memory,
+                            heaps,
+                            p,
+                            bufs,
+                            &mut cache,
+                        )?;
                     }
                     if pod.needs_heap && p.heap.is_none() {
                         let h = match heaps.0.clone() {
@@ -11199,14 +11440,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.ps_root = None;
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
-                    for &(slot, address, size) in vertex {
-                        let (buffer, ptr) = self.resolve_span_cached(address, size, &mut cache)?;
-                        vertex_slab.push((slot, buffer, ptr));
-                    }
-                    if matches!(call, DrawCall::Indexed { .. })
-                        && let Some((a, size, _)) = index
-                    {
-                        p.index = Some(self.resolve_span_cached(*a, *size, &mut cache)?);
+                    let has_index = matches!(call, DrawCall::Indexed { .. }) && index.is_some();
+                    if !vertex.is_empty() || has_index {
+                        let vb_mem_gen = self.memory.generation();
+                        let vb_replaced = self.spans_replaced.get();
+                        for &(slot, address, size) in vertex {
+                            let (buffer, ptr) = self.resolve_span_cached_at(
+                                address,
+                                size,
+                                vb_mem_gen,
+                                vb_replaced,
+                                &mut cache,
+                            )?;
+                            vertex_slab.push((slot, buffer, ptr));
+                        }
+                        if has_index
+                            && let Some((a, size, _)) = index
+                        {
+                            p.index = Some(self.resolve_span_cached_at(
+                                *a,
+                                *size,
+                                vb_mem_gen,
+                                vb_replaced,
+                                &mut cache,
+                            )?);
+                        }
                     }
                 }
                 let (s0, s1) = pod.ranges_span;
@@ -12313,16 +12571,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } = prep_arena;
 
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
+        // Deduplicate by pointer as we collect: 9,800-draw frames share ~5-20 pool buffers across
+        // ~80k prep_bufs/prep_vertex/index entries, avoiding huge Vec writes + redundant atomic
+        // `is_resident()` probes in `backend.make_resident`.
         let mut buffers: Vec<&B::Buffer> = pass_slabs.buffers.take_as();
-        buffers.extend(prep_bufs.iter().map(|b| &**b));
-        buffers.extend(prep_vertex.iter().map(|(_, buffer, _)| &**buffer));
-        buffers.extend(prep_blit.iter().map(|b| &*b.0));
-        for p in preps.iter() {
-            buffers.extend(p.index.iter().map(|b| &*b.0));
-            buffers.extend(p.indirect.iter().map(|b| &*b.0));
-            buffers.extend(p.count.iter().map(|b| &*b.0));
+        let mut last_buf: *const B::Buffer = std::ptr::null();
+        let mut seen_bufs: Option<CacheSet<usize>> = None;
+        for b in prep_bufs.iter() {
+            push_unique_resident_buf(&**b, &mut buffers, &mut last_buf, &mut seen_bufs);
         }
-        buffers.extend(slots.iter().filter_map(PrepSlot::extra_buffer));
+        for (_, buffer, _) in prep_vertex.iter() {
+            push_unique_resident_buf(&**buffer, &mut buffers, &mut last_buf, &mut seen_bufs);
+        }
+        for b in prep_blit.iter() {
+            push_unique_resident_buf(&*b.0, &mut buffers, &mut last_buf, &mut seen_bufs);
+        }
+        for p in preps.iter() {
+            if let Some(b) = &p.index {
+                push_unique_resident_buf(&*b.0, &mut buffers, &mut last_buf, &mut seen_bufs);
+            }
+            if let Some(b) = &p.indirect {
+                push_unique_resident_buf(&*b.0, &mut buffers, &mut last_buf, &mut seen_bufs);
+            }
+            if let Some(b) = &p.count {
+                push_unique_resident_buf(&*b.0, &mut buffers, &mut last_buf, &mut seen_bufs);
+            }
+        }
+        for b in slots.iter().filter_map(PrepSlot::extra_buffer) {
+            push_unique_resident_buf(b, &mut buffers, &mut last_buf, &mut seen_bufs);
+        }
         #[cfg(target_os = "macos")]
         let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
@@ -15318,9 +15595,13 @@ mod tests {
             assert!(pod.ps_root_span.1 as usize <= w.root_bytes.len());
             assert!(pod.ranges_span.1 as usize <= w.ranges.len());
             assert!(pod.cbv_span.1 as usize <= w.cbv_reads.len());
-            assert!(pod.keys_span.1 as usize <= scratch.resolved_bufs.capacity());
-            assert!(pod.resolved_span.1 as usize <= scratch.resolved_bufs.capacity());
+            assert!(pod.keys_span.1 as usize <= w.buf_keys.len());
+            assert!(pod.resolved_span.1 as usize <= w.buf_keys.len());
         }
+        assert!(
+            scratch.resolved_bufs.is_empty(),
+            "parallel prep must resolve buf_keys directly at commit without populating resolved_bufs"
+        );
         let _ = mem;
     }
 
@@ -17943,10 +18224,281 @@ mod tests {
                 "off-lock parallel prep mismatch at cmd {i}"
             );
         }
-        // Verify 8-entry span_mru retained all 6 distinct VB bases + IB (7 slots <= 8).
-        let live_spans = par_cache.span_mru.iter().filter(|e| e.is_some()).count();
-        assert_eq!(live_spans, 8, "8-entry span_mru should populate all 8 slots cleanly");
+        assert!(
+            par_arena.parallel_prep.resolved_bufs.is_empty(),
+            "direct buf_keys commit must not populate intermediate resolved_bufs"
+        );
+        // Verify single-pool linear run_mru captured the pool run without thrashing exact span_mru.
+        let live_runs = par_cache.run_mru.iter().filter(|e| e.is_some()).count();
+        assert_eq!(
+            live_runs, 1,
+            "all 13 VB/IB offsets in one linear pool must hit a single run_mru entry"
+        );
+        assert!(
+            par_cache.span_mru.iter().all(Option::is_none),
+            "linear pool spans must stay in run_mru without evicting exact span_mru"
+        );
+        // Verify mid-submit `args_memo.bufs` eviction still commits bit-for-bit via fallback.
+        h.args_memo.borrow_mut().bufs.clear();
+        let mut evicted_cache = SubArgCache::default();
+        let b0 = par_arena.prep.prep_bufs.len();
+        let v0 = par_arena.prep.prep_vertex.len();
+        let c0 = par_arena.prep.root_cbv_reads.len();
+        let p = h
+            .prep_with_pod(
+                &cmds[0],
+                &mut par_arena.prep,
+                &mut par_arena.pass,
+                &mut par_check,
+                Some((&par_arena.parallel_prep, par_arena.parallel_prep.pods[0])),
+                Some(&mut evicted_cache),
+            )
+            .unwrap();
+        let evicted_snap = NativeHost::parallel_prep_verify_snap(&p, &par_arena.prep, b0, v0, c0);
+        assert!(
+            evicted_snap == ser_snaps[0],
+            "parallel commit must match serial after mid-submit args_memo.bufs eviction"
+        );
         let _ = (rslots, sslots, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_single_slot_mirror_preserves_clean_mru_and_clears_on_invalidation() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        let mem = vec![0u8; 0x1_0000].into_boxed_slice();
+        h.memory.mapped(
+            0x7200_0000,
+            mem.len(),
+            &PoolInfo {
+                id: 1,
+                base: mem.as_ptr() as usize,
+                len: mem.len(),
+                memory_entry: None,
+            },
+            0,
+        );
+        let step = NativeHost::<super::mirror_tests::Recording>::TABLE_CHECK;
+        let total = step * 3;
+        let mut slots = vec![0u32; 8 * total];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, total).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        record(start, View::Constant(0x7200_0000, 256));
+        record(start + (step * 32) as u64, View::Constant(0x7200_0200, 256));
+
+        let _scope = h.clean_tables.begin(true);
+        let mut check = descriptor_batch::Check::default();
+        let binding = Binding {
+            table_entries: vec![(0, step)],
+            ..Binding::default()
+        };
+        let table_a = (start, Rc::as_ptr(&heap).cast(), 0usize, step);
+        let table_b = (start, Rc::as_ptr(&heap).cast(), step, step * 2);
+
+        // First scan mirrors slot 0 (table A) and marks table A clean in MRU.
+        h.remirror_tables_with_batch(&[Some(Root::Table(heap.clone(), 0))], Some(&binding), Some(&mut check));
+        let deps = h.batch_dependencies();
+        assert!(
+            check.is_mru_clean(table_a, deps),
+            "table A must remain in clean MRU after single-slot mirror with unchanged epochs"
+        );
+
+        // Second scan mirrors slot `step` (disjoint table B): table A must NOT be wiped from MRU, and table B joins MRU.
+        h.remirror_tables_with_batch(&[Some(Root::Table(heap.clone(), step))], Some(&binding), Some(&mut check));
+        assert!(
+            check.is_mru_clean(table_a, deps),
+            "mirroring a single slot in disjoint table B must not wipe unrelated clean table A from MRU"
+        );
+        assert!(
+            check.is_mru_clean(table_b, deps),
+            "newly mirrored table B must remain in clean MRU"
+        );
+
+        // Moving a dependency epoch (`resources_epoch`) during a mirror MUST clear the MRU.
+        h.resources_epoch.set(h.resources_epoch.get() + 1);
+        record(start + (step * 2 * 32) as u64, View::Constant(0x7200_0400, 256));
+        h.remirror_tables_with_batch(&[Some(Root::Table(heap.clone(), step * 2))], Some(&binding), Some(&mut check));
+        assert!(
+            !check.is_mru_clean(table_a, deps),
+            "MRU must not match stale deps after resources_epoch moves"
+        );
+        let _ = (slots, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_large_ordered_slice_parallel_matches_serial_bit_for_bit() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        // Pure coalescing unit checks: contiguous merge, dedup, sparse runs, and unsorted fail-closed.
+        let mut ranges = Vec::new();
+        assert!(ordered_slice_to_ranges(&[], &mut ranges));
+        assert!(ranges.is_empty());
+        assert!(ordered_slice_to_ranges(&[2, 3, 3, 4, 10, 11, 20], &mut ranges));
+        assert_eq!(ranges, vec![2..5, 10..12, 20..21]);
+        assert!(!ordered_slice_to_ranges(&[5, 4, 6], &mut ranges));
+        assert!(ranges.is_empty());
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::On);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        h.memory.mapped(
+            0x7300_0000,
+            mem.len(),
+            &PoolInfo {
+                id: 1,
+                base: mem.as_ptr() as usize,
+                len: mem.len(),
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 1024;
+        let mut slots_p = vec![0u32; 8 * N];
+        let mut slots_s = vec![0u32; 8 * N];
+        let heap_p = h.heap(HeapKind::Resource, slots_p.as_mut_ptr() as u64, N).unwrap();
+        let heap_s = h.heap(HeapKind::Resource, slots_s.as_mut_ptr() as u64, N).unwrap();
+        heap_p.records.set(super::super::list::Records::Owned);
+        heap_s.records.set(super::super::list::Records::Owned);
+
+        // Sparse sorted ordered slice with >= 512 slots (triggers both 6-thread scan + TITLE unlock).
+        let mut ordered = Vec::with_capacity(600);
+        for i in 0..N {
+            if i % 3 != 1 && ordered.len() < 600 {
+                ordered.push(i);
+            }
+        }
+        assert!(ordered.len() >= 512);
+        for (k, &idx) in ordered.iter().enumerate() {
+            if k % 5 == 0 {
+                let addr = 0x7300_0000u64 + ((k % 64) as u64) * 256;
+                record(heap_p.start + idx as u64 * 32, View::Constant(addr, 256));
+                record(heap_s.start + idx as u64 * 32, View::Constant(addr, 256));
+            }
+        }
+        // Populate an excluded slot (not in `ordered`) to prove parallel ordered scan skips it.
+        record(heap_p.start + 32, View::Constant(0x7300_0000, 256));
+        record(heap_s.start + 32, View::Constant(0x7300_0000, 256));
+
+        let deps = h.batch_dependencies();
+        let mut quick_p = Vec::new();
+        let mut cached_p = Vec::new();
+        let mut spans = Vec::new();
+        assert!(ordered_slice_to_ranges(&ordered, &mut spans));
+        crate::native::offlock_prep::with_unlock_for_test(true, || {
+            h.classify_spans_guest(
+                &heap_p,
+                &spans,
+                deps,
+                &mut quick_p,
+                &mut cached_p,
+                None,
+                PrepMode::On,
+            );
+        });
+
+        let mut quick_s = Vec::new();
+        let mut cached_s = Vec::new();
+        h.classify_changes(
+            &heap_s,
+            ordered.iter().copied(),
+            deps,
+            &mut quick_s,
+            Some(&mut cached_s),
+            None,
+            |index| h.scan_record(&heap_s, index, true, None, true),
+        );
+
+        let proj = |q: &[(usize, [u8; 12], Quick)]| -> Vec<(usize, [u8; 12])> {
+            q.iter().map(|&(i, r, _)| (i, r)).collect()
+        };
+        assert_eq!(
+            proj(&quick_p),
+            proj(&quick_s),
+            "parallel ordered_slice classify must match serial classify_changes in exact slot order"
+        );
+        assert!(
+            !quick_p.iter().any(|&(i, _, _)| i == 1),
+            "excluded slot 1 must not be scanned by parallel ordered_slice path"
+        );
+        let _ = (slots_p, slots_s, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_span_cached_run_mru_hits_and_invalidates_and_resident_dedups() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mem_a = vec![0u8; 0x2_0000].into_boxed_slice();
+        let mem_b = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool_a = PoolInfo {
+            id: 1,
+            base: mem_a.as_ptr() as usize,
+            len: mem_a.len(),
+            memory_entry: None,
+        };
+        let pool_b = PoolInfo {
+            id: 2,
+            base: mem_b.as_ptr() as usize,
+            len: mem_b.len(),
+            memory_entry: None,
+        };
+        h.memory.mapped(0x7400_0000, mem_a.len(), &pool_a, 0);
+        let mut cache_val = SubArgCache::default();
+        let mut cache = Some(&mut cache_val);
+
+        // First lookup populates 1 run_mru entry covering [0x7400_0000, 0x7402_0000).
+        let (b0, p0) = h.resolve_span_cached(0x7400_0100, 64, &mut cache).unwrap();
+        // Distinct mesh offset in the same pool hits run_mru with exact pointer arithmetic.
+        let (b1, p1) = h.resolve_span_cached(0x7400_1200, 128, &mut cache).unwrap();
+        assert!(Rc::ptr_eq(&b0, &b1));
+        assert_eq!(p1 as usize - p0 as usize, 0x1100);
+        assert_eq!(
+            cache.as_ref().unwrap().run_mru.iter().filter(|e| e.is_some()).count(),
+            1
+        );
+
+        // Remapping bumps memory generation and invalidates the old run_mru entry.
+        h.memory.unmapped(0x7400_0000, mem_a.len());
+        h.memory.mapped(0x7400_0000, mem_b.len(), &pool_b, 0);
+        let (b2, p2) = h.resolve_span_cached(0x7400_0100, 64, &mut cache).unwrap();
+        assert!(!Rc::ptr_eq(&b0, &b2));
+        assert_eq!(p2 as usize, mem_b.as_ptr() as usize + 0x100);
+
+        // Resident buffer deduplication: collapses repeats (fast path <= 32 + overflow > 32).
+        let vals: Vec<usize> = (0..40).collect();
+        let mut out: Vec<&usize> = Vec::new();
+        let mut last: *const usize = std::ptr::null();
+        let mut overflow: Option<CacheSet<usize>> = None;
+        for _ in 0..3 {
+            for v in &vals {
+                push_unique_resident_buf(v, &mut out, &mut last, &mut overflow);
+                push_unique_resident_buf(v, &mut out, &mut last, &mut overflow);
+            }
+        }
+        assert_eq!(out.len(), 40);
+        assert!(overflow.is_some(), "overflow CacheSet must engage above 32 unique buffers");
+        assert!(out.iter().enumerate().all(|(i, &&v)| v == i));
+        let _ = (mem_a, mem_b);
     }
 }
 
