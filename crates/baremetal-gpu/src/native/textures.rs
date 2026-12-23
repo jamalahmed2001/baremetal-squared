@@ -214,8 +214,8 @@ fn placed_view_format_compatible(host_fmt: Format, placed_fmt: Format) -> bool {
     ) {
         return true;
     }
-    if matches!(host_fmt, Format::Abgr4Unorm | Format::Bgr5a1Unorm)
-        || matches!(placed_fmt, Format::Abgr4Unorm | Format::Bgr5a1Unorm)
+    if matches!(host_fmt, Format::Abgr4Unorm | Format::Bgr5a1Unorm | Format::A8Unorm)
+        || matches!(placed_fmt, Format::Abgr4Unorm | Format::Bgr5a1Unorm | Format::A8Unorm)
     {
         return false;
     }
@@ -322,7 +322,7 @@ impl TextureInfo {
     /// twins, and depth/stencil SRV views), and no more levels than this one has. The rule of the
     /// D3D12 path's `resource::alias_source` for the pairs Metal can view directly.
     fn shows_placed_wide(&self, placed: &TextureInfo) -> bool {
-        let formats = match (self.desc().map(|d| d.format), format(placed.format)) {
+        let formats = match (self.desc().map(|d| d.format), placed.desc().map(|d| d.format)) {
             (Some(a), Some(b)) => placed_view_format_compatible(a, b),
             _ => false,
         };

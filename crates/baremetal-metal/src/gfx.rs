@@ -2347,6 +2347,9 @@ fn castable(from: Format, to: Format) -> bool {
     if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
         return false;
     }
+    if from != to && (from == A8Unorm || to == A8Unorm) {
+        return false;
+    }
     if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
 }
 
@@ -4866,10 +4869,10 @@ impl Metal {
                         }
                     }
                     Pass::Blit(ops) => {
-                        if !self.encode_blit_mtl4(mtl4, enc, ops) {
+                        let Some(had_any_op) = self.encode_blit_mtl4(mtl4, enc, ops) else {
                             return Err(());
-                        }
-                        if !ops.is_empty() {
+                        };
+                        if had_any_op {
                             last_stage = crate::mtl4::STAGE_BLIT;
                         }
                     }
@@ -4916,15 +4919,15 @@ impl Metal {
                 mtl4.abort_encode(enc, mark);
                 return None;
             };
+            let Some(blit) = bridge_cb.blitCommandEncoder() else {
+                mtl4.abort_encode(enc, mark);
+                return None;
+            };
             let pending = queue.pending_event_seq();
             if pending > 0 {
                 bridge_cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
                 queue.mark_event_drained(pending);
             }
-            let Some(blit) = bridge_cb.blitCommandEncoder() else {
-                mtl4.abort_encode(enc, mark);
-                return None;
-            };
             blit.waitForFence(&qf);
             blit.endEncoding();
             let bridge_seq = queue.next_event_seq();
@@ -5083,7 +5086,7 @@ impl Metal {
         _mtl4: &mut crate::mtl4::Mtl4Queue,
         enc: *mut std::ffi::c_void,
         ops: &[BlitOp<'_, Metal>],
-    ) -> bool {
+    ) -> Option<bool> {
         let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
         let overlaps = |spans: &[(u64, u64)], start: u64, end: u64| -> bool {
             spans.iter().any(|&(s, e)| start < e && s < end)
@@ -5162,7 +5165,7 @@ impl Metal {
                     dst_origin,
                 } => {
                     if sz.contains(&0) || src.tex.pixelFormat() != dst.tex.pixelFormat() {
-                        return false;
+                        return None;
                     }
                     if had_any_op {
                         crate::mtl4::Mtl4Queue::barrier_stages(
@@ -5270,10 +5273,10 @@ impl Metal {
                     had_any_op = true;
                     had_tex_op = true;
                 }
-                BlitOp::CopyDepthPlane { .. } => return false,
+                BlitOp::CopyDepthPlane { .. } => return None,
             }
         }
-        true
+        Some(had_any_op)
     }
 
 }
@@ -5704,7 +5707,11 @@ impl Metal {
                         rp.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some()),
                         false,
                     );
-                    if is_noop && !rp.barrier_before && self.samples.borrow().is_none() {
+                    if is_noop
+                        && !rp.barrier_before
+                        && self.samples.borrow().is_none()
+                        && !(self.queue_fence_order && fence_was_started)
+                    {
                         Ok(())
                     } else {
                         let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);

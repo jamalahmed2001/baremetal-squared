@@ -4017,6 +4017,16 @@ fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) ->
             }
             Pass::Blit(ops) => {
                 for op in ops {
+                    let touches_buf = matches!(
+                        op,
+                        BlitOp::Copy { .. }
+                            | BlitOp::Fill { .. }
+                            | BlitOp::CopyBufferToTexture { .. }
+                            | BlitOp::CopyTextureToBuffer { .. }
+                    );
+                    if touches_buf {
+                        pending.retain(|&(_, _, aliased, _, _)| !aliased);
+                    }
                     let roots: [Option<usize>; 2] = match op {
                         BlitOp::Copy { .. } | BlitOp::Fill { .. } => [None, None],
                         BlitOp::CopyTexture { src, dst, .. } => {
@@ -4128,8 +4138,14 @@ fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Me
     if !clear.draws.is_empty() || (clear.color.is_empty() && clear.depth.is_none()) {
         return false;
     }
+    let clear_area = render_pass_min_area(clear);
     let area = render_pass_min_area(next);
-    let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
+    let fits = |t: &Texture| {
+        t.tex.width() == clear_area.0
+            && t.tex.height() == clear_area.1
+            && t.tex.width() == area.0
+            && t.tex.height() == area.1
+    };
     // Ignore untouched (`clear: None`) slots on the 0-draw clear pass. Every cleared color slot
     // must match an identical MTLTexture in `next` at full extent; if `next` already clears a
     // subset of those slots, `apply_folded_clear` keeps `next`'s later clear intact.

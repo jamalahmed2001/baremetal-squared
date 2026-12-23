@@ -3516,18 +3516,16 @@ fn resolve_tex_resource_barrier_plan(
         && raw_buf_prior
             .iter()
             .any(|&(d, _)| dispatch_has_buf_writes(d, false));
-    // Fail closed only when THIS `next` wave has `unbounded_textures` that could alias an
-    // unflushed prior raw-buffer write through Texture L1 (`#211`). Later waves (`active[end..]`)
-    // are handled soundly when reached because `resolve_resource_barriers` preserves
-    // `unflushed_raw_buf_start` across per-resource barriers.
+    // Fail closed only when THIS `next` wave has unbounded typed-buffer reads that could alias an
+    // unflushed prior raw-buffer write through Texture L1 (`#211`). Image-only `unbounded_textures`
+    // (`!reads_typed_buffers`) cannot read `TypeTextureBuffer` views and thus never alias raw-buffer
+    // writes. Later waves (`active[end..]`) are handled soundly when reached because
+    // `resolve_resource_barriers` preserves `unflushed_raw_buf_start` across per-resource barriers.
     if prior_may_write_raw_buf
-        && !raw_to_typed
         && next.iter().any(|&(d, _)| {
             d.heap_access.unbounded_textures
-                && ((owed_tex_roots.is_empty() && !owed_typed_write)
-                    || (d.heap_access.reads_typed_buffers
-                        && (d.heap_access.unbounded_buffers
-                            || d.heap_access.unbounded_typed_buffers)))
+                && d.heap_access.reads_typed_buffers
+                && (d.heap_access.unbounded_buffers || d.heap_access.unbounded_typed_buffers)
         })
     {
         if why_trace {
@@ -3535,23 +3533,24 @@ fn resolve_tex_resource_barrier_plan(
         }
         return None;
     }
-    // Texture-WAR (`next_writes_tex`): fail closed only when `next` may write a typed-buffer UAV
-    // or buffer-backed texture and a prior wave since the last full Texture-L1 flush read typed
-    // buffers (`collect_prior_tex_reads` skips `SlotTexId::TypedBuffer`). Standalone image
-    // `MTLTexture` writes (`dispatch_writes_no_buffer_backed_textures`) cannot alias typed buffers.
+    // Texture-WAR (`next_writes_tex`): when `next` may write a typed-buffer UAV or buffer-backed
+    // texture and a prior wave since the last full Texture-L1 flush read typed buffers, list each
+    // prior wave's bounded `TypeTextureBuffer` SRV views into `tex_res` so AGX completes the WAR
+    // without a full barrier; fail closed only if a prior typed-buffer reader is unbounded/overflowed.
     let next_writes_only_standalone_images = next
         .iter()
         .all(|&(d, _)| dispatch_writes_no_buffer_backed_textures(d));
-    if next_writes_tex
-        && !next_writes_only_standalone_images
-        && full_tex_prior
-            .iter()
-            .any(|&(d, _)| d.heap_access.reads_typed_buffers)
-    {
-        if why_trace {
-            BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
+    if next_writes_tex && !next_writes_only_standalone_images {
+        for &(d, _) in full_tex_prior {
+            if d.heap_access.reads_typed_buffers
+                && !collect_dispatch_typed_views(d, false, true, None, &mut tex_res)
+            {
+                if why_trace {
+                    BARRIER_WHY.trb_fail_prior_typed.fetch_add(1, Relaxed);
+                }
+                return None;
+            }
         }
-        return None;
     }
     let need_all_owed_views = (has_later_waves && !owed_tex_roots.is_empty())
         || next.iter().any(|&(d, _)| {
@@ -15586,15 +15585,37 @@ mod tests {
             "Pass 3 must promote Barrier 2 to Full scope when unbounded typed reader follows a narrowed Barrier 1"
         );
 
-        // 2. Wave 0 writes raw buffer B -> Wave 1 writes tex1 AND has unbounded_textures=true.
-        //    Must fail closed so AGX Texture L1 is flushed for any buffer-backed texture read.
-        let raw_to_ub_tex = [
+        // 2a. Wave 0 writes raw buffer B -> Wave 1 writes tex1 with image-only unbounded_textures=true
+        //     (`reads_typed_buffers=false`): cannot read TypeTextureBuffer views, so narrows cleanly.
+        let raw_to_ub_tex_img = [
             mk(&p1, &w_b0, true, false, false, false, None),
             mk(&p2, &w_tex1, false, true, false, true, Required),
         ];
+        let (pub_img, _) = plan_with_mode(
+            &metal,
+            &raw_to_ub_tex_img,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            pub_img.resource_barriers[1].is_some(),
+            "prior raw buffer write + image-only next unbounded_textures (!reads_typed_buffers) must narrow"
+        );
+
+        // 2b. Negative control: Wave 0 writes raw buffer B -> Wave 1 has unbounded_textures=true AND
+        //     unbounded reads_typed_buffers=true (`unbounded_typed_buffers=true`): must fail closed to Full.
+        let mut w1_ub_typed = mk(&p2, &w_tex1, false, true, true, true, Required);
+        w1_ub_typed.heap_access.unbounded_typed_buffers = true;
+        let raw_to_ub_tex_typed = [
+            mk(&p1, &w_b0, true, false, false, false, None),
+            w1_ub_typed,
+        ];
         let (pub_t, _) = plan_with_mode(
             &metal,
-            &raw_to_ub_tex,
+            &raw_to_ub_tex_typed,
             true,
             true,
             DependencyMode::Off,
@@ -15604,7 +15625,7 @@ mod tests {
         assert_eq!(pub_t.planned_scope[1], PlannedScope::Full);
         assert!(
             pub_t.resource_barriers[1].is_none(),
-            "prior raw buffer write + next unbounded_textures must fail closed"
+            "prior raw buffer write + next unbounded typed-buffer reader must fail closed"
         );
 
         // 3a. Wave 0 reads typed buffer B -> Wave 1 writes standalone image tex1 (cannot alias buffer B):
@@ -15627,8 +15648,8 @@ mod tests {
             "prior typed-buffer reader -> standalone image tex1 write cannot alias and should narrow"
         );
 
-        // 3b. Wave 0 reads typed buffer B -> Wave 1 writes typed-buffer UAV B (WAR on aliasing buffer):
-        //     MUST fail closed (`resource_barriers[1].is_none()`).
+        // 3b. Wave 0 reads bounded typed buffer B -> Wave 1 writes typed-buffer UAV B (WAR on aliasing
+        //     buffer): lists Wave 0's SRV view + Wave 1's UAV view + backing buffer in `tex_res`.
         assert!(metal.write_typed_buffer(&heap, 3, &pool, base, 64, Format::R32Uint, true));
         let w_typed_uav = [HeapRange { start: 3, end: 4, writes: true, fragment: false, pool_pairs: false }];
         let typed_war_uav = [
@@ -15644,9 +15665,35 @@ mod tests {
             dispatch_unbounded_buffers,
             &resolve,
         );
+        let war_res = ptw_uav.resource_barriers[1]
+            .as_ref()
+            .expect("bounded prior typed-buffer SRV -> typed-buffer UAV write WAR must list both views");
         assert!(
-            ptw_uav.resource_barriers[1].is_none(),
-            "prior typed-buffer reader -> typed-buffer UAV write WAR must fail closed"
+            war_res.len() >= 3,
+            "bounded typed-buffer WAR must list prior SRV view + next UAV view + backing buffer, got {}",
+            war_res.len()
+        );
+
+        // 3c. Negative control: Wave 0 has unbounded typed-buffer reads -> Wave 1 writes typed-buffer UAV B:
+        //     MUST fail closed (`resource_barriers[1].is_none()`).
+        let mut w0_ub_typed = mk(&p1, &r_t0, false, false, true, false, None);
+        w0_ub_typed.heap_access.unbounded_typed_buffers = true;
+        let typed_war_ub = [
+            w0_ub_typed,
+            mk(&p2, &w_typed_uav, false, true, false, false, Required),
+        ];
+        let (ptw_ub, _) = plan_with_mode(
+            &metal,
+            &typed_war_ub,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            ptw_ub.resource_barriers[1].is_none(),
+            "unbounded prior typed-buffer reader -> typed-buffer UAV write WAR must fail closed"
         );
     }
 

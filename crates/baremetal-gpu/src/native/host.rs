@@ -6580,6 +6580,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Self::forget_entry(heap, index);
                 tables(words);
+                if matches!(kind, Nothing::Empty | Nothing::Foreign) {
+                    self.note_foreign_miss(&record);
+                }
                 if matches!(kind, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
                     heap.set_cleared_zero(index);
                 } else {
@@ -10953,9 +10956,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?;
                     } else if pod.needs_heap {
-                        let h = heaps.0.clone().ok_or_else(|| {
-                            String::from("parallel prep needs a bound resource heap")
-                        })?;
+                        let h = match heaps.0.clone() {
+                            Some(h) => h,
+                            None => self.host_heap()?,
+                        };
                         self.write_pairs_cached(&h, cache.as_deref_mut())?;
                         p.heap = Some(h);
                     }
@@ -11080,9 +11084,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         push_span(bufs, pod.resolved_span);
                     }
                     if pod.needs_heap && p.heap.is_none() {
-                        let h = heaps.0.clone().ok_or_else(|| {
-                            String::from("parallel prep needs a bound resource heap")
-                        })?;
+                        let h = match heaps.0.clone() {
+                            Some(h) => h,
+                            None => self.host_heap()?,
+                        };
                         p.heap = Some(h);
                     }
                     // Draw write_pairs runs after VS/PS args even if VS/MS used memory, since PS may add root-view pairs.
