@@ -10,6 +10,7 @@ pub(super) struct StoreElide {
 }
 
 /// Minimum `(width, height)` across all attachments of `rp` (the effective Metal render area).
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
     let mut area = (usize::MAX, usize::MAX);
     for t in rp

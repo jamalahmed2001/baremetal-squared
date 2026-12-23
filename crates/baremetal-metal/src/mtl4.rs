@@ -108,6 +108,7 @@ unsafe extern "C" {
         tz: u64,
     );
     fn bm_mtl4_enc_barrier(encoder: *mut c_void, after: u64, before: u64, visibility: u64);
+    #[cfg_attr(not(test), allow(dead_code))]
     fn bm_mtl4_enc_queue_barrier(
         encoder: *mut c_void,
         after_queue_stages: u64,
@@ -722,6 +723,7 @@ impl Mtl4Queue {
     }
 
     /// Consumer barrier against prior command buffers committed to the same `MTL4CommandQueue`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn barrier_after_queue(
         enc: *mut c_void,
         after_queue_stages: u64,
