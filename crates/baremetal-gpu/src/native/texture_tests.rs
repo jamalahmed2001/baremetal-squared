@@ -6656,3 +6656,91 @@ fn make_for_heap_read_aliases_placed_srv_over_placed_gpu_written_and_realizes_no
 
     drop(non_pool_mem);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn make_for_heap_read_aliases_depth_and_castable_placed_views_and_realizes_sparse_non_pool_tail() {
+    use crate::native::textures::{placed_key, switch};
+    let _share = switch::force(switch::SHARE);
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    // 1. Placed R32_FLOAT SRV over live D32_FLOAT depth target at same address must alias cleanly
+    //    instead of hitting overlaps_live_gpu_written and staying mir=none.
+    let d32_va = pool.va(0);
+    let d32_res = crate::resource::test_texture_at(d32_va, (32, 32), 1, 40, Swizzle::LINEAR.0, 2);
+    let d32_info = crate::resource::texture_info(d32_res).unwrap();
+    let d32_key = d32_res as usize;
+    t.texture_created(d32_key, d32_info);
+    assert!(t.realize(d32_key));
+    let r32f_res = crate::resource::test_texture_at(d32_va, (32, 32), 1, 41, Swizzle::LINEAR.0, 0);
+    let r32f_words = crate::resource::texture_desc(r32f_res).unwrap();
+    let r32f_key = placed_srv(d32_va, &r32f_words, at + 20 * 32);
+    t.make_for_heap_read(r32f_key, Some((d32_va, r32f_words)));
+    assert!(t.host.texture_at(r32f_key).is_some(), "placed R32_FLOAT SRV over D32_FLOAT must alias");
+    assert!(t.host.mirror_index(&heap, 20) && heap.shows_at(20) == Some(r32f_key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 20, Some(r32f_key)).1, "mir=ok");
+
+    // 2. Placed R32_FLOAT SRV over live GPU-written R32_UINT UAV at same address must alias cleanly
+    //    (same 32-bit uncompressed format group, Metal-view-compatible).
+    let uav_va = pool.va(64 * 1024);
+    let uav_res = crate::resource::test_texture_at(uav_va, (32, 32), 1, 42, Swizzle::LINEAR.0, 4);
+    let uav_info = crate::resource::texture_info(uav_res).unwrap();
+    let uav_key = uav_res as usize;
+    t.texture_created(uav_key, uav_info);
+    assert!(t.realize(uav_key));
+    t.gpu_written(uav_key);
+    let cast_res = crate::resource::test_texture_at(uav_va, (32, 32), 1, 41, Swizzle::LINEAR.0, 0);
+    let cast_words = crate::resource::texture_desc(cast_res).unwrap();
+    let cast_key = placed_srv(uav_va, &cast_words, at + 22 * 32);
+    t.make_for_heap_read(cast_key, Some((uav_va, cast_words)));
+    assert!(t.host.texture_at(cast_key).is_some(), "placed R32_FLOAT SRV over R32_UINT UAV must alias");
+    assert!(t.host.mirror_index(&heap, 22) && heap.shows_at(22) == Some(cast_key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 22, Some(cast_key)).1, "mir=ok");
+
+    // Negative control: packed 16-bit B4G4R4A4 (115) over R16_UINT (57) must NOT alias.
+    let p16_va = pool.va(128 * 1024);
+    let p16_res = crate::resource::test_texture_at(p16_va, (32, 32), 1, 57, Swizzle::LINEAR.0, 4);
+    let p16_info = crate::resource::texture_info(p16_res).unwrap();
+    let p16_key = p16_res as usize;
+    t.texture_created(p16_key, p16_info);
+    assert!(t.realize(p16_key));
+    t.gpu_written(p16_key);
+    let bad_res = crate::resource::test_texture_at(p16_va, (32, 32), 1, 115, Swizzle::LINEAR.0, 0);
+    let bad_words = crate::resource::texture_desc(bad_res).unwrap();
+    let bad_key = placed_key(p16_va, &bad_words);
+    t.make_for_heap_read(bad_key, Some((p16_va, bad_words)));
+    assert!(
+        t.host.texture_at(bad_key).is_none(),
+        "packed B4G4R4A4 over R16_UINT must fail closed instead of unsafe Metal format cast"
+    );
+
+    // 3. Non-pool sparse placed texture with unreadable leading mip 0 (NO_ACCESS) and readable
+    //    coarse mip tail must realize via tail probe instead of staying mir=none.
+    use baremetal_platform::mem::{Protect, protect};
+    let page_len = 512 * 1024usize;
+    let guard_len = 64 * 1024usize;
+    let sparse_mem = Alias::new(page_len).expect("anonymous sparse test mapping");
+    // SAFETY: `guard_len` is page-aligned and within `[sparse_mem.alias, sparse_mem.alias + page_len)`.
+    unsafe { protect(sparse_mem.alias, guard_len, Protect::NO_ACCESS).unwrap() };
+    let sparse_va = sparse_mem.alias as u64;
+    let sp_res = crate::resource::test_texture_at(sparse_va, (512, 512), 10, 98, Swizzle::SW_64KB_D.0, 0);
+    let sp_words = crate::resource::texture_desc(sp_res).unwrap();
+    let sp_info = crate::resource::placed_info(sparse_va, &sp_words).unwrap();
+    assert!(sp_info.size > guard_len && sp_info.size <= page_len);
+    let mut b0 = [0u8; 1];
+    assert!(!crate::native::safe_read(sparse_va as *const u8, &mut b0), "mip 0 at base is NO_ACCESS");
+    let sp_key = placed_srv(sparse_va, &sp_words, at + 24 * 32);
+    t.make_for_heap_read(sp_key, Some((sparse_va, sp_words)));
+    assert!(
+        t.host.texture_at(sp_key).is_some(),
+        "non-pool sparse placed texture with readable coarse tail must realize"
+    );
+    assert!(t.host.mirror_index(&heap, 24) && heap.shows_at(24) == Some(sp_key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 24, Some(sp_key)).1, "mir=ok");
+    // SAFETY: restore protection before `Alias` drops.
+    unsafe { protect(sparse_mem.alias, guard_len, Protect::READ_WRITE).unwrap() };
+    drop(sparse_mem);
+}

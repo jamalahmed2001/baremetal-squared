@@ -6051,8 +6051,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         tests::AFTER_MISS_DECODE.with(|f| f.borrow_mut().as_mut().map(|f| f()));
         for (((index, memoed), shown), rec) in misses.drain(..).zip(shown).zip(miss_records.drain(..)) {
             // No "no texture" memo: that answer also depends on the object behind the record, which
-            // can turn into a texture with the record unchanged.
-            let Some((key, placed)) = shown.and_then(crate::native::host::NativeHost::<B>::shown_texture) else {
+            // can turn into a texture with the record unchanged. Placed views at address 0 are D3D12
+            // null texture descriptors (`__PAGEZERO` is never mapped) and carry no texture.
+            let Some((key, placed)) = shown
+                .and_then(crate::native::host::NativeHost::<B>::shown_texture)
+                .filter(|(_, p)| p.is_none_or(|(addr, _)| addr != 0))
+            else {
                 if verify_fast {
                     if let Some((p1_rec, Some((fkey, _)))) = fast_skips.get(&index)
                         && crate::native::host::same_record(p1_rec, &rec)
@@ -6432,7 +6436,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             let shown = match view {
                                 Ok(View::Shader(r, _)) => Some(Err(*r)),
                                 Ok(View::Placed(false, res, d)) if res[0] > 1 => {
-                                    Some(Ok((u64::from(d[10]) | u64::from(d[11]) << 32, *res)))
+                                    let addr = u64::from(d[10]) | u64::from(d[11]) << 32;
+                                    // Address 0 is a D3D12 null placed descriptor (`__PAGEZERO`);
+                                    // cache as immutable NonTextureRecord instead of re-failing
+                                    // `placed_info` / `mirror_index` every submission.
+                                    (addr != 0).then_some(Ok((addr, *res)))
                                 }
                                 _ => None,
                             };
@@ -6671,10 +6679,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     .map(|(p, _)| p.id)
                     .or_else(|| pools.first_pool_in(address, info.size as u64))
                     .or_else(|| {
+                        if address == 0 {
+                            return None;
+                        }
                         let mut probe = [0u8; 1];
-                        (address != 0
-                            && crate::native::safe_read(address as *const u8, &mut probe))
-                            .then_some(usize::MAX)
+                        let tail_off = info.layout.mips.last().map_or(0, |m| m.offset);
+                        let end_off = info.size.saturating_sub(1) as u64;
+                        let readable = crate::native::safe_read(address as *const u8, &mut probe)
+                            || (tail_off != 0
+                                && address
+                                    .checked_add(tail_off)
+                                    .is_some_and(|a| crate::native::safe_read(a as *const u8, &mut probe)))
+                            || (end_off != 0
+                                && end_off != tail_off
+                                && address
+                                    .checked_add(end_off)
+                                    .is_some_and(|a| crate::native::safe_read(a as *const u8, &mut probe)));
+                        readable.then_some(usize::MAX)
                     });
                 let Some(pool_id) = pool_id else {
                     if self.pending.contains_key(&key) {
@@ -9236,5 +9257,65 @@ mod tests {
         );
 
         drop(pool_mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_sources_skips_null_address_placed_texture_without_still_null() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_formats::texture::Swizzle;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut pool_mem = vec![0u8; 128 * 1024];
+        let va = 0x50_0000usize;
+        let pool = PoolInfo {
+            id: 33,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: pool_mem.len(),
+            memory_entry: None,
+        };
+        mem.mapped(va, pool.len, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let slots = vec![0u32; 16 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 16).unwrap();
+
+        let tmpl = crate::resource::test_texture_at(va as u64, (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let res_words = crate::resource::texture_desc(tmpl).unwrap();
+        let make_srv = |addr: u64| {
+            let mut d = [0u32; 16];
+            d[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+            d[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+            d[2] = 0x1688; // default component mapping
+            d[5] = 1; // MipLevels
+            d[10] = addr as u32;
+            d[11] = (addr >> 32) as u32;
+            View::Placed(false, res_words, d)
+        };
+
+        // Slot 3: D3D12 null placed texture (address == 0) must not emit still_null in any FastMode.
+        crate::descriptor::record(start + 3 * 32, make_srv(0));
+        for mode in [FastMode::On, FastMode::Off, FastMode::Verify] {
+            let got = t.ensure_sources_with_fast(&heap, &[3], "null_placed", 1, Work::Dispatches, None, mode);
+            assert_eq!(
+                (got.textures, got.null, got.still_null),
+                (0, 0, 0),
+                "null placed texture (address == 0) must be treated as non-texture in {mode:?}"
+            );
+        }
+
+        // Positive control (slot 4): live placed texture at mapped VA realizes and mirrors cleanly.
+        let live_key = super::super::placed_key(va as u64, &res_words);
+        crate::descriptor::record(start + 4 * 32, make_srv(va as u64));
+        let got = t.ensure_sources_with_fast(&heap, &[3, 4], "live_placed", 1, Work::Dispatches, None, FastMode::On);
+        assert_eq!(got.textures, 1);
+        assert_eq!(got.made, 1);
+        assert_eq!(got.still_null, 0);
+        assert_eq!(heap.shows_at(4), Some(live_key));
+        assert_eq!(t.host.entry_mirror_status(&heap, 4, Some(live_key)).1, "mir=ok");
+
+        drop((pool_mem, slots));
     }
 }
