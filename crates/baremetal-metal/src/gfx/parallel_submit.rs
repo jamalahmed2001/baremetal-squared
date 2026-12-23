@@ -1055,7 +1055,7 @@ fn encode_piece_passes<'p>(
         if clear_fold_enabled()
             && matches!(&passes[n], Pass::Render(rp) if is_clear_only_render(rp))
             && let Some((idxs, colors, depth)) =
-                plan_gap_coalesced_clear_only(passes, n, range.end)
+                plan_gap_coalesced_clear_only_with_ambient(passes, ambient_passes, n, range.end)
         {
             for &i in &idxs {
                 compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
@@ -2021,7 +2021,6 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
     let mut bound_static: Option<usize> = None;
     let mut held = Held::new(dedup);
     let mut last_heaps = None;
-    let mut wave_wrote_textures = false;
     // Hoisted: one `useResources:count:usage:` per dispatch when len > 1 (no per-dispatch alloc).
     let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
     let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
@@ -2051,45 +2050,18 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
             && !matches!(mode, compute_barriers::Mode::Off)
             && ((buffer_only_synth && !pass_buffer_only) || tex_only_planned);
         if wave_narrow && barriers_enabled && barrier_before {
-            let scope = if buffer_only_synth {
+            // Respect `compute_hazards::plan_pass`'s sound debt-aware `planned_scope`: never
+            // silently downgrade a planner-proven `Full` barrier (Texture WAR, buffer-backed 2D
+            // texture RAW, or `BarrierBefore::Aliasing`) back to `Buffers`-only via
+            // `wave_narrow_scope_deferred` (root cause of v709c diner 1-frame lighting dropouts).
+            let scope = if buffer_only_synth
+                || planned_scope == compute_hazards::PlannedScope::Buffers
+            {
                 MTLBarrierScope::Buffers
             } else if tex_only_planned {
                 compute_barriers::scoped_barrier_scope(false, true, false, true)
             } else {
-                let mut end = idx + 1;
-                while end < active.len() && !active[end].1.is_set() {
-                    end += 1;
-                }
-                let next_reads = active[idx..end]
-                    .iter()
-                    .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
-                let next_buffer_only = active[idx..end].iter().all(|(w, _)| {
-                    w.heap_access.buffer_only
-                        && !w.heap_access.reads_typed_buffers
-                        && !w.heap_access.writes_textures
-                        && !w.heap_access.unbounded_texture_writes()
-                });
-                let owed_tex = wave_wrote_textures;
-                let (mut scope, still_owed) = compute_barriers::wave_narrow_scope_deferred(
-                    before,
-                    wave_wrote_textures,
-                    next_reads,
-                    next_buffer_only,
-                );
-                wave_wrote_textures = still_owed;
-                // Pure texture WAW/RAW (no buffer ranges/resources): Textures-only skips buffer flush.
-                if scope.contains(MTLBarrierScope::Textures)
-                    && owed_tex
-                    && !next_reads
-                    && active[idx..end].iter().all(|(w, _)| {
-                        w.resources.is_empty()
-                            && !w.heap_access.unbounded_buffers
-                            && w.heap_access.ranges.is_empty()
-                    })
-                {
-                    scope = compute_barriers::scoped_barrier_scope(false, true, false, true);
-                }
-                scope
+                MTLBarrierScope::Buffers | MTLBarrierScope::Textures
             };
             if emit_barrier {
                 used_resource_barrier = planned
@@ -2111,12 +2083,6 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                 } else {
                     scope
                 });
-            }
-            // Buffer-only resource lists must not clear deferred texture debt (v149 bug).
-            if (used_resource_barrier && !buffer_only_synth)
-                || (!used_resource_barrier && scope.contains(MTLBarrierScope::Textures))
-            {
-                wave_wrote_textures = false;
             }
         } else if narrow_override {
             let override_scope = if tex_only_planned {
@@ -2259,11 +2225,6 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                 size(d.groups),
                 size(d.threads_per_group),
             ),
-        }
-        if wave_narrow {
-            // Match planner owed-tex (`writes_textures || unbounded_texture_writes`); range poison uses buffer_only_synthetic.
-            wave_wrote_textures |=
-                d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes();
         }
         if let Some(scope) = wave_narrow_scope {
             if frame_time::enabled() {
@@ -2822,18 +2783,33 @@ fn is_skippable_noop_render(rp: &RenderPass<'_, Metal>) -> bool {
         )
 }
 
-/// Subsequent pass can carry or safely inherit `barrier_before` (fail-closed).
+/// Subsequent non-noop pass in `idx + 1..end` can carry or safely inherit `barrier_before`
+/// (fail-closed if only empty noop renders remain until `end`).
 #[inline]
-fn subsequent_pass_inherits_barrier(passes: &[Pass<'_, Metal>], idx: usize, end: usize) -> bool {
-    let Some(next) = passes.get(idx + 1).filter(|_| idx + 1 < end) else {
-        return false;
-    };
-    match next {
-        Pass::Render(_) => true,
-        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
-        // `pending_barrier` → `inherit_barrier` in encode loop carries the deferred barrier to any non-empty compute pass.
-        Pass::Compute(d) => !d.is_empty(),
+pub(super) fn subsequent_pass_inherits_barrier(
+    passes: &[Pass<'_, Metal>],
+    idx: usize,
+    end: usize,
+) -> bool {
+    let mut k = idx + 1;
+    while k < end {
+        let Some(next) = passes.get(k) else {
+            return false;
+        };
+        match next {
+            Pass::Render(rp) if is_skippable_noop_render(rp) => {
+                k += 1;
+                continue;
+            }
+            Pass::Render(_) => return true,
+            Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => {
+                return true;
+            }
+            // `pending_barrier` → `inherit_barrier` in encode loop carries the deferred barrier to any non-empty compute pass.
+            Pass::Compute(d) => return !d.is_empty(),
+        }
     }
+    false
 }
 
 /// Pure decision: elide a 0-draw `barrier_before` render and defer the barrier (unit-tested).
@@ -2849,7 +2825,7 @@ fn can_elide_noop_barrier_render(
 }
 
 #[inline]
-fn should_elide_noop_barrier_render(
+pub(super) fn should_elide_noop_barrier_render(
     rp: &RenderPass<'_, Metal>,
     passes: &[Pass<'_, Metal>],
     idx: usize,
@@ -3611,22 +3587,22 @@ fn set_cross_gap_store_elide_for_test(on: Option<bool>) {
     TEST_CROSS_GAP_STORE_ELIDE.with(|c| c.set(on));
 }
 
-const CROSS_GAP_LIVENESS_CAP: usize = 32;
-
-/// Strict fail-closed texture-read/write predicate for cross-gap store elision: only DXIL-proven
-/// `buffer_only` dispatches/draws with complete ranges and zero texture/typed-buffer access pass.
-#[inline]
-fn heap_access_may_read_or_touch_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
-    !access.buffer_only
-        || access.writes_textures
-        || access.unbounded_textures
-        || access.unbounded_texture_writes()
-        || access.reads_typed_buffers
-        || !access.ranges_complete
+/// O(N) backward liveness scan over `passes[start..end]` returning `(kill_color_mask, kill_depth,
+/// kill_stencil)` per local index. Delegates to [`store_elide::plan_slice`] as the single source
+/// of truth for provably-dead TBDR `DontCare` store elision.
+fn plan_cross_gap_store_elide(
+    passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    end: usize,
+) -> Vec<(u8, bool, bool)> {
+    store_elide::plan_slice(passes, ambient_passes, start, end)
+        .into_iter()
+        .map(|e| (e.color_mask(), e.depth, e.stencil))
+        .collect()
 }
 
 /// Minimum `(width, height)` across all attachments of `rp` (effective Metal render area).
-/// A `LoadAction::Clear` only clears the full texture when `t.width == area.0 && t.height == area.1`.
 #[inline]
 fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
     let mut area = (usize::MAX, usize::MAX);
@@ -3641,187 +3617,10 @@ fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
     area
 }
 
-/// True when `tex` may be aliased through raw buffer or `MTLHeap` memory (cannot cross a
-/// `buffer_only` compute gap safely for store/clear elision).
+/// True when `tex` may be aliased through raw buffer or `MTLHeap` memory.
 #[inline]
 fn tex_may_alias_buffer_or_heap(tex: &Texture) -> bool {
     tex.tex.buffer().is_some() || MTLResource::heap(&*tex.tex).is_some()
-}
-
-/// O(N) backward liveness scan over `passes[start..end]` returning `(kill_color_mask, kill_depth,
-/// kill_stencil)` per local index. Only marks `DontCare` when a later pass in the same CB slice
-/// fully clears the exact same `(attachment_key, target_layers)` subresource at full texture
-/// extent and zero intervening passes read textures, run blits/ambient/upscale, alias buffer/heap
-/// backing across compute, or load/alias that root texture.
-fn plan_cross_gap_store_elide(
-    passes: &[Pass<'_, Metal>],
-    ambient_passes: &[Option<ambient::PreparedAmbient>],
-    start: usize,
-    end: usize,
-) -> Vec<(u8, bool, bool)> {
-    let n = end.saturating_sub(start);
-    let mut out = vec![(0u8, false, false); n];
-    if n == 0 {
-        return out;
-    }
-    // `(att_id, target_layers, aliased_buffer_or_heap)`
-    let mut cleared_color: Vec<(AttId, usize, bool)> = Vec::with_capacity(8);
-    let mut cleared_depth: Vec<(AttId, usize, bool)> = Vec::with_capacity(4);
-    let mut cleared_stencil: Vec<(AttId, usize, bool)> = Vec::with_capacity(4);
-
-    let clear_all = |cc: &mut Vec<(AttId, usize, bool)>,
-                     cd: &mut Vec<(AttId, usize, bool)>,
-                     cs: &mut Vec<(AttId, usize, bool)>| {
-        cc.clear();
-        cd.clear();
-        cs.clear();
-    };
-    let drop_aliased = |cc: &mut Vec<(AttId, usize, bool)>,
-                        cd: &mut Vec<(AttId, usize, bool)>,
-                        cs: &mut Vec<(AttId, usize, bool)>| {
-        cc.retain(|&(_, _, aliased)| !aliased);
-        cd.retain(|&(_, _, aliased)| !aliased);
-        cs.retain(|&(_, _, aliased)| !aliased);
-    };
-    let drop_root = |set: &mut Vec<(AttId, usize, bool)>, root: usize| {
-        set.retain(|&(id, _, _)| id.0 != root);
-    };
-    let contains_exact = |set: &[(AttId, usize, bool)], id: AttId, layers: usize| {
-        set.iter().any(|&(eid, el, _)| eid == id && el == layers)
-    };
-    let insert_exact =
-        |set: &mut Vec<(AttId, usize, bool)>, id: AttId, layers: usize, aliased: bool| {
-            // Evict any other view of the same root so partial/aliased views never collide.
-            set.retain(|&(existing, _, _)| existing.0 != id.0);
-            if set.len() >= CROSS_GAP_LIVENESS_CAP {
-                set.clear();
-            }
-            set.push((id, layers, aliased));
-        };
-
-    for local in (0..n).rev() {
-        let idx = start + local;
-        if is_prepared_ambient(ambient_passes, idx) {
-            clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
-            continue;
-        }
-        match &passes[idx] {
-            Pass::Ambient(_)
-            | Pass::Upscale(_)
-            | Pass::ClearColorRects { .. }
-            | Pass::Blit(_) => {
-                clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
-            }
-            Pass::Compute(dispatches) => {
-                if dispatches
-                    .iter()
-                    .any(|d| heap_access_may_read_or_touch_textures(&d.heap_access))
-                {
-                    clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
-                } else {
-                    // Even a `buffer_only` compute pass can read buffer-backed or heap-placed textures.
-                    drop_aliased(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
-                }
-            }
-            Pass::Render(rp) => {
-                // Step A (end of pass — StoreAction): match exact `(attachment_key, target_layers)`.
-                // Fail closed if `rp.color` binds two slots sharing the same root texture.
-                let mut dup_root = false;
-                for i in 0..rp.color.len() {
-                    let ri = attachment_key(rp.color[i].texture).0;
-                    if rp.color.iter().skip(i + 1).any(|c| attachment_key(c.texture).0 == ri) {
-                        dup_root = true;
-                        break;
-                    }
-                }
-                let mut color_mask = 0u8;
-                if !dup_root {
-                    for (i, c) in rp.color.iter().enumerate().take(8) {
-                        if contains_exact(
-                            &cleared_color,
-                            attachment_key(c.texture),
-                            c.texture.target_layers,
-                        ) {
-                            color_mask |= 1 << i;
-                        }
-                    }
-                }
-                let (kill_depth, kill_stencil) = if let Some(d) = rp.depth.as_ref() {
-                    let id = attachment_key(d.texture);
-                    let layers = d.texture.target_layers;
-                    let kd = contains_exact(&cleared_depth, id, layers);
-                    let has_stencil =
-                        d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
-                    let ks = has_stencil && contains_exact(&cleared_stencil, id, layers);
-                    (kd, ks)
-                } else {
-                    (false, false)
-                };
-                out[local] = (color_mask, kill_depth, kill_stencil);
-
-                // Step B (draws & Load actions inside pass): any texture read invalidates future clears.
-                if rp
-                    .draws
-                    .iter()
-                    .any(|d| heap_access_may_read_or_touch_textures(&d.heap_access))
-                {
-                    clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
-                } else {
-                    if !rp.draws.is_empty() {
-                        drop_aliased(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
-                    }
-                    for c in &rp.color {
-                        if c.clear.is_none() {
-                            drop_root(&mut cleared_color, attachment_key(c.texture).0);
-                        }
-                    }
-                    if let Some(d) = rp.depth.as_ref() {
-                        let root = attachment_key(d.texture).0;
-                        if d.clear.is_none() {
-                            drop_root(&mut cleared_depth, root);
-                        }
-                        if d.clear_stencil.is_none()
-                            && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
-                        {
-                            drop_root(&mut cleared_stencil, root);
-                        }
-                    }
-                }
-
-                // Step C (Clear load actions at start of pass): record only FULL-EXTENT clears
-                // (`t.width == min_w && t.height == min_h` — a smaller co-bound attachment clips
-                // Metal's clear rectangle and leaves the outer region live).
-                let area = render_pass_min_area(rp);
-                let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
-                for c in &rp.color {
-                    if c.clear.is_some() && fits(c.texture) {
-                        insert_exact(
-                            &mut cleared_color,
-                            attachment_key(c.texture),
-                            c.texture.target_layers,
-                            tex_may_alias_buffer_or_heap(c.texture),
-                        );
-                    }
-                }
-                if let Some(d) = rp.depth.as_ref()
-                    && fits(d.texture)
-                {
-                    let id = attachment_key(d.texture);
-                    let layers = d.texture.target_layers;
-                    let aliased = tex_may_alias_buffer_or_heap(d.texture);
-                    if d.clear.is_some() {
-                        insert_exact(&mut cleared_depth, id, layers, aliased);
-                    }
-                    if d.clear_stencil.is_some()
-                        && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
-                    {
-                        insert_exact(&mut cleared_stencil, id, layers, aliased);
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 pub(super) fn adjacent_clear_color_kill_mask(
@@ -4223,23 +4022,38 @@ fn cleared_tex_root_key(tex: &Texture) -> usize {
     )
 }
 
-fn push_cleared_tex_keys(clear: &RenderPass<'_, Metal>, keys: &mut Vec<(usize, usize)>) {
+/// Cleared texture key: `(tex_ptr, root_ptr, aliased_buffer_or_heap)`.
+type ClearedTexKey = (usize, usize, bool);
+
+fn push_cleared_tex_keys(clear: &RenderPass<'_, Metal>, keys: &mut Vec<ClearedTexKey>) {
     for c in &clear.color {
         if c.clear.is_some() {
-            keys.push((tex_ptr(c.texture) as usize, cleared_tex_root_key(c.texture)));
+            keys.push((
+                tex_ptr(c.texture) as usize,
+                cleared_tex_root_key(c.texture),
+                tex_may_alias_buffer_or_heap(c.texture),
+            ));
         }
     }
     if let Some(d) = &clear.depth
         && (d.clear.is_some() || d.clear_stencil.is_some())
     {
-        keys.push((tex_ptr(d.texture) as usize, cleared_tex_root_key(d.texture)));
+        keys.push((
+            tex_ptr(d.texture) as usize,
+            cleared_tex_root_key(d.texture),
+            tex_may_alias_buffer_or_heap(d.texture),
+        ));
     }
 }
 
-fn keys_touch_tex(keys: &[(usize, usize)], tex: &Texture) -> bool {
+fn keys_touch_tex(keys: &[ClearedTexKey], tex: &Texture) -> bool {
     let p = tex_ptr(tex) as usize;
     let root = cleared_tex_root_key(tex);
-    keys.iter().any(|(tp, rp)| *tp == p || *rp == root)
+    keys.iter().any(|&(tp, rp, _)| tp == p || rp == root)
+}
+
+fn keys_any_aliased(keys: &[ClearedTexKey]) -> bool {
+    keys.iter().any(|&(_, _, aliased)| aliased)
 }
 
 /// Fail-closed: any non-buffer-only / texture-capable heap access may sample a cleared RT.
@@ -4247,19 +4061,22 @@ fn heap_access_may_touch_textures(access: &crate::backend::HeapAccess<'_>) -> bo
     access.writes_textures || access.unbounded_texture_writes() || !access.buffer_only
 }
 
-fn blit_touches_cleared_keys(op: &BlitOp<'_, Metal>, keys: &[(usize, usize)]) -> bool {
+fn blit_touches_cleared_keys(op: &BlitOp<'_, Metal>, keys: &[ClearedTexKey]) -> bool {
+    let aliased = keys_any_aliased(keys);
     match op {
-        BlitOp::Copy { .. } | BlitOp::Fill { .. } => false,
-        BlitOp::CopyTexture { src, dst, .. } => keys_touch_tex(keys, src) || keys_touch_tex(keys, dst),
-        BlitOp::CopyBufferToTexture { dst, .. } => keys_touch_tex(keys, dst),
-        BlitOp::CopyTextureToBuffer { src, .. } => keys_touch_tex(keys, src),
+        BlitOp::Copy { .. } | BlitOp::Fill { .. } => aliased,
+        BlitOp::CopyTexture { src, dst, .. } => {
+            keys_touch_tex(keys, src) || keys_touch_tex(keys, dst)
+        }
+        BlitOp::CopyBufferToTexture { dst, .. } => aliased || keys_touch_tex(keys, dst),
+        BlitOp::CopyTextureToBuffer { src, .. } => aliased || keys_touch_tex(keys, src),
         BlitOp::CopyDepthPlane {
             texture, color, ..
         } => keys_touch_tex(keys, texture) || keys_touch_tex(keys, color),
     }
 }
 
-fn render_pass_may_touch_cleared(rp: &RenderPass<'_, Metal>, keys: &[(usize, usize)]) -> bool {
+fn render_pass_may_touch_cleared(rp: &RenderPass<'_, Metal>, keys: &[ClearedTexKey]) -> bool {
     if rp
         .color
         .iter()
@@ -4274,17 +4091,23 @@ fn render_pass_may_touch_cleared(rp: &RenderPass<'_, Metal>, keys: &[(usize, usi
     {
         return true;
     }
+    if !rp.draws.is_empty() && keys_any_aliased(keys) {
+        return true;
+    }
     rp.draws
         .iter()
         .any(|d| heap_access_may_touch_textures(&d.heap_access))
 }
 
-fn pass_may_touch_cleared(pass: &Pass<'_, Metal>, keys: &[(usize, usize)]) -> bool {
+fn pass_may_touch_cleared(pass: &Pass<'_, Metal>, keys: &[ClearedTexKey]) -> bool {
     match pass {
         Pass::Render(rp) => render_pass_may_touch_cleared(rp, keys),
-        Pass::Compute(dispatches) => dispatches
-            .iter()
-            .any(|d| heap_access_may_touch_textures(&d.heap_access)),
+        Pass::Compute(dispatches) => {
+            (!dispatches.is_empty() && keys_any_aliased(keys))
+                || dispatches
+                    .iter()
+                    .any(|d| heap_access_may_touch_textures(&d.heap_access))
+        }
         Pass::Blit(ops) => ops.iter().any(|op| blit_touches_cleared_keys(op, keys)),
         Pass::ClearColorRects { target, .. } => keys_touch_tex(keys, target),
         Pass::Ambient(_) | Pass::Upscale(_) => true,
@@ -4548,6 +4371,10 @@ fn plan_coalesced_clear_only_inner<'a>(
 }
 
 /// Gap-aware orphan clear plan (CLEAR_PAST_PASS): pack ≥2 same-geom clears across conflict-free gaps.
+/// Soundness invariant: hoisting a later clear `passes[i]` forward to `start` is ONLY valid if
+/// `!rp.barrier_before` AND NO intervening gap pass in `(start + 1)..i` reads or writes any
+/// attachment cleared by `rp` (nor aliases its backing buffer/heap).
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan_gap_coalesced_clear_only<'a>(
     passes: &'a [Pass<'a, Metal>],
     start: usize,
@@ -4557,7 +4384,20 @@ fn plan_gap_coalesced_clear_only<'a>(
     Vec<ColorTarget<'a, Metal>>,
     Option<DepthTarget<'a, Metal>>,
 )> {
-    if start >= end {
+    plan_gap_coalesced_clear_only_with_ambient(passes, &[], start, end)
+}
+
+fn plan_gap_coalesced_clear_only_with_ambient<'a>(
+    passes: &'a [Pass<'a, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    end: usize,
+) -> Option<(
+    Vec<usize>,
+    Vec<ColorTarget<'a, Metal>>,
+    Option<DepthTarget<'a, Metal>>,
+)> {
+    if start >= end || is_prepared_ambient(ambient_passes, start) {
         return None;
     }
     let Pass::Render(c0) = &passes[start] else {
@@ -4575,8 +4415,12 @@ fn plan_gap_coalesced_clear_only<'a>(
     }
     let mut keys = Vec::new();
     push_cleared_tex_keys(c0, &mut keys);
+    let mut gap_idxs: Vec<usize> = Vec::new();
     let mut i = start + 1;
     while i < end {
+        if is_prepared_ambient(ambient_passes, i) {
+            break;
+        }
         match &passes[i] {
             Pass::Render(rp)
                 if !is_clear_only_render(rp)
@@ -4588,9 +4432,22 @@ fn plan_gap_coalesced_clear_only<'a>(
             }
             Pass::Render(rp) if is_skippable_noop_render(rp) => i += 1,
             Pass::Render(rp) if is_clear_only_render(rp) => {
-                if !clear_only_matches_geom(rp, geom)
-                    || !try_extend_coalesced_clears(&mut colors, &mut depth, rp)
-                {
+                if rp.barrier_before || !clear_only_matches_geom(rp, geom) {
+                    break;
+                }
+                // Hoisting `passes[i]` before `gap_idxs` requires every gap pass to be disjoint
+                // from `rp`'s cleared attachments (fixes `[Clear A, Draw B, Clear B]` reorder bug).
+                if !gap_idxs.is_empty() {
+                    let mut rp_keys = Vec::new();
+                    push_cleared_tex_keys(rp, &mut rp_keys);
+                    if gap_idxs
+                        .iter()
+                        .any(|&g| pass_may_touch_cleared(&passes[g], &rp_keys))
+                    {
+                        break;
+                    }
+                }
+                if !try_extend_coalesced_clears(&mut colors, &mut depth, rp) {
                     break;
                 }
                 push_cleared_tex_keys(rp, &mut keys);
@@ -4598,7 +4455,10 @@ fn plan_gap_coalesced_clear_only<'a>(
                 i += 1;
             }
             other if pass_may_touch_cleared(other, &keys) => break,
-            _ => i += 1,
+            _ => {
+                gap_idxs.push(i);
+                i += 1;
+            }
         }
     }
     (idxs.len() >= 2).then_some((idxs, colors, depth))
@@ -5340,6 +5200,9 @@ mod tests {
                 writes_textures: false,
                 untracked_resources: false,
                 reads_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                unbounded_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: None,
@@ -8614,6 +8477,110 @@ mod cross_gap_store_elide_tests {
         assert_eq!(fa, ua, "folded clear must preserve next pass's overwritten color A bit-for-bit");
         assert_eq!(fb, ub, "folded clear must preserve forwarded clear color B bit-for-bit");
         assert_ne!(fa[0], fb[0], "A and B must carry distinct clear colors");
+    }
+
+    #[test]
+    fn gap_coalesced_clear_never_hoists_clear_before_intervening_draw_to_same_target() {
+        let m = Metal::new().expect("Metal");
+        let mk_rt = || {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+            d.render_target = true;
+            m.create_texture(&d).unwrap()
+        };
+        let rt_a = mk_rt();
+        let rt_b = mk_rt();
+        let rt_c = mk_rt();
+        let rt_d = mk_rt();
+
+        let clear_a = RenderPass {
+            color: vec![ColorTarget { texture: &rt_a, clear: Some([0.1, 0.2, 0.3, 1.0]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let copy_b_to_d = vec![BlitOp::CopyTexture {
+            src: &rt_b,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [8, 8, 1],
+            dst: &rt_d,
+            dst_mip: 0,
+            dst_slice: 0,
+            dst_origin: [0, 0, 0],
+        }];
+        let clear_b = RenderPass {
+            color: vec![ColorTarget { texture: &rt_b, clear: Some([0.0; 4]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        // Regression (v709c): `[Clear A, CopyTexture(B->D), Clear B]` MUST NOT hoist `Clear B`
+        // ahead of `CopyTexture(B->D)` (which does not touch A, but reads B before Clear B!).
+        let conflict = [
+            Pass::Render(clear_a),
+            Pass::Blit(copy_b_to_d),
+            Pass::Render(clear_b),
+        ];
+        assert!(
+            plan_gap_coalesced_clear_only(&conflict, 0, conflict.len()).is_none(),
+            "must never hoist Clear B ahead of an intervening pass that reads/writes B"
+        );
+
+        // Positive control: `[Clear A, empty Compute gap, Clear C]` safely packs `Clear A + Clear C`.
+        let clear_a2 = RenderPass {
+            color: vec![ColorTarget { texture: &rt_a, clear: Some([0.1, 0.2, 0.3, 1.0]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let clear_c = RenderPass {
+            color: vec![ColorTarget { texture: &rt_c, clear: Some([0.4, 0.5, 0.6, 1.0]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let safe = [
+            Pass::Render(clear_a2),
+            Pass::Compute(&[]),
+            Pass::Render(clear_c),
+        ];
+        let packed = plan_gap_coalesced_clear_only(&safe, 0, safe.len())
+            .expect("disjoint Clear A + empty compute + Clear C must pack");
+        assert_eq!(packed.0, vec![0, 2]);
+        assert_eq!(packed.1.len(), 2);
+
+        // `subsequent_pass_inherits_barrier`: must fail closed when only noop renders follow.
+        let noop = |barrier_before| RenderPass {
+            color: vec![ColorTarget { texture: &rt_a, clear: None }],
+            depth: None,
+            draws: vec![],
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let trailing_noops = [Pass::Render(noop(true)), Pass::Render(noop(false))];
+        assert!(
+            !subsequent_pass_inherits_barrier(&trailing_noops, 0, trailing_noops.len()),
+            "trailing noop render alone cannot inherit barrier_before"
+        );
+        let noop_then_real = [
+            Pass::Render(noop(true)),
+            Pass::Render(noop(false)),
+            Pass::Blit(vec![]),
+        ];
+        assert!(
+            subsequent_pass_inherits_barrier(&noop_then_real, 0, noop_then_real.len()),
+            "real pass after an intervening noop render safely inherits barrier_before"
+        );
     }
 }
 

@@ -5841,11 +5841,23 @@ impl Metal {
         let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
         let mut side_wait: Option<u64> = None;
         let mut side_moved = false;
+        let serial_store_elide = if pieces.is_none()
+            && (parallel_submit::cross_gap_store_elide_enabled()
+                || parallel_submit::adjacent_clear_dontcare_enabled())
+        {
+            store_elide::plan(work.passes)
+        } else {
+            Vec::new()
+        };
+        let mut pending_barrier = false;
         for (n, pass) in work.passes.iter().enumerate() {
             let already_inlined = n < inline_encoded_until;
+            let inherit_barrier = pending_barrier;
             let barrier_before_side = match pass {
-                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
-                Pass::Render(rp) => rp.barrier_before || wave.has_render,
+                Pass::Compute(d) => {
+                    d.first().is_some_and(|x| x.barrier_before.is_set()) || inherit_barrier
+                }
+                Pass::Render(rp) => rp.barrier_before || inherit_barrier || wave.has_render,
                 Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
             };
             if !already_inlined
@@ -5855,6 +5867,13 @@ impl Metal {
             {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
             }
+            if !already_inlined && inherit_barrier {
+                if let Some(o) = order {
+                    let _ = o.barrier();
+                }
+                wave.has_render = false;
+                wave.has_tex_compute_write = false;
+            }
             compute_barriers::order_before_pass(order, pass, &mut wave);
             // A compute pass that the next pass does not wait for may run beside it on a second queue.
             let next_in_wave = || match work.passes.get(n + 1) {
@@ -5862,6 +5881,7 @@ impl Metal {
                 Some(Pass::Render(rp)) => !rp.barrier_before && !wave.has_render,
                 _ => false,
             };
+            let mut elided_noop_render = false;
             let encoded = if already_inlined {
                 Ok(())
             } else {
@@ -5872,6 +5892,7 @@ impl Metal {
                         && next_in_wave()
                         && self.side_program(dispatches) =>
                 {
+                    pending_barrier = false;
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
                         Some((value, encoded)) => {
@@ -5893,6 +5914,7 @@ impl Metal {
                     }
                 }
                 Pass::Compute(dispatches) => {
+                    pending_barrier = false;
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
                     let run = if self.inline_compute_fills && !split_compute_timing {
@@ -5918,10 +5940,12 @@ impl Metal {
                     }
                 }
                 Pass::Upscale(pass) => {
+                    pending_barrier = false;
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
                 Pass::Ambient(pass) => {
+                    pending_barrier = false;
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
                     }
@@ -5938,29 +5962,62 @@ impl Metal {
                         rp.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some()),
                         false,
                     );
+                    let qfo_allows_elide = !(self.queue_fence_order && fence_was_started)
+                        || order.is_some_and(|o| o.updates() > 0)
+                        || parallel_submit::subsequent_pass_inherits_barrier(
+                            work.passes,
+                            n,
+                            work.passes.len(),
+                        );
                     if is_noop
                         && !rp.barrier_before
                         && self.samples.borrow().is_none()
-                        && !(self.queue_fence_order && fence_was_started)
+                        && qfo_allows_elide
                     {
+                        elided_noop_render = true;
+                        Ok(())
+                    } else if is_noop
+                        && self.samples.borrow().is_none()
+                        && pieces.is_none()
+                        && qfo_allows_elide
+                        && parallel_submit::should_elide_noop_barrier_render(
+                            rp,
+                            work.passes,
+                            n,
+                            work.passes.len(),
+                        )
+                    {
+                        pending_barrier = true;
+                        elided_noop_render = true;
                         Ok(())
                     } else {
+                        pending_barrier = false;
                         let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                        let kill = serial_store_elide.get(n).copied().unwrap_or_default();
+                        self.encode_render_with_elide(
+                            &cb,
+                            rp,
+                            set_on_queue,
+                            order,
+                            &mut attached_heaps,
+                            kill,
+                        )
                     }
                 }
                 Pass::Blit(ops) => {
+                    pending_barrier = false;
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
                     self.encode_blit(&cb, ops, order)
                 }
                 Pass::ClearColorRects { target, color, rects } => {
+                    pending_barrier = false;
                     // Include the scratch render and copies here, without timing them twice.
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
                 }
             };
-            if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
+            if encoded.is_ok() && matches!(pass, Pass::Render(_)) && !elided_noop_render {
                 wave.has_render = true;
             }
             if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
@@ -9568,6 +9625,7 @@ impl Metal {
         self.encode_blit(cb, &copies, order)
     }
 
+    #[allow(dead_code)]
     fn encode_render(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -9576,12 +9634,41 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
+        self.encode_render_with_elide(
+            cb,
+            rp,
+            set_on_queue,
+            order,
+            attached_heaps,
+            store_elide::StoreElide::default(),
+        )
+    }
+
+    fn encode_render_with_elide(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        rp: &RenderPass<'_, Metal>,
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+        elide: store_elide::StoreElide,
+    ) -> Result<(), String> {
         if rp.draws.iter().any(|d| d.pipeline.uses_hw_rt) {
             self.encode_hw_rt_build_wait(cb);
         }
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };
+        let kill_color_mask = elide.color_mask();
+        if kill_color_mask != 0 || elide.depth || elide.stencil {
+            parallel_submit::apply_adjacent_clear_dontcare_stores(
+                &desc,
+                rp,
+                kill_color_mask,
+                elide.depth,
+                elide.stencil,
+            );
+        }
         let (gates, records) = collect_render_gate_records(rp, Some(rt_size));
         let (gated, gate_fence) = if records.is_empty() {
             (None, None)
