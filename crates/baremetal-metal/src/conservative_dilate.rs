@@ -756,7 +756,7 @@ static inline float cross2(float2 a, float2 b) {{
 }}
 
 static inline float eval_clip_dist(float4 v, uint mode, float gx, float gy) {{
-    if (mode == 0u) return v.w - 1e-7f;
+    if (mode == 0u) return v.w - 1e-6f;
     if (mode == 1u) return v.x + gx * v.w;
     if (mode == 2u) return gx * v.w - v.x;
     if (mode == 3u) return v.y + gy * v.w;
@@ -793,7 +793,11 @@ static inline void clip_poly_4d(
         if (in_a != in_b && out_n < 12u) {{
             float denom = da - db;
             float t = (fabs(denom) > 1e-20f) ? clamp(da / denom, 0.0f, 1.0f) : 0.5f;
-            out_p[out_n] = mix(a, b, t);
+            float4 interp_p = mix(a, b, t);
+            if (mode == 0u) {{
+                interp_p.w = max(interp_p.w, 1e-6f);
+            }}
+            out_p[out_n] = interp_p;
             out_b[out_n] = mix(bar[i], bar[j], t);
             ++out_n;
         }}
@@ -901,7 +905,7 @@ void baremetal_conservative_dilate_mesh(
             hbar[2] = float3(0.0f, 0.0f, 1.0f);
             hn = 3u;
 
-            bool need_w = (c0.w < 1e-7f) || (c1.w < 1e-7f) || (c2.w < 1e-7f);
+            bool need_w = (c0.w < 1e-6f) || (c1.w < 1e-6f) || (c2.w < 1e-6f);
             bool need_xy = need_w
                 || (fabs(c0.x) > gx * c0.w) || (fabs(c1.x) > gx * c1.w) || (fabs(c2.x) > gx * c2.w)
                 || (fabs(c0.y) > gy * c0.w) || (fabs(c1.y) > gy * c1.w) || (fabs(c2.y) > gy * c2.w);
@@ -909,9 +913,9 @@ void baremetal_conservative_dilate_mesh(
                 (c0.z < 0.0f) || (c1.z < 0.0f) || (c2.z < 0.0f) ||
                 (c0.z > c0.w) || (c1.z > c1.w) || (c2.z > c2.w)
             );
-            if (need_w) {{
-                clip_poly_4d(hpos, hbar, hn, 0u, gx, gy);
-            }}
+            // Clip the 4D homogeneous guard-band planes BEFORE w >= 1e-6 so camera-straddling
+            // edges (a.w < 0, b.w > 0) intersect ±gx*w / ±gy*w directly at positive w instead of
+            // rounding mix(a.w, b.w, t) to 0.0f and dropping the triangle on 1/w overflow.
             if (need_xy && hn >= 3u) {{
                 clip_poly_4d(hpos, hbar, hn, 1u, gx, gy);
                 if (hn >= 3u) {{ clip_poly_4d(hpos, hbar, hn, 2u, gx, gy); }}
@@ -922,6 +926,18 @@ void baremetal_conservative_dilate_mesh(
                 clip_poly_4d(hpos, hbar, hn, 5u, gx, gy);
                 if (hn >= 3u) {{
                     clip_poly_4d(hpos, hbar, hn, 6u, gx, gy);
+                }}
+            }}
+            if (hn >= 3u) {{
+                bool any_tiny_w = false;
+                for (uint i = 0u; i < hn; ++i) {{
+                    if (hpos[i].w < 1e-6f) {{
+                        any_tiny_w = true;
+                        break;
+                    }}
+                }}
+                if (any_tiny_w) {{
+                    clip_poly_4d(hpos, hbar, hn, 0u, gx, gy);
                 }}
             }}
 
@@ -993,25 +1009,24 @@ void baremetal_conservative_dilate_mesh(
                                 // AABB directly (once past backface culling) so razor-thin grazing
                                 // faces never suffer noisy edge-normal flips or drop boundary tiles.
                                 if (fabs(signed_area2) > 1e-10f) {{
-                                    float2 pc = float2(0.0f);
-                                    for (uint i = 0u; i < hn; ++i) {{
-                                        pc += p[i];
-                                    }}
-                                    pc /= float(hn);
                                     for (uint k = 0u; k < hn; ++k) {{
                                         uint kn = (k + 1u < hn) ? (k + 1u) : 0u;
                                         float2 e = p[kn] - p[k];
                                         float len2 = dot(e, e);
-                                        // Skip 1-ULP clip-corner micro-edges (<1e-5 NDC) and verify
-                                        // the normal points strictly outward from `p` so FP32
-                                        // rounding never slices or drops a clipped triangle.
+                                        // Skip 1-ULP clip-corner micro-edges (<1e-5 NDC) and bound
+                                        // the support across EVERY vertex of `p` so FP32 rounding
+                                        // or a micro-dent can never slice any point of `P ⊕ B`.
                                         if (len2 > 1e-10f) {{
                                             float inv_len = rsqrt(len2);
                                             float2 nrm = is_ccw
                                                 ? float2(e.y * inv_len, -e.x * inv_len)
                                                 : float2(-e.y * inv_len, e.x * inv_len);
-                                            if (dot(nrm, pc - p[k]) <= 1e-5f) {{
-                                                float offset = fabs(nrm.x) * hx + fabs(nrm.y) * hy;
+                                            float max_proj = 0.0f;
+                                            for (uint m = 0u; m < hn; ++m) {{
+                                                max_proj = max(max_proj, dot(nrm, p[m] - p[k]));
+                                            }}
+                                            if (max_proj <= 1e-4f) {{
+                                                float offset = max_proj + fabs(nrm.x) * hx + fabs(nrm.y) * hy;
                                                 clip_poly_2d(q, qn, nrm, p[k], offset);
                                                 if (qn < 3u) {{
                                                     break;
@@ -2869,7 +2884,8 @@ mod tests {
         };
         let msl = generate_dilate_mesh_msl(&layout);
         assert!(msl.contains("if (len2 > 1e-10f)"));
-        assert!(msl.contains("dot(nrm, pc - p[k]) <= 1e-5f"));
+        assert!(msl.contains("max_proj <= 1e-4f"));
+        assert!(msl.contains("interp_p.w = max(interp_p.w, 1e-6f);"));
         assert!(msl.contains("if (qn < 3u || qn > 8u)"));
         assert!(msl.contains("u0 * (hbar[0] * inv_w[0])"));
         assert!(!msl.contains("orig_inv_w"));
@@ -3755,6 +3771,213 @@ mod tests {
                 .as_ref()
                 .is_none_or(|d| d.pso_1x.is_none()),
             "pso_1x (1.75x reach) must never be built for depth-target shadow pipelines"
+        );
+    }
+
+    /// Regression test for `5ad3a82b` targetless light-cluster raster state (`Cull::Front`,
+    /// `front_ccw = true`, `depth_clip = false`, `dilate1x` vs `Grid(3)` 4x MSAA):
+    /// 1. Camera-straddling symmetric-`w` triangles (`a.w = -22, b.w = +22` where old `w >= 1e-7`
+    ///    pre-clip rounded `mix(a.w, b.w, t)` to `0.0` and dropped the entire triangle on `1/w = inf`).
+    /// 2. Asymmetric camera-straddling triangles, grazing silhouette slivers, and subpixel corners.
+    #[test]
+    fn gpu_dilate_1x_cull_front_depth_clip_off_matches_3x3_on_w_crossing_and_grazing_triangles() {
+        use crate::backend::{ComputeBackend, Heaps, RootArgs};
+        use crate::gfx::{ConservativeMode, set_conservative_mode_for_test};
+        use crate::metal::Metal;
+        use crate::resources::{
+            Draw, DrawCall, DrawState, GraphicsBackend, HeapKind, Pass, PassSubmission, Raster,
+            RenderPass, ResourceBackend, Viewport,
+        };
+
+        if crate::msc::converter_for_test().is_none() {
+            return;
+        }
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+
+        const W: usize = 30;
+        const H: usize = 17;
+        const TILES: usize = W * H;
+
+        let (vs_host, ps_host) = emit_test_vs_and_ps();
+        let vs_layout = host_root_layout(&vs_host);
+        let ps_layout = host_root_layout(&ps_host);
+
+        let mut verts: Vec<TestVertex> = Vec::new();
+        // Exact `5ad3a82b` winding: `Cull::Front` + `front_ccw = true` draws CW screen-space
+        // (back-facing) light-volume triangles and culls CCW front-facing triangles.
+        // Bit 0: Symmetric-w camera-crossing light-volume back-face (`a.w = -22.0`, `b.w = +22.0`,
+        // `signed_area2 < 0` in NDC -> kept by `Cull::Front` + `front_ccw = true`). Pre-clipping
+        // `w >= 1e-7` before XY guard-band rounded `mix(a.w, b.w, 0.5)` to `0.0f`.
+        push_tri(
+            &mut verts,
+            [1.0, -0.5, -0.5, -22.0],
+            [0.5, -0.5, 0.5, 22.0],
+            [-0.5, 0.8, 0.5, 1.0],
+            0,
+        );
+        // Bit 1: Asymmetric `w`-crossing light-volume back-face (`a.w = -13.18, b.w = +13.18`,
+        // `signed_area2 < 0` in NDC) spanning the middle of the viewport (`depth_clip = false`).
+        push_tri(
+            &mut verts,
+            [-0.4765006, -0.3737751, -0.5, -13.181266],
+            [-1.0380545, -0.04632636, 0.5, 1.0],
+            [0.4865006, 0.3637751, 0.5, 13.181266],
+            1,
+        );
+        // Bit 2: Grazing thin diagonal silhouette needle (0.002 px wide, CW in screen space).
+        push_px_tri(&mut verts, (2.01, 2.01), (27.99, 14.99), (27.99, 14.992), W, H, 2);
+        // Bit 3: Near-degenerate subpixel grazing triangle near tile corner.
+        push_px_tri(&mut verts, (14.996, 8.003), (15.004, 8.003), (14.996, 8.006), W, H, 3);
+        // Bit 4: Front-facing CCW triangle (MUST be culled under Cull::Front + front_ccw=true).
+        push_px_tri(&mut verts, (5.2, 5.2), (5.2, 8.8), (8.8, 5.2), W, H, 4);
+
+        let v_bytes = verts.len() * std::mem::size_of::<TestVertex>();
+        let (vbuf, vptr) = metal.host_buffer(v_bytes.max(4096)).unwrap();
+        // SAFETY: `vptr` owns at least `v_bytes` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vptr, v_bytes);
+        }
+        let (ubuf, uptr) = metal.host_buffer((TILES * 4).max(4096)).unwrap();
+        let (sbuf, sptr) = metal.host_buffer(4096).unwrap();
+        let strides_va = metal.gpu_address(&sbuf, sptr);
+        let heap = metal.create_heap(HeapKind::Resource, 4).unwrap();
+        metal.write_buffer(&heap, 0, &vbuf, vptr, v_bytes as u32);
+        metal.write_buffer(&heap, 1, &ubuf, uptr, (TILES * 4) as u32);
+
+        let make_root = |s: &baremetal_shader::emit::HostShader, consts: &[u32]| -> RootArgs {
+            let mut r = RootArgs::default().constants(consts);
+            let extra = s.root_cbvs.len()
+                + s.root_srvs.len()
+                + s.root_uavs.len()
+                + usize::from(s.memory)
+                + usize::from(s.view_addresses);
+            for _ in 0..extra {
+                r = r.address(strides_va);
+            }
+            r
+        };
+
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let mut fence_val = 0u64;
+
+        let mut run = |mode: ConservativeMode, dilate_1x: bool| -> Vec<u32> {
+            // SAFETY: `uptr` owns `TILES * 4` bytes.
+            unsafe { std::ptr::write_bytes(uptr, 0, TILES * 4) };
+            set_conservative_mode_for_test(Some(mode));
+            set_conservative_dilate_1x_for_test(Some(dilate_1x));
+            let pipe = metal
+                .create_render_pipeline(&RenderPipelineDesc {
+                    vs: &vs_host.dxil,
+                    ps: Some(&ps_host.dxil),
+                    vs_layout: Some(&vs_layout),
+                    ps_layout: Some(&ps_layout),
+                    color: &[],
+                    depth: None,
+                    cull: Cull::Front,
+                    raster: Raster {
+                        front_ccw: true,
+                        conservative: true,
+                        depth_clip: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .expect("5ad3a82b-shape pipeline must compile");
+            let draw = Draw {
+                pipeline: &pipe,
+                topology: Topology::Triangles,
+                state: DrawState {
+                    viewport: Some(Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: W as f32,
+                        height: H as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }),
+                    ..Default::default()
+                },
+                root: make_root(&vs_host, &[0, 0]),
+                fragment_root: Some(make_root(&ps_host, &[0])),
+                object_root: None,
+                heaps: Heaps { resource: Some(&heap), sampler: None },
+                heap_access: Default::default(),
+                resources: vec![&vbuf, &ubuf, &sbuf],
+                vertex_buffers: vec![],
+                index_buffer: None,
+                indirect: None,
+                count: None,
+                call: DrawCall::Arrays {
+                    vertex_count: verts.len() as u32,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+            };
+            fence_val += 1;
+            metal
+                .submit_passes(
+                    &queue,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[Pass::Render(RenderPass {
+                            color: vec![],
+                            depth: None,
+                            draws: vec![draw],
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        })],
+                        signals: &[(&fence, fence_val)],
+                    },
+                )
+                .unwrap();
+            set_conservative_dilate_1x_for_test(None);
+            set_conservative_mode_for_test(None);
+            assert!(metal.wait(&fence, fence_val, 5_000), "GPU pass timed out");
+            // SAFETY: GPU completed.
+            unsafe { std::slice::from_raw_parts(uptr.cast::<u32>(), TILES) }.to_vec()
+        };
+
+        let ref_3x3 = run(ConservativeMode::Grid(3), false);
+        let got_1x = run(ConservativeMode::Dilate, true);
+
+        let mut missed = Vec::new();
+        for y in 0..H {
+            for x in 0..W {
+                let miss = ref_3x3[y * W + x] & !got_1x[y * W + x];
+                if miss != 0 {
+                    missed.push((x, y, miss));
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "dilate1x (Cull::Front, front_ccw=true, depth_clip=false) missed tiles covered by Grid(3): {missed:?}"
+        );
+        // Symmetric-w camera-crossing triangle (bit 0) and asymmetric w-crossing (bit 1) MUST hit tiles!
+        assert!(
+            got_1x.iter().any(|&m| (m & (1 << 0)) != 0),
+            "symmetric-w camera-crossing triangle (bit 0) must not drop on w==0 rounding"
+        );
+        assert!(
+            got_1x.iter().any(|&m| (m & (1 << 1)) != 0),
+            "asymmetric w-crossing light-volume triangle (bit 1) must hit tiles"
+        );
+        assert!(
+            got_1x.iter().any(|&m| (m & (1 << 2)) != 0),
+            "grazing silhouette sliver (bit 2) must hit tiles"
+        );
+        assert!(
+            got_1x.iter().any(|&m| (m & (1 << 3)) != 0),
+            "near-degenerate subpixel grazing triangle (bit 3) must hit tiles"
+        );
+        assert!(
+            got_1x.iter().all(|&m| (m & (1 << 4)) == 0),
+            "front-facing CCW triangle (bit 4) must stay culled under Cull::Front + front_ccw=true"
         );
     }
 }
