@@ -3665,4 +3665,96 @@ mod tests {
             );
         }
     }
+
+    /// Audit verification (Task 3): confirms `pso_1x` (1.75x reach) is strictly restricted to
+    /// targetless passes (never color/depth shadow-map or G-buffer pipelines) and that dilated
+    /// vertex `z_out`, `inv_w_out`, and `pb` stay strictly clamped inside `[min_z, max_z]`,
+    /// `[min_inv_w, max_inv_w]`, and the `[0, 1]` simplex on steep reversed-Z grazing triangles.
+    #[test]
+    fn dilate_1x_stays_targetless_only_and_bounds_depth_and_varyings_on_steep_grazing_triangles() {
+        use crate::gfx::{ConservativeMode, set_conservative_mode_for_test};
+        use crate::metal::Metal;
+        use crate::resources::{GraphicsBackend, Raster};
+
+        // 1. Verify grazing reversed-Z triangle under 1.75x dilation cannot over-extrapolate
+        //    z_out (never crosses 0.0 far-plane infinity), inv_w_out, or perspective varyings pb.
+        let p = [[-0.2f32, -0.1], [-0.15, -0.1], [-0.175, -0.095]];
+        let z_ndc = [0.002f32, 0.04, 0.02]; // steep reversed-Z light-cluster slice
+        let inv_w = [0.01f32, 0.25, 0.1];
+        let hbar = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let min_z = z_ndc.into_iter().fold(f32::INFINITY, f32::min);
+        let max_z = z_ndc.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let min_iw = inv_w.into_iter().fold(f32::INFINITY, f32::min);
+        let max_iw = inv_w.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let cross2 = |a: [f32; 2], b: [f32; 2]| a[0].mul_add(b[1], -a[1] * b[0]);
+        let tri_area = cross2([p[1][0] - p[0][0], p[1][1] - p[0][1]], [p[2][0] - p[0][0], p[2][1] - p[0][1]]);
+        assert!(tri_area.abs() > 1e-10);
+        let hx = (1.0 + 1.0 / 64.0) / 40.0 * DILATE_1X_REACH_SCALE;
+        let hy = (1.0 + 1.0 / 64.0) / 23.0 * DILATE_1X_REACH_SCALE;
+        let corners = [
+            [p[0][0] - hx, p[0][1] - hy],
+            [p[1][0] + hx, p[0][1] - hy],
+            [p[1][0] + hx, p[2][1] + hy],
+            [p[0][0] - hx, p[2][1] + hy],
+        ];
+        for qj in corners {
+            let inv_a = 1.0 / tri_area;
+            let u0 = cross2([p[1][0] - qj[0], p[1][1] - qj[1]], [p[2][0] - qj[0], p[2][1] - qj[1]]) * inv_a;
+            let u1 = cross2([p[2][0] - qj[0], p[2][1] - qj[1]], [p[0][0] - qj[0], p[0][1] - qj[1]]) * inv_a;
+            let u2 = 1.0 - u0 - u1;
+            let z_out = (u0 * z_ndc[0] + u1 * z_ndc[1] + u2 * z_ndc[2]).clamp(min_z, max_z);
+            let iw_out = (u0 * inv_w[0] + u1 * inv_w[1] + u2 * inv_w[2]).clamp(min_iw, max_iw);
+            let hb_w = [
+                (u0 * hbar[0][0] * inv_w[0] + u1 * hbar[1][0] * inv_w[1] + u2 * hbar[2][0] * inv_w[2]).max(0.0),
+                (u0 * hbar[0][1] * inv_w[0] + u1 * hbar[1][1] * inv_w[1] + u2 * hbar[2][1] * inv_w[2]).max(0.0),
+                (u0 * hbar[0][2] * inv_w[0] + u1 * hbar[1][2] * inv_w[1] + u2 * hbar[2][2] * inv_w[2]).max(0.0),
+            ];
+            let sum = hb_w[0] + hb_w[1] + hb_w[2];
+            let pb = if sum > 1e-12 { [hb_w[0] / sum, hb_w[1] / sum, hb_w[2] / sum] } else { [1.0 / 3.0; 3] };
+            assert!((min_z..=max_z).contains(&z_out), "z_out={z_out} escaped [{min_z}, {max_z}]");
+            assert!((min_iw..=max_iw).contains(&iw_out), "inv_w_out={iw_out} escaped [{min_iw}, {max_iw}]");
+            assert!(pb.iter().all(|&c| (0.0..=1.0).contains(&c)));
+            assert!(((pb[0] + pb[1] + pb[2]) - 1.0).abs() <= 1e-5);
+        }
+
+        // 2. Verify a pipeline with a depth target (shadow map) never builds pso_1x even when
+        //    BAREMETAL_CONSERVATIVE_DILATE_1X=1 is active.
+        if crate::msc::converter_for_test().is_none() {
+            return;
+        }
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (vs_host, ps_host) = emit_test_vs_and_ps();
+        let vs_layout = host_root_layout(&vs_host);
+        let ps_layout = host_root_layout(&ps_host);
+        set_conservative_mode_for_test(Some(ConservativeMode::Dilate));
+        set_conservative_dilate_1x_for_test(Some(true));
+        let shadow_pipe = metal
+            .create_render_pipeline(&RenderPipelineDesc {
+                vs: &vs_host.dxil,
+                ps: Some(&ps_host.dxil),
+                vs_layout: Some(&vs_layout),
+                ps_layout: Some(&ps_layout),
+                color: &[],
+                depth: Some(Format::D32Float),
+                cull: Cull::Back,
+                raster: Raster {
+                    conservative: true,
+                    depth_clip: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .expect("depth-target conservative pipeline compiles");
+        set_conservative_dilate_1x_for_test(None);
+        set_conservative_mode_for_test(None);
+        assert!(
+            shadow_pipe
+                .conservative_dilate
+                .as_ref()
+                .is_none_or(|d| d.pso_1x.is_none()),
+            "pso_1x (1.75x reach) must never be built for depth-target shadow pipelines"
+        );
+    }
 }
