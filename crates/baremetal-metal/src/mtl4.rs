@@ -4,10 +4,10 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use baremetal_core::fast_hash::HashSet as FastSet;
+use baremetal_core::fast_hash::{HashMap as FastMap, HashSet as FastSet};
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -16,21 +16,23 @@ use objc2_metal::*;
 use crate::metal::{Metal, Queue};
 
 /// Matches `bind_root_compute_into` buffer slots in `gfx.rs`.
-const HEAP_SLOT: [usize; 2] = [0, 1];
-const ARGUMENT_BUFFER: usize = 2;
+pub(crate) const HEAP_SLOT: [usize; 2] = [0, 1];
+pub(crate) const ARGUMENT_BUFFER: usize = 2;
 
-const ALLOCATOR_RING: usize = 32;
+const ALLOCATOR_RING: usize = 64;
 /// Per-allocator-slot TLAB partition. Each slot exclusively owns this many bytes of `tlab`.
-const SLOT_TLAB_BYTES: usize = 512 * 1024;
+const SLOT_TLAB_BYTES: usize = 1024 * 1024;
 /// Minimum size of an on-demand per-slot overflow buffer when a huge pass exceeds `SLOT_TLAB_BYTES`.
 const OVERFLOW_TLAB_MIN_BYTES: usize = 4 * 1024 * 1024;
 /// `ALLOCATOR_RING` × `SLOT_TLAB_BYTES` — one partition per allocator slot (no wrap-around).
 const TLAB_BYTES: usize = ALLOCATOR_RING * SLOT_TLAB_BYTES;
 const TLAB_ALIGN: usize = 16;
 /// Default pass cap before flushing an open batched Metal 4 command buffer.
-pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 32;
+pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 96;
 /// Minimum remaining primary TLAB headroom required to keep appending into an open batched CB.
 pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 128 * 1024;
+/// Max wall-clock age before the background watchdog auto-flushes an open batched CB.
+const OPEN_BATCH_MAX_AGE_US: u64 = 8_000;
 /// Sweep sticky `extra_set` once retained entries reach this cap and all allocator slots are idle.
 const EXTRA_SET_SWEEP_THRESHOLD: usize = 4096;
 /// Static 48-byte buffer holding `[0u16, 1u16, 2u16]` at 16-byte offsets for `UNIFORMS` index-type binding.
@@ -388,6 +390,28 @@ pub(crate) type ExtraAlloc = (
     Retained<AnyObject>,
 );
 
+/// `BAREMETAL_METAL4_BATCH_WAIT_US`: idle delay before the watchdog auto-flushes an open batched CB
+/// (default 2000 µs; clamped 100..=20000 µs). Guarantees CPU `wait`/`completed`/`blocker` never stall.
+pub(crate) fn mtl4_batch_wait_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("BAREMETAL_METAL4_BATCH_WAIT_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(2000, |n| n.clamp(100, 20_000))
+    })
+}
+
+/// Per-encoder stage argument-table cache to avoid redundant heap/root writes and TLAB copies.
+#[derive(Default)]
+pub(crate) struct StageArgCache {
+    heaps_bound: bool,
+    last_res_heap: u64,
+    last_smp_heap: u64,
+    root_bound: bool,
+    last_root: Vec<u8>,
+}
+
 /// State accumulated while an `MTL4CommandBuffer` stays open across consecutive
 /// same-queue Metal 4 submissions (`BAREMETAL_METAL4_BATCH`).
 pub(crate) struct OpenBatch {
@@ -405,20 +429,59 @@ pub(crate) struct OpenBatch {
     pub(crate) cb_ended_render_only: bool,
     pub(crate) same_mtl4_prev: bool,
     pub(crate) prior_order_seq: u64,
+    pub(crate) order_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// Order sequence reserved on `queue.3` once this batch has encoded work (`0` until reserved).
+    pub(crate) reserved_order_seq: u64,
+    pub(crate) m3_epoch: u64,
     pub(crate) waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    pub(crate) waited_events: FastMap<usize, u64>,
+    pub(crate) signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    pub(crate) title_signals_count: usize,
+    pub(crate) signaled_events: FastMap<usize, u64>,
+    pub(crate) first_error: Option<String>,
     pub(crate) extra_allocs: Vec<ExtraAlloc>,
     pub(crate) seen_extra: FastSet<usize>,
     pub(crate) transient_ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>>,
     pub(crate) seen_transient: FastSet<usize>,
     pub(crate) seen_residency_sets: FastSet<usize>,
+    pub(crate) seen_retained: FastSet<usize>,
     #[allow(clippy::type_complexity)]
     pub(crate) owed_fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
     pub(crate) guest_pending: Vec<crate::gfx::guest::Pending>,
     pub(crate) passes_encoded: usize,
     pub(crate) trace_fails: bool,
+    pub(crate) opened_at: std::time::Instant,
+    pub(crate) last_append_at: std::time::Instant,
 }
 
 impl OpenBatch {
+    pub(crate) fn wait_satisfied(&self, ev: &ProtocolObject<dyn MTLSharedEvent>, raw: u64) -> bool {
+        let key = (ev as *const ProtocolObject<dyn MTLSharedEvent>).cast::<()>() as usize;
+        self.waited_events.get(&key).is_some_and(|&w| w >= raw)
+            || self.signaled_events.get(&key).is_some_and(|&s| s >= raw)
+    }
+
+    pub(crate) fn record_signal_pair(
+        &mut self,
+        ev: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+        raw: u64,
+    ) {
+        let key = Retained::as_ptr(&ev) as *const () as usize;
+        self.signaled_events
+            .entry(key)
+            .and_modify(|s| *s = (*s).max(raw))
+            .or_insert(raw);
+        if let Some((_, existing)) = self
+            .signal_pairs
+            .iter_mut()
+            .find(|(e, _)| Retained::as_ptr(e) as *const () as usize == key)
+        {
+            *existing = (*existing).max(raw);
+        } else {
+            self.signal_pairs.push((ev, raw));
+        }
+    }
+
     pub(crate) fn add_extra_alloc(
         &mut self,
         ptr: std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
@@ -427,12 +490,6 @@ impl OpenBatch {
         let key = ptr.as_ptr() as *const () as usize;
         if self.seen_extra.insert(key) {
             self.extra_allocs.push((ptr, obj));
-        }
-    }
-
-    pub(crate) fn add_extra_allocs(&mut self, allocs: Vec<ExtraAlloc>) {
-        for (ptr, obj) in allocs {
-            self.add_extra_alloc(ptr, obj);
         }
     }
 
@@ -455,6 +512,7 @@ impl OpenBatch {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn needs_residency_set(&mut self, set: &ProtocolObject<dyn MTLResidencySet>) -> bool {
         let key = (set as *const ProtocolObject<dyn MTLResidencySet>).cast::<()>() as usize;
         self.seen_residency_sets.insert(key)
@@ -474,8 +532,9 @@ struct AllocSlot {
     busy_until: u64,
     /// Bytes allocated inside this slot's `SLOT_TLAB_BYTES` partition (reset on acquire).
     slot_tlab_off: usize,
-    /// On-demand overflow shared buffer when a single pass/batch exceeds `SLOT_TLAB_BYTES`.
-    overflow_buf: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>,
+    /// On-demand overflow shared buffer: `(buf, offset, gpu_base, cpu_base, buf_len)`.
+    #[allow(clippy::type_complexity)]
+    overflow_buf: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, u64, *mut u8, usize)>,
     /// Allocation pointers of every overflow buffer created for this slot (merged into `transient_set`).
     overflow_ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>>,
     /// Per-slot transient residency set for non-pool buffers/textures touched by one submission.
@@ -488,8 +547,157 @@ struct AllocSlot {
     retained: Vec<Retained<AnyObject>>,
 }
 
-/// Per-queue Metal 4 infrastructure.
-pub(crate) struct Mtl4Queue {
+/// Global registry of Metal 4 queues currently holding an open batched CB (`(queue_id, serial, weak)`).
+/// Strict leaf lock: NEVER lock any `Mtl4QueueInner` while holding `MTL4_OPEN_QUEUES`.
+static MTL4_OPEN_QUEUES: Mutex<Vec<(usize, u64, Weak<Mutex<Mtl4QueueInner>>)>> =
+    Mutex::new(Vec::new());
+
+fn watchdog_sync() -> &'static (Mutex<bool>, Condvar) {
+    static SYNC: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    SYNC.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+pub(crate) fn register_open_batch_queue(
+    queue_id: usize,
+    serial: u64,
+    inner: &Arc<Mutex<Mtl4QueueInner>>,
+) {
+    let mut g = MTL4_OPEN_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|(qid, _, w)| *qid != queue_id && w.strong_count() > 0);
+    g.push((queue_id, serial, Arc::downgrade(inner)));
+    drop(g);
+    wake_batch_watchdog();
+}
+
+pub(crate) fn unregister_open_batch_queue(queue_id: usize, serial: u64) {
+    let mut g = MTL4_OPEN_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|(qid, s, w)| !(*qid == queue_id && *s == serial) && w.strong_count() > 0);
+}
+
+pub(crate) fn unregister_all_for_queue(queue_id: usize) {
+    let mut g = MTL4_OPEN_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|(qid, _, w)| *qid != queue_id && w.strong_count() > 0);
+}
+
+pub(crate) fn snapshot_other_open_batch_queues(
+    except_queue_id: usize,
+) -> Vec<(usize, u64, Arc<Mutex<Mtl4QueueInner>>)> {
+    let mut g = MTL4_OPEN_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    g.retain(|(qid, s, w)| {
+        let Some(arc) = w.upgrade() else {
+            return false;
+        };
+        if *qid != except_queue_id {
+            out.push((*qid, *s, arc));
+        }
+        true
+    });
+    out
+}
+
+fn snapshot_all_open_batch_queues() -> Vec<(usize, u64, Arc<Mutex<Mtl4QueueInner>>)> {
+    let mut g = MTL4_OPEN_QUEUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    g.retain(|(qid, s, w)| {
+        let Some(arc) = w.upgrade() else {
+            return false;
+        };
+        out.push((*qid, *s, arc));
+        true
+    });
+    out
+}
+
+fn wake_batch_watchdog() {
+    static THREAD: OnceLock<()> = OnceLock::new();
+    THREAD.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("mtl4-batch-flush".into())
+            .spawn(|| {
+                loop {
+                    {
+                        let (lock, cv) = watchdog_sync();
+                        let mut armed = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*armed {
+                            armed = cv.wait(armed).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *armed = false;
+                    }
+                    loop {
+                        let queues = snapshot_all_open_batch_queues();
+                        if queues.is_empty() {
+                            break;
+                        }
+                        let wait_dur = std::time::Duration::from_micros(mtl4_batch_wait_us());
+                        let max_age = std::time::Duration::from_micros(OPEN_BATCH_MAX_AGE_US);
+                        let mut next_sleep: Option<std::time::Duration> = None;
+                        let mut any_open = false;
+                        for (qid, reg_serial, q) in queues {
+                            objc2::rc::autoreleasepool(|_| {
+                                let mut inner = q.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(ref batch) = inner.open_batch else {
+                                    drop(inner);
+                                    unregister_open_batch_queue(qid, reg_serial);
+                                    return;
+                                };
+                                let batch_serial = batch.serial;
+                                let idle = batch.last_append_at.elapsed();
+                                let age = batch.opened_at.elapsed();
+                                if idle >= wait_dur || age >= max_age {
+                                    let _ = crate::gfx::flush_mtl4_batch_commit(&mut inner);
+                                    drop(inner);
+                                    unregister_open_batch_queue(qid, batch_serial);
+                                } else {
+                                    any_open = true;
+                                    let rem = wait_dur
+                                        .saturating_sub(idle)
+                                        .min(max_age.saturating_sub(age));
+                                    next_sleep = Some(match next_sleep {
+                                        Some(cur) => cur.min(rem),
+                                        None => rem,
+                                    });
+                                }
+                            });
+                        }
+                        if !any_open {
+                            break;
+                        }
+                        let sleep_for = next_sleep
+                            .unwrap_or(wait_dur)
+                            .max(std::time::Duration::from_micros(100));
+                        let (lock, cv) = watchdog_sync();
+                        let mut armed = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !*armed {
+                            let (g, _) = cv
+                                .wait_timeout(armed, sleep_for)
+                                .unwrap_or_else(|e| e.into_inner());
+                            armed = g;
+                        }
+                        *armed = false;
+                    }
+                }
+            });
+    });
+    let (lock, cv) = watchdog_sync();
+    let mut armed = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *armed = true;
+    cv.notify_one();
+}
+
+/// Per-queue Metal 4 inner state (protected by `Mutex` so cross-queue waits and the
+/// background idle watchdog can flush an open batched CB safely without data races).
+pub(crate) struct Mtl4QueueInner {
     dev: Retained<ProtocolObject<dyn MTLDevice>>,
     /// Retained MTL4CommandQueue (raw alias `queue_raw` for the ObjC shim).
     #[allow(dead_code)]
@@ -526,8 +734,13 @@ pub(crate) struct Mtl4Queue {
     /// Currently open batched CB state (`BAREMETAL_METAL4_BATCH`).
     pub(crate) open_batch: Option<OpenBatch>,
     tlab: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Cached `tlab.gpuAddress()` & `tlab.contents()` (read once in `try_create`).
+    tlab_gpu_base: u64,
+    tlab_cpu_base: *mut u8,
     /// 48-byte static buffer holding `[0u16, 1u16, 2u16]` at 16-byte offsets for `UNIFORMS`.
     index_type_consts: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Cached `index_type_consts.gpuAddress()` (read once in `try_create`).
+    index_type_gpu_base: u64,
     /// Dedicated residency set containing `tlab` + `index_type_consts`, attached to the MTL4 queue.
     #[allow(dead_code)]
     tlab_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
@@ -555,12 +768,43 @@ pub(crate) struct Mtl4Queue {
     /// True when the most recent Metal 4 commit ended with a non-UAV render pass (eligible for
     /// Fragment -> Fragment TBDR overlap on a consecutive render pass).
     last_ended_render_only: bool,
+    /// CB commits made asynchronously by watchdog / cross-queue flush, drained into `Metal::committed`.
+    unaccounted_commits: u64,
 }
 
-// SAFETY: Metal objects are usable across threads when externally synchronized per queue.
+// SAFETY: Metal objects are usable across threads when externally synchronized via `Mutex`.
+unsafe impl Send for Mtl4QueueInner {}
+
+/// Per-queue Metal 4 handle stored on `Queue.5`.
+pub(crate) struct Mtl4Queue {
+    inner: Arc<Mutex<Mtl4QueueInner>>,
+}
+
+// SAFETY: `Arc<Mutex<Mtl4QueueInner>>` is `Send` because `Mtl4QueueInner: Send`.
 unsafe impl Send for Mtl4Queue {}
 
 impl Drop for Mtl4Queue {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref batch) = inner.open_batch {
+            let qid = batch.queue_id;
+            let has_signals = !batch.signal_pairs.is_empty();
+            if has_signals {
+                let _ = crate::gfx::flush_mtl4_batch_commit(&mut inner);
+            } else if let Some(mut batch) = inner.open_batch.take() {
+                if let Some(cenc) = batch.open_compute_enc.take() {
+                    inner.close_encoder(cenc);
+                }
+                inner.abort_cb(batch.mark);
+                drop(batch);
+            }
+            drop(inner);
+            unregister_all_for_queue(qid);
+        }
+    }
+}
+
+impl Drop for Mtl4QueueInner {
     fn drop(&mut self) {
         if let Some(mut batch) = self.open_batch.take() {
             if let Some(cenc) = batch.open_compute_enc.take() {
@@ -598,6 +842,65 @@ impl Drop for Mtl4Queue {
 }
 
 impl Mtl4Queue {
+    pub(crate) fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        Some(Self {
+            inner: Arc::new(Mutex::new(Mtl4QueueInner::try_create(dev)?)),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Mtl4QueueInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    pub(crate) fn arc(&self) -> &Arc<Mutex<Mtl4QueueInner>> {
+        &self.inner
+    }
+
+    #[inline]
+    pub(crate) fn last_order_seq(&self) -> u64 {
+        self.lock().last_order_seq()
+    }
+
+    #[inline]
+    pub(crate) fn last_m3_epoch(&self) -> u64 {
+        self.lock().last_m3_epoch()
+    }
+
+    #[inline]
+    pub(crate) fn signal_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        self.lock().signal_event(event, value);
+    }
+
+    #[inline]
+    pub(crate) fn ensure_queue_residency_set(
+        &mut self,
+        set: &Retained<ProtocolObject<dyn MTLResidencySet>>,
+    ) {
+        self.lock().ensure_queue_residency_set(set);
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn remove_residency_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+        self.lock().remove_residency_set(set);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_open_batch(&self) -> bool {
+        self.lock().has_open_batch()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn extra_set_commits(&self) -> u64 {
+        self.lock().extra_set_commits()
+    }
+}
+
+impl Mtl4QueueInner {
     fn new_residency_set(
         dev: &ProtocolObject<dyn MTLDevice>,
         why: &str,
@@ -728,6 +1031,9 @@ impl Mtl4Queue {
             None
         })?);
         let queue_raw = Retained::as_ptr(&queue) as *mut c_void;
+        let tlab_gpu_base = tlab.gpuAddress();
+        let tlab_cpu_base = tlab.contents().as_ptr().cast::<u8>();
+        let index_type_gpu_base = index_type_consts.gpuAddress();
         // TLAB + index_type_consts + sticky extra_set are attached ONCE to the MTL4 queue.
         unsafe {
             bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*tlab_set));
@@ -757,7 +1063,10 @@ impl Mtl4Queue {
             pending_enc: std::ptr::null_mut(),
             open_batch: None,
             tlab,
+            tlab_gpu_base,
+            tlab_cpu_base,
             index_type_consts,
+            index_type_gpu_base,
             tlab_set,
             extra_set,
             extra_ids: FastSet::default(),
@@ -771,7 +1080,23 @@ impl Mtl4Queue {
             last_m3_epoch: 0,
             last_queue_stages: STAGE_ALL_UNIFIED,
             last_ended_render_only: false,
+            unaccounted_commits: 0,
         })
+    }
+
+    #[inline]
+    pub(crate) fn extra_ids(&self) -> &FastSet<usize> {
+        &self.extra_ids
+    }
+
+    #[inline]
+    pub(crate) fn note_unaccounted_commit(&mut self) {
+        self.unaccounted_commits = self.unaccounted_commits.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn take_unaccounted_commits(&mut self) -> u64 {
+        std::mem::take(&mut self.unaccounted_commits)
     }
 
     #[inline]
@@ -821,7 +1146,7 @@ impl Mtl4Queue {
     #[inline]
     pub(crate) fn index_type_gpu_address(&self, index_type: u16) -> u64 {
         let idx = (index_type as u64).min(2);
-        self.index_type_consts.gpuAddress() + idx * INDEX_TYPE_CONST_STRIDE as u64
+        self.index_type_gpu_base + idx * INDEX_TYPE_CONST_STRIDE as u64
     }
 
     #[inline]
@@ -1052,8 +1377,9 @@ impl Mtl4Queue {
         }
         let off = idx * SLOT_TLAB_BYTES + slot.slot_tlab_off;
         slot.slot_tlab_off += need;
-        let base = self.tlab.gpuAddress() + off as u64;
-        let ptr = unsafe { self.tlab.contents().as_ptr().cast::<u8>().add(off) };
+        let base = self.tlab_gpu_base + off as u64;
+        // SAFETY: `off + need <= TLAB_BYTES` verified above; `self.tlab` stays alive for `self`.
+        let ptr = unsafe { self.tlab_cpu_base.add(off) };
         Some((base, ptr))
     }
 
@@ -1083,25 +1409,28 @@ impl Mtl4Queue {
         let fits_existing = slot
             .overflow_buf
             .as_ref()
-            .is_some_and(|(buf, off)| off.saturating_add(need) <= buf.length());
+            .is_some_and(|(_, off, _, _, buf_len)| off.saturating_add(need) <= *buf_len);
         if !fits_existing {
             let alloc_len = need.max(OVERFLOW_TLAB_MIN_BYTES);
             let buf = self
                 .dev
                 .newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)?;
+            let gpu_base = buf.gpuAddress();
+            let cpu_base = buf.contents().as_ptr().cast::<u8>();
+            let buf_len = buf.length();
             let alloc_ptr = std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf));
             slot.overflow_ptrs.push(alloc_ptr);
             // SAFETY: `MTLBuffer` protocol object is an `AnyObject`.
             slot.retained
                 .push(unsafe { Retained::cast_unchecked(buf.clone()) });
-            slot.overflow_buf = Some((buf, 0));
+            slot.overflow_buf = Some((buf, 0, gpu_base, cpu_base, buf_len));
         }
-        let (buf, off) = slot.overflow_buf.as_mut()?;
+        let (_, off, gpu_base, cpu_base, _) = slot.overflow_buf.as_mut()?;
         let cur = *off;
         *off += need;
-        let gpu = buf.gpuAddress() + cur as u64;
-        // SAFETY: `cur + need <= buf.length()` verified above.
-        let ptr = unsafe { buf.contents().as_ptr().cast::<u8>().add(cur) };
+        let gpu = *gpu_base + cur as u64;
+        // SAFETY: `cur + need <= buf_len` verified above; buffer retained in `slot.retained`.
+        let ptr = unsafe { cpu_base.add(cur) };
         Some((gpu, ptr))
     }
 
@@ -1199,20 +1528,6 @@ impl Mtl4Queue {
         // SAFETY: live MTL4CommandQueue + MTLDrawable; selector verified in MTL4CommandQueue.h.
         unsafe {
             bm_mtl4_queue_signal_drawable(self.queue_raw, as_void(drawable));
-        }
-    }
-
-    pub(crate) fn drawable_present(drawable: &ProtocolObject<dyn MTLDrawable>) {
-        // SAFETY: live MTLDrawable; selector verified in MTLDrawable.h.
-        unsafe {
-            bm_mtl4_drawable_present(as_void(drawable));
-        }
-    }
-
-    pub(crate) fn drawable_present_at_time(drawable: &ProtocolObject<dyn MTLDrawable>, at: f64) {
-        // SAFETY: live MTLDrawable; selector verified in MTLDrawable.h.
-        unsafe {
-            bm_mtl4_drawable_present_at_time(as_void(drawable), at);
         }
     }
 
@@ -1447,6 +1762,99 @@ impl Mtl4Queue {
         self.signal_event(&self.completion_event, completion_mark);
     }
 
+    /// Bind root (TLAB) + pre-cached heap GPU addresses into slots 0/1/2 (zero ObjC `gpuAddress()`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bind_root_addrs(
+        &mut self,
+        table: *mut c_void,
+        root: &[u8],
+        resource_heap_gpu: u64,
+        sampler_heap_gpu: u64,
+    ) -> bool {
+        if root.is_empty() {
+            Mtl4Queue::arg_set_address(table, 0, ARGUMENT_BUFFER);
+        } else {
+            let Some(gpu) = self.tlab_copy_or_overflow(root) else {
+                return false;
+            };
+            Mtl4Queue::arg_set_address(table, gpu, ARGUMENT_BUFFER);
+        }
+        Mtl4Queue::arg_set_address(table, resource_heap_gpu, HEAP_SLOT[0]);
+        Mtl4Queue::arg_set_address(table, sampler_heap_gpu, HEAP_SLOT[1]);
+        true
+    }
+
+    /// Per-encoder cached variant of `bind_root_addrs`: skips unchanged heap slots and skips
+    /// TLAB copy + slot-2 update when `root` matches the previous draw/dispatch's exact bytes
+    /// within the same encoder & CB. Returns `None` on TLAB failure, or `Some(dirty)`.
+    pub(crate) fn bind_root_cached(
+        &mut self,
+        table: *mut c_void,
+        cache: &mut StageArgCache,
+        root: &[u8],
+        resource_heap_gpu: u64,
+        sampler_heap_gpu: u64,
+    ) -> Option<bool> {
+        let mut dirty = false;
+        if !cache.root_bound || cache.last_root.as_slice() != root {
+            if root.is_empty() {
+                Mtl4Queue::arg_set_address(table, 0, ARGUMENT_BUFFER);
+            } else {
+                let gpu = self.tlab_copy_or_overflow(root)?;
+                Mtl4Queue::arg_set_address(table, gpu, ARGUMENT_BUFFER);
+            }
+            cache.last_root.clear();
+            cache.last_root.extend_from_slice(root);
+            cache.root_bound = true;
+            dirty = true;
+        }
+        if !cache.heaps_bound || cache.last_res_heap != resource_heap_gpu {
+            Mtl4Queue::arg_set_address(table, resource_heap_gpu, HEAP_SLOT[0]);
+            cache.last_res_heap = resource_heap_gpu;
+            dirty = true;
+        }
+        if !cache.heaps_bound || cache.last_smp_heap != sampler_heap_gpu {
+            Mtl4Queue::arg_set_address(table, sampler_heap_gpu, HEAP_SLOT[1]);
+            cache.last_smp_heap = sampler_heap_gpu;
+            dirty = true;
+        }
+        cache.heaps_bound = true;
+        Some(dirty)
+    }
+
+    /// Bind root (TLAB) + heaps into slots 0/1/2; always rewrite so dispatches cannot inherit stale binds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bind_root(
+        &mut self,
+        table: *mut c_void,
+        root: &[u8],
+        resource_heap: Option<&ProtocolObject<dyn MTLBuffer>>,
+        sampler_heap: Option<&ProtocolObject<dyn MTLBuffer>>,
+    ) -> bool {
+        self.bind_root_addrs(
+            table,
+            root,
+            resource_heap.map(|h| h.gpuAddress()).unwrap_or(0),
+            sampler_heap.map(|h| h.gpuAddress()).unwrap_or(0),
+        )
+    }
+}
+
+impl Mtl4Queue {
+    pub(crate) fn drawable_present(drawable: &ProtocolObject<dyn MTLDrawable>) {
+        // SAFETY: live MTLDrawable; selector verified in MTLDrawable.h.
+        unsafe {
+            bm_mtl4_drawable_present(as_void(drawable));
+        }
+    }
+
+    pub(crate) fn drawable_present_at_time(drawable: &ProtocolObject<dyn MTLDrawable>, at: f64) {
+        // SAFETY: live MTLDrawable; selector verified in MTLDrawable.h.
+        unsafe {
+            bm_mtl4_drawable_present_at_time(as_void(drawable), at);
+        }
+    }
+
     pub(crate) fn set_pipeline(enc: *mut c_void, pso: &ProtocolObject<dyn MTLComputePipelineState>) {
         unsafe {
             bm_mtl4_enc_set_pipeline(enc, as_void(pso));
@@ -1625,35 +2033,6 @@ impl Mtl4Queue {
                 size as u64,
             );
         }
-    }
-
-    /// Bind root (TLAB) + heaps into slots 0/1/2; always rewrite so dispatches cannot inherit stale binds.
-    pub(crate) fn bind_root(
-        &mut self,
-        table: *mut c_void,
-        root: &[u8],
-        resource_heap: Option<&ProtocolObject<dyn MTLBuffer>>,
-        sampler_heap: Option<&ProtocolObject<dyn MTLBuffer>>,
-    ) -> bool {
-        if root.is_empty() {
-            Self::arg_set_address(table, 0, ARGUMENT_BUFFER);
-        } else {
-            let Some(gpu) = self.tlab_copy_or_overflow(root) else {
-                return false;
-            };
-            Self::arg_set_address(table, gpu, ARGUMENT_BUFFER);
-        }
-        Self::arg_set_address(
-            table,
-            resource_heap.map(|h| h.gpuAddress()).unwrap_or(0),
-            HEAP_SLOT[0],
-        );
-        Self::arg_set_address(
-            table,
-            sampler_heap.map(|h| h.gpuAddress()).unwrap_or(0),
-            HEAP_SLOT[1],
-        );
-        true
     }
 
     // --- MTL4RenderCommandEncoder wrappers ---
@@ -1905,8 +2284,10 @@ impl Metal {
         self.committed.set(self.committed.get() + 1);
     }
 
-    pub(crate) fn note_mtl4_committed_cb(&self) {
-        self.committed.set(self.committed.get() + 1);
+    pub(crate) fn note_mtl4_committed_cbs(&self, count: u64) {
+        if count > 0 {
+            self.committed.set(self.committed.get().saturating_add(count));
+        }
     }
 }
 
@@ -1952,7 +2333,7 @@ mod tests {
             return;
         }
         assert!(shim_available(&dev));
-        let q = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let q = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         assert_eq!(q.completion_event.signaledValue(), 0);
         assert_eq!(q.allocators.len(), ALLOCATOR_RING);
         assert!(q.tlab.length() >= TLAB_BYTES);
@@ -1974,7 +2355,7 @@ mod tests {
         }
     }
 
-    fn wait_mark(m4: &Mtl4Queue, mark: u64) {
+    fn wait_mark(m4: &Mtl4QueueInner, mark: u64) {
         while m4.completion_event.signaledValue() < mark {
             std::thread::yield_now();
         }
@@ -2010,7 +2391,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         assert!(m4.tlab_set_allocated_size() >= TLAB_BYTES as u64);
 
         // Exceeding one slot's partition must fail closed (no wrap into another slot).
@@ -2080,7 +2461,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         const N: usize = 64;
         let src = dev
             .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
@@ -2123,7 +2504,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         const N: usize = 64;
         let a = dev
             .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
@@ -2167,7 +2548,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         const N: usize = 64;
         let buf = dev
             .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
@@ -2242,7 +2623,7 @@ mod tests {
             return;
         }
         let m3 = dev.newCommandQueue().expect("m3 queue");
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let handshake = dev.newSharedEvent().expect("handshake");
         const N: usize = 32;
         let buf = dev
@@ -2321,7 +2702,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         // Simulate submitter early-return: begin + end_encode, never commit/abort.
         // Previously busy_until was set at begin and never signaled → ring wedge / Timeout cascade.
         for _ in 0..(ALLOCATOR_RING * 2 + 4) {
@@ -2347,7 +2728,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let (mark, enc, _args) = m4.begin_unified().expect("begin");
         m4.end_encode(enc);
         // commit() alone (no queue signalEvent) must still land the mark via feedback.
@@ -2373,7 +2754,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let pso = add1_pso(&dev);
         const N: usize = 64;
         // Keep a buffer alive so residency stays valid across the ring.
@@ -2445,7 +2826,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let heap_a = dev
             .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
             .expect("heap_a");
@@ -2471,7 +2852,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let td = MTLTextureDescriptor::new();
         td.setTextureType(MTLTextureType::Type2D);
         td.setPixelFormat(MTLPixelFormat::R8Unorm);
@@ -2571,7 +2952,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         const N: usize = 64;
         let a = dev
             .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
@@ -2634,7 +3015,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let pso = add1_pso(&dev);
         const N: usize = 64;
         const FRAMES: usize = 72; // > 2 full 32-slot allocator rings
@@ -2701,7 +3082,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let pso = add1_pso(&dev);
         const N: usize = 64;
         let buf = dev
@@ -2740,7 +3121,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let pso = add1_pso(&dev);
         const N: usize = 64;
         let a = dev
@@ -2852,7 +3233,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let pso = add1_pso(&dev);
         let gate = dev.newSharedEvent().expect("gate");
         m4.wait_event(&gate, 1);
@@ -2915,12 +3296,12 @@ mod tests {
         }
         let m = Metal::new().expect("Metal");
         let q = m.create_queue().expect("queue");
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
 
         q.3.set(7);
         m4.set_last_order_seq(7);
         m4.set_last_m3_epoch(q.m3_submit_epoch());
-        let same_prev = |q: &Queue, m4: &Mtl4Queue| {
+        let same_prev = |q: &Queue, m4: &Mtl4QueueInner| {
             !q.fence_started()
                 && q.3.get() > 0
                 && q.3.get() == m4.last_order_seq()
@@ -2945,7 +3326,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         // Verify static index_type_consts buffer layout ([0u16, 1u16, 2u16] at 16B offsets).
         assert_eq!(
             m4.index_type_gpu_address(1) - m4.index_type_gpu_address(0),
@@ -3177,7 +3558,7 @@ mod tests {
         if skip_if_unavailable(&dev) {
             return;
         }
-        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
         let pso = add1_pso(&dev);
         const N: usize = 64;
         const GRID: usize = 37; // non-multiple of threadgroup width 32
@@ -3236,7 +3617,7 @@ mod tests {
             std::ptr::write_bytes(dst_base, 0, 64);
         }
 
-        let cbs_before = m.command_buffers();
+        let subs_before = submissions();
         let m3_epoch_before = q.m3_submit_epoch();
 
         // Submit 1 (no signals, no WriteValue Fill): stays open inside OpenBatch with zero CB commit yet.
@@ -3259,12 +3640,12 @@ mod tests {
             "submit without signals must keep OpenBatch open"
         );
         assert_eq!(
-            m.command_buffers(),
-            cbs_before,
+            submissions(),
+            subs_before,
             "open batch must not commit CB until a flush trigger"
         );
 
-        // Submit 2 (with signal): appends into the SAME CB and flushes immediately on signal.
+        // Submit 2 (with signal): appends into the SAME OpenBatch (accumulates signal without CB split).
         let copy = [Pass::Blit(vec![BlitOp::Copy {
             src: (&mid, mid_base),
             dst: (&dst, dst_base),
@@ -3280,16 +3661,26 @@ mod tests {
         )
         .expect("batched submit 2");
         assert!(
-            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "non-empty signals must flush OpenBatch immediately"
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "same-queue signal must accumulate inside OpenBatch instead of splitting the CB"
         );
         assert_eq!(
-            m.command_buffers(),
-            cbs_before + 1,
-            "two consecutive submits must merge into exactly 1 committed CB"
+            submissions(),
+            subs_before,
+            "two consecutive submits must stay merged inside 1 uncommitted CB"
         );
         assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "zero Metal 3 fallbacks");
+        // Watchdog flushes the single merged CB so CPU wait lands without stalling.
         assert!(m.wait(&fence, 1, 5000), "batched CB signal did not land");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "OpenBatch must be flushed after wait"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "two consecutive submits must commit as exactly 1 merged CB"
+        );
 
         // SAFETY: GPU finished; shared host buffer is readable.
         let out = unsafe { std::slice::from_raw_parts(dst_base, 64) };
@@ -3506,11 +3897,240 @@ mod tests {
                 mtl4.extra_set_commits()
             );
             assert!(
-                mtl4.allocators.iter().all(|s| !s.transient_populated),
+                mtl4.lock().allocators.iter().all(|s| !s.transient_populated),
                 "slot.transient_populated must stay false on steady-state frame {frame}"
             );
         }
         assert!(m.wait(&fence, 10, 5000), "all 10 frames must complete");
         assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "zero Metal 3 fallbacks");
+    }
+
+    #[test]
+    fn mtl4_cached_tlab_and_index_type_addrs_match_metal_buffers() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
+        assert_eq!(
+            m4.tlab_gpu_base,
+            m4.tlab.gpuAddress(),
+            "cached tlab_gpu_base must match tlab.gpuAddress()"
+        );
+        assert_eq!(
+            m4.tlab_cpu_base,
+            m4.tlab.contents().as_ptr().cast::<u8>(),
+            "cached tlab_cpu_base must match tlab.contents()"
+        );
+        assert_eq!(
+            m4.index_type_gpu_base,
+            m4.index_type_consts.gpuAddress(),
+            "cached index_type_gpu_base must match index_type_consts.gpuAddress()"
+        );
+        for idx in 0u16..=2 {
+            assert_eq!(
+                m4.index_type_gpu_address(idx),
+                m4.index_type_consts.gpuAddress() + u64::from(idx) * INDEX_TYPE_CONST_STRIDE as u64,
+                "index_type_gpu_address({idx}) must match Metal buffer offset"
+            );
+        }
+        let mark = m4.begin_cb().expect("begin_cb");
+        let slot = m4.active_slot.expect("active_slot");
+        let (gpu, cpu) = m4.tlab_alloc(32).expect("tlab_alloc");
+        let expected_off = slot * SLOT_TLAB_BYTES;
+        assert_eq!(gpu, m4.tlab.gpuAddress() + expected_off as u64);
+        assert_eq!(
+            cpu,
+            unsafe { m4.tlab.contents().as_ptr().cast::<u8>().add(expected_off) }
+        );
+        m4.abort_cb(mark);
+    }
+
+    #[test]
+    fn mtl4_open_batch_batches_same_queue_signal_then_wait_into_single_cb_and_flushes_on_cross_queue_wait() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q1 = m.create_queue().expect("q1");
+        let q2 = m.create_queue().expect("q2");
+        let f1 = m.create_fence(0).expect("f1");
+        let f2 = m.create_fence(0).expect("f2");
+
+        let (a, a_base) = m.host_buffer(64).expect("a");
+        let (b, b_base) = m.host_buffer(64).expect("b");
+        let (c, c_base) = m.host_buffer(64).expect("c");
+        let (d, d_base) = m.host_buffer(64).expect("d");
+        // SAFETY: fresh 64-byte shared host buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0xCD, 64);
+            std::ptr::write_bytes(b_base, 0, 64);
+            std::ptr::write_bytes(c_base, 0, 64);
+            std::ptr::write_bytes(d_base, 0, 64);
+        }
+
+        let subs_before = submissions();
+        let q1_m3_before = q1.m3_submit_epoch();
+        let q2_m3_before = q2.m3_submit_epoch();
+
+        // Submit 1 on q1: Copy a -> b, signals f1 = 1 (stays open in q1 OpenBatch).
+        let copy1 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&a, a_base),
+            dst: (&b, b_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &copy1,
+                signals: &[(&f1, 1)],
+            },
+        )
+        .expect("q1 submit 1");
+        assert!(
+            q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "q1 submit 1 must stay open with accumulated signal"
+        );
+        assert_eq!(submissions(), subs_before);
+
+        // Submit 2 on q1: waits on f1 = 1 (self-signaled inside q1 OpenBatch!), Copy b -> c, signals f1 = 2.
+        let copy2 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&b, b_base),
+            dst: (&c, c_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[(&f1, 1)],
+                passes: &copy2,
+                signals: &[(&f1, 2)],
+            },
+        )
+        .expect("q1 submit 2");
+        assert!(
+            q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "same-queue self-signaled wait must stay in the same OpenBatch without splitting"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before,
+            "same-queue signal->wait must still hold 0 committed CBs before cross-queue flush"
+        );
+
+        // Submit 3 on q2 (DIFFERENT queue): waits on f1 = 2 -> MUST flush q1's OpenBatch immediately!
+        let copy3 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&c, c_base),
+            dst: (&d, d_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q2,
+            &PassSubmission {
+                waits: &[(&f1, 2)],
+                passes: &copy3,
+                signals: &[(&f2, 1)],
+            },
+        )
+        .expect("q2 submit 3");
+        assert!(
+            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "cross-queue wait on q2 must flush q1's OpenBatch immediately"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "q1's two same-queue submits must have flushed as 1 single CB"
+        );
+
+        // Wait on q2's f2 = 1: watchdog flushes q2 and the full cross-queue chain completes cleanly.
+        assert!(
+            m.wait(&f2, 1, 5000),
+            "cross-queue chain q1(signal->wait->signal) -> q2(wait->signal) stalled or deadlocked"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before + 2,
+            "total CBs must be exactly 2 (1 merged on q1 + 1 on q2)"
+        );
+        assert_eq!(q1.m3_submit_epoch(), q1_m3_before, "zero M3 fallbacks on q1");
+        assert_eq!(q2.m3_submit_epoch(), q2_m3_before, "zero M3 fallbacks on q2");
+
+        // SAFETY: GPU finished; shared host buffer is readable.
+        let out = unsafe { std::slice::from_raw_parts(d_base, 64) };
+        assert!(out.iter().all(|&x| x == 0xCD), "got {:?}", &out[..8]);
+    }
+
+    #[test]
+    fn mtl4_collector_fast_path_skips_already_extra_resident_texture() {
+        use crate::resources::{Format, ResourceBackend as _, TextureDesc, ViewDesc};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        desc.mips = 2;
+        let rt = m.create_texture(&desc).expect("rt");
+        let rt_view = m
+            .create_texture_view(
+                &rt,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (1, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .expect("mip 1 child view");
+        let pool_ids = m.pool_set_ids.borrow();
+
+        // Cold pass: root texture is unseen -> 1 extra_alloc + 1 retained.
+        let mut cold = crate::gfx::Mtl4TransientCollector::new();
+        cold.push_tex(&rt, &pool_ids, m4.extra_ids());
+        assert_eq!(cold.extra_allocs_len(), 1);
+        assert_eq!(cold.retained_len(), 1);
+        m4.ensure_extra_allocations(cold.extra_allocs());
+        assert_eq!(m4.extra_set_commits(), 1);
+
+        // Warm pass (steady state): root texture is already in extra_ids -> 0 extra_allocs, 0 retained!
+        let mut warm = crate::gfx::Mtl4TransientCollector::new();
+        warm.push_tex(&rt, &pool_ids, m4.extra_ids());
+        warm.push_tex(&rt, &pool_ids, m4.extra_ids());
+        assert_eq!(
+            warm.extra_allocs_len(),
+            0,
+            "steady-state push_tex must emit 0 extra_allocs"
+        );
+        assert_eq!(
+            warm.retained_len(),
+            0,
+            "steady-state push_tex on root texture must emit 0 duplicate retained entries"
+        );
+
+        // Child view whose root is already in extra_ids -> 0 extra_allocs, view retained once.
+        let mut child_warm = crate::gfx::Mtl4TransientCollector::new();
+        child_warm.push_tex(&rt_view, &pool_ids, m4.extra_ids());
+        child_warm.push_tex(&rt_view, &pool_ids, m4.extra_ids());
+        assert_eq!(
+            child_warm.extra_allocs_len(),
+            0,
+            "child view of already-resident root must emit 0 extra_allocs"
+        );
+        assert_eq!(
+            child_warm.retained_len(),
+            1,
+            "distinct child view must be retained once per CB without duplicates"
+        );
     }
 }

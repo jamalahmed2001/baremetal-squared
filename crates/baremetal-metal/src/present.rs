@@ -514,9 +514,9 @@ impl PresentBackend for Metal {
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
             // Flush any open batched Metal 4 CB before interpolation or present reads `src`.
-            if crate::gfx::flush_mtl4_open_batch_on_queue(queue) {
-                self.note_mtl4_committed_cb();
-            }
+            crate::gfx::flush_mtl4_open_batch_on_queue_counted(self, queue);
+            let other_flushed = crate::gfx::flush_other_mtl4_open_batches(queue);
+            self.note_mtl4_committed_cbs(other_flushed as u64);
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
             let src = first.view_without_srgb(self);
@@ -587,6 +587,7 @@ impl PresentBackend for Metal {
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), seq);
             }
             cb.commit();
+            queue.bump_m3_submit_epoch();
             drop(commit_gate);
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
@@ -667,9 +668,10 @@ impl Metal {
         let Some(mut mtl4_slot) = queue.ensure_mtl4(self) else {
             return Ok(None);
         };
-        let Some(mtl4) = mtl4_slot.as_mut() else {
+        let Some(mtl4_q) = mtl4_slot.as_mut() else {
             return Ok(None);
         };
+        let mut mtl4 = mtl4_q.lock();
         let prior_order_seq = queue.3.get();
         let same_mtl4_prev = !queue.fence_started()
             && prior_order_seq > 0

@@ -323,36 +323,37 @@ void bm_mtl4_commit_with_completion(
     bm_mtl4_commit_with_feedback(mtl4_queue, command_buffer, shared_event, value, NULL, NULL);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+// Hot encoder, argument-table, barrier, draw, and dispatch wrappers: callers can only obtain
+// non-null MTL4 handles after `bm_mtl4_available` and `Mtl4Queue::try_create` succeeded.
+
 void bm_mtl4_enc_end(void *encoder) {
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
-        [e endEncoding];
-    }
+    id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
+    [e endEncoding];
 }
 
 void bm_mtl4_enc_set_pipeline(void *encoder, void *pso) {
     if (encoder == NULL || pso == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
-        [e setComputePipelineState:p];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+    [e setComputePipelineState:p];
 }
 
 void bm_mtl4_enc_set_argument_table(void *encoder, void *table) {
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        id<MTL4ArgumentTable> t = table ? (__bridge id<MTL4ArgumentTable>)table : nil;
-        [e setArgumentTable:t];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    id<MTL4ArgumentTable> t = table ? (__bridge id<MTL4ArgumentTable>)table : nil;
+    [e setArgumentTable:t];
 }
 
 void bm_mtl4_enc_dispatch_threadgroups(
@@ -363,12 +364,10 @@ void bm_mtl4_enc_dispatch_threadgroups(
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        MTLSize groups = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
-        MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
-        [e dispatchThreadgroups:groups threadsPerThreadgroup:threads];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    MTLSize groups = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
+    MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+    [e dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 }
 
 void bm_mtl4_enc_dispatch_threads(
@@ -379,12 +378,10 @@ void bm_mtl4_enc_dispatch_threads(
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        MTLSize grid = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
-        MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
-        [e dispatchThreads:grid threadsPerThreadgroup:threads];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    MTLSize grid = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
+    MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+    [e dispatchThreads:grid threadsPerThreadgroup:threads];
 }
 
 void bm_mtl4_enc_dispatch_threadgroups_indirect(
@@ -395,12 +392,10 @@ void bm_mtl4_enc_dispatch_threadgroups_indirect(
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
-        [e dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_address
-                            threadsPerThreadgroup:threads];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+    [e dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_address
+                        threadsPerThreadgroup:threads];
 }
 
 void bm_mtl4_enc_barrier(
@@ -412,12 +407,10 @@ void bm_mtl4_enc_barrier(
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
-        [e barrierAfterEncoderStages:(MTLStages)after_stages
-                 beforeEncoderStages:(MTLStages)before_stages
-                   visibilityOptions:(MTL4VisibilityOptions)visibility];
-    }
+    id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
+    [e barrierAfterEncoderStages:(MTLStages)after_stages
+             beforeEncoderStages:(MTLStages)before_stages
+               visibilityOptions:(MTL4VisibilityOptions)visibility];
 }
 
 void bm_mtl4_enc_queue_barrier(
@@ -429,23 +422,19 @@ void bm_mtl4_enc_queue_barrier(
     if (encoder == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
-        [e barrierAfterQueueStages:(MTLStages)after_queue_stages
-                      beforeStages:(MTLStages)before_stages
-                 visibilityOptions:(MTL4VisibilityOptions)visibility];
-    }
+    id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
+    [e barrierAfterQueueStages:(MTLStages)after_queue_stages
+                  beforeStages:(MTLStages)before_stages
+             visibilityOptions:(MTL4VisibilityOptions)visibility];
 }
 
 void bm_mtl4_enc_fill_buffer(void *encoder, void *buffer, uint64_t offset, uint64_t length, uint8_t value) {
     if (encoder == NULL || buffer == NULL || length == 0) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-        [e fillBuffer:buf range:NSMakeRange((NSUInteger)offset, (NSUInteger)length) value:value];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+    [e fillBuffer:buf range:NSMakeRange((NSUInteger)offset, (NSUInteger)length) value:value];
 }
 
 void bm_mtl4_enc_copy_buffer(
@@ -457,37 +446,31 @@ void bm_mtl4_enc_copy_buffer(
     if (encoder == NULL || src == NULL || dst == NULL || size == 0) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
-        id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
-        id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
-        [e copyFromBuffer:s
-             sourceOffset:(NSUInteger)src_off
-                 toBuffer:d
-        destinationOffset:(NSUInteger)dst_off
-                     size:(NSUInteger)size];
-    }
+    id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+    id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
+    id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
+    [e copyFromBuffer:s
+         sourceOffset:(NSUInteger)src_off
+             toBuffer:d
+    destinationOffset:(NSUInteger)dst_off
+                 size:(NSUInteger)size];
 }
 
 void bm_mtl4_arg_set_address(void *table, uint64_t gpu_address, uint64_t index) {
     if (table == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
-        [t setAddress:(MTLGPUAddress)gpu_address atIndex:(NSUInteger)index];
-    }
+    id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
+    [t setAddress:(MTLGPUAddress)gpu_address atIndex:(NSUInteger)index];
 }
 
 void bm_mtl4_arg_set_texture(void *table, void *texture, uint64_t index) {
     if (table == NULL || texture == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
-        id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
-        [t setTexture:tex.gpuResourceID atIndex:(NSUInteger)index];
-    }
+    id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
+    id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
+    [t setTexture:tex.gpuResourceID atIndex:(NSUInteger)index];
 }
 
 uint64_t bm_mtl_buffer_gpu_address(void *buffer) {
@@ -502,22 +485,18 @@ void bm_mtl4_renc_set_pipeline(void *renc, void *pso) {
     if (renc == NULL || pso == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        id<MTLRenderPipelineState> p = (__bridge id<MTLRenderPipelineState>)pso;
-        [e setRenderPipelineState:p];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    id<MTLRenderPipelineState> p = (__bridge id<MTLRenderPipelineState>)pso;
+    [e setRenderPipelineState:p];
 }
 
 void bm_mtl4_renc_set_argument_table(void *renc, void *table, uint64_t stages) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        id<MTL4ArgumentTable> t = table ? (__bridge id<MTL4ArgumentTable>)table : nil;
-        [e setArgumentTable:t atStages:(MTLRenderStages)stages];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    id<MTL4ArgumentTable> t = table ? (__bridge id<MTL4ArgumentTable>)table : nil;
+    [e setArgumentTable:t atStages:(MTLRenderStages)stages];
 }
 
 void bm_mtl4_renc_set_viewport(
@@ -528,103 +507,83 @@ void bm_mtl4_renc_set_viewport(
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        MTLViewport vp = { ox, oy, w, h, znear, zfar };
-        [e setViewport:vp];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    MTLViewport vp = { ox, oy, w, h, znear, zfar };
+    [e setViewport:vp];
 }
 
 void bm_mtl4_renc_set_scissor(void *renc, uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        MTLScissorRect rc = { (NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h };
-        [e setScissorRect:rc];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    MTLScissorRect rc = { (NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h };
+    [e setScissorRect:rc];
 }
 
 void bm_mtl4_renc_set_cull_mode(void *renc, uint64_t mode) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setCullMode:(MTLCullMode)mode];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setCullMode:(MTLCullMode)mode];
 }
 
 void bm_mtl4_renc_set_front_facing(void *renc, uint64_t winding) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setFrontFacingWinding:(MTLWinding)winding];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setFrontFacingWinding:(MTLWinding)winding];
 }
 
 void bm_mtl4_renc_set_triangle_fill_mode(void *renc, uint64_t fill_mode) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setTriangleFillMode:(MTLTriangleFillMode)fill_mode];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setTriangleFillMode:(MTLTriangleFillMode)fill_mode];
 }
 
 void bm_mtl4_renc_set_depth_clip_mode(void *renc, uint64_t clip_mode) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setDepthClipMode:(MTLDepthClipMode)clip_mode];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setDepthClipMode:(MTLDepthClipMode)clip_mode];
 }
 
 void bm_mtl4_renc_set_depth_bias(void *renc, float bias, float slope, float clamp) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setDepthBias:bias slopeScale:slope clamp:clamp];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setDepthBias:bias slopeScale:slope clamp:clamp];
 }
 
 void bm_mtl4_renc_set_depth_stencil_state(void *renc, void *dss) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        id<MTLDepthStencilState> d = dss ? (__bridge id<MTLDepthStencilState>)dss : nil;
-        [e setDepthStencilState:d];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    id<MTLDepthStencilState> d = dss ? (__bridge id<MTLDepthStencilState>)dss : nil;
+    [e setDepthStencilState:d];
 }
 
 void bm_mtl4_renc_set_stencil_ref(void *renc, uint32_t ref_val) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setStencilReferenceValue:ref_val];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setStencilReferenceValue:ref_val];
 }
 
 void bm_mtl4_renc_set_blend_color(void *renc, float r, float g, float b, float a) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e setBlendColorRed:r green:g blue:b alpha:a];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e setBlendColorRed:r green:g blue:b alpha:a];
 }
 
 void bm_mtl4_renc_draw_primitives(
@@ -638,14 +597,12 @@ void bm_mtl4_renc_draw_primitives(
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e drawPrimitives:(MTLPrimitiveType)prim
-              vertexStart:(NSUInteger)vertex_start
-              vertexCount:(NSUInteger)vertex_count
-            instanceCount:(NSUInteger)instance_count
-             baseInstance:(NSUInteger)base_instance];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e drawPrimitives:(MTLPrimitiveType)prim
+          vertexStart:(NSUInteger)vertex_start
+          vertexCount:(NSUInteger)vertex_count
+        instanceCount:(NSUInteger)instance_count
+         baseInstance:(NSUInteger)base_instance];
 }
 
 void bm_mtl4_renc_draw_indexed(
@@ -662,28 +619,24 @@ void bm_mtl4_renc_draw_indexed(
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e drawIndexedPrimitives:(MTLPrimitiveType)prim
-                      indexCount:(NSUInteger)index_count
-                       indexType:(MTLIndexType)index_type
-                     indexBuffer:(MTLGPUAddress)index_buffer_gpu_addr
-               indexBufferLength:(NSUInteger)index_buffer_len
-                   instanceCount:(NSUInteger)instance_count
-                      baseVertex:(NSInteger)base_vertex
-                    baseInstance:(NSUInteger)base_instance];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e drawIndexedPrimitives:(MTLPrimitiveType)prim
+                  indexCount:(NSUInteger)index_count
+                   indexType:(MTLIndexType)index_type
+                 indexBuffer:(MTLGPUAddress)index_buffer_gpu_addr
+           indexBufferLength:(NSUInteger)index_buffer_len
+               instanceCount:(NSUInteger)instance_count
+                  baseVertex:(NSInteger)base_vertex
+                baseInstance:(NSUInteger)base_instance];
 }
 
 void bm_mtl4_renc_draw_primitives_indirect(void *renc, uint64_t prim, uint64_t indirect_gpu_addr) {
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e drawPrimitives:(MTLPrimitiveType)prim
-           indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e drawPrimitives:(MTLPrimitiveType)prim
+       indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
 }
 
 void bm_mtl4_renc_draw_indexed_indirect(
@@ -697,14 +650,12 @@ void bm_mtl4_renc_draw_indexed_indirect(
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        [e drawIndexedPrimitives:(MTLPrimitiveType)prim
-                       indexType:(MTLIndexType)index_type
-                     indexBuffer:(MTLGPUAddress)index_buffer_gpu_addr
-               indexBufferLength:(NSUInteger)index_buffer_len
-                  indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    [e drawIndexedPrimitives:(MTLPrimitiveType)prim
+                   indexType:(MTLIndexType)index_type
+                 indexBuffer:(MTLGPUAddress)index_buffer_gpu_addr
+           indexBufferLength:(NSUInteger)index_buffer_len
+              indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
 }
 
 void bm_mtl4_renc_draw_mesh(
@@ -716,15 +667,13 @@ void bm_mtl4_renc_draw_mesh(
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        MTLSize groups = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
-        MTLSize obj = MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz);
-        MTLSize mesh = MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz);
-        [e drawMeshThreadgroups:groups
-         threadsPerObjectThreadgroup:obj
-           threadsPerMeshThreadgroup:mesh];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    MTLSize groups = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
+    MTLSize obj = MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz);
+    MTLSize mesh = MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz);
+    [e drawMeshThreadgroups:groups
+     threadsPerObjectThreadgroup:obj
+       threadsPerMeshThreadgroup:mesh];
 }
 
 void bm_mtl4_renc_draw_mesh_indirect(
@@ -736,15 +685,15 @@ void bm_mtl4_renc_draw_mesh_indirect(
     if (renc == NULL) {
         return;
     }
-    if (@available(macOS 26.0, *)) {
-        id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
-        MTLSize obj = MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz);
-        MTLSize mesh = MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz);
-        [e drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr
-                      threadsPerObjectThreadgroup:obj
-                        threadsPerMeshThreadgroup:mesh];
-    }
+    id<MTL4RenderCommandEncoder> e = (__bridge id<MTL4RenderCommandEncoder>)renc;
+    MTLSize obj = MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz);
+    MTLSize mesh = MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz);
+    [e drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr
+                  threadsPerObjectThreadgroup:obj
+                    threadsPerMeshThreadgroup:mesh];
 }
+
+#pragma clang diagnostic pop
 
 #else // !__MAC_26_0
 

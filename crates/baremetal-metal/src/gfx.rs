@@ -799,151 +799,6 @@ const UNIFORMS: usize = 5;
 const VERTEX_BUFFERS: usize = 6;
 const STAGE_IN_ATTRIBUTES: usize = 11;
 
-const TYPED_PAGE_SHIFT: u32 = 16;
-const TYPED_LARGE_MAX_PAGES: u64 = 16;
-const TYPED_QUERY_MAX_PAGES: u64 = 256;
-
-/// Spatial index of live `TypeTextureBuffer` heap slots (`words[0] != 0 && words[1] != 0`)
-/// keyed by 64 KiB GPU-VA pages (`<= 1 MiB`) plus a fallback map for `> 1 MiB` views.
-#[derive(Default)]
-pub(super) struct TypedRangeIndex {
-    slot_ranges: FastMap<usize, (u64, u64)>,
-    page_slots: FastMap<u64, Vec<usize>>,
-    large_slots: FastMap<usize, (u64, u64)>,
-}
-
-impl TypedRangeIndex {
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.slot_ranges.len()
-    }
-
-    #[inline]
-    fn page_span(start: u64, end: u64) -> Option<(u64, u64, u64)> {
-        if end <= start {
-            return None;
-        }
-        let first = start >> TYPED_PAGE_SHIFT;
-        let last = (end - 1) >> TYPED_PAGE_SHIFT;
-        let count = last.saturating_sub(first).saturating_add(1);
-        Some((first, last, count))
-    }
-
-    fn remove_from_buckets(&mut self, slot: usize, old_s: u64, old_e: u64) {
-        let Some((first, last, count)) = Self::page_span(old_s, old_e) else {
-            return;
-        };
-        if count > TYPED_LARGE_MAX_PAGES {
-            self.large_slots.remove(&slot);
-            return;
-        }
-        for page in first..=last {
-            if let std::collections::hash_map::Entry::Occupied(mut occ) =
-                self.page_slots.entry(page)
-            {
-                let v = occ.get_mut();
-                if let Some(pos) = v.iter().position(|&s| s == slot) {
-                    v.swap_remove(pos);
-                }
-                if v.is_empty() {
-                    occ.remove();
-                }
-            }
-        }
-    }
-
-    pub(super) fn set_slot(&mut self, slot: usize, range: Option<(u64, u64)>) {
-        // Zero-byte intervals cannot overlap any written range (`overlaps_sorted` rejects `s >= e`).
-        let range = range.filter(|&(s, e)| e > s);
-        if self.slot_ranges.get(&slot).copied() == range {
-            return;
-        }
-        if let Some((old_s, old_e)) = self.slot_ranges.remove(&slot) {
-            self.remove_from_buckets(slot, old_s, old_e);
-        }
-        let Some((s, e)) = range else {
-            return;
-        };
-        self.slot_ranges.insert(slot, (s, e));
-        if let Some((first, last, count)) = Self::page_span(s, e) {
-            if count > TYPED_LARGE_MAX_PAGES {
-                self.large_slots.insert(slot, (s, e));
-            } else {
-                for page in first..=last {
-                    self.page_slots.entry(page).or_default().push(slot);
-                }
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn clear(&mut self) {
-        self.slot_ranges.clear();
-        self.page_slots.clear();
-        self.large_slots.clear();
-    }
-
-    /// Visits every typed-buffer slot whose `[ts, te)` overlaps sorted, non-overlapping `written`.
-    /// Fails closed (`false`) if `written` exceeds `TYPED_QUERY_MAX_PAGES` total pages or `f` returns `false`.
-    pub(super) fn for_each_overlapping_slot(
-        &self,
-        written: &[(u64, u64)],
-        mut f: impl FnMut(usize) -> bool,
-    ) -> bool {
-        if self.slot_ranges.is_empty() || written.is_empty() {
-            return true;
-        }
-        let mut total_pages = 0u64;
-        for &(ws, we) in written {
-            let Some((_, _, count)) = Self::page_span(ws, we) else {
-                continue;
-            };
-            total_pages = total_pages.saturating_add(count);
-            if total_pages > TYPED_QUERY_MAX_PAGES {
-                return false;
-            }
-        }
-        if total_pages == 0 {
-            return true;
-        }
-        let mut seen: Vec<usize> = Vec::new();
-        for &(ws, we) in written {
-            let Some((first, last, _)) = Self::page_span(ws, we) else {
-                continue;
-            };
-            for page in first..=last {
-                let Some(slots) = self.page_slots.get(&page) else {
-                    continue;
-                };
-                for &slot in slots {
-                    let Some(&(ts, te)) = self.slot_ranges.get(&slot) else {
-                        return false;
-                    };
-                    if ts < we && ws < te && !seen.contains(&slot) {
-                        seen.push(slot);
-                        if !f(slot) {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        for (&slot, &(ts, te)) in &self.large_slots {
-            if ts >= te {
-                continue;
-            }
-            let idx = written.partition_point(|&(_, iv_end)| iv_end <= ts);
-            if idx < written.len() && written[idx].0 < te && !seen.contains(&slot) {
-                seen.push(slot);
-                if !f(slot) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-}
-
 pub struct Heap {
     buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     contents: NonNull<[u64; 3]>,
@@ -961,10 +816,6 @@ pub struct Heap {
     refs: RefCell<FastMap<usize, Rc<HeapRef>>>,
     /// Entries holding a typed buffer view.
     typed_views: Cell<usize>,
-    /// Spatial range index of live `TypeTextureBuffer` slots (`words[0] != 0 && words[1] != 0`).
-    typed_ranges: RefCell<TypedRangeIndex>,
-    /// Cached `typed_ranges.len()` so non-typed writes skip borrowing `typed_ranges` when empty.
-    typed_ranges_count: Cell<usize>,
     /// The distinct allocations `refs` names, by raw `MTLResource` pointer, with how many entries
     /// name each: the desired membership of `set`, reconciled only at commit.
     /// Removed objects stay in `retired` until commit; without a set each is named once per encoder.
@@ -1088,32 +939,6 @@ impl Heap {
     #[inline]
     pub(super) fn contents_ptr(&self) -> *mut [u64; 3] {
         self.contents.as_ptr()
-    }
-
-    #[inline]
-    pub(super) fn typed_range_from_words(words: [u64; 3], has_view: bool) -> Option<(u64, u64)> {
-        if has_view && words[0] != 0 && words[1] != 0 {
-            let start = words[0];
-            let end = start.saturating_add(u64::from(words[2] as u32));
-            (end > start).then_some((start, end))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub(super) fn set_typed_range(&self, index: usize, range: Option<(u64, u64)>) {
-        if range.is_none() && self.typed_ranges_count.get() == 0 {
-            return;
-        }
-        let mut tr = self.typed_ranges.borrow_mut();
-        tr.set_slot(index, range);
-        self.typed_ranges_count.set(tr.len());
-    }
-
-    #[inline]
-    pub(super) fn has_typed_buffer_views(&self) -> bool {
-        self.typed_ranges_count.get() != 0
     }
 
     #[inline]
@@ -1253,8 +1078,6 @@ impl Heap {
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
-            typed_ranges: RefCell::default(),
-            typed_ranges_count: Cell::new(0),
             alloc_counts: RefCell::default(),
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
@@ -3053,7 +2876,6 @@ impl Metal {
             }
             any_ro |= dense.is_read_only(index);
             let change = dense.set_entry(index, None, || unreachable!("nothing is named"), None, false);
-            heap.set_typed_range(index, None);
             agg.added |= change.added;
             agg.retired |= change.retired;
             agg.needs_add |= change.needs_add;
@@ -3131,7 +2953,6 @@ impl Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return;
             };
-            heap.set_typed_range(index, Heap::typed_range_from_words(words, new_view.is_some()));
             if !view_changed
                 && !change.added
                 && !change.retired
@@ -3167,10 +2988,8 @@ impl Metal {
         unsafe { slot_ptr.write(words); }
         self.count(|c| c.entry_writes += 1);
         if heap.trace_mirrors { frame_time::count(kind, 1); }
-        let added_typed = keep.is_some_and(|r| r.1.is_some());
         if same_allocation && same_view {
             drop(refs);
-            heap.set_typed_range(index, Heap::typed_range_from_words(words, added_typed));
             heap.note_entry(index, new_id.is_some() && !can_write, false);
             return;
         }
@@ -3181,12 +3000,12 @@ impl Metal {
                 keep.map(|r| (new_id.expect("allocation"), &r.0)))
         };
         if let Some((id, _)) = &retired { heap.raw_buffers.borrow_mut().remove(id); }
+        let added_typed = keep.is_some_and(|r| r.1.is_some());
         let old = match keep {
             Some(r) => refs.insert(index, Rc::clone(r)),
             None => refs.remove(&index),
         };
         drop(refs);
-        heap.set_typed_range(index, Heap::typed_range_from_words(words, added_typed));
         heap.note_entry(index, new_id.is_some() && !can_write, added || retired.is_some());
         let removed_typed = old.as_ref().is_some_and(|r| r.1.is_some());
         if added_typed != removed_typed {
@@ -3269,8 +3088,6 @@ impl Metal {
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
-            typed_ranges: RefCell::default(),
-            typed_ranges_count: Cell::new(0),
             alloc_counts: RefCell::default(),
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
@@ -3995,7 +3812,6 @@ impl ResourceBackend for Metal {
                 return;
             }
             self.bind_dense_buffer(heap, index, allocation, id, &buffer.alive, dense);
-            heap.set_typed_range(index, None);
             return;
         }
         if heap.fast_buffers {
@@ -4039,16 +3855,7 @@ impl ResourceBackend for Metal {
     }
 
     fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
-        let had_typed_ranges = heap.has_typed_buffer_views();
-        let prev_typed = heap.typed_views.get();
         self.write_raw_batch(heap, entries);
-        if had_typed_ranges && heap.typed_views.get() != prev_typed {
-            let mut tr = heap.typed_ranges.borrow_mut();
-            for e in entries {
-                tr.set_slot(e.index, None);
-            }
-            heap.typed_ranges_count.set(tr.len());
-        }
     }
 
     fn write_typed_buffer(
@@ -4177,7 +3984,6 @@ impl ResourceBackend for Metal {
             if same_entry {
                 let changed = dense.set_read_only(index, false);
                 drop(dense);
-                heap.set_typed_range(index, Heap::typed_range_from_words(words, true));
                 if changed { heap.slices_dirty.set(true); }
                 return true;
             }
@@ -4191,7 +3997,6 @@ impl ResourceBackend for Metal {
             );
             let metrics = heap.capture_dense_metrics(&dense);
             drop(dense);
-            heap.set_typed_range(index, Heap::typed_range_from_words(words, true));
             heap.finish_dense_change(self, change, was_ro, metrics);
             return true;
         }
@@ -4247,7 +4052,6 @@ impl ResourceBackend for Metal {
             if same_ref {
                 let changed = dense.set_read_only(index, read_only);
                 drop(dense);
-                heap.set_typed_range(index, None);
                 if changed {
                     heap.slices_dirty.set(true);
                 }
@@ -4283,7 +4087,6 @@ impl ResourceBackend for Metal {
             );
             let metrics = heap.capture_dense_metrics(&dense);
             drop(dense);
-            heap.set_typed_range(index, None);
             heap.finish_dense_change(self, change, was_ro != read_only, metrics);
             return;
         }
@@ -4886,7 +4689,7 @@ fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: 
 /// Collects non-pool `MTLAllocation` pointers for `MTL4` sticky `extra_set` (plus rare one-off
 /// uncached scratch in `transient_ptrs`) AND retains every allocation, view, pipeline, and
 /// residency set until GPU completion (Metal 4 is non-retaining).
-struct Mtl4TransientCollector {
+pub(crate) struct Mtl4TransientCollector {
     extra_allocs: Vec<crate::mtl4::ExtraAlloc>,
     transient_ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>>,
     retained: Vec<Retained<AnyObject>>,
@@ -4896,7 +4699,7 @@ struct Mtl4TransientCollector {
 }
 
 impl Mtl4TransientCollector {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             extra_allocs: Vec::new(),
             transient_ptrs: Vec::new(),
@@ -4905,6 +4708,21 @@ impl Mtl4TransientCollector {
             seen_transient: FastSet::default(),
             seen_retained: FastSet::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_allocs(&self) -> &[crate::mtl4::ExtraAlloc] {
+        &self.extra_allocs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_allocs_len(&self) -> usize {
+        self.extra_allocs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_len(&self) -> usize {
+        self.retained.len()
     }
 
     fn retain_obj<T: Message>(&mut self, obj: &Retained<T>) {
@@ -4941,24 +4759,57 @@ impl Mtl4TransientCollector {
         self.retain_obj(obj);
     }
 
-    fn push_buf(&mut self, b: &Buffer) {
+    fn push_buf(&mut self, b: &Buffer, extra_ids: &FastSet<usize>) {
         if !b.is_resident() {
-            self.push_alloc(ProtocolObject::from_ref(&*b.buf), &b.buf);
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b.buf);
+            let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+            if !extra_ids.contains(&key) {
+                self.push_alloc(alloc, &b.buf);
+            }
         }
     }
 
-    fn push_tex(&mut self, t: &Texture, pool_set_ids: &FastSet<usize>) {
-        // Retain the view/texture object itself (Metal 4 encoders do not retain attachment/blit views).
-        self.retain_obj(&t.tex);
-        if let Some(h) = MTLResource::heap(&*t.tex) {
-            self.push_alloc(ProtocolObject::from_ref(&*h), &h);
+    pub(crate) fn push_tex(
+        &mut self,
+        t: &Texture,
+        pool_set_ids: &FastSet<usize>,
+        extra_ids: &FastSet<usize>,
+    ) {
+        let tex_ptr = Retained::as_ptr(&t.tex) as *const () as usize;
+        if t.root_ptr != 0 && extra_ids.contains(&t.root_ptr) {
+            // Root texture is already resident and retained in `extra_set`/`extra_retained`.
+            // Only retain `t.tex` when it is a distinct child view (Metal 4 encoders do not retain views).
+            if tex_ptr != t.root_ptr {
+                self.retain_obj(&t.tex);
+            }
             return;
         }
-        if let Some(b) = t.tex.buffer() {
-            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b);
+        if !extra_ids.contains(&tex_ptr) {
+            self.retain_obj(&t.tex);
+        }
+        if let Some(h) = MTLResource::heap(&*t.tex) {
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*h);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
-            if !pool_set_ids.contains(&key) {
-                self.push_alloc(alloc, &b);
+            if !extra_ids.contains(&key) {
+                self.push_alloc(alloc, &h);
+            }
+            return;
+        }
+        if t.meta.is_buffer {
+            if let Some(b) = t.tex.buffer() {
+                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b);
+                let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+                if !pool_set_ids.contains(&key) && !extra_ids.contains(&key) {
+                    self.push_alloc(alloc, &b);
+                }
+            }
+            return;
+        }
+        if !t.meta.has_parent {
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*t.tex);
+            let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+            if !extra_ids.contains(&key) {
+                self.push_alloc(alloc, &t.tex);
             }
             return;
         }
@@ -4966,14 +4817,18 @@ impl Mtl4TransientCollector {
         while let Some(p) = root.parentTexture() {
             root = p;
         }
-        self.push_alloc(ProtocolObject::from_ref(&*root), &root);
+        let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*root);
+        let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+        if !extra_ids.contains(&key) {
+            self.push_alloc(alloc, &root);
+        }
     }
 
-    fn push_static_samplers(&mut self, ss: Option<&StaticSamplers>) {
+    fn push_static_samplers(&mut self, ss: Option<&StaticSamplers>, extra_ids: &FastSet<usize>) {
         if let Some(table) = StaticSamplers::table(ss) {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(table);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
-            if self.seen_extra.insert(key) {
+            if !extra_ids.contains(&key) && self.seen_extra.insert(key) {
                 let a: Retained<ProtocolObject<dyn MTLAllocation>> = alloc.retain();
                 let ptr = NonNull::from(&*a);
                 // SAFETY: `MTLAllocation` protocol object is an `AnyObject`.
@@ -4984,6 +4839,201 @@ impl Mtl4TransientCollector {
                 }
             }
         }
+    }
+}
+
+/// `BAREMETAL_TBDR_LOAD_ELIDE=1` (default off): replace a color `Load` with a forwarded `Clear`
+/// when an earlier clear in this submission is still proven to be the attachment's untouched contents.
+fn mtl4_tbdr_load_elide_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TBDR_LOAD_ELIDE").as_deref() == Ok("1"))
+}
+
+const MTL4_CLEARED_COLOR_CAP: usize = 16;
+
+/// Fail-closed TBDR color clear tracker for Metal 4 (mirrors `parallel_submit::ClearedColorTracker`).
+#[derive(Default)]
+struct Mtl4ClearedColorTracker {
+    /// `(tex_ptr, root_ptr, target_layers, clear_color)`.
+    entries: Vec<(usize, usize, u32, [f64; 4])>,
+}
+
+impl Mtl4ClearedColorTracker {
+    #[inline]
+    fn tex_key(tex: &Texture) -> usize {
+        Retained::as_ptr(&tex.tex) as *const () as usize
+    }
+
+    #[inline]
+    fn root_key(tex: &Texture) -> usize {
+        if tex.root_ptr != 0 {
+            tex.root_ptr
+        } else {
+            Self::tex_key(tex)
+        }
+    }
+
+    fn record_clear(&mut self, tex: &Texture, color: [f64; 4]) {
+        self.invalidate_root(tex);
+        if self.entries.len() >= MTL4_CLEARED_COLOR_CAP {
+            self.entries.clear();
+        }
+        self.entries.push((
+            Self::tex_key(tex),
+            Self::root_key(tex),
+            tex.target_layers as u32,
+            color,
+        ));
+    }
+
+    fn invalidate_root(&mut self, tex: &Texture) {
+        let root = Self::root_key(tex);
+        self.entries.retain(|(_, r, _, _)| *r != root);
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    fn lookup(&self, tex: &Texture) -> Option<[f64; 4]> {
+        let key = Self::tex_key(tex);
+        let layers = tex.target_layers as u32;
+        self.entries
+            .iter()
+            .find(|(t, _, l, _)| *t == key && *l == layers)
+            .map(|(_, _, _, c)| *c)
+    }
+
+    fn plan_elide_clears(
+        &self,
+        rp: &RenderPass<'_, Metal>,
+        passes: &[Pass<'_, Metal>],
+        folded_idxs: &[usize],
+    ) -> [Option<[f64; 4]>; 8] {
+        let mut elide = [None; 8];
+        if rp.draws.is_empty() {
+            return elide;
+        }
+        for (i, c) in rp.color.iter().enumerate().take(8) {
+            if c.clear.is_some() {
+                continue;
+            }
+            let p = Self::tex_key(c.texture);
+            let covered_by_fold = folded_idxs.iter().any(|&ci| {
+                matches!(&passes[ci], Pass::Render(clear) if clear.color.iter().any(|cc| cc.clear.is_some() && Self::tex_key(cc.texture) == p))
+            });
+            if covered_by_fold {
+                continue;
+            }
+            if let Some(val) = self.lookup(c.texture) {
+                elide[i] = Some(val);
+            }
+        }
+        elide
+    }
+
+    fn after_render(
+        &mut self,
+        rp: &RenderPass<'_, Metal>,
+        passes: &[Pass<'_, Metal>],
+        folded_idxs: &[usize],
+    ) {
+        if rp.draws.is_empty() {
+            for c in &rp.color {
+                if let Some(val) = c.clear {
+                    self.record_clear(c.texture, val);
+                }
+            }
+            for &ci in folded_idxs {
+                if let Pass::Render(clear) = &passes[ci] {
+                    for c in &clear.color {
+                        if let Some(val) = c.clear {
+                            self.record_clear(c.texture, val);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if parallel_submit::render_pass_writes_uav(rp) {
+            self.clear_all();
+            return;
+        }
+        for c in &rp.color {
+            self.invalidate_root(c.texture);
+        }
+        for &ci in folded_idxs {
+            if let Pass::Render(clear) = &passes[ci] {
+                for c in &clear.color {
+                    self.invalidate_root(c.texture);
+                }
+            }
+        }
+    }
+}
+
+fn mtl4_compute_dispatches_may_write_textures(
+    dispatches: &[crate::backend::Dispatch<'_, Metal>],
+) -> bool {
+    dispatches.iter().any(|d| {
+        let a = &d.heap_access;
+        a.writes_textures || a.unbounded_texture_writes() || (!a.buffer_only && !a.ranges_complete)
+    })
+}
+
+/// Pack a validated `plan_coalesced_clear_only` run (`start..run_end`) into one synthetic
+/// 0-draw multi-attachment `RenderPass` (never merges passes with draws).
+fn pack_coalesced_clear_only_mtl4<'a>(
+    passes: &'a [Pass<'a, Metal>],
+    start: usize,
+    run_end: usize,
+) -> RenderPass<'a, Metal> {
+    let mut colors: Vec<ColorTarget<'a, Metal>> = Vec::new();
+    let mut depth: Option<DepthTarget<'a, Metal>> = None;
+    for pass in &passes[start..run_end] {
+        let Pass::Render(rp) = pass else { continue };
+        for c in &rp.color {
+            let Some(v) = c.clear else { continue };
+            let ptr = Retained::as_ptr(&c.texture.tex) as *const () as usize;
+            if let Some(slot) = colors
+                .iter_mut()
+                .find(|e| Retained::as_ptr(&e.texture.tex) as *const () as usize == ptr)
+            {
+                slot.clear = Some(v);
+            } else {
+                colors.push(ColorTarget {
+                    texture: c.texture,
+                    clear: Some(v),
+                });
+            }
+        }
+        if let Some(d) = &rp.depth {
+            match depth.as_mut() {
+                Some(have) => {
+                    if d.clear.is_some() {
+                        have.clear = d.clear;
+                    }
+                    if d.clear_stencil.is_some() {
+                        have.clear_stencil = d.clear_stencil;
+                    }
+                }
+                None => {
+                    depth = Some(DepthTarget {
+                        texture: d.texture,
+                        clear: d.clear,
+                        clear_stencil: d.clear_stencil,
+                    });
+                }
+            }
+        }
+    }
+    RenderPass {
+        color: colors,
+        depth,
+        draws: Vec::new(),
+        barrier_before: false,
+        discard_color_mask: 0,
+        discard_depth: false,
     }
 }
 
@@ -5000,22 +5050,23 @@ fn first_compute_needs_aliasing(dispatches: &[crate::backend::Dispatch<'_, Metal
     false
 }
 
-/// Build an `MTL4RenderPassDescriptor` matching `prepare_render_pass_desc` + `store_elide`.
+/// Build an `MTL4RenderPassDescriptor` matching `prepare_render_pass_desc` + `store_elide` + `tbdr_load_elide`.
 #[allow(clippy::type_complexity)]
 fn prepare_mtl4_render_pass_desc(
     dev: &ProtocolObject<dyn MTLDevice>,
     rp: &RenderPass<'_, Metal>,
     elide: store_elide::StoreElide,
+    elide_clears: &[Option<[f64; 4]>; 8],
 ) -> Result<Option<(Retained<MTL4RenderPassDescriptor>, (usize, usize), bool, bool)>, String> {
     let mut samples = None;
     let mut rt_size = (usize::MAX, usize::MAX);
     for t in rp
         .color
         .iter()
-        .map(|c| &c.texture.tex)
-        .chain(rp.depth.as_ref().map(|d| &d.texture.tex))
+        .map(|c| c.texture)
+        .chain(rp.depth.as_ref().map(|d| d.texture))
     {
-        let n = t.sampleCount();
+        let n = t.meta.sample_count;
         if let Some(want) = samples
             && want != n
         {
@@ -5024,7 +5075,7 @@ fn prepare_mtl4_render_pass_desc(
             ));
         }
         samples = Some(n);
-        rt_size = (rt_size.0.min(t.width()), rt_size.1.min(t.height()));
+        rt_size = (rt_size.0.min(t.meta.width), rt_size.1.min(t.meta.height));
     }
     let targetless = rp.color.is_empty() && rp.depth.is_none();
     let mut targetless_sample_count = 1usize;
@@ -5087,11 +5138,11 @@ fn prepare_mtl4_render_pass_desc(
             MTLStoreAction::Store
         };
         a.setStoreAction(store);
-        match c.clear {
+        match c.clear.or_else(|| elide_clears.get(i).copied().flatten()) {
             Some(v) => {
                 a.setLoadAction(MTLLoadAction::Clear);
                 a.setClearColor(parallel_submit::clamp_clear_color(
-                    c.texture.tex.pixelFormat(),
+                    c.texture.meta.mtl_format,
                     v,
                 ));
             }
@@ -5119,7 +5170,7 @@ fn prepare_mtl4_render_pass_desc(
             }
             None => a.setLoadAction(MTLLoadAction::Load),
         }
-        if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+        if dp.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
             let a = desc.stencilAttachment();
             a.setTexture(Some(&dp.texture.tex));
             a.setStoreAction(if allow_elide && elide.stencil {
@@ -5159,7 +5210,7 @@ fn apply_folded_clear_mtl4(
                 let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
                 a.setLoadAction(MTLLoadAction::Clear);
                 a.setClearColor(parallel_submit::clamp_clear_color(
-                    n.texture.tex.pixelFormat(),
+                    n.texture.meta.mtl_format,
                     v,
                 ));
             }
@@ -5178,7 +5229,7 @@ fn apply_folded_clear_mtl4(
         }
         if let Some(v) = cd.clear_stencil
             && nd.clear_stencil.is_none()
-            && nd.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+            && nd.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8
         {
             let sa = desc.stencilAttachment();
             sa.setLoadAction(MTLLoadAction::Clear);
@@ -5218,7 +5269,7 @@ fn conservative_repeat_mtl4(
 }
 
 fn encode_render_gates_mtl4(
-    mtl4: &mut crate::mtl4::Mtl4Queue,
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
     cenc: *mut std::ffi::c_void,
     gates_pso: &ProtocolObject<dyn MTLComputePipelineState>,
     records: &[GateRecord<'_>],
@@ -5263,7 +5314,7 @@ fn encode_render_gates_mtl4(
 
 #[allow(clippy::too_many_arguments)]
 fn encode_render_draws_mtl4(
-    mtl4: &mut crate::mtl4::Mtl4Queue,
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
     renc: *mut std::ffi::c_void,
     draws: &[Draw<'_, Metal>],
     gates: &[Option<usize>],
@@ -5274,13 +5325,24 @@ fn encode_render_draws_mtl4(
     targetless_1x: bool,
     rt_ring_idx: Option<usize>,
 ) -> Result<(), ()> {
-    use crate::mtl4::Mtl4Queue;
+    use crate::mtl4::{Mtl4Queue, StageArgCache};
     let vs_ms_args = mtl4.vs_ms_args_raw();
     let os_args = mtl4.os_args_raw();
     let fs_args = mtl4.fs_args_raw();
     let mesh_dilate_args = mtl4.mesh_dilate_args_raw();
     let mut sent = SentRender::default();
     let mut emitted_draws = 0usize;
+    let mut fs_cache = StageArgCache::default();
+    let mut vs_ms_cache = StageArgCache::default();
+    let mut os_cache = StageArgCache::default();
+    let mut fs_table_bound = false;
+    let mut vs_table_bound = false;
+    let mut os_table_bound = false;
+    // 0 = unbound, 1 = vs_ms_args, 2 = mesh_dilate_args
+    let mut mesh_table_bound = 0u8;
+    let mut last_index_type: Option<u16> = None;
+    let mut last_vs_draw_args: Option<u64> = None;
+    let mut last_vb: [Option<u64>; 31] = [None; 31];
 
     for (k, d) in draws.iter().enumerate() {
         let stage_ok = matches!(
@@ -5454,15 +5516,15 @@ fn encode_render_draws_mtl4(
         }
 
         // Bind fragment root + heaps into `fs_args` (patching HW RT TLAS slot when needed).
-        let res_heap = d.heaps.resource.map(|h| &**h.buf());
-        let smp_heap = d.heaps.sampler.map(|h| &**h.buf());
+        let res_heap_gpu = d.heaps.resource.map_or(0, |h| h.gpu_address);
+        let smp_heap_gpu = d.heaps.sampler.map_or(0, |h| h.gpu_address);
         let fragment = d.fragment_root.as_ref().unwrap_or(&d.root);
         let hw_rt_off = d
             .pipeline
             .uses_hw_rt
             .then_some(d.pipeline.tlas_root_offset)
             .flatten();
-        let fs_bound = if let (Some(offset), Some(ring_idx)) = (hw_rt_off, rt_ring_idx) {
+        let fs_dirty = if let (Some(offset), Some(ring_idx)) = (hw_rt_off, rt_ring_idx) {
             StaticSamplers::with_args(d.pipeline.ps_static.as_ref(), &fragment.0, |frag| {
                 with_root_mut_scratch(frag, offset as usize + 4, |scratch| {
                     if let Some(heap) = d.heaps.resource {
@@ -5472,28 +5534,39 @@ fn encode_render_draws_mtl4(
                         let off = offset as usize;
                         scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
                     }
-                    mtl4.bind_root(fs_args, scratch, res_heap, smp_heap)
+                    mtl4.bind_root_cached(
+                        fs_args,
+                        &mut fs_cache,
+                        scratch,
+                        res_heap_gpu,
+                        smp_heap_gpu,
+                    )
                 })
             })
         } else {
             StaticSamplers::with_args(d.pipeline.ps_static.as_ref(), &fragment.0, |frag| {
-                mtl4.bind_root(fs_args, frag, res_heap, smp_heap)
+                mtl4.bind_root_cached(fs_args, &mut fs_cache, frag, res_heap_gpu, smp_heap_gpu)
             })
-        };
-        if !fs_bound {
-            return Err(());
         }
-        Mtl4Queue::renc_set_argument_table(renc, fs_args, MTLRenderStages::Fragment);
+        .ok_or(())?;
+        if fs_dirty || !fs_table_bound {
+            Mtl4Queue::renc_set_argument_table(renc, fs_args, MTLRenderStages::Fragment);
+            fs_table_bound = true;
+        }
 
         // Conservative dilate path (object + mesh stages).
         if let Some((dilate, dispatch, _ib_buf)) = dilate_plan {
-            let os_bound =
+            let _os_dirty =
                 StaticSamplers::with_args(d.pipeline.vs_static.as_ref(), &d.root.0, |root| {
-                    mtl4.bind_root(os_args, root, res_heap, smp_heap)
-                });
-            if !os_bound {
-                return Err(());
-            }
+                    mtl4.bind_root_cached(
+                        os_args,
+                        &mut os_cache,
+                        root,
+                        res_heap_gpu,
+                        smp_heap_gpu,
+                    )
+                })
+                .ok_or(())?;
             match dispatch {
                 crate::conservative_dilate::DilateDrawDispatch::Direct(plan) => {
                     let mesh_u = crate::conservative_dilate::DilateUniforms::new(
@@ -5518,11 +5591,13 @@ fn encode_render_draws_mtl4(
                     Mtl4Queue::arg_set_address(os_args, info_gpu, UNIFORMS);
                     Mtl4Queue::arg_set_address(mesh_dilate_args, mesh_u_gpu, 0);
                     Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
+                    os_table_bound = true;
                     Mtl4Queue::renc_set_argument_table(
                         renc,
                         mesh_dilate_args,
                         MTLRenderStages::Mesh,
                     );
+                    mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
                         Mtl4Queue::barrier_stages(
                             renc,
@@ -5566,11 +5641,13 @@ fn encode_render_draws_mtl4(
                     Mtl4Queue::arg_set_address(os_args, info_gpu, UNIFORMS);
                     Mtl4Queue::arg_set_address(mesh_dilate_args, mesh_u_gpu, 0);
                     Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
+                    os_table_bound = true;
                     Mtl4Queue::renc_set_argument_table(
                         renc,
                         mesh_dilate_args,
                         MTLRenderStages::Mesh,
                     );
+                    mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
                         Mtl4Queue::barrier_stages(
                             renc,
@@ -5593,25 +5670,41 @@ fn encode_render_draws_mtl4(
 
         // Mesh (+ optional Object) draw path.
         if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
-            let ms_bound =
+            let ms_dirty =
                 StaticSamplers::with_args(d.pipeline.vs_static.as_ref(), &d.root.0, |root| {
-                    mtl4.bind_root(vs_ms_args, root, res_heap, smp_heap)
-                });
-            if !ms_bound {
-                return Err(());
+                    mtl4.bind_root_cached(
+                        vs_ms_args,
+                        &mut vs_ms_cache,
+                        root,
+                        res_heap_gpu,
+                        smp_heap_gpu,
+                    )
+                })
+                .ok_or(())?;
+            if ms_dirty || mesh_table_bound != 1 {
+                Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Mesh);
+                mesh_table_bound = 1;
             }
-            Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Mesh);
             if m.object {
                 let object = d.object_root.as_ref().unwrap_or(&d.root);
-                let os_bound = StaticSamplers::with_args(
+                let os_dirty = StaticSamplers::with_args(
                     d.pipeline.object_static.as_ref(),
                     &object.0,
-                    |obj_root| mtl4.bind_root(os_args, obj_root, res_heap, smp_heap),
-                );
-                if !os_bound {
-                    return Err(());
+                    |obj_root| {
+                        mtl4.bind_root_cached(
+                            os_args,
+                            &mut os_cache,
+                            obj_root,
+                            res_heap_gpu,
+                            smp_heap_gpu,
+                        )
+                    },
+                )
+                .ok_or(())?;
+                if os_dirty || !os_table_bound {
+                    Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
+                    os_table_bound = true;
                 }
-                Mtl4Queue::renc_set_argument_table(renc, os_args, MTLRenderStages::Object);
             }
             let indirect_addr = d.indirect.map(|(ab, title)| match (gated_gpu, gates[k]) {
                 (Some(base), Some(off)) => base + off as u64,
@@ -5660,19 +5753,28 @@ fn encode_render_draws_mtl4(
         }
 
         // Standard Vertex draw path.
-        let vs_bound =
+        let mut vs_dirty =
             StaticSamplers::with_args(d.pipeline.vs_static.as_ref(), &d.root.0, |root| {
-                mtl4.bind_root(vs_ms_args, root, res_heap, smp_heap)
-            });
-        if !vs_bound {
-            return Err(());
-        }
+                mtl4.bind_root_cached(
+                    vs_ms_args,
+                    &mut vs_ms_cache,
+                    root,
+                    res_heap_gpu,
+                    smp_heap_gpu,
+                )
+            })
+            .ok_or(())?;
         for &(slot, b, title) in &d.vertex_buffers {
             let idx = VERTEX_BUFFERS + slot;
             if idx >= 31 {
                 return Err(());
             }
-            Mtl4Queue::arg_set_address(vs_ms_args, b.gpu_address_at(title), idx);
+            let vb_addr = b.gpu_address_at(title);
+            if last_vb[idx] != Some(vb_addr) {
+                Mtl4Queue::arg_set_address(vs_ms_args, vb_addr, idx);
+                last_vb[idx] = Some(vb_addr);
+                vs_dirty = true;
+            }
         }
         let prim = match d.topology {
             Topology::Triangles | Topology::Rectangles => MTLPrimitiveType::Triangle,
@@ -5686,16 +5788,27 @@ fn encode_render_draws_mtl4(
                 (Some(base), Some(off)) => base + off as u64,
                 _ => ab.gpu_address_at(title),
             };
-            Mtl4Queue::arg_set_address(vs_ms_args, ind_gpu, DRAW_ARGUMENTS);
+            if last_vs_draw_args != Some(ind_gpu) {
+                Mtl4Queue::arg_set_address(vs_ms_args, ind_gpu, DRAW_ARGUMENTS);
+                last_vs_draw_args = Some(ind_gpu);
+                vs_dirty = true;
+            }
             match (d.call, d.index_buffer) {
                 (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
                 (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
-                    Mtl4Queue::arg_set_address(
-                        vs_ms_args,
-                        mtl4.index_type_gpu_address(0),
-                        UNIFORMS,
-                    );
-                    Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                    if last_index_type != Some(0) {
+                        Mtl4Queue::arg_set_address(
+                            vs_ms_args,
+                            mtl4.index_type_gpu_address(0),
+                            UNIFORMS,
+                        );
+                        last_index_type = Some(0);
+                        vs_dirty = true;
+                    }
+                    if vs_dirty || !vs_table_bound {
+                        Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                        vs_table_bound = true;
+                    }
                     let emit = |renc: *mut std::ffi::c_void| {
                         Mtl4Queue::renc_draw_primitives_indirect(renc, prim, ind_gpu);
                         frame_time::count(Metric::Draws, 1);
@@ -5716,22 +5829,30 @@ fn encode_render_draws_mtl4(
                 (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
                     let width = if wide { 4usize } else { 2usize };
                     let off = title as usize - b.base as usize;
-                    let ib_gpu = b.buf.gpuAddress() + off as u64;
+                    let ib_gpu = b.gpu_address_at(title);
                     if ib_gpu % width as u64 != 0 {
                         return Err(());
                     }
-                    let ib_len = b.buf.length().saturating_sub(off) & !(width - 1);
+                    let ib_len = b.len.saturating_sub(off) & !(width - 1);
                     let index_type = if wide {
                         MTLIndexType::UInt32
                     } else {
                         MTLIndexType::UInt16
                     };
-                    Mtl4Queue::arg_set_address(
-                        vs_ms_args,
-                        mtl4.index_type_gpu_address(if wide { 2 } else { 1 }),
-                        UNIFORMS,
-                    );
-                    Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                    let it_code = if wide { 2u16 } else { 1u16 };
+                    if last_index_type != Some(it_code) {
+                        Mtl4Queue::arg_set_address(
+                            vs_ms_args,
+                            mtl4.index_type_gpu_address(it_code),
+                            UNIFORMS,
+                        );
+                        last_index_type = Some(it_code);
+                        vs_dirty = true;
+                    }
+                    if vs_dirty || !vs_table_bound {
+                        Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                        vs_table_bound = true;
+                    }
                     let emit = |renc: *mut std::ffi::c_void| {
                         Mtl4Queue::renc_draw_indexed_indirect(
                             renc, prim, index_type, ib_gpu, ib_len, ind_gpu,
@@ -5794,8 +5915,16 @@ fn encode_render_draws_mtl4(
                 ];
                 let dp_gpu = mtl4.tlab_copy_or_overflow(pod_bytes(&dp)).ok_or(())?;
                 Mtl4Queue::arg_set_address(vs_ms_args, dp_gpu, DRAW_ARGUMENTS);
-                Mtl4Queue::arg_set_address(vs_ms_args, mtl4.index_type_gpu_address(0), UNIFORMS);
-                Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                last_vs_draw_args = Some(dp_gpu);
+                vs_dirty = true;
+                if last_index_type != Some(0) {
+                    Mtl4Queue::arg_set_address(vs_ms_args, mtl4.index_type_gpu_address(0), UNIFORMS);
+                    last_index_type = Some(0);
+                }
+                if vs_dirty || !vs_table_bound {
+                    Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                    vs_table_bound = true;
+                }
                 let emit = |renc: *mut std::ffi::c_void| {
                     Mtl4Queue::renc_draw_primitives(
                         renc,
@@ -5841,13 +5970,13 @@ fn encode_render_draws_mtl4(
                 };
                 let width = if wide { 4usize } else { 2usize };
                 let off = title as usize - b.base as usize + first_index as usize * width;
-                let raw_ib_gpu = b.buf.gpuAddress() + off as u64;
+                let raw_ib_gpu = b.gpu_address_at(title) + (first_index as usize * width) as u64;
                 let (ib_gpu, ib_len) = if raw_ib_gpu % width as u64 != 0 {
                     if b.buf.storageMode() != MTLStorageMode::Shared {
                         return Err(());
                     }
                     let need = (index_count as usize).checked_mul(width).ok_or(())?;
-                    let avail = b.buf.length().saturating_sub(off);
+                    let avail = b.len.saturating_sub(off);
                     let copy_len = need.min(avail);
                     let (dst_gpu, dst_ptr) = mtl4.tlab_alloc_or_overflow(need).ok_or(())?;
                     // SAFETY: shared index buffer; copy `copy_len` bytes into 16B-aligned TLAB.
@@ -5862,7 +5991,7 @@ fn encode_render_draws_mtl4(
                     }
                     (dst_gpu, need)
                 } else {
-                    (raw_ib_gpu, b.buf.length().saturating_sub(off) & !(width - 1))
+                    (raw_ib_gpu, b.len.saturating_sub(off) & !(width - 1))
                 };
                 let dp: [u32; 5] = [
                     index_count,
@@ -5877,13 +6006,22 @@ fn encode_render_draws_mtl4(
                 } else {
                     MTLIndexType::UInt16
                 };
+                let it_code = if wide { 2u16 } else { 1u16 };
                 Mtl4Queue::arg_set_address(vs_ms_args, dp_gpu, DRAW_ARGUMENTS);
-                Mtl4Queue::arg_set_address(
-                    vs_ms_args,
-                    mtl4.index_type_gpu_address(if wide { 2 } else { 1 }),
-                    UNIFORMS,
-                );
-                Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                last_vs_draw_args = Some(dp_gpu);
+                vs_dirty = true;
+                if last_index_type != Some(it_code) {
+                    Mtl4Queue::arg_set_address(
+                        vs_ms_args,
+                        mtl4.index_type_gpu_address(it_code),
+                        UNIFORMS,
+                    );
+                    last_index_type = Some(it_code);
+                }
+                if vs_dirty || !vs_table_bound {
+                    Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
+                    vs_table_bound = true;
+                }
                 let emit = |renc: *mut std::ffi::c_void| {
                     Mtl4Queue::renc_draw_indexed(
                         renc,
@@ -5929,24 +6067,104 @@ pub(crate) fn flush_mtl4_open_batch_on_queue(queue: &Queue) -> bool {
     let Some(mtl4) = slot.as_mut() else {
         return false;
     };
-    if !mtl4.has_open_batch() {
+    let mut inner = mtl4.lock();
+    if !inner.has_open_batch() {
         return false;
     }
-    flush_mtl4_batch_commit(queue, mtl4, Vec::new(), 0, None).unwrap_or(false)
+    if let Some(batch) = inner.open_batch.as_mut()
+        && batch.reserved_order_seq == 0
+    {
+        batch.reserved_order_seq = queue.next_event_seq();
+        batch.m3_epoch = queue.m3_submit_epoch();
+        queue.clear_last_enc_render();
+    }
+    let qid_serial = inner.open_batch.as_ref().map(|b| (b.queue_id, b.serial));
+    let flushed = flush_mtl4_batch_commit(&mut inner).unwrap_or(false);
+    drop(inner);
+    if let Some((qid, serial)) = qid_serial {
+        crate::mtl4::unregister_open_batch_queue(qid, serial);
+    }
+    flushed
+}
+
+/// Flushes any open batched Metal 4 command buffer on `queue`, committing it to `queue.5`
+/// and advancing `queue.2` / `queue.3`, and accounts every uncommitted CB into `metal.committed`.
+pub(crate) fn flush_mtl4_open_batch_on_queue_counted(metal: &Metal, queue: &Queue) -> bool {
+    let mut slot = queue.5.borrow_mut();
+    let Some(mtl4) = slot.as_mut() else {
+        return false;
+    };
+    let mut inner = mtl4.lock();
+    let flushed = if inner.has_open_batch() {
+        if let Some(batch) = inner.open_batch.as_mut()
+            && batch.reserved_order_seq == 0
+        {
+            batch.reserved_order_seq = queue.next_event_seq();
+            batch.m3_epoch = queue.m3_submit_epoch();
+            queue.clear_last_enc_render();
+        }
+        let qid_serial = inner.open_batch.as_ref().map(|b| (b.queue_id, b.serial));
+        let ok = flush_mtl4_batch_commit(&mut inner).unwrap_or(false);
+        let n = inner.take_unaccounted_commits();
+        drop(inner);
+        if let Some((qid, serial)) = qid_serial {
+            crate::mtl4::unregister_open_batch_queue(qid, serial);
+        }
+        metal.note_mtl4_committed_cbs(n);
+        ok
+    } else {
+        let n = inner.take_unaccounted_commits();
+        drop(inner);
+        metal.note_mtl4_committed_cbs(n);
+        false
+    };
+    flushed
+}
+
+/// Flushes open batched Metal 4 command buffers on every OTHER queue (`qid != queue_id`),
+/// returning the number of committed CBs (already drained from `unaccounted_commits`).
+/// Never locks two queues simultaneously.
+pub(crate) fn flush_other_mtl4_open_batches_by_id(except_queue_id: usize) -> usize {
+    let others = crate::mtl4::snapshot_other_open_batch_queues(except_queue_id);
+    let mut flushed = 0usize;
+    for (qid, reg_serial, arc) in others {
+        let mut inner = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let batch_serial = inner.open_batch.as_ref().map(|b| b.serial);
+        if inner.has_open_batch() {
+            let _ = flush_mtl4_batch_commit(&mut inner);
+            flushed += inner.take_unaccounted_commits() as usize;
+            drop(inner);
+            crate::mtl4::unregister_open_batch_queue(qid, batch_serial.unwrap_or(reg_serial));
+        } else {
+            flushed += inner.take_unaccounted_commits() as usize;
+            drop(inner);
+            crate::mtl4::unregister_open_batch_queue(qid, reg_serial);
+        }
+    }
+    flushed
+}
+
+/// Flushes open batched Metal 4 command buffers on every queue other than `queue`.
+pub(crate) fn flush_other_mtl4_open_batches(queue: &Queue) -> usize {
+    let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+    flush_other_mtl4_open_batches_by_id(queue_id)
 }
 
 #[allow(clippy::type_complexity)]
-fn flush_mtl4_batch_commit(
-    queue: &Queue,
-    mtl4: &mut crate::mtl4::Mtl4Queue,
-    signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
-    title_signals_count: usize,
-    first_error: Option<String>,
+pub(crate) fn flush_mtl4_batch_commit(
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
 ) -> Result<bool, SubmitFailure> {
     let Some(mut batch) = mtl4.open_batch.take() else {
         return Ok(false);
     };
     let serial = batch.serial;
+    let queue_id = batch.queue_id;
+    let signal_pairs = batch.signal_pairs;
+    let title_signals_count = batch.title_signals_count;
+    let first_error = batch.first_error;
+    let order_event = batch.order_event;
+    let new_order_seq = batch.reserved_order_seq;
+    let m3_epoch = batch.m3_epoch;
     if let Some(cenc) = batch.open_compute_enc.take() {
         mtl4.close_encoder(cenc);
     }
@@ -5955,8 +6173,13 @@ fn flush_mtl4_batch_commit(
         // stop_gpu: CB still open — free allocator slot before CPU-recovering owed fills + signals.
         mtl4.abort_cb(batch.mark);
         drop(batch.serial_guard.take());
+        let mut events = Vec::with_capacity(signal_pairs.len() + usize::from(new_order_seq > 0));
+        if new_order_seq > 0 {
+            events.push((order_event, new_order_seq));
+        }
+        events.extend(signal_pairs);
         let owed = std::sync::Arc::new(Owed::from_fills(
-            signal_pairs,
+            events,
             batch.owed_fills,
             title_signals_count,
         ));
@@ -5982,9 +6205,9 @@ fn flush_mtl4_batch_commit(
     }
 
     let prior_order_seq = batch.prior_order_seq;
-    let new_order_seq = queue.next_event_seq();
+    debug_assert!(new_order_seq > 0, "OpenBatch must reserve queue.3 order_seq before commit");
     let mut events = Vec::with_capacity(signal_pairs.len() + 1);
-    events.push((queue.2.clone(), new_order_seq));
+    events.push((order_event.clone(), new_order_seq));
     events.extend(signal_pairs.iter().map(|(ev, raw)| (ev.clone(), *raw)));
 
     let owed = std::sync::Arc::new(Owed::from_fills(
@@ -5992,7 +6215,6 @@ fn flush_mtl4_batch_commit(
         batch.owed_fills,
         title_signals_count,
     ));
-    let queue_id = batch.queue_id;
     {
         let mut flying = flights();
         flying.push_back(Flight {
@@ -6031,8 +6253,8 @@ fn flush_mtl4_batch_commit(
             mtl4.wait_event(ev, *raw);
         }
     }
-    if prior_order_seq > 0 && !batch.same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
-        mtl4.wait_event(&queue.2, prior_order_seq);
+    if prior_order_seq > 0 && !batch.same_mtl4_prev && order_event.signaledValue() < prior_order_seq {
+        mtl4.wait_event(&order_event, prior_order_seq);
     }
 
     let owed_done = owed.clone();
@@ -6084,15 +6306,15 @@ fn flush_mtl4_batch_commit(
         notify_completion();
     });
     // Emit queue order + title fence signals before allocator-reclaim completion mark.
-    mtl4.signal_event(&queue.2, new_order_seq);
+    mtl4.signal_event(&order_event, new_order_seq);
     mtl4.set_last_order_seq(new_order_seq);
-    mtl4.set_last_m3_epoch(queue.m3_submit_epoch());
+    mtl4.set_last_m3_epoch(m3_epoch);
     mtl4.set_last_queue_stages(batch.cb_last_stages, batch.cb_ended_render_only);
-    queue.clear_last_enc_render();
     for (ev, raw) in &signal_pairs {
         mtl4.signal_event(ev, *raw);
     }
     mtl4.signal_completion(batch.mark);
+    mtl4.note_unaccounted_commit();
     drop(commit);
     crate::mtl4::note_mtl4_commit_count();
     match first_error {
@@ -6108,7 +6330,7 @@ fn flush_mtl4_batch_commit(
 /// Ensures an `MTL4ComputeCommandEncoder` is open on `batch`, inserting an intra-encoder
 /// stage barrier or cross-encoder queue barrier as needed. Returns `(enc, emitted_aliasing)`.
 fn ensure_compute_enc_mtl4(
-    mtl4: &mut crate::mtl4::Mtl4Queue,
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
     batch: &mut crate::mtl4::OpenBatch,
     before_stage: u64,
     needs_aliasing: bool,
@@ -6177,25 +6399,15 @@ fn ensure_compute_enc_mtl4(
 
 impl Metal {
     /// Bridge a persistent Metal 3 QFO fence (`queue.fence_started()`) onto `queue.2` on
-    /// `queue.0` before committing an MTL4 batch, then commit `mtl4.open_batch` with `signals`.
+    /// `queue.0` before committing an MTL4 batch, then commit `mtl4.open_batch` with its
+    /// accumulated signals.
     fn flush_mtl4_open_batch_locked(
         &self,
         queue: &Queue,
-        mtl4: &mut crate::mtl4::Mtl4Queue,
-        signals: &[(&crate::metal::Fence, u64)],
+        mtl4: &mut crate::mtl4::Mtl4QueueInner,
     ) -> Result<bool, SubmitFailure> {
         if !mtl4.has_open_batch() {
             return Ok(false);
-        }
-        let mut signal_pairs = Vec::with_capacity(signals.len());
-        let mut first_error: Option<String> = None;
-        for (f, v) in signals {
-            match f.encode_signal(&self.dev, *v) {
-                Ok(pairs) => signal_pairs.extend(pairs),
-                Err(e) => {
-                    first_error.get_or_insert_with(|| e.to_string());
-                }
-            }
         }
         if queue.fence_started() && RESIDENCY.changes().is_some() {
             let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
@@ -6286,11 +6498,26 @@ impl Metal {
             if let Some(batch) = mtl4.open_batch.as_mut() {
                 batch.prior_order_seq = bridge_seq;
                 batch.same_mtl4_prev = false;
+                batch.reserved_order_seq = 0;
             }
         }
-        let res = flush_mtl4_batch_commit(queue, mtl4, signal_pairs, signals.len(), first_error);
-        if res.is_ok() || res.as_ref().is_err_and(|e| e.committed) {
-            self.note_mtl4_committed_cb();
+        let qid_serial = if let Some(batch) = mtl4.open_batch.as_mut() {
+            if batch.reserved_order_seq == 0 {
+                batch.reserved_order_seq = queue.next_event_seq();
+                batch.m3_epoch = queue.m3_submit_epoch();
+                queue.clear_last_enc_render();
+            }
+            Some((batch.queue_id, batch.serial))
+        } else {
+            None
+        };
+        let res = flush_mtl4_batch_commit(mtl4);
+        if let Some((qid, serial)) = qid_serial {
+            crate::mtl4::unregister_open_batch_queue(qid, serial);
+        }
+        let n = mtl4.take_unaccounted_commits();
+        if n > 0 {
+            self.note_mtl4_committed_cbs(n);
             self.retire_gate_rings(work_mark());
         }
         res
@@ -6335,15 +6562,20 @@ impl Metal {
                 crate::mtl4::note_mtl4_fallback("zero_pass_qfo_fence_started");
                 return None;
             }
+            if !work.waits.is_empty() {
+                let other = flush_other_mtl4_open_batches(queue);
+                if other > 0 {
+                    self.note_mtl4_committed_cbs(other as u64);
+                    self.retire_gate_rings(work_mark());
+                }
+            }
             let mut mtl4_slot = queue.ensure_mtl4(self)?;
-            let mtl4 = mtl4_slot.as_mut()?;
+            let mtl4_q = mtl4_slot.as_mut()?;
+            let mut mtl4 = mtl4_q.lock();
+            self.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
             if mtl4.has_open_batch() {
-                match flush_mtl4_batch_commit(queue, mtl4, Vec::new(), 0, None) {
-                    Ok(true) => {
-                        self.note_mtl4_committed_cb();
-                        self.retire_gate_rings(work_mark());
-                    }
-                    Ok(false) => {}
+                match self.flush_mtl4_open_batch_locked(queue, &mut mtl4) {
+                    Ok(_) => {}
                     Err(e) => return Some(Err(e)),
                 }
             }
@@ -6484,241 +6716,258 @@ impl Metal {
             Vec::with_capacity(work.passes.len());
 
         let pool_ids = self.pool_set_ids.borrow();
-        for pass in work.passes {
-            prepared_clears.push(None);
-            match pass {
-                Pass::Compute(dispatches) => {
-                    for d in *dispatches {
-                        if d.indirect.is_some() || d.count.is_some() {
-                            has_indirect = true;
-                        }
-                        if d.pipeline.3 {
-                            has_hw_rt = true;
-                        }
-                        collector.retain_obj(&d.pipeline.0);
-                        collector.push_static_samplers(d.pipeline.1.as_ref());
-                        for b in &d.resources {
-                            collector.push_buf(b);
-                        }
-                        if let Some((b, _)) = d.indirect {
-                            collector.push_buf(b);
-                        }
-                        if let Some((b, _, _)) = d.count {
-                            collector.push_buf(b);
+        let empty_extra = FastSet::default();
+        {
+            let mtl4_ref = queue.5.borrow();
+            let mtl4_guard = mtl4_ref.as_ref().map(|q| q.lock());
+            let extra_ids = mtl4_guard
+                .as_ref()
+                .map_or(&empty_extra, |inner| inner.extra_ids());
+            for pass in work.passes {
+                prepared_clears.push(None);
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        for d in *dispatches {
+                            if d.indirect.is_some() || d.count.is_some() {
+                                has_indirect = true;
+                            }
+                            if d.pipeline.3 {
+                                has_hw_rt = true;
+                            }
+                            collector.retain_obj(&d.pipeline.0);
+                            collector.push_static_samplers(d.pipeline.1.as_ref(), extra_ids);
+                            for b in &d.resources {
+                                collector.push_buf(b, extra_ids);
+                            }
+                            if let Some((b, _)) = d.indirect {
+                                collector.push_buf(b, extra_ids);
+                            }
+                            if let Some((b, _, _)) = d.count {
+                                collector.push_buf(b, extra_ids);
+                            }
                         }
                     }
-                }
-                Pass::Blit(ops) => {
-                    for op in ops {
-                        match op {
-                            BlitOp::CopyDepthPlane {
-                                texture,
-                                color,
-                                size,
-                                row_pitch,
-                                ..
-                            } => {
-                                collector.push_tex(texture, &pool_ids);
-                                collector.push_tex(color, &pool_ids);
-                                if copy_back::blit_op_encodes_work(op) {
-                                    max_depth_scratch =
-                                        max_depth_scratch.max(row_pitch.saturating_mul(size[1]));
+                    Pass::Blit(ops) => {
+                        for op in ops {
+                            match op {
+                                BlitOp::CopyDepthPlane {
+                                    texture,
+                                    color,
+                                    size,
+                                    row_pitch,
+                                    ..
+                                } => {
+                                    collector.push_tex(texture, &pool_ids, extra_ids);
+                                    collector.push_tex(color, &pool_ids, extra_ids);
+                                    if copy_back::blit_op_encodes_work(op) {
+                                        max_depth_scratch =
+                                            max_depth_scratch.max(row_pitch.saturating_mul(size[1]));
+                                    }
+                                }
+                                BlitOp::Fill { dst, .. } => collector.push_buf(dst.0, extra_ids),
+                                BlitOp::Copy { src, dst, .. } => {
+                                    collector.push_buf(src.0, extra_ids);
+                                    collector.push_buf(dst.0, extra_ids);
+                                }
+                                BlitOp::CopyTexture { src, dst, .. } => {
+                                    collector.push_tex(src, &pool_ids, extra_ids);
+                                    collector.push_tex(dst, &pool_ids, extra_ids);
+                                }
+                                BlitOp::CopyBufferToTexture { src, dst, .. } => {
+                                    collector.push_buf(src.0, extra_ids);
+                                    collector.push_tex(dst, &pool_ids, extra_ids);
+                                }
+                                BlitOp::CopyTextureToBuffer { src, dst, .. } => {
+                                    collector.push_tex(src, &pool_ids, extra_ids);
+                                    collector.push_buf(dst.0, extra_ids);
                                 }
                             }
-                            BlitOp::Fill { dst, .. } => collector.push_buf(dst.0),
-                            BlitOp::Copy { src, dst, .. } => {
-                                collector.push_buf(src.0);
-                                collector.push_buf(dst.0);
-                            }
-                            BlitOp::CopyTexture { src, dst, .. } => {
-                                collector.push_tex(src, &pool_ids);
-                                collector.push_tex(dst, &pool_ids);
-                            }
-                            BlitOp::CopyBufferToTexture { src, dst, .. } => {
-                                collector.push_buf(src.0);
-                                collector.push_tex(dst, &pool_ids);
-                            }
-                            BlitOp::CopyTextureToBuffer { src, dst, .. } => {
-                                collector.push_tex(src, &pool_ids);
-                                collector.push_buf(dst.0);
-                            }
                         }
                     }
-                }
-                Pass::Render(rp) if render_on => {
-                    has_render = true;
-                    for c in &rp.color {
-                        collector.push_tex(c.texture, &pool_ids);
-                    }
-                    if let Some(dp) = &rp.depth {
-                        collector.push_tex(dp.texture, &pool_ids);
-                    }
-                    for d in &rp.draws {
-                        if d.topology == Topology::Rectangles
-                            && !matches!(d.call, DrawCall::Arrays { .. })
-                        {
-                            crate::mtl4::note_mtl4_fallback("rectangles_non_arrays");
-                            return None;
+                    Pass::Render(rp) if render_on => {
+                        has_render = true;
+                        for c in &rp.color {
+                            collector.push_tex(c.texture, &pool_ids, extra_ids);
                         }
-                        if d.indirect.is_some() || d.count.is_some() {
-                            has_indirect = true;
+                        if let Some(dp) = &rp.depth {
+                            collector.push_tex(dp.texture, &pool_ids, extra_ids);
                         }
-                        if d.pipeline.uses_hw_rt {
-                            has_hw_rt = true;
-                        }
-                        collector.retain_obj(&d.pipeline.pso);
-                        if let Some(ref m) = d.pipeline.mesh {
-                            for extra in &m.more {
-                                collector.retain_obj(extra);
-                            }
-                        }
-                        if let Some(ref dil) = d.pipeline.conservative_dilate {
-                            collector.retain_obj(&dil.pso);
-                            if let Some(ref p1) = dil.pso_1x {
-                                collector.retain_obj(p1);
-                            }
-                        }
-                        if let Some(ref dss) = d.pipeline.depth {
-                            collector.retain_obj(dss);
-                        }
-                        collector.push_static_samplers(d.pipeline.vs_static.as_ref());
-                        collector.push_static_samplers(d.pipeline.ps_static.as_ref());
-                        collector.push_static_samplers(d.pipeline.object_static.as_ref());
-                        for b in &d.resources {
-                            collector.push_buf(b);
-                        }
-                        for &(slot, b, _) in &d.vertex_buffers {
-                            if VERTEX_BUFFERS + slot >= 31 {
-                                crate::mtl4::note_mtl4_fallback("vb_slot_overflow");
+                        for d in &rp.draws {
+                            if d.topology == Topology::Rectangles
+                                && !matches!(d.call, DrawCall::Arrays { .. })
+                            {
+                                crate::mtl4::note_mtl4_fallback("rectangles_non_arrays");
                                 return None;
                             }
-                            collector.push_buf(b);
-                        }
-                        if let Some((b, title)) = d.index_buffer {
-                            if let DrawCall::Indexed {
-                                wide, first_index, ..
-                            } = d.call
-                            {
-                                let width = if wide { 4usize } else { 2usize };
-                                let extra = if d.indirect.is_some() {
-                                    0
-                                } else {
-                                    (first_index as usize).checked_mul(width)?
-                                };
-                                let off = (title as usize - b.base as usize).checked_add(extra)?;
-                                if (b.buf.gpuAddress() + off as u64) % width as u64 != 0
-                                    && (d.indirect.is_some()
-                                        || b.buf.storageMode() != MTLStorageMode::Shared)
-                                {
-                                    crate::mtl4::note_mtl4_fallback("misaligned_ib_indirect");
+                            if d.indirect.is_some() || d.count.is_some() {
+                                has_indirect = true;
+                            }
+                            if d.pipeline.uses_hw_rt {
+                                has_hw_rt = true;
+                            }
+                            collector.retain_obj(&d.pipeline.pso);
+                            if let Some(ref m) = d.pipeline.mesh {
+                                for extra in &m.more {
+                                    collector.retain_obj(extra);
+                                }
+                            }
+                            if let Some(ref dil) = d.pipeline.conservative_dilate {
+                                collector.retain_obj(&dil.pso);
+                                if let Some(ref p1) = dil.pso_1x {
+                                    collector.retain_obj(p1);
+                                }
+                            }
+                            if let Some(ref dss) = d.pipeline.depth {
+                                collector.retain_obj(dss);
+                            }
+                            collector.push_static_samplers(d.pipeline.vs_static.as_ref(), extra_ids);
+                            collector.push_static_samplers(d.pipeline.ps_static.as_ref(), extra_ids);
+                            collector
+                                .push_static_samplers(d.pipeline.object_static.as_ref(), extra_ids);
+                            for b in &d.resources {
+                                collector.push_buf(b, extra_ids);
+                            }
+                            for &(slot, b, _) in &d.vertex_buffers {
+                                if VERTEX_BUFFERS + slot >= 31 {
+                                    crate::mtl4::note_mtl4_fallback("vb_slot_overflow");
                                     return None;
                                 }
+                                collector.push_buf(b, extra_ids);
                             }
-                            collector.push_buf(b);
-                        }
-                        if let Some((b, _)) = d.indirect {
-                            collector.push_buf(b);
-                        }
-                        if let Some((b, _, _)) = d.count {
-                            collector.push_buf(b);
+                            if let Some((b, title)) = d.index_buffer {
+                                if let DrawCall::Indexed {
+                                    wide, first_index, ..
+                                } = d.call
+                                {
+                                    let width = if wide { 4usize } else { 2usize };
+                                    let extra = if d.indirect.is_some() {
+                                        0
+                                    } else {
+                                        (first_index as usize).checked_mul(width)?
+                                    };
+                                    let ib_gpu =
+                                        b.gpu_address_at(title).checked_add(extra as u64)?;
+                                    if ib_gpu % width as u64 != 0
+                                        && (d.indirect.is_some()
+                                            || b.buf.storageMode() != MTLStorageMode::Shared)
+                                    {
+                                        crate::mtl4::note_mtl4_fallback("misaligned_ib_indirect");
+                                        return None;
+                                    }
+                                }
+                                collector.push_buf(b, extra_ids);
+                            }
+                            if let Some((b, _)) = d.indirect {
+                                collector.push_buf(b, extra_ids);
+                            }
+                            if let Some((b, _, _)) = d.count {
+                                collector.push_buf(b, extra_ids);
+                            }
                         }
                     }
-                }
-                Pass::ClearColorRects {
-                    target,
-                    color,
-                    rects,
-                } if render_on => {
-                    let clip = |p, limit| usize::try_from(p).unwrap_or_default().min(limit);
-                    let (width, height) = (target.tex.width(), target.tex.height());
-                    let regions: Vec<_> = rects
-                        .iter()
-                        .filter_map(|r| {
-                            let (left, right) = (clip(r.left, width), clip(r.right, width));
-                            let (top, bottom) = (clip(r.top, height), clip(r.bottom, height));
-                            (left < right && top < bottom)
-                                .then(|| ([left, top, 0], [right - left, bottom - top, 1]))
-                        })
-                        .collect();
-                    if regions.is_empty() {
-                        continue;
-                    }
-                    if !matches!(
-                        target.tex.textureType(),
-                        MTLTextureType::Type2D | MTLTextureType::Type2DArray
-                    ) || target.tex.sampleCount() != 1
-                        || target.format.is_depth()
-                    {
-                        crate::mtl4::note_mtl4_fallback("clear_color_rects_invalid_target");
-                        return None;
-                    }
-                    let (max_w, max_h) = regions
-                        .iter()
-                        .fold((0, 0), |(w, h), (_, sz)| (w.max(sz[0]), h.max(sz[1])));
-                    let pf = target.meta.mtl_format;
-                    let scratch_w = max_w.next_power_of_two();
-                    let scratch_h = max_h.next_power_of_two();
-                    let cache_key = (pf.0, scratch_w, scratch_h);
-                    let scratch_tex = {
-                        let mut cache = self.clear_rect_scratch.borrow_mut();
-                        if !cache.contains_key(&cache_key) {
-                            let td = MTLTextureDescriptor::new();
-                            td.setPixelFormat(pf);
-                            td.setStorageMode(MTLStorageMode::Private);
-                            self.apply_texture_hazard(&td);
-                            td.setUsage(MTLTextureUsage::RenderTarget);
-                            // SAFETY: nonzero power-of-two dimensions validated above.
-                            unsafe {
-                                td.setWidth(scratch_w);
-                                td.setHeight(scratch_h);
-                            }
-                            let Some(tex) = self.dev.newTextureWithDescriptor(&td) else {
-                                crate::mtl4::note_mtl4_fallback("clear_rect_scratch_alloc");
-                                return None;
-                            };
-                            let scratch_root = Retained::as_ptr(&tex) as *const u8 as usize;
-                            let scratch_meta = TextureMeta::of(&tex);
-                            let made = Texture {
-                                tex,
-                                gpu_id: 0,
-                                root_ptr: scratch_root,
-                                can_write: false,
-                                format: target.format,
-                                meta: scratch_meta,
-                                alive: crate::metal::Alive::inert(),
-                                target_layers: 1,
-                                present_view: Default::default(),
-                                views: Default::default(),
-                            };
-                            if cache.len() >= CLEAR_SCRATCH_CAP {
-                                cache.clear();
-                            }
-                            cache.insert(cache_key, made);
+                    Pass::ClearColorRects {
+                        target,
+                        color,
+                        rects,
+                    } if render_on => {
+                        let clip = |p, limit| usize::try_from(p).unwrap_or_default().min(limit);
+                        let (width, height) = (target.meta.width, target.meta.height);
+                        let regions: Vec<_> = rects
+                            .iter()
+                            .filter_map(|r| {
+                                let (left, right) = (clip(r.left, width), clip(r.right, width));
+                                let (top, bottom) = (clip(r.top, height), clip(r.bottom, height));
+                                (left < right && top < bottom)
+                                    .then(|| ([left, top, 0], [right - left, bottom - top, 1]))
+                            })
+                            .collect();
+                        if regions.is_empty() {
+                            continue;
                         }
-                        cache.get(&cache_key).expect("scratch cached").tex.clone()
-                    };
-                    collector.push_tex(target, &pool_ids);
-                    collector.push_alloc(ProtocolObject::from_ref(&*scratch_tex), &scratch_tex);
-                    let rpd = MTL4RenderPassDescriptor::new();
-                    rpd.setRenderTargetWidth(scratch_w);
-                    rpd.setRenderTargetHeight(scratch_h);
-                    // SAFETY: color attachment 0 always exists.
-                    let ca = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-                    ca.setTexture(Some(&scratch_tex));
-                    ca.setLoadAction(MTLLoadAction::Clear);
-                    ca.setClearColor(parallel_submit::clamp_clear_color(pf, *color));
-                    ca.setStoreAction(MTLStoreAction::Store);
-                    *prepared_clears.last_mut().unwrap() = Some(PreparedClearRect {
-                        rpd,
-                        scratch: scratch_tex,
-                        regions,
-                    });
+                        if !matches!(
+                            target.meta.ty,
+                            MTLTextureType::Type2D | MTLTextureType::Type2DArray
+                        ) || target.meta.sample_count != 1
+                            || target.format.is_depth()
+                        {
+                            crate::mtl4::note_mtl4_fallback("clear_color_rects_invalid_target");
+                            return None;
+                        }
+                        let (max_w, max_h) = regions
+                            .iter()
+                            .fold((0, 0), |(w, h), (_, sz)| (w.max(sz[0]), h.max(sz[1])));
+                        let pf = target.meta.mtl_format;
+                        let scratch_w = max_w.next_power_of_two();
+                        let scratch_h = max_h.next_power_of_two();
+                        let cache_key = (pf.0, scratch_w, scratch_h);
+                        let scratch_tex = {
+                            let mut cache = self.clear_rect_scratch.borrow_mut();
+                            if !cache.contains_key(&cache_key) {
+                                let td = MTLTextureDescriptor::new();
+                                td.setPixelFormat(pf);
+                                td.setStorageMode(MTLStorageMode::Private);
+                                self.apply_texture_hazard(&td);
+                                td.setUsage(MTLTextureUsage::RenderTarget);
+                                // SAFETY: nonzero power-of-two dimensions validated above.
+                                unsafe {
+                                    td.setWidth(scratch_w);
+                                    td.setHeight(scratch_h);
+                                }
+                                let Some(tex) = self.dev.newTextureWithDescriptor(&td) else {
+                                    crate::mtl4::note_mtl4_fallback("clear_rect_scratch_alloc");
+                                    return None;
+                                };
+                                let scratch_root = Retained::as_ptr(&tex) as *const u8 as usize;
+                                let scratch_meta = TextureMeta::of(&tex);
+                                let made = Texture {
+                                    tex,
+                                    gpu_id: 0,
+                                    root_ptr: scratch_root,
+                                    can_write: false,
+                                    format: target.format,
+                                    meta: scratch_meta,
+                                    alive: crate::metal::Alive::inert(),
+                                    target_layers: 1,
+                                    present_view: Default::default(),
+                                    views: Default::default(),
+                                };
+                                if cache.len() >= CLEAR_SCRATCH_CAP {
+                                    cache.clear();
+                                }
+                                cache.insert(cache_key, made);
+                            }
+                            cache.get(&cache_key).expect("scratch cached").tex.clone()
+                        };
+                        collector.push_tex(target, &pool_ids, extra_ids);
+                        let scratch_alloc: &ProtocolObject<dyn MTLAllocation> =
+                            ProtocolObject::from_ref(&*scratch_tex);
+                        let scratch_key =
+                            scratch_alloc as *const ProtocolObject<dyn MTLAllocation> as *const ()
+                                as usize;
+                        if !extra_ids.contains(&scratch_key) {
+                            collector.push_alloc(scratch_alloc, &scratch_tex);
+                        }
+                        let rpd = MTL4RenderPassDescriptor::new();
+                        rpd.setRenderTargetWidth(scratch_w);
+                        rpd.setRenderTargetHeight(scratch_h);
+                        // SAFETY: color attachment 0 always exists.
+                        let ca = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+                        ca.setTexture(Some(&scratch_tex));
+                        ca.setLoadAction(MTLLoadAction::Clear);
+                        ca.setClearColor(parallel_submit::clamp_clear_color(pf, *color));
+                        ca.setStoreAction(MTLStoreAction::Store);
+                        *prepared_clears.last_mut().unwrap() = Some(PreparedClearRect {
+                            rpd,
+                            scratch: scratch_tex,
+                            regions,
+                        });
+                    }
+                    Pass::Upscale(up) if up.capture_only => {
+                        collector.push_tex(&up.depth, &pool_ids, extra_ids);
+                        collector.push_tex(&up.motion, &pool_ids, extra_ids);
+                    }
+                    _ => return None,
                 }
-                Pass::Upscale(up) if up.capture_only => {
-                    collector.push_tex(&up.depth, &pool_ids);
-                    collector.push_tex(&up.motion, &pool_ids);
-                }
-                _ => return None,
             }
         }
         drop(pool_ids);
@@ -6827,44 +7076,132 @@ impl Metal {
             Option<(Retained<MTL4RenderPassDescriptor>, (usize, usize), bool, bool)>,
         > = Vec::with_capacity(if has_render { work.passes.len() } else { 0 });
         if has_render {
+            let tbdr_elide = mtl4_tbdr_load_elide_enabled();
+            let mut cleared_colors = Mtl4ClearedColorTracker::default();
+            let mut coalesced_skip: Vec<bool> = vec![false; work.passes.len()];
             for (pass_idx, pass) in work.passes.iter().enumerate() {
-                if let Pass::Render(rp) = pass {
-                    let is_noop = parallel_submit::is_noop_empty_render_pass(
-                        rp.draws.len(),
-                        rp.color.iter().any(|c| c.clear.is_some()),
-                        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-                        rp.depth
-                            .as_ref()
-                            .is_some_and(|d| d.clear_stencil.is_some()),
-                        false,
-                    );
-                    if is_noop
-                        || dead_clear_only.get(pass_idx).copied().unwrap_or(false)
-                        || folded_away.get(pass_idx).copied().unwrap_or(false)
-                    {
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        if tbdr_elide && mtl4_compute_dispatches_may_write_textures(dispatches) {
+                            cleared_colors.clear_all();
+                        }
                         prepared_renders.push(None);
-                        continue;
                     }
-                    let elide = elides.get(pass_idx).copied().unwrap_or_default();
-                    match prepare_mtl4_render_pass_desc(&self.dev, rp, elide) {
-                        Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
-                            if let Some(clear_idxs) = folded_into.get(pass_idx) {
-                                for &ci in clear_idxs {
+                    Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Upscale(_) => {
+                        if tbdr_elide {
+                            cleared_colors.clear_all();
+                        }
+                        prepared_renders.push(None);
+                    }
+                    Pass::Render(rp) => {
+                        if coalesced_skip[pass_idx] {
+                            prepared_renders.push(None);
+                            continue;
+                        }
+                        let is_noop = parallel_submit::is_noop_empty_render_pass(
+                            rp.draws.len(),
+                            rp.color.iter().any(|c| c.clear.is_some()),
+                            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                            rp.depth
+                                .as_ref()
+                                .is_some_and(|d| d.clear_stencil.is_some()),
+                            false,
+                        );
+                        if is_noop
+                            || dead_clear_only.get(pass_idx).copied().unwrap_or(false)
+                            || folded_away.get(pass_idx).copied().unwrap_or(false)
+                        {
+                            prepared_renders.push(None);
+                            continue;
+                        }
+                        let folded_idxs = folded_into
+                            .get(pass_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        // Coalesce consecutive orphan same-geometry clear-only (0-draw) render passes
+                        // into ONE multi-attachment encoder (never merges passes with draws).
+                        if fold_clears_on
+                            && folded_idxs.is_empty()
+                            && parallel_submit::is_clear_only_render(rp)
+                        {
+                            let mut coalesce_end = work.passes.len();
+                            for k in (pass_idx + 1)..work.passes.len() {
+                                if dead_clear_only.get(k).copied().unwrap_or(false)
+                                    || folded_away.get(k).copied().unwrap_or(false)
+                                {
+                                    coalesce_end = k;
+                                    break;
+                                }
+                            }
+                            if let Some(run_end) = parallel_submit::plan_coalesced_clear_only(
+                                work.passes,
+                                pass_idx,
+                                coalesce_end,
+                            ) {
+                                let packed =
+                                    pack_coalesced_clear_only_mtl4(work.passes, pass_idx, run_end);
+                                match prepare_mtl4_render_pass_desc(
+                                    &self.dev,
+                                    &packed,
+                                    store_elide::StoreElide::default(),
+                                    &[None; 8],
+                                ) {
+                                    Ok(Some(res)) => {
+                                        if tbdr_elide {
+                                            for c in &packed.color {
+                                                if let Some(val) = c.clear {
+                                                    cleared_colors.record_clear(c.texture, val);
+                                                }
+                                            }
+                                        }
+                                        for k in (pass_idx + 1)..run_end {
+                                            coalesced_skip[k] = true;
+                                        }
+                                        prepared_renders.push(Some(res));
+                                        continue;
+                                    }
+                                    Ok(None) => {
+                                        for k in (pass_idx + 1)..run_end {
+                                            coalesced_skip[k] = true;
+                                        }
+                                        prepared_renders.push(None);
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        let elide = elides.get(pass_idx).copied().unwrap_or_default();
+                        let elide_clears = if tbdr_elide {
+                            cleared_colors.plan_elide_clears(rp, work.passes, folded_idxs)
+                        } else {
+                            [None; 8]
+                        };
+                        match prepare_mtl4_render_pass_desc(&self.dev, rp, elide, &elide_clears) {
+                            Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
+                                for &ci in folded_idxs {
                                     if let Pass::Render(clear) = &work.passes[ci] {
                                         apply_folded_clear_mtl4(&desc, clear, rp);
                                     }
                                 }
+                                if tbdr_elide {
+                                    cleared_colors.after_render(rp, work.passes, folded_idxs);
+                                }
+                                prepared_renders.push(Some((desc, rt_size, targetless, targetless_1x)));
                             }
-                            prepared_renders.push(Some((desc, rt_size, targetless, targetless_1x)));
-                        }
-                        Ok(None) => prepared_renders.push(None),
-                        Err(_) => {
-                            crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
-                            return None;
+                            Ok(None) => prepared_renders.push(None),
+                            Err(_) => {
+                                crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
+                                return None;
+                            }
                         }
                     }
-                } else {
-                    prepared_renders.push(None);
+                    _ => {
+                        prepared_renders.push(None);
+                    }
                 }
             }
         }
@@ -6974,25 +7311,57 @@ impl Metal {
             }
         }
 
-        let mut mtl4_slot = queue.ensure_mtl4(self)?;
-        let mtl4 = mtl4_slot.as_mut()?;
+        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        // Deadlock prevention: if any incoming wait is NOT already waited on or self-signaled
+        // inside this queue's own open batch, flush every OTHER queue's open batch BEFORE locking
+        // `queue` so any cross-queue signal we depend on is committed first.
+        let needs_other_queue_flush = if incoming_waits.is_empty() {
+            false
+        } else {
+            let mtl4_ref = queue.5.borrow();
+            match mtl4_ref.as_ref() {
+                Some(mtl4_q) => {
+                    let inner = mtl4_q.lock();
+                    match inner.open_batch.as_ref() {
+                        Some(b) => incoming_waits
+                            .iter()
+                            .any(|(ev, raw)| !b.wait_satisfied(ev, *raw)),
+                        None => true,
+                    }
+                }
+                None => true,
+            }
+        };
+        if needs_other_queue_flush {
+            let other_flushed = flush_other_mtl4_open_batches_by_id(queue_id);
+            if other_flushed > 0 {
+                self.note_mtl4_committed_cbs(other_flushed as u64);
+                self.retire_gate_rings(work_mark());
+            }
+        }
 
-        // Item 6: Pre-encode Open-CB Batching flush triggers (Triggers #1 & #3).
+        let mut mtl4_slot = queue.ensure_mtl4(self)?;
+        let mtl4_q = mtl4_slot.as_mut()?;
+        let mtl4_arc = mtl4_q.arc().clone();
+        let mut mtl4 = mtl4_q.lock();
+        self.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
+
+        // Pre-encode Open-CB Batching flush triggers: flush only on an unsatisfied external wait
+        // (same-queue self-signaled or already-waited events stay in the same CB), pass cap, or TLAB.
         let max_batch_passes = match self.passes_per_buffer {
             Some(p) if p > 0 => p.min(crate::mtl4::OPEN_BATCH_MAX_PASSES),
             _ => crate::mtl4::OPEN_BATCH_MAX_PASSES,
         };
         if let Some(ref b) = mtl4.open_batch {
-            let need_flush = !incoming_waits.is_empty()
+            let has_unsatisfied_wait = incoming_waits
+                .iter()
+                .any(|(ev, raw)| !b.wait_satisfied(ev, *raw));
+            let need_flush = has_unsatisfied_wait
                 || b.passes_encoded.saturating_add(work.passes.len()) >= max_batch_passes
                 || mtl4.slot_remaining_tlab() < crate::mtl4::OPEN_BATCH_MIN_TLAB_BYTES;
             if need_flush {
-                match flush_mtl4_batch_commit(queue, mtl4, Vec::new(), 0, None) {
-                    Ok(true) => {
-                        self.note_mtl4_committed_cb();
-                        self.retire_gate_rings(work_mark());
-                    }
-                    Ok(false) => {}
+                match self.flush_mtl4_open_batch_locked(queue, &mut mtl4) {
+                    Ok(_) => {}
                     Err(e) => return Some(Err(e)),
                 }
             }
@@ -7030,7 +7399,16 @@ impl Metal {
             } else {
                 0
             };
-            let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+            incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
+            let mut waited_events = FastMap::default();
+            for (ev, raw) in &incoming_waits {
+                let key = Retained::as_ptr(ev) as *const () as usize;
+                waited_events
+                    .entry(key)
+                    .and_modify(|w: &mut u64| *w = (*w).max(*raw))
+                    .or_insert(*raw);
+            }
+            let now = std::time::Instant::now();
             mtl4.open_batch = Some(crate::mtl4::OpenBatch {
                 mark,
                 serial,
@@ -7046,23 +7424,43 @@ impl Metal {
                 cb_ended_render_only: prev_q_render_only,
                 same_mtl4_prev,
                 prior_order_seq,
+                order_event: queue.2.clone(),
+                reserved_order_seq: 0,
+                m3_epoch: queue.m3_submit_epoch(),
                 waits: incoming_waits,
+                waited_events,
+                signal_pairs: Vec::new(),
+                title_signals_count: 0,
+                signaled_events: FastMap::default(),
+                first_error: None,
                 extra_allocs: Vec::new(),
                 seen_extra: Default::default(),
                 transient_ptrs: Vec::new(),
                 seen_transient: Default::default(),
                 seen_residency_sets: Default::default(),
+                seen_retained: Default::default(),
                 owed_fills: Vec::new(),
                 guest_pending: Vec::new(),
                 passes_encoded: 0,
                 trace_fails: self.trace_fails,
+                opened_at: now,
+                last_append_at: now,
             });
         }
 
         let mut batch = mtl4.open_batch.take().expect("open_batch initialized");
-        batch.add_extra_allocs(collector.extra_allocs);
+        // Commit newly-seen sticky allocations eagerly (0 commits in steady state) so `extra_ids`
+        // fast-path deduplicates subsequent submits inside the same OpenBatch.
+        if !collector.extra_allocs.is_empty() {
+            mtl4.ensure_extra_allocations(&collector.extra_allocs);
+        }
         batch.add_transient_ptrs(&collector.transient_ptrs);
-        mtl4.retain_batch_for_active_slot(collector.retained);
+        for obj in collector.retained {
+            let key = Retained::as_ptr(&obj) as *const () as usize;
+            if !mtl4.extra_ids().contains(&key) && batch.seen_retained.insert(key) {
+                mtl4.retain_for_active_slot(obj);
+            }
+        }
         for set in &heap_sets {
             mtl4.ensure_queue_residency_set(set);
         }
@@ -7087,8 +7485,12 @@ impl Metal {
             // `MTL4ComputeCommandEncoder` via `dispatch_threads` before `work.passes`.
             if !guest.is_empty() {
                 let [translate, compare, translate_compact] = guest_kernels.ok_or(())?;
-                let (enc, _) =
-                    ensure_compute_enc_mtl4(mtl4, &mut batch, crate::mtl4::STAGE_DISPATCH, false)?;
+                let (enc, _) = ensure_compute_enc_mtl4(
+                    &mut mtl4,
+                    &mut batch,
+                    crate::mtl4::STAGE_DISPATCH,
+                    false,
+                )?;
                 let mut prev_heap: Option<usize> = None;
                 for job in guest.iter() {
                     let heap_ptr = job.heap_ptr();
@@ -7149,7 +7551,7 @@ impl Metal {
                         }
                         let needs_aliasing = first_compute_needs_aliasing(dispatches);
                         let (enc, emitted_first_aliasing) = ensure_compute_enc_mtl4(
-                            mtl4,
+                            &mut mtl4,
                             &mut batch,
                             crate::mtl4::STAGE_DISPATCH,
                             needs_aliasing,
@@ -7161,6 +7563,9 @@ impl Metal {
                         let mut wave_end = 0usize;
                         let mut wave_gate_out_gpu: u64 = 0;
                         let mut wave_gate_idx = 0usize;
+                        let mut last_pso: Option<usize> = None;
+                        let mut compute_arg_cache = crate::mtl4::StageArgCache::default();
+                        let mut compute_table_bound = false;
                         for (i, &(d, before)) in active.iter().enumerate() {
                             let planned_scope = planned.planned_scope[i];
                             if before.is_set()
@@ -7240,11 +7645,13 @@ impl Metal {
                                         .tlab_copy_or_overflow(pod_bytes(&trace_words))
                                         .ok_or(())?;
                                     crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
+                                    last_pso = None;
                                     crate::mtl4::Mtl4Queue::arg_set_address(args, tbl_gpu, 20);
                                     crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 22);
                                     crate::mtl4::Mtl4Queue::arg_set_address(args, trace_gpu, 24);
                                     crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 25);
                                     crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+                                    compute_table_bound = false;
                                     let width = n_recs.min(64);
                                     crate::mtl4::Mtl4Queue::dispatch_direct(
                                         enc,
@@ -7263,9 +7670,15 @@ impl Metal {
                                 }
                                 wave_end = end;
                             }
-                            crate::mtl4::Mtl4Queue::set_pipeline(enc, &d.pipeline.0);
+                            let pso_ptr = Retained::as_ptr(&d.pipeline.0) as *const () as usize;
+                            if last_pso != Some(pso_ptr) {
+                                crate::mtl4::Mtl4Queue::set_pipeline(enc, &d.pipeline.0);
+                                last_pso = Some(pso_ptr);
+                            }
+                            let res_heap_gpu = d.heaps.resource.map_or(0, |h| h.gpu_address);
+                            let smp_heap_gpu = d.heaps.sampler.map_or(0, |h| h.gpu_address);
                             let hw_rt_off = d.pipeline.3.then_some(d.pipeline.4).flatten();
-                            let bound = if let (Some(offset), Some(ring_idx)) =
+                            let dirty = if let (Some(offset), Some(ring_idx)) =
                                 (hw_rt_off, rt_ring_idx)
                             {
                                 StaticSamplers::with_args(
@@ -7286,11 +7699,12 @@ impl Metal {
                                                         &(base_slot as u32).to_le_bytes(),
                                                     );
                                                 }
-                                                mtl4.bind_root(
+                                                mtl4.bind_root_cached(
                                                     args,
+                                                    &mut compute_arg_cache,
                                                     scratch,
-                                                    d.heaps.resource.map(|h| &**h.buf()),
-                                                    d.heaps.sampler.map(|h| &**h.buf()),
+                                                    res_heap_gpu,
+                                                    smp_heap_gpu,
                                                 )
                                             },
                                         )
@@ -7301,19 +7715,21 @@ impl Metal {
                                     d.pipeline.1.as_ref(),
                                     &d.root.0,
                                     |root| {
-                                        mtl4.bind_root(
+                                        mtl4.bind_root_cached(
                                             args,
+                                            &mut compute_arg_cache,
                                             root,
-                                            d.heaps.resource.map(|h| &**h.buf()),
-                                            d.heaps.sampler.map(|h| &**h.buf()),
+                                            res_heap_gpu,
+                                            smp_heap_gpu,
                                         )
                                     },
                                 )
-                            };
-                            if !bound {
-                                return Err(());
                             }
-                            crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+                            .ok_or(())?;
+                            if dirty || !compute_table_bound {
+                                crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+                                compute_table_bound = true;
+                            }
                             if d.indirect.is_some() {
                                 let at = (wave_gate_idx * GATE_STRIDE) as u64;
                                 wave_gate_idx += 1;
@@ -7342,13 +7758,13 @@ impl Metal {
                             continue;
                         }
                         let (enc, _) = ensure_compute_enc_mtl4(
-                            mtl4,
+                            &mut mtl4,
                             &mut batch,
                             crate::mtl4::STAGE_BLIT,
                             false,
                         )?;
                         let Some(had_any_op) = self.encode_blit_mtl4(
-                            mtl4,
+                            &mut mtl4,
                             &mut batch,
                             enc,
                             ops,
@@ -7388,13 +7804,13 @@ impl Metal {
                         } else {
                             let pso = gates_pso.ok_or(())?;
                             let (cenc, _) = ensure_compute_enc_mtl4(
-                                mtl4,
+                                &mut mtl4,
                                 &mut batch,
                                 crate::mtl4::STAGE_DISPATCH,
                                 false,
                             )?;
                             let out_gpu = encode_render_gates_mtl4(
-                                mtl4,
+                                &mut mtl4,
                                 cenc,
                                 pso,
                                 &records,
@@ -7451,7 +7867,7 @@ impl Metal {
                             batch.pending_aliasing = false;
                         }
                         encode_render_draws_mtl4(
-                            mtl4,
+                            &mut mtl4,
                             renc,
                             &rp.draws,
                             &gates,
@@ -7505,7 +7921,7 @@ impl Metal {
 
                         // Copy each clipped rect & layer from `prep.scratch` to `target` on compute/blit.
                         let (cenc, _) = ensure_compute_enc_mtl4(
-                            mtl4,
+                            &mut mtl4,
                             &mut batch,
                             crate::mtl4::STAGE_BLIT,
                             false,
@@ -7540,7 +7956,7 @@ impl Metal {
                     }
                     Pass::Upscale(up) if up.capture_only => {
                         let (cenc, _) = ensure_compute_enc_mtl4(
-                            mtl4,
+                            &mut mtl4,
                             &mut batch,
                             crate::mtl4::STAGE_BLIT,
                             false,
@@ -7599,12 +8015,12 @@ impl Metal {
             }
             // Prior batched submits already succeeded into `batch`; flush them instead of aborting.
             mtl4.open_batch = Some(batch);
-            let _ = self.flush_mtl4_open_batch_locked(queue, mtl4, &[]);
+            let _ = self.flush_mtl4_open_batch_locked(queue, &mut mtl4);
             crate::mtl4::note_mtl4_fallback("encode_error_append");
             return None;
         }
 
-        // Accumulate CPU-recovery fills, take guest ownership, and advance pass count.
+        // Accumulate CPU-recovery fills, take guest ownership, encode signals, and advance pass count.
         let mut has_fill = false;
         for pass in work.passes {
             if let Pass::Blit(ops) = pass {
@@ -7624,8 +8040,23 @@ impl Metal {
         if !guest.is_empty() {
             batch.guest_pending.extend(std::mem::take(guest));
         }
+        for (f, v) in work.signals {
+            match f.encode_signal(&self.dev, *v) {
+                Ok(pairs) => {
+                    for (ev, raw) in pairs {
+                        batch.record_signal_pair(ev, raw);
+                    }
+                }
+                Err(e) => {
+                    batch.first_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        batch.title_signals_count = batch
+            .title_signals_count
+            .saturating_add(work.signals.len());
         batch.passes_encoded = batch.passes_encoded.saturating_add(work.passes.len());
-        mtl4.open_batch = Some(batch);
+        batch.last_append_at = std::time::Instant::now();
 
         if frame_time::enabled() {
             if had_any_compute {
@@ -7662,19 +8093,29 @@ impl Metal {
                 .set(self.gate_dispatches.get() + gate_dispatches_count);
         }
 
-        // Trigger #2: Immediately flush after encoding if `work.signals` is non-empty, if a
-        // `BlitOp::Fill` (`WriteValueImmediate` cross-queue sync) was encoded, if batching is
-        // disabled, or if leaving QFO (`queue.fence_started()`).
+        // Flush immediately only when batching is disabled, a `BlitOp::Fill` (`WriteValueImmediate`)
+        // was encoded, leaving QFO (`queue.fence_started()`), or a signal error occurred.
+        // Otherwise accumulate `work.signals` inside `OpenBatch` and arm the idle watchdog.
         let must_flush = !crate::mtl4::mtl4_batch_enabled()
-            || !work.signals.is_empty()
             || has_fill
-            || queue.fence_started();
+            || queue.fence_started()
+            || batch.first_error.is_some();
         if must_flush {
-            match self.flush_mtl4_open_batch_locked(queue, mtl4, work.signals) {
+            mtl4.open_batch = Some(batch);
+            match self.flush_mtl4_open_batch_locked(queue, &mut mtl4) {
                 Ok(_) => Some(Ok(())),
                 Err(e) => Some(Err(e)),
             }
         } else {
+            if batch.reserved_order_seq == 0 {
+                batch.reserved_order_seq = queue.next_event_seq();
+                batch.m3_epoch = queue.m3_submit_epoch();
+                queue.clear_last_enc_render();
+            }
+            let batch_serial = batch.serial;
+            mtl4.open_batch = Some(batch);
+            drop(mtl4);
+            crate::mtl4::register_open_batch_queue(queue_id, batch_serial, &mtl4_arc);
             Some(Ok(()))
         }
     }
@@ -7684,7 +8125,7 @@ impl Metal {
     /// `Blit -> Blit` barriers on overlapping ranges, texture blits, and scratch round-trips.
     fn encode_blit_mtl4(
         &self,
-        mtl4: &mut crate::mtl4::Mtl4Queue,
+        mtl4: &mut crate::mtl4::Mtl4QueueInner,
         batch: &mut crate::mtl4::OpenBatch,
         enc: *mut std::ffi::c_void,
         ops: &[BlitOp<'_, Metal>],
@@ -8308,9 +8749,15 @@ impl Metal {
             return res;
         }
         // Flush any open batched Metal 4 CB BEFORE falling back to Metal 3 so GPU order holds.
-        if flush_mtl4_open_batch_on_queue(queue) {
-            self.note_mtl4_committed_cb();
+        if flush_mtl4_open_batch_on_queue_counted(self, queue) {
             self.retire_gate_rings(work_mark());
+        }
+        if !work.waits.is_empty() {
+            let other = flush_other_mtl4_open_batches(queue);
+            if other > 0 {
+                self.note_mtl4_committed_cbs(other as u64);
+                self.retire_gate_rings(work_mark());
+            }
         }
         // Every remaining path submits via Metal 3 (async, parallel, or sync — including 0-pass
         // and elided no-op renders). Bump the M3 epoch so the next Metal 4 submit cannot treat
