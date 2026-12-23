@@ -5697,8 +5697,19 @@ impl Metal {
                     Ok(())
                 }
                 Pass::Render(rp) => {
-                    let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    let is_noop = parallel_submit::is_noop_empty_render_pass(
+                        rp.draws.len(),
+                        rp.color.iter().any(|c| c.clear.is_some()),
+                        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                        rp.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some()),
+                        false,
+                    );
+                    if is_noop && !rp.barrier_before && self.samples.borrow().is_none() {
+                        Ok(())
+                    } else {
+                        let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    }
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);

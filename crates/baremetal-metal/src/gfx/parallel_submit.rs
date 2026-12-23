@@ -3625,10 +3625,34 @@ fn heap_access_may_read_or_touch_textures(access: &crate::backend::HeapAccess<'_
         || !access.ranges_complete
 }
 
+/// Minimum `(width, height)` across all attachments of `rp` (effective Metal render area).
+/// A `LoadAction::Clear` only clears the full texture when `t.width == area.0 && t.height == area.1`.
+#[inline]
+fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
+    let mut area = (usize::MAX, usize::MAX);
+    for t in rp
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.iter().map(|d| d.texture))
+    {
+        area = (area.0.min(t.tex.width()), area.1.min(t.tex.height()));
+    }
+    area
+}
+
+/// True when `tex` may be aliased through raw buffer or `MTLHeap` memory (cannot cross a
+/// `buffer_only` compute gap safely for store/clear elision).
+#[inline]
+fn tex_may_alias_buffer_or_heap(tex: &Texture) -> bool {
+    tex.tex.buffer().is_some() || MTLResource::heap(&*tex.tex).is_some()
+}
+
 /// O(N) backward liveness scan over `passes[start..end]` returning `(kill_color_mask, kill_depth,
 /// kill_stencil)` per local index. Only marks `DontCare` when a later pass in the same CB slice
-/// fully clears the exact same `(attachment_key, target_layers)` subresource and zero intervening
-/// passes read textures, run blits/ambient/upscale, or load/alias that root texture.
+/// fully clears the exact same `(attachment_key, target_layers)` subresource at full texture
+/// extent and zero intervening passes read textures, run blits/ambient/upscale, alias buffer/heap
+/// backing across compute, or load/alias that root texture.
 fn plan_cross_gap_store_elide(
     passes: &[Pass<'_, Metal>],
     ambient_passes: &[Option<ambient::PreparedAmbient>],
@@ -3640,28 +3664,40 @@ fn plan_cross_gap_store_elide(
     if n == 0 {
         return out;
     }
-    let mut cleared_color: Vec<(AttId, usize)> = Vec::with_capacity(8);
-    let mut cleared_depth: Vec<(AttId, usize)> = Vec::with_capacity(4);
-    let mut cleared_stencil: Vec<(AttId, usize)> = Vec::with_capacity(4);
+    // `(att_id, target_layers, aliased_buffer_or_heap)`
+    let mut cleared_color: Vec<(AttId, usize, bool)> = Vec::with_capacity(8);
+    let mut cleared_depth: Vec<(AttId, usize, bool)> = Vec::with_capacity(4);
+    let mut cleared_stencil: Vec<(AttId, usize, bool)> = Vec::with_capacity(4);
 
-    let clear_all = |cc: &mut Vec<(AttId, usize)>,
-                     cd: &mut Vec<(AttId, usize)>,
-                     cs: &mut Vec<(AttId, usize)>| {
+    let clear_all = |cc: &mut Vec<(AttId, usize, bool)>,
+                     cd: &mut Vec<(AttId, usize, bool)>,
+                     cs: &mut Vec<(AttId, usize, bool)>| {
         cc.clear();
         cd.clear();
         cs.clear();
     };
-    let drop_root = |set: &mut Vec<(AttId, usize)>, root: usize| {
-        set.retain(|&(id, _)| id.0 != root);
+    let drop_aliased = |cc: &mut Vec<(AttId, usize, bool)>,
+                        cd: &mut Vec<(AttId, usize, bool)>,
+                        cs: &mut Vec<(AttId, usize, bool)>| {
+        cc.retain(|&(_, _, aliased)| !aliased);
+        cd.retain(|&(_, _, aliased)| !aliased);
+        cs.retain(|&(_, _, aliased)| !aliased);
     };
-    let insert_exact = |set: &mut Vec<(AttId, usize)>, id: AttId, layers: usize| {
-        // Evict any other view of the same root so partial/aliased views never collide.
-        set.retain(|&(existing, _)| existing.0 != id.0);
-        if set.len() >= CROSS_GAP_LIVENESS_CAP {
-            set.clear();
-        }
-        set.push((id, layers));
+    let drop_root = |set: &mut Vec<(AttId, usize, bool)>, root: usize| {
+        set.retain(|&(id, _, _)| id.0 != root);
     };
+    let contains_exact = |set: &[(AttId, usize, bool)], id: AttId, layers: usize| {
+        set.iter().any(|&(eid, el, _)| eid == id && el == layers)
+    };
+    let insert_exact =
+        |set: &mut Vec<(AttId, usize, bool)>, id: AttId, layers: usize, aliased: bool| {
+            // Evict any other view of the same root so partial/aliased views never collide.
+            set.retain(|&(existing, _, _)| existing.0 != id.0);
+            if set.len() >= CROSS_GAP_LIVENESS_CAP {
+                set.clear();
+            }
+            set.push((id, layers, aliased));
+        };
 
     for local in (0..n).rev() {
         let idx = start + local;
@@ -3682,6 +3718,9 @@ fn plan_cross_gap_store_elide(
                     .any(|d| heap_access_may_read_or_touch_textures(&d.heap_access))
                 {
                     clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
+                } else {
+                    // Even a `buffer_only` compute pass can read buffer-backed or heap-placed textures.
+                    drop_aliased(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
                 }
             }
             Pass::Render(rp) => {
@@ -3698,18 +3737,22 @@ fn plan_cross_gap_store_elide(
                 let mut color_mask = 0u8;
                 if !dup_root {
                     for (i, c) in rp.color.iter().enumerate().take(8) {
-                        let key = (attachment_key(c.texture), c.texture.target_layers);
-                        if cleared_color.contains(&key) {
+                        if contains_exact(
+                            &cleared_color,
+                            attachment_key(c.texture),
+                            c.texture.target_layers,
+                        ) {
                             color_mask |= 1 << i;
                         }
                     }
                 }
                 let (kill_depth, kill_stencil) = if let Some(d) = rp.depth.as_ref() {
-                    let key = (attachment_key(d.texture), d.texture.target_layers);
-                    let kd = cleared_depth.contains(&key);
+                    let id = attachment_key(d.texture);
+                    let layers = d.texture.target_layers;
+                    let kd = contains_exact(&cleared_depth, id, layers);
                     let has_stencil =
                         d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
-                    let ks = has_stencil && cleared_stencil.contains(&key);
+                    let ks = has_stencil && contains_exact(&cleared_stencil, id, layers);
                     (kd, ks)
                 } else {
                     (false, false)
@@ -3724,6 +3767,9 @@ fn plan_cross_gap_store_elide(
                 {
                     clear_all(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
                 } else {
+                    if !rp.draws.is_empty() {
+                        drop_aliased(&mut cleared_color, &mut cleared_depth, &mut cleared_stencil);
+                    }
                     for c in &rp.color {
                         if c.clear.is_none() {
                             drop_root(&mut cleared_color, attachment_key(c.texture).0);
@@ -3742,26 +3788,34 @@ fn plan_cross_gap_store_elide(
                     }
                 }
 
-                // Step C (Clear load actions at start of pass): record full exact subresource clears.
+                // Step C (Clear load actions at start of pass): record only FULL-EXTENT clears
+                // (`t.width == min_w && t.height == min_h` — a smaller co-bound attachment clips
+                // Metal's clear rectangle and leaves the outer region live).
+                let area = render_pass_min_area(rp);
+                let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
                 for c in &rp.color {
-                    if c.clear.is_some() {
+                    if c.clear.is_some() && fits(c.texture) {
                         insert_exact(
                             &mut cleared_color,
                             attachment_key(c.texture),
                             c.texture.target_layers,
+                            tex_may_alias_buffer_or_heap(c.texture),
                         );
                     }
                 }
-                if let Some(d) = rp.depth.as_ref() {
+                if let Some(d) = rp.depth.as_ref()
+                    && fits(d.texture)
+                {
                     let id = attachment_key(d.texture);
                     let layers = d.texture.target_layers;
+                    let aliased = tex_may_alias_buffer_or_heap(d.texture);
                     if d.clear.is_some() {
-                        insert_exact(&mut cleared_depth, id, layers);
+                        insert_exact(&mut cleared_depth, id, layers, aliased);
                     }
                     if d.clear_stencil.is_some()
                         && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
                     {
-                        insert_exact(&mut cleared_stencil, id, layers);
+                        insert_exact(&mut cleared_stencil, id, layers, aliased);
                     }
                 }
             }
@@ -3777,6 +3831,8 @@ pub(super) fn adjacent_clear_color_kill_mask(
     let Some(Pass::Render(nrp)) = next else {
         return 0;
     };
+    let next_area = render_pass_min_area(nrp);
+    let fits_next = |t: &Texture| t.tex.width() == next_area.0 && t.tex.height() == next_area.1;
     for i in 0..rp.color.len() {
         let ki = attachment_key(rp.color[i].texture);
         for c in rp.color.iter().skip(i + 1) {
@@ -3789,7 +3845,7 @@ pub(super) fn adjacent_clear_color_kill_mask(
     let mut mask = 0u8;
     for (i, c) in rp.color.iter().enumerate().take(8) {
         if nrp.color.iter().any(|nc| {
-            same_attachment_tex(nc.texture, c.texture) && nc.clear.is_some()
+            same_attachment_tex(nc.texture, c.texture) && nc.clear.is_some() && fits_next(nc.texture)
         }) {
             mask |= 1 << i;
         }
@@ -3810,7 +3866,11 @@ pub(super) fn adjacent_clear_kills_depth_stencil(
     let Some(nd) = nrp.depth.as_ref() else {
         return (false, false);
     };
-    if !same_attachment_tex(d.texture, nd.texture) {
+    let next_area = render_pass_min_area(nrp);
+    if !same_attachment_tex(d.texture, nd.texture)
+        || nd.texture.tex.width() != next_area.0
+        || nd.texture.tex.height() != next_area.1
+    {
         return (false, false);
     }
     (nd.clear.is_some(), nd.clear_stencil.is_some())
@@ -3905,8 +3965,9 @@ fn is_clear_only_render(rp: &RenderPass<'_, Metal>) -> bool {
 
 type AttId = (usize, u64, u64, u64, u64, u64, u64);
 
-/// O(N) mark clear-only passes whose every cleared attachment is overwritten by a later full
-/// clear before any texture-touching work (buffer-only compute/blit gaps are transparent).
+/// O(N) mark clear-only passes whose every cleared attachment is overwritten by a later full-extent
+/// clear of the exact same `(attachment_key, target_layers)` before any texture-touching work
+/// (buffer-only compute/blit gaps are transparent except for buffer-backed/heap-placed textures).
 fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) -> Vec<bool> {
     let n = end.saturating_sub(start);
     if n == 0 {
@@ -3915,17 +3976,36 @@ fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) ->
     let mut need = vec![0u8; n];
     let mut got = vec![0u8; n];
     let mut is_co = vec![false; n];
-    // Pending uncleared clears: (att_id, kind, local_idx). kind: 0=color, 1=depth, 2=stencil.
-    let mut pending: Vec<(AttId, u8, usize)> = Vec::with_capacity(8);
+    // Pending uncleared clears: `(att_id, target_layers, aliased, kind, local_idx)`.
+    // kind: 0=color, 1=depth, 2=stencil.
+    let mut pending: Vec<(AttId, usize, bool, u8, usize)> = Vec::with_capacity(8);
 
-    let drop_id = |pending: &mut Vec<(AttId, u8, usize)>, id: AttId| {
-        pending.retain(|&(a, _, _)| a != id);
+    let drop_root = |pending: &mut Vec<(AttId, usize, bool, u8, usize)>, root: usize| {
+        pending.retain(|&(a, _, _, _, _)| a.0 != root);
     };
-    let prove = |pending: &mut Vec<(AttId, u8, usize)>, got: &mut [u8], id: AttId, kind: u8| {
-        if let Some(i) = pending.iter().position(|&(a, k, _)| a == id && k == kind) {
-            let (_, _, local) = pending.swap_remove(i);
-            if let Some(g) = got.get_mut(local) {
-                *g = g.saturating_add(1);
+    let drop_root_kind =
+        |pending: &mut Vec<(AttId, usize, bool, u8, usize)>, root: usize, kind: u8| {
+            pending.retain(|&(a, _, _, k, _)| !(a.0 == root && k == kind));
+        };
+    let prove = |pending: &mut Vec<(AttId, usize, bool, u8, usize)>,
+                 got: &mut [u8],
+                 id: AttId,
+                 layers: usize,
+                 kind: u8| {
+        // Exact `(att_id, target_layers)` match proves the prior clear dead; any other view on the
+        // same root cannot be proven dead and must be dropped so it stays alive.
+        let mut i = 0;
+        while i < pending.len() {
+            let (a, l, _, k, local) = pending[i];
+            if a == id && l == layers && k == kind {
+                pending.swap_remove(i);
+                if let Some(g) = got.get_mut(local) {
+                    *g = g.saturating_add(1);
+                }
+            } else if a.0 == id.0 && k == kind {
+                pending.swap_remove(i);
+            } else {
+                i += 1;
             }
         }
     };
@@ -3937,23 +4017,24 @@ fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) ->
             }
             Pass::Blit(ops) => {
                 for op in ops {
-                    let ids: [Option<AttId>; 2] = match op {
+                    let roots: [Option<usize>; 2] = match op {
                         BlitOp::Copy { .. } | BlitOp::Fill { .. } => [None, None],
                         BlitOp::CopyTexture { src, dst, .. } => {
-                            [Some(attachment_key(src)), Some(attachment_key(dst))]
+                            [Some(attachment_key(src).0), Some(attachment_key(dst).0)]
                         }
                         BlitOp::CopyBufferToTexture { dst, .. } => {
-                            [Some(attachment_key(dst)), None]
+                            [Some(attachment_key(dst).0), None]
                         }
                         BlitOp::CopyTextureToBuffer { src, .. } => {
-                            [Some(attachment_key(src)), None]
+                            [Some(attachment_key(src).0), None]
                         }
-                        BlitOp::CopyDepthPlane { texture, color, .. } => {
-                            [Some(attachment_key(texture)), Some(attachment_key(color))]
-                        }
+                        BlitOp::CopyDepthPlane { texture, color, .. } => [
+                            Some(attachment_key(texture).0),
+                            Some(attachment_key(color).0),
+                        ],
                     };
-                    for id in ids.into_iter().flatten() {
-                        drop_id(&mut pending, id);
+                    for root in roots.into_iter().flatten() {
+                        drop_root(&mut pending, root);
                     }
                 }
             }
@@ -3963,28 +4044,33 @@ fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) ->
                     .any(|d| heap_access_may_touch_textures(&d.heap_access))
                 {
                     pending.clear();
+                } else {
+                    pending.retain(|&(_, _, aliased, _, _)| !aliased);
                 }
             }
             Pass::Render(rp) => {
+                let area = render_pass_min_area(rp);
+                let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
                 for c in &rp.color {
                     let id = attachment_key(c.texture);
-                    if c.clear.is_some() {
-                        prove(&mut pending, &mut got, id, 0);
+                    if c.clear.is_some() && fits(c.texture) {
+                        prove(&mut pending, &mut got, id, c.texture.target_layers, 0);
                     } else {
-                        drop_id(&mut pending, id);
+                        drop_root(&mut pending, id.0);
                     }
                 }
                 if let Some(d) = &rp.depth {
                     let id = attachment_key(d.texture);
-                    if d.clear.is_some() {
-                        prove(&mut pending, &mut got, id, 1);
+                    let full = fits(d.texture);
+                    if d.clear.is_some() && full {
+                        prove(&mut pending, &mut got, id, d.texture.target_layers, 1);
                     } else {
-                        pending.retain(|&(a, k, _)| !(a == id && k == 1));
+                        drop_root_kind(&mut pending, id.0, 1);
                     }
-                    if d.clear_stencil.is_some() {
-                        prove(&mut pending, &mut got, id, 2);
+                    if d.clear_stencil.is_some() && full {
+                        prove(&mut pending, &mut got, id, d.texture.target_layers, 2);
                     } else if d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
-                        pending.retain(|&(a, k, _)| !(a == id && k == 2));
+                        drop_root_kind(&mut pending, id.0, 2);
                     }
                 }
                 if rp
@@ -3993,6 +4079,8 @@ fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) ->
                     .any(|d| heap_access_may_touch_textures(&d.heap_access))
                 {
                     pending.clear();
+                } else if !rp.draws.is_empty() {
+                    pending.retain(|&(_, _, aliased, _, _)| !aliased);
                 }
                 if is_clear_only_render(rp) {
                     is_co[local] = true;
@@ -4000,21 +4088,28 @@ fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end: usize) ->
                     for c in &rp.color {
                         if c.clear.is_some() {
                             let id = attachment_key(c.texture);
-                            pending.retain(|&(a, k, _)| !(a == id && k == 0));
-                            pending.push((id, 0, local));
+                            drop_root_kind(&mut pending, id.0, 0);
+                            pending.push((
+                                id,
+                                c.texture.target_layers,
+                                tex_may_alias_buffer_or_heap(c.texture),
+                                0,
+                                local,
+                            ));
                             count = count.saturating_add(1);
                         }
                     }
                     if let Some(d) = &rp.depth {
                         let id = attachment_key(d.texture);
+                        let aliased = tex_may_alias_buffer_or_heap(d.texture);
                         if d.clear.is_some() {
-                            pending.retain(|&(a, k, _)| !(a == id && k == 1));
-                            pending.push((id, 1, local));
+                            drop_root_kind(&mut pending, id.0, 1);
+                            pending.push((id, d.texture.target_layers, aliased, 1, local));
                             count = count.saturating_add(1);
                         }
                         if d.clear_stencil.is_some() {
-                            pending.retain(|&(a, k, _)| !(a == id && k == 2));
-                            pending.push((id, 2, local));
+                            drop_root_kind(&mut pending, id.0, 2);
+                            pending.push((id, d.texture.target_layers, aliased, 2, local));
                             count = count.saturating_add(1);
                         }
                     }
@@ -4033,27 +4128,38 @@ fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Me
     if !clear.draws.is_empty() || (clear.color.is_empty() && clear.depth.is_none()) {
         return false;
     }
-    let mut area = (usize::MAX, usize::MAX);
-    for t in next
+    let area = render_pass_min_area(next);
+    let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
+    // Ignore untouched (`clear: None`) slots on the 0-draw clear pass. Every cleared color slot
+    // must match an identical MTLTexture in `next` at full extent; if `next` already clears a
+    // subset of those slots, `apply_folded_clear` keeps `next`'s later clear intact.
+    let mut forwarded_any_color = false;
+    let mut cleared_any_color = false;
+    let colors_ok = clear
         .color
         .iter()
-        .map(|c| c.texture)
-        .chain(next.depth.iter().map(|d| d.texture))
-    {
-        area = (area.0.min(t.tex.width()), area.1.min(t.tex.height()));
-    }
-    let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
-    let colors_ok = clear.color.iter().all(|c| {
-        c.clear.is_some()
-            && fits(c.texture)
-            && next
+        .filter(|c| c.clear.is_some())
+        .all(|c| {
+            cleared_any_color = true;
+            if !fits(c.texture) {
+                return false;
+            }
+            let Some(n) = next
                 .color
                 .iter()
-                .any(|n| n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture))
-    });
-    // Per-plane fold: complementary depth/stencil clears OK; apply_folded_clear writes only present planes.
+                .find(|n| tex_ptr(n.texture) == tex_ptr(c.texture))
+            else {
+                return false;
+            };
+            if n.clear.is_none() {
+                forwarded_any_color = true;
+            }
+            true
+        });
+    // Per-plane fold: complementary depth/stencil clears OK; same-plane depth/stencil collision rejected.
     let depth_ok = match (&clear.depth, &next.depth) {
         (None, _) => true,
+        (Some(c), _) if c.clear.is_none() && c.clear_stencil.is_none() => true,
         (Some(c), Some(n)) => {
             tex_ptr(c.texture) == tex_ptr(n.texture)
                 && fits(c.texture)
@@ -4062,7 +4168,11 @@ fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Me
         }
         (Some(_), None) => false,
     };
-    colors_ok && depth_ok
+    let cleared_any_depth = clear
+        .depth
+        .as_ref()
+        .is_some_and(|d| d.clear.is_some() || d.clear_stencil.is_some());
+    colors_ok && depth_ok && (forwarded_any_color || cleared_any_depth || !cleared_any_color)
 }
 
 fn plan_multi_clear_fold(
@@ -4613,7 +4723,8 @@ fn apply_folded_clear(
     for c in &clear.color {
         let Some(v) = c.clear else { continue };
         for (i, n) in rp.color.iter().enumerate() {
-            if tex_ptr(n.texture) == tex_ptr(c.texture) {
+            // Preserve `rp`'s own clear when `n.clear.is_some()` (later clear wins).
+            if n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture) {
                 // SAFETY: colour attachment index below 8.
                 let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
                 a.setLoadAction(MTLLoadAction::Clear);
@@ -4624,12 +4735,16 @@ fn apply_folded_clear(
     if let (Some(cd), Some(nd)) = (&clear.depth, &rp.depth)
         && tex_ptr(cd.texture) == tex_ptr(nd.texture)
     {
-        if let Some(v) = cd.clear {
+        if let Some(v) = cd.clear
+            && nd.clear.is_none()
+        {
             let da = desc.depthAttachment();
             da.setLoadAction(MTLLoadAction::Clear);
             da.setClearDepth(f64::from(v));
         }
-        if let Some(v) = cd.clear_stencil {
+        if let Some(v) = cd.clear_stencil
+            && nd.clear_stencil.is_none()
+        {
             let sa = desc.stencilAttachment();
             sa.setLoadAction(MTLLoadAction::Clear);
             sa.setClearStencil(u32::from(v));
@@ -4647,10 +4762,14 @@ fn folded_depth_stencil_values(
         if let (Some(cd), Some(nd)) = (&clear.depth, &next.depth)
             && tex_ptr(cd.texture) == tex_ptr(nd.texture)
         {
-            if let Some(v) = cd.clear {
+            if let Some(v) = cd.clear
+                && nd.clear.is_none()
+            {
                 depth = Some(v);
             }
-            if let Some(v) = cd.clear_stencil {
+            if let Some(v) = cd.clear_stencil
+                && nd.clear_stencil.is_none()
+            {
                 stencil = Some(v);
             }
         }
@@ -4667,7 +4786,7 @@ fn folded_color_clear_values(
         for c in &clear.color {
             let Some(v) = c.clear else { continue };
             for (i, n) in next.color.iter().enumerate() {
-                if tex_ptr(n.texture) == tex_ptr(c.texture) {
+                if n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture) {
                     out[i] = Some(v);
                 }
             }
@@ -8248,6 +8367,237 @@ mod cross_gap_store_elide_tests {
             (0, false, false),
             "clearing only slice 0 of a 2-layer array texture must not kill the full array's Store"
         );
+
+        // (d) Clipped render area: co-binding a smaller attachment clips Metal's clear rectangle -> keeps Store.
+        let mut ld = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        ld.render_target = true;
+        let large = m.create_texture(&ld).unwrap();
+        let clipped = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &large, clear: None }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![
+                    ColorTarget { texture: &large, clear: Some([0.0; 4]) },
+                    ColorTarget { texture: &color, clear: Some([0.0; 4]) },
+                ],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert_eq!(
+            plan_cross_gap_store_elide(&clipped, &[], 0, clipped.len())[0],
+            (0, false, false),
+            "clipped clear with smaller co-bound attachment must not kill 16x16 Store"
+        );
+
+        // (e) Buffer-backed texture across a `buffer_only` compute gap -> keeps Store (compute can read the backing buffer).
+        let (buf, base) = m.host_buffer(4096).unwrap();
+        let mut btd = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        btd.render_target = true;
+        let buf_tex = m.create_texture_over_memory(&buf, base, &btd, 256).unwrap();
+        let buf_backed_gap = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &buf_tex, clear: None }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Compute(std::slice::from_ref(&d_buf)),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &buf_tex, clear: Some([0.0; 4]) }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert_eq!(
+            plan_cross_gap_store_elide(&buf_backed_gap, &[], 0, buf_backed_gap.len())[0],
+            (0, false, false),
+            "buffer-backed texture must not elide Store across a buffer_only compute gap"
+        );
+
+        // (f) plan_dead_clear_only: layer-count mismatch (clearing slice 0 after clearing 2-layer array)
+        //     must NOT mark the 2-layer clear dead.
+        let arr_dead = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &arr_tex, clear: Some([0.2; 4]) }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &slice0, clear: Some([0.8; 4]) }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert_eq!(
+            plan_dead_clear_only(&arr_dead, 0, arr_dead.len()),
+            vec![false, false],
+            "slice-0 clear must not mark a 2-layer array clear dead"
+        );
+    }
+
+    /// Real Metal GPU parity test: folding a clear-only pass (including an untouched `clear: None`
+    /// slot and an overwritten `clear: Some` slot on `next`) into the following render pass must
+    /// produce bit-for-bit identical RGBA8 pixels to running both passes separately.
+    #[test]
+    fn gpu_folded_clear_with_untouched_and_overwritten_slots_bit_exact() {
+        use baremetal_backend::resources::{BlitOp, GraphicsBackend, PassSubmission};
+
+        let Ok(m) = Metal::new() else { return };
+        let q = m.create_queue().unwrap();
+        let rt_a_unfolded = rt_tex(&m);
+        let rt_b_unfolded = rt_tex(&m);
+        let rt_a_folded = rt_tex(&m);
+        let rt_b_folded = rt_tex(&m);
+
+        let (read_buf, read_base) = m.host_buffer(4096).unwrap();
+
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\n\
+                     fragment float4 f() { return float4(1,0,0,1); }",
+                ),
+                None,
+            )
+            .unwrap();
+        let pd = objc2_metal::MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v")).as_deref());
+        pd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("f")).as_deref());
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(objc2_metal::MTLPixelFormat::RGBA8Unorm);
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(1)
+                .setPixelFormat(objc2_metal::MTLPixelFormat::RGBA8Unorm);
+        }
+        let pso = crate::gfx::RenderPipeline::test_msl(
+            m.dev.newRenderPipelineStateWithDescriptor_error(&pd).unwrap(),
+        );
+        let mk_draw = || baremetal_backend::resources::Draw {
+            pipeline: &pso,
+            topology: baremetal_backend::resources::Topology::Triangles,
+            state: baremetal_backend::resources::DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: buf_only_access(),
+            call: baremetal_backend::resources::DrawCall::Arrays {
+                vertex_count: 0, // 0-vertex draw: proves clear load actions alone, bit-for-bit
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        };
+
+        // Clear pass: clears A to (0.1, 0.2, 0.3, 1.0) and B to (0.4, 0.6, 0.8, 1.0).
+        // Next pass: overwrites A with (0.9, 0.5, 0.25, 1.0) and loads B (`clear: None`).
+        let run_pair = |a: &Texture, b: &Texture, fold: bool| -> (Vec<u8>, Vec<u8>) {
+            let p_clear = RenderPass {
+                color: vec![
+                    ColorTarget { texture: a, clear: Some([0.1, 0.2, 0.3, 1.0]) },
+                    ColorTarget { texture: b, clear: Some([0.4, 0.6, 0.8, 1.0]) },
+                ],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            };
+            let p_draw = RenderPass {
+                color: vec![
+                    ColorTarget { texture: a, clear: Some([0.9, 0.5, 0.25, 1.0]) },
+                    ColorTarget { texture: b, clear: None },
+                ],
+                depth: None,
+                draws: vec![mk_draw()],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            };
+            assert!(
+                clear_fold_compatible(&p_clear, &p_draw),
+                "clear pass with an overwritten slot on next must be fold-compatible"
+            );
+            set_clear_fold_for_test(Some(fold));
+            let blit_a = vec![BlitOp::CopyTextureToBuffer {
+                src: a,
+                src_mip: 0,
+                src_slice: 0,
+                src_origin: [0, 0, 0],
+                size: [8, 8, 1],
+                dst: (&read_buf, read_base),
+                len: 256,
+                row_pitch: 32,
+                slice_pitch: 256,
+            }];
+            let blit_b = vec![BlitOp::CopyTextureToBuffer {
+                src: b,
+                src_mip: 0,
+                src_slice: 0,
+                src_origin: [0, 0, 0],
+                size: [8, 8, 1],
+                dst: (&read_buf, unsafe { read_base.add(256) }),
+                len: 256,
+                row_pitch: 32,
+                slice_pitch: 256,
+            }];
+            let fence = m.create_fence(0).unwrap();
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[
+                        Pass::Render(p_clear),
+                        Pass::Render(p_draw),
+                        Pass::Blit(blit_a),
+                        Pass::Blit(blit_b),
+                    ],
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+            set_clear_fold_for_test(None);
+            assert!(m.wait(&fence, 1, 5_000));
+            let out_a = unsafe { std::slice::from_raw_parts(read_base, 256).to_vec() };
+            let out_b = unsafe { std::slice::from_raw_parts(read_base.add(256), 256).to_vec() };
+            (out_a, out_b)
+        };
+
+        let (ua, ub) = run_pair(&rt_a_unfolded, &rt_b_unfolded, false);
+        let (fa, fb) = run_pair(&rt_a_folded, &rt_b_folded, true);
+        assert_eq!(fa, ua, "folded clear must preserve next pass's overwritten color A bit-for-bit");
+        assert_eq!(fb, ub, "folded clear must preserve forwarded clear color B bit-for-bit");
+        assert_ne!(fa[0], fb[0], "A and B must carry distinct clear colors");
     }
 }
 
