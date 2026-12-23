@@ -4645,6 +4645,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 let mirrored = hoist_stamps.then(|| heap.mirrored.borrow());
                 let pending = (hoist_stamps && guest_heap).then(|| heap.pending_mirror.borrow());
+                let slot_views = hoist_stamps.then(|| heap.slot_has_views.borrow());
+                let cleared_zero = hoist_stamps.then(|| heap.cleared_zero.borrow());
+                let foreign_miss = self.foreign_miss.borrow();
+                let cz_skip = cleared_zero_skip_enabled();
                 for (_, index, handle, readable, want) in &ops[run_start..run_end] {
                     self.clean_tables.invalidate(heap.start, *index, *index + 1);
                     let (record, guest) = if *readable {
@@ -4690,6 +4694,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         };
                         (record, slot)
                     };
+                    let mut cleared_guest = false;
                     if let Some(guest_state) = guest_state.as_deref_mut() {
                         if guest_descriptors::unpublished_direct(record, guest.as_ref()) {
                             continue;
@@ -4732,26 +4737,61 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 continue;
                             }
                             GuestClaim::TypedPromoted => continue,
-                            GuestClaim::ClearAndCpu => to_clear.push(*index),
+                            GuestClaim::ClearAndCpu => {
+                                to_clear.push(*index);
+                                cleared_guest = true;
+                            }
                             GuestClaim::Cpu => {}
                         }
                     }
-                    let skip = if let Some(mirrored) = mirrored.as_ref() {
-                        let current = if crate::descriptor::is_direct_guest_record(&record) {
-                            false
-                        } else if let Some(stamp) = mirrored.get(index) {
-                            stamp.record == record && self.stamp_current(stamp, memory, epoch)
+                    let direct_guest = crate::descriptor::is_direct_guest_record(&record);
+                    let (current, has_stamp) = if let Some(mirrored) = mirrored.as_ref() {
+                        match mirrored.get(index) {
+                            Some(stamp) => (
+                                !direct_guest
+                                    && stamp.record == record
+                                    && self.stamp_current(stamp, memory, epoch),
+                                true,
+                            ),
+                            None => (false, false),
+                        }
+                    } else if self.mirror_current(heap, *index, record, memory, epoch) {
+                        (true, true)
+                    } else {
+                        (false, heap.mirrored.borrow().contains_key(index))
+                    };
+                    let skip = if current {
+                        true
+                    } else if !has_stamp && !direct_guest {
+                        if record == [0; 12] || is_freelist_slot(&record, heap.count) {
+                            true
+                        } else if record[..4] != view_tag {
+                            let slot_has_views = match slot_views.as_ref() {
+                                Some(sv) => sv
+                                    .get(*index >> 6)
+                                    .is_some_and(|w| w & (1u64 << (*index & 63)) != 0),
+                                None => heap.slot_has_views(*index),
+                            };
+                            if slot_has_views {
+                                false
+                            } else if cleared_guest {
+                                // `clear_guest_entry` below clears backend, side tables & cleared_zero.
+                                true
+                            } else {
+                                let is_cz = cz_skip
+                                    && match cleared_zero.as_ref() {
+                                        Some(cz) => cz
+                                            .get(*index >> 6)
+                                            .is_some_and(|w| w & (1u64 << (*index & 63)) != 0),
+                                        None => heap.is_cleared_zero(*index),
+                                    };
+                                is_cz || foreign_miss.contains(&record)
+                            }
                         } else {
                             false
-                        };
-                        current
-                            || ((record == [0; 12] || is_freelist_slot(&record, heap.count))
-                                && !mirrored.contains_key(index))
-                    } else if self.mirror_current(heap, *index, record, memory, epoch) {
-                        true
+                        }
                     } else {
-                        (record == [0; 12] || is_freelist_slot(&record, heap.count))
-                            && !heap.mirrored.borrow().contains_key(index)
+                        false
                     };
                     if skip {
                         if self.trace_mirrors {
@@ -5312,6 +5352,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         to_clear.clear();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
         let has_pending = !pending.is_empty();
+        let slot_views = heap.slot_has_views.borrow();
+        let cleared_zero = heap.cleared_zero.borrow();
+        let foreign_miss = self.foreign_miss.borrow();
+        let cz_skip = cleared_zero_skip_enabled();
         for index in indices {
             let (record, _, guest) = record_of(index);
             #[cfg(target_os = "macos")]
@@ -5368,27 +5412,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             let non_view = record[..4] != view_tag;
-            let slot_has_views = heap.slot_has_views(index);
-            if cleared_zero_skip_enabled()
-                && cleared_zero_non_view_skip(
-                    &record,
-                    has_stamp.is_some(),
-                    direct_guest,
-                    cleared_guest,
-                    heap.is_cleared_zero(index),
-                    slot_has_views,
-                )
-            {
-                continue;
-            }
-            if non_view
-                && has_stamp.is_none()
-                && !direct_guest
-                && !cleared_guest
-                && !slot_has_views
-                && self.foreign_miss_hit(&record)
-            {
-                continue;
+            let slot_has_views = slot_views
+                .get(index >> 6)
+                .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+            if has_stamp.is_none() && !direct_guest && !slot_has_views {
+                if cleared_guest
+                    && non_view
+                    && (!has_pending || !pending.contains_key(&index))
+                {
+                    // `clear_guest_entry` below clears backend, side tables & cleared_zero.
+                    continue;
+                }
+                if !cleared_guest {
+                    if cz_skip {
+                        let is_cz = cleared_zero
+                            .get(index >> 6)
+                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                        if cleared_zero_non_view_skip(
+                            &record,
+                            false,
+                            false,
+                            false,
+                            is_cz,
+                            false,
+                        ) {
+                            continue;
+                        }
+                    }
+                    if non_view && foreign_miss.contains(&record) {
+                        continue;
+                    }
+                }
             }
             // Foreign/empty non-view pending: skip without Quick::General. Direct guest: never.
             let already_pending = if !has_pending || direct_guest || cleared_guest {
@@ -5468,7 +5522,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 quick.push((index, record, kind));
             }
         }
-        drop((mirrored, pending, views, guest_state));
+        drop((mirrored, pending, views, guest_state, slot_views, cleared_zero, foreign_miss));
         for &index in &to_clear {
             self.clear_guest_entry(heap, index);
         }
@@ -6036,12 +6090,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 };
                 // Under `BAREMETAL_OFFLOCK_PREP=1` / `BAREMETAL_TITLE_SPLIT=1`, release `TITLE`
-                // under `PREP_GATE` while the 6 persistent workers read volatile heap records,
-                // revalidate stamps atomically, and pre-resolve `mirror_cache` hits. When neither
-                // switch is on, `with_title_unlocked` calls `helpers::run` inline with zero overhead.
-                let ran_parallel = super::glue::with_title_unlocked(|| {
+                // under `PREP_GATE` around large parallel scans (>= 512 slots) while the 6
+                // persistent workers read volatile heap records, revalidate stamps atomically, and
+                // pre-resolve `mirror_cache` hits. Smaller spans skip the lock/gate bounce.
+                let ran_parallel = if super::offlock_prep::should_unlock_parallel_remirror(
+                    super::offlock_prep::unlock_enabled(),
+                    total_slots,
+                ) {
+                    super::glue::with_title_unlocked(|| super::textures::helpers::run(&work))
+                } else {
                     super::textures::helpers::run(&work)
-                });
+                };
                 if ran_parallel {
                     if any_guest_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
@@ -6229,21 +6288,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let slot_has_views = slot_views
                 .get(index >> 6)
                 .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
-            if has_stamp.is_none() && !direct_guest && !cleared_guest && !slot_has_views {
-                if cleared_zero_skip_enabled()
-                    && cleared_zero_non_view_skip(
-                        &record,
-                        false,
-                        false,
-                        false,
-                        heap.is_cleared_zero(index),
-                        false,
-                    )
+            if has_stamp.is_none() && !direct_guest && !slot_has_views {
+                if cleared_guest
+                    && non_view
+                    && (!has_pending || !pending.contains_key(&index))
                 {
+                    // `clear_guest_entry` below clears backend, side tables & cleared_zero.
                     return;
                 }
-                if non_view && self.foreign_miss_hit(&record) {
-                    return;
+                if !cleared_guest {
+                    if cleared_zero_skip_enabled()
+                        && cleared_zero_non_view_skip(
+                            &record,
+                            false,
+                            false,
+                            false,
+                            heap.is_cleared_zero(index),
+                            false,
+                        )
+                    {
+                        return;
+                    }
+                    if non_view && self.foreign_miss_hit(&record) {
+                        return;
+                    }
                 }
             }
             let mut verify_foreign = false;
@@ -6580,9 +6648,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Self::forget_entry(heap, index);
                 tables(words);
-                if matches!(kind, Nothing::Empty | Nothing::Foreign) {
-                    self.note_foreign_miss(&record);
-                }
                 if matches!(kind, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
                     heap.set_cleared_zero(index);
                 } else {
@@ -6691,7 +6756,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn count_quick(&self, record: [u8; 12], nothing: Option<Nothing>, constant: bool) {
         #[cfg(test)]
         self.quick_mirrored.set(self.quick_mirrored.get() + 1);
-        if matches!(nothing, Some(Nothing::Foreign | Nothing::Empty)) {
+        // Only cache non-empty foreign records: `[0; 12]` is always skipped by `record_is_zero`
+        // before `ForeignMissCache` is ever consulted, so skipping it avoids RefCell churn and
+        // table pollution.
+        if matches!(nothing, Some(Nothing::Foreign)) && ForeignMissCache::is_cacheable(&record) {
             self.note_foreign_miss(&record);
         }
         #[cfg(target_os = "macos")]
@@ -17580,6 +17648,86 @@ mod tests {
         assert!(
             h.foreign_miss_hit(&foreign),
             "general mirror_record_typed on foreign record must populate ForeignMissCache"
+        );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn drain_deferred_mirrors_skips_known_foreign_and_cleared_zero_then_mirrors_new_view() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.memory.mapped(
+            0x7100_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3100_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        h.refresh_spans();
+        let mut slots = [0u32; 8 * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        // Slot 0: cleared_zero (default true on fresh heap) with foreign bytes -> skipped.
+        let foreign_a: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        unsafe {
+            std::ptr::copy_nonoverlapping(foreign_a.as_ptr(), start as *mut u8, 12);
+        }
+        // Slot 1: cleared_zero=false, known in ForeignMissCache -> skipped.
+        let foreign_b: [u8; 12] = [0xCA, 0xFE, 0xBA, 0xBE, 9, 8, 7, 6, 5, 4, 3, 2];
+        heap.clear_cleared_zero(1);
+        h.note_foreign_miss(&foreign_b);
+        unsafe {
+            std::ptr::copy_nonoverlapping(foreign_b.as_ptr(), (start + 32) as *mut u8, 12);
+        }
+        // Slot 2: cleared_zero=false, NOT in ForeignMissCache -> runs Quick::Nothing once and caches.
+        let foreign_c: [u8; 12] = [0xBA, 0xAD, 0xF0, 0x0D, 3, 3, 3, 3, 4, 4, 4, 4];
+        heap.clear_cleared_zero(2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(foreign_c.as_ptr(), (start + 64) as *mut u8, 12);
+        }
+
+        h.quick_mirrored.set(0);
+        let ops = [
+            (heap.clone(), 0usize, start, true, foreign_a),
+            (heap.clone(), 1usize, start + 32, true, foreign_b),
+            (heap.clone(), 2usize, start + 64, true, foreign_c),
+        ];
+        assert!(h.mirror_expected_batch(&ops).is_empty());
+        assert_eq!(
+            h.quick_mirrored.get(),
+            1,
+            "slots 0 (cleared_zero) and 1 (ForeignMissCache) must skip; only slot 2 runs once"
+        );
+        assert!(h.foreign_miss_hit(&foreign_c));
+        assert!(heap.is_cleared_zero(2));
+
+        // Second pass over the exact same 3 slots: all 3 skip (0 quick mirrors).
+        h.quick_mirrored.set(0);
+        assert!(h.mirror_expected_batch(&ops).is_empty());
+        assert_eq!(h.quick_mirrored.get(), 0, "repeat foreign drain must skip every slot");
+
+        // Writing a valid view into previously-skipped slot 0 MUST mirror immediately.
+        record(start, View::Constant(0x7100_0000, 256));
+        let valid_rec = unsafe { record_loaded(start) };
+        let valid_ops = [(heap.clone(), 0usize, start, true, valid_rec)];
+        assert!(h.mirror_expected_batch(&valid_ops).is_empty());
+        assert_eq!(
+            h.mirrored_record(start),
+            Some(valid_rec),
+            "subsequent valid view written into skipped foreign slot must mirror immediately"
+        );
+        assert!(!heap.is_cleared_zero(0));
+
+        // `count_quick` with `Nothing::Empty` must NOT pollute ForeignMissCache with `[0; 12]`.
+        assert!(!h.foreign_miss_hit(&[0u8; 12]));
+        h.count_quick([0u8; 12], Some(Nothing::Empty), false);
+        assert!(
+            !h.foreign_miss_hit(&[0u8; 12]),
+            "Nothing::Empty must not insert [0; 12] into ForeignMissCache"
         );
         let _ = slots;
     }

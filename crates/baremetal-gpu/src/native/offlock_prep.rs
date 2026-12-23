@@ -104,6 +104,14 @@ pub(crate) fn should_unlock_parallel_prep(unlock_on: bool, candidates: usize) ->
     unlock_on && candidates > 0
 }
 
+/// Minimum slots before `classify_changes_tiled_guest_with` releases `TITLE` under `PREP_GATE`
+/// around its parallel worker scan (small 128..511-slot spans finish in ~2 us; bouncing `TITLE`
+/// + `PREP_GATE` costs more than the scan itself).
+#[inline]
+pub(crate) fn should_unlock_parallel_remirror(unlock_on: bool, total_slots: usize) -> bool {
+    unlock_on && total_slots >= 512
+}
+
 /// Whether `remirror_tables` should run the owned-snapshot `select_changed_offlock` path:
 /// gates on the *actual* slot count to scan (`ordered_slice.len()` on `mark_partial` tables, else
 /// `end - at`), so 1–3-slot `ordered_batch` tables never pay Vec allocs + TITLE/PREP_GATE bounce.
@@ -609,5 +617,14 @@ mod tests {
         assert!(!should_unlock_parallel_prep(true, 0));
         assert!(should_unlock_parallel_prep(true, 1));
         assert!(should_unlock_parallel_prep(true, 64));
+    }
+
+    #[test]
+    fn should_unlock_parallel_remirror_skips_small_spans() {
+        assert!(!should_unlock_parallel_remirror(false, 1024));
+        assert!(!should_unlock_parallel_remirror(true, 128));
+        assert!(!should_unlock_parallel_remirror(true, 511));
+        assert!(should_unlock_parallel_remirror(true, 512));
+        assert!(should_unlock_parallel_remirror(true, 768));
     }
 }
