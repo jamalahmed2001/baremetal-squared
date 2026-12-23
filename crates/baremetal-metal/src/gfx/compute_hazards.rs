@@ -339,6 +339,7 @@ fn record_barrier_why_blocked(
     owed_tex_from_shader: bool,
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    has_buf_2d_tex: bool,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     if owed_tex_write {
@@ -366,7 +367,11 @@ fn record_barrier_why_blocked(
     let image_only_all = next_wave
         .iter()
         .all(|&(d, _)| dispatch_is_image_only_narrow(d));
-    if image_only_all && next_wave.iter().any(|&(d, _)| !image_only_root_views_safe(d)) {
+    if image_only_all
+        && next_wave
+            .iter()
+            .any(|&(d, _)| !image_only_root_views_safe(d, has_buf_2d_tex))
+    {
         BARRIER_WHY.wave_tex_root_unsafe.fetch_add(1, Relaxed);
         return;
     }
@@ -379,7 +384,7 @@ fn record_barrier_why_blocked(
     }
     let mut typed_reads = IntervalSet::default();
     for &(d, _) in next_wave {
-        if !collect_typed_read_intervals(d, &mut typed_reads) {
+        if !collect_typed_read_intervals(d, &mut typed_reads, has_buf_2d_tex) {
             if image_only_all {
                 BARRIER_WHY.wave_tex_root_unsafe.fetch_add(1, Relaxed);
             } else {
@@ -402,6 +407,7 @@ fn record_barrier_why_and_maybe_log(
     owed_tex_from_shader: bool,
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    has_buf_2d_tex: bool,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     let n = BARRIER_WHY.total.fetch_add(1, Relaxed) + 1;
@@ -412,7 +418,13 @@ fn record_barrier_why_and_maybe_log(
             BARRIER_WHY.narrowed_no_wave_tex.fetch_add(1, Relaxed);
         }
     } else {
-        record_barrier_why_blocked(owed_tex_write, owed_tex_from_shader, prev_wave, next_wave);
+        record_barrier_why_blocked(
+            owed_tex_write,
+            owed_tex_from_shader,
+            prev_wave,
+            next_wave,
+            has_buf_2d_tex,
+        );
     }
     if n % 5000 == 0 {
         tracing::info!(
@@ -461,10 +473,10 @@ fn dispatch_is_image_only_narrow(d: &Dispatch<'_, Metal>) -> bool {
         && !d.heap_access.writes_textures
 }
 
-/// Fail closed on typed-buffer / buffer-backed-texture views in roots, bounded ranges, and bindless
-/// texture tables (`unbounded_textures`) (#211).
-fn image_only_root_views_safe(d: &Dispatch<'_, Metal>) -> bool {
-    if d.heap_access.unbounded_textures {
+/// Fail closed on typed-buffer / buffer-backed-texture views in roots, bounded ranges, and (once
+/// any buffer-backed 2D texture exists on this device) bindless texture tables (`unbounded_textures`) (#211).
+fn image_only_root_views_safe(d: &Dispatch<'_, Metal>, has_buf_2d_tex: bool) -> bool {
+    if has_buf_2d_tex && d.heap_access.unbounded_textures {
         // Bindless texture tables may sample buffer-backed 2D textures aliasing prior raw-buffer
         // writes via AGX Texture L1 (#211); fail closed instead of dropping `MTLBarrierScope::Textures`.
         return false;
@@ -950,7 +962,7 @@ impl PlanScratch {
 }
 
 /// Cap for per-barrier `memoryBarrierWithResources` lists (`srt54558 #252`).
-const RESOURCE_BARRIER_MAX: usize = 32;
+const RESOURCE_BARRIER_MAX: usize = 64;
 
 #[inline]
 fn dispatch_unbounded_buffers(d: &Dispatch<'_, Metal>) -> bool {
@@ -1980,6 +1992,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     let wave_narrow = wave_narrow_active();
     let per_tex_track = per_tex_track_active();
     let why_trace = trace_compute_barrier_why();
+    let has_buf_2d_tex = metal.has_buffer_backed_2d_textures();
     let mut buffer_only_synthetic = vec![false; active.len()];
     let mut planned_scope = active
         .iter()
@@ -2062,6 +2075,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                         || synthetic_raw_waw_safe_despite_wave_tex(
                             &active[since_full_start..start],
                             &active[start..end],
+                            has_buf_2d_tex,
                         ))
                 {
                     narrow = true;
@@ -2076,10 +2090,14 @@ fn plan_with_mode_scratch<'d, 'r>(
                         || active[start].1.is_title())
                     && ((!owed_buf_for_typed
                         && !wave_writes_tex
-                        && prior_has_no_typed_or_buf_tex_reads(&active[since_full_start..start]))
+                        && prior_has_no_typed_or_buf_tex_reads(
+                            &active[since_full_start..start],
+                            has_buf_2d_tex,
+                        ))
                         || synthetic_raw_waw_safe_despite_wave_tex(
                             &active[since_full_start..start],
                             &active[start..end],
+                            has_buf_2d_tex,
                         ))
                 {
                     narrow = true;
@@ -2097,12 +2115,14 @@ fn plan_with_mode_scratch<'d, 'r>(
                             &active[start..end],
                             allow_heap_placed,
                             false,
+                            has_buf_2d_tex,
                         ))
                 {
                     if !wave_tex
                         || synthetic_raw_waw_safe_despite_wave_tex(
                             &active[since_full_start..start],
                             &active[start..end],
+                            has_buf_2d_tex,
                         )
                         || (defer_synth >= 2
                             && active[start..end].iter().all(|(d, _)| {
@@ -2126,6 +2146,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                         &active[start..end],
                         allow_heap_placed,
                         why_trace,
+                        has_buf_2d_tex,
                     ) {
                         // Disjoint root MTLTextures: Buffers-only; keep owed_tex_roots until a full barrier.
                         narrow = true;
@@ -2143,6 +2164,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     owed_tex_from_shader,
                     &active[since_full_start..start],
                     &active[start..end],
+                    has_buf_2d_tex,
                 );
             }
             if narrow {
@@ -2198,6 +2220,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         &mut buffer_only_synthetic,
         &mut planned_scope,
         why_trace,
+        has_buf_2d_tex,
     );
     PlannedPass {
         active,
@@ -2460,6 +2483,7 @@ fn per_tex_next_wave_disjoint(
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     allow_heap_placed: bool,
     why_trace: bool,
+    has_buf_2d_tex: bool,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if owed_tex_roots.is_empty() {
@@ -2474,7 +2498,7 @@ fn per_tex_next_wave_disjoint(
         // textures, even with bindless image SRV tables (`all_stages != 0`).
         if image_only_narrow_enabled()
             && next_wave.iter().all(|&(d, _)| {
-                dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d)
+                dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d, has_buf_2d_tex)
             })
         {
             return true;
@@ -2915,16 +2939,25 @@ pub(super) fn collect_draw_write_spans(
 
 /// Collect Wave B typed-buffer read intervals (`texture != 0 && gpu != 0`). Returns `false` when any
 /// tex-cache slot cannot be proven non-aliasing (buffer-backed `gpu == 0` textures, incomplete ranges).
-fn collect_typed_read_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
+fn collect_typed_read_intervals(
+    d: &Dispatch<'_, Metal>,
+    out: &mut IntervalSet,
+    has_buf_2d_tex: bool,
+) -> bool {
     let access = d.heap_access;
     // Opt-in image-only: empty typed_reads; skip unbounded/`!ranges_complete` fail-closed.
     if image_only_narrow_enabled() && dispatch_is_image_only_narrow(d) {
-        return image_only_root_views_safe(d);
+        return image_only_root_views_safe(d, has_buf_2d_tex);
     }
     // `unbounded_buffers` alone cannot invent #211 aliases without unbounded typed reads; still
-    // scan ranges below for bounded typed/buffer-backed views. Fail closed when unbounded typed.
+    // scan ranges below for bounded typed/buffer-backed views. Fail closed when unbounded typed
+    // or when bindless textures may sample buffer-backed 2D textures created on this device.
     let unbounded_typed = access.reads_typed_buffers && access.unbounded_typed_buffers;
-    if access.unbounded_texture_writes() || !access.ranges_complete || unbounded_typed {
+    if access.unbounded_texture_writes()
+        || !access.ranges_complete
+        || unbounded_typed
+        || (has_buf_2d_tex && access.unbounded_textures)
+    {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -2988,13 +3021,14 @@ fn dispatch_writes_no_buffer_backed_textures(d: &Dispatch<'_, Metal>) -> bool {
 /// and `!owed_tex_write`).
 fn prior_has_no_typed_or_buf_tex_reads(
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    has_buf_2d_tex: bool,
 ) -> bool {
     prev_wave.iter().all(|&(d, _)| {
         super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access)
             || (!d.heap_access.reads_typed_buffers
-                && !d.heap_access.unbounded_textures
+                && (!has_buf_2d_tex || !d.heap_access.unbounded_textures)
                 && d.heap_access.ranges_complete
-                && image_only_root_views_safe(d))
+                && image_only_root_views_safe(d, has_buf_2d_tex))
     })
 }
 
@@ -3002,18 +3036,19 @@ fn prior_has_no_typed_or_buf_tex_reads(
 fn synthetic_raw_waw_safe_despite_wave_tex(
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    has_buf_2d_tex: bool,
 ) -> bool {
     // Opt-in image-only Wave B → empty typed_reads; skip prev `unbounded_buffers` fail-closed.
     if image_only_narrow_enabled()
         && next_wave.iter().all(|&(d, _)| {
-            dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d)
+            dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d, has_buf_2d_tex)
         })
     {
         return true;
     }
     let mut typed_reads = IntervalSet::default();
     for &(d, _) in next_wave {
-        if !collect_typed_read_intervals(d, &mut typed_reads) {
+        if !collect_typed_read_intervals(d, &mut typed_reads, has_buf_2d_tex) {
             return false;
         }
     }
@@ -3410,6 +3445,7 @@ fn resolve_tex_resource_barrier_plan(
     end: usize,
     tex_only_scope: bool,
     why_trace: bool,
+    has_buf_2d_tex: bool,
 ) -> Option<(Vec<Res>, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     let prior = &active[last_scope_barrier_start..ws];
@@ -3537,7 +3573,7 @@ fn resolve_tex_resource_barrier_plan(
         && !raw_to_typed
         && next.iter().any(|&(d, _)| {
             d.heap_access.unbounded_textures
-                && ((owed_tex_roots.is_empty() && !owed_typed_write)
+                && ((has_buf_2d_tex && owed_tex_roots.is_empty() && !owed_typed_write)
                     || (d.heap_access.reads_typed_buffers
                         && (d.heap_access.unbounded_buffers
                             || d.heap_access.unbounded_typed_buffers)))
@@ -3806,6 +3842,7 @@ fn resolve_tex_resource_barrier(
         end,
         tex_only_scope,
         false,
+        false,
     )
     .map(|(res, _)| res)
 }
@@ -3833,6 +3870,7 @@ fn resolve_resource_barriers(
     buffer_only_synthetic: &mut [bool],
     planned_scope: &mut [PlannedScope],
     why_trace: bool,
+    has_buf_2d_tex: bool,
 ) -> Vec<Option<Vec<Res>>> {
     let mut out = vec![None; active.len()];
     let buf_res = resource_barriers_enabled();
@@ -3896,6 +3934,7 @@ fn resolve_resource_barriers(
                     end,
                     tex_only_scope,
                     why_trace,
+                    has_buf_2d_tex,
                 ) {
                     out[ws] = Some(resources);
                     if needs_buf_scope && let Some(slot) = planned_scope.get_mut(ws) {
@@ -3936,11 +3975,15 @@ fn resolve_resource_barriers(
             let next_may_alias_l1 = active[ws..end].iter().any(|&(d, _)| {
                 d.heap_access.reads_typed_buffers
                     || !d.heap_access.ranges_complete
-                    || (d.heap_access.unbounded_textures && !image_only_narrow_enabled())
-                    || !image_only_root_views_safe(d)
+                    || (has_buf_2d_tex && d.heap_access.unbounded_textures && !image_only_narrow_enabled())
+                    || !image_only_root_views_safe(d, has_buf_2d_tex)
             });
             if next_may_alias_l1
-                && !synthetic_raw_waw_safe_despite_wave_tex(&active[l1_start..ws], &active[ws..end])
+                && !synthetic_raw_waw_safe_despite_wave_tex(
+                    &active[l1_start..ws],
+                    &active[ws..end],
+                    has_buf_2d_tex,
+                )
             {
                 buffer_only_synthetic[ws] = false;
                 let collect_start = last_buf_barrier_start.min(last_tex_barrier_start);
@@ -3954,6 +3997,7 @@ fn resolve_resource_barriers(
                         end,
                         false,
                         why_trace,
+                        has_buf_2d_tex,
                     )
                 {
                     out[ws] = Some(resources);
@@ -6338,10 +6382,11 @@ mod tests {
             "untracked_resources must fall back to memoryBarrierWithScope"
         );
 
-        // 20 unique buffers (<= RESOURCE_BARRIER_MAX = 32) must resolve to a resource barrier list;
-        // >32 unique buffers must fall back to memoryBarrierWithScope.
-        let heap_wide = metal.create_heap(HeapKind::Resource, 64).unwrap();
-        let pools: Vec<_> = (0..34)
+        // 20 unique buffers (<= RESOURCE_BARRIER_MAX) must resolve to a resource barrier list;
+        // >RESOURCE_BARRIER_MAX unique buffers must fall back to memoryBarrierWithScope.
+        let over_cap = RESOURCE_BARRIER_MAX + 2;
+        let heap_wide = metal.create_heap(HeapKind::Resource, over_cap + 8).unwrap();
+        let pools: Vec<_> = (0..over_cap)
             .map(|_| metal.host_buffer(256).unwrap())
             .collect();
         for (i, (buf, base)) in pools.iter().enumerate() {
@@ -6354,9 +6399,9 @@ mod tests {
             fragment: false,
             pool_pairs: false,
         }];
-        let r_34 = [HeapRange {
+        let r_over = [HeapRange {
             start: 0,
-            end: 34,
+            end: over_cap,
             writes: true,
             fragment: false,
             pool_pairs: false,
@@ -6406,9 +6451,9 @@ mod tests {
         assert_eq!(
             planned_20.resource_barriers[1].as_ref().map(Vec::len),
             Some(20),
-            "20 unique buffers (<= 32) must resolve to memoryBarrierWithResources"
+            "20 unique buffers (<= RESOURCE_BARRIER_MAX) must resolve to memoryBarrierWithResources"
         );
-        let wide_over = [mk_wide(&p1, &r_34), mk_wide(&p2, &r_34)];
+        let wide_over = [mk_wide(&p1, &r_over), mk_wide(&p2, &r_over)];
         let (planned_wide, _) = plan_with_mode(
             &metal,
             &wide_over,
@@ -6421,7 +6466,7 @@ mod tests {
         assert!(planned_wide.buffer_only_synthetic[1]);
         assert!(
             planned_wide.resource_barriers[1].is_none(),
-            ">32 unique buffers must fall back to memoryBarrierWithScope"
+            ">RESOURCE_BARRIER_MAX unique buffers must fall back to memoryBarrierWithScope"
         );
     }
 
@@ -11781,11 +11826,12 @@ mod tests {
             &resolve,
         );
 
-        // >RESOURCE_BARRIER_MAX (32) unique buffers in next pool_pairs with bounded texture splits
+        // >RESOURCE_BARRIER_MAX unique buffers in next pool_pairs with bounded texture splits
         // into `BuffersScopePlusTexResources` (MTLBarrierScope::Buffers + exact texture list).
-        let heap_wide = metal.create_heap(HeapKind::Resource, 40).unwrap();
+        let wide_bufs = RESOURCE_BARRIER_MAX + 2;
+        let heap_wide = metal.create_heap(HeapKind::Resource, wide_bufs + 8).unwrap();
         metal.write_texture(&heap_wide, 0, &tex1, 0.0);
-        let wide_pools: Vec<_> = (0..34).map(|_| metal.host_buffer(256).unwrap()).collect();
+        let wide_pools: Vec<_> = (0..wide_bufs).map(|_| metal.host_buffer(256).unwrap()).collect();
         for (i, (buf, b)) in wide_pools.iter().enumerate() {
             metal.write_buffer(&heap_wide, 1 + i, buf, *b, 64);
         }
@@ -11793,7 +11839,7 @@ mod tests {
             HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
         ];
         let wide_next_pp = [
-            HeapRange { start: 1, end: 35, writes: true, fragment: false, pool_pairs: true },
+            HeapRange { start: 1, end: 1 + wide_bufs, writes: true, fragment: false, pool_pairs: true },
         ];
         let mk_wide = |pipe, ranges, writes_tex, all_stages, barrier| Dispatch {
             pipeline: pipe,
@@ -12036,14 +12082,15 @@ mod tests {
             &resolve,
         );
 
-        // Case E: fail-closed when >RESOURCE_BARRIER_MAX (32) total resources (17 typed views = 34 res).
-        let heap_wide = metal.create_heap(HeapKind::Resource, 24).unwrap();
-        let wide_pools: Vec<_> = (0..17).map(|_| metal.host_buffer(256).unwrap()).collect();
+        // Case E: fail-closed when >RESOURCE_BARRIER_MAX total resources (each typed view = 2 res).
+        let wide_typed_views = RESOURCE_BARRIER_MAX / 2 + 1;
+        let heap_wide = metal.create_heap(HeapKind::Resource, wide_typed_views + 8).unwrap();
+        let wide_pools: Vec<_> = (0..wide_typed_views).map(|_| metal.host_buffer(256).unwrap()).collect();
         for (i, (buf, b)) in wide_pools.iter().enumerate() {
             assert!(metal.write_typed_buffer(&heap_wide, i, buf, *b, 64, Format::R32Float, true));
         }
         let r_wide_write = [
-            HeapRange { start: 0, end: 17, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 0, end: wide_typed_views, writes: true, fragment: false, pool_pairs: false },
         ];
         let r_wide_read = [
             HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
@@ -12893,15 +12940,15 @@ mod tests {
         let prev_tracked = [(&d_tracked, None)];
         let next_wave = [(&d_typed_read, Title)];
         assert!(
-            !synthetic_raw_waw_safe_despite_wave_tex(&prev_untracked, &next_wave),
+            !synthetic_raw_waw_safe_despite_wave_tex(&prev_untracked, &next_wave, false),
             "prior untracked root UAV write must fail closed against next typed-buffer SRV"
         );
         assert!(
-            synthetic_raw_waw_safe_despite_wave_tex(&prev_root_srv, &next_wave),
+            synthetic_raw_waw_safe_despite_wave_tex(&prev_root_srv, &next_wave, false),
             "positive control: prior read-only root View::Srv must not poison disjoint typed-buffer SRV"
         );
         assert!(
-            synthetic_raw_waw_safe_despite_wave_tex(&prev_tracked, &next_wave),
+            synthetic_raw_waw_safe_despite_wave_tex(&prev_tracked, &next_wave, false),
             "positive control: disjoint tracked raw write stays safe"
         );
 
@@ -12990,7 +13037,7 @@ mod tests {
         // Under EXACT_HAZARDS=0 (`root_heap_views == None`), `pool_pairs: true` must fail closed.
         let d_pp_none = mk(&pp_range, true, Option::None);
         assert!(
-            !image_only_root_views_safe(&d_pp_none),
+            !image_only_root_views_safe(&d_pp_none, false),
             "pool_pairs + root_heap_views=None must fail closed in image_only_root_views_safe"
         );
         assert!(
@@ -13005,18 +13052,18 @@ mod tests {
         // Incomplete ranges with `root_heap_views == None` also fail closed in image_only_root_views_safe.
         let d_incomplete_none = mk(&exact_range, false, Option::None);
         assert!(
-            !image_only_root_views_safe(&d_incomplete_none),
+            !image_only_root_views_safe(&d_incomplete_none, false),
             "!ranges_complete + root_heap_views=None must fail closed in image_only_root_views_safe"
         );
 
         // Positive controls: exact non-pool-pairs range (or proven raw root_heap_views) stays open.
         let d_exact_none = mk(&exact_range, true, Option::None);
-        assert!(image_only_root_views_safe(&d_exact_none));
+        assert!(image_only_root_views_safe(&d_exact_none, false));
         assert!(!dispatch_needs_tex_barrier(&d_exact_none, false));
         assert!(!dispatch_has_tex_writes(&d_exact_none, false));
 
         let d_pp_some_raw = mk(&pp_range, true, Some(vec![(4, true)]));
-        assert!(image_only_root_views_safe(&d_pp_some_raw));
+        assert!(image_only_root_views_safe(&d_pp_some_raw, false));
         assert!(!dispatch_needs_tex_barrier(&d_pp_some_raw, false));
         assert!(!dispatch_has_tex_writes(&d_pp_some_raw, false));
     }
@@ -13258,12 +13305,13 @@ mod tests {
             return;
         };
         let (p1, p2) = make_test_pipelines(&metal);
-        let heap = metal.create_heap(HeapKind::Resource, 40).unwrap();
+        let wide_bufs = RESOURCE_BARRIER_MAX + 2;
+        let heap = metal.create_heap(HeapKind::Resource, wide_bufs + 8).unwrap();
         let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
         td.unordered_access = true;
         let tex = metal.create_texture(&td).unwrap();
         metal.write_texture(&heap, 0, &tex, 0.0);
-        let pools: Vec<_> = (0..34).map(|_| metal.host_buffer(256).unwrap()).collect();
+        let pools: Vec<_> = (0..wide_bufs).map(|_| metal.host_buffer(256).unwrap()).collect();
         for (i, (buf, b)) in pools.iter().enumerate() {
             metal.write_buffer(&heap, 1 + i, buf, *b, 64);
         }
@@ -13283,7 +13331,7 @@ mod tests {
         ];
         let next_wide_ranges = [
             HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
-            HeapRange { start: 1, end: 35, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 1, end: 1 + wide_bufs, writes: false, fragment: false, pool_pairs: false },
         ];
 
         let mk_prior = || Dispatch {
@@ -13426,20 +13474,23 @@ mod tests {
             return;
         };
         let (p1, p2) = make_test_pipelines(&metal);
-        let heap = metal.create_heap(HeapKind::Resource, 40).unwrap();
+        let over_tex = RESOURCE_BARRIER_MAX + 1;
+        let buf_slot = over_tex + 1;
+        let typed_slot = over_tex + 2;
+        let heap = metal.create_heap(HeapKind::Resource, over_tex + 8).unwrap();
         let (pool, base) = metal.host_buffer(4096).unwrap();
-        metal.write_buffer(&heap, 36, &pool, base, 64);
+        metal.write_buffer(&heap, buf_slot, &pool, base, 64);
         assert!(metal.write_typed_buffer(
             &heap,
-            37,
+            typed_slot,
             &pool,
             base,
             64,
             Format::R32Float,
             false,
         ));
-        let mut many_tex = Vec::with_capacity(33);
-        for i in 0..33 {
+        let mut many_tex = Vec::with_capacity(over_tex);
+        for i in 0..over_tex {
             let mut td = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
             td.mips = 2;
             td.unordered_access = true;
@@ -13452,10 +13503,10 @@ mod tests {
             HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
         ];
         let overflow_tex_w = [
-            HeapRange { start: 0, end: 33, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 0, end: over_tex, writes: true, fragment: false, pool_pairs: false },
         ];
         let next_typed_r = [
-            HeapRange { start: 37, end: 38, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: typed_slot, end: typed_slot + 1, writes: false, fragment: false, pool_pairs: false },
         ];
         let next_tex_r = [
             HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
@@ -13540,7 +13591,7 @@ mod tests {
         // 2. Prior raw buffer + tex write -> next `reads_typed_buffers` + `unbounded_buffers` must fail closed to Full.
         let single_tex_and_buf_w = [
             HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
-            HeapRange { start: 36, end: 37, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: buf_slot, end: buf_slot + 1, writes: true, fragment: false, pool_pairs: false },
         ];
         let typed_chain = [mk_prior(&single_tex_and_buf_w), mk_next(&next_typed_r, true, false, false)];
         let (p_typed, _) = plan_with_mode(
@@ -13913,16 +13964,16 @@ mod tests {
         };
         // 1. Unused TypedBuffer in read table must not poison per_tex_next_wave_disjoint when !reads_typed_buffers.
         assert!(
-            per_tex_next_wave_disjoint(&[root1], false, &[(&next_no_typed, Title)], true, false),
+            per_tex_next_wave_disjoint(&[root1], false, &[(&next_no_typed, Title)], true, false, false),
             "unused TypedBuffer in read range must not cause pt_next_slot_unk when !reads_typed_buffers"
         );
         // Negative controls: real typed read or typed write must still fail closed.
         assert!(
-            !per_tex_next_wave_disjoint(&[root1], false, &[(&next_reads_typed, Title)], true, false),
+            !per_tex_next_wave_disjoint(&[root1], false, &[(&next_reads_typed, Title)], true, false, false),
             "reads_typed_buffers: true must still fail closed"
         );
         assert!(
-            !per_tex_next_wave_disjoint(&[root1], false, &[(&next_writes_typed, Title)], true, false),
+            !per_tex_next_wave_disjoint(&[root1], false, &[(&next_writes_typed, Title)], true, false, false),
             "writes_textures on TypedBuffer write slot must still fail closed"
         );
 
@@ -13932,6 +13983,7 @@ mod tests {
             synthetic_raw_waw_safe_despite_wave_tex(
                 &[(&prior_unb_buf, None)],
                 &[(&next_no_typed, Title)],
+                false,
             ),
             "next wave with zero typed reads / typed writes cannot alias prior unbounded buffer writes"
         );
@@ -13939,6 +13991,7 @@ mod tests {
             !synthetic_raw_waw_safe_despite_wave_tex(
                 &[(&prior_unb_buf, None)],
                 &[(&next_reads_typed, Title)],
+                false,
             ),
             "negative control: reads_typed_buffers against prior unbounded buffer writes must fail closed"
         );
@@ -15065,11 +15118,11 @@ mod tests {
         };
 
         assert!(
-            !image_only_root_views_safe(&mk(&typed_range)),
+            !image_only_root_views_safe(&mk(&typed_range), false),
             "typed-buffer slot inside bounded read range must fail closed in image_only_root_views_safe"
         );
         assert!(
-            image_only_root_views_safe(&mk(&tex_range)),
+            image_only_root_views_safe(&mk(&tex_range), false),
             "positive control: standalone MTLTexture in bounded read range stays image-only safe"
         );
     }
@@ -15658,11 +15711,37 @@ mod tests {
 
         // 2a. Regression (v709c diner 16x16 / lighting dropout): Wave 0 writes raw buffer B ->
         //     Wave 1 writes tex1 with unbounded_textures=true (even when !reads_typed_buffers).
-        //     MUST fail closed to Full so AGX Texture L1 flushes any bindless buffer-backed 2D texture.
+        //     While no buffer-backed 2D textures exist on `metal`, narrows cleanly to per-resource;
+        //     once `create_texture_over_memory` creates one, MUST fail closed to Full so AGX Texture L1
+        //     flushes any bindless buffer-backed 2D texture.
         let raw_to_ub_tex_img = [
             mk(&p1, &w_b0, true, false, false, false, None),
             mk(&p2, &w_tex1, false, true, false, true, Required),
         ];
+        assert!(!metal.has_buffer_backed_2d_textures());
+        let (pub_img_no_buf2d, _) = plan_with_mode(
+            &metal,
+            &raw_to_ub_tex_img,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(
+            pub_img_no_buf2d.resource_barriers[1].is_some(),
+            "without any buffer-backed 2D texture on the device, raw buf write + next unbounded_textures narrows"
+        );
+        let (buf2d_pool, buf2d_base) = metal.host_buffer(65536).unwrap();
+        let _buf_tex = metal
+            .create_texture_over_memory(
+                &buf2d_pool,
+                buf2d_base,
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+        assert!(metal.has_buffer_backed_2d_textures());
         let (pub_img, _) = plan_with_mode(
             &metal,
             &raw_to_ub_tex_img,
@@ -15675,7 +15754,7 @@ mod tests {
         assert_eq!(pub_img.planned_scope[1], PlannedScope::Full);
         assert!(
             pub_img.resource_barriers[1].is_none(),
-            "prior raw buffer write + next unbounded_textures must fail closed (buffer-backed 2D tex L1)"
+            "prior raw buffer write + next unbounded_textures must fail closed once create_texture_over_memory was called (buffer-backed 2D tex L1)"
         );
 
         // 2b. Positive control: Wave 0 writes raw buffer B -> Wave 1 writes bounded standalone tex1
@@ -16045,5 +16124,211 @@ mod tests {
             !collect_draw_write_spans(&missing_heap_draw, &mut spans),
             "draw with write range and missing resource heap must fail closed"
         );
+    }
+
+    #[test]
+    fn unbounded_textures_narrow_gates_on_buffer_backed_2d_texture_existence() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct ResetImgOnly;
+        impl Drop for ResetImgOnly {
+            fn drop(&mut self) {
+                FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = ResetImgOnly;
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        let standalone_tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 1, &standalone_tex, 0.0);
+        let resolve = pool_resolver(&[&pool]);
+
+        let raw_write = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let raw_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+
+        let mk_writer = || Dispatch {
+            pipeline: &p1,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &raw_write,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let mk_bindless_img_srv = |unbounded_buf: bool| Dispatch {
+            pipeline: &p2,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0xff,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &raw_read,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: unbounded_buf,
+                unbounded_textures: true,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: Title,
+        };
+
+        // Before any `create_texture_over_memory`: no buffer-backed 2D textures exist on `metal`.
+        assert!(!metal.has_buffer_backed_2d_textures());
+        let bindless_srv = mk_bindless_img_srv(false);
+        assert!(
+            image_only_root_views_safe(&bindless_srv, false),
+            "image_only_root_views_safe must allow unbounded_textures when has_buf_2d_tex == false"
+        );
+        assert!(
+            !image_only_root_views_safe(&bindless_srv, true),
+            "image_only_root_views_safe must fail closed on unbounded_textures when has_buf_2d_tex == true"
+        );
+
+        let chain_default = [mk_writer(), mk_bindless_img_srv(false)];
+        let chain_img_only = [mk_writer(), mk_bindless_img_srv(true)];
+
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(false)));
+        let (before_default, _) = plan_with_mode(
+            &metal,
+            &chain_default,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+        let (before_img, _) = plan_with_mode(
+            &metal,
+            &chain_img_only,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+
+        assert_eq!(
+            before_default.planned_scope[1],
+            PlannedScope::Buffers,
+            "without buffer-backed 2D textures, raw-buf-write -> bindless image-only SRV must narrow to Buffers"
+        );
+        assert!(before_default.buffer_only_synthetic[1]);
+        assert_eq!(
+            before_img.planned_scope[1],
+            PlannedScope::Buffers,
+            "without buffer-backed 2D textures, IMAGE_ONLY_NARROW=1 raw-buf-write -> bindless image-only SRV must narrow to Buffers"
+        );
+        assert!(before_img.buffer_only_synthetic[1]);
+
+        // After `create_texture_over_memory`, the exact same chains must fail closed to Full!
+        let _buf_tex = metal
+            .create_texture_over_memory(
+                &pool,
+                // SAFETY: `base` backs `pool` for 65536 bytes; 4096 + 16*256 = 8192 <= 65536.
+                unsafe { base.add(4096) },
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+        assert!(metal.has_buffer_backed_2d_textures());
+
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(false)));
+        let (after_default, _) = plan_with_mode(
+            &metal,
+            &chain_default,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+        let (after_img, _) = plan_with_mode(
+            &metal,
+            &chain_img_only,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+
+        assert_eq!(
+            after_default.planned_scope[1],
+            PlannedScope::Full,
+            "after create_texture_over_memory, raw-buf-write -> bindless image-only SRV must fail closed to Full"
+        );
+        assert!(!after_default.buffer_only_synthetic[1]);
+        assert_eq!(
+            after_img.planned_scope[1],
+            PlannedScope::Full,
+            "after create_texture_over_memory, IMAGE_ONLY_NARROW=1 raw-buf-write -> bindless image-only SRV must fail closed to Full"
+        );
+        assert!(!after_img.buffer_only_synthetic[1]);
     }
 }

@@ -4542,6 +4542,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
+        self.note_buffer_backed_2d_texture();
         let gpu_id = resource_id(tex.gpuResourceID());
         let can_write = d.unordered_access;
         let meta = TextureMeta::of(&tex);

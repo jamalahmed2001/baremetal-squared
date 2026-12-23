@@ -625,6 +625,7 @@ impl<E> CachedMirror<E> {
         &self,
         memory: u64,
         own_same: bool,
+        bump_memory: bool,
         pool_touched: impl Fn(&(u64, u64)) -> bool,
     ) -> bool {
         if self.stamp.fixed_null() || self.stamp.memory_independent() || self.memory.get() == memory {
@@ -635,7 +636,9 @@ impl<E> CachedMirror<E> {
         }
         if let Some(((addr, len), _)) = self.span {
             if !pool_touched(&(addr as u64, len as u64)) {
-                self.memory.set(memory);
+                if bump_memory {
+                    self.memory.set(memory);
+                }
                 return true;
             }
             return false;
@@ -643,7 +646,9 @@ impl<E> CachedMirror<E> {
         if let Some((addr, len, _)) = self.title
             && !pool_touched(&(addr, len))
         {
-            self.memory.set(memory);
+            if bump_memory {
+                self.memory.set(memory);
+            }
             return true;
         }
         false
@@ -655,6 +660,7 @@ fn revalidate_mem_dep<E>(
     mem_dep: &mut Vec<MemDepEntry>,
     generation: u64,
     own_same: bool,
+    bump_memory: bool,
     pool_touched: &impl Fn(&(u64, u64)) -> bool,
     mut on_remove: impl FnMut([u8; 12]),
 ) {
@@ -672,11 +678,13 @@ fn revalidate_mem_dep<E>(
             } else if own_same {
                 match e.range {
                     Some(range) if !pool_touched(&range) => {
-                        c.memory.set(generation);
+                        if bump_memory {
+                            c.memory.set(generation);
+                        }
                         true
                     }
                     Some(_) => false,
-                    None => c.revalidate_memory(generation, own_same, pool_touched),
+                    None => c.revalidate_memory(generation, own_same, bump_memory, pool_touched),
                 }
             } else {
                 false
@@ -829,6 +837,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         generation: u64,
         own_same: bool,
+        bump_memory: bool,
         pool_touched: impl Fn(&(u64, u64)) -> bool,
     ) {
         let mut cache = self.mirror_cache.borrow_mut();
@@ -841,6 +850,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             &mut idx.mem_dep,
             generation,
             own_same,
+            bump_memory,
             &pool_touched,
             |record| self.note_cache_removal(record, false),
         );
@@ -1287,20 +1297,22 @@ mod mirror_cache_map_tests {
         assert_eq!(idx.mem_dep.len(), 2);
 
         let touched = |&(addr, _): &(u64, u64)| addr == 0x2000;
-        revalidate_mem_dep(&mut cache, &mut idx.mem_dep, 2, true, &touched, |_| {});
+        // Selective remap (`bump_memory = false`): evicts touched range without rewriting surviving `c.memory`.
+        revalidate_mem_dep(&mut cache, &mut idx.mem_dep, 2, true, false, &touched, |_| {});
 
-        assert_eq!(cache.get(&r_keep).unwrap().memory.get(), 2);
+        assert_eq!(cache.get(&r_keep).unwrap().memory.get(), 1);
         assert!(cache.get(&r_drop).is_none());
         assert_eq!(idx.mem_dep.len(), 1);
         assert_eq!(idx.mem_dep[0].record, r_keep);
 
-        // Stale dead key left in mem_dep is compacted away without revive.
+        // Stale dead key left in mem_dep is compacted away without revive; `bump_memory = true` advances `c.memory`.
         idx.mem_dep.push(MemDepEntry {
             record: r_drop,
             direct_idx: 20,
             range: Some((0x2000, 0x100)),
         });
-        revalidate_mem_dep(&mut cache, &mut idx.mem_dep, 2, true, &touched, |_| {});
+        revalidate_mem_dep(&mut cache, &mut idx.mem_dep, 2, true, true, &touched, |_| {});
+        assert_eq!(cache.get(&r_keep).unwrap().memory.get(), 2);
         assert_eq!(idx.mem_dep.len(), 1);
         assert_eq!(idx.mem_dep[0].record, r_keep);
         assert!(cache.get(&r_drop).is_none());

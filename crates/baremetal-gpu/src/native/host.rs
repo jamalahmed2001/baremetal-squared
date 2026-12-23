@@ -549,6 +549,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     last_refresh_spans: Cell<(u64, u64)>,
     /// [`Self::own_made`] when [`Self::refresh_spans`] last ran (null-view retries).
     last_refresh_own: Cell<u64>,
+    /// [`Self::spans_made`] when [`Self::prune_idle_spans`] last ran while pruning was enabled.
+    last_prune_spans_made: Cell<u64>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
@@ -1205,6 +1207,24 @@ fn cleared_zero_non_view_skip(
         return false;
     }
     record_tag(record) != baremetal_backend::guest_descriptor::VIEW_TAG
+}
+
+/// Whether an `Ok(false)` mirror result can drop `pending_mirror` instead of inserting `(record, gen, epoch)`:
+/// zeros, intrusive freelist slots, and cleared-zero non-view foreign records already skip in O(1).
+#[inline]
+pub(super) fn should_skip_pending_mirror<B: GraphicsBackend>(
+    heap: &NativeHeap<B>,
+    index: usize,
+    record: &[u8; 12],
+) -> bool {
+    record_is_zero(record)
+        || is_freelist_slot(record, heap.count)
+        || (cleared_zero_skip_enabled()
+            && record_tag(record) != baremetal_backend::guest_descriptor::VIEW_TAG
+            && !guest_descriptors::direct_record(record)
+            && heap.is_cleared_zero(index)
+            && !heap.slot_has_views(index)
+            && !heap.mirrored.borrow().contains_key(&index))
 }
 
 #[cfg(target_os = "macos")]
@@ -1978,6 +1998,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 || std::env::var_os("BAREMETAL_TRACE_CONTENT").is_some(),
             last_refresh_spans: Cell::new((u64::MAX, u64::MAX)),
             last_refresh_own: Cell::new(u64::MAX),
+            last_prune_spans_made: Cell::new(u64::MAX),
             maps: RefCell::default(),
             resources: RefCell::default(),
             own: RefCell::default(),
@@ -2508,6 +2529,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(Some((buf, ptr, signature(&m, of_mapping))))
     }
 
+    /// Marks a memory-dependent slot stamp stale (`memory = u64::MAX`) while preserving
+    /// `is_direct_pool()` so `follow_title_pages()` and remirror paths both re-mirror it even
+    /// when `mem_dep_floor` stays put across selective `pool_changed` remaps.
+    #[inline]
+    fn invalidate_mem_stamp(mirrored: &mut super::entries::Entries<MirrorStamp>, index: usize) {
+        if let Some(stamp) = mirrored.get(&index)
+            && !stamp.fixed_null()
+            && !stamp.memory_independent()
+            && stamp.memory != u64::MAX
+        {
+            let mut stale = stamp.clone();
+            stale.memory = u64::MAX;
+            mirrored.insert(index, stale);
+        }
+    }
+
     /// Brings what heap entries show of title memory up to the pool table, once per change of it
     /// (every submission starts here; nothing changed is one comparison). A heap entry is written
     /// when the title writes its record or a bound table is checked, but a shader also loads
@@ -2523,10 +2560,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let generation = self.memory.generation();
         let made = self.spans_made.get();
         let own = self.own_made.get();
+        let now = self.submissions.get();
+        let retired_ready = self
+            .retired_spans
+            .borrow()
+            .front()
+            .is_some_and(|&(at, mark, _)| span_may_go(at, mark, now, |m| self.backend.work_done(m)));
+        let needs_prune = self.span_prune
+            && self.last_prune_spans_made.get() != made
+            && self.spans.borrow().len() > IDLE_SPANS;
         if self.last_refresh_spans.get() == (generation, made)
             && self.last_refresh_own.get() == own
-            && self.retired_spans.borrow().is_empty()
-            && (!self.span_prune || self.spans.borrow().len() <= IDLE_SPANS)
+            && !retired_ready
+            && !needs_prune
         {
             return;
         }
@@ -2534,7 +2580,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _refresh = Timer::new(Metric::RefreshSpans);
         self.last_refresh_spans.set((generation, made));
         self.last_refresh_own.set(own);
-        let now = self.submissions.get();
         {
             let mut retired = self.retired_spans.borrow_mut();
             // Marks only grow, so the oldest goes first.
@@ -2560,8 +2605,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let since = self.span_generation.replace(generation);
         // Only `spans_made` (or prune) moved: no pool remap — unless own buffers appeared.
         if since == generation && self.own_seen.get() == own {
-            if self.prune_idle_spans(now) > 0 {
-                self.forget_stale_spans();
+            if needs_prune {
+                let pruned = self.prune_idle_spans(now);
+                self.last_prune_spans_made.set(made);
+                if pruned > 0 {
+                    self.forget_stale_spans();
+                }
             }
             return;
         }
@@ -2599,8 +2648,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ec.generation = generation;
             }
         } else {
-            // Untouched mem_dep entries bump in O(1) via `pool_touched`; then raise the floor.
-            self.revalidate_memory_cache(generation, own_same, pool_touched);
+            // Selective `pool_changed` with `follow_pool_views`: evict only overlapping mem_dep
+            // cache entries and mark only overlapping title_view stamps stale, leaving
+            // `mem_dep_floor` and surviving `c.memory` untouched.
+            let selective = own_same && pool_changed.is_some() && self.follow_pool_views;
+            self.revalidate_memory_cache(generation, own_same, !selective, pool_touched);
             for (&k, s) in self.spans.borrow_mut().iter_mut() {
                 if s.generation != generation {
                     if !pool_touched(&(k.0 as u64, k.1 as u64))
@@ -2612,7 +2664,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
             }
-            self.mem_dep_floor.set(generation);
+            if selective {
+                if let Some(changed) = pool_changed.as_ref() {
+                    for heap in self.heaps.borrow().iter() {
+                        let mut views = heap.title_views.borrow_mut();
+                        if views.is_empty() {
+                            continue;
+                        }
+                        let overlapping = views.near_overlapping(changed);
+                        if overlapping.is_empty() {
+                            continue;
+                        }
+                        let mut mirrored = heap.mirrored.borrow_mut();
+                        for index in overlapping {
+                            if let Some(&(addr, len, _)) = views.get(&index)
+                                && pool_touched(&(addr, len))
+                            {
+                                Self::invalidate_mem_stamp(&mut mirrored, index);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.mem_dep_floor.set(generation);
+            }
         }
         // Null-view retries only where mappings over the range changed (or own buffers appeared).
         let touched = |range: &(u64, u64)| !own_same || pool_touched(range);
@@ -2652,6 +2727,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let step = Self::step(heap.kind);
                 for index in entries {
                     again += 1;
+                    Self::invalidate_mem_stamp(&mut heap.mirrored.borrow_mut(), index);
                     if let Err(e) = self.mirror(heap.start + index as u64 * step) {
                         tracing::debug!(error = %e, index, "a heap entry was not mirrored when title memory changed");
                     }
@@ -2662,9 +2738,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let mut spans = self.spans.borrow_mut();
         let mut dropped = 0usize;
+        let same_gen = self.memory.generation() == generation;
         for k in &stale {
-            if spans.get(k).is_some_and(|s| s.generation != generation && self.memory.covering(k.0, k.0 + k.1) != s.layout)
-                && let Some(old) = spans.remove(k)
+            if spans.get(k).is_some_and(|s| {
+                s.generation < generation
+                    && (same_gen || self.memory.covering(k.0, k.0 + k.1) != s.layout)
+            }) && let Some(old) = spans.remove(k)
             {
                 dropped += 1;
                 self.retired_spans.borrow_mut().push_back((now, self.backend.work_mark(), old.buf));
@@ -2688,7 +2767,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(spans);
         stale.clear();
         *self.stale_spans_scratch.borrow_mut() = stale;
-        let pruned = self.prune_idle_spans(now);
+        let made_now = self.spans_made.get();
+        let pruned = if self.span_prune
+            && self.last_prune_spans_made.get() != made_now
+            && self.spans.borrow().len() > IDLE_SPANS
+        {
+            let n = self.prune_idle_spans(now);
+            self.last_prune_spans_made.set(made_now);
+            n
+        } else {
+            0
+        };
         if dropped > 0 || pruned > 0 {
             self.forget_stale_spans();
         }
@@ -3530,6 +3619,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for (index, addr, len, was, now) in moved {
                 #[cfg(test)]
                 FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
+                Self::invalidate_mem_stamp(&mut heap.mirrored.borrow_mut(), index);
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
@@ -4261,7 +4351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.fixed_null() {
             return true;
         }
-        if !self.mem_dep_current(stamp.memory, memory) {
+        if !stamp.memory_independent() && !self.mem_dep_current(stamp.memory, memory) {
             return false;
         }
         if stamp.is_direct_pool() { return true; }
@@ -4330,6 +4420,47 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.release_resource_inner(key, false);
     }
 
+    /// Whether `heap`'s companion side tables (`addresses`, `strides`, `sampler_words`) are absent
+    /// or already zero at `index` (safe to mark `cleared_zero` without touching GPU-shared pages).
+    fn side_tables_zeroed(heap: &NativeHeap<B>, index: usize) -> bool {
+        if let Some(pages) = heap.addresses.borrow().as_ref() {
+            let at = 8 * index;
+            if (at + 8) * 4 > pages.byte_len() {
+                return false;
+            }
+            // SAFETY: `(at + 8) * 4 <= pages.byte_len()` inside dword-aligned `pages.buf`.
+            let words = unsafe { std::slice::from_raw_parts(pages.ptr().cast::<u32>().add(at), 8) };
+            if words != [0u32; 8] {
+                return false;
+            }
+        }
+        if let Some(pages) = heap.strides.borrow().as_ref() {
+            let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+            if index < nviews {
+                if (nviews + index + 1) * 4 > pages.byte_len() {
+                    return false;
+                }
+                // SAFETY: `(nviews + index + 1) * 4 <= pages.byte_len()` inside dword-aligned `pages.buf`.
+                let base = pages.ptr().cast::<u32>();
+                if unsafe { base.add(index).read() != 0 || base.add(nviews + index).read() != 0 } {
+                    return false;
+                }
+            }
+        }
+        if let Some(pages) = heap.sampler_words.borrow().as_ref() {
+            let at = 4 * index;
+            if (at + 4) * 4 > pages.byte_len() {
+                return false;
+            }
+            // SAFETY: `(at + 4) * 4 <= pages.byte_len()` inside dword-aligned `pages.buf`.
+            let words = unsafe { std::slice::from_raw_parts(pages.ptr().cast::<u32>().add(at), 4) };
+            if words != [0u32; 4] {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Eviction can revive an unchanged record; final release waits for a replacement.
     fn release_resource_inner(&self, key: usize, remirror: bool) {
         self.forget_cached_resource(key);
@@ -4367,6 +4498,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     self.clean_tables.invalidate(heap.start, index, index + 1);
                     self.backend.clear_entry(&heap.heap, index);
+                    if !heap.slot_has_views(index) && Self::side_tables_zeroed(heap, index) {
+                        heap.set_cleared_zero(index);
+                    }
                     self.cleared.set(self.cleared.get() + 1);
                 }
                 // Reconcile the cleared slots into the backend's completion queue now so an idle
@@ -4406,6 +4540,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 self.backend.clear_entry(&heap.heap, index);
+                if remirror && !heap.slot_has_views(index) && Self::side_tables_zeroed(heap, index) {
+                    heap.set_cleared_zero(index);
+                }
                 self.cleared.set(self.cleared.get() + 1);
             }
             if remirror {
@@ -4733,10 +4870,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
                 return Ok(true);
             }
-            if (record == [0; 12] || is_freelist_slot(&record, heap.count))
-                && !heap.mirrored.borrow().contains_key(&index)
-            {
-                return Ok(false);
+            let has_stamp = heap.mirrored.borrow().contains_key(&index);
+            if !has_stamp {
+                if record == [0; 12] || is_freelist_slot(&record, heap.count) {
+                    return Ok(false);
+                }
+                if record_tag(&record) != baremetal_backend::guest_descriptor::VIEW_TAG
+                    && !heap.slot_has_views(index)
+                    && ((cleared_zero_skip_enabled() && heap.is_cleared_zero(index))
+                        || self.foreign_miss_hit(&record))
+                {
+                    return Ok(false);
+                }
             }
         }
         if self.quick_mirrors(&heap) {
@@ -5348,9 +5493,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None => mirrored.get(&index),
                 };
                 if let Some(s) = stamp {
+                    let mem_current =
+                        s.memory_independent() || self.mem_dep_current(s.memory, memory);
                     let snap = StampSnap {
                         record: s.record,
-                        memory: s.memory,
+                        memory: if mem_current { memory } else { memory.wrapping_add(1) },
                         fixed_null: s.fixed_null(),
                         direct_pool: s.is_direct_pool(),
                         resources: s.resources(),
@@ -6129,14 +6276,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         match has_stamp {
                             Some(stamp) => {
                                 if same_record(&stamp.record, &record) {
+                                    let mem_current =
+                                        stamp.memory_independent() || mem_ok(stamp.memory);
                                     if stamp.fixed_null()
-                                        || (mem_ok(stamp.memory)
+                                        || (mem_current
                                             && (stamp.is_direct_pool()
                                                 || stamp.epoch.get() == ctx.deps.resources))
                                     {
                                         continue;
                                     }
-                                    if mem_ok(stamp.memory)
+                                    if mem_current
                                         && !stamp.is_direct_pool()
                                         && !ctx.resource_versions.is_null()
                                         && let Some((key, version)) = stamp.resources()
@@ -7746,7 +7895,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Ok(false) => {
                         if trace { causes.put_off += 1; }
-                        if record_is_zero(&record) || is_freelist_slot(&record, h.count) {
+                        if should_skip_pending_mirror(h, index, &record) {
                             h.pending_mirror.borrow_mut().remove(&index);
                         } else {
                             h.pending_mirror
@@ -17304,8 +17453,8 @@ mod tests {
         assert_eq!(c.len(), cache_len_before);
     }
 
-    /// Real remap raises `mem_dep_floor`, evicts touched mem_dep entries, and keeps untouched ones
-    /// (bumped to the new generation).
+    /// Selective `pool_changed` remap evicts touched mem_dep entries without raising `mem_dep_floor`
+    /// or rewriting `c.memory` on untouched survivors; `!own_same` still raises `mem_dep_floor`.
     #[test]
     fn refresh_spans_remap_raises_floor_and_evicts_touched() {
         use super::super::memory::{PoolInfo, PoolObserver};
@@ -17323,6 +17472,7 @@ mod tests {
         h.memory.mapped(0x7001_0000, 0x10000, &pool, 0x10000);
         let gen0 = h.memory.generation();
         h.refresh_spans();
+        assert_eq!(h.mem_dep_floor.get(), gen0);
 
         let r_keep = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(11, 1);
         let r_drop = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(12, 1);
@@ -17336,13 +17486,28 @@ mod tests {
         assert!(!changed.is_empty());
         h.refresh_spans();
 
+        assert_eq!(
+            h.mem_dep_floor.get(),
+            gen0,
+            "selective pool_changed remap must not raise mem_dep_floor"
+        );
+        {
+            let cache = h.mirror_cache.borrow();
+            let kept = cache.get(&r_keep).expect("untouched range must survive");
+            assert_eq!(
+                kept.memory.get(),
+                gen0,
+                "selective remap must not rewrite surviving c.memory"
+            );
+            assert!(h.cached_entry_current(kept, gen1, 1));
+            assert!(cache.get(&r_drop).is_none(), "touched range must be evicted");
+            assert_eq!(cache.len(), 1);
+        }
+
+        // `!own_same` (new host-owned buffer) must still raise `mem_dep_floor`.
+        h.own_made.set(h.own_made.get() + 1);
+        h.refresh_spans();
         assert_eq!(h.mem_dep_floor.get(), gen1);
-        let cache = h.mirror_cache.borrow();
-        let kept = cache.get(&r_keep).expect("untouched range must survive");
-        assert_eq!(kept.memory.get(), gen1);
-        assert!(h.cached_entry_current(kept, gen1, 1));
-        assert!(cache.get(&r_drop).is_none(), "touched range must be evicted");
-        assert_eq!(cache.len(), 1);
     }
 
     /// `refresh_spans` returns in O(1) when `(memory.generation, spans_made)` match the last run
@@ -18499,6 +18664,196 @@ mod tests {
         assert!(overflow.is_some(), "overflow CacheSet must engage above 32 unique buffers");
         assert!(out.iter().enumerate().all(|(i, &&v)| v == i));
         let _ = (mem_a, mem_b);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stamp_current_keeps_memory_independent_across_floor_bumps_and_selective_remaps() {
+        use crate::descriptor::{View, record};
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use super::mirror_cache::MirrorCacheMap;
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mem = vec![0u8; 0x3_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 71,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        h.memory.pool_created(&pool);
+        h.memory.mapped(0x7500_0000, 0x1_0000, &pool, 0);
+        h.memory.mapped(0x7501_0000, 0x1_0000, &pool, 0x1_0000);
+        h.refresh_spans();
+        let gen0 = h.memory.generation();
+        assert_eq!(h.mem_dep_floor.get(), gen0);
+
+        let mut slots = [0u32; 8 * 4];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        // Slot 0: texture SRV (`memory_independent = true`).
+        // Slot 1: untouched buffer view at `0x7500_0000`.
+        // Slot 2: buffer view at `0x7501_0000` (will be unmapped selectively).
+        let tex = Rc::new(701usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        record(start, View::Shader(tex_key, None));
+        record(start + 32, View::Constant(0x7500_0000, 256));
+        record(start + 64, View::Constant(0x7501_0000, 256));
+        assert_eq!(h.mirror(start), Ok(true));
+        assert_eq!(h.mirror(start + 32), Ok(true));
+        assert_eq!(h.mirror(start + 64), Ok(true));
+        let epoch0 = h.resources_epoch.get();
+        assert!(
+            heap.mirrored.borrow().get(&0).unwrap().memory_independent(),
+            "texture SRV stamp must be marked memory_independent"
+        );
+
+        let r_keep = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(710, 1);
+        let r_drop = MirrorCacheMap::<super::mirror_tests::RecordedEntry>::make_record(711, 1);
+        seed_mem_dep_mirror(&h, r_keep, 0x7500_0000, 0x1_0000, gen0);
+        seed_mem_dep_mirror(&h, r_drop, 0x7501_0000, 0x1_0000, gen0);
+
+        // Selective remap of `0x7501_0000`: must NOT raise `mem_dep_floor` or rewrite surviving `c.memory`,
+        // must keep untouched slot 1 & `r_keep` valid, and must invalidate touched slot 2 & `r_drop`.
+        h.memory.unmapped(0x7501_0000, 0x1_0000);
+        let gen1 = h.memory.generation();
+        assert!(gen1 > gen0);
+        h.refresh_spans();
+        assert_eq!(h.mem_dep_floor.get(), gen0, "selective pool_changed must not raise mem_dep_floor");
+        {
+            let cache = h.mirror_cache.borrow();
+            let kept = cache.get(&r_keep).expect("untouched mem_dep cache entry must survive");
+            assert_eq!(kept.memory.get(), gen0, "surviving c.memory must remain untouched");
+            assert!(h.cached_entry_current(kept, gen1, 1));
+            assert!(cache.get(&r_drop).is_none(), "touched mem_dep cache entry must be evicted");
+        }
+        {
+            let mirrored = heap.mirrored.borrow();
+            assert!(
+                h.stamp_current(mirrored.get(&0).unwrap(), gen1, epoch0),
+                "texture stamp stays valid across selective remap"
+            );
+            assert!(
+                h.stamp_current(mirrored.get(&1).unwrap(), gen1, epoch0),
+                "untouched buffer stamp stays valid without mem_dep_floor bump"
+            );
+            assert!(
+                !h.stamp_current(mirrored.get(&2).unwrap(), gen1, epoch0),
+                "touched buffer stamp must be invalidated on selective remap"
+            );
+        }
+
+        // Hard floor bump (`purge_memory_cache` as on pool release): invalidates buffer stamp 1,
+        // while `memory_independent()` texture stamp 0 MUST remain valid.
+        let gen2 = gen1 + 5;
+        h.purge_memory_cache(gen2);
+        assert_eq!(h.mem_dep_floor.get(), gen2);
+        {
+            let mirrored = heap.mirrored.borrow();
+            assert!(
+                h.stamp_current(mirrored.get(&0).unwrap(), gen2, epoch0),
+                "memory_independent stamp must survive mem_dep_floor bump"
+            );
+            assert!(
+                !h.stamp_current(mirrored.get(&1).unwrap(), gen2, epoch0),
+                "mem-dep buffer stamp must invalidate when mem_dep_floor passes its generation"
+            );
+        }
+
+        // Replacing the texture bumps resource_version and invalidates stamp 0 cleanly.
+        let tex2 = Rc::new(702usize);
+        h.register_texture(tex_key, &tex2);
+        let epoch1 = h.resources_epoch.get();
+        assert!(
+            !h.stamp_current(heap.mirrored.borrow().get(&0).unwrap(), gen2, epoch1),
+            "replacing texture must still invalidate memory_independent stamp"
+        );
+
+        crate::descriptor::forget(tex_key);
+        let _ = (slots, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_slot_mirror_skips_cleared_zero_and_foreign_miss_non_view_records() {
+        use crate::descriptor::{View, record};
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mem = vec![0u8; 0x1_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 72,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        h.memory.pool_created(&pool);
+        h.memory.mapped(0x7600_0000, mem.len(), &pool, 0);
+        h.refresh_spans();
+
+        let mut slots = [0u32; 8 * 4];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        // Slot 0: fresh cleared_zero slot with foreign non-view bytes -> skips in O(1).
+        let foreign_a: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        // SAFETY: `slots` owns 4 * 32 bytes at `start`.
+        unsafe { std::ptr::copy_nonoverlapping(foreign_a.as_ptr(), start as *mut u8, 12) };
+        h.quick_mirrored.set(0);
+        assert_eq!(h.mirror(start), Ok(false));
+        assert_eq!(
+            h.quick_mirrored.get(),
+            0,
+            "cleared_zero foreign non-view slot must skip before quick_mirrors/view_records"
+        );
+        assert!(heap.pending_mirror.borrow().is_empty());
+
+        // Slot 1: cleared_zero=false, record in ForeignMissCache -> skips in O(1).
+        let foreign_b: [u8; 12] = [0xCA, 0xFE, 0xBA, 0xBE, 9, 8, 7, 6, 5, 4, 3, 2];
+        heap.clear_cleared_zero(1);
+        h.note_foreign_miss(&foreign_b);
+        // SAFETY: slot 1 is inside `slots`.
+        unsafe { std::ptr::copy_nonoverlapping(foreign_b.as_ptr(), (start + 32) as *mut u8, 12) };
+        assert_eq!(h.mirror(start + 32), Ok(false));
+        assert_eq!(
+            h.quick_mirrored.get(),
+            0,
+            "ForeignMissCache hit on non-view unstamped slot must skip in O(1)"
+        );
+
+        // Writing a real VIEW_TAG record into previously-skipped slot 0 mirrors immediately.
+        record(start, View::Constant(0x7600_0000, 256));
+        assert_eq!(h.mirror(start), Ok(true));
+        assert!(heap.mirrored.borrow().contains_key(&0));
+        assert!(!heap.is_cleared_zero(0));
+
+        // Overwriting live-stamped slot 0 with foreign bytes must NOT skip: drops stamp and sets cleared_zero.
+        // SAFETY: slot 0 is inside `slots`.
+        unsafe { std::ptr::copy_nonoverlapping(foreign_a.as_ptr(), start as *mut u8, 12) };
+        assert_eq!(h.mirror(start), Ok(false));
+        assert!(!heap.mirrored.borrow().contains_key(&0));
+        assert!(heap.is_cleared_zero(0));
+
+        // Releasing a texture with `remirror = true` and absent/zeroed side tables sets `cleared_zero`.
+        let tex = Rc::new(703usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        record(start + 64, View::Shader(tex_key, None));
+        assert_eq!(h.mirror(start + 64), Ok(true));
+        assert!(!heap.is_cleared_zero(2));
+        h.release_resource_inner(tex_key, true);
+        assert!(!heap.mirrored.borrow().contains_key(&2));
+        assert!(
+            heap.is_cleared_zero(2),
+            "release_resource_inner(remirror=true) with no aux/side tables must set cleared_zero"
+        );
+
+        crate::descriptor::forget(tex_key);
+        let _ = (slots, mem);
     }
 }
 

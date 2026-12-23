@@ -1169,7 +1169,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    if record == [0; 12] || super::is_freelist_slot(&record, heap.count) {
+                    if super::should_skip_pending_mirror(heap, index, &record) {
                         heap.pending_mirror.borrow_mut().remove(&index);
                     } else {
                         heap.pending_mirror.borrow_mut().insert(
@@ -1233,7 +1233,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         };
         if !mirrored {
-            if record != [0; 12] && super::is_freelist_slot(&record, heap.count) {
+            if super::should_skip_pending_mirror(heap, index, &record) {
                 heap.pending_mirror.borrow_mut().remove(&index);
             } else {
                 heap.pending_mirror.borrow_mut().insert(index, state);

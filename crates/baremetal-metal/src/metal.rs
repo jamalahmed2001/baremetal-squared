@@ -32,7 +32,7 @@ pub(crate) fn frame_epoch() -> u64 {
 /// Max distinct child `MTLTexture` views (`parentTexture().is_some()`) tracked per root texture
 /// so `resolve_tex_resource_barrier_plan` can list every aliasing view under `unbounded_textures`.
 /// Exceeding this cap transitions to `ChildViews::Overflow` (fail closed to full scope barrier).
-pub(crate) const MAX_TRACKED_CHILD_VIEWS: usize = 16;
+pub(crate) const MAX_TRACKED_CHILD_VIEWS: usize = 64;
 
 enum ChildViews {
     Tracked(Vec<crate::gfx::Res>),
@@ -273,6 +273,10 @@ pub struct Metal {
     pub(crate) side_moves: std::cell::Cell<u64>,
     /// Compute passes moved by the async encode worker (`BAREMETAL_SIDE_QUEUE_MIN`).
     pub(crate) side_async_moves: std::sync::Arc<AtomicU64>,
+    /// Latched `true` once any buffer-backed 2D texture is created via `create_texture_over_memory`.
+    /// Lets `compute_hazards` skip the bindless `unbounded_textures` buffer-backed-2D-texture bailout
+    /// while no such texture exists on this device.
+    has_buffer_backed_2d_textures: AtomicBool,
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -446,6 +450,16 @@ impl Metal {
         let mut c = self.counts.get();
         f(&mut c);
         self.counts.set(c);
+    }
+
+    #[inline]
+    pub(crate) fn has_buffer_backed_2d_textures(&self) -> bool {
+        self.has_buffer_backed_2d_textures.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn note_buffer_backed_2d_texture(&self) {
+        self.has_buffer_backed_2d_textures.store(true, Ordering::Release);
     }
 }
 
@@ -1245,6 +1259,7 @@ impl Metal {
             side_moves: Default::default(),
             side_async_moves: std::sync::Arc::new(AtomicU64::new(0)),
             queue_fence_order: std::env::var("BAREMETAL_QUEUE_FENCE_ORDER").as_deref() == Ok("1"),
+            has_buffer_backed_2d_textures: AtomicBool::new(false),
         })
     }
 

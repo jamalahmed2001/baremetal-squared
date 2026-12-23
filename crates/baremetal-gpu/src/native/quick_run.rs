@@ -839,9 +839,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         images.of.remove(&index);
                         images_nonempty = !images.of.is_empty();
                     }
-                    let prev_pending = if super::record_is_zero(&record)
+                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer())
+                        && take_slot_view_bit(&mut slot_views, index);
+                    if removed_views {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
+                    }
+                    let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
+                    let no_aux = slot_views
+                        .get(index >> 6)
+                        .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
+                    let will_set_cz = zero_nothing && no_aux;
+                    let skip_pending = super::record_is_zero(&record)
                         || super::is_freelist_slot(&record, heap.count)
-                    {
+                        || (super::cleared_zero_skip_enabled()
+                            && will_set_cz
+                            && super::record_tag(&record) != view_tag
+                            && !super::guest_descriptors::direct_record(&record));
+                    let prev_pending = if skip_pending {
                         if has_pending {
                             let old = pending.remove(&index);
                             has_pending = !pending.is_empty();
@@ -853,12 +867,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = true;
                         pending.insert(index, (record, memory, epoch))
                     };
-                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer())
-                        && take_slot_view_bit(&mut slot_views, index);
-                    if removed_views {
-                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
-                    }
-                    let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     // Prior non-view pending, or the cleared_zero bit, proves address/stride
                     // tables (and Metal arg words) are already zero — skip redundant stores.
                     let already_zeroed = previous.is_none()
@@ -886,10 +894,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 tables(index, kind);
                             }
                         }
-                        let no_aux = slot_views
-                            .get(index >> 6)
-                            .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
-                        if zero_nothing && no_aux {
+                        if will_set_cz {
                             set_slot_view_bit(&mut cleared_zero, index);
                         } else {
                             clear_bit(&mut cleared_zero, index);
@@ -907,7 +912,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     strides.as_deref(),
                                 )
                             || mirrored.contains_key(&index)
-                            || pending.get(&index) != Some(&(record, memory, epoch)))
+                            || (!skip_pending && pending.get(&index) != Some(&(record, memory, epoch)))
+                            || (skip_pending && pending.contains_key(&index)))
                     {
                         self.remirror_foreign_difference(heap, index);
                     }
@@ -1432,8 +1438,12 @@ mod tests {
             "Foreign must remove stamp"
         );
         assert!(
-            heap.pending_mirror.borrow().contains_key(&2),
-            "Foreign must land in pending_mirror"
+            !heap.pending_mirror.borrow().contains_key(&2),
+            "Non-view Foreign with cleared_zero must not churn pending_mirror"
+        );
+        assert!(
+            heap.is_cleared_zero(2),
+            "Non-view Foreign with no_aux must set cleared_zero"
         );
         assert!(
             !heap.mirrored.borrow().contains_key(&3),
@@ -1584,7 +1594,7 @@ mod tests {
         host.quick_run = Switch::new(PrepMode::On);
         host.remirror_fast = Switch::new(PrepMode::Off);
         host.dense_entries = true;
-        const N: usize = 2;
+        const N: usize = 3;
         let mut slots = [0u32; 8 * N];
         let heap = host
             .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
@@ -1597,6 +1607,12 @@ mod tests {
             r
         };
         let empty = [0u8; 12];
+        let view_foreign = {
+            let mut r = [0u8; 12];
+            r[0..4].copy_from_slice(&baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes());
+            r[4..8].copy_from_slice(&0x1234u32.to_le_bytes());
+            r
+        };
         let entries = [
             (
                 0usize,
@@ -1611,6 +1627,14 @@ mod tests {
                 empty,
                 Quick::Nothing {
                     kind: Nothing::Empty,
+                    words: Some(([0; 8], 0)),
+                },
+            ),
+            (
+                2,
+                view_foreign,
+                Quick::Nothing {
+                    kind: Nothing::Foreign,
                     words: Some(([0; 8], 0)),
                 },
             ),
@@ -1629,12 +1653,17 @@ mod tests {
         assert_eq!(done, entries.len());
         assert!(heap.mirrored.borrow().is_empty());
         assert!(
-            heap.pending_mirror.borrow().contains_key(&0),
-            "Foreign on empty maps must still insert pending"
+            !heap.pending_mirror.borrow().contains_key(&0),
+            "Non-view Foreign with cleared_zero must not insert pending_mirror"
         );
+        assert!(heap.is_cleared_zero(0));
         assert!(
             !heap.pending_mirror.borrow().contains_key(&1),
             "Empty zero record must not leave pending"
+        );
+        assert!(
+            heap.pending_mirror.borrow().contains_key(&2),
+            "VIEW_TAG Foreign must still insert pending"
         );
         let _ = slots;
     }
