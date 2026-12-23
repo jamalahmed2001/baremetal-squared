@@ -272,7 +272,9 @@ pub(crate) fn select_changed_with_foreign_into(
     out: &mut Vec<usize>,
 ) {
     out.clear();
-    let monotonic = indices.windows(2).all(|w| w[0] < w[1])
+    let has_pending = !pending.is_empty();
+    let monotonic = has_pending
+        && indices.windows(2).all(|w| w[0] < w[1])
         && pending.windows(2).all(|w| w[0].0 < w[1].0);
     let mut p_cur = 0usize;
     for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
@@ -293,7 +295,12 @@ pub(crate) fn select_changed_with_foreign_into(
             }
             None => same_record(record, &[0; 12]) || skip_foreign(i, record),
         };
-        let pending_hit = if monotonic {
+        if current {
+            continue;
+        }
+        let pending_hit = if !has_pending {
+            false
+        } else if monotonic {
             while p_cur < pending.len() && pending[p_cur].0 < index {
                 p_cur += 1;
             }
@@ -307,7 +314,7 @@ pub(crate) fn select_changed_with_foreign_into(
                 *idx == index && rec == record && *mem == memory && *res == epoch
             })
         };
-        if !current && !pending_hit {
+        if !pending_hit {
             out.push(i);
         }
     }

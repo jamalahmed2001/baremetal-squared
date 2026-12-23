@@ -1186,14 +1186,19 @@ fn cleared_zero_non_view_skip(
 }
 
 #[cfg(target_os = "macos")]
+const SKIP_FLAG_FOREIGN: u8 = 1;
+#[cfg(target_os = "macos")]
+const SKIP_FLAG_CLEARED_ZERO: u8 = 2;
+
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct OfflockSelectScratch {
     indices: Vec<usize>,
     records: Vec<[u8; 12]>,
     guest_present: Vec<bool>,
     stamps: Vec<Option<super::offlock_prep::StampSnap>>,
-    foreign_skip_eligible: Vec<bool>,
-    cleared_zero_eligible: Vec<bool>,
+    /// Per-slot bitmask: `SKIP_FLAG_FOREIGN` (bit 0) and `SKIP_FLAG_CLEARED_ZERO` (bit 1).
+    skip_flags: Vec<u8>,
     pending: Vec<(usize, [u8; 12], u64, u64)>,
     versions: baremetal_core::fast_hash::HashMap<usize, u64>,
     changed: Vec<usize>,
@@ -5160,37 +5165,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let guest_heap = self.guest_heap(heap);
         let cz_skip = cleared_zero_skip_enabled();
         scratch.stamps.clear();
-        scratch.foreign_skip_eligible.clear();
-        scratch.cleared_zero_eligible.clear();
+        scratch.skip_flags.clear();
+        scratch.versions.clear();
         scratch.stamps.reserve(n);
-        scratch.foreign_skip_eligible.reserve(n);
-        scratch.cleared_zero_eligible.reserve(n);
+        scratch.skip_flags.reserve(n);
         {
             let mirrored = heap.mirrored.borrow();
+            let slot_views = heap.slot_has_views.borrow();
+            let cleared_zero = heap.cleared_zero.borrow();
             let guest_state = guest_heap.then(|| heap.guest.borrow());
             let mut cur = monotonic.then(|| mirrored.cursor());
-            for &index in &scratch.indices {
+            let check_preloaded = volatile_read.is_none();
+            for (i, &index) in scratch.indices.iter().enumerate() {
                 let stamp = match cur.as_mut() {
                     Some(c) => c.get(index),
                     None => mirrored.get(&index),
                 };
-                let snap = stamp.map(|s| StampSnap {
-                    record: s.record,
-                    memory: s.memory,
-                    fixed_null: s.fixed_null(),
-                    direct_pool: s.is_direct_pool(),
-                    resources: s.resources(),
-                    epoch: s.epoch.get(),
-                });
-                let eligible = snap.is_none()
-                    && !heap.slot_has_views(index)
-                    && guest_state
-                        .as_deref()
-                        .is_none_or(|g| !g.has_any_at(index));
-                let is_cz = eligible && cz_skip && heap.is_cleared_zero(index);
-                scratch.stamps.push(snap);
-                scratch.foreign_skip_eligible.push(eligible);
-                scratch.cleared_zero_eligible.push(is_cz);
+                if let Some(s) = stamp {
+                    let snap = StampSnap {
+                        record: s.record,
+                        memory: s.memory,
+                        fixed_null: s.fixed_null(),
+                        direct_pool: s.is_direct_pool(),
+                        resources: s.resources(),
+                        epoch: s.epoch.get(),
+                    };
+                    // Populate `versions` in the same pass under TITLE (zero lookups when epoch matches).
+                    if !snap.fixed_null
+                        && !snap.direct_pool
+                        && snap.memory == memory
+                        && snap.epoch != epoch
+                        && (!check_preloaded || scratch.records.get(i) == Some(&snap.record))
+                        && let Some((key, _)) = snap.resources
+                    {
+                        scratch
+                            .versions
+                            .entry(key)
+                            .or_insert_with(|| self.resource_version(key));
+                    }
+                    scratch.stamps.push(Some(snap));
+                    scratch.skip_flags.push(0);
+                } else {
+                    let has_views = slot_views
+                        .get(index >> 6)
+                        .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                    let eligible = !has_views
+                        && guest_state
+                            .as_deref()
+                            .is_none_or(|g| !g.has_any_at(index));
+                    let mut flags = 0u8;
+                    if eligible {
+                        flags |= SKIP_FLAG_FOREIGN;
+                        if cz_skip
+                            && cleared_zero
+                                .get(index >> 6)
+                                .is_some_and(|w| w & (1u64 << (index & 63)) != 0)
+                        {
+                            flags |= SKIP_FLAG_CLEARED_ZERO;
+                        }
+                    }
+                    scratch.stamps.push(None);
+                    scratch.skip_flags.push(flags);
+                }
             }
         }
         scratch.pending.clear();
@@ -5202,26 +5238,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         scratch.pending.push((index, rec, mem, res));
                     }
                 }
-            }
-        }
-        // Only look up `resource_version(key)` for stamps that `select_changed` may consult
-        // `versions` on (zero lookups when `snap.epoch == epoch`).
-        scratch.versions.clear();
-        for (i, snap) in scratch.stamps.iter().enumerate() {
-            let Some(snap) = snap else { continue };
-            if snap.fixed_null
-                || snap.direct_pool
-                || snap.memory != memory
-                || snap.epoch == epoch
-                || (volatile_read.is_none() && scratch.records.get(i) != Some(&snap.record))
-            {
-                continue;
-            }
-            if let Some((key, _)) = snap.resources {
-                scratch
-                    .versions
-                    .entry(key)
-                    .or_insert_with(|| self.resource_version(key));
             }
         }
         let heap_count = heap.count;
@@ -5252,8 +5268,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
                 let guest_present = &scratch.guest_present;
-                let foreign_skip_eligible = &scratch.foreign_skip_eligible;
-                let cleared_zero_eligible = &scratch.cleared_zero_eligible;
+                let skip_flags = &scratch.skip_flags;
                 select_changed_with_foreign_into(
                     &scratch.indices,
                     &scratch.records,
@@ -5264,10 +5279,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     &scratch.versions,
                     false,
                     |i, record| {
+                        let flags = skip_flags[i];
                         !guest_present[i]
-                            && foreign_skip_eligible[i]
+                            && (flags & SKIP_FLAG_FOREIGN) != 0
                             && (is_freelist_slot(record, heap_count)
-                                || (cleared_zero_eligible[i]
+                                || ((flags & SKIP_FLAG_CLEARED_ZERO) != 0
                                     && ForeignMissCache::is_cacheable(record))
                                 || foreign_miss.contains(record))
                     },
@@ -7873,10 +7889,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut cached_typed_added = 0u64;
             #[cfg(target_os = "macos")]
             let mut cached_count = 0u64;
+            let readable = self.records_readable(h);
+            let step = Self::step(h.kind);
+            let heap_start = h.start;
+            let heap_count = h.count;
             for &index in indices {
                 // The title supplied this live slot, and must not rewrite it while its command is
-                // being prepared. entry_record bounds the index and reads only a readable heap.
-                let record = self.entry_record(h, index);
+                // being prepared. Hoist `records_readable` outside the 10k-slot loop.
+                let record = if index >= heap_count {
+                    [0; 12]
+                } else {
+                    let handle = heap_start + index as u64 * step;
+                    if readable {
+                        // SAFETY: `readable` verified the live heap and `index < heap_count`.
+                        unsafe { record_loaded(handle) }
+                    } else {
+                        record_at(handle)
+                    }
+                };
                 let inline = pending.take_meta(index);
                 let hit = if let Some(cache) = cache.as_deref()
                     && let Some(c) = cache.get(&record)
@@ -10827,12 +10857,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // and resolved_span=(ps_lo,ps_hi) so commit can interleave view/samp like serial prep.
         {
             let memo = self.args_memo.borrow();
-            let key_total: usize = scratch
-                .pods
-                .iter()
-                .filter(|p| p.is_parallel())
-                .map(|p| (p.keys_span.1 as usize).saturating_sub(p.keys_span.0 as usize))
-                .sum();
+            let key_total: usize = scratch.workers.iter().map(|w| w.buf_keys.len()).sum();
             scratch.resolved_bufs.reserve(key_total);
             let mut last_strides: Option<(*const (), Rc<B::Buffer>, u64)> = None;
             // 4-entry MRU ring: outdoor draws bind 2–4 repeated CBVs (frame/pass/camera/material),

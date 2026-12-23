@@ -379,13 +379,13 @@ impl<E> MirrorCacheMap<E> {
     #[inline(always)]
     pub(super) fn get(&self, record: &[u8; 12]) -> Option<&Rc<CachedMirror<E>>> {
         if let Some((idx, ver)) = Self::direct_key(record) {
-            if let Some(DirectSlot::Live(g, v)) = self.direct.get(idx)
-                && *g == ver
-            {
-                return Some(v);
-            }
-            if self.overflow.is_empty() {
-                return None;
+            match self.direct.get(idx) {
+                Some(DirectSlot::Live(g, v)) if *g == ver => return Some(v),
+                // A `direct_key` only enters `overflow` on a generation collision of an already
+                // populated slot; `None` / `Vacant` proves it was never inserted since clear.
+                None | Some(DirectSlot::Vacant) => return None,
+                _ if self.overflow.is_empty() => return None,
+                _ => {}
             }
         }
         self.overflow.get(&MirrorKey(*record))
@@ -407,14 +407,16 @@ impl<E> MirrorCacheMap<E> {
     #[inline(always)]
     pub(super) fn get_mut(&mut self, record: &[u8; 12]) -> Option<&mut Rc<CachedMirror<E>>> {
         if let Some((idx, ver)) = Self::direct_key(record) {
-            if matches!(self.direct.get(idx), Some(DirectSlot::Live(g, _)) if *g == ver) {
-                return match &mut self.direct[idx] {
-                    DirectSlot::Live(_, v) => Some(v),
-                    _ => unreachable!(),
-                };
-            }
-            if self.overflow.is_empty() {
-                return None;
+            match self.direct.get(idx) {
+                Some(DirectSlot::Live(g, _)) if *g == ver => {
+                    return match &mut self.direct[idx] {
+                        DirectSlot::Live(_, v) => Some(v),
+                        _ => unreachable!(),
+                    };
+                }
+                None | Some(DirectSlot::Vacant) => return None,
+                _ if self.overflow.is_empty() => return None,
+                _ => {}
             }
         }
         self.overflow.get_mut(&MirrorKey(*record))
@@ -487,14 +489,16 @@ impl<E> MirrorCacheMap<E> {
 
     pub(super) fn remove(&mut self, record: &[u8; 12]) -> Option<Rc<CachedMirror<E>>> {
         if let Some((idx, ver)) = Self::direct_key(record) {
-            if matches!(self.direct.get(idx), Some(DirectSlot::Live(g, _)) if *g == ver) {
-                let prev = std::mem::replace(&mut self.direct[idx], DirectSlot::Removed);
-                self.direct_len -= 1;
-                let DirectSlot::Live(_, v) = prev else { unreachable!() };
-                return Some(v);
-            }
-            if self.overflow.is_empty() {
-                return None;
+            match self.direct.get(idx) {
+                Some(DirectSlot::Live(g, _)) if *g == ver => {
+                    let prev = std::mem::replace(&mut self.direct[idx], DirectSlot::Removed);
+                    self.direct_len -= 1;
+                    let DirectSlot::Live(_, v) = prev else { unreachable!() };
+                    return Some(v);
+                }
+                None | Some(DirectSlot::Vacant) => return None,
+                _ if self.overflow.is_empty() => return None,
+                _ => {}
             }
         }
         self.overflow.remove(&MirrorKey(*record))
@@ -1524,5 +1528,31 @@ mod mirror_cache_map_tests {
         assert_eq!(idx.spanned.len(), 1);
         assert_eq!(idx.mem_dep.len(), 1);
         assert_eq!(idx.by_res.get(&1).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn direct_vacant_miss_skips_overflow_while_removed_slot_keeps_collision_reachable() {
+        let mut map = MirrorCacheMap::<u32>::default();
+        let r_old = MirrorCacheMap::<u32>::make_record(42, 1);
+        let r_new = MirrorCacheMap::<u32>::make_record(42, 2);
+        let r_vacant = MirrorCacheMap::<u32>::make_record(99, 1);
+        let r_oob = MirrorCacheMap::<u32>::make_record(500_000, 1);
+
+        map.insert(r_old, dummy_entry(r_old, 1));
+        map.insert(r_new, dummy_entry(r_new, 2)); // moves r_old to overflow
+        assert!(!map.overflow.is_empty());
+
+        // Vacant / out-of-bounds direct indices return None cleanly even with non-empty overflow.
+        assert!(map.get(&r_vacant).is_none());
+        assert!(map.get_mut(&r_vacant).is_none());
+        assert!(map.remove(&r_vacant).is_none());
+        assert!(map.get(&r_oob).is_none());
+
+        // Removing r_new leaves DirectSlot::Removed, keeping r_old reachable in overflow.
+        assert_eq!(map.remove(&r_new).unwrap().entry, 2);
+        assert_eq!(map.get(&r_old).unwrap().entry, 1);
+        assert_eq!(map.get_mut(&r_old).unwrap().entry, 1);
+        assert_eq!(map.remove(&r_old).unwrap().entry, 1);
+        assert!(map.is_empty());
     }
 }

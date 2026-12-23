@@ -2496,7 +2496,22 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
         let mut jobs = with_title_draining_kind(Metric::HoldSync, &mut prepared_sync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             if t.holds() {
-                t.pump();
+                // Skip `t.pump()` under HoldSync only when `held_fence_wait_heads()` proves every
+                // held queue head is a pure FenceWait whose Metal fence is still incomplete (no
+                // ValueWait, Unmade, holds_fills, ghosts, hold_limit, or lowerable signal).
+                let all_fences_pending = t.held_fence_wait_heads().is_some_and(|heads| {
+                    !heads.is_empty()
+                        && heads.iter().all(|(f, target)| {
+                            baremetal_backend::backend::ComputeBackend::completed(
+                                &t.host.backend,
+                                f,
+                            ) < *target
+                        })
+                });
+                if !all_fences_pending {
+                    t.pump();
+                    TIMER_PRELOCK_YIELDED.store(false, Ordering::Release);
+                }
             }
             drain_pending_drew(t);
             take_dispatch_writes(t);
