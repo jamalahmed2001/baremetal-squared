@@ -60,8 +60,9 @@ pub struct Vrt1State {
     /// DONE / WAITS / ELECTED / triangle-node address (low).
     pub state: V,
     pub state_high: V,
-    /// Hit instance's C3.1 flags dword (`INSTANCE_FLAGS_OFFSET`).
-    pub instance_flags: V,
+    /// Hit instance's C3.1 flags dword (`INSTANCE_FLAGS_OFFSET`); `None` when no lifted
+    /// BVH site observes the denominator sign (`front_face` elided under `VRT1_SLIM`).
+    pub instance_flags: Option<V>,
     /// Wave-coherent: lane's vote / last election / elected root.
     pub vote: Option<V>,
     pub elected: Option<V>,
@@ -87,7 +88,8 @@ pub struct Vrt1State {
 impl Vrt1State {
     /// Number of `i32` `alloca` cells allocated in the shader entry block.
     pub fn alloca_count(&self) -> usize {
-        4 + usize::from(self.vote.is_some())
+        3 + usize::from(self.instance_flags.is_some())
+            + usize::from(self.vote.is_some())
             + usize::from(self.elected.is_some())
             + 2 * usize::from(self.elect_root.is_some())
             + usize::from(self.instance.is_some())
@@ -480,6 +482,33 @@ pub fn encode_triangle_hit(
         m.cast(b, Cast::Bitcast, den, i32t),
         m.cast(b, Cast::Bitcast, u_num, i32t),
         m.cast(b, Cast::Bitcast, v_num, i32t),
+    ];
+    std::array::from_fn(|n| m.select(b, valid, hit[n], miss[n]))
+}
+
+/// RDNA2 `[t, 1.0f32, u, v]` when no lifted BVH site observes the denominator's sign:
+/// skips `triangle_denominator` and the 3 sign `fmul`s while preserving the exact same
+/// finite/ordered validity select against [`crate::rays::abi::TRIANGLE_MISS`].
+pub fn encode_triangle_hit_positive(m: &mut Module, b: usize, t: V, u: V, v: V) -> [V; 4] {
+    use super::bitcode::{Bin, Cast, pred};
+    use crate::rays::abi;
+    let zero_f = m.f32(0);
+    let inf_f = m.f32(f32::INFINITY.to_bits());
+    let t_pos = m.cmp(b, pred::OGT, t, zero_f);
+    let t_finite = m.cmp(b, pred::OLT, t, inf_f);
+    let u_ok = m.cmp(b, pred::ORD, u, u);
+    let v_ok = m.cmp(b, pred::ORD, v, v);
+    let t_ok = m.bin(b, Bin::And, t_pos, t_finite);
+    let bary_ok = m.bin(b, Bin::And, u_ok, v_ok);
+    let valid = m.bin(b, Bin::And, t_ok, bary_ok);
+    let miss = abi::TRIANGLE_MISS.map(|w| m.i32(w));
+    let i32t = m.int(32);
+    let one_bits = m.i32(1.0f32.to_bits());
+    let hit = [
+        m.cast(b, Cast::Bitcast, t, i32t),
+        one_bits,
+        m.cast(b, Cast::Bitcast, u, i32t),
+        m.cast(b, Cast::Bitcast, v, i32t),
     ];
     std::array::from_fn(|n| m.select(b, valid, hit[n], miss[n]))
 }
@@ -1046,7 +1075,10 @@ mod tests {
     }
 
     fn lower_gpur_t_full_wide(hw_rt: bool, hw_rt_safe: bool, wide: bool) -> LoweredGpurT {
-        let words = gpur_t_loop_words_wide(wide);
+        lower_gpur_t_words(gpur_t_loop_words_wide(wide), hw_rt, hw_rt_safe)
+    }
+
+    fn lower_gpur_t_words(words: Vec<u32>, hw_rt: bool, hw_rt_safe: bool) -> LoweredGpurT {
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
@@ -1360,6 +1392,26 @@ mod tests {
     }
 
     #[test]
+    fn encode_triangle_hit_positive_skips_sign_mul_and_keeps_miss_consts() {
+        use crate::rays::abi;
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t = m.f32(2.0f32.to_bits());
+        let u = m.f32(0.25f32.to_bits());
+        let v = m.f32(0.5f32.to_bits());
+        let row = encode_triangle_hit_positive(&mut m, b, t, u, v);
+        assert_eq!(row.len(), 4);
+        for &w in &abi::TRIANGLE_MISS {
+            assert!(m.has_i32_const(w), "miss dword {w:#x}");
+        }
+        assert!(
+            !m.has_i32_const(abi::INSTANCE_FRONT_CCW),
+            "positive hit encoding must not inspect INSTANCE_FRONT_CCW"
+        );
+        m.terminate(b, Term::Ret);
+    }
+
+    #[test]
     fn triangle_node_dword_passes_through_non_metadata() {
         let mut m = Module::default();
         let b = m.new_block();
@@ -1640,5 +1692,285 @@ mod tests {
             "Class::Dxr alpha-test shader without FORCE_OPAQUE must keep shown/permits/explicit (4 + 5 = 9)"
         );
         validate_container(&slim_dxr.shader.dxil).unwrap();
+
+        // 5. Non-Shared + Class::Opaque + sign-invariant r[1] (v_rcp_f32 scaling r[0]) -> 3 allocas, zero front_face calls!
+        TEST_SITE_FLAGS.set(Some(Some(force_opaque)));
+        let slim_no_ff = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || {
+                lower_gpur_t_words(gpur_t_loop_words_sign_invariant(), true, false)
+            })
+        });
+        let alloc_no_ff = last_vrt1_allocas();
+        TEST_SITE_FLAGS.set(None);
+        assert_eq!(
+            alloc_no_ff, 3,
+            "sign-invariant r[1] force-opaque shader with no C5 must elide instance_flags (3 allocas)"
+        );
+        let no_ff_ops: Vec<i64> = slim_no_ff
+            .rayquery
+            .iter()
+            .filter_map(|(_, args)| args.first().copied().flatten())
+            .collect();
+        assert!(
+            !no_ff_ops.contains(&i64::from(op::COMMITTED_FRONT_FACE))
+                && !no_ff_ops.contains(&i64::from(op::CANDIDATE_FRONT_FACE)),
+            "front_face elision must emit zero *_FRONT_FACE calls; got {no_ff_ops:?}"
+        );
+        validate_container(&slim_no_ff.shader.dxil).unwrap();
+    }
+
+    /// `image_bvh64_intersect_ray` loop whose `r[1]` (`t_den`) is only used via `v_rcp_f32`
+    /// scaling `r[0]` (`t_num`) before storing `v20` alone (provably sign-invariant).
+    fn gpur_t_loop_words_sign_invariant() -> Vec<u32> {
+        use crate::rays::taint::asm::{Asm, Src::*};
+        let s_mov = |sdst: u8, src0: u8| 0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | u32::from(src0);
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| {
+            0x8000_0000 | op << 23 | u32::from(sdst) << 16 | u32::from(src1) << 8 | u32::from(src0)
+        };
+        const LITERAL: u8 = 255;
+        let global_load_x4 =
+            |vdst: u32, offset: u32| [0x37 << 26 | 0x0E << 18 | 2 << 14 | offset, 1 | vdst << 24];
+        let mut w = vec![
+            s_mov(16, 0x80),
+            s_mov(3, 0x80),
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2 >> 1,
+            125 << 25,
+            0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 6),
+        ];
+        for (k, v) in [2, 6, 10].into_iter().enumerate() {
+            w.extend(global_load_x4(v, 16 * k as u32));
+        }
+        w.extend([
+            sop2(0x21, 12, 0, 128 + 8),
+            sop2(0x10, 13, 13, LITERAL),
+            0x8000_0000,
+            s_mov(14, 193),
+            s_mov(15, LITERAL),
+            8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
+        ]);
+        let header = w.len();
+        let rest = 20 << 8 | (12 >> 2) << 16;
+        let regs = [2u32, 13, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        w.extend([0xF19C_9F07, rest | regs[0]]);
+        for k in 0..3 {
+            let reg = |j: usize| regs.get(1 + 4 * k + j).map_or(0, |r| r << (8 * j));
+            w.push((0..4).map(reg).fold(0, |a, b| a | b));
+        }
+        let mut alu = Asm::default();
+        alu.vop1("v_rcp_f32", 24, V(21));
+        alu.vop2("v_mul_f32", 20, V(20), 24);
+        w.extend(alu.words);
+        w.extend([
+            0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 4),
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 20 << 8 | 1, // buffer_store_dword v20
+            sop2(0x00, 16, 16, LITERAL),
+            1,
+            0xBF05_00FF,
+            1,
+        ]);
+        let back = header as i32 - w.len() as i32 - 1;
+        w.push(0xBF85_0000 | (back as u32 & 0xFFFF));
+        w.push(0xBF81_0000);
+        w
+    }
+
+    /// `image_bvh64_intersect_ray` loop followed AFTER the loop by a tainted C5 triangle-node
+    /// metadata `global_load_dwordx4` and UAV store.
+    fn gpur_t_loop_words_post_loop_c5() -> Vec<u32> {
+        use crate::rays::taint::asm::{Asm, Src::*};
+        let s_mov = |sdst: u8, src0: u8| 0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | u32::from(src0);
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| {
+            0x8000_0000 | op << 23 | u32::from(sdst) << 16 | u32::from(src1) << 8 | u32::from(src0)
+        };
+        const LITERAL: u8 = 255;
+        let global_load_x4 =
+            |vdst: u32, offset: u32| [0x37 << 26 | 0x0E << 18 | 2 << 14 | offset, 1 | vdst << 24];
+        let mut w = vec![
+            s_mov(16, 0x80),
+            s_mov(3, 0x80),
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2 >> 1,
+            125 << 25,
+            0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 6),
+        ];
+        for (k, v) in [2, 6, 10].into_iter().enumerate() {
+            w.extend(global_load_x4(v, 16 * k as u32));
+        }
+        w.extend([
+            sop2(0x21, 12, 0, 128 + 8),
+            sop2(0x10, 13, 13, LITERAL),
+            0x8000_0000,
+            s_mov(14, 193),
+            s_mov(15, LITERAL),
+            8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
+        ]);
+        let header = w.len();
+        let rest = 20 << 8 | (12 >> 2) << 16;
+        let regs = [2u32, 13, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        w.extend([0xF19C_9F07, rest | regs[0]]);
+        for k in 0..3 {
+            let reg = |j: usize| regs.get(1 + 4 * k + j).map_or(0, |r| r << (8 * j));
+            w.push((0..4).map(reg).fold(0, |a, b| a | b));
+        }
+        w.extend([
+            sop2(0x00, 16, 16, LITERAL),
+            1,
+            0xBF05_00FF,
+            1,
+        ]);
+        let back = header as i32 - w.len() as i32 - 1;
+        w.push(0xBF85_0000 | (back as u32 & 0xFFFF)); // exit loop on fallthrough
+        // Post-loop tainted C5 triangle metadata load (bytes 48..63 of node from r[0] = v20).
+        let mut post = Asm::default();
+        post.vop2("v_lshrrev_b32", 24, K(3), 20);
+        post.vop1("v_mov_b32", 25, K(0));
+        post.vop3("v_lshlrev_b64", 24, &[K(6), V(24)]);
+        post.vop2("v_or_b32", 26, K(48), 24);
+        post.vop1("v_mov_b32", 27, V(25));
+        post.global("global_load_dwordx4", 28, 26, 0, 0);
+        w.extend(post.words);
+        w.extend([
+            0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 4),
+            0x38 << 26 | 0x1E << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 28 << 8 | 1, // buffer_store_dwordx4 v[28:31]
+            0xBF81_0000,                               // s_endpgm
+        ]);
+        w
+    }
+
+    #[test]
+    fn vrt1_post_loop_c5_elides_candidate_calls_and_state_loads() {
+        use crate::emit::lower::bvh::{
+            C5SiteKind, TEST_SITE_FLAGS, last_c5_kinds, last_c5_state_shown_loads,
+            with_hw_rt_vrt1, with_rt_vrt1_slim,
+        };
+        use crate::rays::flags::{SiteFlags, ray};
+
+        let force_opaque = SiteFlags {
+            ray_flags: ray::SKIP_PROCEDURAL_PRIMITIVES
+                | ray::FORCE_OPAQUE
+                | ray::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: 0xff,
+            first_hit: true,
+            opaque_path: true,
+            mask_value: None,
+        };
+        let closest_hit_dxr = SiteFlags {
+            ray_flags: ray::SKIP_PROCEDURAL_PRIMITIVES,
+            mask: 0xff,
+            first_hit: false,
+            opaque_path: true,
+            mask_value: None,
+        };
+
+        // 1. Force-opaque post-loop C5: PostLoop, zero candidate_* calls, zero state/shown loads.
+        TEST_SITE_FLAGS.set(Some(Some(force_opaque)));
+        let opaque_run = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || {
+                lower_gpur_t_words(gpur_t_loop_words_post_loop_c5(), true, false)
+            })
+        });
+        let kinds_opaque = last_c5_kinds();
+        let loads_opaque = last_c5_state_shown_loads();
+        TEST_SITE_FLAGS.set(None);
+
+        assert!(
+            !kinds_opaque.is_empty()
+                && kinds_opaque.iter().all(|&(_, k)| k == C5SiteKind::PostLoop),
+            "post-loop C5 under FORCE_OPAQUE must classify as PostLoop; got {kinds_opaque:?}"
+        );
+        assert_eq!(
+            loads_opaque, 0,
+            "PostLoop C5 must emit zero state/state_high/shown loads"
+        );
+        let ops_opaque: Vec<i64> = opaque_run
+            .rayquery
+            .iter()
+            .filter_map(|(_, args)| args.first().copied().flatten())
+            .collect();
+        assert!(
+            ops_opaque.contains(&i64::from(op::COMMITTED_GEOMETRY_INDEX))
+                && ops_opaque.contains(&i64::from(op::COMMITTED_PRIMITIVE_INDEX)),
+            "PostLoop C5 must call CommittedGeometryIndex/CommittedPrimitiveIndex; got {ops_opaque:?}"
+        );
+        assert!(
+            !ops_opaque.contains(&i64::from(op::CANDIDATE_GEOMETRY_INDEX))
+                && !ops_opaque.contains(&i64::from(op::CANDIDATE_PRIMITIVE_INDEX)),
+            "PostLoop C5 must emit zero CandidateGeometryIndex/CandidatePrimitiveIndex calls; got {ops_opaque:?}"
+        );
+        validate_container(&opaque_run.shader.dxil).unwrap();
+
+        // 2. Closest-hit DXR (first_hit == false): also PostLoop with zero C5 state/shown loads.
+        TEST_SITE_FLAGS.set(Some(Some(closest_hit_dxr)));
+        let closest_run = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || {
+                lower_gpur_t_words(gpur_t_loop_words_post_loop_c5(), true, false)
+            })
+        });
+        let kinds_closest = last_c5_kinds();
+        let loads_closest = last_c5_state_shown_loads();
+        TEST_SITE_FLAGS.set(None);
+
+        assert!(
+            !kinds_closest.is_empty()
+                && kinds_closest.iter().all(|&(_, k)| k == C5SiteKind::PostLoop),
+            "post-loop C5 under closest-hit DXR (first_hit=false) must classify as PostLoop; got {kinds_closest:?}"
+        );
+        assert_eq!(
+            loads_closest, 0,
+            "PostLoop C5 must emit zero state/state_high/shown loads"
+        );
+        validate_container(&closest_run.shader.dxil).unwrap();
+    }
+
+    #[test]
+    fn vrt1_post_loop_c5_non_opaque_first_hit_fails_closed_to_both() {
+        use crate::emit::lower::bvh::{
+            C5SiteKind, TEST_SITE_FLAGS, last_c5_kinds, last_c5_state_shown_loads,
+            with_hw_rt_vrt1, with_rt_vrt1_slim,
+        };
+        use crate::rays::flags::{SiteFlags, ray};
+
+        let non_opaque_first_hit = SiteFlags {
+            ray_flags: ray::SKIP_PROCEDURAL_PRIMITIVES | ray::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: 0xff,
+            first_hit: true,
+            opaque_path: true,
+            mask_value: None,
+        };
+
+        TEST_SITE_FLAGS.set(Some(Some(non_opaque_first_hit)));
+        let run = with_hw_rt_vrt1(true, || {
+            with_rt_vrt1_slim(true, || {
+                lower_gpur_t_words(gpur_t_loop_words_post_loop_c5(), true, false)
+            })
+        });
+        let kinds = last_c5_kinds();
+        let loads = last_c5_state_shown_loads();
+        TEST_SITE_FLAGS.set(None);
+
+        assert!(
+            !kinds.is_empty() && kinds.iter().all(|&(_, k)| k == C5SiteKind::Both),
+            "non-opaque first_hit post-loop C5 must fail closed to Both; got {kinds:?}"
+        );
+        assert!(
+            loads >= 3,
+            "Both C5 must still load state, state_high, and shown; got {loads}"
+        );
+        let cand_geom = run
+            .rayquery
+            .iter()
+            .filter(|(_, args)| args.first().copied().flatten() == Some(i64::from(op::CANDIDATE_GEOMETRY_INDEX)))
+            .count();
+        let cand_prim = run
+            .rayquery
+            .iter()
+            .filter(|(_, args)| args.first().copied().flatten() == Some(i64::from(op::CANDIDATE_PRIMITIVE_INDEX)))
+            .count();
+        assert!(
+            cand_geom >= 2 && cand_prim >= 2,
+            "Both C5 must keep candidate_* calls beside mark_bb's explicit commit; got geom={cand_geom}, prim={cand_prim}"
+        );
+        validate_container(&run.shader.dxil).unwrap();
     }
 }

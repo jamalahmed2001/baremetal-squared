@@ -960,8 +960,8 @@ struct Lower<'a> {
     hw_rt_accel: Option<V>,
     /// VRT1 per-thread state (DONE/WAITS/ELECTED/GIVEN + election cells).
     hw_rt_vrt1: Option<crate::emit::rayquery::Vrt1State>,
-    /// C5 triangle-load sites (`None` outer: unset; inner `None`: fail-closed all loads).
-    hw_rt_c5: Option<Option<std::collections::HashSet<(usize, usize)>>>,
+    /// C5 triangle-load sites (`None` outer: unset; inner `None`: fail-closed all loads as `Both`).
+    hw_rt_c5: Option<Option<std::collections::HashMap<(usize, usize), bvh::C5SiteKind>>>,
     /// Per lifted site: proven TraceRayInline flags + mask (`None`: M1 DEFAULT).
     hw_rt_site_flags: std::collections::HashMap<(usize, usize), Option<crate::rays::flags::SiteFlags>>,
     /// Per lifted site: runtime dynamic ray-flags lookup (`BAREMETAL_RT_DYNAMIC_FLAGS=1`).
@@ -2196,8 +2196,8 @@ impl<'a> Lower<'a> {
         if let (None, Some(h), true) = (sub, h, n > 1 && shader_opt::on(shader_opt::WIDE_LOADS)) {
             let mut words: Vec<V> = self.wide_dwords(h, off, n, tail);
             if let Some((lo, hi)) = vrt1_addr {
-                if self.vrt1_c5((b, i)) {
-                    words = self.vrt1_triangle_loads(lo, hi, words, guard);
+                if let Some(kind) = self.vrt1_c5((b, i)) {
+                    words = self.vrt1_triangle_loads(lo, hi, words, guard, kind);
                 }
             }
             for (k, x) in words.into_iter().enumerate() {
@@ -2214,8 +2214,8 @@ impl<'a> Lower<'a> {
             }
             let mut words = self.tail_pick_many(tail, &raw);
             if let Some((lo, hi)) = vrt1_addr {
-                if self.vrt1_c5((b, i)) {
-                    words = self.vrt1_triangle_loads(lo, hi, words, guard);
+                if let Some(kind) = self.vrt1_c5((b, i)) {
+                    words = self.vrt1_triangle_loads(lo, hi, words, guard, kind);
                 }
             }
             for (k, x) in words.into_iter().enumerate() {

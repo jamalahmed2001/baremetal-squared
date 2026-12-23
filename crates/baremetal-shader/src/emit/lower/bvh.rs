@@ -46,14 +46,14 @@
 //! The numerators' scale is the emulation's own (the hardware's is not
 //! public); programs use the ratios and the denominator's sign.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{Lower, Why};
 use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use crate::emit::rayquery::{self, RayQueryEmit, STRUCTURE};
 use crate::emit::{HW_RT_TLAS, USER_HW_RT_TLAS, UserData};
-use crate::gfx10::{Fields, Operand};
-use crate::ir::{Inst, Program, Reg};
+use crate::gfx10::{Fields, NULL, Operand};
+use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::native::RootType;
 use crate::rays::abi;
 use crate::rays::{flags as rt_flags, taint};
@@ -80,6 +80,11 @@ thread_local! {
     static TEST_RT_VRT1_SLIM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Last `Vrt1State::alloca_count()` allocated by `hw_rt_query_vrt1` on this thread.
     static LAST_VRT1_ALLOCAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Last classified C5 site kinds recorded by `ensure_vrt1_analyses` on this thread.
+    static LAST_C5_KINDS: std::cell::RefCell<Vec<((usize, usize), C5SiteKind)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Number of `state`/`state_high`/`shown` loads emitted by `vrt1_triangle_loads` in the last lowering.
+    static LAST_C5_STATE_SHOWN_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn test_site_flags() -> Option<Option<rt_flags::SiteFlags>> {
@@ -175,9 +180,34 @@ pub(crate) fn last_vrt1_allocas() -> usize {
     LAST_VRT1_ALLOCAS.get()
 }
 
+#[cfg(test)]
+pub(crate) fn last_c5_kinds() -> Vec<((usize, usize), C5SiteKind)> {
+    LAST_C5_KINDS.with(|c| c.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn last_c5_state_shown_loads() -> usize {
+    LAST_C5_STATE_SHOWN_LOADS.get()
+}
+
+/// How a C5 triangle-node metadata load relates to the lifted BVH traversal loop(s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum C5SiteKind {
+    /// Inside a lifted BVH traversal loop (not reading a loop-carried phi from a header
+    /// preceding the lifted site): only `state`/`state_high` can match.
+    InLoop,
+    /// Outside every lifted BVH traversal loop, with every hit guaranteed already committed:
+    /// only `committed_lo`/`committed_hi` can match and `Committed*` accessors suffice.
+    PostLoop,
+    /// Fail-closed general case: check both `state`/`state_high` and `committed_lo`/`committed_hi`.
+    Both,
+}
+
 /// Which optional `Vrt1State` cell groups to allocate for the current shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Vrt1Layout {
+    /// 1 cell: `instance_flags` (+ `store_inst_flags` + `*_triangle_front_face`).
+    front_face: bool,
     /// 5 cells: `vote`, `elected`, `elect_root[2]`, `instance` (+ `WAVE_OPS` shader flag).
     wave_election: bool,
     /// 5 cells: `shown`, `permits`, `explicit[3]`.
@@ -188,6 +218,7 @@ struct Vrt1Layout {
 
 impl Vrt1Layout {
     const FULL: Self = Self {
+        front_face: true,
         wave_election: true,
         explicit_commit: true,
         committed_meta: true,
@@ -195,7 +226,8 @@ impl Vrt1Layout {
 
     #[cfg(test)]
     fn alloca_count(self) -> usize {
-        4 + 5 * usize::from(self.wave_election)
+        3 + usize::from(self.front_face)
+            + 5 * usize::from(self.wave_election)
             + 5 * usize::from(self.explicit_commit)
             + 2 * usize::from(self.committed_meta)
     }
@@ -203,31 +235,380 @@ impl Vrt1Layout {
 
 /// Decide which optional `Vrt1State` cell groups are live from the precomputed VRT1 analyses.
 /// Fails closed (keeps cells) whenever `slim` is off, sites are empty, flags are dynamic/unproven,
-/// or C5 taint analysis is unavailable.
+/// `t_den` sign may be observed, or C5 taint analysis is unavailable.
 fn compute_vrt1_layout(
     slim: bool,
     site_count: usize,
     has_shared: bool,
     allocated_flags: u32,
     all_static_force_opaque: bool,
-    c5_loads: Option<&Option<HashSet<(usize, usize)>>>,
+    uses_t_den_sign: bool,
+    c5_loads: Option<&Option<HashMap<(usize, usize), C5SiteKind>>>,
 ) -> Vrt1Layout {
     if !slim {
         return Vrt1Layout::FULL;
     }
+    let front_face = site_count == 0 || uses_t_den_sign;
     let wave_election = site_count == 0 || has_shared;
     let all_force_opaque = site_count > 0
         && (allocated_flags & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0
         && all_static_force_opaque;
     let committed_meta = match c5_loads {
-        Some(Some(set)) => !set.is_empty(),
+        Some(Some(map)) => map
+            .values()
+            .any(|&k| matches!(k, C5SiteKind::PostLoop | C5SiteKind::Both)),
         _ => true,
     };
     Vrt1Layout {
+        front_face,
         wave_election,
         explicit_commit: !all_force_opaque,
         committed_meta,
     }
+}
+
+/// Conservative SSA use-walk over every lifted `image_bvh*` site's result dword `r[1]` (`t_den`).
+/// Returns `false` ONLY when every site's `r[1]` is provably sign-invariant (unused, or only used
+/// via `v_rcp_f32` scaling `r[0]`/`r[2]`/`r[3]`, `abs`, sign-masking `and`, or `== 0`/`!= 0`).
+/// Fails closed (`true`) on any ordered compare, sign-bit inspection, xor, store, or phi escape.
+fn bvh_uses_t_den_sign(p: &Program, sites: &HashSet<(usize, usize)>) -> bool {
+    if sites.is_empty() {
+        return true;
+    }
+
+    let mut inst_users: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut phi_users: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut def_site: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (bb, block) in p.blocks.iter().enumerate() {
+        for (pi, phi) in block.phis.iter().enumerate() {
+            for &arg in &phi.args {
+                phi_users.entry(arg).or_default().push((bb, pi));
+            }
+        }
+        for (ii, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.reads {
+                inst_users.entry(v).or_default().push((bb, ii));
+            }
+            for &(_, v) in &inst.writes {
+                def_site.insert(v, (bb, ii));
+            }
+        }
+    }
+
+    let exec_of = |site: (usize, usize)| -> (Option<Value>, Option<Value>) {
+        let inst = &p.blocks[site.0].insts[site.1];
+        (
+            inst.read(Reg::S(EXEC)),
+            p.wave64.then(|| inst.read(Reg::S(EXEC + 1))).flatten(),
+        )
+    };
+
+    let operand_val = |inst: &Inst, op: Operand| -> Option<Value> {
+        match op {
+            Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)),
+            Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code)),
+            _ => None,
+        }
+    };
+
+    let operand_const_u32 = |op: Operand| -> Option<u32> {
+        match op {
+            Operand::Literal(k) => Some(k),
+            Operand::Const(c) if (128..=192).contains(&c) => Some(u32::from(c - 128)),
+            Operand::Const(c) if (193..=208).contains(&c) => Some((-(i32::from(c) - 192)) as u32),
+            Operand::Const(240) => Some(0.5f32.to_bits()),
+            Operand::Const(241) => Some((-0.5f32).to_bits()),
+            Operand::Const(242) => Some(1.0f32.to_bits()),
+            Operand::Const(243) => Some((-1.0f32).to_bits()),
+            Operand::Const(244) => Some(2.0f32.to_bits()),
+            Operand::Const(245) => Some((-2.0f32).to_bits()),
+            Operand::Const(246) => Some(4.0f32.to_bits()),
+            Operand::Const(247) => Some((-4.0f32).to_bits()),
+            Operand::Const(248) => Some((1.0f32 / (2.0 * std::f32::consts::PI)).to_bits()),
+            _ => None,
+        }
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Role {
+        Den,
+        Rcp,
+    }
+
+    for &(sb, si) in sites {
+        let Some(site_inst) = p.blocks.get(sb).and_then(|blk| blk.insts.get(si)) else {
+            return true;
+        };
+        let Fields::Image {
+            data: Operand::Vector { reg, dwords: 4 },
+            addr,
+            ..
+        } = &site_inst.fields
+        else {
+            return true;
+        };
+        let reg = *reg;
+        let mut site_addr_vals: HashSet<Value> = HashSet::new();
+        for a in addr {
+            if let Operand::Vector { reg: ar, dwords } = *a {
+                for k in 0..dwords {
+                    if let Some(av) = site_inst.read(Reg::V(ar + k)) {
+                        site_addr_vals.insert(av);
+                    }
+                }
+            }
+        }
+        let Some(t_den) = site_inst.write(Reg::V(reg + 1)) else {
+            continue;
+        };
+
+        // Collect the site's triangle numerators r[0], r[2], r[3] and plain v_mov_b32 copies.
+        let mut site_nums: HashSet<Value> = HashSet::new();
+        let mut num_work: Vec<Value> = [0u8, 2, 3]
+            .into_iter()
+            .filter_map(|k| site_inst.write(Reg::V(reg + k)))
+            .collect();
+        while let Some(nv) = num_work.pop() {
+            if !site_nums.insert(nv) {
+                continue;
+            }
+            if let Some(uses) = inst_users.get(&nv) {
+                for &(ub, ui) in uses {
+                    let uinst = &p.blocks[ub].insts[ui];
+                    if uinst.name() == "v_mov_b32"
+                        && let Fields::Valu(valu) = &uinst.fields
+                        && valu.src.len() == 1
+                        && valu.dpp.is_none()
+                        && valu.sdwa.is_none()
+                        && valu.neg == 0
+                        && valu.abs == 0
+                        && !valu.clamp
+                        && valu.omod == 0
+                        && operand_val(uinst, valu.src[0]) == Some(nv)
+                        && let Some(Operand::Vector { reg: dreg, dwords: 1 }) = valu.dst
+                        && let Some(dv) = uinst.write(Reg::V(dreg))
+                        && !site_nums.contains(&dv)
+                    {
+                        num_work.push(dv);
+                    }
+                }
+            }
+        }
+
+        let mut visited: HashSet<(Value, Role)> = HashSet::new();
+        let mut work: Vec<(Value, Role)> = vec![(t_den, Role::Den)];
+
+        while let Some((val, role)) = work.pop() {
+            if !visited.insert((val, role)) {
+                continue;
+            }
+            let Some(val_def) = def_site.get(&val).copied() else {
+                return true;
+            };
+            if let Some(phis) = phi_users.get(&val) {
+                // Allow a loop-header phi ONLY when it solely feeds `val_def`'s own implicit
+                // kept-old-VGPR read (never an explicit source operand or any other user).
+                let def_inst = &p.blocks[val_def.0].insts[val_def.1];
+                let explicit_def_reads_pv = |pv: Value| -> bool {
+                    if val_def == (sb, si) {
+                        return site_addr_vals.contains(&pv);
+                    }
+                    match &def_inst.fields {
+                        Fields::Valu(valu) => valu
+                            .src
+                            .iter()
+                            .any(|&op| operand_val(def_inst, op) == Some(pv)),
+                        _ => true,
+                    }
+                };
+                for &(pb, pi) in phis {
+                    let pv = p.blocks[pb].phis[pi].value;
+                    let only_self_phi = phi_users
+                        .get(&pv)
+                        .is_none_or(|ps| ps.iter().all(|&x| x == (pb, pi)));
+                    let only_kept_on_def = !explicit_def_reads_pv(pv)
+                        && inst_users
+                            .get(&pv)
+                            .is_none_or(|us| us.iter().all(|&u| u == val_def));
+                    if !(only_self_phi && only_kept_on_def) {
+                        return true;
+                    }
+                }
+            }
+            let Some(uses) = inst_users.get(&val) else {
+                continue;
+            };
+            for &(ub, ui) in uses {
+                let uinst = &p.blocks[ub].insts[ui];
+                let Fields::Valu(valu) = &uinst.fields else {
+                    return true;
+                };
+                if valu.dpp.is_some() || valu.sdwa.is_some() {
+                    return true;
+                }
+                let name = uinst.name();
+
+                let mut src_hits: Vec<usize> = Vec::new();
+                for (idx, &op) in valu.src.iter().enumerate() {
+                    if operand_val(uinst, op) == Some(val) {
+                        src_hits.push(idx);
+                    }
+                }
+                let dst_reg = match valu.dst {
+                    Some(Operand::Vector { reg: d, dwords: 1 }) => Some(d),
+                    _ => None,
+                };
+                let aliases_dst = dst_reg.is_some_and(|d| uinst.read(Reg::V(d)) == Some(val));
+
+                if src_hits.is_empty() {
+                    // Implicit kept-old-VGPR read on a non-accumulating register overwrite.
+                    let reads_dst_as_data = name.contains("fmac")
+                        || name.contains("mac_")
+                        || name.contains("swap")
+                        || name.contains("movrel")
+                        || name.contains("dot")
+                        || name.contains("sad")
+                        || name.contains("interp");
+                    if reads_dst_as_data {
+                        return true;
+                    }
+                    let Some(d) = dst_reg else {
+                        return true;
+                    };
+                    let Some(dv) = uinst.write(Reg::V(d)) else {
+                        return true;
+                    };
+                    if exec_of(val_def) == exec_of((ub, ui)) {
+                        continue;
+                    }
+                    work.push((dv, role));
+                    continue;
+                }
+
+                let overwrites_safely = !aliases_dst || exec_of(val_def) == exec_of((ub, ui));
+
+                // 1. Float instruction reading `val` exclusively through `|val|` (`abs` modifier).
+                if name.ends_with("_f32")
+                    && src_hits.iter().all(|&idx| (valu.abs & (1u8 << idx)) != 0)
+                    && overwrites_safely
+                {
+                    continue;
+                }
+
+                // 2. Bitwise AND clearing the IEEE-754 sign bit (bit 31 == 0).
+                if name == "v_and_b32"
+                    && valu.src.len() == 2
+                    && src_hits.len() == 1
+                    && overwrites_safely
+                {
+                    let other = valu.src[1 - src_hits[0]];
+                    if operand_const_u32(other).is_some_and(|k| (k & 0x8000_0000) == 0) {
+                        continue;
+                    }
+                    return true;
+                }
+
+                // 3. Equality / inequality against zero (`== 0` / `!= 0`).
+                if matches!(
+                    name,
+                    "v_cmp_eq_f32"
+                        | "v_cmp_neq_f32"
+                        | "v_cmp_lg_f32"
+                        | "v_cmp_o_f32"
+                        | "v_cmp_u_f32"
+                        | "v_cmpx_eq_f32"
+                        | "v_cmpx_neq_f32"
+                        | "v_cmpx_lg_f32"
+                        | "v_cmpx_o_f32"
+                        | "v_cmpx_u_f32"
+                ) && valu.src.len() == 2
+                    && src_hits.len() == 1
+                {
+                    let other = valu.src[1 - src_hits[0]];
+                    if matches!(operand_const_u32(other), Some(0 | 0x8000_0000)) {
+                        continue;
+                    }
+                    return true;
+                }
+                if matches!(
+                    name,
+                    "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32"
+                ) && valu.src.len() == 2
+                    && src_hits.len() == 1
+                {
+                    let other = valu.src[1 - src_hits[0]];
+                    if operand_const_u32(other) == Some(0) {
+                        continue;
+                    }
+                    return true;
+                }
+
+                // 4. Plain `v_mov_b32` copy (or VOP3 `abs` modifier clearing sign).
+                if name == "v_mov_b32" && valu.src.len() == 1 {
+                    if (valu.abs & 1) != 0 && overwrites_safely {
+                        continue;
+                    }
+                    if valu.neg == 0 && !valu.clamp && valu.omod == 0 {
+                        let Some(d) = dst_reg else {
+                            return true;
+                        };
+                        let Some(dv) = uinst.write(Reg::V(d)) else {
+                            return true;
+                        };
+                        work.push((dv, role));
+                        continue;
+                    }
+                    return true;
+                }
+
+                // 5. `v_rcp_f32` / `v_rcp_iflag_f32` on `Den` -> produces `Rcp`.
+                if role == Role::Den
+                    && matches!(name, "v_rcp_f32" | "v_rcp_iflag_f32")
+                    && valu.src.len() == 1
+                    && valu.neg == 0
+                    && !valu.clamp
+                    && valu.omod == 0
+                {
+                    let Some(d) = dst_reg else {
+                        return true;
+                    };
+                    let Some(dv) = uinst.write(Reg::V(d)) else {
+                        return true;
+                    };
+                    work.push((dv, Role::Rcp));
+                    continue;
+                }
+
+                // 6. `Rcp` scaling one of this site's numerators `r[0]/r[2]/r[3]`:
+                //    `(s * num) * (s / den) == num / den` is sign-invariant.
+                if role == Role::Rcp && overwrites_safely {
+                    if matches!(name, "v_mul_f32" | "v_mul_legacy_f32")
+                        && valu.src.len() == 2
+                        && src_hits.len() == 1
+                    {
+                        let other = valu.src[1 - src_hits[0]];
+                        if operand_val(uinst, other).is_some_and(|ov| site_nums.contains(&ov)) {
+                            continue;
+                        }
+                    }
+                    if matches!(name, "v_fma_f32" | "v_mad_f32" | "v_fmac_f32" | "v_mac_f32")
+                        && valu.src.len() >= 2
+                        && src_hits.len() == 1
+                        && src_hits[0] < 2
+                    {
+                        let other = valu.src[1 - src_hits[0]];
+                        if operand_val(uinst, other).is_some_and(|ov| site_nums.contains(&ov)) {
+                            continue;
+                        }
+                    }
+                }
+
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn hw_rt_safe_sites_active() -> bool {
@@ -732,13 +1113,16 @@ impl Lower<'_> {
         );
         let mark_pointer = self.s.m.i32(abi::MARK_POINTER);
         let present = self.s.m.new_block();
+        let present_new = self.s.m.new_block();
         let nothing = self.s.m.new_block();
+        let mut presents_new: Vec<(V, usize)> = Vec::new();
         let mut presents: Vec<(V, usize)> = Vec::new();
         let mut ends: Vec<([V; 4], usize)> = Vec::new();
 
         // Load InstanceNode flags (+52) into `instance_flags` for CCW facing.
-        // Runs in its own block so `memory`/`raw_load` CFG cannot re-terminate `bb`.
-        let store_inst_flags = |l: &mut Self, bb: usize, idx: V| -> usize {
+        // Runs once in `present_new` (shared by all 4 `present_hit` call sites), in its own
+        // block so `memory`/`raw_load` CFG cannot re-terminate `bb`.
+        let store_inst_flags = |l: &mut Self, bb: usize, idx: V, inst_flags_cell: V| -> usize {
             let flags_bb = l.s.m.new_block();
             l.s.m.terminate(bb, Term::Br(flags_bb));
             l.cur = flags_bb;
@@ -753,7 +1137,7 @@ impl Lower<'_> {
                 let addr = l.s.m.bin(flags_bb, Bin::Add, *node_addr, off64);
                 if let Ok(words) = l.raw_load(addr, 0, 1) {
                     let end = l.cur;
-                    l.s.m.store(end, vrt1.instance_flags, words[0]);
+                    l.s.m.store(end, inst_flags_cell, words[0]);
                 }
             }
             l.cur
@@ -764,8 +1148,7 @@ impl Lower<'_> {
                            bb: usize,
                            idx: V,
                            committed: bool,
-                           presents: &mut Vec<(V, usize)>|
-         -> usize {
+                           presents_new: &mut Vec<(V, usize)>| {
             let zero = l.s.m.i32(0);
             let one = l.s.m.i32(1);
             l.s.m.store(bb, vrt1.state, waits_k);
@@ -776,14 +1159,12 @@ impl Lower<'_> {
             if let Some(cell) = vrt1.instance {
                 l.s.m.store(bb, cell, idx);
             }
-            let after = store_inst_flags(l, bb, idx);
-            l.s.m.terminate(after, Term::Br(present));
-            presents.push((idx, after));
-            after
+            l.s.m.terminate(bb, Term::Br(present_new));
+            presents_new.push((idx, bb));
         };
 
         // Proceed==false: present CommittedStatus triangle unless FORCE_NON_OPAQUE or title-committed.
-        let finish_step = |l: &mut Self, miss: usize, presents: &mut Vec<(V, usize)>| {
+        let finish_step = |l: &mut Self, miss: usize, presents_new: &mut Vec<(V, usize)>| {
             let status = {
                 let mut rq = RayQueryEmit::new(&mut l.s);
                 rq.committed_status(miss, query)
@@ -810,7 +1191,7 @@ impl Lower<'_> {
                 let other = rayquery::not_explicit(&mut l.s.m, check_bb, explicit, [idx, geom, prim]);
                 l.s.m
                     .terminate(check_bb, Term::CondBr(other, show_bb, done_bb));
-                present_hit(l, show_bb, idx, true, presents);
+                present_hit(l, show_bb, idx, true, presents_new);
                 l.s.m.terminate(done_bb, Term::Br(nothing));
             } else {
                 let (show_bb, done_bb) = (l.s.m.new_block(), l.s.m.new_block());
@@ -820,7 +1201,7 @@ impl Lower<'_> {
                     let mut rq = RayQueryEmit::new(&mut l.s);
                     rq.committed_instance_index(show_bb, query)
                 };
-                present_hit(l, show_bb, idx, true, presents);
+                present_hit(l, show_bb, idx, true, presents_new);
                 l.s.m.terminate(done_bb, Term::Br(nothing));
             }
         };
@@ -882,8 +1263,8 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.candidate_instance_index(cand, query)
             };
-            present_hit(self, cand, idx, false, &mut presents);
-            finish_step(self, miss, &mut presents);
+            present_hit(self, cand, idx, false, &mut presents_new);
+            finish_step(self, miss, &mut presents_new);
         }
 
         // Mark: commit if given & extent<=cand_t; else step when elected/waits; Shared waits
@@ -994,13 +1375,28 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.candidate_instance_index(cand, query)
             };
-            present_hit(self, cand, idx, false, &mut presents);
-            finish_step(self, miss, &mut presents);
+            present_hit(self, cand, idx, false, &mut presents_new);
+            finish_step(self, miss, &mut presents_new);
         }
 
         {
-            let index = self.s.m.phi(present, self.s.t.i32);
-            self.s.m.set_phi(index, presents);
+            let new_idx = self.s.m.phi(present_new, self.s.t.i32);
+            self.s.m.set_phi(new_idx, presents_new);
+            let after = if let Some(inst_flags_cell) = vrt1.instance_flags {
+                store_inst_flags(self, present_new, new_idx, inst_flags_cell)
+            } else {
+                present_new
+            };
+            self.s.m.terminate(after, Term::Br(present));
+            presents.push((new_idx, after));
+
+            let index = if presents.len() == 1 {
+                presents[0].0
+            } else {
+                let phi = self.s.m.phi(present, self.s.t.i32);
+                self.s.m.set_phi(phi, presents);
+                phi
+            };
             // Re-store vote here (including Shared WAITS re-present) so election
             // cannot see NO_VOTE after the whole-wave vote open.
             if shared {
@@ -1097,27 +1493,46 @@ impl Lower<'_> {
                 .terminate(tri_bb, Term::CondBr(ours, cand, soft_tri));
             let hit_from =
                 |l: &mut Self, bb: usize, committed: bool, target: usize| -> ([V; 4], usize) {
-                    let (t, front, u, v) = {
-                        let mut rq = RayQueryEmit::new(&mut l.s);
-                        if committed {
-                            (
-                                rq.committed_ray_t(bb, query),
-                                rq.committed_triangle_front_face(bb, query),
-                                rq.committed_triangle_barycentrics(bb, query, 0),
-                                rq.committed_triangle_barycentrics(bb, query, 1),
-                            )
-                        } else {
-                            (
-                                rq.candidate_ray_t(bb, query),
-                                rq.candidate_triangle_front_face(bb, query),
-                                rq.candidate_triangle_barycentrics(bb, query, 0),
-                                rq.candidate_triangle_barycentrics(bb, query, 1),
-                            )
-                        }
+                    let row = if let Some(inst_flags_cell) = vrt1.instance_flags {
+                        let (t, front, u, v) = {
+                            let mut rq = RayQueryEmit::new(&mut l.s);
+                            if committed {
+                                (
+                                    rq.committed_ray_t(bb, query),
+                                    rq.committed_triangle_front_face(bb, query),
+                                    rq.committed_triangle_barycentrics(bb, query, 0),
+                                    rq.committed_triangle_barycentrics(bb, query, 1),
+                                )
+                            } else {
+                                (
+                                    rq.candidate_ray_t(bb, query),
+                                    rq.candidate_triangle_front_face(bb, query),
+                                    rq.candidate_triangle_barycentrics(bb, query, 0),
+                                    rq.candidate_triangle_barycentrics(bb, query, 1),
+                                )
+                            }
+                        };
+                        let inst_flags = l.s.m.load(bb, inst_flags_cell);
+                        rayquery::encode_triangle_hit(&mut l.s.m, bb, t, front, u, v, inst_flags)
+                    } else {
+                        let (t, u, v) = {
+                            let mut rq = RayQueryEmit::new(&mut l.s);
+                            if committed {
+                                (
+                                    rq.committed_ray_t(bb, query),
+                                    rq.committed_triangle_barycentrics(bb, query, 0),
+                                    rq.committed_triangle_barycentrics(bb, query, 1),
+                                )
+                            } else {
+                                (
+                                    rq.candidate_ray_t(bb, query),
+                                    rq.candidate_triangle_barycentrics(bb, query, 0),
+                                    rq.candidate_triangle_barycentrics(bb, query, 1),
+                                )
+                            }
+                        };
+                        rayquery::encode_triangle_hit_positive(&mut l.s.m, bb, t, u, v)
                     };
-                    let inst_flags = l.s.m.load(bb, vrt1.instance_flags);
-                    let row =
-                        rayquery::encode_triangle_hit(&mut l.s.m, bb, t, front, u, v, inst_flags);
                     l.s.m.terminate(bb, Term::Br(target));
                     (row, bb)
                 };
@@ -1362,6 +1777,8 @@ impl Lower<'_> {
         if let Some(s) = self.hw_rt_vrt1 {
             return Ok(s);
         }
+        #[cfg(test)]
+        LAST_C5_STATE_SHOWN_LOADS.set(0);
         let entry = self.s.entry;
         let i32t = self.s.t.i32;
         self.ensure_vrt1_analyses();
@@ -1386,12 +1803,14 @@ impl Lower<'_> {
                                 && (f.ray_flags & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0
                         })
             });
+            let uses_t_den_sign = bvh_uses_t_den_sign(self.x.p, &self.hw_rt_sites);
             compute_vrt1_layout(
                 true,
                 self.hw_rt_sites.len(),
                 has_shared,
                 self.hw_rt_allocated_flags,
                 all_static_force_opaque,
+                uses_t_den_sign,
                 self.hw_rt_c5.as_ref(),
             )
         };
@@ -1410,7 +1829,7 @@ impl Lower<'_> {
         };
         let state = cell(self, zero);
         let state_high = cell(self, zero);
-        let instance_flags = cell(self, zero);
+        let instance_flags = layout.front_face.then(|| cell(self, zero));
         let (vote, elected, elect_root, instance) = if layout.wave_election {
             let no_vote = none.expect("NO_VOTE interned for wave_election");
             (
@@ -1464,12 +1883,12 @@ impl Lower<'_> {
         Ok(vrt1)
     }
 
-    /// Once per program: taint C5 sites + rays::flags analysis for VRT1.
+    /// Once per program: taint C5 sites + rays::flags analysis + C5 loop classification for VRT1.
     fn ensure_vrt1_analyses(&mut self) {
         if self.hw_rt_c5.is_some() {
             return;
         }
-        let lifted: std::collections::HashSet<_> = self.hw_rt_sites.iter().copied().collect();
+        let lifted: HashSet<_> = self.hw_rt_sites.iter().copied().collect();
         let lanes = crate::structure::structure(self.x.p).ok();
         let prep = taint::Prep::new(self.x.p, lanes.as_ref());
         // `BAREMETAL_RT_FIRST_HIT`'s lane walk models the plain per-lane form; keep it
@@ -1477,7 +1896,7 @@ impl Lower<'_> {
         prep.lowered_as_lanes.set(
             lanes.is_some() && !self.x.st.paired && self.x.st.host_branches.is_empty(),
         );
-        self.hw_rt_c5 = Some(taint::c5_loads(self.x.p, self.x.res, &prep, &lifted));
+        let raw_c5 = taint::c5_loads(self.x.p, self.x.res, &prep, &lifted);
 
         let flags_on = crate::emit::rt_flags_enabled();
         let dyn_on = flags_on && crate::emit::rt_dynamic_flags();
@@ -1527,18 +1946,209 @@ impl Lower<'_> {
         }
         // AllocateRayQuery needs every site's bits; keep SKIP_PROCEDURAL at least.
         self.hw_rt_allocated_flags = allocated | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+
+        let classified = raw_c5.map(|set| {
+            let rank_buf;
+            let rank: &[usize] = if self.rpo.first().copied() != Some(usize::MAX) {
+                &self.rpo
+            } else {
+                let order = crate::ir::reverse_postorder(&self.x.p.blocks);
+                let mut r = vec![usize::MAX; self.x.p.blocks.len()];
+                for (n, &b) in order.iter().enumerate() {
+                    r[b] = n;
+                }
+                rank_buf = r;
+                &rank_buf
+            };
+            let loops = super::wide_loops::natural_loops(self.x.p, rank);
+            let mut bvh_loop_blocks: HashSet<usize> = HashSet::new();
+            let mut all_sites_in_loops = !self.hw_rt_sites.is_empty();
+            for &(sb, _) in &self.hw_rt_sites {
+                let innermost = loops
+                    .iter()
+                    .filter(|(_, body)| body.contains(&sb))
+                    .min_by_key(|(hdr, body)| (body.len(), std::cmp::Reverse(rank[**hdr])));
+                if let Some((_, body)) = innermost {
+                    bvh_loop_blocks.extend(body.iter().copied());
+                } else {
+                    all_sites_in_loops = false;
+                }
+            }
+
+            let all_force_opaque = !self.hw_rt_sites.is_empty()
+                && (self.hw_rt_allocated_flags & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0
+                && self.hw_rt_sites.iter().all(|site| {
+                    !self.hw_rt_site_dynamic.contains_key(site)
+                        && self
+                            .hw_rt_site_flags
+                            .get(site)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|f| {
+                                f.opaque_path
+                                    && f.mask_value.is_none()
+                                    && (f.ray_flags & rayquery::ray_flag::FORCE_OPAQUE) != 0
+                                    && (f.ray_flags & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0
+                            })
+                });
+            let no_early_first_hit = !self.hw_rt_sites.is_empty()
+                && self.hw_rt_sites.iter().all(|site| {
+                    if let Some(sf) = self.hw_rt_site_flags.get(site).copied().flatten() {
+                        !sf.first_hit
+                            && (sf.ray_flags & rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH)
+                                == 0
+                    } else if let Some(df) = self.hw_rt_site_dynamic.get(site) {
+                        !df.first_hit
+                    } else {
+                        false
+                    }
+                });
+            let post_loop_always_committed =
+                all_force_opaque || (all_sites_in_loops && no_early_first_hit);
+
+            #[derive(Clone, Copy)]
+            enum IrDef {
+                Inst(usize, usize),
+                Phi(usize, usize),
+            }
+            let has_in_loop_c5 = set.iter().any(|&(cb, _)| bvh_loop_blocks.contains(&cb));
+            let def_map: HashMap<Value, IrDef> = if has_in_loop_c5 {
+                let mut m = HashMap::new();
+                for (bb, block) in self.x.p.blocks.iter().enumerate() {
+                    for (pi, phi) in block.phis.iter().enumerate() {
+                        m.insert(phi.value, IrDef::Phi(bb, pi));
+                    }
+                    for (ii, inst) in block.insts.iter().enumerate() {
+                        for &(_, v) in &inst.writes {
+                            m.insert(v, IrDef::Inst(bb, ii));
+                        }
+                    }
+                }
+                m
+            } else {
+                HashMap::new()
+            };
+
+            let mut map = HashMap::with_capacity(set.len());
+            for (cb, ci) in set {
+                let kind = if !bvh_loop_blocks.contains(&cb) {
+                    if post_loop_always_committed {
+                        C5SiteKind::PostLoop
+                    } else {
+                        C5SiteKind::Both
+                    }
+                } else {
+                    let mut header_phis: HashSet<Value> = HashSet::new();
+                    for (&hdr, body) in &loops {
+                        if body.contains(&cb)
+                            && self
+                                .hw_rt_sites
+                                .iter()
+                                .any(|&(sb, _)| body.contains(&sb) && rank[hdr] <= rank[sb])
+                        {
+                            for phi in &self.x.p.blocks[hdr].phis {
+                                header_phis.insert(phi.value);
+                            }
+                        }
+                    }
+                    let inst = &self.x.p.blocks[cb].insts[ci];
+                    let reads_header_phi = match &inst.fields {
+                        Fields::Flat { addr, saddr, .. } => {
+                            let mut work: Vec<Value> = Vec::new();
+                            if let Some(Operand::Vector { reg, dwords }) = *addr {
+                                for k in 0..dwords {
+                                    if let Some(v) = inst.read(Reg::V(reg + k)) {
+                                        work.push(v);
+                                    }
+                                }
+                            }
+                            if let Some(Operand::Scalar { code, dwords }) = *saddr
+                                && code != NULL
+                            {
+                                for k in 0..dwords {
+                                    if let Some(v) = inst.read(Reg::S(code + k)) {
+                                        work.push(v);
+                                    }
+                                }
+                            }
+                            let mut seen: HashSet<Value> = HashSet::new();
+                            let mut found = false;
+                            while let Some(v) = work.pop() {
+                                if !seen.insert(v) {
+                                    continue;
+                                }
+                                if header_phis.contains(&v) {
+                                    found = true;
+                                    break;
+                                }
+                                let Some(&def) = def_map.get(&v) else {
+                                    continue;
+                                };
+                                match def {
+                                    IrDef::Phi(pb, pi) => {
+                                        if !bvh_loop_blocks.contains(&pb) {
+                                            continue;
+                                        }
+                                        work.extend(
+                                            self.x.p.blocks[pb].phis[pi].args.iter().copied(),
+                                        );
+                                    }
+                                    IrDef::Inst(db, di) => {
+                                        if !bvh_loop_blocks.contains(&db)
+                                            || self.hw_rt_sites.contains(&(db, di))
+                                        {
+                                            continue;
+                                        }
+                                        let dinst = &self.x.p.blocks[db].insts[di];
+                                        let dname = dinst.name();
+                                        if dname.contains("_load") || dname.starts_with("ds_read") {
+                                            found = true;
+                                            break;
+                                        }
+                                        for &(reg, rv) in &dinst.reads {
+                                            if !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                                            {
+                                                work.push(rv);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            found
+                        }
+                        _ => true,
+                    };
+                    if reads_header_phi {
+                        C5SiteKind::Both
+                    } else {
+                        C5SiteKind::InLoop
+                    }
+                };
+                map.insert((cb, ci), kind);
+            }
+            map
+        });
+        #[cfg(test)]
+        LAST_C5_KINDS.with(|c| {
+            let mut v: Vec<_> = classified
+                .as_ref()
+                .map(|m| m.iter().map(|(&s, &k)| (s, k)).collect())
+                .unwrap_or_default();
+            v.sort_unstable_by_key(|&(s, _)| s);
+            *c.borrow_mut() = v;
+        });
+        self.hw_rt_c5 = Some(classified);
     }
 
-    /// Whether the global load at `site` may read a lifted triangle node (C5).
-    pub(super) fn vrt1_c5(&mut self, site: (usize, usize)) -> bool {
+    /// Classification of a global load at `site` for C5 interception, or `None` if untainted.
+    pub(super) fn vrt1_c5(&mut self, site: (usize, usize)) -> Option<C5SiteKind> {
         if !self.uses_hw_rt && self.hw_rt_vrt1.is_none() {
-            return false;
+            return None;
         }
         self.ensure_vrt1_analyses();
         match self.hw_rt_c5.as_ref() {
-            None => true,
-            Some(None) => true,
-            Some(Some(set)) => set.contains(&site),
+            None | Some(None) => Some(C5SiteKind::Both),
+            Some(Some(map)) => map.get(&site).copied(),
         }
     }
 
@@ -1624,15 +2234,81 @@ impl Lower<'_> {
         hi: V,
         words: Vec<V>,
         guard: Option<V>,
+        kind: C5SiteKind,
     ) -> Vec<V> {
         let Some(vrt1) = self.hw_rt_vrt1 else {
             return words;
         };
         let (i32t, head) = (self.s.t.i32, self.cur);
+
+        // Single-accessor committed diamond (`ours ? comm_bb : join`) shared by `PostLoop`
+        // and force-opaque `InLoop` (no `cand_bb`, no `use_committed`, no `meta_join` phis).
+        let emit_committed_diamond = |l: &mut Self, ours: V, start: V, words: Vec<V>| -> Vec<V> {
+            let (comm_bb, join) = (l.s.m.new_block(), l.s.m.new_block());
+            l.s.m.terminate(head, Term::CondBr(ours, comm_bb, join));
+            l.cur = comm_bb;
+            let (geom_idx, prim) = {
+                let mut rq = RayQueryEmit::new(&mut l.s);
+                (
+                    rq.committed_geometry_index(comm_bb, vrt1.query),
+                    rq.committed_primitive_index(comm_bb, vrt1.query),
+                )
+            };
+            let opaque = l.s.m.i32(1);
+            let geom = rayquery::geometry_dword(&mut l.s.m, comm_bb, geom_idx, opaque);
+            let [_, _, pair, selector] = abi::triangle_dwords(0, 0, false).map(|w| l.s.m.i32(w));
+            let metadata = [geom, prim, pair, selector];
+            let replaced: Vec<V> = words
+                .iter()
+                .enumerate()
+                .map(|(n, &loaded)| {
+                    rayquery::triangle_node_dword(
+                        &mut l.s.m,
+                        comm_bb,
+                        start,
+                        n as u32,
+                        loaded,
+                        metadata,
+                    )
+                })
+                .collect();
+            l.s.m.terminate(comm_bb, Term::Br(join));
+            l.cur = join;
+            words
+                .iter()
+                .zip(replaced)
+                .map(|(&loaded, given)| {
+                    let phi = l.s.m.phi(join, i32t);
+                    l.s.m.set_phi(phi, vec![(given, comm_bb), (loaded, head)]);
+                    phi
+                })
+                .collect()
+        };
+
+        if kind == C5SiteKind::PostLoop {
+            let (Some(clo), Some(chi)) = (vrt1.committed_lo, vrt1.committed_hi) else {
+                return words;
+            };
+            let committed_state = [self.s.m.load(head, clo), self.s.m.load(head, chi)];
+            let (mut ours, start) = rayquery::reads_triangle_node(
+                &mut self.s.m,
+                head,
+                [lo, hi],
+                words.len() as u32,
+                committed_state,
+            );
+            if let Some(g) = guard {
+                ours = self.s.m.bin(head, Bin::And, ours, g);
+            }
+            return emit_committed_diamond(self, ours, start, words);
+        }
+
         let state = [
             self.s.m.load(head, vrt1.state),
             self.s.m.load(head, vrt1.state_high),
         ];
+        #[cfg(test)]
+        LAST_C5_STATE_SHOWN_LOADS.set(LAST_C5_STATE_SHOWN_LOADS.get() + 2);
         let (in_loop, start_in_loop) = rayquery::reads_triangle_node(
             &mut self.s.m,
             head,
@@ -1640,6 +2316,96 @@ impl Lower<'_> {
             words.len() as u32,
             state,
         );
+
+        if kind == C5SiteKind::InLoop {
+            let mut ours = in_loop;
+            if let Some(g) = guard {
+                ours = self.s.m.bin(head, Bin::And, ours, g);
+            }
+            let Some(shown_cell) = vrt1.shown else {
+                return emit_committed_diamond(self, ours, start_in_loop, words);
+            };
+            let (cand, join) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(head, Term::CondBr(ours, cand, join));
+            self.cur = cand;
+            let shown_flag = self.s.m.load(cand, shown_cell);
+            #[cfg(test)]
+            LAST_C5_STATE_SHOWN_LOADS.set(LAST_C5_STATE_SHOWN_LOADS.get() + 1);
+            let zero_i = self.s.m.i32(0);
+            let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero_i);
+            let (comm_bb, cand_bb, meta_join) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s
+                .m
+                .terminate(cand, Term::CondBr(is_shown, comm_bb, cand_bb));
+            let meta_from = |l: &mut Self, bb: usize, committed: bool| -> (V, V, V, usize) {
+                let (geom, prim) = {
+                    let mut rq = RayQueryEmit::new(&mut l.s);
+                    if committed {
+                        (
+                            rq.committed_geometry_index(bb, vrt1.query),
+                            rq.committed_primitive_index(bb, vrt1.query),
+                        )
+                    } else {
+                        (
+                            rq.candidate_geometry_index(bb, vrt1.query),
+                            rq.candidate_primitive_index(bb, vrt1.query),
+                        )
+                    }
+                };
+                let opaque = l.s.m.i32(u32::from(committed));
+                let geometry = rayquery::geometry_dword(&mut l.s.m, bb, geom, opaque);
+                l.s.m.terminate(bb, Term::Br(meta_join));
+                (geometry, prim, opaque, bb)
+            };
+            let (g0, p0, _, e0) = meta_from(self, comm_bb, true);
+            let (g1, p1, _, e1) = meta_from(self, cand_bb, false);
+            self.cur = meta_join;
+            let geom = {
+                let phi = self.s.m.phi(meta_join, i32t);
+                self.s.m.set_phi(phi, vec![(g0, e0), (g1, e1)]);
+                phi
+            };
+            let prim = {
+                let phi = self.s.m.phi(meta_join, i32t);
+                self.s.m.set_phi(phi, vec![(p0, e0), (p1, e1)]);
+                phi
+            };
+            let [_, _, pair, selector] = abi::triangle_dwords(0, 0, false).map(|w| self.s.m.i32(w));
+            let metadata = [geom, prim, pair, selector];
+            let replaced: Vec<V> = words
+                .iter()
+                .enumerate()
+                .map(|(n, &loaded)| {
+                    rayquery::triangle_node_dword(
+                        &mut self.s.m,
+                        meta_join,
+                        start_in_loop,
+                        n as u32,
+                        loaded,
+                        metadata,
+                    )
+                })
+                .collect();
+            self.s.m.terminate(meta_join, Term::Br(join));
+            self.cur = join;
+            return words
+                .iter()
+                .zip(replaced)
+                .map(|(&loaded, given)| {
+                    let phi = self.s.m.phi(join, i32t);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(given, meta_join), (loaded, head)]);
+                    phi
+                })
+                .collect();
+        }
+
+        // `C5SiteKind::Both`: check both in-loop `state` and post-loop `committed_lo/hi`.
         let (mut ours, start) =
             if let (Some(clo), Some(chi)) = (vrt1.committed_lo, vrt1.committed_hi) {
                 let committed_state = [self.s.m.load(head, clo), self.s.m.load(head, chi)];
@@ -1668,6 +2434,8 @@ impl Lower<'_> {
         let use_committed = match vrt1.shown {
             Some(shown_cell) => {
                 let shown_flag = self.s.m.load(cand, shown_cell);
+                #[cfg(test)]
+                LAST_C5_STATE_SHOWN_LOADS.set(LAST_C5_STATE_SHOWN_LOADS.get() + 1);
                 let zero_i = self.s.m.i32(0);
                 let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero_i);
                 // Use CommittedGeometryIndex/CommittedPrimitiveIndex when either hardware-committed
@@ -2407,33 +3175,52 @@ mod vrt1_taint_flags_tests {
         let opaque_alloc = rayquery::ray_flag::FORCE_OPAQUE
             | rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH
             | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
-        let empty_c5: Option<HashSet<(usize, usize)>> = Some(HashSet::new());
-        let mut nonempty = HashSet::new();
-        nonempty.insert((0, 12));
-        let some_c5: Option<HashSet<(usize, usize)>> = Some(nonempty);
-        let unknown_c5: Option<HashSet<(usize, usize)>> = None;
+        let empty_c5: Option<HashMap<(usize, usize), C5SiteKind>> = Some(HashMap::new());
+        let in_loop_c5: Option<HashMap<(usize, usize), C5SiteKind>> =
+            Some(HashMap::from([((0, 12), C5SiteKind::InLoop)]));
+        let post_loop_c5: Option<HashMap<(usize, usize), C5SiteKind>> =
+            Some(HashMap::from([((1, 4), C5SiteKind::PostLoop)]));
+        let both_c5: Option<HashMap<(usize, usize), C5SiteKind>> =
+            Some(HashMap::from([((0, 12), C5SiteKind::Both)]));
+        let unknown_c5: Option<HashMap<(usize, usize), C5SiteKind>> = None;
 
         // Flag-off: always full 16 allocas regardless of shader shape.
-        let off = compute_vrt1_layout(false, 1, false, opaque_alloc, true, Some(&empty_c5));
+        let off =
+            compute_vrt1_layout(false, 1, false, opaque_alloc, true, false, Some(&empty_c5));
         assert_eq!(off, Vrt1Layout::FULL);
         assert_eq!(off.alloca_count(), 16);
 
-        // Flag-on pure non-Shared Class::Opaque shadow shader (no C5 loads): 16 -> 4 allocas!
-        let shadow = compute_vrt1_layout(true, 1, false, opaque_alloc, true, Some(&empty_c5));
+        // Flag-on pure non-Shared Class::Opaque shadow shader (sign-invariant r[1], no C5): 16 -> 3 allocas!
+        let shadow_no_ff =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, true, false, Some(&empty_c5));
+        assert!(!shadow_no_ff.front_face);
+        assert!(!shadow_no_ff.wave_election);
+        assert!(!shadow_no_ff.explicit_commit);
+        assert!(!shadow_no_ff.committed_meta);
+        assert_eq!(shadow_no_ff.alloca_count(), 3);
+
+        // Same shader observing t_den sign keeps instance_flags (4 allocas).
+        let shadow =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, true, true, Some(&empty_c5));
+        assert!(shadow.front_face);
         assert!(!shadow.wave_election);
         assert!(!shadow.explicit_commit);
         assert!(!shadow.committed_meta);
         assert_eq!(shadow.alloca_count(), 4);
 
-        // Shared site keeps 5 wave-election cells (9 allocas).
-        let shared = compute_vrt1_layout(true, 1, true, opaque_alloc, true, Some(&empty_c5));
+        // Shared site keeps 5 wave-election cells (9 allocas with front_face).
+        let shared =
+            compute_vrt1_layout(true, 1, true, opaque_alloc, true, true, Some(&empty_c5));
+        assert!(shared.front_face);
         assert!(shared.wave_election);
         assert!(!shared.explicit_commit);
         assert!(!shared.committed_meta);
         assert_eq!(shared.alloca_count(), 9);
 
-        // Non-opaque / Class::Dxr / dynamic site keeps 5 explicit-commit cells (9 allocas).
-        let dxr = compute_vrt1_layout(true, 1, false, opaque_alloc, false, Some(&empty_c5));
+        // Non-opaque / Class::Dxr / dynamic site keeps 5 explicit-commit cells (9 allocas with front_face).
+        let dxr =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, false, true, Some(&empty_c5));
+        assert!(dxr.front_face);
         assert!(!dxr.wave_election);
         assert!(dxr.explicit_commit);
         assert!(!dxr.committed_meta);
@@ -2446,29 +3233,118 @@ mod vrt1_taint_flags_tests {
             false,
             rayquery::DEFAULT_RAY_FLAGS,
             true,
+            true,
             Some(&empty_c5),
         );
         assert!(m1.explicit_commit);
 
-        // Non-empty C5 set or failed/missing C5 taint keeps committed_lo/hi.
-        let with_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, Some(&some_c5));
-        assert!(with_c5.committed_meta);
-        assert_eq!(with_c5.alloca_count(), 6);
-        let fail_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, Some(&unknown_c5));
+        // InLoop-only C5 does not need committed_lo/hi; PostLoop/Both/unknown C5 keeps them.
+        let only_in_loop =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, true, false, Some(&in_loop_c5));
+        assert!(!only_in_loop.committed_meta);
+        assert_eq!(only_in_loop.alloca_count(), 3);
+        let with_post =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, true, true, Some(&post_loop_c5));
+        assert!(with_post.committed_meta);
+        assert_eq!(with_post.alloca_count(), 6);
+        let with_both =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, true, true, Some(&both_c5));
+        assert!(with_both.committed_meta);
+        assert_eq!(with_both.alloca_count(), 6);
+        let fail_c5 =
+            compute_vrt1_layout(true, 1, false, opaque_alloc, true, true, Some(&unknown_c5));
         assert!(fail_c5.committed_meta);
-        let none_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, None);
+        let none_c5 = compute_vrt1_layout(true, 1, false, opaque_alloc, true, true, None);
         assert!(none_c5.committed_meta);
 
-        // Shared + non-opaque + C5 keeps all 16 cells.
+        // Shared + non-opaque + front_face + PostLoop/Both C5 keeps all 16 cells.
         let full = compute_vrt1_layout(
             true,
             2,
             true,
             rayquery::DEFAULT_RAY_FLAGS,
             false,
-            Some(&some_c5),
+            true,
+            Some(&both_c5),
         );
         assert_eq!(full, Vrt1Layout::FULL);
         assert_eq!(full.alloca_count(), 16);
+    }
+
+    #[test]
+    fn bvh_uses_t_den_sign_allows_sign_invariant_and_fails_closed() {
+        // 1. Unused r[1] -> sign-invariant (false).
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(!bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
+
+        // 2. r[1] only used via v_rcp_f32 scaling r[0]/r[2]/r[3] -> sign-invariant (false).
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.vop1("v_rcp_f32", 10, V(1));
+            a.vop2("v_mul_f32", 11, V(0), 10);
+            a.vop2("v_mul_f32", 12, V(2), 10);
+            a.vop2("v_mul_f32", 13, V(3), 10);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(!bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
+
+        // 3. r[1] cleared of sign bit via v_and_b32 0x7fff_ffff and compared == 0.0 -> false.
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.vop2("v_and_b32", 10, Lit(0x7fff_ffff), 1);
+            a.vopc("v_cmp_eq_f32", K(0), 1);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(!bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
+
+        // 4. Ordered compare against 0.0 (`< 0.0`, front-face check) -> fails closed (true).
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.vopc("v_cmp_lt_f32", K(0), 1);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
+
+        // 5. Sign-bit xor / shift -> fails closed (true).
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.vop2("v_xor_b32", 10, Lit(0x8000_0000), 1);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
+
+        // 6. Multiplying rcp(r[1]) by a non-numerator register -> fails closed (true).
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.vop1("v_rcp_f32", 10, V(1));
+            a.vop2("v_mul_f32", 11, V(20), 10);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
+
+        // 7. Store escape -> fails closed (true).
+        {
+            let mut a = Asm::default();
+            let test = a.bvh64(0, 40, 0);
+            a.global("global_store_dword", 0, 20, 1, 0);
+            a.end();
+            let p = crate::ir::build(&a.bytes(), false, 64).unwrap();
+            assert!(bvh_uses_t_den_sign(&p, &HashSet::from([site(&p, test)])));
+        }
     }
 }
