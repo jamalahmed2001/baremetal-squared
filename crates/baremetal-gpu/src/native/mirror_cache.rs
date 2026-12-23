@@ -265,8 +265,17 @@ impl MirrorCacheIndex {
     pub(super) fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>, replacing: bool) {
         if !c.stamp.fixed_null() {
             match c.stamp.resources() {
-                Some((r, _)) => self.by_res.entry(r).or_default().push(record),
-                None => self.multi.push(record),
+                Some((r, _)) => {
+                    let list = self.by_res.entry(r).or_default();
+                    if !replacing || !list.contains(&record) {
+                        list.push(record);
+                    }
+                }
+                None => {
+                    if !replacing || !self.multi.contains(&record) {
+                        self.multi.push(record);
+                    }
+                }
             }
             if !c.stamp.memory_independent() {
                 let entry = MemDepEntry {
@@ -289,7 +298,7 @@ impl MirrorCacheIndex {
                 self.mem_dep.retain(|e| e.record != record);
             }
         }
-        if c.span.is_some() {
+        if c.span.is_some() && (!replacing || !self.spanned.contains(&record)) {
             self.spanned.push(record);
         }
     }
@@ -331,7 +340,8 @@ impl<E> Default for MirrorCacheMap<E> {
 
 impl<E> MirrorCacheMap<E> {
     /// Upper bound on direct-indexed view slots (strictly below `DIRECT_GUEST_UAV_INDEX = 0xFFFF_FFFD`).
-    const DIRECT_LIMIT: usize = 262_144;
+    /// Covers >500k outdoor live heap entries / typed views in O(1) without spilling to `overflow`.
+    const DIRECT_LIMIT: usize = 1_048_576;
     const TAG_BYTES: [u8; 4] = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
 
     #[inline(always)]
@@ -520,7 +530,9 @@ fn prune_index_records(idx: &mut MirrorCacheIndex, removed: &[[u8; 12]]) {
     idx.mem_dep.retain(|e| !gone.contains(&e.record));
 }
 
-/// Partial cold eviction at `limit`; full clear only if fewer than `limit/4` leave.
+/// Partial cold eviction at `limit`: evicts entries older than `touch_gen - limit/2` in O(N);
+/// if fewer than `limit/4` leave (e.g. a hot outdoor frame touching the whole cache), deterministically
+/// selects the coldest `limit/4` entries via `select_nth_unstable_by_key` instead of wiping the whole cache.
 fn evict_on_limit<E>(
     cache: &mut MirrorCacheMap<E>,
     idx: &mut MirrorCacheIndex,
@@ -540,13 +552,30 @@ fn evict_on_limit<E>(
             removed.push(record);
         }
     }
-    prune_index_records(idx, &removed);
     let min_partial = (limit / 4).max(1);
     if removed.len() < min_partial || cache.len() >= limit {
+        let need_from_min = min_partial.saturating_sub(removed.len());
+        let need_for_cap = cache.len().saturating_sub(limit.saturating_sub(1));
+        let need = need_from_min.max(need_for_cap);
+        if need > 0 && !cache.is_empty() {
+            let mut remaining: Vec<(u64, [u8; 12])> = Vec::with_capacity(cache.len());
+            cache.for_each_live(|record, c| remaining.push((c.observed_frame.get(), record)));
+            let k = need.min(remaining.len());
+            if k < remaining.len() {
+                remaining.select_nth_unstable_by_key(k, |&(obs, _)| obs);
+            }
+            for &(_, record) in &remaining[..k] {
+                if cache.remove(&record).is_some() {
+                    removed.push(record);
+                }
+            }
+        }
+    }
+    prune_index_records(idx, &removed);
+    if cache.len() >= limit {
         removed.extend(cache.all_keys());
         cache.clear();
         idx.clear();
-        return removed;
     }
     removed
 }
@@ -1036,6 +1065,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(c) = cache.get(&record) else { return false };
         if !self.cached_entry_current(c, memory, epoch) { return false; }
         let Some((entry, typed)) = c.typed.get() else { return false };
+        c.observed_frame.set(cache.touch());
         self.backend.write_descriptor(&heap.heap, index, entry);
         self.typed_views.set(self.typed_views.get() + u64::from(*typed));
         #[cfg(target_os = "macos")]
@@ -1099,7 +1129,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: Option<&Rc<NativeHeap<B>>>,
         p: &mut super::Prep<B>,
         bufs: &mut Vec<Rc<B::Buffer>>,
+        cache: Option<&mut super::SubArgCache<B>>,
     ) -> Result<(), String> {
+        let heap_ptr = heap.map(Rc::as_ptr).unwrap_or(std::ptr::null());
+        if let Some(c) = cache.as_ref()
+            && let Some((ptr, buf, gpu)) = &c.sampler_words
+            && *ptr == heap_ptr
+        {
+            bufs.push(buf.clone());
+            p.root = std::mem::take(&mut p.root).address(*gpu);
+            return Ok(());
+        }
         let table = match heap {
             Some(h) => self.sampler_words(h)?,
             None => self.empty_sampler_words()?,
@@ -1107,6 +1147,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
+        if let Some(c) = cache {
+            c.sampler_words = Some((heap_ptr, table.buf.clone(), gpu));
+        }
         Ok(())
     }
 }
@@ -1411,5 +1454,75 @@ mod mirror_cache_map_tests {
         assert!(cache.get(&extra).is_some());
         index_consistent(&cache, &idx);
         assert_eq!(CACHE_LIMIT, 32768);
+    }
+
+    #[test]
+    fn direct_index_covers_outdoor_500k_views_without_overflow_spill() {
+        let mut map = MirrorCacheMap::<u32>::default();
+        let high = MirrorCacheMap::<u32>::make_record(508_605, 7);
+        map.insert(high, dummy_entry(high, 508));
+        assert_eq!(map.overflow.len(), 0, "508,605 must stay in O(1) direct table");
+        assert_eq!(map.direct_len, 1);
+        assert_eq!(map.get(&high).unwrap().entry, 508);
+    }
+
+    #[test]
+    fn evict_on_limit_never_wipes_hot_working_set_when_all_entries_recently_touched() {
+        let mut cache = MirrorCacheMap::<u32>::default();
+        let mut idx = MirrorCacheIndex::default();
+        const LIMIT: usize = 32;
+        for i in 0..LIMIT as u32 {
+            let r = MirrorCacheMap::<u32>::make_record(i, 1);
+            let e = entry_with_span(r, 0x1000 + i as usize * 0x100, 0x100, 1);
+            insert_with_limit(&mut cache, &mut idx, r, e, LIMIT);
+        }
+        // Touch every entry within [90..100] so the fast `cutoff = 100 - 16 = 84` finds 0 victims.
+        // Previously this triggered a full cache wipe; now it must deterministically evict only
+        // the coldest 25% (8 entries) and keep the hottest 24 entries alive.
+        for i in 0..LIMIT as u32 {
+            let r = MirrorCacheMap::<u32>::make_record(i, 1);
+            cache.get(&r).unwrap().observed_frame.set(90 + (i as u64 / 4));
+        }
+        cache.touch_gen.set(100);
+        let extra = MirrorCacheMap::<u32>::make_record(999, 1);
+        insert_with_limit(
+            &mut cache,
+            &mut idx,
+            extra,
+            entry_with_span(extra, 0x9000, 0x100, 1),
+            LIMIT,
+        );
+        assert_eq!(
+            cache.len(),
+            LIMIT - (LIMIT / 4) + 1,
+            "must evict coldest 25% instead of wiping the whole cache"
+        );
+        for i in 0..8u32 {
+            assert!(
+                cache.get(&MirrorCacheMap::<u32>::make_record(i, 1)).is_none(),
+                "coldest entry {i} should be evicted"
+            );
+        }
+        for i in 8..LIMIT as u32 {
+            assert!(
+                cache.get(&MirrorCacheMap::<u32>::make_record(i, 1)).is_some(),
+                "hot entry {i} must survive partial eviction"
+            );
+        }
+        index_consistent(&cache, &idx);
+    }
+
+    #[test]
+    fn replacing_entry_does_not_duplicate_index_lists() {
+        let mut cache = MirrorCacheMap::<u32>::default();
+        let mut idx = MirrorCacheIndex::default();
+        let r = MirrorCacheMap::<u32>::make_record(7, 1);
+        for _ in 0..5 {
+            let e = entry_with_span(r, 0x4000, 0x100, 1);
+            insert_with_limit(&mut cache, &mut idx, r, e, 32);
+        }
+        assert_eq!(idx.spanned.len(), 1);
+        assert_eq!(idx.mem_dep.len(), 1);
+        assert_eq!(idx.by_res.get(&1).map(Vec::len), Some(1));
     }
 }

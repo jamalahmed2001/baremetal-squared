@@ -97,6 +97,13 @@ pub(crate) fn prefer_parallel_tiled_guest(
     !checking && loads && guest_heap && in_bounds && !has_ordered
 }
 
+/// Whether `parallel_prep_fill_inner` should release `TITLE` under `PREP_GATE` while workers
+/// build POD root args / heap ranges / CBV reads.
+#[inline]
+pub(crate) fn should_unlock_parallel_prep(unlock_on: bool, candidates: usize) -> bool {
+    unlock_on && candidates > 0
+}
+
 /// Whether `remirror_tables` should run the owned-snapshot `select_changed_offlock` path:
 /// gates on the *actual* slot count to scan (`ordered_slice.len()` on `mark_partial` tables, else
 /// `end - at`), so 1–3-slot `ordered_batch` tables never pay Vec allocs + TITLE/PREP_GATE bounce.
@@ -593,5 +600,14 @@ mod tests {
         assert!(should_use_offlock_select(true, true, 1));
         assert!(!should_use_offlock_select(false, false, 512));
         assert!(!should_use_offlock_select(false, true, 512));
+    }
+
+    #[test]
+    fn should_unlock_parallel_prep_gates_on_flag_and_candidates() {
+        assert!(!should_unlock_parallel_prep(false, 0));
+        assert!(!should_unlock_parallel_prep(false, 64));
+        assert!(!should_unlock_parallel_prep(true, 0));
+        assert!(should_unlock_parallel_prep(true, 1));
+        assert!(should_unlock_parallel_prep(true, 64));
     }
 }

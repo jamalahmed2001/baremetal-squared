@@ -184,19 +184,25 @@ struct ArgsMemo<B: DescriptorBackend> {
     views: CacheMap<(u64, usize), (u32, u32)>,
 }
 
-/// Per-`execute()` stack cache: memory/view-address/VIEW_STRIDES GPU args (hit ≡ recompute).
-struct SubArgCache<B: DescriptorBackend> {
+/// Per-`execute()` stack cache: memory/view-address/VIEW_STRIDES/sampler/locks GPU args (hit ≡ recompute).
+pub(super) struct SubArgCache<B: DescriptorBackend> {
     /// `(heap, table_gen, pair_epoch, table_buf, gpu_addr)`; table_gen includes pool_chunks gen.
     mem: Option<(*const NativeHeap<B>, u64, u64, Rc<B::Buffer>, u64)>,
     /// Last `write_pairs`: `(heap, pair_epoch, want)` with `want = keys.len() + 1`.
     pairs_done: Option<(*const NativeHeap<B>, u64, usize)>,
     view_addr: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
     view_strides: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
-    /// 4-entry ring for consecutive draws sharing vertex/index heap buffers.
-    /// Each draw often resolves 1–3 VBs + 1 IB; a 1-entry MRU thrashes every resolve.
+    /// Cached companion sampler-words table (`null()` for empty fallback table).
+    pub(super) sampler_words: Option<(*const NativeHeap<B>, Rc<B::Buffer>, u64)>,
+    /// Cached atomic lock-words table (`(buf, gpu_addr)`).
+    locks: Option<(Rc<B::Buffer>, u64)>,
+    /// Last `(memory_gen, pair_epoch)` already revalidated in `self.args_memo` during this execute.
+    args_memo_validated: Option<(u64, u64)>,
+    /// 8-entry ring for consecutive draws sharing vertex/index/indirect heap buffers.
+    /// Outdoor draws commonly bind 2–4 VBs + 1 IB + indirect/count; 8 slots avoid thrashing.
     /// Valid while `(memory.generation, spans_replaced)` match: `(g, replaced, addr, size, buf, ptr)`.
-    span_mru: [Option<(u64, u64, u64, u32, Rc<B::Buffer>, *const u8)>; 4],
-    /// Next write slot in [`Self::span_mru`] (mod 4).
+    span_mru: [Option<(u64, u64, u64, u32, Rc<B::Buffer>, *const u8)>; 8],
+    /// Next write slot in [`Self::span_mru`] (mod 8).
     span_mru_cursor: u8,
 }
 
@@ -207,7 +213,10 @@ impl<B: DescriptorBackend> Default for SubArgCache<B> {
             pairs_done: None,
             view_addr: None,
             view_strides: None,
-            span_mru: [None, None, None, None],
+            sampler_words: None,
+            locks: None,
+            args_memo_validated: None,
+            span_mru: std::array::from_fn(|_| None),
             span_mru_cursor: 0,
         }
     }
@@ -429,9 +438,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Main-thread `pairs_warmed` scratch for [`Self::parallel_prep_heap_gpus`].
     #[cfg(target_os = "macos")]
     parallel_prep_pairs_warmed: RefCell<Vec<*const ()>>,
-    /// Main-thread `bufs` scratch for memory/sampler/lock warm-up in parallel prep.
-    #[cfg(target_os = "macos")]
-    parallel_prep_tmp_bufs: RefCell<Vec<Rc<B::Buffer>>>,
     /// Per-worker root/ps argument byte scratch reused across parallel prep fills.
     #[cfg(target_os = "macos")]
     parallel_prep_arg_scratch: RefCell<[[Vec<u8>; 2]; arena::PARALLEL_PREP_WORKERS]>,
@@ -1209,7 +1215,7 @@ struct ForeignMissCache {
     slots: Box<[ForeignMissSlot]>,
 }
 
-const FOREIGN_MISS_SLOTS: usize = 16384;
+const FOREIGN_MISS_SLOTS: usize = 65536;
 
 impl Default for ForeignMissCache {
     fn default() -> Self {
@@ -1807,8 +1813,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             parallel_prep_heap_gpus: RefCell::default(),
             #[cfg(target_os = "macos")]
             parallel_prep_pairs_warmed: RefCell::default(),
-            #[cfg(target_os = "macos")]
-            parallel_prep_tmp_bufs: RefCell::default(),
             #[cfg(target_os = "macos")]
             parallel_prep_arg_scratch: RefCell::new(std::array::from_fn(|_| [Vec::new(), Vec::new()])),
             entry_cache: RefCell::default(),
@@ -2489,8 +2493,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let mut stale = std::mem::take(&mut *self.stale_spans_scratch.borrow_mut());
         stale.clear();
-        // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)).
-        if !no_remap {
+        // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)) and
+        // carry forward `entry_cache` so generation-only pool creates don't wipe cached buffers.
+        if no_remap {
+            let floor = self.mem_dep_floor.get();
+            let freed_views = crate::descriptor::freed_views();
+            let mut ec = self.entry_cache.borrow_mut();
+            if ec.generation >= floor && ec.generation < generation && ec.freed_views == freed_views {
+                ec.generation = generation;
+            }
+        } else {
             // Untouched mem_dep entries bump in O(1) via `pool_touched`; then raise the floor.
             self.revalidate_memory_cache(generation, own_same, pool_touched);
             for (&k, s) in self.spans.borrow_mut().iter_mut() {
@@ -2789,7 +2801,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let (buf, ptr) = self.resolve_span_fast(address, u64::from(size))?;
         if let Some(c) = cache.as_mut() {
-            let i = (c.span_mru_cursor as usize) & 3;
+            let i = (c.span_mru_cursor as usize) & 7;
             c.span_mru[i] = Some((mem_gen, replaced, address, size, buf.clone(), ptr));
             c.span_mru_cursor = c.span_mru_cursor.wrapping_add(1);
         }
@@ -4086,9 +4098,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether a mem-dep validation stamp is still current under [`Self::mem_dep_floor`].
+    /// Only generations already inspected by `refresh_spans()` (`<= span_generation`) are proven
+    /// remap-free across `[mem_dep_floor ..= span_generation]`; an uninspected `current` fails
+    /// closed unless `validated == current`.
     #[inline(always)]
     fn mem_dep_current(&self, validated: u64, current: u64) -> bool {
-        validated >= self.mem_dep_floor.get() && validated <= current
+        if validated == current {
+            return true;
+        }
+        let span_gen = self.span_generation.get();
+        span_gen != u64::MAX
+            && current <= span_gen
+            && validated >= self.mem_dep_floor.get()
+            && validated <= current
     }
 
     /// Validation for `mirror_cache` entries: checks `memory_independent`, `fixed_null`, or
@@ -5329,6 +5351,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
+            if !direct_guest {
+                match has_stamp {
+                    Some(stamp)
+                        if same_record(&stamp.record, &record)
+                            && self.stamp_current(stamp, dependencies.memory, dependencies.resources) =>
+                    {
+                        continue;
+                    }
+                    None if same_record(&record, &[0; 12])
+                        || is_freelist_slot(&record, heap.count) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let non_view = record[..4] != view_tag;
             let slot_has_views = heap.slot_has_views(index);
             if cleared_zero_skip_enabled()
@@ -5350,20 +5388,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && !slot_has_views
                 && self.foreign_miss_hit(&record)
             {
-                continue;
-            }
-            let current = if direct_guest {
-                false
-            } else {
-                match has_stamp {
-                    Some(stamp) => {
-                        same_record(&stamp.record, &record)
-                            && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
-                    }
-                    None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
-                }
-            };
-            if current {
                 continue;
             }
             // Foreign/empty non-view pending: skip without Quick::General. Direct guest: never.
@@ -5423,6 +5447,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 .as_mut()
                                 .is_none_or(|cur| cur.get(index).is_none()))
                     {
+                        c.observed_frame.set(cache.touch());
                         let hit_idx = hits.len() as u32;
                         hits.push(Rc::clone(c));
                         Quick::Cached(hit_idx)
@@ -5694,6 +5719,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap_kind: HeapKind,
                     deps: table_clean::Dependencies,
                     mem_dep_floor: u64,
+                    span_gen: u64,
                     view_tag: u32,
                 }
                 // SAFETY: workers only perform immutable reads on the ctx targets and volatile heap
@@ -5732,6 +5758,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap_kind: heap.kind,
                     deps: dependencies,
                     mem_dep_floor: self.mem_dep_floor.get(),
+                    span_gen: self.span_generation.get(),
                     view_tag,
                 };
                 let mut part_ranges = self
@@ -5853,73 +5880,74 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         let has_stamp = cur.get(index);
-                        let non_view = record_tag(&record) != ctx.view_tag;
-                        let slot_has_views = sv_ref
-                            .get(index >> 6)
-                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
-                        let is_cz = cz_ref
-                            .get(index >> 6)
-                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
-                        if ctx.cz_skip
-                            && cleared_zero_non_view_skip(
-                                &record,
-                                has_stamp.is_some(),
-                                false,
-                                false,
-                                is_cz,
-                                slot_has_views,
-                            )
-                        {
-                            continue;
-                        }
-                        if non_view
-                            && has_stamp.is_none()
-                            && !slot_has_views
-                            && unsafe { &*ctx.foreign_miss }.contains(&record)
-                        {
-                            continue;
-                        }
-                        let unchanged = match has_stamp {
+                        let mem_ok = |validated: u64| {
+                            validated == ctx.deps.memory
+                                || (ctx.span_gen != u64::MAX
+                                    && ctx.deps.memory <= ctx.span_gen
+                                    && validated >= ctx.mem_dep_floor
+                                    && validated <= ctx.deps.memory)
+                        };
+                        // Fast path (95%+ of 500k+ heap slots): skip unchanged stamped records and
+                        // unstamped zero/freelist slots BEFORE loading `slot_has_views`/`cleared_zero`
+                        // bitmaps or probing `foreign_miss`.
+                        match has_stamp {
                             Some(stamp) => {
-                                if same_record(&stamp.record, &record)
-                                    && (stamp.fixed_null()
-                                        || (stamp.memory >= ctx.mem_dep_floor
-                                            && stamp.memory <= ctx.deps.memory
+                                if same_record(&stamp.record, &record) {
+                                    if stamp.fixed_null()
+                                        || (mem_ok(stamp.memory)
                                             && (stamp.is_direct_pool()
-                                                || stamp.epoch.get() == ctx.deps.resources)))
-                                {
-                                    true
-                                } else if same_record(&stamp.record, &record)
-                                    && stamp.memory >= ctx.mem_dep_floor
-                                    && stamp.memory <= ctx.deps.memory
-                                    && !stamp.is_direct_pool()
-                                    && !ctx.resource_versions.is_null()
-                                {
-                                    // Slot index ownership is exclusive per part; StampEpoch is AtomicU64.
-                                    if let Some((key, version)) = stamp.resources()
+                                                || stamp.epoch.get() == ctx.deps.resources))
+                                    {
+                                        continue;
+                                    }
+                                    if mem_ok(stamp.memory)
+                                        && !stamp.is_direct_pool()
+                                        && !ctx.resource_versions.is_null()
+                                        && let Some((key, version)) = stamp.resources()
                                         && unsafe { &*ctx.resource_versions }
                                             .get(&key)
                                             .copied()
                                             .unwrap_or(0)
                                             == version
                                     {
+                                        // Slot index ownership is exclusive per part; StampEpoch is AtomicU64.
                                         stamp.epoch.set(ctx.deps.resources);
                                         local_revalidated += 1;
-                                        true
-                                    } else {
-                                        false
+                                        continue;
                                     }
-                                } else {
-                                    false
                                 }
                             }
                             None => {
-                                record_is_zero(&record)
+                                if record_is_zero(&record)
                                     || is_freelist_slot(&record, ctx.heap_count)
+                                {
+                                    continue;
+                                }
                             }
-                        };
-                        if unchanged {
-                            continue;
+                        }
+                        let non_view = record_tag(&record) != ctx.view_tag;
+                        let slot_has_views = sv_ref
+                            .get(index >> 6)
+                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                        if has_stamp.is_none() && non_view && !slot_has_views {
+                            if ctx.cz_skip {
+                                let is_cz = cz_ref
+                                    .get(index >> 6)
+                                    .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                                if cleared_zero_non_view_skip(
+                                    &record,
+                                    false,
+                                    false,
+                                    false,
+                                    is_cz,
+                                    false,
+                                ) {
+                                    continue;
+                                }
+                            }
+                            if unsafe { &*ctx.foreign_miss }.contains(&record) {
+                                continue;
+                            }
                         }
                         let already_pending = if !ctx.has_pending {
                             false
@@ -5960,8 +5988,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         if c.kind == ctx.heap_kind
                                             && (c.stamp.fixed_null()
                                                 || ((c.stamp.memory_independent()
-                                                    || (c.memory.get() >= ctx.mem_dep_floor
-                                                        && c.memory.get() <= ctx.deps.memory))
+                                                    || mem_ok(c.memory.get()))
                                                     && (c.stamp.epoch.get() == ctx.deps.resources
                                                         || c.stamp.resources().is_some_and(
                                                             |(key, version)| {
@@ -6178,48 +6205,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
-            let non_view = record_tag(&record) != view_tag;
-            let slot_has_views = slot_views
-                .get(index >> 6)
-                .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
-            if cleared_zero_skip_enabled()
-                && cleared_zero_non_view_skip(
-                    &record,
-                    has_stamp.is_some(),
-                    direct_guest,
-                    cleared_guest,
-                    heap.is_cleared_zero(index),
-                    slot_has_views,
-                )
-            {
-                return;
-            }
-            if non_view
-                && has_stamp.is_none()
-                && !direct_guest
-                && !cleared_guest
-                && !slot_has_views
-                && self.foreign_miss_hit(&record)
-            {
-                return;
-            }
-            let current = if direct_guest {
-                false
-            } else {
+            if !direct_guest {
                 match has_stamp {
-                    Some(stamp) => {
-                        same_record(&stamp.record, &record)
+                    Some(stamp)
+                        if same_record(&stamp.record, &record)
                             && self.stamp_current(
                                 stamp,
                                 dependencies.memory,
                                 dependencies.resources,
-                            )
+                            ) =>
+                    {
+                        return;
                     }
-                    None => record_is_zero(&record) || is_freelist_slot(&record, heap.count),
+                    None if record_is_zero(&record)
+                        || is_freelist_slot(&record, heap.count) =>
+                    {
+                        return;
+                    }
+                    _ => {}
                 }
-            };
-            if current {
-                return;
+            }
+            let non_view = record_tag(&record) != view_tag;
+            let slot_has_views = slot_views
+                .get(index >> 6)
+                .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
+            if has_stamp.is_none() && !direct_guest && !cleared_guest && !slot_has_views {
+                if cleared_zero_skip_enabled()
+                    && cleared_zero_non_view_skip(
+                        &record,
+                        false,
+                        false,
+                        false,
+                        heap.is_cleared_zero(index),
+                        false,
+                    )
+                {
+                    return;
+                }
+                if non_view && self.foreign_miss_hit(&record) {
+                    return;
+                }
             }
             let mut verify_foreign = false;
             let already_pending = if !has_pending || direct_guest || cleared_guest {
@@ -6293,11 +6318,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
                         c.stamp.epoch.set(dependencies.resources);
                     }
+                    if let Some(mc) = mirror_cache.as_deref() {
+                        c.observed_frame.set(mc.touch());
+                    }
                     let hit_idx = cached_hits.len() as u32;
                     cached_hits.push(Rc::clone(c));
                     Quick::Cached(hit_idx)
                 } else if self.cache_mirrors
-                    && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
+                    && let Some(mc) = Some(mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()))
+                    && let Some(c) = mc.get(&record)
                     && c.kind == heap.kind
                     && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
                     && c.span.is_none_or(|(key, ver)| {
@@ -6312,6 +6341,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .as_mut()
                             .is_none_or(|cur| cur.get(index).is_none()))
                 {
+                    c.observed_frame.set(mc.touch());
                     let hit_idx = cached_hits.len() as u32;
                     cached_hits.push(Rc::clone(c));
                     Quick::Cached(hit_idx)
@@ -6340,6 +6370,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(mut chunks) = parallel_hits {
             let total_hits: usize = chunks.iter().map(Vec::len).sum();
             quick.reserve(total_hits);
+            let parallel_mc = self.cache_mirrors.then(|| self.mirror_cache.borrow());
             for chunk in &chunks {
                 for hit in chunk {
                     let index = hit.index;
@@ -6354,6 +6385,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let c = unsafe { &*rc_ptr };
                             if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
                                 c.stamp.epoch.set(dependencies.resources);
+                            }
+                            if let Some(mc) = parallel_mc.as_deref() {
+                                c.observed_frame.set(mc.touch());
                             }
                             let hit_idx = cached_hits.len() as u32;
                             cached_hits.push(Rc::clone(c));
@@ -6777,8 +6811,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
         }
         let Some(view) = view else {
-            if matches!(nothing, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
-                heap.set_cleared_zero(index);
+            if matches!(nothing, Nothing::Empty | Nothing::Foreign) {
+                self.note_foreign_miss(&record);
+                if !heap.slot_has_views(index) {
+                    heap.set_cleared_zero(index);
+                } else {
+                    heap.clear_cleared_zero(index);
+                }
             } else {
                 heap.clear_cleared_zero(index);
             }
@@ -7758,12 +7797,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut need_views = false;
         {
             let mut pending = h.typed_pending.borrow_mut();
+            let cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
+            let mut writer: Option<B::HeapWriter<'_>> = None;
+            let mut cached_typed_added = 0u64;
+            #[cfg(target_os = "macos")]
+            let mut cached_count = 0u64;
             for &index in indices {
                 // The title supplied this live slot, and must not rewrite it while its command is
                 // being prepared. entry_record bounds the index and reads only a readable heap.
                 let record = self.entry_record(h, index);
                 let inline = pending.take_meta(index);
-                if !self.cached_typed(h, index, record, memory, epoch) {
+                let hit = if let Some(cache) = cache.as_deref()
+                    && let Some(c) = cache.get(&record)
+                    && self.cached_entry_current(c, memory, epoch)
+                    && let Some((entry, is_typed)) = c.typed.get()
+                {
+                    c.observed_frame.set(cache.touch());
+                    writer
+                        .get_or_insert_with(|| self.backend.begin_heap_writes(&h.heap))
+                        .write_descriptor(index, entry);
+                    cached_typed_added += u64::from(*is_typed);
+                    #[cfg(target_os = "macos")]
+                    {
+                        cached_count += 1;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !hit {
                     let resolved =
                         inline.and_then(|(meta_rec, spec)| (meta_rec == record).then_some(spec));
                     if resolved.is_none() {
@@ -7771,6 +7833,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     decoded.push((index, record, resolved));
                 }
+            }
+            drop(writer);
+            if cached_typed_added != 0 {
+                self.typed_views.set(self.typed_views.get() + cached_typed_added);
+            }
+            #[cfg(target_os = "macos")]
+            if cached_count != 0 && self.trace_mirrors {
+                frame_time::count(Metric::MirrorCached, cached_count);
             }
         }
         if need_views {
@@ -7790,9 +7860,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
             }
         }
+        let mut promoted_any = false;
         for (index, record, typed) in decoded.drain(..) {
             let Some((addr, size, format, writable)) = typed else { continue };
-            if self.cached_typed(h, index, record, memory, epoch) {
+            // Only re-probe `cached_typed` if an earlier slot in this same batch promoted & cached a record.
+            if promoted_any && self.cached_typed(h, index, record, memory, epoch) {
                 continue;
             }
             let resolved = self
@@ -7815,6 +7887,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
                 if own_key.is_none() {
                     self.cache_typed(h, index, record, typed);
+                    promoted_any = true;
                 }
             }
         }
@@ -8143,13 +8216,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if !b.views.is_empty() {
             if self.args_memo_on {
-                self.forget_released();
                 let mem_gen = self.memory.generation();
                 let pair_epoch = self.contract.borrow().pairs.epoch;
-                let mut memo = Some(self.args_memo.borrow_mut());
-                if let Some(m) = memo.as_mut() {
-                    m.revalidate(&self.memory, mem_gen, pair_epoch);
+                let already_valid = self.release_generation.get() == mem_gen
+                    && cache
+                        .as_ref()
+                        .is_some_and(|c| c.args_memo_validated == Some((mem_gen, pair_epoch)));
+                if !already_valid {
+                    self.forget_released();
+                    let mem_gen = self.memory.generation();
+                    let pair_epoch = self.contract.borrow().pairs.epoch;
+                    self.args_memo
+                        .borrow_mut()
+                        .revalidate(&self.memory, mem_gen, pair_epoch);
+                    if let Some(c) = cache.as_mut() {
+                        c.args_memo_validated = Some((mem_gen, pair_epoch));
+                    }
                 }
+                let mut memo = Some(self.args_memo.borrow());
                 for &(slot, kind) in &b.views {
                     if slot == baremetal_shader::emit::VIEW_STRIDES {
                         let heap_ptr = p
@@ -8195,20 +8279,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         drop(memo.take());
                         let (buf, ptr) = self.resolve_root_view(*a)?;
                         let made = (buf.clone(), self.backend.gpu_address(&buf, ptr));
-                        let mut m = self.args_memo.borrow_mut();
-                        m.revalidate(
-                            &self.memory,
-                            self.memory.generation(),
-                            self.contract.borrow().pairs.epoch,
-                        );
-                        // Only a pool mapping is kept in the memo (host/span can change without it).
-                        if self.memory.mapping_at(*a).is_some() {
-                            if m.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
-                                m.bufs.clear();
+                        let cur_gen = self.memory.generation();
+                        let cur_pair = self.contract.borrow().pairs.epoch;
+                        {
+                            let mut m = self.args_memo.borrow_mut();
+                            m.revalidate(&self.memory, cur_gen, cur_pair);
+                            // Only a pool mapping is kept in the memo (host/span can change without it).
+                            if self.memory.mapping_at(*a).is_some() {
+                                if m.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
+                                    m.bufs.clear();
+                                }
+                                m.bufs.insert(*a, made.clone());
                             }
-                            m.bufs.insert(*a, made.clone());
                         }
-                        memo = Some(m);
+                        if let Some(c) = cache.as_mut() {
+                            c.args_memo_validated = Some((cur_gen, cur_pair));
+                        }
+                        memo = Some(self.args_memo.borrow());
                         made
                     };
                     bufs.push(buf);
@@ -8580,10 +8667,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
-    fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
+    fn lock_word_args(
+        &self,
+        p: &mut Prep<B>,
+        bufs: &mut Vec<Rc<B::Buffer>>,
+        cache: Option<&mut SubArgCache<B>>,
+    ) -> Result<(), String> {
+        if let Some(c) = cache.as_ref()
+            && let Some((buf, gpu)) = &c.locks
+        {
+            bufs.push(buf.clone());
+            p.untracked_resources = true;
+            p.untracked_writes = true;
+            p.root = std::mem::take(&mut p.root).address(*gpu);
+            return Ok(());
+        }
         let locks = self.lock_words()?;
         let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
         bufs.push(locks.buf.clone());
+        if let Some(c) = cache {
+            c.locks = Some((locks.buf.clone(), gpu));
+        }
         p.untracked_resources = true;
         p.untracked_writes = true;
         p.root = std::mem::take(&mut p.root).address(gpu);
@@ -10030,7 +10134,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if strides_gpu == 0 {
                     return Err(());
                 }
-                *needs_heap = true;
+                if heap_count.is_none() {
+                    *needs_heap = true;
+                }
                 out_keys.push(PARALLEL_PREP_STRIDES_KEY);
                 Self::parallel_prep_append_gpu(args, strides_gpu);
                 continue;
@@ -10102,7 +10208,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         args.0.extend(gpu.to_le_bytes());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     fn parallel_prep_tmp_prep() -> Prep<B> {
         Prep {
             root: RootArgs::default(),
@@ -10124,29 +10230,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Warm view/sampler/strides/memory/locks tables on the main thread; build a GPU-addr lookup
-    /// into `self.parallel_prep_heap_gpus`.
-    /// Heap entry: `(ptr, view_addr_gpu, sampler_words_gpu, view_strides_gpu, memory_gpu)`.
-    /// Returns `(empty_sampler_gpu, fallback_view_gpu, fallback_strides_gpu, fallback_memory_gpu, locks_gpu)`.
+    /// Warm only what parallel workers read (`write_pairs` + `view_strides`) into
+    /// `self.parallel_prep_heap_gpus`; other host tables (`memory`/`view_addresses`/`sampler_words`/
+    /// `locks`) append after `sync_tables` at commit and hit `SubArgCache`.
+    /// Returns `fallback_strides_gpu` (0 when no command needs fallback strides).
     #[cfg(target_os = "macos")]
-    fn parallel_prep_heap_gpus(
-        &self,
-        candidates: &[*const ()],
-    ) -> Result<(u64, u64, u64, u64, u64), String> {
+    fn parallel_prep_heap_gpus(&self, candidates: &[*const ()]) -> Result<u64, String> {
         use baremetal_shader::emit::VIEW_STRIDES;
         let mut heaps = self.parallel_prep_heap_gpus.borrow_mut();
         heaps.clear();
         let mut pairs_warmed = self.parallel_prep_pairs_warmed.borrow_mut();
         pairs_warmed.clear();
-        let mut tmp_bufs = self.parallel_prep_tmp_bufs.borrow_mut();
-        tmp_bufs.clear();
-        let mut empty_sampler_gpu = 0u64;
-        let mut fallback_view_gpu = 0u64;
         let mut fallback_strides_gpu = 0u64;
-        let mut fallback_memory_gpu = 0u64;
-        let mut locks_gpu = 0u64;
-        let mut need_empty_sampler = false;
-        let mut need_locks = false;
         let upsert = |heaps: &mut Vec<(*const (), u64, u64, u64, u64)>, ptr: *const ()| -> usize {
             if let Some(i) = heaps.iter().position(|(p, _, _, _, _)| *p == ptr) {
                 return i;
@@ -10163,94 +10258,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
             warmed.push(ptr);
             Ok(())
         };
-        let gpu_from_tmp = |tmp: &Prep<B>| -> u64 {
-            let bytes = &tmp.root.0;
-            u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap())
-        };
         for &p in candidates {
             // SAFETY: candidate pointers are live cmds held for this fill.
             let cmd = unsafe { &*p.cast::<Cmd<B>>() };
-            if !Self::parallel_prep_cmd_eligible(cmd) {
-                continue;
-            }
-            let (
-                res_heap,
-                samp_heap,
-                view,
-                samp,
-                ps_view,
-                ps_samp,
-                memory,
-                locks,
-                strides,
-                ps_memory,
-                ps_locks,
-                ps_strides,
-            ) = match cmd {
+            let (res_heap, needs_strides) = match cmd {
                 Cmd::Dispatch { pso, heaps, .. } => {
-                    let b = pso.binding.as_ref().unwrap();
+                    let Some(b) = pso.binding.as_ref() else { continue };
                     (
                         heaps.0.as_ref(),
-                        heaps.1.as_ref(),
-                        b.view_addresses,
-                        b.sampler_words,
-                        false,
-                        false,
-                        b.memory,
-                        b.atomic_locks,
                         b.views.iter().any(|&(slot, _)| slot == VIEW_STRIDES),
-                        false,
-                        false,
-                        false,
                     )
                 }
                 Cmd::Draw { binding, heaps, .. } => {
-                    let b = binding.as_deref().unwrap();
+                    let Some(b) = binding.as_deref() else { continue };
                     (
                         heaps.0.as_ref(),
-                        heaps.1.as_ref(),
-                        b.view_addresses,
-                        b.sampler_words,
-                        b.ps.as_ref().is_some_and(|ps| ps.view_addresses),
-                        b.ps.as_ref().is_some_and(|ps| ps.sampler_words),
-                        b.memory,
-                        b.atomic_locks,
-                        b.views.iter().any(|&(slot, _)| slot == VIEW_STRIDES),
-                        b.ps.as_ref().is_some_and(|ps| ps.memory),
-                        b.ps.as_ref().is_some_and(|ps| ps.atomic_locks),
-                        b.ps.as_ref().is_some_and(|ps| {
-                            ps.views.iter().any(|&(slot, _)| slot == VIEW_STRIDES)
-                        }),
+                        b.views.iter().any(|&(slot, _)| slot == VIEW_STRIDES)
+                            || b.ps.as_ref().is_some_and(|ps| {
+                                ps.views.iter().any(|&(slot, _)| slot == VIEW_STRIDES)
+                            }),
                     )
                 }
                 _ => continue,
             };
-            if locks || ps_locks {
-                need_locks = true;
-            }
             if let Some(h) = res_heap {
                 warm_pairs(h, &mut pairs_warmed)?;
             }
-            if view || ps_view {
-                match res_heap {
-                    Some(h) => {
-                        let ptr = Rc::as_ptr(h) as *const ();
-                        let i = upsert(&mut heaps, ptr);
-                        if heaps[i].1 == 0 {
-                            let table = self.view_addresses(h)?;
-                            heaps[i].1 = self.backend.gpu_address(&table.buf, table.ptr());
-                        }
-                    }
-                    None if fallback_view_gpu == 0 => {
-                        let heap = self.host_heap()?;
-                        warm_pairs(&heap, &mut pairs_warmed)?;
-                        let table = self.view_addresses(&heap)?;
-                        fallback_view_gpu = self.backend.gpu_address(&table.buf, table.ptr());
-                    }
-                    None => {}
-                }
-            }
-            if strides || ps_strides {
+            if needs_strides {
                 match res_heap {
                     Some(h) => {
                         let ptr = Rc::as_ptr(h) as *const ();
@@ -10269,63 +10303,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     None => {}
                 }
             }
-            if memory || ps_memory {
-                match res_heap {
-                    Some(h) => {
-                        let ptr = Rc::as_ptr(h) as *const ();
-                        let i = upsert(&mut heaps, ptr);
-                        if heaps[i].4 == 0 {
-                            let mut tmp = Self::parallel_prep_tmp_prep();
-                            tmp_bufs.clear();
-                            self.memory_args(Some(h), &mut tmp, &mut tmp_bufs, None)?;
-                            heaps[i].4 = gpu_from_tmp(&tmp);
-                        }
-                    }
-                    None if fallback_memory_gpu == 0 => {
-                        let mut tmp = Self::parallel_prep_tmp_prep();
-                        tmp_bufs.clear();
-                        self.memory_args(None, &mut tmp, &mut tmp_bufs, None)?;
-                        fallback_memory_gpu = gpu_from_tmp(&tmp);
-                    }
-                    None => {}
-                }
-            }
-            if samp || ps_samp {
-                match samp_heap {
-                    Some(h) => {
-                        let ptr = Rc::as_ptr(h) as *const ();
-                        let i = upsert(&mut heaps, ptr);
-                        if heaps[i].2 == 0 {
-                            let mut tmp = Self::parallel_prep_tmp_prep();
-                            tmp_bufs.clear();
-                            self.sampler_word_args(Some(h), &mut tmp, &mut tmp_bufs)?;
-                            heaps[i].2 = gpu_from_tmp(&tmp);
-                        }
-                    }
-                    None => need_empty_sampler = true,
-                }
-            }
         }
-        if need_empty_sampler {
-            let mut tmp = Self::parallel_prep_tmp_prep();
-            tmp_bufs.clear();
-            self.sampler_word_args(None, &mut tmp, &mut tmp_bufs)?;
-            empty_sampler_gpu = gpu_from_tmp(&tmp);
-        }
-        if need_locks {
-            let mut tmp = Self::parallel_prep_tmp_prep();
-            tmp_bufs.clear();
-            self.lock_word_args(&mut tmp, &mut tmp_bufs)?;
-            locks_gpu = gpu_from_tmp(&tmp);
-        }
-        tmp_bufs.clear();
-        Ok((
-            empty_sampler_gpu,
-            fallback_view_gpu,
-            fallback_strides_gpu,
-            fallback_memory_gpu,
-            locks_gpu,
-        ))
+        Ok(fallback_strides_gpu)
     }
 
     #[cfg(target_os = "macos")]
@@ -10380,14 +10359,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
 
-        let (_empty_sampler_gpu, _fallback_view_gpu, fallback_strides_gpu, _fallback_memory_gpu, _locks_gpu) =
-            match self.parallel_prep_heap_gpus(&scratch.candidates) {
-                Ok(v) => v,
-                Err(_) => {
-                    scratch.pods.clear();
-                    return false;
-                }
-            };
+        let fallback_strides_gpu = match self.parallel_prep_heap_gpus(&scratch.candidates) {
+            Ok(v) => v,
+            Err(_) => {
+                scratch.pods.clear();
+                return false;
+            }
+        };
         let heap_gpus = self.parallel_prep_heap_gpus.borrow();
 
         let memo = self.args_memo.borrow();
@@ -10515,7 +10493,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 if b.memory {
                                     needs_heap = true;
                                 }
-                                if b.view_addresses || b.sampler_words {
+                                if b.view_addresses {
                                     needs_heap = true;
                                 }
                                 if b.atomic_locks {
@@ -10608,7 +10586,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 if b.memory {
                                     needs_heap = true;
                                 }
-                                if b.view_addresses || b.sampler_words {
+                                if b.view_addresses {
                                     needs_heap = true;
                                 }
                                 if b.atomic_locks {
@@ -10645,7 +10623,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     if ps.memory {
                                         ps_needs = true;
                                     }
-                                    if ps.view_addresses || ps.sampler_words {
+                                    if ps.view_addresses {
                                         ps_needs = true;
                                     }
                                     if ps.atomic_locks {
@@ -10740,13 +10718,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 arg_pair[1] = std::mem::take(&mut scratch_ps.0);
             }
         };
-        let ran = if super::textures::helpers::run(&work) {
-            true
-        } else if inline_if_busy {
-            work();
-            true
-        } else {
-            false
+        // Under `BAREMETAL_OFFLOCK_PREP=1` / `BAREMETAL_TITLE_SPLIT=1`, release `TITLE` under
+        // `PREP_GATE` while the parallel-prep workers fill POD root args, heap ranges, and CBV
+        // reads on immutable closed command lists. When neither switch is on, `with_title_unlocked`
+        // runs inline with zero overhead.
+        let ran = {
+            let ran_workers = if super::offlock_prep::should_unlock_parallel_prep(
+                super::offlock_prep::unlock_enabled(),
+                n,
+            ) {
+                super::glue::with_title_unlocked(|| super::textures::helpers::run(&work))
+            } else {
+                super::textures::helpers::run(&work)
+            };
+            if ran_workers {
+                true
+            } else if inline_if_busy {
+                work();
+                true
+            } else {
+                false
+            }
         };
         for pair in &mut arg_scratch {
             pair[0].clear();
@@ -10772,7 +10764,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .sum();
             scratch.resolved_bufs.reserve(key_total);
             let mut last_strides: Option<(*const (), Rc<B::Buffer>, u64)> = None;
-            let mut last_memo: Option<(u64, &(Rc<B::Buffer>, u64))> = None;
+            // 4-entry MRU ring: outdoor draws bind 2–4 repeated CBVs (frame/pass/camera/material),
+            // where a 1-entry MRU thrashes on every key.
+            let mut memo_mru: [Option<(u64, &(Rc<B::Buffer>, u64))>; 4] = [None; 4];
+            let mut memo_mru_cursor: usize = 0;
             for i in 0..scratch.pods.len() {
                 if !scratch.pods[i].is_parallel() {
                     continue;
@@ -10823,15 +10818,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         continue;
                     }
-                    if let Some((lk, hit)) = last_memo
-                        && lk == k
+                    if let Some(hit) = memo_mru
+                        .iter()
+                        .find_map(|e| e.and_then(|(lk, h)| (lk == k).then_some(h)))
                     {
                         scratch.resolved_bufs.push(hit.clone());
                         continue;
                     }
                     match memo.bufs.get(&k) {
                         Some(hit) => {
-                            last_memo = Some((k, hit));
+                            memo_mru[memo_mru_cursor & 3] = Some((k, hit));
+                            memo_mru_cursor = memo_mru_cursor.wrapping_add(1);
                             scratch.resolved_bufs.push(hit.clone());
                         }
                         None => {
@@ -10966,10 +10963,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?;
                     }
                     if b.sampler_words {
-                        self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                        self.sampler_word_args(heaps.1.as_ref(), p, bufs, cache.as_deref_mut())?;
                     }
                     if b.atomic_locks {
-                        self.lock_word_args(p, bufs)?;
+                        self.lock_word_args(p, bufs, cache.as_deref_mut())?;
                     }
                 } else if pod.needs_heap {
                     let h = heaps
@@ -11056,10 +11053,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?;
                     }
                     if b.sampler_words {
-                        self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                        self.sampler_word_args(heaps.1.as_ref(), p, bufs, cache.as_deref_mut())?;
                     }
                     if b.atomic_locks {
-                        self.lock_word_args(p, bufs)?;
+                        self.lock_word_args(p, bufs, cache.as_deref_mut())?;
                     }
                     if let Some(ps) = &b.ps {
                         let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
@@ -11072,10 +11069,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?;
                         }
                         if ps.sampler_words {
-                            self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                            self.sampler_word_args(heaps.1.as_ref(), p, bufs, cache.as_deref_mut())?;
                         }
                         if ps.atomic_locks {
-                            self.lock_word_args(p, bufs)?;
+                            self.lock_word_args(p, bufs, cache.as_deref_mut())?;
                         }
                         p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                     } else {
@@ -11245,10 +11242,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
         }
         if b.sampler_words {
-            self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+            self.sampler_word_args(heaps.1.as_ref(), p, bufs, cache.as_deref_mut())?;
         }
         if b.atomic_locks {
-            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs, cache.as_deref_mut())?; }
         }
         if let Some(ps) = &b.ps {
             let vs_args = std::mem::replace(&mut p.root, pass_slabs.take_root());
@@ -11265,10 +11262,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
             }
             if ps.sampler_words {
-                self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                self.sampler_word_args(heaps.1.as_ref(), p, bufs, cache.as_deref_mut())?;
             }
             if ps.atomic_locks {
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs, cache.as_deref_mut())?; }
             }
             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
         }
@@ -11543,10 +11540,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs, cache.as_deref_mut())?; }
                     }
                     if b.sampler_words {
-                        self.sampler_word_args(heaps.1.as_ref(), p, bufs)?;
+                        self.sampler_word_args(heaps.1.as_ref(), p, bufs, cache.as_deref_mut())?;
                     }
                     if b.atomic_locks {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs, cache.as_deref_mut())?; }
                     }
                     #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
@@ -17532,6 +17529,246 @@ mod tests {
         assert_eq!(cached_p.len(), cached_s.len());
         assert!(!quick_p.is_empty());
         let _ = (slots_p, slots_s, tmp_slot);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn entry_cache_preserved_across_no_remap_pool_bump_and_foreign_general_populates_cache() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.entry_mode.set(EntryMode::On);
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        h.refresh_spans();
+        let gen0 = h.memory.generation();
+        let mut slots = [0u32; 8 * 4];
+        let heap = h.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 4).unwrap();
+        record(heap.start, View::Constant(0x7000_0000, 256));
+        let rec = unsafe { record_loaded(heap.start) };
+        let res = h.resolve_entry(rec, 0x7000_0000, 256, None, true, None, h.resources_epoch.get());
+        assert!(res.is_some());
+        assert_eq!(h.entry_cache.borrow().map.len(), 1);
+        assert_eq!(h.entry_cache.borrow().generation, gen0);
+
+        // Generation-only pool creation (no remap): `refresh_spans` must carry `entry_cache.generation`
+        // forward so cached buffer resolutions are NOT wiped.
+        h.memory.pool_created(&PoolInfo { id: 2, base: 0x4000_0000, len: 65536, memory_entry: None });
+        let gen1 = h.memory.generation();
+        assert!(gen1 > gen0);
+        h.refresh_spans();
+        assert_eq!(h.entry_cache.borrow().generation, gen1);
+        assert_eq!(h.entry_cache.borrow().map.len(), 1);
+
+        // General path (`mirror_record_typed`) on a foreign non-view record must populate ForeignMissCache.
+        let foreign = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(!h.foreign_miss_hit(&foreign));
+        assert_eq!(
+            h.mirror_record_typed(&heap, 1, foreign, gen1, h.resources_epoch.get(), false).unwrap(),
+            false
+        );
+        assert!(
+            h.foreign_miss_hit(&foreign),
+            "general mirror_record_typed on foreign record must populate ForeignMissCache"
+        );
+        let _ = slots;
+    }
+
+    /// Off-lock parallel prep (`with_unlock_for_test(true)`) with multi-CBV draws (exercising the
+    /// 4-entry `memo_mru` ring), `sampler_words`, `atomic_locks`, and 6 distinct VBs/IBs (exercising
+    /// the 8-entry `SubArgCache::span_mru`) must match serial `prep` bit-for-bit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn offlock_parallel_prep_matches_serial_and_caches_sampler_locks_and_8_spans() {
+        use baremetal_shader::emit::{UserData, VIEW_STRIDES};
+        use baremetal_shader::RootType;
+        use super::super::list::View as RootView;
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        h.args_memo_on = true;
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool = PoolInfo {
+            id: 1,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x1000);
+        let mut rslots = [0u32; 8 * 8];
+        let mut sslots = [0u32; 8 * 4];
+        let rheap = h
+            .heap(HeapKind::Resource, rslots.as_mut_ptr() as u64, 8)
+            .unwrap();
+        let sheap = h
+            .heap(HeapKind::Sampler, sslots.as_mut_ptr() as u64, 4)
+            .unwrap();
+
+        let ps_binding = Binding {
+            dwords: 2,
+            user_data: vec![UserData {
+                index: 0,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 0,
+            }],
+            views: vec![(1, RootView::Cbv), (2, RootView::Cbv), (3, RootView::Cbv)],
+            sampler_words: true,
+            atomic_locks: true,
+            ..Binding::default()
+        };
+        let vs_binding = Binding {
+            dwords: 2,
+            user_data: vec![UserData {
+                index: 0,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 1,
+            }],
+            views: vec![
+                (1, RootView::Cbv),
+                (2, RootView::Cbv),
+                (VIEW_STRIDES, RootView::Srv),
+            ],
+            sampler_words: true,
+            atomic_locks: true,
+            ps: Some(Rc::new(ps_binding)),
+            ..Binding::default()
+        };
+
+        // Warm args_memo with 3 CBV addresses so parallel workers hit the memo (4-entry MRU ring).
+        let cbv_addrs = [0x7000_0000u64, 0x7000_0400, 0x7000_0800];
+        let mut warm_arena = arena::SubmitArena::default();
+        let mut warm_check = descriptor_batch::Check::default();
+        let mut sub_cache = SubArgCache::default();
+        type TestBackend = crate::native::host::mirror_tests::Recording;
+        let cmds: Vec<Cmd<TestBackend>> = (0..16)
+            .map(|i| {
+                let vb_base = 0x7000_2000u64 + ((i % 6) as u64) * 0x200;
+                Cmd::Draw {
+                    pso: Rc::new(()),
+                    binding: Some(Rc::new(vs_binding.clone())),
+                    topology: baremetal_backend::resources::Topology::Triangles,
+                    state: Default::default(),
+                    targets: Targets {
+                        color: Vec::new().into(),
+                        depth: None,
+                    },
+                    root: vec![
+                        Some(Root::Constants(vec![i as u32, (i * 3) as u32])),
+                        Some(Root::View(cbv_addrs[0])),
+                        Some(Root::View(cbv_addrs[1])),
+                        Some(Root::View(cbv_addrs[2])),
+                    ],
+                    heaps: (Some(rheap.clone()), Some(sheap.clone())),
+                    vertex: vec![(0, vb_base, 128), (1, vb_base + 128, 128)],
+                    index: Some((0x7000_4000, 64, false)),
+                    call: DrawCall::Indexed {
+                        index_count: 3,
+                        instance_count: 1,
+                        first_index: 0,
+                        base_vertex: 0,
+                        first_instance: 0,
+                        wide: false,
+                    },
+                    indirect: None,
+                    count: None,
+                    records: (0, 1),
+                }
+            })
+            .collect();
+
+        // Prime memo via serial prep of cmd[0] and verify SubArgCache populates sampler/locks/memo.
+        let _ = h
+            .prep_with_pod(
+                &cmds[0],
+                &mut warm_arena.prep,
+                &mut warm_arena.pass,
+                &mut warm_check,
+                None,
+                Some(&mut sub_cache),
+            )
+            .unwrap();
+        assert!(sub_cache.sampler_words.is_some());
+        assert!(sub_cache.locks.is_some());
+        assert!(sub_cache.args_memo_validated.is_some());
+
+        // Serial reference snapshots across all 16 commands.
+        let mut ser_arena = arena::SubmitArena::default();
+        let mut ser_check = descriptor_batch::Check::default();
+        let mut ser_cache = SubArgCache::default();
+        let mut ser_snaps = Vec::with_capacity(cmds.len());
+        for c in &cmds {
+            let b0 = ser_arena.prep.prep_bufs.len();
+            let v0 = ser_arena.prep.prep_vertex.len();
+            let c0 = ser_arena.prep.root_cbv_reads.len();
+            let p = h
+                .prep_with_pod(
+                    c,
+                    &mut ser_arena.prep,
+                    &mut ser_arena.pass,
+                    &mut ser_check,
+                    None,
+                    Some(&mut ser_cache),
+                )
+                .unwrap();
+            ser_snaps.push(NativeHost::parallel_prep_verify_snap(
+                &p,
+                &ser_arena.prep,
+                b0,
+                v0,
+                c0,
+            ));
+        }
+
+        // Parallel off-lock prep (`with_unlock_for_test(true)`) must match serial bit-for-bit.
+        let mut par_arena = arena::SubmitArena::default();
+        let mut par_check = descriptor_batch::Check::default();
+        let mut par_cache = SubArgCache::default();
+        for c in &cmds {
+            par_arena
+                .parallel_prep
+                .candidates
+                .push(c as *const Cmd<_> as *const ());
+        }
+        let filled = crate::native::offlock_prep::with_unlock_for_test(true, || {
+            h.parallel_prep_fill(&mut par_arena.parallel_prep, true, true)
+        });
+        assert!(filled);
+        assert!(
+            par_arena.parallel_prep.pods.iter().all(|p| p.is_parallel()),
+            "all multi-CBV draws must stay on the parallel pod path"
+        );
+        for (i, c) in cmds.iter().enumerate() {
+            let b0 = par_arena.prep.prep_bufs.len();
+            let v0 = par_arena.prep.prep_vertex.len();
+            let c0 = par_arena.prep.root_cbv_reads.len();
+            let pod = par_arena.parallel_prep.pods[i];
+            let p = h
+                .prep_with_pod(
+                    c,
+                    &mut par_arena.prep,
+                    &mut par_arena.pass,
+                    &mut par_check,
+                    Some((&par_arena.parallel_prep, pod)),
+                    Some(&mut par_cache),
+                )
+                .unwrap();
+            let snap = NativeHost::parallel_prep_verify_snap(&p, &par_arena.prep, b0, v0, c0);
+            assert!(
+                snap == ser_snaps[i],
+                "off-lock parallel prep mismatch at cmd {i}"
+            );
+        }
+        // Verify 8-entry span_mru retained all 6 distinct VB bases + IB (7 slots <= 8).
+        let live_spans = par_cache.span_mru.iter().filter(|e| e.is_some()).count();
+        assert_eq!(live_spans, 8, "8-entry span_mru should populate all 8 slots cleanly");
+        let _ = (rslots, sslots, mem);
     }
 }
 

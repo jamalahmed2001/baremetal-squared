@@ -1617,6 +1617,19 @@ fn title_float3_aabb(
     buffer_float3_aabb(ptr, avail, 0, stride, vertex_count)
 }
 
+fn publish_vrt1_blas_geoms(host: &MetalHost, dest_va: u64, geometries: &[HwRtGeometry]) {
+    if geometries.len() <= 32 {
+        let mut stack = [0u8; 32];
+        for (i, g) in geometries.iter().enumerate() {
+            stack[i] = (g.flags & 0xff) as u8;
+        }
+        publish_vrt1_blas(host, dest_va, &stack[..geometries.len()]);
+    } else {
+        let flags: Vec<u8> = geometries.iter().map(|g| (g.flags & 0xff) as u8).collect();
+        publish_vrt1_blas(host, dest_va, &flags);
+    }
+}
+
 fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     note_blas_flags(build.flags);
     let any_supported = build.geometries.iter().any(geometry_supported);
@@ -1644,12 +1657,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     let geom_sig = hw_rt::geometry_signature(build.geometries.iter());
     if !is_update && !allow_update && host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
         if hw_rt::vrt1_mode() {
-            let flags: Vec<u8> = build
-                .geometries
-                .iter()
-                .map(|g| (g.flags & 0xff) as u8)
-                .collect();
-            publish_vrt1_blas(host, build.dest_va, &flags);
+            publish_vrt1_blas_geoms(host, build.dest_va, &build.geometries);
         }
         write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
         return Ok(());
@@ -1672,12 +1680,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
             note_skipped_metal_blas_refit(0, world_frame);
         }
         if hw_rt::vrt1_mode() {
-            let flags: Vec<u8> = build
-                .geometries
-                .iter()
-                .map(|g| (g.flags & 0xff) as u8)
-                .collect();
-            publish_vrt1_blas(host, build.dest_va, &flags);
+            publish_vrt1_blas_geoms(host, build.dest_va, &build.geometries);
         }
         write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
         return Ok(());
@@ -2060,12 +2063,7 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
     if hw_rt::vrt1_mode() {
-        let flags: Vec<u8> = build
-            .geometries
-            .iter()
-            .map(|g| (g.flags & 0xff) as u8)
-            .collect();
-        publish_vrt1_blas(host, build.dest_va, &flags);
+        publish_vrt1_blas_geoms(host, build.dest_va, &build.geometries);
     }
     write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
     Ok(())
@@ -2088,35 +2086,18 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
     let opacity_tiering = far_opaque_radius > 0.0 || static_opaque;
     let need_dynamic = filtering || opacity_tiering;
 
-    let mut missed = 0u64;
-    let mut present = 0u64;
     // Keep 1:1 ordinal alignment with `publish_vrt1_tlas`; `build_live_tlas`
     // emits masked-out dummy descriptors for any unresolved BLAS.
     let mut live = Vec::with_capacity(resolved.len());
-    let mut is_dynamic = if need_dynamic {
-        Vec::with_capacity(resolved.len())
-    } else {
-        Vec::new()
-    };
+    let mut blas_vas = Vec::with_capacity(resolved.len());
     for i in &resolved {
-        if need_dynamic {
-            match host.backend.hw_rt_blas_is_dynamic(i.blas_va) {
-                Some(d) => {
-                    present += 1;
-                    is_dynamic.push(d);
-                }
-                None => {
-                    missed += 1;
-                    is_dynamic.push(false);
-                }
-            }
-        } else if host.backend.hw_rt_has_blas(i.blas_va) {
-            present += 1;
-        } else {
-            missed += 1;
-        }
+        blas_vas.push(i.blas_va);
         live.push(live_instance(i));
     }
+    let mut is_dynamic = Vec::new();
+    let (present, missed) =
+        host.backend
+            .hw_rt_classify_tlas_instances(&blas_vas, need_dynamic, &mut is_dynamic);
     if missed > 0 {
         FEED_MISSED_BLAS.fetch_add(missed, Ordering::Relaxed);
     }
