@@ -4699,8 +4699,11 @@ impl Metal {
             || self.trace_fails
             || self.pass_timing.is_some()
             || crate::pass_timing::asked()
+            || self.gate_stats.is_some()
+            || indirect_trace().is_some()
             || work.passes.is_empty()
             || !self.pool_sets
+            || !self.residency_sets
             || !work
                 .passes
                 .iter()
@@ -4751,14 +4754,31 @@ impl Metal {
             push(NonNull::from(&*a));
             retained.push(a);
         };
+        let mut has_indirect = false;
+        let mut has_hw_rt = false;
         for pass in work.passes {
             match pass {
                 Pass::Compute(dispatches) => {
                     for d in *dispatches {
-                        if d.count.is_some() || d.indirect.is_some() || d.pipeline.3 {
-                            return None;
+                        if d.indirect.is_some() || d.count.is_some() {
+                            has_indirect = true;
+                        }
+                        if d.pipeline.3 {
+                            has_hw_rt = true;
+                        }
+                        if let Some(table) = StaticSamplers::table(d.pipeline.1.as_ref()) {
+                            let a: Retained<ProtocolObject<dyn MTLAllocation>> =
+                                ProtocolObject::from_ref(table).retain();
+                            push_alloc(NonNull::from(&*a));
+                            retained_allocs.push(a);
                         }
                         for b in &d.resources {
+                            push_buf(b, &mut push_alloc);
+                        }
+                        if let Some((b, _)) = d.indirect {
+                            push_buf(b, &mut push_alloc);
+                        }
+                        if let Some((b, _, _)) = d.count {
                             push_buf(b, &mut push_alloc);
                         }
                     }
@@ -4791,8 +4811,42 @@ impl Metal {
             }
         }
 
-        // Drain async Metal 3 encode work and sync QFO fence state BEFORE opening an MTL4 encoder
-        // (drain unlocks TITLE; syncing here ensures queue.fence_started() and queue.3 are exact).
+        let gates_pso = if has_indirect {
+            Some(self.gate_kernel(&self.gates, "gates").ok()?)
+        } else {
+            None
+        };
+        let rt_bind = if has_hw_rt {
+            let bind = self.hw_rt_vrt1_bind_headers_only()?;
+            let rt_set = self.hw_rt_residency_set()?;
+            Some((bind, rt_set))
+        } else {
+            None
+        };
+
+        // Commit all dirty heap residency sets UP FRONT before draining async Metal 3 encode work
+        // and syncing QFO fence state: calling `use_heap_cb` inside an open MTL4 encoder could
+        // invoke `async_encode::drain()` (unlocking TITLE) while `queue.5` is borrowed and after
+        // `queue.fence_started()` / `queue.3` were read.
+        let heap_sets = self.commit_heaps_and_collect_sets(work.passes);
+        if let Some(((_, ring_idx, ref header_vas), _)) = rt_bind {
+            let mut patched_heaps: Vec<*const Heap> = Vec::new();
+            for pass in work.passes {
+                if let Pass::Compute(dispatches) = pass {
+                    for d in *dispatches {
+                        if d.pipeline.3
+                            && let Some(h) = d.heaps.resource
+                        {
+                            let key = h as *const Heap;
+                            if !patched_heaps.contains(&key) {
+                                patched_heaps.push(key);
+                                self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if async_encode::enabled() {
             async_encode::drain();
         }
@@ -4800,6 +4854,12 @@ impl Metal {
 
         let mut mtl4_slot = queue.ensure_mtl4(self)?;
         let mtl4 = mtl4_slot.as_mut()?;
+
+        // Same-queue consecutive Metal 4 submissions order via `barrierAfterQueueStages` instead
+        // of a shared-event `waitForEvent` stall on `queue.2`.
+        let same_mtl4_prev = !queue.fence_started()
+            && queue.3.get() > 0
+            && queue.3.get() == mtl4.last_order_seq();
 
         // Encode the unified command buffer BEFORE touching `mtl4.queue` (`wait_event`/`commit`)
         // or `queue.0` (QFO bridge) so any encode failure falls back to Metal 3 with zero side effects.
@@ -4809,8 +4869,26 @@ impl Metal {
             return None;
         }
         drop(retained_allocs);
-        let mut attached_heaps: Vec<*const Heap> = Vec::new();
+        for set in &heap_sets {
+            mtl4.use_residency_set_on_cb(set);
+        }
+        if let Some((_, ref rt_set)) = rt_bind {
+            mtl4.use_residency_set_on_cb(rt_set);
+        }
+        if same_mtl4_prev {
+            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                enc,
+                crate::mtl4::STAGE_ALL_UNIFIED,
+                crate::mtl4::STAGE_ALL_UNIFIED,
+            );
+        }
         let mut last_stage: u64 = 0;
+        let mut compute_dispatches_count: u64 = 0;
+        let mut gate_records_count: u64 = 0;
+        let mut gate_dispatches_count: u64 = 0;
+        let mut had_any_compute = false;
+        let mut gate_table_bytes: Vec<u8> = Vec::new();
+        let rt_ring_idx = rt_bind.as_ref().map(|((_, idx, _), _)| *idx);
 
         let encode_ok = (|| -> Result<(), ()> {
             for pass in work.passes {
@@ -4826,45 +4904,170 @@ impl Metal {
                 match pass {
                     Pass::Compute(dispatches) => {
                         let planned = compute_hazards::plan_pass(self, dispatches, true, true);
-                        for (i, &(d, before)) in planned.active.iter().enumerate() {
+                        let active = &planned.active;
+                        let mut wave_end = 0usize;
+                        let mut wave_gate_out_gpu: u64 = 0;
+                        let mut wave_gate_idx = 0usize;
+                        for (i, &(d, before)) in active.iter().enumerate() {
                             if before.is_set()
                                 && planned.planned_scope[i] != compute_hazards::PlannedScope::None
                             {
-                                crate::mtl4::Mtl4Queue::barrier_stages(
-                                    enc,
-                                    crate::mtl4::STAGE_DISPATCH,
-                                    crate::mtl4::STAGE_DISPATCH,
-                                );
+                                if before == crate::backend::BarrierBefore::Aliasing {
+                                    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                        enc,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
+                                } else {
+                                    crate::mtl4::Mtl4Queue::barrier_stages(
+                                        enc,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
+                                }
                             }
-                            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                                self.use_heap_cb(h, &mut attached_heaps, |set| {
-                                    mtl4.use_residency_set_on_cb(set);
-                                });
+                            // Batch-gate all indirect compute dispatches for this barrier-free wave
+                            // directly inside the open `MTL4ComputeCommandEncoder` via TLAB buffers.
+                            if i >= wave_end {
+                                let mut end = i + 1;
+                                while end < active.len() && !active[end].1.is_set() {
+                                    end += 1;
+                                }
+                                gate_table_bytes.clear();
+                                let mut n_recs = 0usize;
+                                for &(bd, _) in &active[i..end] {
+                                    if let Some(rec) = bd.indirect {
+                                        let counted = u32::from(bd.count.is_some());
+                                        let (cnt_buf, cnt_at, idx) =
+                                            bd.count.unwrap_or((rec.0, rec.1, 0));
+                                        let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8
+                                            as usize
+                                            as u32;
+                                        gate_table_bytes
+                                            .extend(cnt_buf.gpu_address_at(cnt_at).to_le_bytes());
+                                        gate_table_bytes
+                                            .extend(rec.0.gpu_address_at(rec.1).to_le_bytes());
+                                        for w in [idx, 3u32, counted, 2u32, pipe, 0u32] {
+                                            gate_table_bytes.extend(w.to_le_bytes());
+                                        }
+                                        n_recs += 1;
+                                    }
+                                }
+                                if n_recs > 0 {
+                                    let pso = gates_pso.ok_or(())?;
+                                    let (tbl_gpu, tbl_ptr) =
+                                        mtl4.tlab_alloc(gate_table_bytes.len()).ok_or(())?;
+                                    let out_bytes = n_recs.checked_mul(GATE_STRIDE).ok_or(())?;
+                                    let (out_gpu, _) = mtl4.tlab_alloc(out_bytes).ok_or(())?;
+                                    let (trace_gpu, trace_ptr) = mtl4.tlab_alloc(16).ok_or(())?;
+                                    let trace_words: [u32; 4] = [0, 0, n_recs as u32, 0];
+                                    // SAFETY: TLAB slices are exclusively ours until GPU completion.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            gate_table_bytes.as_ptr(),
+                                            tbl_ptr,
+                                            gate_table_bytes.len(),
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            trace_words.as_ptr().cast::<u8>(),
+                                            trace_ptr,
+                                            16,
+                                        );
+                                    }
+                                    crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
+                                    crate::mtl4::Mtl4Queue::arg_set_address(args, tbl_gpu, 20);
+                                    crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 22);
+                                    crate::mtl4::Mtl4Queue::arg_set_address(args, trace_gpu, 24);
+                                    crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 25);
+                                    crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+                                    let width = n_recs.min(64);
+                                    crate::mtl4::Mtl4Queue::dispatch_direct(
+                                        enc,
+                                        [n_recs.div_ceil(width), 1, 1],
+                                        [width, 1, 1],
+                                    );
+                                    crate::mtl4::Mtl4Queue::barrier_stages(
+                                        enc,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
+                                    wave_gate_out_gpu = out_gpu;
+                                    wave_gate_idx = 0;
+                                    gate_records_count += n_recs as u64;
+                                    gate_dispatches_count += 1;
+                                }
+                                wave_end = end;
                             }
                             crate::mtl4::Mtl4Queue::set_pipeline(enc, &d.pipeline.0);
-                            let bound = StaticSamplers::with_args(
-                                d.pipeline.1.as_ref(),
-                                &d.root.0,
-                                |root| {
-                                    mtl4.bind_root(
-                                        args,
-                                        root,
-                                        d.heaps.resource.map(|h| &**h.buf()),
-                                        d.heaps.sampler.map(|h| &**h.buf()),
-                                    )
-                                },
-                            );
+                            let hw_rt_off = d.pipeline.3.then_some(d.pipeline.4).flatten();
+                            let bound = if let (Some(offset), Some(ring_idx)) =
+                                (hw_rt_off, rt_ring_idx)
+                            {
+                                StaticSamplers::with_args(
+                                    d.pipeline.1.as_ref(),
+                                    &d.root.0,
+                                    |root| {
+                                        with_root_mut_scratch(
+                                            root,
+                                            offset as usize + 4,
+                                            |scratch| {
+                                                if let Some(heap) = d.heaps.resource {
+                                                    let base_slot = heap.count()
+                                                        + (ring_idx
+                                                            % crate::bvh_metal::VRT1_HEADER_RING)
+                                                            * crate::bvh_metal::VRT1_HEADER_COUNT;
+                                                    let off = offset as usize;
+                                                    scratch[off..off + 4].copy_from_slice(
+                                                        &(base_slot as u32).to_le_bytes(),
+                                                    );
+                                                }
+                                                mtl4.bind_root(
+                                                    args,
+                                                    scratch,
+                                                    d.heaps.resource.map(|h| &**h.buf()),
+                                                    d.heaps.sampler.map(|h| &**h.buf()),
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            } else {
+                                StaticSamplers::with_args(
+                                    d.pipeline.1.as_ref(),
+                                    &d.root.0,
+                                    |root| {
+                                        mtl4.bind_root(
+                                            args,
+                                            root,
+                                            d.heaps.resource.map(|h| &**h.buf()),
+                                            d.heaps.sampler.map(|h| &**h.buf()),
+                                        )
+                                    },
+                                )
+                            };
                             if !bound {
                                 return Err(());
                             }
                             crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
-                            crate::mtl4::Mtl4Queue::dispatch_direct(
-                                enc,
-                                d.groups,
-                                d.threads_per_group,
-                            );
+                            if d.indirect.is_some() {
+                                let at = (wave_gate_idx * GATE_STRIDE) as u64;
+                                wave_gate_idx += 1;
+                                crate::mtl4::Mtl4Queue::dispatch_indirect(
+                                    enc,
+                                    wave_gate_out_gpu + at,
+                                    d.threads_per_group,
+                                );
+                            } else {
+                                crate::mtl4::Mtl4Queue::dispatch_direct(
+                                    enc,
+                                    d.groups,
+                                    d.threads_per_group,
+                                );
+                            }
+                            compute_dispatches_count += 1;
                         }
-                        if !planned.active.is_empty() {
+                        if !active.is_empty() {
+                            had_any_compute = true;
                             last_stage = crate::mtl4::STAGE_DISPATCH;
                         }
                     }
@@ -4910,6 +5113,8 @@ impl Metal {
         // QFO -> Metal 4 bridge: if prior Metal 3 work on `queue.0` ended with persistent
         // `MTLFence` (`queue.fence_started()`), `MTL4CommandQueue` cannot wait on an `MTLFence`
         // from another queue. Bridge `qf` -> `queue.2` on `queue.0` and cleanly leave QFO.
+        // Metal requires `encodeWaitForEvent` BEFORE opening `blitCommandEncoder`; only mark
+        // `pending` drained once `blitCommandEncoder()` succeeds.
         if queue.fence_started() {
             let Some(qf) = queue.queue_fence(&self.dev) else {
                 mtl4.abort_encode(enc, mark);
@@ -4919,13 +5124,15 @@ impl Metal {
                 mtl4.abort_encode(enc, mark);
                 return None;
             };
+            let pending = queue.pending_event_seq();
+            if pending > 0 {
+                bridge_cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
+            }
             let Some(blit) = bridge_cb.blitCommandEncoder() else {
                 mtl4.abort_encode(enc, mark);
                 return None;
             };
-            let pending = queue.pending_event_seq();
             if pending > 0 {
-                bridge_cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
                 queue.mark_event_drained(pending);
             }
             blit.waitForFence(&qf);
@@ -5026,12 +5233,19 @@ impl Metal {
         upload_rounds::wait(upload_rounds::started());
 
         // Queue waits only happen here (guaranteed commit, zero orphaned waits on fallback).
+        if rt_bind.is_some()
+            && let Some((ev, val)) = self.hw_rt_sync_event()
+            && val > 0
+            && ev.signaledValue() < val
+        {
+            mtl4.wait_event(&ev, val);
+        }
         for (f, v) in work.waits {
             if let Some((ev, raw)) = f.encode_wait(*v) {
                 mtl4.wait_event(&ev, raw);
             }
         }
-        if prior_order_seq > 0 {
+        if prior_order_seq > 0 && !same_mtl4_prev {
             mtl4.wait_event(&queue.2, prior_order_seq);
         }
 
@@ -5059,12 +5273,29 @@ impl Metal {
         });
         // Emit queue order + title fence signals before allocator-reclaim completion mark.
         mtl4.signal_event(&queue.2, new_order_seq);
+        mtl4.set_last_order_seq(new_order_seq);
         for (ev, raw) in &signal_pairs {
             mtl4.signal_event(ev, *raw);
         }
         mtl4.signal_completion(mark);
         drop(commit);
 
+        if frame_time::enabled() {
+            if had_any_compute {
+                frame_time::count(Metric::PassesCompute, 1);
+            }
+            if compute_dispatches_count > 0 {
+                frame_time::count(Metric::ComputeDispatches, compute_dispatches_count);
+                frame_time::count(Metric::Dispatches, compute_dispatches_count + gate_dispatches_count);
+            }
+            if gate_records_count > 0 {
+                frame_time::count(Metric::Gates, gate_records_count);
+            }
+        }
+        if gate_dispatches_count > 0 {
+            self.gate_dispatches
+                .set(self.gate_dispatches.get() + gate_dispatches_count);
+        }
         self.note_mtl4_submission();
         self.retire_gate_rings(work_mark());
         match first_error {

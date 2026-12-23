@@ -7,7 +7,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdbool.h>
 
 #if defined(__MAC_26_0)
@@ -230,7 +232,20 @@ void bm_mtl4_commit_with_feedback(
             // Strong capture: feedback may run after this stack frame returns.
             MTL4CommitOptions *opts = [MTL4CommitOptions new];
             [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-                bool failed = (feedback.error != nil);
+                NSError *err = feedback.error;
+                bool failed = (err != nil);
+                if (failed) {
+                    static _Atomic uint32_t err_logs = 0;
+                    if (atomic_fetch_add(&err_logs, 1) < 20) {
+                        fprintf(
+                            stderr,
+                            "metal4: command buffer failed: %s (code %ld, domain %s)\n",
+                            err.localizedDescription.UTF8String ?: "<no description>",
+                            (long)err.code,
+                            err.domain.UTF8String ?: "<no domain>"
+                        );
+                    }
+                }
                 double gpu_start = (double)feedback.GPUStartTime;
                 double gpu_end = (double)feedback.GPUEndTime;
                 if (on_complete != NULL) {

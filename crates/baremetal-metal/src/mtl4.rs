@@ -19,7 +19,7 @@ const ARGUMENT_BUFFER: usize = 2;
 
 const ALLOCATOR_RING: usize = 32;
 /// Per-allocator-slot TLAB partition. Each slot exclusively owns this many bytes of `tlab`.
-const SLOT_TLAB_BYTES: usize = 512 * 1024;
+const SLOT_TLAB_BYTES: usize = 1024 * 1024;
 /// `ALLOCATOR_RING` × `SLOT_TLAB_BYTES` — one partition per allocator slot (no wrap-around).
 const TLAB_BYTES: usize = ALLOCATOR_RING * SLOT_TLAB_BYTES;
 const TLAB_ALIGN: usize = 256;
@@ -28,6 +28,7 @@ const TLAB_ALIGN: usize = 256;
 const STAGE_DISPATCH_BLIT: MTLStages = MTLStages(MTLStages::Dispatch.0 | MTLStages::Blit.0);
 pub(crate) const STAGE_DISPATCH: u64 = MTLStages::Dispatch.0 as u64;
 pub(crate) const STAGE_BLIT: u64 = MTLStages::Blit.0 as u64;
+pub(crate) const STAGE_ALL_UNIFIED: u64 = STAGE_DISPATCH | STAGE_BLIT;
 
 type FeedbackTrampoline = unsafe extern "C" fn(*mut c_void, bool, f64, f64);
 
@@ -99,7 +100,6 @@ unsafe extern "C" {
         ty: u64,
         tz: u64,
     );
-    #[allow(dead_code)] // kept for a future gated-indirect Metal 4 path
     fn bm_mtl4_enc_dispatch_threadgroups_indirect(
         encoder: *mut c_void,
         indirect_gpu_address: u64,
@@ -108,7 +108,6 @@ unsafe extern "C" {
         tz: u64,
     );
     fn bm_mtl4_enc_barrier(encoder: *mut c_void, after: u64, before: u64, visibility: u64);
-    #[cfg_attr(not(test), allow(dead_code))]
     fn bm_mtl4_enc_queue_barrier(
         encoder: *mut c_void,
         after_queue_stages: u64,
@@ -220,6 +219,9 @@ pub(crate) struct Mtl4Queue {
     tlab_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
     pub(crate) completion_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     completion_value: u64,
+    /// Last `queue.2` order sequence signaled by this `MTL4CommandQueue` so consecutive Metal 4
+    /// submissions can order via `barrierAfterQueueStages` instead of a shared-event stall.
+    last_order_seq: u64,
 }
 
 // SAFETY: Metal objects are usable across threads when externally synchronized per queue.
@@ -323,7 +325,18 @@ impl Mtl4Queue {
             tlab_set,
             completion_event,
             completion_value: 0,
+            last_order_seq: 0,
         })
+    }
+
+    #[inline]
+    pub(crate) fn last_order_seq(&self) -> u64 {
+        self.last_order_seq
+    }
+
+    #[inline]
+    pub(crate) fn set_last_order_seq(&mut self, seq: u64) {
+        self.last_order_seq = seq;
     }
 
     pub(crate) fn add_residency_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
@@ -419,7 +432,7 @@ impl Mtl4Queue {
         self.allocators.iter().position(|s| s.busy_until == 0)
     }
 
-    fn tlab_alloc(&mut self, len: usize) -> Option<(u64, *mut u8)> {
+    pub(crate) fn tlab_alloc(&mut self, len: usize) -> Option<(u64, *mut u8)> {
         let idx = self.active_slot?;
         let need = len.next_multiple_of(TLAB_ALIGN).max(TLAB_ALIGN);
         if need > SLOT_TLAB_BYTES {
@@ -709,7 +722,6 @@ impl Mtl4Queue {
         }
     }
 
-    #[allow(dead_code)] // kept for a future gated-indirect Metal 4 path
     pub(crate) fn dispatch_indirect(enc: *mut c_void, gpu_address: u64, threads: [usize; 3]) {
         unsafe {
             bm_mtl4_enc_dispatch_threadgroups_indirect(
@@ -723,7 +735,6 @@ impl Mtl4Queue {
     }
 
     /// Consumer barrier against prior command buffers committed to the same `MTL4CommandQueue`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn barrier_after_queue(
         enc: *mut c_void,
         after_queue_stages: u64,
@@ -748,6 +759,14 @@ impl Mtl4Queue {
                 before_stages,
                 MTL4VisibilityOptions::Device.0 as u64,
             );
+        }
+    }
+
+    /// Stage-accurate intra-encoder aliasing barrier (`Device | ResourceAlias` visibility).
+    pub(crate) fn barrier_stages_aliasing(enc: *mut c_void, after_stages: u64, before_stages: u64) {
+        let vis = (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
+        unsafe {
+            bm_mtl4_enc_barrier(enc, after_stages, before_stages, vis);
         }
     }
 
@@ -1339,11 +1358,18 @@ mod tests {
             std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>(), 0x40, N);
         }
 
+        let gate = dev.newSharedEvent().expect("gate");
+        // Hold CB0..31 behind `gate=1` so all 32 ring slots are deterministically busy before wrap.
+        m4.wait_event(&gate, 1);
+
         let mut first_marks = Vec::with_capacity(ALLOCATOR_RING);
-        for _ in 0..ALLOCATOR_RING {
+        for i in 0..ALLOCATOR_RING {
             let (mark, enc, args) = m4.begin_unified().expect("begin fill");
             let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf))];
             assert!(m4.prepare_transient_residency(&allocs));
+            if i > 0 {
+                Mtl4Queue::barrier_after_queue(enc, STAGE_DISPATCH, STAGE_DISPATCH);
+            }
             Mtl4Queue::set_pipeline(enc, &pso);
             Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
             Mtl4Queue::set_argument_table(enc, args);
@@ -1355,15 +1381,23 @@ mod tests {
             m4.allocators.iter().all(|s| s.busy_until != 0),
             "every ring slot must be busy before wrap"
         );
+        // Release the gate from another thread while `begin_unified()` waits on the oldest slot.
+        let gate_send = crate::encode_parallel::SendObj(gate);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            gate_send.0.setSignaledValue(1);
+        });
         // Wrap: acquire must wait until the oldest mark lands, then reset that allocator.
         let oldest = *first_marks.iter().min().unwrap();
         let (wrap_mark, enc, args) = m4.begin_unified().expect("begin wrap must not hang");
+        releaser.join().expect("gate releaser");
         assert!(
             m4.completion_event.signaledValue() >= oldest,
             "wrap acquire must observe oldest completion before reuse"
         );
         let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf))];
         assert!(m4.prepare_transient_residency(&allocs));
+        Mtl4Queue::barrier_after_queue(enc, STAGE_DISPATCH, STAGE_DISPATCH);
         Mtl4Queue::set_pipeline(enc, &pso);
         Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
         Mtl4Queue::set_argument_table(enc, args);
@@ -1633,5 +1667,156 @@ mod tests {
         let (mark, enc, _args) = m4.begin_unified().expect("empty reuse");
         assert!(m4.prepare_transient_residency(&[]));
         m4.abort_encode(enc, mark);
+    }
+
+    #[test]
+    fn mtl4_indirect_dispatch_from_tlab_and_aliasing_barrier_roundtrip() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let pso = add1_pso(&dev);
+        const N: usize = 64;
+        let buf = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("buf");
+        unsafe {
+            std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>(), 0x30, N);
+        }
+
+        let (mark, enc, args) = m4.begin_unified().expect("begin");
+        let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf))];
+        assert!(m4.prepare_transient_residency(&allocs));
+        // Write indirect threadgroup count [1, 1, 1] into this slot's TLAB partition.
+        let (ind_gpu, ind_ptr) = m4.tlab_alloc(12).expect("tlab indirect");
+        let indirect_words: [u32; 3] = [1, 1, 1];
+        unsafe {
+            std::ptr::copy_nonoverlapping(indirect_words.as_ptr().cast::<u8>(), ind_ptr, 12);
+        }
+        Mtl4Queue::set_pipeline(enc, &pso);
+        Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
+        Mtl4Queue::set_argument_table(enc, args);
+        Mtl4Queue::dispatch_indirect(enc, ind_gpu, [64, 1, 1]);
+        // Exercise ResourceAlias visibility barrier between two indirect dispatches.
+        Mtl4Queue::barrier_stages_aliasing(enc, STAGE_DISPATCH, STAGE_DISPATCH);
+        Mtl4Queue::dispatch_indirect(enc, ind_gpu, [64, 1, 1]);
+        m4.end_and_commit(enc, mark);
+        wait_mark(&m4, mark);
+
+        let out = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), N) };
+        assert!(out.iter().all(|&b| b == 0x32), "got {:?}", &out[..8]);
+    }
+
+    #[test]
+    fn mtl4_consecutive_cbs_queue_barrier_orders_blit_and_compute_without_shared_event() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let pso = add1_pso(&dev);
+        const N: usize = 64;
+        let a = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("a");
+        let b = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("b");
+        unsafe {
+            std::ptr::write_bytes(a.contents().as_ptr().cast::<u8>(), 0, N);
+            std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, N);
+        }
+
+        // CB1: Blit fill `a = 0x20`.
+        let (mark1, enc1, _args1) = m4.begin_unified().expect("begin1");
+        let allocs = [
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*a)),
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*b)),
+        ];
+        assert!(m4.prepare_transient_residency(&allocs));
+        Mtl4Queue::fill_buffer(enc1, &a, 0, N, 0x20);
+        m4.end_and_commit(enc1, mark1);
+        m4.set_last_order_seq(1);
+        assert_eq!(m4.last_order_seq(), 1);
+
+        // CB2: No shared-event wait; `barrier_after_queue(STAGE_ALL_UNIFIED, STAGE_ALL_UNIFIED)`
+        // orders CB2 compute (`a += 1`) and blit copy (`a -> b`) strictly after CB1.
+        let (mark2, enc2, args2) = m4.begin_unified().expect("begin2");
+        assert!(m4.prepare_transient_residency(&allocs));
+        Mtl4Queue::barrier_after_queue(enc2, STAGE_ALL_UNIFIED, STAGE_ALL_UNIFIED);
+        Mtl4Queue::set_pipeline(enc2, &pso);
+        Mtl4Queue::arg_set_address(args2, a.gpuAddress(), 0);
+        Mtl4Queue::set_argument_table(enc2, args2);
+        Mtl4Queue::dispatch_direct(enc2, [1, 1, 1], [64, 1, 1]);
+        Mtl4Queue::barrier_stages(enc2, STAGE_DISPATCH, STAGE_BLIT);
+        Mtl4Queue::copy_buffer(enc2, &a, 0, &b, 0, N);
+        m4.end_and_commit(enc2, mark2);
+        m4.set_last_order_seq(2);
+        wait_mark(&m4, mark2);
+
+        let out_b = unsafe { std::slice::from_raw_parts(b.contents().as_ptr().cast::<u8>(), N) };
+        assert!(out_b.iter().all(|&x| x == 0x21), "got {:?}", &out_b[..8]);
+    }
+
+    #[test]
+    fn mtl4_qfo_bridge_with_pending_event_before_blit_encoder_roundtrip() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let m = Metal::new()
+            .expect("Metal")
+            .with_heap_sets()
+            .with_queue_fence_order(true);
+        let q = m.create_queue().expect("queue");
+        let (src, src_base) = m.host_buffer(64).expect("src");
+        let (dst, dst_base) = m.host_buffer(64).expect("dst");
+        unsafe {
+            std::ptr::write_bytes(src_base, 0x5A, 64);
+            std::ptr::write_bytes(dst_base, 0, 64);
+        }
+        // Step 1: Seed QFO fence_started=true AND pending_event_seq() > 0 on Metal 3.
+        let prev_force = FORCE_MTL4.with(|c| c.replace(Some(false)));
+        let fill_pass = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&src, src_base),
+            len: 64,
+            value: 0x7B,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &fill_pass,
+                signals: &[],
+            },
+        )
+        .expect("metal3 qfo fill");
+        assert!(q.fence_started(), "prior Metal 3 submit must have started QFO fence");
+
+        // Step 2: Switch to Metal 4 — exercises QFO -> Metal 4 bridge + unified blit copy.
+        set_mtl4_for_test(Some(true));
+        let copy_pass = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&dst, dst_base),
+            len: 64,
+        }])];
+        let res = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &copy_pass,
+                signals: &[],
+            },
+        );
+        set_mtl4_for_test(prev_force);
+        res.expect("metal4 submit after QFO must succeed without API violation");
+        q.wait_idle();
+
+        let out = unsafe { std::slice::from_raw_parts(dst_base, 64) };
+        assert!(out.iter().all(|&b| b == 0x7B), "got {:?}", &out[..8]);
     }
 }
