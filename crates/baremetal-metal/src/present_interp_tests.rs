@@ -435,10 +435,10 @@ fn unsupported_depth_or_motion_format_fails_closed() {
     assert!(capture.take_latest().is_none());
 }
 
-/// Raw frame time > 80 ms auto-bypasses in `FrameInterp` and requires 2 consecutive <= 80 ms
+/// Raw frame time > 42 ms auto-bypasses in `FrameInterp` and requires 2 consecutive <= 42 ms
 /// frames to re-arm with `reset = true` (plus warm-up before returning `Some(half)`).
 #[test]
-fn slow_frame_over_80ms_bypasses_and_rearms_with_hysteresis() {
+fn slow_frame_over_42ms_bypasses_and_rearms_with_hysteresis() {
     let Some((m, q)) = gpu() else { return };
     let mut fi = FrameInterp::new(Mode::On);
     let start = Instant::now();
@@ -453,28 +453,28 @@ fn slow_frame_over_80ms_bypasses_and_rearms_with_hysteresis() {
     }
     let encodes_before = fi.counters().encodes;
     let f = square(&m, &q, square_x(1));
-    // +85 ms (> 80 ms): auto-bypass.
+    // +48 ms (> 42 ms): auto-bypass.
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 85)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 48)),
         None
     );
     // +33 ms (1st good frame): still bypassed by hysteresis.
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 118)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 81)),
         None
     );
     assert_eq!(fi.counters().encodes, encodes_before, "slow frames do not encode");
     assert_eq!(fi.counters().skipped_slow, 2);
     // +33 ms (2nd good frame): re-arms with reset (warm-up 1), then warm-up 2, then ready!
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 151)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 114)),
         None
     );
     assert_eq!(
-        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 184)),
+        fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 147)),
         None
     );
-    let ready = fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 217));
+    let ready = fi.real_frame(&m.dev, &q, &f, Some(square_inputs(&m, &q, square_x(1), 0.0)), start + ms(99 + 180));
     finish(&q);
     assert!(ready.is_some(), "re-armed and warmed up after 2 good frames");
 }
@@ -827,4 +827,231 @@ fn steady_gameplay_suppresses_phantom_upscale_reset_storm_while_gpu_cuts_hold() 
     );
     finish(&q);
     assert_eq!(fi.counters().cuts, 1);
+}
+
+#[test]
+fn sanitize_motion_texel_zeroes_sentinels_nonfinite_and_out_of_frame_displacements() {
+    let size = [1280, 720];
+    // Genuine in-frame motion vectors pass through unchanged.
+    assert_eq!(sanitize_motion_texel([-24.5, 18.25], size), [-24.5, 18.25]);
+    assert_eq!(sanitize_motion_texel([0.0, 0.0], size), [0.0, 0.0]);
+    assert_eq!(sanitize_motion_texel([1279.0, -719.0], size), [1279.0, -719.0]);
+    // Title's cleared motion sentinel (-10000.0) and out-of-frame jumps are zeroed.
+    assert_eq!(sanitize_motion_texel([-10000.0, -10000.0], size), [0.0, 0.0]);
+    assert_eq!(sanitize_motion_texel([1280.0, 0.0], size), [0.0, 0.0]);
+    assert_eq!(sanitize_motion_texel([0.0, -720.0], size), [0.0, 0.0]);
+    // Non-finite IEEE-754 values are zeroed.
+    assert_eq!(sanitize_motion_texel([f32::NAN, 1.0], size), [0.0, 0.0]);
+    assert_eq!(sanitize_motion_texel([1.0, f32::INFINITY], size), [0.0, 0.0]);
+    assert_eq!(sanitize_motion_texel([f32::NEG_INFINITY, 0.0], size), [0.0, 0.0]);
+}
+
+/// Real Metal GPU regression test: the title clears unwritten motion texels to `-10000.0`.
+/// Without `sanitize_motion`, `MTLFXFrameInterpolator` clamps warps to `(0, 0)` and smears dark
+/// top-left border pixels across the bottom-left and bottom-right corners (dark corner vignette).
+/// With `sanitize_motion`, sentinel/NaN/out-of-frame corner vectors produce zero dark border pixels.
+#[test]
+fn sentinel_and_nonfinite_corner_motion_vectors_produce_zero_dark_corner_borders() {
+    let Some((m, q)) = gpu() else { return };
+    let (in_sz, out_sz) = ([80, 45], [160, 90]);
+    let [iw, ih] = in_sz;
+    let [ow, oh] = out_sz;
+
+    let encode_half = |v: f32| -> u16 {
+        if v.is_nan() {
+            return 0x7e00;
+        }
+        if v.is_infinite() {
+            return if v.is_sign_negative() { 0xfc00 } else { 0x7c00 };
+        }
+        if v == 0.0 {
+            return 0;
+        }
+        let b = v.to_bits();
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        if exp <= 0 {
+            return 0;
+        }
+        if exp >= 31 {
+            return if v.is_sign_negative() { 0xfbff } else { 0x7bff };
+        }
+        (((b >> 16) & 0x8000) | ((exp as u32) << 10) | ((b >> 13) & 0x3ff)) as u16
+    };
+
+    for &(label, corner_mv) in &[
+        ("sentinel -10000", [-10000.0f32, -10000.0]),
+        ("out-of-frame -120", [-120.0, -90.0]),
+        ("NaN", [f32::NAN, f32::NAN]),
+        ("-Inf", [f32::NEG_INFINITY, f32::NEG_INFINITY]),
+    ] {
+        let mut fi = FrameInterp::new(Mode::Check);
+        let start = Instant::now();
+        for n in 0..5 {
+            // Dark 2-pixel top-left border (grey = 10); bright scene (grey = 200) everywhere else.
+            let frame = picture(&m, &q, out_sz, |x, y| if x < 2 || y < 2 { 10 } else { 200 });
+            let mut d_bytes = Vec::with_capacity(iw * ih * 4);
+            let mut mv_bytes = Vec::with_capacity(iw * ih * 4);
+            for y in 0..ih {
+                for x in 0..iw {
+                    let is_bottom_corner = y >= 35 && (x < 15 || x >= 65);
+                    let mv = if is_bottom_corner { corner_mv } else { [0.0, 0.0] };
+                    d_bytes.extend_from_slice(&0.5f32.to_le_bytes());
+                    mv_bytes.extend_from_slice(&encode_half(mv[0]).to_le_bytes());
+                    mv_bytes.extend_from_slice(&encode_half(mv[1]).to_le_bytes());
+                }
+            }
+            let depth = make_private_tex(&m, &q, MTLPixelFormat::R32Float, in_sz, &d_bytes);
+            let motion = make_private_tex(&m, &q, MTLPixelFormat::RG16Float, in_sz, &mv_bytes);
+            let inp = InterpFrameInputs::from_textures(
+                depth,
+                motion,
+                CaptureMeta {
+                    depth_reversed: true,
+                    motion_scale: [1.0, 1.0],
+                    jitter: [0.0, 0.0],
+                    reset: false,
+                },
+            );
+            fi.real_frame(&m.dev, &q, &frame, Some(inp), start + ms(33 * n as u64));
+            finish(&q);
+        }
+        let px = read(&m, &q, fi.output().unwrap());
+        let mut bl_dark = 0usize;
+        let mut br_dark = 0usize;
+        for y in 70..oh {
+            for x in 2..30 {
+                if px[y * ow + x] < 150 {
+                    bl_dark += 1;
+                }
+            }
+            for x in 130..ow {
+                if px[y * ow + x] < 150 {
+                    br_dark += 1;
+                }
+            }
+        }
+        assert_eq!(
+            (bl_dark, br_dark),
+            (0, 0),
+            "{label}: bottom corners must have zero dark border pixels (got BL={bl_dark}, BR={br_dark})"
+        );
+    }
+}
+
+/// Real Metal GPU test: verifies Y-axis motion sign (`motion_scale = [1.0, 1.0]`, Y-down render
+/// pixels) lands a vertically moving square at the exact midpoint and fast diagonal panning leaves
+/// zero dark pixels at bottom corners across RGBA8Unorm, BGRA8Unorm_sRGB, and RGB10A2Unorm.
+#[test]
+fn fast_diagonal_panning_and_y_axis_motion_preserve_corners_and_exact_midpoint() {
+    let Some((m, q)) = gpu() else { return };
+
+    // 1. Vertical motion sign: square moving DOWN (+12 px/frame) uses mv = [0, -12].
+    let sq_y = |n: usize| 8 + 12 * n;
+    let mut fi = FrameInterp::new(Mode::Check);
+    let start = Instant::now();
+    for n in 0..5 {
+        let y0 = sq_y(n);
+        let frame = picture(&m, &q, SIZE, |px, py| {
+            if (60..76).contains(&px) && (y0..y0 + 16).contains(&py) {
+                255
+            } else {
+                0
+            }
+        });
+        let inputs = real_inputs(
+            &m,
+            &q,
+            SIZE,
+            |px, py| {
+                if (60..76).contains(&px) && (y0..y0 + 16).contains(&py) {
+                    [0.0, -12.0]
+                } else {
+                    [0.0, 0.0]
+                }
+            },
+            [0.0, 0.0],
+            false,
+        );
+        fi.real_frame(&m.dev, &q, &frame, Some(inputs), start + ms(33 * n as u64));
+        finish(&q);
+    }
+    let px = read(&m, &q, fi.output().unwrap());
+    let (mut sum, mut cnt) = (0.0f32, 0.0f32);
+    for (i, &v) in px.iter().enumerate() {
+        if v > 127 {
+            sum += (i / SIZE[0]) as f32 + 0.5;
+            cnt += 1.0;
+        }
+    }
+    let cy = sum / cnt;
+    // Frame 4 square sits at y=56..72 (center 64), frame 3 at y=44..60 (center 52) -> midpoint 58.
+    assert!(
+        (cy - 58.0).abs() <= 0.5,
+        "Y-axis motion [-12] must land at midpoint 58.0, got {cy}"
+    );
+
+    // 2. Fast diagonal panning at upscaled render res (80x45 -> 160x90) across title formats.
+    let (in_sz, out_sz) = ([80, 45], SIZE);
+    let [w, h] = out_sz;
+    for fmt in [
+        MTLPixelFormat::RGBA8Unorm,
+        MTLPixelFormat::BGRA8Unorm_sRGB,
+        MTLPixelFormat::RGB10A2Unorm,
+    ] {
+        let mut fi = FrameInterp::new(Mode::Check);
+        let start = Instant::now();
+        for n in 0..5 {
+            let mut bytes = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = (x as i32 - n as i32 * 24).rem_euclid(32);
+                    let sy = (y as i32 - n as i32 * 18).rem_euclid(32);
+                    let v = if (sx < 16) ^ (sy < 16) { 210u8 } else { 180u8 };
+                    if fmt == MTLPixelFormat::RGB10A2Unorm {
+                        let c10 = (v as u32) << 2;
+                        let word = c10 | (c10 << 10) | (c10 << 20);
+                        bytes.extend_from_slice(&word.to_le_bytes());
+                    } else {
+                        bytes.extend_from_slice(&[v, v, v, 0]);
+                    }
+                }
+            }
+            let frame = make_private_tex(&m, &q, fmt, out_sz, &bytes);
+            let inp = real_inputs(&m, &q, in_sz, |_, _| [-12.0, -9.0], [0.25, -0.25], false);
+            fi.real_frame(&m.dev, &q, &frame, Some(inp), start + ms(33 * n as u64));
+            finish(&q);
+        }
+        let out = fi.output().unwrap();
+        let dst = m
+            .dev
+            .newBufferWithLength_options(w * h * 4, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let cb = q.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        // SAFETY: `dst` holds `w * h * 4` bytes matching `out`.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                out,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { width: w, height: h, depth: 1 },
+                &dst,
+                0,
+                w * 4,
+                w * h * 4,
+            );
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        // SAFETY: completed GPU readback buffer.
+        let raw = unsafe { std::slice::from_raw_parts(dst.contents().as_ptr().cast::<u8>(), w * h * 4) };
+        let rgb = rgb8(fmt, raw).unwrap();
+        let min_r = rgb.chunks(3).map(|p| p[0]).min().unwrap();
+        assert!(
+            min_r >= 165,
+            "{fmt:?}: fast diagonal panning must produce zero dark border/corner pixels (min_r={min_r})"
+        );
+    }
 }

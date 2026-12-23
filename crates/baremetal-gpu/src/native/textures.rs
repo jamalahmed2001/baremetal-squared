@@ -189,6 +189,39 @@ pub(super) mod switch {
     }
 }
 
+/// Whether a placed view of host format `placed_fmt` can view a live Metal texture of host format
+/// `host_fmt` via `newTextureViewWithPixelFormat` without copying or aborting.
+fn placed_view_format_compatible(host_fmt: Format, placed_fmt: Format) -> bool {
+    if host_fmt.is_depth() {
+        return match host_fmt {
+            Format::D32Float => matches!(placed_fmt, Format::R32Float | Format::D32Float),
+            Format::D32FloatS8 => {
+                matches!(placed_fmt, Format::R32Float | Format::D32FloatS8 | Format::X32Stencil8)
+            }
+            Format::D16Unorm => matches!(placed_fmt, Format::R16Unorm | Format::D16Unorm),
+            _ => false,
+        };
+    }
+    if placed_fmt.is_depth() || placed_fmt == Format::X32Stencil8 {
+        return false;
+    }
+    if host_fmt == placed_fmt || srgb_pair(host_fmt) == Some(placed_fmt) {
+        return true;
+    }
+    if matches!(
+        (host_fmt, placed_fmt),
+        (Format::Bc6h, Format::Bc6hSigned) | (Format::Bc6hSigned, Format::Bc6h)
+    ) {
+        return true;
+    }
+    if matches!(host_fmt, Format::Abgr4Unorm | Format::Bgr5a1Unorm)
+        || matches!(placed_fmt, Format::Abgr4Unorm | Format::Bgr5a1Unorm)
+    {
+        return false;
+    }
+    host_fmt.block().0 == 1 && host_fmt.block() == placed_fmt.block()
+}
+
 /// The other format of a pair that differs in the sRGB curve alone: one host texture shows both
 /// (Metal makes a view of either over the other; it aborts on a block-compressed view of any
 /// other format, so nothing else block-compressed may share).
@@ -284,18 +317,17 @@ impl TextureInfo {
     }
 
     /// A placed view `placed` can show this GPU-written texture's host texture
-    /// (`BAREMETAL_PLACED_SHARE`): the same memory and texels (extent, layers, samples), in the
-    /// same host format or its sRGB partner, and no more levels than this one has. The rule of
-    /// the D3D12 path's `resource::alias_source` for the pairs that can share; the others (a
-    /// block-compressed view of plain texels) cannot on Metal.
+    /// (`BAREMETAL_PLACED_SHARE`): the same memory and texels (extent, layers, samples), in a
+    /// Metal-view-compatible format (including same-width non-packed uncompressed casts, sRGB/BC6H
+    /// twins, and depth/stencil SRV views), and no more levels than this one has. The rule of the
+    /// D3D12 path's `resource::alias_source` for the pairs Metal can view directly.
     fn shows_placed_wide(&self, placed: &TextureInfo) -> bool {
-        let formats = match (format(self.format), format(placed.format)) {
-            (Some(a), Some(b)) => a == b || srgb_pair(a) == Some(b),
+        let formats = match (self.desc().map(|d| d.format), format(placed.format)) {
+            (Some(a), Some(b)) => placed_view_format_compatible(a, b),
             _ => false,
         };
         formats
             && self.memory == placed.memory
-            && (self.flags | placed.flags) & DEPTH_STENCIL == 0
             && self.dimension == placed.dimension
             && (self.width, self.height, self.depth_or_layers) == (placed.width, placed.height, placed.depth_or_layers)
             && self.layout.desc.samples == placed.layout.desc.samples
@@ -3391,7 +3423,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         }
         let Some(o) = self.textures.get(&obj) else { return };
-        if !(o.gpu_written || o.info.written_kind()) {
+        if !(o.gpu_written || o.info.written_kind() || o.info.render_target()) {
             return;
         }
         let address = o.info.memory as u64;
@@ -3427,7 +3459,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .get(&(address as usize))?
             .iter()
             .copied()
-            .filter(|&k| k != key && !is_placed_key(k))
+            .filter(|&k| k != key)
             .filter(|k| self.textures.get(k).is_some_and(|t| (t.gpu_written || t.info.written_kind()) && t.info.copies_into_placed(info)))
             .max_by_key(|k| self.textures[k].serial)
     }
@@ -4088,7 +4120,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .flatten()
                 .copied()
                 .filter(|&k| k != key)
-                .filter(|k| self.textures.get(k).is_some_and(|t| (t.gpu_written || t.info.written_kind()) && t.info.shows_placed_wide(info)))
+                .filter(|k| {
+                    self.textures.get(k).is_some_and(|t| {
+                        (t.gpu_written || t.info.written_kind() || t.info.render_target())
+                            && t.info.shows_placed_wide(info)
+                    })
+                })
                 .max_by_key(|k| self.textures[k].serial);
             if obj.is_none()
                 && let Some(src) = self.copy_source_at(address, key, info)
@@ -4147,6 +4184,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // without its top for a large sampled one a copy went into.
         let owner = self.owner_of(obj);
         let dropped = self.host.dropped_count(owner);
+        if let Some(obj_desc) = self.textures.get(&owner).and_then(|t| t.info.host_desc_without(dropped))
+            && obj_desc.format.is_depth()
+        {
+            self.host.register_depth(key, &texture, &obj_desc);
+        }
         let levels = self.textures.get(&owner).map_or(0, |t| t.info.layout.mips.len().max(1));
         self.host.set_dropped_levels(key, dropped, levels.saturating_sub(dropped));
         self.shared.entry(obj).or_default().push((address, key, info.clone()));

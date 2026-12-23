@@ -8,8 +8,9 @@
 //! frame's `UpscalePass` command buffer ([`InterpInputsCapture`]), so the next frame's rendering
 //! cannot overwrite them before present runs. Frames without an `UpscalePass` (menus, loading
 //! screens, 2D frames), movie frames (`MOVIE_PLANE_ACTIVE`), or raw frame intervals over
-//! [`crate::present_pair::SLOW_FRAME`] (45 ms, with 2-frame re-arm hysteresis) fail closed and
-//! bypass interpolation, resetting history on the next eligible frame.
+//! [`crate::present_pair::SLOW_FRAME`] (default 42 ms, overridable via `BAREMETAL_INTERP_MAX_MS`,
+//! with 2-frame re-arm hysteresis) fail closed and bypass interpolation, resetting history on the
+//! next eligible frame.
 //!
 //! A hard cut between two pictures is also caught on the GPU ([`crate::present_cut`]): the real
 //! picture is copied over the generated one in the same command buffer, and the history is dropped
@@ -26,6 +27,7 @@ use crate::present_pair::{Counters, Mode, Picture, PresentPair, Step, is_cut};
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -383,12 +385,60 @@ impl InterpInputsCapture {
     }
 }
 
+/// Maximum valid absolute motion magnitude (render pixels) before treating a texel as an unwritten
+/// sentinel (the title clears unwritten motion texels to `-10000.0`).
+#[cfg(test)]
+const MOTION_MAX_ABS: f32 = 4096.0;
+
+/// Compute pre-pass that zeroes non-finite, sentinel (`-10000.0`), and out-of-frame (`>= width` or
+/// `>= height`) motion vectors before `MTLFXFrameInterpolator` runs so unwritten edge/corner texels
+/// fall back to MetalFX's optical flow instead of clamping warps to `(0, 0)` and smearing dark
+/// top-left border pixels onto the bottom corners.
+const MOTION_SANITIZE_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void sanitize_motion(
+    texture2d<float, access::read>  src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = src.get_width();
+    uint h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 v = src.read(gid);
+    uint bx = as_type<uint>(v.x) & 0x7fffffffu;
+    uint by = as_type<uint>(v.y) & 0x7fffffffu;
+    bool finite = (bx < 0x7f800000u) && (by < 0x7f800000u);
+    float lim_x = min(float(w), 4096.0f);
+    float lim_y = min(float(h), 4096.0f);
+    bool valid = finite && (fabs(v.x) < lim_x) && (fabs(v.y) < lim_y);
+    float2 clean = valid ? v.xy : float2(0.0f, 0.0f);
+    dst.write(float4(clean, 0.0f, 0.0f), gid);
+}"#;
+
+/// CPU mirror of `sanitize_motion` for unit tests.
+#[cfg(test)]
+pub(crate) fn sanitize_motion_texel(mv: [f32; 2], [w, h]: [usize; 2]) -> [f32; 2] {
+    let bx = mv[0].to_bits() & 0x7fff_ffff;
+    let by = mv[1].to_bits() & 0x7fff_ffff;
+    let finite = bx < 0x7f80_0000 && by < 0x7f80_0000;
+    let lim_x = (w as f32).min(MOTION_MAX_ABS);
+    let lim_y = (h as f32).min(MOTION_MAX_ABS);
+    if finite && mv[0].abs() < lim_x && mv[1].abs() < lim_y {
+        mv
+    } else {
+        [0.0, 0.0]
+    }
+}
+
 /// What the interpolator needs for one picture and render-input size/format set.
 struct Gpu {
     it: Interpolator,
     /// The last two pictures: `pictures[cur]` is written this frame, the other is the previous.
     pictures: [Tex; 2],
     cur: usize,
+    /// Sanitized per-frame motion texture (sentinel/NaN/out-of-frame texels zeroed).
+    motion_clean: Tex,
+    motion_sanitize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     output: Tex,
     cut: CutDetector,
     /// The command buffer of the last compare and its slot, until the CPU read the difference.
@@ -610,11 +660,12 @@ impl FrameInterp {
             ready,
         } = step
         {
+            g.sanitize_motion(&cb, &inputs.motion)?;
             let frame = InterpolateFrame {
                 color: &g.pictures[g.cur],
                 prev_color: &g.pictures[g.cur ^ 1],
                 depth: &inputs.depth,
-                motion: &inputs.motion,
+                motion: &g.motion_clean,
                 output: &g.output,
                 jitter: inputs.jitter,
                 motion_scale: inputs.motion_scale,
@@ -740,6 +791,19 @@ impl FrameInterp {
     }
 }
 
+fn compile_motion_sanitize(
+    dev: &ProtocolObject<dyn MTLDevice>,
+) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+    let lib = dev
+        .newLibraryWithSource_options_error(&NSString::from_str(MOTION_SANITIZE_MSL), None)
+        .map_err(|e| format!("motion sanitize MSL compile failed: {}", e.localizedDescription()))?;
+    let func = lib
+        .newFunctionWithName(&NSString::from_str("sanitize_motion"))
+        .ok_or_else(|| "sanitize_motion kernel missing".to_string())?;
+    dev.newComputePipelineStateWithFunction_error(&func)
+        .map_err(|e| format!("motion sanitize PSO failed: {}", e.localizedDescription()))
+}
+
 impl Gpu {
     /// An interpolator for pictures like `src` and real depth/motion inputs matching `inputs`.
     fn new(
@@ -763,8 +827,9 @@ impl Gpu {
             output_format: format,
         };
         let it = Interpolator::new(dev, desc)?;
-        let [color, _, _, out] = it.usage();
+        let [color, _, motion_usage, out] = it.usage();
         let read = MTLTextureUsage::ShaderRead;
+        let write = MTLTextureUsage::ShaderWrite;
         let target = MTLTextureUsage::RenderTarget;
         let tex = |f, size: [usize; 2], usage| -> Result<Tex, String> {
             // SAFETY: sizes Interpolator::new accepted; Metal validates them at creation.
@@ -778,18 +843,51 @@ impl Gpu {
             dev.newTextureWithDescriptor(&td)
                 .ok_or_else(|| format!("no {f:?} texture"))
         };
+        let motion_sanitize = compile_motion_sanitize(dev)?;
         Ok(Gpu {
             pictures: [
                 tex(format, output, color | read)?,
                 tex(format, output, color | read)?,
             ],
             cur: 0,
+            motion_clean: tex(desc.motion, desc.input, motion_usage | read | write)?,
+            motion_sanitize,
             // A render target too: the hold copies the real picture over it at a cut.
             output: tex(format, output, out | read | target)?,
             it,
             cut: CutDetector::new(dev)?,
             compared: None,
         })
+    }
+
+    /// Sanitizes `src` into `self.motion_clean` on `cb` before `MTLFXFrameInterpolator` reads it.
+    fn sanitize_motion(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        src: &ProtocolObject<dyn MTLTexture>,
+    ) -> Option<()> {
+        let e = cb.computeCommandEncoder()?;
+        e.setComputePipelineState(&self.motion_sanitize);
+        // SAFETY: `src` (ShaderRead) and `self.motion_clean` (ShaderWrite) match the kernel bindings.
+        unsafe {
+            e.setTexture_atIndex(Some(src), 0);
+            e.setTexture_atIndex(Some(&self.motion_clean), 1);
+        }
+        let w = src.width();
+        let h = src.height();
+        let groups = MTLSize {
+            width: w.div_ceil(16),
+            height: h.div_ceil(16),
+            depth: 1,
+        };
+        let threads = MTLSize {
+            width: 16,
+            height: 16,
+            depth: 1,
+        };
+        e.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
+        e.endEncoding();
+        Some(())
     }
 
     /// The cut metric of the last compare, once its command buffer completed (it is read once).

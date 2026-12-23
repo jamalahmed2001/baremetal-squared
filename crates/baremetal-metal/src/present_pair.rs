@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 /// the history is dropped.
 pub const STALL: Duration = Duration::from_millis(250);
 
-/// Default raw frame interval limit (80 ms = 12.5 raw FPS) above which interpolation auto-bypasses:
-/// real reversed-Z depth and per-pixel TAAU motion vectors track smoothly at 13–30+ raw FPS, while
-/// genuine loading/hitch stalls (> 80 ms) still fail closed and re-arm after [`SLOW_REARM_FRAMES`]
-/// consecutive eligible frames. Override via `BAREMETAL_INTERP_MAX_MS` (clamped to 20..=200 ms).
-pub const SLOW_FRAME: Duration = Duration::from_millis(80);
+/// Default raw frame interval limit (42 ms = ~23.8 raw FPS) above which interpolation auto-bypasses:
+/// keeps frame generation crisp once raw frame times drop under 42 ms, while slow frames and
+/// loading/hitch stalls (> 42 ms) fail closed and re-arm after [`SLOW_REARM_FRAMES`] consecutive
+/// eligible frames. Override via `BAREMETAL_INTERP_MAX_MS` (clamped to 20..=200 ms).
+pub const SLOW_FRAME: Duration = Duration::from_millis(42);
 
-/// Resolve the configured slow-frame bypass limit from `BAREMETAL_INTERP_MAX_MS` (default 80 ms).
+/// Resolve the configured slow-frame bypass limit from `BAREMETAL_INTERP_MAX_MS` (default 42 ms).
 pub fn configured_slow_frame() -> Duration {
     std::env::var("BAREMETAL_INTERP_MAX_MS")
         .ok()
@@ -36,7 +36,7 @@ pub fn configured_slow_frame() -> Duration {
 }
 
 /// Consecutive real frames with delta <= [`SLOW_FRAME`] required to re-arm after a slow bypass,
-/// preventing strobing on/off when raw frame time hovers around 45 ms.
+/// preventing strobing on/off when raw frame time hovers around the bypass limit.
 pub const SLOW_REARM_FRAMES: u32 = 2;
 
 /// Encodes after a reset that return the current picture rather than a midpoint.
