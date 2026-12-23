@@ -6111,10 +6111,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
                 self.make_for_heap_read(key, placed);
-                // Do not clobber a slot currently showing a different live texture for an in-flight
-                // GPU frame; `batch_tables` mirrors `mir=rec_stale` in submission order.
-                let skip_stale_mirror =
-                    mir == "mir=rec_stale" && !covered && !evicted && !shows_key;
+                // Bindless heap-indexed slots outside Root::Table spans are never visited by
+                // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
+                // so draws/dispatches do not sample a stale prior descriptor forever, while
+                // leaving an existing live slot intact if `key` itself could not be realized.
+                let skip_stale_mirror = mir == "mir=rec_stale"
+                    && !covered
+                    && !evicted
+                    && !shows_key
+                    && self.host.texture_at(key).is_none();
                 let now = if skip_stale_mirror {
                     false
                 } else {
@@ -6482,10 +6487,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let covered = self.host.is_covered(key);
                     let evicted = self.host.is_evicted(key);
                     self.make_for_heap_read(key, placed);
-                    // Do not clobber a slot currently showing a different live texture for an
-                    // in-flight GPU frame; `batch_tables` mirrors `mir=rec_stale` in submit order.
-                    let skip_stale_mirror =
-                        mir == "mir=rec_stale" && !covered && !evicted && !shows_key;
+                    // Bindless heap-indexed slots outside Root::Table spans are never visited by
+                    // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
+                    // so draws/dispatches do not sample a stale prior descriptor forever, while
+                    // leaving an existing live slot intact if `key` itself could not be realized.
+                    let skip_stale_mirror = mir == "mir=rec_stale"
+                        && !covered
+                        && !evicted
+                        && !shows_key
+                        && self.host.texture_at(key).is_none();
                     let now = if skip_stale_mirror {
                         false
                     } else {
@@ -6731,7 +6741,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             Some(_) => {}
             None => {
-                self.realize(key);
+                if !self.realize(key)
+                    && !self.host.knows(key)
+                    && let Some(info) = crate::resource::texture_info(key as crate::object::This)
+                {
+                    self.texture_created(key, info);
+                    self.realize(key);
+                }
             }
         }
     }
@@ -9155,7 +9171,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn ensure_sources_skips_out_of_order_mirror_index_on_rec_stale_different_key() {
+    fn ensure_sources_remirrors_rec_stale_when_realized_and_preserves_slot_when_unrealizable() {
         use crate::native::host::mirror_tests::Recording;
         use baremetal_formats::texture::Swizzle;
 
@@ -9165,8 +9181,15 @@ mod tests {
         let tex_a = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
         let tex_b =
             crate::resource::test_texture_at(base + 2048, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let tex_c =
+            crate::resource::test_texture_at(base + 4096, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
         let key_a = tex_a as usize;
         let key_b = tex_b as usize;
+        let key_c = tex_c as usize;
+        // Format 9999 is unrepresentable on host so `make_for_heap_read` leaves `texture_at == None`.
+        let tex_bad =
+            crate::resource::test_texture_at(base + 6144, (16, 16), 1, 9999, Swizzle::LINEAR.0, 0);
+        let key_bad = tex_bad as usize;
         let slots = vec![0u32; 8 * 8];
         let start = slots.as_ptr() as u64;
         let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
@@ -9175,32 +9198,38 @@ mod tests {
 
         t.host.register_texture(key_a, &Rc::new(11));
         t.host.register_texture(key_b, &Rc::new(22));
+        t.host.register_texture(key_c, &Rc::new(33));
         crate::descriptor::record(handle, View::Shader(key_a, None));
         assert!(t.host.mirror(handle).is_ok_and(|done| done));
         assert_eq!(heap.shows_at(index), Some(key_a));
 
-        // Title CPU overwrites slot 2 with a different texture `key_b` before `batch_tables` runs.
+        // 1. Bindless slot overwritten with realized `key_b` (`mir=rec_stale`): FastMode::On must
+        //    re-mirror to `key_b` so the draw does not sample stale `key_a` forever, and cache it.
         crate::descriptor::record(handle, View::Shader(key_b, None));
         assert_eq!(t.host.entry_mirror_status(&heap, index, Some(key_b)).1, "mir=rec_stale");
         assert!(!t.host.is_covered(key_b) && !t.host.is_evicted(key_b));
-
-        // Both FastMode::On and FastMode::Off must leave `key_a` intact (no out-of-order clobber).
         let on = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
-        assert_eq!(on.made, 0);
-        assert_eq!(heap.shows_at(index), Some(key_a), "FastMode::On must not clobber live key_a on mir=rec_stale");
-        let off = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::Off);
-        assert_eq!(off.made, 0);
-        assert_eq!(heap.shows_at(index), Some(key_a), "FastMode::Off must not clobber live key_a on mir=rec_stale");
+        assert_eq!(on.made, 1);
+        assert_eq!(on.still_null, 0);
+        assert_eq!(heap.shows_at(index), Some(key_b), "FastMode::On must re-mirror realized rec_stale bindless slot");
+        let on_repeat = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(on_repeat.null, 0, "re-mirrored slot must hit dense fast cache on repeat");
 
-        // Positive control: a covered texture IS still revived and mirrored.
-        let words_b = crate::resource::texture_desc(tex_b).unwrap();
-        let info_b = crate::resource::placed_info(base + 2048, &words_b).unwrap();
-        t.host.cover_texture(key_b);
-        t.pending.insert(key_b, info_b);
-        assert!(t.host.is_covered(key_b));
-        let revived = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
-        assert_eq!(revived.made, 1);
-        assert_eq!(heap.shows_at(index), Some(key_b), "covered texture must still revive and mirror");
+        // 2. FastMode::Off must also re-mirror a realized `mir=rec_stale` bindless slot.
+        crate::descriptor::record(handle, View::Shader(key_c, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, index, Some(key_c)).1, "mir=rec_stale");
+        let off = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(off.made, 1);
+        assert_eq!(off.still_null, 0);
+        assert_eq!(heap.shows_at(index), Some(key_c), "FastMode::Off must re-mirror realized rec_stale bindless slot");
+
+        // 3. Negative control: when the new texture cannot be realized (`texture_at == None`),
+        //    do not clobber the existing live slot on `mir=rec_stale`.
+        crate::descriptor::record(handle, View::Shader(key_bad, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, index, Some(key_bad)).1, "mir=rec_stale");
+        let bad = t.ensure_sources_with_fast(&heap, &[index], "rec_stale", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(bad.made, 0);
+        assert_eq!(heap.shows_at(index), Some(key_c), "unrealizable rec_stale must not wipe live slot");
 
         drop((memory, slots));
     }

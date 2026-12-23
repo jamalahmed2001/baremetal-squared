@@ -2998,6 +2998,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                         self.host.set_dropped_levels(key, dropped, desc.mips);
                     }
+                    if switch::on(switch::REMIRROR) {
+                        self.host.remirror_shown(key);
+                    }
                 }
             }
             return true;

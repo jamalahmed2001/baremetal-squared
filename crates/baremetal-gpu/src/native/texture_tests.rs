@@ -6744,3 +6744,107 @@ fn make_for_heap_read_aliases_depth_and_castable_placed_views_and_realizes_spars
     unsafe { protect(sparse_mem.alias, guard_len, Protect::READ_WRITE).unwrap() };
     drop(sparse_mem);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn non_placed_mir_none_recovers_via_remirror_and_make_for_heap_read() {
+    use crate::descriptor::View;
+    use crate::native::textures::bake::{FastMode, Work};
+    let Some((mut t, pool)) = budget_title() else {
+        return;
+    };
+    let slots = vec![0u32; 8 * 32];
+    let at = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 32).unwrap();
+
+    // 1. Non-placed texture (`placed=false`) already owned in `Title` whose host mapping was
+    //    released (`release_resource` -> `mir=none`): `realize(key)` must re-register AND remirror
+    //    known/gone slots immediately instead of leaving them `mir=none` until draw time.
+    let res1 = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let info1 = crate::resource::texture_info(res1).unwrap();
+    let key1 = res1 as usize;
+    t.texture_created(key1, info1);
+    assert!(t.realize(key1));
+    crate::descriptor::record(at + 4 * 32, View::Shader(key1, None));
+    assert!(t.host.mirror_index(&heap, 4) && heap.shows_at(4) == Some(key1));
+    t.host.forget_resource(key1);
+    assert!(t.host.texture_at(key1).is_none());
+    assert!(!t.host.mirror_index(&heap, 4));
+    assert_eq!(t.host.entry_mirror_status(&heap, 4, Some(key1)).1, "mir=none");
+
+    assert!(t.realize(key1));
+    assert!(t.host.texture_at(key1).is_some());
+    assert_eq!(
+        t.host.entry_mirror_status(&heap, 4, Some(key1)).1,
+        "mir=ok",
+        "realize() re-registration must remirror non-placed texture slots out of mir=none"
+    );
+    assert_eq!(heap.shows_at(4), Some(key1));
+
+    // 2. Non-placed texture (`placed=false`) written into a bindless slot without a prior
+    //    `texture_created`/`pending` entry (`mir=none`): `ensure_sources_with_fast` must recover
+    //    its `TextureInfo` via `make_for_heap_read`, realize it, mirror it, and cache the hit.
+    let res2 = crate::resource::test_texture_at(pool.va(64 * 1024), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let key2 = res2 as usize;
+    crate::descriptor::record(at + 6 * 32, View::Shader(key2, None));
+    assert_eq!(t.host.entry_mirror_status(&heap, 6, Some(key2)).1, "mir=none");
+    let first = t.ensure_sources_with_fast(&heap, &[6], "non_placed_none", 1, Work::Draws, None, FastMode::On);
+    assert_eq!(first.made, 1);
+    assert_eq!(first.still_null, 0);
+    assert_eq!(heap.shows_at(6), Some(key2));
+    assert_eq!(t.host.entry_mirror_status(&heap, 6, Some(key2)).1, "mir=ok");
+    let second = t.ensure_sources_with_fast(&heap, &[6], "non_placed_none", 1, Work::Draws, None, FastMode::On);
+    assert_eq!(second.null, 0, "subsequent bindless draw must hit dense cache with zero mir=none");
+    drop(slots);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bindless_rec_stale_remirrors_placed_and_non_placed_textures_to_shown_now_true() {
+    use crate::descriptor::View;
+    use crate::native::textures::bake::{FastMode, Work};
+    let Some((mut t, pool)) = budget_title() else {
+        return;
+    };
+    let slots = vec![0u32; 8 * 32];
+    let at = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 32).unwrap();
+
+    // Seed bindless slot 10 with non-placed texture A.
+    let res_a = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let key_a = res_a as usize;
+    t.texture_created(key_a, crate::resource::texture_info(res_a).unwrap());
+    assert!(t.realize(key_a));
+    crate::descriptor::record(at + 10 * 32, View::Shader(key_a, None));
+    assert!(t.host.mirror_index(&heap, 10) && heap.shows_at(10) == Some(key_a));
+
+    // 1. Overwrite slot 10 with non-placed texture B (`placed=false, mir=rec_stale`).
+    let res_b = crate::resource::test_texture_at(pool.va(32 * 1024), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let key_b = res_b as usize;
+    t.texture_created(key_b, crate::resource::texture_info(res_b).unwrap());
+    assert!(t.realize(key_b));
+    crate::descriptor::record(at + 10 * 32, View::Shader(key_b, None));
+    assert_eq!(t.host.entry_mirror_status(&heap, 10, Some(key_b)).1, "mir=rec_stale");
+    let got_b = t.ensure_sources_with_fast(&heap, &[10], "rec_stale_np", 1, Work::Dispatches, None, FastMode::On);
+    assert_eq!(got_b.made, 1);
+    assert_eq!(got_b.still_null, 0);
+    assert_eq!(heap.shows_at(10), Some(key_b));
+    assert_eq!(t.host.entry_mirror_status(&heap, 10, Some(key_b)).1, "mir=ok");
+
+    // 2. Overwrite slot 10 with an unrealized placed texture C (`placed=true, mir=rec_stale`):
+    //    `ensure_sources_with_fast` must realize C and re-mirror slot 10 (`shown_now=true`),
+    //    preventing repeat `mir=rec_stale` storms (`null_sources=8193`).
+    let pl_va = pool.va(64 * 1024);
+    let pl_res = crate::resource::test_texture_at(pl_va, (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let pl_words = crate::resource::texture_desc(pl_res).unwrap();
+    let pl_key = placed_srv(pl_va, &pl_words, at + 10 * 32);
+    assert_eq!(t.host.entry_mirror_status(&heap, 10, Some(pl_key)).1, "mir=rec_stale");
+    let got_c = t.ensure_sources_with_fast(&heap, &[10], "rec_stale_pl", 1, Work::Draws, None, FastMode::On);
+    assert_eq!(got_c.made, 1);
+    assert_eq!(got_c.still_null, 0);
+    assert_eq!(heap.shows_at(10), Some(pl_key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 10, Some(pl_key)).1, "mir=ok");
+    let repeat_c = t.ensure_sources_with_fast(&heap, &[10], "rec_stale_pl", 1, Work::Draws, None, FastMode::On);
+    assert_eq!(repeat_c.null, 0, "re-mirrored placed rec_stale slot must not re-warn on next draw");
+    drop(slots);
+}
