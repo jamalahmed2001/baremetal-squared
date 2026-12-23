@@ -901,11 +901,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 s.end = s.end.min(heap.count);
                 s.start < s.end
             });
+            let exclude_batch_ordered =
+                !(fast == mirror_cache::PrepMode::On && check.dependencies.is_none());
             let mut total_scanned = 0u64;
             for span in scratch.merged.iter() {
-                heap.typed_pending
-                    .borrow()
-                    .batch_ordered_into(span.start..span.end, &mut scratch.ordered);
+                if exclude_batch_ordered {
+                    heap.typed_pending
+                        .borrow()
+                        .batch_ordered_into(span.start..span.end, &mut scratch.ordered);
+                }
                 total_scanned += (span.end - span.start) as u64;
             }
             let typed = scratch.ordered.as_slice();
@@ -1029,12 +1033,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             );
                             continue;
                         }
-                        scratch.ordered.clear();
-                        for span in scratch.merged.iter() {
-                            heap.typed_pending.borrow().batch_ordered_into(
-                                span.start..span.end,
-                                &mut scratch.ordered,
-                            );
+                        if exclude_batch_ordered {
+                            scratch.ordered.clear();
+                            for span in scratch.merged.iter() {
+                                heap.typed_pending.borrow().batch_ordered_into(
+                                    span.start..span.end,
+                                    &mut scratch.ordered,
+                                );
+                            }
                         }
                     }
                 }
@@ -3181,6 +3187,90 @@ mod tests {
         assert!(
             !NativeHost::<Recording>::needs_typed_materialize(&root, Some(&binding_masked), None),
             "per-draw needs_typed_materialize must now short-circuit in O(1)"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_fast_on_promotes_batch_ordered_slots_without_ordered_fallback() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.cache_mirrors = true;
+        host.table_clean = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        let mut slots = [0u32; 8 * 4];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 4)
+            .unwrap();
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000, 0);
+        let typed_view = View::Placed(false, res, desc);
+
+        // Seed `c.typed` and leave `batch_ordered[0]` set while `typed_count == 0`.
+        record(heap.start, typed_view.clone());
+        assert!(host.mirror(heap.start).unwrap());
+        let binding_typed = Binding {
+            table_entries: vec![(0, 4)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        host.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 0))], Some(&binding_typed), None);
+        assert!(heap.typed_pending.borrow().is_empty());
+        assert!(heap.typed_pending.borrow().has_slot_metadata(0), "batch_ordered[0] must remain set");
+
+        // Rewrite slot 0 with a non-typed constant buffer and run `batch_tables_guest` under `fast == On`.
+        heap.heap.borrow_mut().clear();
+        record(heap.start, View::Constant(0x7000_0200, 256));
+
+        let mut list = NativeList::default();
+        let compute_pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding_typed),
+        });
+        list.set_compute_pipeline(&compute_pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let check = host.batch_tables(&[&list]);
+
+        assert!(
+            heap.heap.borrow().contains_key(&0),
+            "batch_tables_guest under fast==On must handle previously batch_ordered slot 0"
+        );
+        assert!(
+            !heap.typed_pending.borrow().has_slot_metadata(0),
+            "overwriting slot 0 with Quick::Buffer must clear stale batch_ordered"
+        );
+        assert!(
+            check.all_clean_fast,
+            "fast==On must certify all_clean_fast without falling back via scratch.ordered"
         );
         let _ = slots;
     }

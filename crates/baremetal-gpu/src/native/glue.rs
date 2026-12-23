@@ -87,6 +87,13 @@ thread_local! {
         const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
+struct CurrentTitleGuardReset;
+impl Drop for CurrentTitleGuardReset {
+    fn drop(&mut self) {
+        CURRENT_TITLE_GUARD.with(|c| c.set(std::ptr::null_mut()));
+    }
+}
+
 impl TitleGuard {
     /// Release TITLE without Drop side-effects (no refresh / deferred drain), run `f`, re-take.
     /// PREP_GATE blocks other `with_title` takes; mid-submit drain skipped.
@@ -1422,10 +1429,14 @@ fn start_timer() {
                     };
                     let got = std::time::Instant::now();
                     REFRESH_DUE.store(false, Ordering::Release);
-                    if let Some(t) = guard.as_mut() {
-                        frame_time::count(Metric::TimerTicks, 1);
-                        refresh_with_mode(&mut t.0, plan == TimerTickPlan::FullRefresh);
-                    }
+                    CURRENT_TITLE_GUARD.with(|cell| {
+                        cell.set(std::ptr::from_mut(&mut guard));
+                        let _reset = CurrentTitleGuardReset;
+                        if let Some(t) = guard.as_mut() {
+                            frame_time::count(Metric::TimerTicks, 1);
+                            refresh_with_mode(&mut t.0, plan == TimerTickPlan::FullRefresh);
+                        }
+                    });
                     drop(guard);
                     if lock_traced() {
                         note_lock(("timer refresh", 0), std::time::Duration::ZERO, got.elapsed());
@@ -1434,10 +1445,14 @@ fn start_timer() {
                     let asked = std::time::Instant::now();
                     let mut guard = lock(Metric::HoldTimer);
                     let got = std::time::Instant::now();
-                    if let Some(t) = guard.as_mut() {
-                        frame_time::count(Metric::TimerTicks, 1);
-                        refresh_with_mode(&mut t.0, plan == TimerTickPlan::FullRefresh);
-                    }
+                    CURRENT_TITLE_GUARD.with(|cell| {
+                        cell.set(std::ptr::from_mut(&mut guard));
+                        let _reset = CurrentTitleGuardReset;
+                        if let Some(t) = guard.as_mut() {
+                            frame_time::count(Metric::TimerTicks, 1);
+                            refresh_with_mode(&mut t.0, plan == TimerTickPlan::FullRefresh);
+                        }
+                    });
                     drop(guard);
                     if lock_traced() {
                         note_lock(("timer refresh", 0), got - asked, got.elapsed());

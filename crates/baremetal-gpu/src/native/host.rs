@@ -592,7 +592,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Times an existing `(start, size)` span was replaced (layout remap). Fresh creations do not
     /// bump this: parallel_prep resolved buffers stay valid for brand-new keys.
     spans_replaced: std::cell::Cell<u64>,
-    /// [`Self::spans_made`] when [`Self::refresh_spans`] last looked through the entries that show
+    /// [`Self::spans_replaced`] when [`Self::refresh_spans`] last looked through the entries that show
     /// a span.
     spans_looked: std::cell::Cell<u64>,
     /// Reused by [`Self::refresh_spans`] for stale span keys (avoids per-submit `Vec` alloc).
@@ -2019,8 +2019,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mem_dep_floor: std::cell::Cell::new(0),
             spans_made: std::cell::Cell::new(0),
             spans_replaced: std::cell::Cell::new(0),
-            // Not a count the host has had: the first look goes through them.
-            spans_looked: std::cell::Cell::new(u64::MAX),
+            spans_looked: std::cell::Cell::new(0),
             stale_spans_scratch: RefCell::default(),
             refresh_heaps_scratch: RefCell::default(),
             #[cfg(target_os = "macos")]
@@ -2668,14 +2667,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // runs right after `refresh_spans()` in `execute()` and selectively invalidates +
             // re-mirrors only `TitleViews` whose backing pages actually moved (avoiding a duplicate
             // `views.near_overlapping` scan and 64 KiB over-invalidation here).
-            if !selective {
+            if selective {
+                #[cfg(target_os = "macos")]
+                self.direct_typed_cache
+                    .borrow_mut()
+                    .evict_overlapping(pool_touched);
+                for heap in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
+                    let mut g = heap.guest.borrow_mut();
+                    if g.has_promoted() {
+                        g.evict_promoted_overlapping(pool_touched);
+                    }
+                }
+            } else {
                 self.mem_dep_floor.set(generation);
+                #[cfg(target_os = "macos")]
+                self.direct_typed_cache.borrow_mut().clear();
+                for heap in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
+                    let mut g = heap.guest.borrow_mut();
+                    if g.has_promoted() {
+                        g.clear_promoted();
+                    }
+                }
             }
         }
         // Null-view retries only where mappings over the range changed (or own buffers appeared).
         let touched = |range: &(u64, u64)| !own_same || pool_touched(range);
-        let made = self.spans_made.get();
-        let look = !stale.is_empty() || self.spans_looked.replace(made) != made;
+        let replaced = self.spans_replaced.get();
+        let look = !stale.is_empty() || self.spans_looked.replace(replaced) != replaced;
         let versions: CacheMap<(usize, usize), u64> = if look {
             self.spans
                 .borrow()
@@ -4357,6 +4375,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && validated <= current
     }
 
+    /// Effective floor for floor-aware caches (`GuestHeap::promoted_slots`, `DirectTypedCache`):
+    /// returns `mem_dep_floor` once `refresh_spans()` has inspected `memory`, or fails closed to
+    /// `memory` when `memory` has not been inspected yet.
+    #[inline(always)]
+    pub(super) fn mem_dep_effective_floor(&self, memory: u64) -> u64 {
+        let span_gen = self.span_generation.get();
+        if span_gen != u64::MAX && memory <= span_gen {
+            self.mem_dep_floor.get()
+        } else {
+            memory
+        }
+    }
+
     /// Validation for `mirror_cache` entries: checks `memory_independent`, `fixed_null`, or
     /// revalidated `c.memory` against [`Self::mem_dep_floor`], plus resource version / epoch.
     #[inline(always)]
@@ -4928,7 +4959,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let guest_heap = self.guest_heap(heap);
             let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
             if let Some(guest_state) = guest_state.as_deref_mut() {
-                guest_state.sync_promoted_memory(memory);
+                guest_state.sync_promoted_memory(self.mem_dep_effective_floor(memory));
             }
             let mut direct_batch = self
                 .direct_pool_slots(heap)
@@ -5654,7 +5685,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let guest_heap = self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
         if let Some(guest_state) = guest_state.as_deref_mut() {
-            guest_state.sync_promoted_memory(dependencies.memory);
+            guest_state.sync_promoted_memory(self.mem_dep_effective_floor(dependencies.memory));
         }
         let mut views = None;
         let mut stamps = mirrored.cursor();
@@ -6034,7 +6065,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let freed_views = crate::descriptor::freed_views();
         let mut guest_state = heap.guest.borrow_mut();
-        guest_state.sync_promoted_memory(dependencies.memory);
+        guest_state.sync_promoted_memory(self.mem_dep_effective_floor(dependencies.memory));
         let mut batch_ready = FAST != 1;
         let mut direct_batch = (FAST != 1)
             .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
@@ -6320,11 +6351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let already_pending = if !ctx.has_pending {
                             false
                         } else if has_stamp.is_none() {
-                            if FAST == 0 {
-                                pending_ref
-                                    .get(&index)
-                                    .is_some_and(|(prev, _, _)| same_record(prev, &record))
-                            } else if FAST == 1 {
+                            if FAST != 2 {
                                 pending_ref.get(&index).is_some_and(|(prev, _, _)| {
                                     same_record(prev, &record)
                                         || (record_tag(prev) != ctx.view_tag
@@ -6642,20 +6669,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 true
             } else if has_stamp.is_none() {
-                if FAST == 0 {
-                    false
-                } else {
-                    pending.get(&index).is_some_and(|(prev, _, _)| {
-                        if same_record(prev, &record) {
-                            return true;
-                        }
-                        let reuse = record_tag(prev) != view_tag
-                            && record_tag(&record) != view_tag
-                            && !slot_has_views;
-                        verify_foreign = reuse && FAST == 2;
-                        reuse && FAST == 1
-                    })
-                }
+                pending.get(&index).is_some_and(|(prev, _, _)| {
+                    if same_record(prev, &record) {
+                        return true;
+                    }
+                    let reuse = record_tag(prev) != view_tag
+                        && record_tag(&record) != view_tag
+                        && !slot_has_views;
+                    verify_foreign = reuse && FAST == 2;
+                    reuse && FAST != 2
+                })
             } else {
                 pending.get(&index)
                     == Some(&(record, dependencies.memory, dependencies.resources))
@@ -12828,7 +12851,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             reads_typed_buffers: pso
                                 .binding
                                 .as_ref()
-                                .is_none_or(|b| b.typed_buffers),
+                                .is_none_or(|b| b.reads_typed_buffers),
                             unbounded_typed_buffers: pso.binding.as_ref().map_or(
                                 prep.heap_all_stages != 0,
                                 |b| prep.heap_all_stages != 0 && b.effective_unbounded_typed_buffers(),
@@ -17365,7 +17388,9 @@ mod tests {
             observed_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: desc,
+            entry_words: None,
             typed: std::cell::OnceCell::new(),
+            typed_raw_compat: Cell::new(false),
             pending: (false, false),
             has_aux: true,
             span: Some(((addr, len), 1)),

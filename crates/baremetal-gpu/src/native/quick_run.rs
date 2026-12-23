@@ -488,7 +488,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut title = heap.title_views.borrow_mut();
         let mut title_nonempty = !title.is_empty();
         let mut typed = heap.typed_pending.borrow_mut();
-        let mut typed_nonempty = !typed.is_empty();
+        let mut typed_nonempty = typed.has_any_metadata();
         let mut images = heap.images.borrow_mut();
         let mut images_nonempty = !images.of.is_empty();
         let mut slot_views = heap.slot_has_views.borrow_mut();
@@ -624,7 +624,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
-                    let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
+                    let direct_typed = if let Some((entry, is_typed)) = c.typed.get()
+                        && (promote_typed.wants(index) || c.typed_raw_compat.get())
+                    {
                         writer.write_descriptor(index, entry);
                         self.typed_views
                             .set(self.typed_views.get() + u64::from(*is_typed));
@@ -702,7 +704,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         typed_nonempty = true;
                     } else if typed_nonempty && typed.has_slot_metadata(index) {
                         typed.set(index, false, false);
-                        typed_nonempty = !typed.is_empty();
+                        typed_nonempty = typed.has_any_metadata();
                     }
                     if has_pending {
                         pending.remove(&index);
@@ -789,7 +791,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if clean {
                         if typed_nonempty && typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
-                            typed_nonempty = !typed.is_empty();
+                            typed_nonempty = typed.has_any_metadata();
                         }
                         if images_nonempty && !MirrorStamp::no_image(prev_flags) {
                             images.of.remove(&index);
@@ -1995,5 +1997,205 @@ mod tests {
             assert!(heap.mirrored.borrow().contains_key(&40));
         }
         let _ = (seed_slots, slots);
+    }
+
+    #[test]
+    fn quick_run_clears_batch_ordered_even_when_typed_count_is_zero() {
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::Off);
+        host.descriptor_batch = descriptor_batch::Mode::On;
+        host.entry_mode.set(EntryMode::Off);
+        host.cache_mirrors = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        const N: usize = 4;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+
+        // Seed a non-typed texture SRV CachedMirror.
+        let tex_key = 0xCACE_B001usize;
+        let tex = host
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        host.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            heap.start + 64,
+        );
+        assert!(host.mirror(heap.start + 64).unwrap());
+        let srv_rec = super::super::record_at(heap.start + 64);
+        let srv_hit = Rc::clone(
+            host.mirror_cache
+                .borrow()
+                .get(&srv_rec)
+                .expect("SRV CachedMirror"),
+        );
+
+        // Seed `typed_pending` on slots 0 and 1, then drain their `typed` bits so `typed_count == 0`
+        // while `batch_ordered` stays populated (the exact permanent-poisoning state).
+        {
+            let mut tp = heap.typed_pending.borrow_mut();
+            tp.set(0, true, false);
+            tp.set(1, true, false);
+            let mut drained = Vec::new();
+            tp.drain_range(0, 2, &mut drained);
+            assert_eq!(drained, vec![0, 1]);
+            assert!(tp.is_empty(), "typed_count must be 0 after drain");
+            assert!(tp.has_any_metadata(), "batch_ordered must still be tracked");
+            assert!(tp.has_slot_metadata(0) && tp.has_slot_metadata(1));
+        }
+
+        // Overwrite slot 0 with Quick::Cached (non-typed) and slot 1 with Quick::Buffer.
+        let buf_rec = {
+            let mut r = [0u8; 12];
+            r[0..4].copy_from_slice(&1u32.to_le_bytes());
+            r
+        };
+        let entries = [
+            (0usize, srv_rec, Quick::Cached(0)),
+            (
+                1usize,
+                buf_rec,
+                Quick::Buffer {
+                    addr: 0x7000_0000,
+                    size: 256,
+                    key: None,
+                    constant: true,
+                    words: Some(([0; 8], 0)),
+                },
+            ),
+        ];
+        let cached_hits = vec![srv_hit];
+        let views = Views::new();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &cached_hits,
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::None,
+        );
+        assert_eq!(done, 2);
+
+        let tp = heap.typed_pending.borrow();
+        assert!(!tp.has_slot_metadata(0), "Quick::Cached must clear stale batch_ordered when typed_count == 0");
+        assert!(!tp.has_slot_metadata(1), "Quick::Buffer must clear stale batch_ordered when typed_count == 0");
+        assert!(!tp.has_any_metadata(), "all batch_ordered bits must be cleared");
+        let _ = slots;
+    }
+
+    #[test]
+    fn cached_typed_skip_zero_reuses_typed_directly_without_pending() {
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::Off);
+        host.cache_mirrors = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 4;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000, 0);
+        let typed_view = View::Placed(false, res, desc);
+
+        // Seed `c.typed` via mirror + materialize.
+        record(heap.start, typed_view);
+        assert!(host.mirror(heap.start).unwrap());
+        let binding_typed = Binding {
+            table_entries: vec![(0, N)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        host.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 0))], Some(&binding_typed), None);
+        let typed_rec = super::super::record_at(heap.start);
+        let c = Rc::clone(host.mirror_cache.borrow().get(&typed_rec).expect("cached"));
+        assert!(c.typed.get().is_some());
+        // With `skip == 0` (matching raw `[gpu, 0, size]`), `cache_typed` marks `typed_raw_compat`.
+        assert!(c.typed_raw_compat.get(), "skip == 0 matching raw words must mark typed_raw_compat");
+
+        // Both `run_quick_batch_promoted` with `TypedPromote::None` and `cached_mirror(..., false)`
+        // must write `c.typed` directly and leave `typed_pending` clear.
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let typed_before = host.typed_views();
+        let views = Views::new();
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &[(1, typed_rec, Quick::Cached(0))],
+            &[c.clone()],
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::None,
+        );
+        assert_eq!(done, 1);
+        assert_eq!(host.typed_views(), typed_before + 1, "skip==0 must write c.typed under TypedPromote::None");
+        assert!(!heap.typed_pending.borrow().contains(1), "skip==0 must not set typed_pending");
+        assert!(heap.heap.borrow().contains_key(&1));
+
+        // `cached_mirror` with `promote_typed = false` also reuses `c.typed` directly.
+        assert!(host.cached_mirror(&heap, 2, typed_rec, deps.0, deps.1, false).is_ok());
+        assert_eq!(host.typed_views(), typed_before + 2, "cached_mirror must reuse c.typed when skip==0");
+        assert!(!heap.typed_pending.borrow().contains(2), "cached_mirror skip==0 must not set typed_pending");
+        assert!(heap.heap.borrow().contains_key(&2));
+
+        // Fail-closed control: when `typed_raw_compat` is false (`skip != 0`), `TypedPromote::None`
+        // writes raw `c.entry` and sets `typed_pending`.
+        c.typed_raw_compat.set(false);
+        let done_raw = host.run_quick_batch_promoted(
+            &heap,
+            &[(3, typed_rec, Quick::Cached(0))],
+            &[c],
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::None,
+        );
+        assert_eq!(done_raw, 1);
+        assert_eq!(host.typed_views(), typed_before + 2, "skip!=0 must not write c.typed under TypedPromote::None");
+        assert!(heap.typed_pending.borrow().contains(3), "skip!=0 must keep lazy typed_pending");
+        let _ = slots;
     }
 }

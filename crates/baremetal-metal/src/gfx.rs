@@ -6806,7 +6806,9 @@ impl Metal {
                                         crate::mtl4::STAGE_DISPATCH,
                                         crate::mtl4::STAGE_DISPATCH,
                                     );
-                                    if planned_scope == compute_hazards::PlannedScope::Full {
+                                    if planned_scope == compute_hazards::PlannedScope::Full
+                                        && planned.resource_barriers[i].is_none()
+                                    {
                                         compute_barriers_full_count += 1;
                                     } else {
                                         compute_barriers_buffers_count += 1;

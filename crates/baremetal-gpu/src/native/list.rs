@@ -140,6 +140,11 @@ impl PendingTyped {
         self.typed_count == 0
     }
 
+    #[inline]
+    pub(super) fn has_any_metadata(&self) -> bool {
+        self.typed_count != 0 || self.batch_ordered_count != 0
+    }
+
     /// O(words) bitset probe: any pending typed bit in `range`?
     #[inline]
     pub(super) fn has_any_in_range(&self, range: std::ops::Range<usize>) -> bool {
@@ -982,6 +987,9 @@ pub struct Binding {
     /// Whether the shader's DXIL uses `TypedBuffer` operations (`bufferLoad`, `bufferStore`, or
     /// `getDimensions` on a `TypedBuffer` handle).
     pub typed_buffers: bool,
+    /// Whether the shader's DXIL reads from a `TypedBuffer` (`bufferLoad` or `getDimensions` on a
+    /// `TypedBuffer` handle, excluding `bufferStore`-only UAV writers).
+    pub reads_typed_buffers: bool,
     /// Whether the shader both uses `TypedBuffer` operations and may index
     /// `ResourceDescriptorHeap` directly for a typed buffer (`typed_buf_masks.is_none()`).
     pub heap_typed_buffers: bool,
@@ -1058,6 +1066,7 @@ impl Default for Binding {
             static_samplers: Vec::new(),
             table_entries: Vec::new(),
             typed_buffers: false,
+            reads_typed_buffers: false,
             heap_typed_buffers: false,
             typed_buf_masks: None,
             heap: false,
@@ -1477,6 +1486,7 @@ impl Binding {
                 .map(|&(slot, count)| (slot, count as usize))
                 .collect(),
             typed_buffers,
+            reads_typed_buffers: info.reads_typed_buffers,
             heap_typed_buffers: typed_buffers && shader.heap && typed_buf_masks.is_none(),
             typed_buf_masks,
             heap: shader.heap,
@@ -1611,6 +1621,7 @@ pub(crate) fn combine_typed_buf_masks(
 
 struct DxilInfo {
     typed_buffers: bool,
+    reads_typed_buffers: bool,
     typed_buf_masks: Option<[u64; 16]>,
     unbounded_typed_buffers: bool,
     buffer_only: bool,
@@ -1648,6 +1659,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
         })
         .unwrap_or(DxilInfo {
             typed_buffers: true,
+            reads_typed_buffers: true,
             typed_buf_masks: None,
             unbounded_typed_buffers: true,
             buffer_only: false,
@@ -1668,27 +1680,26 @@ fn classify_unbounded_handle(
     has_buffer: bool,
     unknown: bool,
     writes: bool,
+    texture_writes: bool,
+    buffer_writes: bool,
     textures: &mut bool,
     buffers: &mut bool,
     unbounded_writes: &mut bool,
     unbounded_texture_writes: &mut bool,
     unbounded_buffer_writes: &mut bool,
 ) {
-    *unbounded_writes |= writes;
     if !annotated || unknown || (!has_texture && !has_buffer) {
         *textures = true;
         *buffers = true;
-        if writes {
-            *unbounded_texture_writes = true;
-            *unbounded_buffer_writes = true;
-        }
+        *unbounded_writes = true;
+        *unbounded_texture_writes = true;
+        *unbounded_buffer_writes = true;
     } else {
         *textures |= has_texture;
         *buffers |= has_buffer;
-        if writes {
-            *unbounded_texture_writes |= has_texture;
-            *unbounded_buffer_writes |= has_buffer;
-        }
+        *unbounded_writes |= writes || texture_writes || buffer_writes;
+        *unbounded_texture_writes |= texture_writes;
+        *unbounded_buffer_writes |= buffer_writes;
     }
 }
 
@@ -1738,11 +1749,15 @@ fn scan_dxil_info(
         UserCbv,
         Or(u32, u32),
         MemoryTable,
+        BindingHandle,
+        AnnotatedBinding { kind: u8 },
+        AnnotatedBindingUnknown,
+        HeapHandle(u32),
+        AnnotatedHeap { hh_idx: u32, kind: u8, is_uav: bool },
+        AnnotatedHeapUnknown(u32),
         UserRow(u32),
         UserDword(u32),
         MemLoadVec,
-        RawHandle(u32),
-        TextureHandle(u32),
         RawLoad { index: u32, offset: u32 },
         RawWord { index: u32, offset: u32 },
         RawBits { index: u32, offset: u32 },
@@ -1757,11 +1772,20 @@ fn scan_dxil_info(
         Phi(u32, u16),
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WriteOpKind {
+        Texture,
+        TypedBuffer,
+        RawBuffer,
+        Atomic,
+    }
+
     struct HeapHandle {
-        id: u32,
         index: u32,
         annotated: bool,
         writes: bool,
+        texture_writes: bool,
+        buffer_writes: bool,
         sampled: bool,
         typed_buffer: bool,
         texture_or_sampler: bool,
@@ -1797,7 +1821,8 @@ fn scan_dxil_info(
     let mut res_props: Vec<Option<u32>> = Vec::new();
     let mut res_bind: Vec<Option<(u32, u32, u8)>> = Vec::new();
     let mut has_typed_props = false;
-    let mut has_buf_load_store = false;
+    let mut has_buf_load = false;
+    let mut has_buf_store = false;
     let mut has_get_dims = false;
     let mut buffer_only = prove_buffer_only;
     let mut no_texture_writes = prove_buffer_only;
@@ -1808,6 +1833,7 @@ fn scan_dxil_info(
     let mut fn_cbuf_load_i32: Option<u64> = None;
     let mut fn_raw_buf_load_f32: Option<u64> = None;
     let mut texture_reads = Vec::new();
+    let mut write_fns: Vec<(u64, WriteOpKind)> = Vec::new();
     let mut stage_unbounded = false;
     let mut stage_unbounded_writes = false;
     let mut stage_unbounded_textures = false;
@@ -1981,10 +2007,11 @@ fn scan_dxil_info(
                                         for _ in 1..n {
                                             scratch.push(r.vbr(6, sub_end)? as u8);
                                         }
-                                        if scratch.starts_with(b"dx.op.bufferLoad.")
-                                            || scratch.starts_with(b"dx.op.bufferStore.")
-                                        {
-                                            has_buf_load_store = true;
+                                        if scratch.starts_with(b"dx.op.bufferLoad.") {
+                                            has_buf_load = true;
+                                        } else if scratch.starts_with(b"dx.op.bufferStore.") {
+                                            has_buf_store = true;
+                                            write_fns.push((val_id, WriteOpKind::TypedBuffer));
                                         } else if scratch == b"dx.op.getDimensions" {
                                             has_get_dims = true;
                                         } else if scratch == b"dx.op.createHandleFromBinding" {
@@ -2006,6 +2033,18 @@ fn scan_dxil_info(
                                             || scratch.starts_with(b"dx.op.sample")
                                         {
                                             texture_reads.push(val_id);
+                                        } else if scratch.starts_with(b"dx.op.textureStore.")
+                                            || scratch.starts_with(b"dx.op.textureStoreSample.")
+                                        {
+                                            write_fns.push((val_id, WriteOpKind::Texture));
+                                        } else if scratch.starts_with(b"dx.op.rawBufferStore.")
+                                            || scratch == b"dx.op.bufferUpdateCounter"
+                                        {
+                                            write_fns.push((val_id, WriteOpKind::RawBuffer));
+                                        } else if scratch.starts_with(b"dx.op.atomicBinOp.")
+                                            || scratch.starts_with(b"dx.op.atomicCompareExchange.")
+                                        {
+                                            write_fns.push((val_id, WriteOpKind::Atomic));
                                         }
                                     } else {
                                         for _ in 0..n {
@@ -2040,8 +2079,10 @@ fn scan_dxil_info(
                         let mut nodes: Vec<Node> = Vec::new();
                         let mut phi_args: Vec<u32> = Vec::new();
                         let mut heap_handles: Vec<HeapHandle> = Vec::new();
+                        let mut created_handles: Vec<u64> = Vec::new();
                         let mut unannotated = Vec::new();
                         let mut unannotated_binding: Vec<u32> = Vec::new();
+                        let mut write_calls: Vec<(WriteOpKind, Option<u32>)> = Vec::new();
 
                         let const_raw = |id: u64| -> Option<u32> {
                             id.checked_sub(value_base)
@@ -2149,7 +2190,7 @@ fn scan_dxil_info(
                                             nodes.push(Node::Phi(start, len));
                                             inst_id += 1;
                                         }
-                                        20 | 28 | 38 | 43 | 46 => {
+                                        19 | 20 | 28 | 38 | 43 | 46 => {
                                             nodes.push(Node::Other);
                                             inst_id += 1;
                                         }
@@ -2159,28 +2200,40 @@ fn scan_dxil_info(
                                             }
                                             let (is_void, _) = (*func_types.get(ops[2] as usize)?)?;
                                             let callee = inst_id.checked_sub(ops[3])?;
-                                            if is_void {
-                                                continue;
-                                            }
                                             let arg = |k: usize| -> Option<u64> {
                                                 inst_id.checked_sub(*ops.get(4 + k)?)
                                             };
+                                            if let Some(&(_, write_kind)) =
+                                                write_fns.iter().find(|&&(id, _)| id == callee)
+                                            {
+                                                let h_val =
+                                                    arg(1).and_then(|v| u32::try_from(v).ok());
+                                                write_calls.push((write_kind, h_val));
+                                            }
+                                            if is_void {
+                                                continue;
+                                            }
                                             // The emitter creates every resource handle through
                                             // these two ops and annotates it in the same function.
-                                            // Kind 10 (typed buffers) can use a Metal texture view.
+                                            // Kind 10 (typed buffers) can use a Metal texture view;
+                                            // kind 16 (RTAccelerationStructure) is not a texture.
                                             if buffer_only || no_texture_writes {
                                                 if Some(callee) == fn_create_from_binding || Some(callee) == fn_create_from_heap {
+                                                    created_handles.push(inst_id);
                                                     unannotated.push(inst_id);
                                                 } else if Some(callee) == fn_annotate {
                                                     let props = arg(2).and_then(props_raw);
-                                                    let is_buf_or_sampler = ops.len() == 7 && matches!(props.map(|p| p & 0xff), Some(11..=14));
-                                                    let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
+                                                    let kind = props.map(|p| p & 0xff);
+                                                    let is_buf_or_sampler = ops.len() == 7 && matches!(kind, Some(11..=14 | 16));
+                                                    let known_kind = ops.len() == 7 && matches!(kind, Some(1..=16));
                                                     buffer_only &= is_buf_or_sampler;
-                                                    no_texture_writes &= !is_uav || is_buf_or_sampler;
+                                                    if !known_kind {
+                                                        no_texture_writes = false;
+                                                    }
                                                     let handle = arg(1)?;
                                                     if let Some(i) = unannotated.iter().position(|&id| id == handle) {
                                                         unannotated.swap_remove(i);
-                                                    } else {
+                                                    } else if !created_handles.contains(&handle) {
                                                         buffer_only = false;
                                                         no_texture_writes = false;
                                                     }
@@ -2194,7 +2247,7 @@ fn scan_dxil_info(
                                                     Some((0, MEMORY_SPACE, 0)) => Node::MemoryTable,
                                                     _ => {
                                                         bake_buf_unbounded = true;
-                                                        Node::Other
+                                                        Node::BindingHandle
                                                     }
                                                 }
                                             } else if Some(callee) == fn_annotate && ops.len() == 7 {
@@ -2206,61 +2259,125 @@ fn scan_dxil_info(
                                                 if is_uav && !matches!(kind, Some(1..=9 | 14)) {
                                                     has_buffer_uav = true;
                                                 }
-                                                let may_be_typed_kind = kind.is_none() || kind == Some(10);
-                                                let mut raw = None;
-                                                if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
-                                                    handle.annotated = true;
-                                                    handle.writes |= is_uav;
-                                                    handle.typed_buffer |= may_be_typed_kind;
-                                                    // Hazard split uses ResourceKind 1..=9 as textures; bake/sbuf
-                                                    // keeps the prior `1..=9 | 14` grouping for texture_or_sampler.
-                                                    match kind {
-                                                        Some(k) if dxil_texture_kind(k) => {
-                                                            handle.has_texture = true;
-                                                            if !is_uav {
-                                                                handle.texture_or_sampler = true;
-                                                            } else {
-                                                                handle.other_kind = true;
-                                                            }
-                                                        }
-                                                        Some(14) => {
-                                                            handle.has_buffer = true;
-                                                            if !is_uav {
-                                                                handle.texture_or_sampler = true;
-                                                            } else {
-                                                                handle.other_kind = true;
-                                                            }
-                                                        }
-                                                        Some(_) => {
-                                                            handle.has_buffer = true;
-                                                            handle.other_kind = true;
-                                                        }
-                                                        None => {
-                                                            handle.unknown_props = true;
-                                                            handle.has_texture = true;
-                                                            handle.has_buffer = true;
-                                                            handle.other_kind = true;
-                                                        }
-                                                    }
-                                                    if !is_uav && kind == Some(11) {
-                                                        raw = Some(handle.index);
-                                                    }
-                                                } else {
-                                                    if let Some(i) = unannotated_binding.iter().position(|&id| id == h_val) {
-                                                        unannotated_binding.swap_remove(i);
-                                                    }
-                                                    if may_be_typed_kind {
-                                                        typed_buf_unbounded = true;
-                                                        stage_unbounded_typed_buffers = true;
-                                                    }
-                                                }
+                                                let may_be_typed_kind = !matches!(kind, Some(1..=9 | 11..=16));
                                                 match node_at(h_val, &nodes) {
-                                                    Some(Node::UserCbv) => Node::UserCbv,
-                                                    Some(Node::MemoryTable) => Node::MemoryTable,
-                                                    _ if !is_uav && matches!(kind, Some(1..=9)) => {
-                                                        Node::TextureHandle(h_val)
+                                                    Some(
+                                                        Node::HeapHandle(hh_idx)
+                                                        | Node::AnnotatedHeap { hh_idx, .. }
+                                                        | Node::AnnotatedHeapUnknown(hh_idx),
+                                                    ) => {
+                                                        let handle = &mut heap_handles[hh_idx as usize];
+                                                        handle.annotated = true;
+                                                        handle.typed_buffer |= may_be_typed_kind;
+                                                        // Hazard split uses ResourceKind 1..=9 as textures; bake/sbuf
+                                                        // keeps the prior `1..=9 | 14` grouping for texture_or_sampler.
+                                                        match kind {
+                                                            Some(k) if dxil_texture_kind(k) => {
+                                                                handle.has_texture = true;
+                                                                if !is_uav {
+                                                                    handle.texture_or_sampler = true;
+                                                                } else {
+                                                                    handle.other_kind = true;
+                                                                }
+                                                                if handle.unknown_props {
+                                                                    Node::AnnotatedHeapUnknown(hh_idx)
+                                                                } else {
+                                                                    Node::AnnotatedHeap {
+                                                                        hh_idx,
+                                                                        kind: k as u8,
+                                                                        is_uav,
+                                                                    }
+                                                                }
+                                                            }
+                                                            Some(14) => {
+                                                                handle.has_buffer = true;
+                                                                if !is_uav {
+                                                                    handle.texture_or_sampler = true;
+                                                                } else {
+                                                                    handle.other_kind = true;
+                                                                }
+                                                                if handle.unknown_props {
+                                                                    Node::AnnotatedHeapUnknown(hh_idx)
+                                                                } else {
+                                                                    Node::AnnotatedHeap {
+                                                                        hh_idx,
+                                                                        kind: 14,
+                                                                        is_uav,
+                                                                    }
+                                                                }
+                                                            }
+                                                            Some(k @ 10..=16) => {
+                                                                handle.has_buffer = true;
+                                                                handle.other_kind = true;
+                                                                if handle.unknown_props {
+                                                                    Node::AnnotatedHeapUnknown(hh_idx)
+                                                                } else {
+                                                                    Node::AnnotatedHeap {
+                                                                        hh_idx,
+                                                                        kind: k as u8,
+                                                                        is_uav,
+                                                                    }
+                                                                }
+                                                            }
+                                                            _ => {
+                                                                handle.unknown_props = true;
+                                                                handle.has_texture = true;
+                                                                handle.has_buffer = true;
+                                                                handle.writes = true;
+                                                                handle.texture_writes = true;
+                                                                handle.buffer_writes = true;
+                                                                handle.other_kind = true;
+                                                                Node::AnnotatedHeapUnknown(hh_idx)
+                                                            }
+                                                        }
                                                     }
-                                                    _ => raw.map_or(Node::Other, Node::RawHandle),
+                                                    Some(Node::UserCbv) => {
+                                                        if let Some(i) = unannotated_binding.iter().position(|&id| id == h_val) {
+                                                            unannotated_binding.swap_remove(i);
+                                                        }
+                                                        if may_be_typed_kind {
+                                                            typed_buf_unbounded = true;
+                                                            stage_unbounded_typed_buffers = true;
+                                                        }
+                                                        Node::UserCbv
+                                                    }
+                                                    Some(Node::MemoryTable) => {
+                                                        if let Some(i) = unannotated_binding.iter().position(|&id| id == h_val) {
+                                                            unannotated_binding.swap_remove(i);
+                                                        }
+                                                        if may_be_typed_kind {
+                                                            typed_buf_unbounded = true;
+                                                            stage_unbounded_typed_buffers = true;
+                                                        }
+                                                        Node::MemoryTable
+                                                    }
+                                                    Some(
+                                                        Node::BindingHandle
+                                                        | Node::AnnotatedBinding { .. }
+                                                        | Node::AnnotatedBindingUnknown,
+                                                    ) => {
+                                                        if let Some(i) = unannotated_binding.iter().position(|&id| id == h_val) {
+                                                            unannotated_binding.swap_remove(i);
+                                                        }
+                                                        if may_be_typed_kind {
+                                                            typed_buf_unbounded = true;
+                                                            stage_unbounded_typed_buffers = true;
+                                                        }
+                                                        match kind {
+                                                            Some(k @ 1..=16) => Node::AnnotatedBinding { kind: k as u8 },
+                                                            _ => Node::AnnotatedBindingUnknown,
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        if let Some(i) = unannotated_binding.iter().position(|&id| id == h_val) {
+                                                            unannotated_binding.swap_remove(i);
+                                                        }
+                                                        if may_be_typed_kind {
+                                                            typed_buf_unbounded = true;
+                                                            stage_unbounded_typed_buffers = true;
+                                                        }
+                                                        Node::Other
+                                                    }
                                                 }
                                             } else if Some(callee) == fn_cbuf_load_i32 && ops.len() == 7 {
                                                 let cbv_h = u32::try_from(arg(1)?).ok()?;
@@ -2272,22 +2389,28 @@ fn scan_dxil_info(
                                                 let srv_h = u32::try_from(arg(1)?).ok()?;
                                                 match node_at(srv_h, &nodes) {
                                                     Some(Node::MemoryTable) => Node::MemLoadVec,
-                                                    Some(Node::RawHandle(index)) if const_raw(arg(4)?) == Some(1) => {
-                                                        Node::RawLoad { index, offset: u32::try_from(arg(2)?).ok()? }
+                                                    Some(Node::AnnotatedHeap { hh_idx, kind: 11, is_uav: false })
+                                                        if const_raw(arg(4)?) == Some(1) =>
+                                                    {
+                                                        Node::RawLoad {
+                                                            index: heap_handles[hh_idx as usize].index,
+                                                            offset: u32::try_from(arg(2)?).ok()?,
+                                                        }
                                                     }
                                                     _ => Node::Other,
                                                 }
                                             } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
                                                 let idx_val = u32::try_from(arg(1)?).ok()?;
                                                 match const_raw(arg(2)?) {
-                                                    Some(1 | u32::MAX) => {}
+                                                    Some(1 | u32::MAX) => Node::Other,
                                                     Some(0) => {
-                                                        let h_id = u32::try_from(inst_id).ok()?;
+                                                        let hh_idx = u32::try_from(heap_handles.len()).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id,
                                                             index: idx_val,
                                                             annotated: false,
                                                             writes: false,
+                                                            texture_writes: false,
+                                                            buffer_writes: false,
                                                             sampled: false,
                                                             texture_or_sampler: false,
                                                             other_kind: false,
@@ -2296,15 +2419,19 @@ fn scan_dxil_info(
                                                             has_buffer: false,
                                                             unknown_props: false,
                                                         });
+                                                        Node::HeapHandle(hh_idx)
                                                     }
                                                     _ => {
                                                         has_buffer_uav = true;
-                                                        let h_id = u32::try_from(inst_id).ok()?;
+                                                        buffer_only = false;
+                                                        no_texture_writes = false;
+                                                        let hh_idx = u32::try_from(heap_handles.len()).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id,
                                                             index: idx_val,
-                                                            annotated: true,
+                                                            annotated: false,
                                                             writes: true,
+                                                            texture_writes: true,
+                                                            buffer_writes: true,
                                                             sampled: false,
                                                             texture_or_sampler: false,
                                                             other_kind: true,
@@ -2313,9 +2440,9 @@ fn scan_dxil_info(
                                                             has_buffer: true,
                                                             unknown_props: true,
                                                         });
+                                                        Node::HeapHandle(hh_idx)
                                                     }
                                                 }
-                                                Node::Other
                                             } else {
                                                 if Some(callee) == fn_create_from_binding
                                                     || Some(callee) == fn_create_from_heap
@@ -2324,13 +2451,16 @@ fn scan_dxil_info(
                                                     has_buffer_uav = true;
                                                     typed_buf_unbounded = true;
                                                     stage_unbounded_typed_buffers = true;
+                                                    buffer_only = false;
+                                                    no_texture_writes = false;
                                                 }
                                                 if texture_reads.contains(&callee)
                                                     && let Some(h) = arg(1).and_then(|id| u32::try_from(id).ok())
-                                                    && let Some(Node::TextureHandle(original)) = node_at(h, &nodes)
-                                                    && let Some(handle) = heap_handles.iter_mut().find(|h| h.id == original)
+                                                    && let Some(Node::AnnotatedHeap { hh_idx, kind, is_uav: false }) =
+                                                        node_at(h, &nodes)
+                                                    && dxil_texture_kind(u32::from(kind))
                                                 {
-                                                    handle.sampled = true;
+                                                    heap_handles[hh_idx as usize].sampled = true;
                                                 }
                                                 Node::Other
                                             };
@@ -2690,14 +2820,254 @@ fn scan_dxil_info(
                                 }
                             }
                         };
+                        #[allow(clippy::too_many_arguments)]
+                        fn mark_write_targets(
+                            v: u32,
+                            write_kind: WriteOpKind,
+                            inst_base: u64,
+                            nodes: &[Node],
+                            phi_args: &[u32],
+                            heap_handles: &mut [HeapHandle],
+                            wrote_texture: &mut bool,
+                            visiting: &mut Vec<u32>,
+                            seen: &mut Vec<u32>,
+                            leaves: &mut usize,
+                        ) -> bool {
+                            if seen.contains(&v) {
+                                return true;
+                            }
+                            if *leaves > 128 {
+                                return false;
+                            }
+                            let Some(n) = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())
+                            else {
+                                return false;
+                            };
+                            let ok = match n {
+                                Node::UserCbv | Node::MemoryTable => {
+                                    *leaves += 1;
+                                    if matches!(write_kind, WriteOpKind::Texture | WriteOpKind::TypedBuffer) {
+                                        *wrote_texture = true;
+                                    }
+                                    true
+                                }
+                                Node::AnnotatedBinding { kind } => {
+                                    *leaves += 1;
+                                    let is_tex = dxil_texture_kind(u32::from(kind));
+                                    let is_typed = kind == 10;
+                                    if matches!(write_kind, WriteOpKind::Texture | WriteOpKind::TypedBuffer)
+                                        || is_tex
+                                        || is_typed
+                                    {
+                                        *wrote_texture = true;
+                                    }
+                                    true
+                                }
+                                Node::BindingHandle | Node::AnnotatedBindingUnknown => {
+                                    *leaves += 1;
+                                    *wrote_texture = true;
+                                    true
+                                }
+                                Node::AnnotatedHeap { hh_idx, kind, .. } => {
+                                    *leaves += 1;
+                                    if let Some(h) = heap_handles.get_mut(hh_idx as usize) {
+                                        h.writes = true;
+                                        let is_tex = dxil_texture_kind(u32::from(kind));
+                                        let is_typed = kind == 10;
+                                        match write_kind {
+                                            WriteOpKind::Texture => {
+                                                h.texture_writes = true;
+                                                *wrote_texture = true;
+                                                if !is_tex {
+                                                    h.buffer_writes = true;
+                                                }
+                                            }
+                                            WriteOpKind::TypedBuffer => {
+                                                h.buffer_writes = true;
+                                                *wrote_texture = true;
+                                                if is_tex {
+                                                    h.texture_writes = true;
+                                                }
+                                            }
+                                            WriteOpKind::RawBuffer => {
+                                                h.buffer_writes = true;
+                                                if is_tex {
+                                                    h.texture_writes = true;
+                                                    *wrote_texture = true;
+                                                } else if is_typed {
+                                                    *wrote_texture = true;
+                                                }
+                                            }
+                                            WriteOpKind::Atomic => {
+                                                if is_tex {
+                                                    h.texture_writes = true;
+                                                    *wrote_texture = true;
+                                                } else {
+                                                    h.buffer_writes = true;
+                                                    if is_typed {
+                                                        *wrote_texture = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Node::HeapHandle(hh_idx) | Node::AnnotatedHeapUnknown(hh_idx) => {
+                                    *leaves += 1;
+                                    *wrote_texture = true;
+                                    if let Some(h) = heap_handles.get_mut(hh_idx as usize) {
+                                        h.writes = true;
+                                        h.texture_writes = true;
+                                        h.buffer_writes = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Node::Select(t, f) => {
+                                    let ok_t = mark_write_targets(
+                                        t,
+                                        write_kind,
+                                        inst_base,
+                                        nodes,
+                                        phi_args,
+                                        heap_handles,
+                                        wrote_texture,
+                                        visiting,
+                                        seen,
+                                        leaves,
+                                    );
+                                    let ok_f = mark_write_targets(
+                                        f,
+                                        write_kind,
+                                        inst_base,
+                                        nodes,
+                                        phi_args,
+                                        heap_handles,
+                                        wrote_texture,
+                                        visiting,
+                                        seen,
+                                        leaves,
+                                    );
+                                    ok_t && ok_f
+                                }
+                                Node::Phi(start, len) => {
+                                    if len == 0 || visiting.contains(&v) {
+                                        return false;
+                                    }
+                                    visiting.push(v);
+                                    let args = &phi_args[start as usize..start as usize + usize::from(len)];
+                                    let mut all_ok = true;
+                                    for &arg in args {
+                                        if !mark_write_targets(
+                                            arg,
+                                            write_kind,
+                                            inst_base,
+                                            nodes,
+                                            phi_args,
+                                            heap_handles,
+                                            wrote_texture,
+                                            visiting,
+                                            seen,
+                                            leaves,
+                                        ) {
+                                            all_ok = false;
+                                        }
+                                    }
+                                    visiting.pop();
+                                    all_ok
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                seen.push(v);
+                            }
+                            ok
+                        }
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
+                        for (write_kind, h_val) in write_calls {
+                            visiting.clear();
+                            seen.clear();
+                            let mut leaves = 0usize;
+                            let mut wrote_texture = false;
+                            let resolved = h_val.is_some_and(|hv| {
+                                mark_write_targets(
+                                    hv,
+                                    write_kind,
+                                    inst_base,
+                                    &nodes,
+                                    &phi_args,
+                                    &mut heap_handles,
+                                    &mut wrote_texture,
+                                    &mut visiting,
+                                    &mut seen,
+                                    &mut leaves,
+                                )
+                            });
+                            if wrote_texture {
+                                no_texture_writes = false;
+                            }
+                            if !resolved {
+                                if fn_create_from_heap.is_some() {
+                                    stage_unbounded = true;
+                                    stage_unbounded_writes = true;
+                                }
+                                match write_kind {
+                                    WriteOpKind::Texture => {
+                                        if fn_create_from_heap.is_some() {
+                                            stage_unbounded_textures = true;
+                                            stage_unbounded_texture_writes = true;
+                                        }
+                                        no_texture_writes = false;
+                                    }
+                                    WriteOpKind::TypedBuffer => {
+                                        if fn_create_from_heap.is_some() {
+                                            stage_unbounded_buffers = true;
+                                            stage_unbounded_buffer_writes = true;
+                                        }
+                                        has_buffer_uav = true;
+                                        no_texture_writes = false;
+                                        typed_buf_unbounded = true;
+                                        stage_unbounded_typed_buffers = true;
+                                    }
+                                    WriteOpKind::RawBuffer => {
+                                        if fn_create_from_heap.is_some() {
+                                            stage_unbounded_buffers = true;
+                                            stage_unbounded_buffer_writes = true;
+                                        }
+                                        has_buffer_uav = true;
+                                    }
+                                    WriteOpKind::Atomic => {
+                                        if fn_create_from_heap.is_some() {
+                                            stage_unbounded_textures = true;
+                                            stage_unbounded_buffers = true;
+                                            stage_unbounded_texture_writes = true;
+                                            stage_unbounded_buffer_writes = true;
+                                        }
+                                        has_buffer_uav = true;
+                                        no_texture_writes = false;
+                                        typed_buf_unbounded = true;
+                                        stage_unbounded_typed_buffers = true;
+                                    }
+                                }
+                            }
+                        }
                         let mut local = Vec::new();
                         for handle in heap_handles {
                             if !handle.annotated {
                                 has_buffer_uav = true;
                             }
-                            let writes = !handle.annotated || handle.writes;
+                            let writes = !handle.annotated || handle.unknown_props || handle.writes;
+                            let texture_writes =
+                                !handle.annotated || handle.unknown_props || handle.texture_writes;
+                            let buffer_writes =
+                                !handle.annotated || handle.unknown_props || handle.buffer_writes;
                             let may_be_typed = !handle.annotated || handle.typed_buffer;
                             let may_be_bake_buf = !handle.annotated
                                 || (!writes && (!handle.texture_or_sampler || handle.other_kind));
@@ -2755,6 +3125,8 @@ fn scan_dxil_info(
                                     handle.has_buffer,
                                     handle.unknown_props,
                                     writes,
+                                    texture_writes,
+                                    buffer_writes,
                                     &mut stage_unbounded_textures,
                                     &mut stage_unbounded_buffers,
                                     &mut stage_unbounded_writes,
@@ -2781,7 +3153,8 @@ fn scan_dxil_info(
     texture_indices.sort_unstable();
     texture_indices.dedup();
     let complete = seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len();
-    let typed_buffers = has_buf_load_store || (has_get_dims && has_typed_props);
+    let typed_buffers = has_buf_load || has_buf_store || (has_get_dims && has_typed_props);
+    let reads_typed_buffers = has_buf_load || (has_get_dims && has_typed_props);
     let typed_buf_masks = if !typed_buffers {
         Some([0u64; 16])
     } else if !typed_buf_unbounded && complete {
@@ -2806,6 +3179,7 @@ fn scan_dxil_info(
     };
     Some(DxilInfo {
         typed_buffers,
+        reads_typed_buffers: reads_typed_buffers || !complete,
         typed_buf_masks,
         unbounded_typed_buffers: typed_buffers && (!complete || stage_unbounded_typed_buffers),
         buffer_only: buffer_only && complete,
@@ -4767,6 +5141,657 @@ mod targets_same_by_tests {
             depth: None,
         };
         assert!(!left.same_by(&no_depth, |_, _| true), "depth Option pairs must match");
+    }
+}
+
+#[cfg(test)]
+mod dxil_scanner_tests {
+    use super::*;
+    use baremetal_shader::emit::HostShader;
+
+    struct BitWriter {
+        words: Vec<u32>,
+        cur: u32,
+        used: u32,
+        widths: Vec<u32>,
+        starts: Vec<usize>,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { words: Vec::new(), cur: 0, used: 0, widths: Vec::new(), starts: Vec::new() }
+        }
+
+        fn bits(&mut self, mut val: u64, mut width: u32) {
+            while width > 0 {
+                let take = width.min(32 - self.used);
+                let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
+                self.cur |= ((val & mask) as u32) << self.used;
+                self.used += take;
+                val >>= take;
+                width -= take;
+                if self.used == 32 {
+                    self.words.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn vbr(&mut self, mut val: u64, width: u32) {
+            let step = width - 1;
+            let hi = 1u64 << step;
+            let mask = hi - 1;
+            loop {
+                let chunk = val & mask;
+                val >>= step;
+                if val == 0 {
+                    self.bits(chunk, width);
+                    break;
+                }
+                self.bits(chunk | hi, width);
+            }
+        }
+
+        fn align32(&mut self) {
+            if self.used > 0 {
+                self.words.push(self.cur);
+                self.cur = 0;
+                self.used = 0;
+            }
+        }
+
+        fn enter(&mut self, id: u64, new_w: u32) {
+            let cur_w = self.widths.last().copied().unwrap_or(2);
+            self.bits(1, cur_w);
+            self.vbr(id, 8);
+            self.vbr(u64::from(new_w), 4);
+            self.align32();
+            self.starts.push(self.words.len());
+            self.words.push(0);
+            self.widths.push(new_w);
+        }
+
+        fn record(&mut self, code: u64, ops: &[u64]) {
+            let cur_w = *self.widths.last().expect("inside block");
+            self.bits(3, cur_w);
+            self.vbr(code, 6);
+            self.vbr(ops.len() as u64, 6);
+            for &op in ops {
+                self.vbr(op, 6);
+            }
+        }
+
+        fn exit(&mut self) {
+            let cur_w = self.widths.pop().expect("open block");
+            self.bits(0, cur_w);
+            self.align32();
+            let start = self.starts.pop().expect("block length slot");
+            self.words[start] = (self.words.len() - start - 1) as u32;
+        }
+
+        fn finish_dxbc(mut self) -> Vec<u8> {
+            self.align32();
+            let mut bc = Vec::with_capacity(4 + self.words.len() * 4);
+            bc.extend_from_slice(b"BC\xC0\xDE");
+            for w in self.words {
+                bc.extend_from_slice(&w.to_le_bytes());
+            }
+            let part_len = (24 + bc.len()) as u32;
+            let total_len = 36 + 8 + part_len;
+            let mut out = Vec::with_capacity(total_len as usize);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&total_len.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&36u32.to_le_bytes());
+            out.extend_from_slice(b"DXIL");
+            out.extend_from_slice(&part_len.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(b"DXIL");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&(bc.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bc);
+            out
+        }
+    }
+
+    fn signed(v: i64) -> u64 {
+        if v >= 0 { (v as u64) << 1 } else { ((-v) as u64) << 1 | 1 }
+    }
+
+    const TY_VOID: u64 = 0;
+    const TY_I32: u64 = 1;
+    const TY_I1: u64 = 2;
+    const TY_HANDLE: u64 = 3;
+    const TY_PROPS: u64 = 4;
+    const TY_FN_MAIN: u64 = 5;
+    const TY_FN_TID: u64 = 6;
+    const TY_FN_CREATE_HEAP: u64 = 7;
+    const TY_FN_ANNOTATE: u64 = 8;
+    const TY_FN_RES_NONVOID: u64 = 9;
+    const TY_FN_RES_VOID: u64 = 10;
+
+    enum TestInst {
+        Alloca { ty: u64, size: u64 },
+        Store { ptr: u64, val: u64 },
+        Load { ptr: u64, ty: u64 },
+        Call { fn_ty: u64, callee: u64, args: Vec<u64>, is_void: bool },
+    }
+
+    struct MiniDxil {
+        funcs: Vec<(String, u64, bool)>,
+        i32_consts: Vec<u32>,
+        props_consts: Vec<u32>,
+        insts: Vec<TestInst>,
+        next_inst: u64,
+        inst_base: u64,
+        bool_false: u64,
+        bool_true: u64,
+        props_base: u64,
+        const_base: u64,
+    }
+
+    impl MiniDxil {
+        fn new(decls: &[(&str, u64)], extra_i32s: &[u32], props: &[u32]) -> Self {
+            let mut funcs = vec![("main".to_string(), TY_FN_MAIN, true)];
+            for &(name, fty) in decls {
+                funcs.push((name.to_string(), fty, false));
+            }
+            let mut i32_consts = vec![0u32, 1u32];
+            for &v in extra_i32s.iter().chain(props.iter()) {
+                if !i32_consts.contains(&v) {
+                    i32_consts.push(v);
+                }
+            }
+            let const_base = funcs.len() as u64;
+            let bool_false = const_base + i32_consts.len() as u64;
+            let bool_true = bool_false + 1;
+            let props_base = bool_true + 1;
+            let inst_base = props_base + props.len() as u64;
+            Self {
+                funcs,
+                i32_consts,
+                props_consts: props.to_vec(),
+                insts: Vec::new(),
+                next_inst: inst_base,
+                inst_base,
+                bool_false,
+                bool_true,
+                props_base,
+                const_base,
+            }
+        }
+
+        fn fn_id(&self, name: &str) -> u64 {
+            self.funcs.iter().position(|(n, ..)| n == name).expect("declared fn") as u64
+        }
+
+        fn c_i32(&self, v: u32) -> u64 {
+            let idx = self.i32_consts.iter().position(|&x| x == v).expect("i32 const");
+            self.const_base + idx as u64
+        }
+
+        fn c_props(&self, p0: u32) -> u64 {
+            let idx = self.props_consts.iter().position(|&x| x == p0).expect("props const");
+            self.props_base + idx as u64
+        }
+
+        fn alloca(&mut self, ty: u64) -> u64 {
+            let id = self.next_inst;
+            let one = self.c_i32(1);
+            self.insts.push(TestInst::Alloca { ty, size: one });
+            self.next_inst += 1;
+            id
+        }
+
+        fn store(&mut self, ptr: u64, val: u64) {
+            self.insts.push(TestInst::Store { ptr, val });
+        }
+
+        fn load(&mut self, ptr: u64, ty: u64) -> u64 {
+            let id = self.next_inst;
+            self.insts.push(TestInst::Load { ptr, ty });
+            self.next_inst += 1;
+            id
+        }
+
+        fn call(&mut self, name: &str, args: Vec<u64>) -> Option<u64> {
+            let callee = self.fn_id(name);
+            let fn_ty = self.funcs[callee as usize].1;
+            let is_void = fn_ty == TY_FN_RES_VOID || fn_ty == TY_FN_MAIN;
+            self.insts.push(TestInst::Call { fn_ty, callee, args, is_void });
+            if is_void {
+                None
+            } else {
+                let id = self.next_inst;
+                self.next_inst += 1;
+                Some(id)
+            }
+        }
+
+        fn build(self) -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.enter(8, 4); // MODULE_BLOCK
+
+            // TYPE_BLOCK
+            w.enter(17, 4);
+            w.record(1, &[11]);
+            w.record(2, &[]); // 0: void
+            w.record(7, &[32]); // 1: i32
+            w.record(7, &[1]); // 2: i1
+            let chars = |s: &str| s.bytes().map(u64::from).collect::<Vec<_>>();
+            w.record(19, &chars("dx.types.Handle"));
+            w.record(20, &[0, TY_I32]); // 3: dx.types.Handle
+            w.record(19, &chars("dx.types.ResourceProperties"));
+            w.record(20, &[0, TY_I32, TY_I32]); // 4: dx.types.ResourceProperties
+            w.record(21, &[0, TY_VOID]); // 5: void ()
+            w.record(21, &[0, TY_I32, TY_I32, TY_I32]); // 6: i32 (i32, i32)
+            w.record(21, &[0, TY_HANDLE, TY_I32, TY_I32, TY_I1, TY_I1]); // 7: createHandleFromHeap
+            w.record(21, &[0, TY_HANDLE, TY_I32, TY_HANDLE, TY_PROPS]); // 8: annotateHandle
+            w.record(21, &[0, TY_I32, TY_I32, TY_HANDLE, TY_I32]); // 9: res non-void
+            w.record(21, &[0, TY_VOID, TY_I32, TY_HANDLE, TY_I32]); // 10: res void
+            w.exit();
+
+            for &(_, fty, has_body) in &self.funcs {
+                w.record(8, &[fty, 0, u64::from(!has_body), 0]);
+            }
+
+            // CONSTANTS_BLOCK
+            w.enter(11, 4);
+            w.record(1, &[TY_I32]);
+            for &v in &self.i32_consts {
+                w.record(4, &[signed(i64::from(v as i32))]);
+            }
+            w.record(1, &[TY_I1]);
+            w.record(4, &[signed(0)]);
+            w.record(4, &[signed(-1)]);
+            if !self.props_consts.is_empty() {
+                w.record(1, &[TY_PROPS]);
+                let zero = self.c_i32(0);
+                for &p0 in &self.props_consts {
+                    let p0_id = self.c_i32(p0);
+                    w.record(7, &[p0_id, zero]);
+                }
+            }
+            w.exit();
+
+            // VALUE_SYMTAB_BLOCK
+            w.enter(14, 4);
+            for (i, (name, ..)) in self.funcs.iter().enumerate() {
+                let mut ops = vec![i as u64];
+                ops.extend(name.bytes().map(u64::from));
+                w.record(1, &ops);
+            }
+            w.exit();
+
+            // FUNCTION_BLOCK
+            w.enter(12, 4);
+            w.record(1, &[1]);
+            let mut inst_id = self.inst_base;
+            for inst in self.insts {
+                match inst {
+                    TestInst::Alloca { ty, size } => {
+                        w.record(19, &[ty, TY_I32, size, (1 << 6) | 4]);
+                        inst_id += 1;
+                    }
+                    TestInst::Store { ptr, val } => {
+                        w.record(44, &[inst_id - ptr, inst_id - val, 3, 0]);
+                    }
+                    TestInst::Load { ptr, ty } => {
+                        w.record(20, &[inst_id - ptr, ty, 3, 0]);
+                        inst_id += 1;
+                    }
+                    TestInst::Call { fn_ty, callee, args, is_void } => {
+                        let mut ops = vec![0, 1 << 15, fn_ty, inst_id - callee];
+                        for a in args {
+                            ops.push(inst_id - a);
+                        }
+                        w.record(34, &ops);
+                        if !is_void {
+                            inst_id += 1;
+                        }
+                    }
+                }
+            }
+            w.record(10, &[]); // ret
+            w.exit();
+
+            w.exit(); // MODULE_BLOCK
+            w.finish_dxbc()
+        }
+    }
+
+    fn host_cs(dxil: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: baremetal_shader::HwStage::Cs,
+            dxil,
+            user_data: vec![],
+            samplers: vec![],
+            static_samplers: vec![],
+            root_cbvs: vec![],
+            root_srvs: vec![],
+            root_uavs: vec![],
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            sampler_words: false,
+            heap: true,
+            heap_writes: false,
+            view_marks: false,
+            splits: vec![],
+            table_entries: vec![],
+            uses_hw_rt: false,
+        }
+    }
+
+    #[test]
+    fn dxil_alloca_record_does_not_fail_closed() {
+        let mut m = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.textureLoad.f32", TY_FN_RES_NONVOID),
+            ],
+            &[66, 93, 216, 218],
+            &[2],
+        );
+        let z = m.c_i32(0);
+        // Op::Alloca (code 19) + store + load before bindless Texture2D SRV.
+        let slot = m.alloca(TY_I32);
+        m.store(slot, z);
+        let _loaded = m.load(slot, TY_I32);
+        let tid = m.call("dx.op.threadId.i32", vec![m.c_i32(93), z]).unwrap();
+        let h_raw = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), tid, m.bool_false, m.bool_true])
+            .unwrap();
+        let h_tex = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h_raw, m.c_props(2)]).unwrap();
+        let _ = m.call("dx.op.textureLoad.f32", vec![m.c_i32(66), h_tex, z]);
+        let dxil = m.build();
+
+        let info = analyze_dxil(&dxil, &[], true);
+        assert!(!info.writes_textures, "Op::Alloca must not cause fail-closed writes_textures");
+        assert!(!info.unbounded_texture_writes);
+        assert!(!info.unbounded_buffer_writes);
+        assert!(!info.typed_buffers);
+        assert!(!info.reads_typed_buffers);
+        assert!(!info.unbounded_typed_buffers);
+        assert!(info.heap_access.unbounded);
+        assert!(info.heap_access.unbounded_textures);
+        assert!(!info.heap_access.unbounded_buffers);
+
+        let binding = Binding::of(&host_cs(dxil));
+        assert!(!binding.writes_textures);
+        assert!(!binding.reads_typed_buffers);
+        assert!(binding.effective_unbounded_textures());
+        assert!(!binding.effective_unbounded_buffers());
+        assert_eq!(binding.effective_unbounded_write_mask(), 0);
+    }
+
+    #[test]
+    fn dxil_cse_multi_annotated_handle_separates_texture_srv_and_buffer_uav_writes() {
+        // Shared createHandleFromHeap annotated as Texture2D SRV (2) + RawBuffer UAV (11 | 0x1000),
+        // with textureLoad on the SRV and rawBufferStore on the UAV.
+        let mut m = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.textureLoad.f32", TY_FN_RES_NONVOID),
+                ("dx.op.rawBufferStore.f32", TY_FN_RES_VOID),
+            ],
+            &[66, 93, 140, 216, 218],
+            &[2, 11 | 0x1000],
+        );
+        let z = m.c_i32(0);
+        let tid = m.call("dx.op.threadId.i32", vec![m.c_i32(93), z]).unwrap();
+        let h_shared = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), tid, m.bool_false, m.bool_true])
+            .unwrap();
+        let h_tex = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h_shared, m.c_props(2)]).unwrap();
+        let h_buf = m
+            .call("dx.op.annotateHandle", vec![m.c_i32(216), h_shared, m.c_props(11 | 0x1000)])
+            .unwrap();
+        let _ = m.call("dx.op.textureLoad.f32", vec![m.c_i32(66), h_tex, z]);
+        let _ = m.call("dx.op.rawBufferStore.f32", vec![m.c_i32(140), h_buf, z]);
+        let dxil = m.build();
+
+        let info = analyze_dxil(&dxil, &[], true);
+        assert!(!info.writes_textures, "CSE multi-annotated Texture SRV + Buffer UAV must not mark writes_textures");
+        assert!(info.heap_access.unbounded);
+        assert!(info.heap_access.unbounded_textures);
+        assert!(info.heap_access.unbounded_buffers);
+        assert!(info.heap_access.unbounded_writes);
+        assert!(
+            !info.unbounded_texture_writes,
+            "Texture SRV sharing createHandleFromHeap with Buffer UAV must not set unbounded_texture_writes"
+        );
+        assert!(info.unbounded_buffer_writes);
+
+        let binding = Binding::of(&host_cs(dxil));
+        assert!(!binding.writes_textures);
+        assert_eq!(binding.effective_unbounded_write_mask(), baremetal_backend::backend::HEAP_WRITE_BUFFERS);
+
+        // Negative control: annotateHandle on a non-created handle (loaded from alloca) fails closed.
+        let mut bad = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+            ],
+            &[93, 216, 218],
+            &[11],
+        );
+        let z = bad.c_i32(0);
+        let tid = bad.call("dx.op.threadId.i32", vec![bad.c_i32(93), z]).unwrap();
+        let h_raw = bad
+            .call("dx.op.createHandleFromHeap", vec![bad.c_i32(218), tid, bad.bool_false, bad.bool_true])
+            .unwrap();
+        let slot = bad.alloca(TY_HANDLE);
+        bad.store(slot, h_raw);
+        let h_loaded = bad.load(slot, TY_HANDLE);
+        let _ = bad.call("dx.op.annotateHandle", vec![bad.c_i32(216), h_loaded, bad.c_props(11)]);
+        let bad_info = analyze_dxil(&bad.build(), &[], true);
+        assert!(bad_info.writes_textures, "unknown handle passed to annotateHandle must fail closed");
+    }
+
+    #[test]
+    fn dxil_readonly_rw_texture_uav_does_not_mark_texture_writes() {
+        // 1. Read-only RWTexture2D UAV (2 | 0x1000) used only by textureLoad: no texture writes.
+        let mut ro = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.textureLoad.f32", TY_FN_RES_NONVOID),
+            ],
+            &[66, 93, 216, 218],
+            &[2 | 0x1000],
+        );
+        let z = ro.c_i32(0);
+        let tid = ro.call("dx.op.threadId.i32", vec![ro.c_i32(93), z]).unwrap();
+        let h_raw = ro
+            .call("dx.op.createHandleFromHeap", vec![ro.c_i32(218), tid, ro.bool_false, ro.bool_true])
+            .unwrap();
+        let h_uav = ro
+            .call("dx.op.annotateHandle", vec![ro.c_i32(216), h_raw, ro.c_props(2 | 0x1000)])
+            .unwrap();
+        let _ = ro.call("dx.op.textureLoad.f32", vec![ro.c_i32(66), h_uav, z]);
+        let ro_dxil = ro.build();
+
+        let ro_info = analyze_dxil(&ro_dxil, &[], true);
+        assert!(!ro_info.writes_textures, "read-only RWTexture UAV must not mark writes_textures");
+        assert!(!ro_info.unbounded_texture_writes);
+        assert!(!ro_info.unbounded_buffer_writes);
+        assert!(!ro_info.heap_access.unbounded_writes);
+        assert!(ro_info.heap_access.unbounded_textures);
+        assert!(!ro_info.heap_access.unbounded_buffers);
+        let ro_binding = Binding::of(&host_cs(ro_dxil));
+        assert!(!ro_binding.writes_textures);
+        assert_eq!(ro_binding.effective_unbounded_write_mask(), 0);
+
+        // 2. Positive control: actual textureStore.f32 marks writes_textures + unbounded_texture_writes.
+        let mut wr = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.textureStore.f32", TY_FN_RES_VOID),
+            ],
+            &[67, 93, 216, 218],
+            &[2 | 0x1000],
+        );
+        let z = wr.c_i32(0);
+        let tid = wr.call("dx.op.threadId.i32", vec![wr.c_i32(93), z]).unwrap();
+        let h_raw = wr
+            .call("dx.op.createHandleFromHeap", vec![wr.c_i32(218), tid, wr.bool_false, wr.bool_true])
+            .unwrap();
+        let h_uav = wr
+            .call("dx.op.annotateHandle", vec![wr.c_i32(216), h_raw, wr.c_props(2 | 0x1000)])
+            .unwrap();
+        let _ = wr.call("dx.op.textureStore.f32", vec![wr.c_i32(67), h_uav, z]);
+        let wr_dxil = wr.build();
+        let wr_info = analyze_dxil(&wr_dxil, &[], true);
+        assert!(wr_info.writes_textures);
+        assert!(wr_info.unbounded_texture_writes);
+        assert!(!wr_info.unbounded_buffer_writes);
+        let wr_binding = Binding::of(&host_cs(wr_dxil));
+        assert!(wr_binding.writes_textures);
+        assert_eq!(wr_binding.effective_unbounded_write_mask(), baremetal_backend::backend::HEAP_WRITE_TEXTURES);
+
+        // 3. Negative control: unknown handle (loaded from alloca) reaching textureStore fails closed.
+        let mut unk = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.textureStore.f32", TY_FN_RES_VOID),
+            ],
+            &[67, 93, 216, 218],
+            &[2 | 0x1000],
+        );
+        let z = unk.c_i32(0);
+        let tid = unk.call("dx.op.threadId.i32", vec![unk.c_i32(93), z]).unwrap();
+        let h_raw = unk
+            .call("dx.op.createHandleFromHeap", vec![unk.c_i32(218), tid, unk.bool_false, unk.bool_true])
+            .unwrap();
+        let h_uav = unk
+            .call("dx.op.annotateHandle", vec![unk.c_i32(216), h_raw, unk.c_props(2 | 0x1000)])
+            .unwrap();
+        let slot = unk.alloca(TY_HANDLE);
+        unk.store(slot, h_uav);
+        let h_loaded = unk.load(slot, TY_HANDLE);
+        let _ = unk.call("dx.op.textureStore.f32", vec![unk.c_i32(67), h_loaded, z]);
+        let unk_info = analyze_dxil(&unk.build(), &[], true);
+        assert!(unk_info.writes_textures);
+        assert!(unk_info.unbounded_texture_writes);
+    }
+
+    #[test]
+    fn dxil_buffer_store_only_sets_typed_buffers_but_not_reads_typed_buffers() {
+        // 1. bufferStore-only TypedBuffer UAV: needs descriptor materialization (typed_buffers=true)
+        //    but does NOT read typed buffers (reads_typed_buffers=false).
+        let mut store_only = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.bufferStore.f32", TY_FN_RES_VOID),
+            ],
+            &[69, 93, 216, 218],
+            &[10 | 0x1000],
+        );
+        let z = store_only.c_i32(0);
+        let tid = store_only.call("dx.op.threadId.i32", vec![store_only.c_i32(93), z]).unwrap();
+        let h_raw = store_only
+            .call("dx.op.createHandleFromHeap", vec![store_only.c_i32(218), tid, store_only.bool_false, store_only.bool_true])
+            .unwrap();
+        let h_uav = store_only
+            .call("dx.op.annotateHandle", vec![store_only.c_i32(216), h_raw, store_only.c_props(10 | 0x1000)])
+            .unwrap();
+        let _ = store_only.call("dx.op.bufferStore.f32", vec![store_only.c_i32(69), h_uav, z]);
+        let store_dxil = store_only.build();
+
+        let store_info = analyze_dxil(&store_dxil, &[], true);
+        assert!(store_info.typed_buffers, "bufferStore must keep typed_buffers=true for materialization");
+        assert!(!store_info.reads_typed_buffers, "bufferStore-only must not set reads_typed_buffers");
+        assert!(store_info.writes_textures, "TypedBuffer UAV store writes through a Metal texture view");
+        assert!(store_info.unbounded_buffer_writes);
+        assert!(!store_info.unbounded_texture_writes);
+        let store_binding = Binding::of(&host_cs(store_dxil));
+        assert!(store_binding.typed_buffers);
+        assert!(!store_binding.reads_typed_buffers);
+
+        // 2. Positive control: bufferLoad sets both typed_buffers and reads_typed_buffers.
+        let mut load = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.bufferLoad.f32", TY_FN_RES_NONVOID),
+            ],
+            &[68, 93, 216, 218],
+            &[10],
+        );
+        let z = load.c_i32(0);
+        let tid = load.call("dx.op.threadId.i32", vec![load.c_i32(93), z]).unwrap();
+        let h_raw = load
+            .call("dx.op.createHandleFromHeap", vec![load.c_i32(218), tid, load.bool_false, load.bool_true])
+            .unwrap();
+        let h_srv = load
+            .call("dx.op.annotateHandle", vec![load.c_i32(216), h_raw, load.c_props(10)])
+            .unwrap();
+        let _ = load.call("dx.op.bufferLoad.f32", vec![load.c_i32(68), h_srv, z]);
+        let load_info = analyze_dxil(&load.build(), &[], true);
+        assert!(load_info.typed_buffers);
+        assert!(load_info.reads_typed_buffers);
+        assert!(!load_info.writes_textures);
+    }
+
+    #[test]
+    fn dxil_rtas_kind_16_keeps_buffer_only() {
+        let mut m = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.rawBufferStore.f32", TY_FN_RES_VOID),
+            ],
+            &[93, 140, 216, 218],
+            &[16, 11 | 0x1000],
+        );
+        let z = m.c_i32(0);
+        let tid = m.call("dx.op.threadId.i32", vec![m.c_i32(93), z]).unwrap();
+        let h_rtas_raw = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), tid, m.bool_false, m.bool_true])
+            .unwrap();
+        let _h_rtas = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h_rtas_raw, m.c_props(16)]).unwrap();
+        let h_out_raw = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), z, m.bool_false, m.bool_false])
+            .unwrap();
+        let h_out = m
+            .call("dx.op.annotateHandle", vec![m.c_i32(216), h_out_raw, m.c_props(11 | 0x1000)])
+            .unwrap();
+        let _ = m.call("dx.op.rawBufferStore.f32", vec![m.c_i32(140), h_out, z]);
+        let dxil = m.build();
+
+        let info = analyze_dxil(&dxil, &[], true);
+        assert!(info.buffer_only, "RTAccelerationStructure (kind 16) must keep buffer_only=true");
+        assert!(!info.writes_textures);
+        assert!(!info.heap_access.unbounded_textures);
+        assert!(info.heap_access.unbounded_buffers);
+        assert!(!info.unbounded_texture_writes);
+        assert!(!info.unbounded_buffer_writes);
+
+        let binding = Binding::of(&host_cs(dxil));
+        assert!(binding.buffer_only);
+        assert!(!binding.writes_textures);
+        assert!(!binding.effective_unbounded_textures());
+        assert!(binding.effective_unbounded_buffers());
     }
 }
 

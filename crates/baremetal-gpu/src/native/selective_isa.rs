@@ -8,6 +8,8 @@
 //! - `1` / `on` / `all`: 56-shader heavy `HwStage::Cs` allowlist (`native_f16 + native_wave32`).
 //! - `f16` / `w32`: same 56-shader CS allowlist with only `native_f16` or `native_wave32`.
 //! - `denylist_cs`: all `HwStage::Cs` shaders outside [`EXCLUDED_SHADERS`] (`native_f16 + native_wave32`).
+//! - `denylist_cs+cs_f16_exclude:<hex>,...`: `denylist_cs` with the listed CS hex prefixes
+//!   downgraded from `(f16=true, w32=true)` to `(f16=false, w32=true)` (all PS remain 100% FP32).
 //! - `denylist_cs_w32`: all `HwStage::Cs` shaders outside [`EXCLUDED_SHADERS`] (`native_wave32` only,
 //!   keeping shadow/water/sky/foliage compute math in FP32 while still gaining Apple9 wave32 occupancy).
 //! - `denylist_cs_ps`: downgraded with a warning to `denylist_cs` (blanket PS `native_f16` flushes
@@ -174,6 +176,9 @@ enum Policy {
     Off,
     Allowlist { f16: bool, w32: bool },
     Denylist { f16: bool, w32: bool, include_ps: bool, downgraded_ps: bool },
+    /// CS uses `denylist_cs` (`f16+w32` outside `EXCLUDED_SHADERS`), downgrading listed CS hash
+    /// prefixes to `(f16=false, w32=true)`; all PS remain untouched (100% FP32).
+    DenylistCsF16Exclude(Vec<String>),
     /// CS uses `denylist_cs` (`f16+w32` outside `EXCLUDED_SHADERS`); PS uses `native_f16`
     /// gated by [`PsPolicy`] (safe denylist and/or binary-search bisection selector).
     DenylistPs(PsPolicy),
@@ -332,6 +337,13 @@ fn parse_policy(value: Option<&str>) -> Policy {
     if raw.eq_ignore_ascii_case("denylist_cs") {
         return Policy::Denylist { f16: true, w32: true, include_ps: false, downgraded_ps: false };
     }
+    if let Some((base, rest)) = raw.split_once('+')
+        && base.trim().eq_ignore_ascii_case("denylist_cs")
+    {
+        return strip_prefix_ignore_ascii_case(rest.trim(), "cs_f16_exclude:")
+            .and_then(parse_hex_prefix_list)
+            .map_or(Policy::Off, Policy::DenylistCsF16Exclude);
+    }
     if raw.eq_ignore_ascii_case("denylist_cs_w32") {
         return Policy::Denylist { f16: false, w32: true, include_ps: false, downgraded_ps: false };
     }
@@ -410,6 +422,13 @@ fn env_policy() -> &'static Policy {
                         "BAREMETAL_SELECTIVE_F16_W32: denylist ISA mode active"
                     );
                 }
+            }
+            Policy::DenylistCsF16Exclude(cs_f16_exclude) => {
+                tracing::info!(
+                    excluded = EXCLUDED_SHADERS.len(),
+                    cs_f16_excluded = cs_f16_exclude.len(),
+                    "BAREMETAL_SELECTIVE_F16_W32: denylist_cs+cs_f16_exclude ISA mode active"
+                );
             }
             Policy::DenylistPs(ps) => {
                 tracing::info!(
@@ -515,6 +534,15 @@ fn match_policy_for_stage(
                 ContainerStage::Ps if *include_ps && *f16 => Some((true, false)),
                 ContainerStage::Ps => None,
             }
+        }
+        Policy::DenylistCsF16Exclude(cs_f16_exclude) => {
+            if is_excluded(hash) || stage != ContainerStage::Cs {
+                return None;
+            }
+            let f16 = !cs_f16_exclude
+                .iter()
+                .any(|prefix| hash.starts_with(prefix.as_str()));
+            Some((f16, true))
         }
         Policy::DenylistPs(ps) => {
             if is_excluded(hash) {
@@ -1039,8 +1067,82 @@ mod tests {
             "ps_exclude:1234",
             "denylist_cs_ps_safe+bogus:456f02b52910aabc",
             "denylist_cs_ps_safe+ps_exclude:",
+            "denylist_cs+cs_f16_exclude:",
+            "denylist_cs+cs_f16_exclude:1234",
+            "denylist_cs+bogus:02824924f51520f7",
         ] {
             assert_eq!(parse_policy(Some(bad)), Policy::Off, "malformed `{bad}` must fail closed");
+        }
+    }
+
+    #[test]
+    fn denylist_cs_f16_exclude_downgrades_listed_cs_only_and_keeps_ps_fp32() {
+        let p = parse_policy(Some(
+            "denylist_cs+cs_f16_exclude:02824924f51520f7, DEADBEEFCAFEBABE",
+        ));
+        assert_eq!(
+            p,
+            Policy::DenylistCsF16Exclude(vec![
+                "02824924f51520f7".into(),
+                "deadbeefcafebabe".into(),
+            ])
+        );
+        // Listed CS hashes downgrade to (f16=false, w32=true).
+        assert_eq!(
+            match_policy_for_stage(&p, "02824924f51520f70000", ContainerStage::Cs),
+            Some((false, true))
+        );
+        assert_eq!(
+            match_policy_for_stage(&p, "deadbeefcafebabe1234", ContainerStage::Cs),
+            Some((false, true))
+        );
+        // Unlisted CS hashes keep (f16=true, w32=true).
+        assert_eq!(
+            match_policy_for_stage(&p, "02fe7665909d43cf0000", ContainerStage::Cs),
+            Some((true, true))
+        );
+        // Safety denylist CS hashes stay fully excluded.
+        assert_eq!(
+            match_policy_for_stage(&p, "193dfd6c2b0480dd0000", ContainerStage::Cs),
+            None
+        );
+        // All PS hashes stay 100% FP32 (untouched).
+        for ps_hash in [
+            "02824924f51520f70000",
+            "02fe7665909d43cf0000",
+            "fef8be53b868d7db0000",
+        ] {
+            assert_eq!(
+                match_policy_for_stage(&p, ps_hash, ContainerStage::Ps),
+                None,
+                "denylist_cs+cs_f16_exclude must keep PS 100% FP32"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let cs_a = crate::pipeline::test_compute_container(&[0xBF81_0000], &[], 5);
+            let cs_b = crate::pipeline::test_compute_container(&[0xBF80_0000, 0xBF81_0000], &[], 5);
+            let gfx_bytes: Vec<u8> = [0xBF81_0000u32]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            let mut gfx_meta = [0u8; 0x10];
+            gfx_meta[12] = 0x40;
+            let ps = baremetal_shader::emit::graphics::container(
+                baremetal_shader::native::HwStage::Ps,
+                &gfx_bytes,
+                &gfx_meta,
+            )
+            .unwrap();
+            let hash_a = blake3::hash(&cs_a).to_hex()[..16].to_owned();
+            let pol = parse_policy(Some(&format!("denylist_cs+cs_f16_exclude:{hash_a}")));
+            let base = Options::default();
+            let opt_a = configure_with(&pol, &cs_a, base);
+            assert!(!opt_a.native_f16 && opt_a.native_wave32, "excluded CS must downgrade to w32-only");
+            let opt_b = configure_with(&pol, &cs_b, base);
+            assert!(opt_b.native_f16 && opt_b.native_wave32, "other CS must keep f16+w32");
+            let opt_ps = configure_with(&pol, &ps, base);
+            assert!(!opt_ps.native_f16 && !opt_ps.native_wave32, "PS must stay FP32");
         }
     }
 }

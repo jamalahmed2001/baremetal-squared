@@ -5028,7 +5028,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     rs.held.push(Rc::clone(list));
                 }
             }
-            let dedup_ensured = all_warm && !self.cold_heap_evict;
+            let dedup_ensured = !rs.warm_keys.is_empty() && !self.cold_heap_evict;
             let textures_epoch = dedup_ensured.then(|| self.held_textures_epoch());
             for &key in &rs.warm_keys {
                 if let Some(e) = cache.get(&key) {
@@ -5096,7 +5096,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
-        if !probe && held.len() >= 8 && sub_fast && parallel_held_reval_enabled() {
+        if !probe && held.len() >= 2 && sub_fast && parallel_held_reval_enabled() {
             self.prehash_held_reval(
                 held,
                 &cache,

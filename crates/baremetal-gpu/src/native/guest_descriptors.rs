@@ -193,28 +193,41 @@ pub(super) fn is_typed_candidate_v(tail: &[u8; 16]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(super) struct DirectTypedCache<D> {
-    memory: u64,
-    entries: HashMap<([u32; 4], bool), (D, bool)>,
+    floor: u64,
+    entries: HashMap<([u32; 4], bool), (D, bool, u64, u64)>,
 }
 
 #[cfg(target_os = "macos")]
 impl<D> Default for DirectTypedCache<D> {
-    fn default() -> Self { Self { memory: 0, entries: HashMap::new() } }
+    fn default() -> Self { Self { floor: 0, entries: HashMap::new() } }
 }
 
 #[cfg(target_os = "macos")]
 impl<D> DirectTypedCache<D> {
     const LIMIT: usize = 4096;
-    fn get(&mut self, key: ([u32; 4], bool), memory: u64) -> Option<&(D, bool)> {
-        if self.memory != memory { self.entries.clear(); self.memory = memory; }
-        self.entries.get(&key)
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
     }
-    fn insert(&mut self, key: ([u32; 4], bool), memory: u64, value: (D, bool)) {
-        if self.memory != memory || self.entries.len() >= Self::LIMIT {
-            self.entries.clear();
-            self.memory = memory;
+    pub(super) fn evict_overlapping(&mut self, touched: impl Fn(&(u64, u64)) -> bool) {
+        if self.entries.is_empty() {
+            return;
         }
-        self.entries.insert(key, value);
+        self.entries
+            .retain(|_, (_, _, addr, len)| *len != 0 && !touched(&(*addr, *len)));
+    }
+    fn get(&mut self, key: ([u32; 4], bool), floor: u64) -> Option<(&D, bool)> {
+        if self.floor < floor {
+            self.entries.clear();
+            self.floor = floor;
+        }
+        self.entries.get(&key).map(|(d, t, _, _)| (d, *t))
+    }
+    fn insert(&mut self, key: ([u32; 4], bool), floor: u64, addr: u64, len: u64, value: (D, bool)) {
+        if self.floor < floor || self.entries.len() >= Self::LIMIT {
+            self.entries.clear();
+            self.floor = floor;
+        }
+        self.entries.insert(key, (value.0, value.1, addr, len));
     }
 }
 
@@ -312,18 +325,48 @@ impl GuestHeap {
     }
 
     #[inline]
-    pub(super) fn sync_promoted_memory(&mut self, memory: u64) {
-        if self.promoted_count != 0 && self.promoted_memory != memory {
+    pub(super) fn has_promoted(&self) -> bool {
+        self.promoted_count != 0
+    }
+
+    #[inline]
+    pub(super) fn clear_promoted(&mut self) {
+        if self.promoted_count != 0 {
             self.promoted_slots.clear();
             self.promoted_bits.clear();
             self.promoted_count = 0;
-            self.promoted_memory = memory;
+        }
+    }
+
+    pub(super) fn evict_promoted_overlapping(&mut self, touched: impl Fn(&(u64, u64)) -> bool) {
+        if self.promoted_count == 0 {
+            return;
+        }
+        self.promoted_slots.retain(|&index, slot| {
+            let (addr, len) = view_range(slot);
+            if len == 0 || touched(&(addr, len)) {
+                self.promoted_bits.take(index);
+                self.promoted_count -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    #[inline]
+    pub(super) fn sync_promoted_memory(&mut self, floor: u64) {
+        if self.promoted_count != 0 && self.promoted_memory < floor {
+            self.promoted_slots.clear();
+            self.promoted_bits.clear();
+            self.promoted_count = 0;
+            self.promoted_memory = floor;
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64) {
-        self.sync_promoted_memory(memory);
+    fn mark_typed_promoted(&mut self, index: usize, slot: Slot, memory: u64, floor: u64) {
+        self.sync_promoted_memory(floor);
         self.promoted_memory = memory;
         self.deactivate(index);
         if self.fallback_count != 0 && self.fallback_bits.take(index) {
@@ -372,12 +415,8 @@ impl GuestHeap {
     }
 
     fn mappings_changed(&mut self, changed: Option<&[(usize, usize)]>) {
-        if self.promoted_count != 0 {
-            self.promoted_slots.clear();
-            self.promoted_bits.clear();
-            self.promoted_count = 0;
-        }
         let Some(changed) = changed else {
+            self.clear_promoted();
             for index in self.active.indices() {
                 if self.guest_dirty.set(index as usize) {
                     self.dirty_list.push(index);
@@ -385,7 +424,19 @@ impl GuestHeap {
             }
             return;
         };
-        if changed.is_empty() || self.active_count == 0 {
+        if changed.is_empty() {
+            return;
+        }
+        if self.promoted_count != 0 {
+            self.evict_promoted_overlapping(|&(addr, len)| {
+                const PAGE: u64 = 1 << 16;
+                let a = (addr & !(PAGE - 1)) as usize;
+                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+                let i = changed.partition_point(|&(_, end)| end <= a);
+                changed.get(i).is_some_and(|&(start, _)| start < b as usize)
+            });
+        }
+        if self.active_count == 0 {
             return;
         }
         let guest_dirty = &mut self.guest_dirty;
@@ -757,7 +808,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let claim = {
             let mut guest = heap.guest.borrow_mut();
-            guest.sync_promoted_memory(self.memory.generation());
+            guest.sync_promoted_memory(self.mem_dep_effective_floor(self.memory.generation()));
             let claim = match slot {
                 Some(slot) => guest.claim_slot(index, slot, self.guest_mode),
                 None => {
@@ -998,9 +1049,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // ONE Acquire fence for the entire heap batch!
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                 let memory = self.memory.generation();
+                let floor = self.mem_dep_effective_floor(memory);
                 {
                     let mut guest = heap.guest.borrow_mut();
-                    guest.sync_promoted_memory(memory);
+                    guest.sync_promoted_memory(floor);
                     let mirrored = heap.mirrored.borrow();
                     let pending = heap.pending_mirror.borrow();
                     let mut stamps = mirrored.cursor();
@@ -1034,8 +1086,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             } else {
                 let memory = self.memory.generation();
+                let floor = self.mem_dep_effective_floor(memory);
                 let mut guest = heap.guest.borrow_mut();
-                guest.sync_promoted_memory(memory);
+                guest.sync_promoted_memory(floor);
                 let mirrored = heap.mirrored.borrow();
                 let pending = heap.pending_mirror.borrow();
                 let mut stamps = mirrored.cursor();
@@ -1541,10 +1594,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if start >= end {
             return;
         }
+        let floor = self.mem_dep_effective_floor(memory);
         let mut to_promote: Vec<(usize, Slot)> = Vec::new();
         {
             let mut guest = heap.guest.borrow_mut();
-            guest.sync_promoted_memory(memory);
+            guest.sync_promoted_memory(floor);
             if guest.typed_candidates_count == 0 {
                 return;
             }
@@ -1557,7 +1611,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             });
         }
-        self.promote_direct_guest_typed_list(heap, to_promote, memory, epoch);
+        self.promote_direct_guest_typed_list(heap, to_promote, memory, floor, epoch);
     }
 
     /// Promotes an explicit sorted list of direct-guest `stride in {4, 8, 16}` candidate slots
@@ -1573,10 +1627,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if slots.is_empty() || self.guest_mode != PrepMode::On || !self.guest_heap(heap) {
             return;
         }
+        let floor = self.mem_dep_effective_floor(memory);
         let mut to_promote: Vec<(usize, Slot)> = Vec::new();
         {
             let mut guest = heap.guest.borrow_mut();
-            guest.sync_promoted_memory(memory);
+            guest.sync_promoted_memory(floor);
             if guest.typed_candidates_count == 0 {
                 return;
             }
@@ -1589,7 +1644,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        self.promote_direct_guest_typed_list(heap, to_promote, memory, epoch);
+        self.promote_direct_guest_typed_list(heap, to_promote, memory, floor, epoch);
     }
 
     #[cfg(target_os = "macos")]
@@ -1598,6 +1653,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         to_promote: Vec<(usize, Slot)>,
         memory: u64,
+        floor: u64,
         epoch: u64,
     ) {
         if to_promote.is_empty() {
@@ -1634,11 +1690,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut hit = false;
             if self.cache_mirrors {
                 let mut cache = self.direct_typed_cache.borrow_mut();
-                if let Some((entry, typed)) = cache.get(cache_key, memory) {
+                if let Some((entry, typed)) = cache.get(cache_key, floor) {
                     self.backend.write_descriptor(&heap.heap, index, entry);
                     heap.clear_cleared_zero(index);
                     heap.shows_own(index, None);
-                    self.typed_views.set(self.typed_views.get() + u64::from(*typed));
+                    self.typed_views.set(self.typed_views.get() + u64::from(typed));
                     hit = true;
                 }
             }
@@ -1668,7 +1724,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let entry = self.backend.capture_descriptor(&heap.heap, index);
                     self.direct_typed_cache
                         .borrow_mut()
-                        .insert(cache_key, memory, (entry, typed));
+                        .insert(cache_key, floor, addr, size, (entry, typed));
                 }
             }
             if let Some(pages) = &*heap.addresses.borrow() {
@@ -1678,7 +1734,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Self::write_stride_words(pages, index, stride, 0);
             }
             heap.mark_mirrored(index, self.quick_stamp(slot_rec, memory, epoch, None));
-            heap.guest.borrow_mut().mark_typed_promoted(index, slot, memory);
+            heap.guest
+                .borrow_mut()
+                .mark_typed_promoted(index, slot, memory, floor);
         }
     }
 }
@@ -2280,6 +2338,138 @@ mod tests {
         assert!(
             host.backend.typed_writes.borrow().len() >= 2,
             "remap must miss stale direct_typed_cache entry"
+        );
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    #[test]
+    fn direct_typed_cache_and_promoted_slots_survive_no_remap_and_unrelated_selective_remap() {
+        use crate::descriptor::View;
+        let mut host = NativeHost::new(CompactRecording::default());
+        host.guest_mode = PrepMode::On;
+        host.cache_mirrors = true;
+        host.follow_pool_views = true;
+        let pool1 = PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        let pool2 = PoolInfo {
+            id: 2,
+            base: 0x5000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        let pool3 = PoolInfo {
+            id: 3,
+            base: 0x6000_0000,
+            len: 65536,
+            memory_entry: None,
+        };
+        host.memory.mapped(0x7000_0000, pool1.len, &pool1, 0);
+        host.memory.mapped(0x7100_0000, pool2.len, &pool2, 0);
+        host.refresh_spans();
+
+        let mut slots = [0u32; 8 * 16];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 16)
+            .unwrap();
+        let binding_typed = Binding {
+            table_entries: vec![(0, 16)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let placed_srv = |va: u64, elems: u32, stride: u32| {
+            let mut res = [0u32; 14];
+            res[0] = 1;
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[6], desc[7]) = (0, 1, elems, stride);
+            (desc[10], desc[11]) = (va as u32, (va >> 32) as u32);
+            View::Placed(false, res, desc)
+        };
+
+        // Promote slot 0 (VA 0x7000_1000) and slot 1 (VA 0x7100_1000).
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 32,
+            &placed_srv(0x7100_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(host.backend.typed_writes.borrow().len(), 2);
+        assert_eq!(heap.guest.borrow().promoted_count, 2);
+
+        // `no_remap` pool_created bump: both promoted_slots and DirectTypedCache must survive!
+        host.memory.pool_created(&pool3);
+        host.refresh_spans();
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 2 * 32,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(
+            host.backend.typed_writes.borrow().len(),
+            2,
+            "no_remap must preserve DirectTypedCache"
+        );
+        assert_eq!(heap.guest.borrow().promoted_count, 3, "no_remap must preserve promoted_slots");
+
+        // Selective remap of 0x7100_0000: evicts ONLY slot 1 / 0x7100_1000, keeps 0x7000_1000!
+        host.memory.mapped(0x7100_0000, pool3.len, &pool3, 0);
+        host.refresh_spans();
+        assert_eq!(
+            heap.guest.borrow().promoted_count,
+            2,
+            "selective remap must evict only overlapping promoted slot 1"
+        );
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 3 * 32,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        // Evicted slot 1 re-promotes against pool3 (1 write: 2 -> 3); untouched slot 3 hits DirectTypedCache!
+        assert_eq!(heap.heap.borrow()[&1], (0x6000_1000, 128));
+        assert_eq!(heap.heap.borrow()[&3], (0x3000_1000, 128));
+        assert_eq!(
+            host.backend.typed_writes.borrow().len(),
+            3,
+            "only overlapping slot 1 re-promotes; unrelated 0x7000_1000 hits DirectTypedCache"
+        );
+        assert!(
+            host.backend.descriptor_writes.borrow().contains(&3),
+            "slot 3 must replay from surviving DirectTypedCache entry"
+        );
+
+        // Non-selective remap (`!own_same`): fails closed and wipes both promoted_slots and DirectTypedCache.
+        host.register_own_buffer(0x9999, 0x8000_0000, 65536);
+        host.refresh_spans();
+        assert_eq!(
+            heap.guest.borrow().promoted_count,
+            0,
+            "non-selective refresh must clear promoted_slots"
+        );
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start + 4 * 32,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        let writes_before = host.backend.typed_writes.borrow().len();
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert!(
+            host.backend.typed_writes.borrow().len() > writes_before,
+            "non-selective refresh must clear DirectTypedCache"
         );
         crate::descriptor::drain_direct_guest_handles(|_| {});
     }

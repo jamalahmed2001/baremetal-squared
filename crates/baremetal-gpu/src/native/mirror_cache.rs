@@ -594,7 +594,12 @@ pub(super) struct CachedMirror<E> {
     pub(super) observed_frame: Cell<u64>,
     pub(super) kind: HeapKind,
     pub(super) entry: E,
+    pub(super) entry_words: Option<[u64; 3]>,
     pub(super) typed: std::cell::OnceCell<(E, bool)>,
+    /// True when `typed` holds a typed descriptor with `skip == 0` whose raw buffer words (`[0]`
+    /// gpu addr, `[2]` byte size) match `entry` (`entry_words[1] == 0`), so it can be written
+    /// directly even for non-typed draws without double-write ping-pong.
+    pub(super) typed_raw_compat: Cell<bool>,
     pub(super) pending: (bool, bool),
     pub(super) has_aux: bool,
     pub(super) span: Option<SpanRef>,
@@ -869,6 +874,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn purge_memory_cache(&self, generation: u64) {
         // Raise the floor first so floor-aware currency rejects every pre-generation stamp.
         self.mem_dep_floor.set(generation);
+        #[cfg(target_os = "macos")]
+        self.direct_typed_cache.borrow_mut().clear();
+        for heap in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
+            let mut g = heap.guest.borrow_mut();
+            if g.has_promoted() {
+                g.clear_promoted();
+            }
+        }
         let mut cache = self.mirror_cache.borrow_mut();
         if cache.is_empty() {
             return;
@@ -904,7 +917,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Err(Miss::Stale);
         }
         self.observe_cached_record(c, record);
-        let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
+        let direct_typed = if let Some((entry, typed)) = c.typed.get()
+            && (promote_typed || c.typed_raw_compat.get())
+        {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
             true
@@ -979,7 +994,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             stamp: stamp.clone(),
             kind: heap.kind,
             entry: self.backend.capture_descriptor(&heap.heap, index),
+            entry_words: self.backend.argument_words(&heap.heap, index),
             typed: std::cell::OnceCell::new(),
+            typed_raw_compat: Cell::new(false),
             pending: (pending.contains(index), pending.is_explicit(index)),
             has_aux: span.is_some() || twin_uav.is_some() || twin_srv.is_some() || depth_srv.is_some(),
             span,
@@ -1098,7 +1115,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
-        if self.cache_mirrors && let Some(c) = self.mirror_cache.borrow().get(&record) {
+        if self.cache_mirrors
+            && let Some(c) = self.mirror_cache.borrow().get(&record)
+            && c.typed.get().is_none()
+        {
+            let raw_compat = if typed
+                && let Some(raw_w) = c.entry_words
+                && let Some(typed_w) = self.backend.argument_words(&heap.heap, index)
+            {
+                raw_w[1] == 0
+                    && (typed_w[2] >> 32) == 0
+                    && typed_w[0] == raw_w[0]
+                    && typed_w[2] == raw_w[2]
+            } else {
+                false
+            };
+            c.typed_raw_compat.set(raw_compat);
             let _ = c.typed.set((self.backend.capture_descriptor(&heap.heap, index), typed));
         }
     }
@@ -1189,7 +1221,9 @@ mod mirror_cache_map_tests {
             observed_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: tag,
+            entry_words: None,
             typed: std::cell::OnceCell::new(),
+            typed_raw_compat: Cell::new(false),
             pending: (false, false),
             has_aux: false,
             span: None,
@@ -1265,7 +1299,9 @@ mod mirror_cache_map_tests {
             observed_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
             entry: 0,
+            entry_words: None,
             typed: std::cell::OnceCell::new(),
+            typed_raw_compat: Cell::new(false),
             pending: (false, false),
             has_aux: true,
             span: Some(((addr, len), 1)),
