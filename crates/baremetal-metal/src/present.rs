@@ -513,6 +513,10 @@ impl PresentBackend for Metal {
         let Some(drawable) = next_drawable(surface, hdr)? else { return Ok(false) };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
+            // Flush any open batched Metal 4 CB before interpolation or present reads `src`.
+            if crate::gfx::flush_mtl4_open_batch_on_queue(queue) {
+                self.note_mtl4_committed_cb();
+            }
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
             let src = first.view_without_srgb(self);
@@ -527,6 +531,25 @@ impl PresentBackend for Metal {
             let target = drawable.texture();
             crate::gfx::async_encode::drain();
             crate::gfx::async_encode::sync_queue_fence_state(queue);
+            if crate::mtl4::mtl4_enabled()
+                && crate::mtl4::mtl4_render_enabled()
+                && !counting_green()
+                && surface.interp.borrow().mode() == crate::present_pair::Mode::Off
+                && !queue.fence_started()
+            {
+                if let Some(presented) = self.try_present_mtl4(
+                    queue,
+                    surface,
+                    &drawable,
+                    &target,
+                    &src,
+                    &sources[1..],
+                    hdr,
+                    real_at,
+                )? {
+                    return Ok(presented);
+                }
+            }
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             relay_queue_fence_into_cb(self, queue, &cb);
             self.draw_planes(surface, &cb, &target, &src, &sources[1..], hdr)?;
@@ -559,6 +582,10 @@ impl PresentBackend for Metal {
             let Some(commit_gate) = crate::gfx::RESIDENCY.changes() else {
                 return Ok(false);
             };
+            if !queue.fence_started() && queue.pending_event_seq() > 0 {
+                let seq = queue.next_event_seq();
+                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), seq);
+            }
             cb.commit();
             drop(commit_gate);
             if counting_green() {
@@ -600,6 +627,222 @@ fn next_drawable(surface: &Surface, hdr: bool) -> Result<Option<MetalDrawable>, 
 }
 
 impl Metal {
+    /// Native Metal 4 presentation directly on `queue.5` (`MTL4CommandQueue`), touching neither
+    /// `queue.0` nor `m3_submit_epoch`. Returns `Ok(None)` to fall back cleanly to Metal 3.
+    #[allow(clippy::too_many_arguments)]
+    fn try_present_mtl4(
+        &self,
+        queue: &Queue,
+        surface: &Surface,
+        drawable: &MetalDrawable,
+        target: &Retained<ProtocolObject<dyn MTLTexture>>,
+        src: &Retained<ProtocolObject<dyn MTLTexture>>,
+        rest: &[&Texture],
+        hdr: bool,
+        real_at: Option<f64>,
+    ) -> Result<Option<bool>, String> {
+        let modes: Vec<Mode> = (0..=rest.len())
+            .map(|i| match (hdr, i) {
+                (true, 0) => Mode::PqToEdr,
+                (_, 0) => Mode::Copy,
+                _ => Mode::Over,
+            })
+            .collect();
+        let states = modes
+            .iter()
+            .map(|&mode| pipeline(self, surface, target.pixelFormat(), mode))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rest_views: Vec<Retained<ProtocolObject<dyn MTLTexture>>> =
+            rest.iter().map(|t| t.view_without_srgb(self)).collect();
+
+        let pass = MTL4RenderPassDescriptor::new();
+        // SAFETY: colour attachment 0 always exists.
+        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setTexture(Some(&**target));
+        a.setLoadAction(MTLLoadAction::DontCare);
+        a.setStoreAction(MTLStoreAction::Store);
+        pass.setRenderTargetWidth(target.width());
+        pass.setRenderTargetHeight(target.height());
+
+        let Some(mut mtl4_slot) = queue.ensure_mtl4(self) else {
+            return Ok(None);
+        };
+        let Some(mtl4) = mtl4_slot.as_mut() else {
+            return Ok(None);
+        };
+        let prior_order_seq = queue.3.get();
+        let same_mtl4_prev = !queue.fence_started()
+            && prior_order_seq > 0
+            && prior_order_seq == mtl4.last_order_seq()
+            && mtl4.last_m3_epoch() == queue.m3_submit_epoch();
+        if !same_mtl4_prev
+            && !queue.1.get()
+            && prior_order_seq == 0
+            && queue.m3_submit_epoch() != mtl4.last_m3_epoch()
+        {
+            return Ok(None);
+        }
+
+        let mut allocs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+        let mut seen: baremetal_core::fast_hash::HashSet<usize> = Default::default();
+        let mut retained: Vec<Retained<objc2::runtime::AnyObject>> = Vec::new();
+        let mut push_tex = |tex: &Retained<ProtocolObject<dyn MTLTexture>>| {
+            // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
+            retained.push(unsafe { Retained::cast_unchecked(tex.clone()) });
+            let mut push_alloc = |alloc: &ProtocolObject<dyn MTLAllocation>| {
+                let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+                if seen.insert(key) {
+                    allocs.push(NonNull::from(alloc));
+                }
+            };
+            if let Some(h) = MTLResource::heap(&**tex) {
+                push_alloc(ProtocolObject::from_ref(&*h));
+                retained.push(unsafe { Retained::cast_unchecked(h) });
+                return;
+            }
+            if let Some(b) = tex.buffer() {
+                push_alloc(ProtocolObject::from_ref(&*b));
+                retained.push(unsafe { Retained::cast_unchecked(b) });
+                return;
+            }
+            let mut root = tex.clone();
+            while let Some(p) = root.parentTexture() {
+                root = p;
+            }
+            push_alloc(ProtocolObject::from_ref(&*root));
+            retained.push(unsafe { Retained::cast_unchecked(root) });
+        };
+        push_tex(target);
+        push_tex(src);
+        for v in &rest_views {
+            push_tex(v);
+        }
+        for p in &states {
+            // SAFETY: `MTLRenderPipelineState` protocol object is an `AnyObject`.
+            retained.push(unsafe { Retained::cast_unchecked(p.clone()) });
+        }
+        // SAFETY: `CAMetalDrawable` protocol object is an `AnyObject`.
+        retained.push(unsafe { Retained::cast_unchecked(drawable.clone()) });
+
+        let Some(mark) = mtl4.begin_cb() else {
+            return Ok(None);
+        };
+        let Some(renc) = mtl4.open_render_encoder(&pass) else {
+            mtl4.abort_cb(mark);
+            return Ok(None);
+        };
+        if same_mtl4_prev {
+            let (prev_stages, _) = mtl4.last_queue_stages();
+            let after = if prev_stages != 0 {
+                prev_stages
+            } else {
+                crate::mtl4::STAGE_ALL_UNIFIED_RENDER
+            };
+            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                renc,
+                after,
+                crate::mtl4::STAGE_FRAGMENT,
+            );
+        }
+        let fs_table = mtl4.present_fs_args_raw();
+        let mut edr_gpu: Option<u64> = None;
+        for (i, state) in states.iter().enumerate() {
+            let source: &ProtocolObject<dyn MTLTexture> = if i == 0 {
+                &**src
+            } else {
+                &*rest_views[i - 1]
+            };
+            crate::mtl4::Mtl4Queue::renc_set_pipeline(renc, state);
+            crate::mtl4::Mtl4Queue::arg_set_texture(fs_table, source, 0);
+            if modes[i] == Mode::PqToEdr {
+                let gpu = match edr_gpu {
+                    Some(g) => g,
+                    None => {
+                        let Some(g) = mtl4.tlab_copy_or_overflow(&EDR_WHITE_NITS.to_le_bytes())
+                        else {
+                            mtl4.close_encoder(renc);
+                            mtl4.abort_cb(mark);
+                            return Ok(None);
+                        };
+                        edr_gpu = Some(g);
+                        g
+                    }
+                };
+                crate::mtl4::Mtl4Queue::arg_set_address(fs_table, gpu, 0);
+            }
+            crate::mtl4::Mtl4Queue::renc_set_argument_table(
+                renc,
+                fs_table,
+                MTLRenderStages::Fragment,
+            );
+            crate::mtl4::Mtl4Queue::renc_draw_primitives(
+                renc,
+                MTLPrimitiveType::Triangle,
+                0,
+                3,
+                1,
+                0,
+            );
+        }
+        mtl4.close_encoder(renc);
+        if !mtl4.prepare_transient_residency(&allocs) {
+            mtl4.abort_cb(mark);
+            return Ok(None);
+        }
+        mtl4.retain_batch_for_active_slot(retained);
+
+        let Some(commit_gate) = crate::gfx::RESIDENCY.changes() else {
+            mtl4.abort_cb(mark);
+            return Ok(Some(false));
+        };
+        crate::gfx::upload_rounds::wait(crate::gfx::upload_rounds::started());
+        let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
+        if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
+            let presented = block2::RcBlock::new(
+                move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal gives the callback the drawable it just presented.
+                    if unsafe { shown.as_ref() }.presentedTime() > 0.0 {
+                        FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
+                    }
+                },
+            );
+            // SAFETY: Metal copies the block before returning.
+            unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
+        }
+        if prior_order_seq > 0 && !same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
+            mtl4.wait_event(&queue.2, prior_order_seq);
+        }
+        let new_order_seq = queue.next_event_seq();
+        let timing = crate::frame_time::start().map(crate::frame_time::GpuSubmission::begin_present);
+        let order_ev = crate::encode_parallel::SendObj(queue.2.clone());
+        mtl4.end_cb();
+        mtl4.wait_drawable(presentable);
+        mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
+            if let Some(timing) = timing {
+                timing.execution(gpu_start, gpu_end);
+            }
+            if failed && order_ev.0.signaledValue() < new_order_seq {
+                order_ev.0.setSignaledValue(new_order_seq);
+            }
+        });
+        mtl4.signal_drawable(presentable);
+        mtl4.signal_event(&queue.2, new_order_seq);
+        mtl4.set_last_order_seq(new_order_seq);
+        mtl4.set_last_m3_epoch(queue.m3_submit_epoch());
+        mtl4.set_last_queue_stages(crate::mtl4::STAGE_FRAGMENT, true);
+        queue.clear_last_enc_render();
+        mtl4.signal_completion(mark);
+        match real_at {
+            Some(at) => crate::mtl4::Mtl4Queue::drawable_present_at_time(presentable, at),
+            None => crate::mtl4::Mtl4Queue::drawable_present(presentable),
+        }
+        drop(commit_gate);
+        crate::mtl4::note_mtl4_commit_count();
+        *surface.last.borrow_mut() = Some(target.clone());
+        surface.frames.set(surface.frames.get() + 1);
+        Ok(Some(true))
+    }
+
     /// Draws `first` and then each of `rest`, blended by its alpha, over `target`, in `cb`.
     /// When `hdr`, the first plane is PQ→EDR into an RGBA16Float drawable.
     fn draw_planes(
@@ -685,6 +928,10 @@ impl Metal {
             .fence_started()
             .then(|| queue.queue_fence(&self.dev))
             .flatten();
+        let queue_event = (!queue.fence_started()).then(|| {
+            let pending = queue.pending_event_seq();
+            (pending > 0).then_some((&*queue.2, pending))
+        }).flatten();
         let inputs = self.interp_inputs.borrow_mut().take_latest();
         let half = interp.real_frame_with_fence(
             &self.dev,
@@ -693,7 +940,11 @@ impl Metal {
             inputs,
             std::time::Instant::now(),
             qf.as_deref(),
+            queue_event,
         );
+        if queue_event.is_some() {
+            queue.bump_m3_submit_epoch();
+        }
         let out = match (half, interp.output()) {
             (Some(half), Some(output)) => match next_drawable(surface, hdr)? {
                 Some(real) => {
@@ -813,7 +1064,8 @@ fn relay_queue_fence_into_cb(
         let pending = queue.pending_event_seq();
         if pending > 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), pending);
-            queue.mark_event_drained(pending);
+            // Do NOT mark `pending` drained here: `cb` neither enters QFO nor signals a new
+            // `queue.2` value, so subsequent Metal 3 submits must still wait on `pending`.
             queue.clear_last_enc_render();
             queue.bump_m3_submit_epoch();
         }
@@ -1405,5 +1657,43 @@ mod tests {
         assert_eq!(metal.try_present(&queue, &surface, &[&src]), Ok(true));
         set_window_hidden(false);
         assert_eq!(surface.frames(), 2);
+    }
+
+    /// P0 #1: `relay_queue_fence_into_cb` after Metal 4 (`!fence_started()`) must wait on
+    /// `queue.2` WITHOUT clearing `pending_event_seq()`, so a subsequent Metal 3 submit still
+    /// waits on `queue.2` instead of racing in-flight Metal 4 work.
+    #[test]
+    fn relay_queue_fence_into_cb_after_mtl4_preserves_pending_event_seq() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(metal) = Metal::new() else { return };
+        let metal = metal.with_heap_sets();
+        let queue = metal.create_queue().unwrap();
+        if !queue.is_ordered() {
+            return;
+        }
+        assert!(!queue.fence_started());
+
+        // Simulate an in-flight Metal 4 commit that raised `queue.3` without entering QFO.
+        let seq = queue.next_event_seq();
+        assert_eq!(queue.pending_event_seq(), seq);
+        let m3_epoch_before = queue.m3_submit_epoch();
+
+        let cb = queue.0.commandBuffer().unwrap();
+        relay_queue_fence_into_cb(&metal, &queue, &cb);
+
+        assert_eq!(
+            queue.pending_event_seq(),
+            seq,
+            "relay_queue_fence_into_cb without QFO or new queue.2 signal must not clear pending_event_seq"
+        );
+        assert!(
+            queue.m3_submit_epoch() > m3_epoch_before,
+            "M3 present CB must bump m3_submit_epoch"
+        );
+        // Satisfy `queue.2` and commit `cb` so no uncommitted CB is leaked.
+        queue.2.setSignaledValue(seq);
+        cb.commit();
+        cb.waitUntilCompleted();
     }
 }

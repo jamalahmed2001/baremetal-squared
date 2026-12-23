@@ -477,11 +477,11 @@ struct FeedbackHeader {
 }
 
 #[repr(C)]
-struct Params {
+pub(super) struct Params {
     table_words: u64,
     first_pair: u32,
     pair_end: u32,
-    flags: u32,
+    pub(super) flags: u32,
     count: u32,
 }
 
@@ -595,6 +595,10 @@ impl Translator {
                 pipeline("translate_guest_compact")?,
             ])
         }).as_ref().map_err(String::as_str)
+    }
+
+    pub(super) fn kernels_for_mtl4(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
+        self.kernels(metal)
     }
 }
 
@@ -1004,17 +1008,46 @@ impl Metal {
 unsafe impl Send for Pending {}
 
 impl Pending {
-    fn buffers(&self) -> [&MtlBuffer; 7] {
-        let feedback = self.feedback.buffer();
+    pub(super) fn buffers(&self) -> [&ProtocolObject<dyn MTLBuffer>; 7] {
+        let feedback = &**self.feedback.buffer();
         [
-            self.entries.buffer(),
-            &self.table,
-            &self.heap,
-            self.shadow.as_ref().map_or(feedback, Lease::buffer),
-            self.addresses.as_ref().unwrap_or(feedback),
-            self.strides.as_ref().unwrap_or(feedback),
+            &**self.entries.buffer(),
+            &*self.table,
+            &*self.heap,
+            self.shadow.as_ref().map_or(feedback, |l| &**l.buffer()),
+            self.addresses.as_deref().unwrap_or(feedback),
+            self.strides.as_deref().unwrap_or(feedback),
             feedback,
         ]
+    }
+
+    pub(super) fn params(&self) -> &Params {
+        &self.params
+    }
+
+    pub(super) fn compact(&self) -> bool {
+        self.compact
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.params.count as usize
+    }
+
+    pub(super) fn heap_ptr(&self) -> usize {
+        ProtocolObject::from_ref(&*self.heap) as *const ProtocolObject<dyn MTLBuffer> as *const u8
+            as usize
+    }
+
+    pub(super) fn stamp_mark(&mut self, mark: u64) {
+        self.entries.mark = Some(mark);
+        self.feedback.mark = Some(mark);
+        if let Some(shadow) = &mut self.shadow {
+            shadow.mark = Some(mark);
+        }
+    }
+
+    pub(super) fn finish_feedback(&mut self) {
+        self.read_feedback();
     }
 
     fn entries(&self) -> &[GuestEntry] {

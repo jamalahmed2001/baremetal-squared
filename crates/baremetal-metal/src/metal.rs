@@ -621,37 +621,52 @@ impl Queue {
         objc2::rc::autoreleasepool(|_| {
             crate::gfx::async_encode::drain();
             crate::gfx::async_encode::sync_queue_fence_state(self);
-            if self.1.get() {
-                if self.fence_started()
-                    && let Some(qf) = self.7.borrow().clone()
-                {
-                    if let Some(cb) = self.0.commandBuffer() {
-                        let pending = self.pending_event_seq();
-                        if pending > 0 && self.2.signaledValue() < pending {
-                            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), pending);
-                        }
-                        if let Some(blit) = cb.blitCommandEncoder() {
-                            blit.waitForFence(&qf);
-                            blit.updateFence(&qf);
-                            blit.endEncoding();
-                        }
-                        self.clear_last_enc_render();
-                        cb.commit();
-                        cb.waitUntilCompleted();
+            crate::gfx::flush_mtl4_open_batch_on_queue(self);
+            if self.1.get()
+                && self.fence_started()
+                && let Some(qf) = self.7.borrow().clone()
+            {
+                if let Some(cb) = self.0.commandBuffer() {
+                    let pending = self.pending_event_seq();
+                    if pending > 0 && self.2.signaledValue() < pending {
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), pending);
                     }
+                    if let Some(blit) = cb.blitCommandEncoder() {
+                        blit.waitForFence(&qf);
+                        blit.updateFence(&qf);
+                        blit.endEncoding();
+                    }
+                    self.clear_last_enc_render();
+                    cb.commit();
+                    self.bump_m3_submit_epoch();
+                    cb.waitUntilCompleted();
+                }
+                return;
+            }
+            let target = self.3.get();
+            let mtl4_owns_tip = target > 0
+                && self.5.borrow().as_ref().is_some_and(|m| {
+                    m.last_order_seq() == target && m.last_m3_epoch() == self.m3_submit_epoch()
+                });
+            if self.1.get() || mtl4_owns_tip {
+                if target == 0 || self.2.signaledValue() >= target {
                     return;
                 }
-                let target = self.3.get();
-                if target == 0 || self.2.signaledValue() >= target {
+                if mtl4_owns_tip && self.2.waitUntilSignaledValue_timeoutMS(target, 60_000) {
                     return;
                 }
                 if let Some(cb) = self.0.commandBuffer() {
                     cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
                     cb.commit();
+                    self.bump_m3_submit_epoch();
                     cb.waitUntilCompleted();
                 }
             } else if let Some(cb) = self.0.commandBuffer() {
+                if target > 0 && self.2.signaledValue() < target {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
+                }
                 cb.commit();
+                self.bump_m3_submit_epoch();
                 cb.waitUntilCompleted();
             }
         });
@@ -685,6 +700,25 @@ impl Queue {
         objc2::rc::autoreleasepool(|_| {
             crate::gfx::async_encode::drain();
             crate::gfx::async_encode::sync_queue_fence_state(self);
+            if crate::mtl4::mtl4_enabled() && !self.fence_started() && self.5.borrow().is_some() {
+                crate::gfx::flush_mtl4_open_batch_on_queue(self);
+                if let Some(mtl4) = self.5.borrow().as_ref() {
+                    let target = self.3.get();
+                    let mtl4_owns_tip = target > 0
+                        && target == mtl4.last_order_seq()
+                        && mtl4.last_m3_epoch() == self.m3_submit_epoch();
+                    if mtl4_owns_tip {
+                        if self.2.signaledValue() >= target {
+                            return SignalEventOutcome::AlreadyIdle;
+                        }
+                        mtl4.signal_event(event, val);
+                        return SignalEventOutcome::Signaled;
+                    }
+                    if self.1.get() && (target == 0 || self.2.signaledValue() >= target) {
+                        return SignalEventOutcome::AlreadyIdle;
+                    }
+                }
+            }
             if self.1.get() {
                 if self.fence_started()
                     && let Some(qf) = self.7.borrow().clone()
@@ -704,6 +738,7 @@ impl Queue {
                     self.clear_last_enc_render();
                     cb.encodeSignalEvent_value(ev, val);
                     cb.commit();
+                    self.bump_m3_submit_epoch();
                     return SignalEventOutcome::Signaled;
                 }
                 let target = self.3.get();
@@ -714,12 +749,18 @@ impl Queue {
                     cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
                     cb.encodeSignalEvent_value(ev, val);
                     cb.commit();
+                    self.bump_m3_submit_epoch();
                     return SignalEventOutcome::Signaled;
                 }
                 SignalEventOutcome::Failed
             } else if let Some(cb) = self.0.commandBuffer() {
+                let target = self.3.get();
+                if target > 0 && self.2.signaledValue() < target {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
+                }
                 cb.encodeSignalEvent_value(ev, val);
                 cb.commit();
+                self.bump_m3_submit_epoch();
                 SignalEventOutcome::Signaled
             } else {
                 SignalEventOutcome::Failed

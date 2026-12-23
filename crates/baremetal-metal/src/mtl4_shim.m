@@ -142,6 +142,44 @@ void bm_mtl4_queue_signal_event(void *mtl4_queue, void *event, uint64_t value) {
     }
 }
 
+void bm_mtl4_queue_wait_drawable(void *mtl4_queue, void *drawable) {
+    if (mtl4_queue == NULL || drawable == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTLDrawable> d = (__bridge id<MTLDrawable>)drawable;
+        [q waitForDrawable:d];
+    }
+}
+
+void bm_mtl4_queue_signal_drawable(void *mtl4_queue, void *drawable) {
+    if (mtl4_queue == NULL || drawable == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTLDrawable> d = (__bridge id<MTLDrawable>)drawable;
+        [q signalDrawable:d];
+    }
+}
+
+void bm_mtl4_drawable_present(void *drawable) {
+    if (drawable == NULL) {
+        return;
+    }
+    id<MTLDrawable> d = (__bridge id<MTLDrawable>)drawable;
+    [d present];
+}
+
+void bm_mtl4_drawable_present_at_time(void *drawable, double at) {
+    if (drawable == NULL) {
+        return;
+    }
+    id<MTLDrawable> d = (__bridge id<MTLDrawable>)drawable;
+    [d presentAtTime:(CFTimeInterval)at];
+}
+
 void bm_mtl4_cb_begin(void *command_buffer, void *allocator) {
     if (command_buffer == NULL || allocator == NULL) {
         return;
@@ -333,6 +371,22 @@ void bm_mtl4_enc_dispatch_threadgroups(
     }
 }
 
+void bm_mtl4_enc_dispatch_threads(
+    void *encoder,
+    uint64_t gx, uint64_t gy, uint64_t gz,
+    uint64_t tx, uint64_t ty, uint64_t tz
+) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        MTLSize grid = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
+        MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+        [e dispatchThreads:grid threadsPerThreadgroup:threads];
+    }
+}
+
 void bm_mtl4_enc_dispatch_threadgroups_indirect(
     void *encoder,
     uint64_t indirect_gpu_address,
@@ -422,6 +476,17 @@ void bm_mtl4_arg_set_address(void *table, uint64_t gpu_address, uint64_t index) 
     if (@available(macOS 26.0, *)) {
         id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
         [t setAddress:(MTLGPUAddress)gpu_address atIndex:(NSUInteger)index];
+    }
+}
+
+void bm_mtl4_arg_set_texture(void *table, void *texture, uint64_t index) {
+    if (table == NULL || texture == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
+        id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
+        [t setTexture:tex.gpuResourceID atIndex:(NSUInteger)index];
     }
 }
 
@@ -696,6 +761,10 @@ void bm_mtl4_queue_add_residency_set(void *q, void *s) { (void)q; (void)s; }
 void bm_mtl4_queue_remove_residency_set(void *q, void *s) { (void)q; (void)s; }
 void bm_mtl4_queue_wait_event(void *q, void *e, uint64_t v) { (void)q; (void)e; (void)v; }
 void bm_mtl4_queue_signal_event(void *q, void *e, uint64_t v) { (void)q; (void)e; (void)v; }
+void bm_mtl4_queue_wait_drawable(void *q, void *d) { (void)q; (void)d; }
+void bm_mtl4_queue_signal_drawable(void *q, void *d) { (void)q; (void)d; }
+void bm_mtl4_drawable_present(void *d) { (void)d; }
+void bm_mtl4_drawable_present_at_time(void *d, double at) { (void)d; (void)at; }
 void bm_mtl4_cb_begin(void *cb, void *a) { (void)cb; (void)a; }
 void bm_mtl4_cb_end(void *cb) { (void)cb; }
 void bm_mtl4_cb_use_residency_set(void *cb, void *s) { (void)cb; (void)s; }
@@ -720,6 +789,11 @@ void bm_mtl4_enc_dispatch_threadgroups(
 ) {
     (void)e; (void)gx; (void)gy; (void)gz; (void)tx; (void)ty; (void)tz;
 }
+void bm_mtl4_enc_dispatch_threads(
+    void *e, uint64_t gx, uint64_t gy, uint64_t gz, uint64_t tx, uint64_t ty, uint64_t tz
+) {
+    (void)e; (void)gx; (void)gy; (void)gz; (void)tx; (void)ty; (void)tz;
+}
 void bm_mtl4_enc_dispatch_threadgroups_indirect(
     void *e, uint64_t addr, uint64_t tx, uint64_t ty, uint64_t tz
 ) {
@@ -740,6 +814,7 @@ void bm_mtl4_enc_copy_buffer(
     (void)e; (void)s; (void)so; (void)d; (void)dout; (void)sz;
 }
 void bm_mtl4_arg_set_address(void *t, uint64_t a, uint64_t i) { (void)t; (void)a; (void)i; }
+void bm_mtl4_arg_set_texture(void *t, void *tex, uint64_t i) { (void)t; (void)tex; (void)i; }
 uint64_t bm_mtl_buffer_gpu_address(void *b) { (void)b; return 0; }
 void bm_mtl4_renc_set_pipeline(void *e, void *p) { (void)e; (void)p; }
 void bm_mtl4_renc_set_argument_table(void *e, void *t, uint64_t s) { (void)e; (void)t; (void)s; }

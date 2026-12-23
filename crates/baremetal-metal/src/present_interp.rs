@@ -170,18 +170,30 @@ struct SnapshotSlot {
     depth: Tex,
     motion: Tex,
     producer_cb: Option<Cb>,
+    producer_mtl4: Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     consumer_cb: Rc<RefCell<Option<Cb>>>,
 }
 
 impl SnapshotSlot {
     fn is_free(&self) -> bool {
         let done = |cb: &Option<Cb>| cb.as_ref().is_none_or(|c| c.status().0 >= 4);
-        done(&self.producer_cb) && done(&self.consumer_cb.borrow())
+        let mtl4_done = self
+            .producer_mtl4
+            .as_ref()
+            .is_none_or(|(ev, mark)| ev.signaledValue() >= *mark);
+        done(&self.producer_cb) && mtl4_done && done(&self.consumer_cb.borrow())
     }
 
     fn reclaim(&mut self) {
         if self.producer_cb.as_ref().is_some_and(|c| c.status().0 >= 4) {
             self.producer_cb = None;
+        }
+        if self
+            .producer_mtl4
+            .as_ref()
+            .is_some_and(|(ev, mark)| ev.signaledValue() >= *mark)
+        {
+            self.producer_mtl4 = None;
         }
         let mut consumer = self.consumer_cb.borrow_mut();
         if consumer.as_ref().is_some_and(|c| c.status().0 >= 4) {
@@ -312,6 +324,7 @@ impl InterpInputsCapture {
                     depth: d,
                     motion: m,
                     producer_cb: None,
+                    producer_mtl4: None,
                     consumer_cb: Rc::new(RefCell::new(None)),
                 });
                 self.slots.len() - 1
@@ -348,6 +361,7 @@ impl InterpInputsCapture {
         update(&blit);
         blit.endEncoding();
         slot.producer_cb = Some(cb.retain());
+        slot.producer_mtl4 = None;
         self.next = slot_idx.wrapping_add(1);
         self.latest = Some(PendingCapture {
             slot: slot_idx,
@@ -360,6 +374,112 @@ impl InterpInputsCapture {
             },
         });
         true
+    }
+
+    /// Snapshot `depth` and `motion` into a private ring slot using an open
+    /// `MTL4ComputeCommandEncoder`. Returns `Some((depth_dst, motion_dst))` on success so the
+    /// caller registers both snapshot textures in Metal 4 transient residency and retains them
+    /// until `completion_event >= completion_mark`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_on_mtl4(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        completion_event: &Retained<ProtocolObject<dyn MTLSharedEvent>>,
+        completion_mark: u64,
+        depth: &ProtocolObject<dyn MTLTexture>,
+        motion: &ProtocolObject<dyn MTLTexture>,
+        meta: CaptureMeta,
+    ) -> Option<(Tex, Tex)> {
+        let key = match valid_capture_textures(depth, motion) {
+            Ok(k) => k,
+            Err(e) => {
+                self.latest = None;
+                if !std::mem::replace(&mut self.warned_invalid, true) {
+                    tracing::warn!("present interpolation: skipping depth/motion capture: {e}");
+                }
+                return None;
+            }
+        };
+        let (input, df, mf) = key;
+        if self.key != Some(key) {
+            self.slots.clear();
+            self.next = 0;
+            self.latest = None;
+            self.key = Some(key);
+        }
+        for slot in &mut self.slots {
+            slot.reclaim();
+        }
+        let prev_reset = self.latest.as_ref().is_some_and(|p| p.meta.reset);
+        let pinned = self.latest.as_ref().map(|p| p.slot);
+        let n = self.slots.len();
+        let mut chosen = None;
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if Some(idx) != pinned && self.slots[idx].is_free() {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        let slot_idx = match chosen {
+            Some(idx) => idx,
+            None if n < SNAPSHOT_RING => {
+                let (Ok(d), Ok(m)) = (
+                    alloc_snapshot_tex(dev, df, input),
+                    alloc_snapshot_tex(dev, mf, input),
+                ) else {
+                    self.latest = None;
+                    return None;
+                };
+                self.slots.push(SnapshotSlot {
+                    depth: d,
+                    motion: m,
+                    producer_cb: None,
+                    producer_mtl4: None,
+                    consumer_cb: Rc::new(RefCell::new(None)),
+                });
+                self.slots.len() - 1
+            }
+            None => {
+                self.latest = None;
+                if !std::mem::replace(&mut self.warned_exhausted, true) {
+                    tracing::warn!("present interpolation: depth/motion snapshot ring exhausted");
+                }
+                return None;
+            }
+        };
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let size = MTLSize {
+            width: input[0],
+            height: input[1],
+            depth: 1,
+        };
+        let slot = &mut self.slots[slot_idx];
+        // SAFETY: slice 0, mip 0 of `input` matches both source and private 2D snapshot formats.
+        unsafe {
+            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                depth, 0, 0, origin, size, &slot.depth, 0, 0, origin,
+            );
+            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                motion, 0, 0, origin, size, &slot.motion, 0, 0, origin,
+            );
+        }
+        slot.producer_cb = None;
+        slot.producer_mtl4 = Some((completion_event.clone(), completion_mark));
+        let out = (slot.depth.clone(), slot.motion.clone());
+        self.next = slot_idx.wrapping_add(1);
+        self.latest = Some(PendingCapture {
+            slot: slot_idx,
+            input,
+            meta: CaptureMeta {
+                depth_reversed: meta.depth_reversed,
+                motion_scale: sanitize_vec2(meta.motion_scale, [1.0, 1.0]),
+                jitter: sanitize_vec2(meta.jitter, [0.0, 0.0]),
+                reset: meta.reset || prev_reset,
+            },
+        });
+        Some(out)
     }
 
     /// Consume the most recent frame's captured depth/motion inputs, if an `UpscalePass` ran
@@ -544,11 +664,12 @@ impl FrameInterp {
         inputs: Option<InterpFrameInputs>,
         now: Instant,
     ) -> Option<Duration> {
-        self.real_frame_with_fence(dev, queue, src, inputs, now, None)
+        self.real_frame_with_fence(dev, queue, src, inputs, now, None, None)
     }
 
-    /// Like [`Self::real_frame`], optionally relaying an ordered queue's persistent fence into the
-    /// copy blit that reads `src`.
+    /// Like [`Self::real_frame`], optionally relaying an ordered queue's persistent fence or
+    /// pending shared-event wait into the copy blit that reads `src`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn real_frame_with_fence(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
@@ -557,6 +678,7 @@ impl FrameInterp {
         inputs: Option<InterpFrameInputs>,
         now: Instant,
         queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
+        queue_event: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
     ) -> Option<Duration> {
         if self.pair.mode() == Mode::Off {
             return None;
@@ -622,13 +744,14 @@ impl FrameInterp {
             }
             Step::Encode { .. } => {}
         }
-        let shown = self.encode(queue, src, &inputs, step, queue_fence);
+        let shown = self.encode(queue, src, &inputs, step, queue_fence, queue_event);
         self.log(now);
         shown
     }
 
     /// Copies `src` into the next picture and, for an encode step, encodes the interpolation with
     /// real depth, motion vectors, jitter, motion scale, and history reset.
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
@@ -636,12 +759,19 @@ impl FrameInterp {
         inputs: &InterpFrameInputs,
         step: Step,
         queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
+        queue_event: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
     ) -> Option<Duration> {
         let Some(g) = &mut self.gpu else {
             self.pair.failed();
             return None;
         };
         let cb = queue.commandBuffer()?;
+        if let Some((ev, val)) = queue_event
+            && val > 0
+            && ev.signaledValue() < val
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(ev), val);
+        }
         let blit = cb.blitCommandEncoder()?;
         if let Some(qf) = queue_fence {
             blit.waitForFence(qf);
