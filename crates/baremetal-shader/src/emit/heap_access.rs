@@ -21,6 +21,9 @@ pub struct StageHeapAccess {
     /// Whether this stage has any unbounded buffer/CBV/typed-buffer/RTAS or unknown/unannotated
     /// resource-heap access (`ResourceKind` outside `1..=9`, or unannotated).
     pub unbounded_buffers: bool,
+    /// Whether this stage has any unbounded typed-buffer (`ResourceKind` `10`, or unannotated/unknown)
+    /// resource-heap access.
+    pub unbounded_typed_buffers: bool,
     /// Whether any unbounded resource-heap handle in this stage is writable (UAV).
     pub unbounded_writes: bool,
     /// Whether any unbounded texture handle in this stage is writable (UAV).
@@ -43,6 +46,7 @@ impl StageHeapAccess {
             unbounded: false,
             unbounded_textures: false,
             unbounded_buffers: false,
+            unbounded_typed_buffers: false,
             unbounded_writes: false,
             unbounded_texture_writes: false,
             unbounded_buffer_writes: false,
@@ -55,6 +59,7 @@ impl StageHeapAccess {
             unbounded: true,
             unbounded_textures: true,
             unbounded_buffers: true,
+            unbounded_typed_buffers: true,
             unbounded_writes: true,
             unbounded_texture_writes: true,
             unbounded_buffer_writes: true,
@@ -200,6 +205,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
         Sub(u32, u32),
         LShr(u32, u32),
         And(u32, u32),
+        Or(u32, u32),
         Select(u32, u32),
         Phi(u32, u16),
     }
@@ -207,7 +213,8 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum WriteOpKind {
         Texture,
-        Buffer,
+        TypedBuffer,
+        RawBuffer,
         Atomic,
     }
 
@@ -216,6 +223,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
         annotated: bool,
         has_texture: bool,
         has_buffer: bool,
+        has_typed_buffer: bool,
         unknown_props: bool,
         writes: bool,
         texture_writes: bool,
@@ -430,11 +438,12 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                             || scratch.starts_with(b"dx.op.textureStoreSample.")
                                         {
                                             write_fns.push((val_id, WriteOpKind::Texture));
-                                        } else if scratch.starts_with(b"dx.op.bufferStore.")
-                                            || scratch.starts_with(b"dx.op.rawBufferStore.")
+                                        } else if scratch.starts_with(b"dx.op.bufferStore.") {
+                                            write_fns.push((val_id, WriteOpKind::TypedBuffer));
+                                        } else if scratch.starts_with(b"dx.op.rawBufferStore.")
                                             || scratch == b"dx.op.bufferUpdateCounter"
                                         {
-                                            write_fns.push((val_id, WriteOpKind::Buffer));
+                                            write_fns.push((val_id, WriteOpKind::RawBuffer));
                                         } else if scratch.starts_with(b"dx.op.atomicBinOp.")
                                             || scratch.starts_with(b"dx.op.atomicCompareExchange.")
                                         {
@@ -516,6 +525,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                 1 => Node::Sub(a, b),
                                                 8 => Node::LShr(a, b),
                                                 10 => Node::And(a, b),
+                                                11 => Node::Or(a, b),
                                                 _ => Node::Other,
                                             };
                                             nodes.push(node);
@@ -627,10 +637,21 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                                             kind: kind as u8,
                                                                         }
                                                                     }
-                                                                } else if matches!(kind, 10..=16) {
-                                                                    // Buffers, CBVs, Samplers, and
-                                                                    // RTAccelerationStructure (kind 16)
-                                                                    // are never treated as textures.
+                                                                } else if kind == 10 {
+                                                                    handle.has_buffer = true;
+                                                                    handle.has_typed_buffer = true;
+                                                                    if handle.unknown_props {
+                                                                        Node::AnnotatedHeapUnknown(hh_idx)
+                                                                    } else {
+                                                                        Node::AnnotatedHeap {
+                                                                            hh_idx,
+                                                                            kind: kind as u8,
+                                                                        }
+                                                                    }
+                                                                } else if matches!(kind, 11..=16) {
+                                                                    // Raw/structured buffers, CBVs, Samplers, and
+                                                                    // RTAccelerationStructure (kind 16) are never
+                                                                    // treated as textures or typed buffers.
                                                                     handle.has_buffer = true;
                                                                     if handle.unknown_props {
                                                                         Node::AnnotatedHeapUnknown(hh_idx)
@@ -644,6 +665,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                                     handle.unknown_props = true;
                                                                     handle.has_texture = true;
                                                                     handle.has_buffer = true;
+                                                                    handle.has_typed_buffer = true;
                                                                     handle.writes = true;
                                                                     handle.texture_writes = true;
                                                                     handle.buffer_writes = true;
@@ -654,6 +676,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                                 handle.unknown_props = true;
                                                                 handle.has_texture = true;
                                                                 handle.has_buffer = true;
+                                                                handle.has_typed_buffer = true;
                                                                 handle.writes = true;
                                                                 handle.texture_writes = true;
                                                                 handle.buffer_writes = true;
@@ -692,6 +715,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                             annotated: false,
                                                             has_texture: false,
                                                             has_buffer: false,
+                                                            has_typed_buffer: false,
                                                             unknown_props: false,
                                                             writes: false,
                                                             texture_writes: false,
@@ -707,6 +731,7 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                             annotated: false,
                                                             has_texture: true,
                                                             has_buffer: true,
+                                                            has_typed_buffer: true,
                                                             unknown_props: true,
                                                             writes: true,
                                                             texture_writes: true,
@@ -781,6 +806,10 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                     eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
                                         & eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?,
                                 ),
+                                Node::Or(a, b) => Some(
+                                    eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
+                                        | eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?,
+                                ),
                                 Node::LShr(a, b) => {
                                     let s = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
                                     (s < 32).then(|| {
@@ -839,6 +868,134 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                     let k = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
                                     Some((slot, off.wrapping_sub(k)))
                                 }
+                                Node::Or(a, b) => {
+                                    if let (Some((slot, off)), Some(k)) = (
+                                        eval_table_bytes(a, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) && (off & k) == 0 && k < 32
+                                    {
+                                        Some((slot, off | k))
+                                    } else if let (Some(k), Some((slot, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_table_bytes(b, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                    ) && (off & k) == 0 && k < 32
+                                    {
+                                        Some((slot, off | k))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        fn eval_table_index(
+                            v: u32,
+                            depth: u8,
+                            user_data: &[UserData],
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                        ) -> Option<(u8, u32)> {
+                            if depth > 16 {
+                                return None;
+                            }
+                            let n = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())?;
+                            match n {
+                                Node::LShr(addr, shift)
+                                    if eval_const(shift, depth + 1, value_base, const_int, inst_base, nodes)
+                                        == Some(5) =>
+                                {
+                                    let (slot, byte_off) = eval_table_bytes(
+                                        addr,
+                                        depth + 1,
+                                        user_data,
+                                        value_base,
+                                        const_int,
+                                        inst_base,
+                                        nodes,
+                                    )?;
+                                    ((byte_off as i32) >= 0).then_some((slot, byte_off >> 5))
+                                }
+                                Node::Add(a, b) => {
+                                    if let (Some((slot, off)), Some(k)) = (
+                                        eval_table_index(a, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, off.checked_add(k)?))
+                                    } else if let (Some(k), Some((slot, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_table_index(b, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, off.checked_add(k)?))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        fn eval_root_const_add(
+                            v: u32,
+                            depth: u8,
+                            user_data: &[UserData],
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                        ) -> Option<(u8, u8, u32)> {
+                            if depth > 16 {
+                                return None;
+                            }
+                            let n = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())?;
+                            match n {
+                                Node::UserDword(ud_idx) => user_data
+                                    .iter()
+                                    .find(|u| {
+                                        u.index == ud_idx
+                                            && u.root == RootType::Constants
+                                            && u.slot < 64
+                                    })
+                                    .and_then(|u| u8::try_from(u.dword).ok().map(|dw| (u.slot, dw, 0))),
+                                Node::Add(a, b) => {
+                                    if let (Some((slot, dword, off)), Some(k)) = (
+                                        eval_root_const_add(
+                                            a,
+                                            depth + 1,
+                                            user_data,
+                                            value_base,
+                                            const_int,
+                                            inst_base,
+                                            nodes,
+                                        ),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, dword, off.checked_add(k)?))
+                                    } else if let (Some(k), Some((slot, dword, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_root_const_add(
+                                            b,
+                                            depth + 1,
+                                            user_data,
+                                            value_base,
+                                            const_int,
+                                            inst_base,
+                                            nodes,
+                                        ),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, dword, off.checked_add(k)?))
+                                    } else {
+                                        None
+                                    }
+                                }
                                 _ => None,
                             }
                         }
@@ -888,10 +1045,21 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                         && eval_const(b, 0, value_base, const_int, inst_base, nodes) == Some(1))
                                         || (eval_const(a, 0, value_base, const_int, inst_base, nodes) == Some(1)
                                             && matches!(node_b, Some(Node::PairIndex)));
-                                    if is_pair_plus_one {
+                                    if is_pair_plus_one
+                                        || eval_table_index(
+                                            v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        )
+                                        .is_some()
+                                        || eval_root_const_add(
+                                            v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        )
+                                        .is_some()
+                                    {
                                         *leaves += 1;
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    is_pair_plus_one
                                 }
                                 Node::UserDword(ud_idx) => {
                                     let is_root_pair = user_data.iter().any(|u| {
@@ -899,15 +1067,29 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                             && u.root == RootType::Descriptor
                                             && matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW)
                                     });
-                                    if is_root_pair {
+                                    if is_root_pair
+                                        || eval_root_const_add(
+                                            v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        )
+                                        .is_some()
+                                    {
                                         *leaves += 1;
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    is_root_pair
                                 }
                                 Node::LShr(addr, shift)
                                     if eval_const(shift, 0, value_base, const_int, inst_base, nodes) == Some(5) =>
                                 {
-                                    if let Some((_, byte_off)) = eval_table_bytes(
+                                    if eval_table_index(
+                                        v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                    )
+                                    .is_some()
+                                    {
+                                        *leaves += 1;
+                                        true
+                                    } else if let Some((_, _, byte_off)) = eval_root_const_add(
                                         addr,
                                         0,
                                         user_data,
@@ -918,6 +1100,35 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                     ) && (byte_off as i32) >= 0
                                     {
                                         *leaves += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Node::Or(a, b) => {
+                                    let pair = if let (Some((_, off)), Some(k)) = (
+                                        eval_table_index(
+                                            a, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        ),
+                                        eval_const(b, 0, value_base, const_int, inst_base, nodes),
+                                    ) {
+                                        Some((off, k))
+                                    } else if let (Some(k), Some((_, off))) = (
+                                        eval_const(a, 0, value_base, const_int, inst_base, nodes),
+                                        eval_table_index(
+                                            b, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        ),
+                                    ) {
+                                        Some((off, k))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((off, k)) = pair
+                                        && k.is_power_of_two()
+                                        && k <= 64
+                                        && off.checked_add(k).is_some()
+                                    {
+                                        *leaves += 2;
                                         true
                                     } else {
                                         false
@@ -995,7 +1206,14 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                                     h.buffer_writes = true;
                                                 }
                                             }
-                                            WriteOpKind::Buffer => {
+                                            WriteOpKind::TypedBuffer => {
+                                                h.buffer_writes = true;
+                                                h.has_typed_buffer = true;
+                                                if is_texture_kind(u32::from(kind)) {
+                                                    h.texture_writes = true;
+                                                }
+                                            }
+                                            WriteOpKind::RawBuffer => {
                                                 h.buffer_writes = true;
                                                 if is_texture_kind(u32::from(kind)) {
                                                     h.texture_writes = true;
@@ -1108,13 +1326,19 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                                         out.unbounded_textures = true;
                                         out.unbounded_texture_writes = true;
                                     }
-                                    WriteOpKind::Buffer => {
+                                    WriteOpKind::TypedBuffer => {
+                                        out.unbounded_buffers = true;
+                                        out.unbounded_typed_buffers = true;
+                                        out.unbounded_buffer_writes = true;
+                                    }
+                                    WriteOpKind::RawBuffer => {
                                         out.unbounded_buffers = true;
                                         out.unbounded_buffer_writes = true;
                                     }
                                     WriteOpKind::Atomic => {
                                         out.unbounded_textures = true;
                                         out.unbounded_buffers = true;
+                                        out.unbounded_typed_buffers = true;
                                         out.unbounded_texture_writes = true;
                                         out.unbounded_buffer_writes = true;
                                     }
@@ -1143,12 +1367,14 @@ fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapA
                             if !handle.annotated || handle.unknown_props {
                                 out.unbounded_textures = true;
                                 out.unbounded_buffers = true;
+                                out.unbounded_typed_buffers = true;
                                 out.unbounded_writes = true;
                                 out.unbounded_texture_writes = true;
                                 out.unbounded_buffer_writes = true;
                             } else {
                                 out.unbounded_textures |= handle.has_texture;
                                 out.unbounded_buffers |= handle.has_buffer;
+                                out.unbounded_typed_buffers |= handle.has_typed_buffer;
                                 out.unbounded_writes |= handle.writes;
                                 out.unbounded_texture_writes |= handle.texture_writes;
                                 out.unbounded_buffer_writes |= handle.buffer_writes;
@@ -1642,5 +1868,228 @@ mod tests {
         });
         let unk_w = classify_heap_access(&dxil_unk_write, &[]);
         assert!(unk_w.unbounded_textures && unk_w.unbounded_texture_writes && unk_w.unbounded_writes);
+    }
+
+    #[test]
+    fn unbounded_raw_buffer_does_not_set_unbounded_typed_buffers() {
+        // 1. Dynamic RawBuffer SRV (kind 11) + StructuredBuffer UAV (kind 12 | 0x1000) with raw store
+        //    must set unbounded_buffers (and unbounded_buffer_writes) without unbounded_typed_buffers.
+        let dxil_raw = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let i32_t = s.t.i32;
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(i32_t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let res_ret = s.t.res_ret;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            let h_raw_srv = s.heap_handle(b, tid, false, true, (11, 0));
+            let h_struct_uav = s.heap_handle(b, tid, false, true, (12 | 0x1000, 0));
+            let loaded = s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res_ret,
+                139,
+                &[h_raw_srv, zero, undef, mask, align],
+            );
+            let val = s.m.extract(b, loaded, 0);
+            emit_raw_store(s, h_struct_uav, val);
+        });
+        let raw = classify_heap_access(&dxil_raw, &[]);
+        assert!(raw.unbounded && raw.unbounded_buffers && raw.unbounded_buffer_writes);
+        assert!(!raw.unbounded_textures && !raw.unbounded_texture_writes);
+        assert!(
+            !raw.unbounded_typed_buffers,
+            "RawBuffer/StructuredBuffer bindless handles must not set unbounded_typed_buffers"
+        );
+
+        // 2. Unresolved rawBufferStore (loaded from alloca) sets unbounded_buffers/writes, NOT typed.
+        let dxil_unk_raw = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let fzero = s.m.f32(0);
+            let h_raw = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+            let slot = s.m.alloca(b, s.t.handle);
+            s.m.store(b, slot, h_raw);
+            let h_loaded = s.m.load(b, slot);
+            emit_raw_store(s, h_loaded, fzero);
+        });
+        let unk_raw = classify_heap_access(&dxil_unk_raw, &[]);
+        assert!(unk_raw.unbounded_buffers && unk_raw.unbounded_buffer_writes);
+        assert!(!unk_raw.unbounded_typed_buffers);
+
+        // 3. Positive control: dynamic TypedBuffer SRV (kind 10) sets unbounded_typed_buffers.
+        let dxil_typed = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let i32_t = s.t.i32;
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(i32_t);
+            let res_ret = s.t.res_ret;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            let h_typed = s.heap_handle(b, tid, false, true, (10, 0));
+            let h_out = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+            let loaded = s.op(b, "bufferLoad.f32", Attr::ReadOnly, res_ret, 68, &[h_typed, zero, undef]);
+            let val = s.m.extract(b, loaded, 0);
+            emit_raw_store(s, h_out, val);
+        });
+        let typed = classify_heap_access(&dxil_typed, &[]);
+        assert!(typed.unbounded && typed.unbounded_buffers && typed.unbounded_typed_buffers);
+        assert!(!typed.unbounded_writes);
+
+        // 4. Positive control: unresolved bufferStore sets unbounded_typed_buffers.
+        let dxil_unk_typed = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let i32_t = s.t.i32;
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(i32_t);
+            let fzero = s.m.f32(0);
+            let mask = s.m.i8(15);
+            let void_t = s.t.void;
+            let h_typed = s.heap_handle(b, zero, false, false, (10 | 0x1000, 0));
+            let slot = s.m.alloca(b, s.t.handle);
+            s.m.store(b, slot, h_typed);
+            let h_loaded = s.m.load(b, slot);
+            s.op(
+                b,
+                "bufferStore.f32",
+                Attr::NoUnwind,
+                void_t,
+                69,
+                &[h_loaded, zero, undef, fzero, fzero, fzero, fzero, mask],
+            );
+        });
+        let unk_typed = classify_heap_access(&dxil_unk_typed, &[]);
+        assert!(unk_typed.unbounded_buffers && unk_typed.unbounded_typed_buffers && unk_typed.unbounded_buffer_writes);
+    }
+
+    #[test]
+    fn bounded_post_shift_add_and_sound_or_and_root_constant() {
+        let user_data = vec![
+            UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 1, slot: 2, root: RootType::Constants, dword: 3 },
+            UserData { index: 2, slot: 64, root: RootType::Constants, dword: 0 },
+        ];
+        // Positive controls: all 6 new statically-bounded index forms must classify as `none()`.
+        let dxil_ok = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let cbv = s.user_data_handle();
+            let zero = s.m.i32(0);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, zero]);
+            let tbl_base = s.m.extract(b, row, 0);
+            let rc = s.m.extract(b, row, 1);
+
+            let five = s.m.i32(5);
+            let c1 = s.m.i32(1);
+            let c3 = s.m.i32(3);
+            let c16 = s.m.i32(16);
+            let c32 = s.m.i32(32);
+            let c64 = s.m.i32(64);
+            let fzero = s.m.f32(0);
+
+            // (a) Add(LShr(Add(Table, 32), 5), 3)
+            let tbl_plus_32 = s.m.bin(b, Bin::Add, tbl_base, c32);
+            let tbl_idx = s.m.bin(b, Bin::LShr, tbl_plus_32, five);
+            let post_add = s.m.bin(b, Bin::Add, tbl_idx, c3);
+            let h0 = s.heap_handle(b, post_add, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h0, fzero);
+
+            // (b) LShr(Or(Add(Table, 32), 16), 5) (sub-32 disjoint bit OR on aligned table base)
+            let bytes_or = s.m.bin(b, Bin::Or, tbl_plus_32, c16);
+            let idx_bytes_or = s.m.bin(b, Bin::LShr, bytes_or, five);
+            let h1 = s.heap_handle(b, idx_bytes_or, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h1, fzero);
+
+            // (c) Or(Add(LShr(Add(Table, 32), 5), 3), 1) (power-of-two <= 64 parity-independent OR)
+            let idx_or = s.m.bin(b, Bin::Or, post_add, c1);
+            let h2 = s.heap_handle(b, idx_or, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h2, fzero);
+
+            // (d) Direct RootConstant
+            let h3 = s.heap_handle(b, rc, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h3, fzero);
+
+            // (e) Add(RootConstant, 3)
+            let rc_add = s.m.bin(b, Bin::Add, rc, c3);
+            let h4 = s.heap_handle(b, rc_add, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h4, fzero);
+
+            // (f) LShr(Add(RootConstant, 64), 5)
+            let rc_bytes = s.m.bin(b, Bin::Add, rc, c64);
+            let rc_shifted = s.m.bin(b, Bin::LShr, rc_bytes, five);
+            let h5 = s.heap_handle(b, rc_shifted, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h5, fzero);
+        });
+        assert_eq!(classify_heap_access(&dxil_ok, &user_data), StageHeapAccess::none());
+
+        // Negative controls: unsound patterns must remain unbounded.
+        // 1. Negative post-shift add: Add(LShr(Table, 5), -1).
+        let dxil_neg_add = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let cbv = s.user_data_handle();
+            let zero = s.m.i32(0);
+            let fzero = s.m.f32(0);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, zero]);
+            let tbl_base = s.m.extract(b, row, 0);
+            let five = s.m.i32(5);
+            let neg1 = s.m.i32(u32::MAX);
+            let tbl_idx = s.m.bin(b, Bin::LShr, tbl_base, five);
+            let bad = s.m.bin(b, Bin::Add, tbl_idx, neg1);
+            let h = s.heap_handle(b, bad, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h, fzero);
+        });
+        assert!(classify_heap_access(&dxil_neg_add, &user_data).unbounded_buffers);
+
+        // 2. Non-power-of-two Or(LShr(Table, 5), 3).
+        let dxil_bad_or = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let cbv = s.user_data_handle();
+            let zero = s.m.i32(0);
+            let fzero = s.m.f32(0);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, zero]);
+            let tbl_base = s.m.extract(b, row, 0);
+            let five = s.m.i32(5);
+            let c3 = s.m.i32(3);
+            let tbl_idx = s.m.bin(b, Bin::LShr, tbl_base, five);
+            let bad = s.m.bin(b, Bin::Or, tbl_idx, c3);
+            let h = s.heap_handle(b, bad, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h, fzero);
+        });
+        assert!(classify_heap_access(&dxil_bad_or, &user_data).unbounded_buffers);
+
+        // 3. Out-of-range table-bytes Or(Table, 32) (bit 5 of table_base is not known 0).
+        let dxil_bad_byte_or = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let cbv = s.user_data_handle();
+            let zero = s.m.i32(0);
+            let fzero = s.m.f32(0);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, zero]);
+            let tbl_base = s.m.extract(b, row, 0);
+            let five = s.m.i32(5);
+            let c32 = s.m.i32(32);
+            let bad_bytes = s.m.bin(b, Bin::Or, tbl_base, c32);
+            let bad = s.m.bin(b, Bin::LShr, bad_bytes, five);
+            let h = s.heap_handle(b, bad, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h, fzero);
+        });
+        assert!(classify_heap_access(&dxil_bad_byte_or, &user_data).unbounded_buffers);
+
+        // 4. Sentinel RootType::Constants slot >= 64 must not be treated as a bounded root constant.
+        let dxil_bad_slot = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            let cbv = s.user_data_handle();
+            let zero = s.m.i32(0);
+            let fzero = s.m.f32(0);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, zero]);
+            let bad_rc = s.m.extract(b, row, 2);
+            let h = s.heap_handle(b, bad_rc, false, false, (11 | 0x1000, 0));
+            emit_raw_store(s, h, fzero);
+        });
+        assert!(classify_heap_access(&dxil_bad_slot, &user_data).unbounded_buffers);
     }
 }

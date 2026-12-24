@@ -2244,7 +2244,7 @@ fn plan_with_mode_scratch<'d, 'r>(
 fn dispatch_has_buf_writes(d: &Dispatch<'_, Metal>, unknown: bool) -> bool {
     let access = d.heap_access;
     if access.unbounded_buffer_writes()
-        || access.untracked_resources
+        || access.untracked_writes
         || !access.ranges_complete
         || unknown
     {
@@ -2822,10 +2822,28 @@ fn push_slot_interval(heap: &Heap, index: usize, writes: bool, out: &mut Interva
 fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
     let access = d.heap_access;
     // Bindless buffer reads (`unbounded_buffers`) and read-only root `View::Srv`
-    // (`untracked_resources && !untracked_writes`) are not writes; fail closed only on writable
-    // untracked roots (`untracked_writes`: root `View::Uav` / `lock_words`) or unbounded UAV writes.
-    if access.untracked_writes || access.unbounded_buffer_writes() || !access.ranges_complete {
+    // (`untracked_resources && !untracked_writes`) are not writes; writable root `View::Uav`
+    // buffers (`untracked_writes`) contribute their exact backing pool GPU-VA spans from
+    // `d.resources`, failing closed if `d.resources` has no non-empty backing buffer.
+    if access.unbounded_buffer_writes() || !access.ranges_complete {
         return false;
+    }
+    if access.untracked_writes {
+        if d.resources.is_empty() {
+            return false;
+        }
+        let mut pushed_any = false;
+        for buf in &d.resources {
+            let start = buf.buf.gpuAddress();
+            let len = buf.buf.length() as u64;
+            if start != 0 && len != 0 {
+                out.push(start, start.saturating_add(len), true);
+                pushed_any = true;
+            }
+        }
+        if !pushed_any {
+            return false;
+        }
     }
     let Some(heap) = d.heaps.resource else {
         return true;
@@ -3539,13 +3557,13 @@ fn resolve_tex_resource_barrier_plan(
     }
     // Match overlapping `next` typed-buffer read views against all raw-buffer write intervals
     // since the last full `MTLBarrierScope::Textures` flush (`raw_buf_prior`); if any dispatch
-    // has writable untracked root buffers or non-exact ranges, include all bounded `next`
-    // typed-buffer read views conservatively.
+    // fails closed in `collect_write_intervals`, include all bounded `next` typed-buffer read
+    // views conservatively.
     let mut prior_writes = IntervalSet::default();
     let mut prior_writes_exact = next_reads_typed && (!tex_only_scope || l1_raw_buf_start.is_some());
     if prior_writes_exact {
         for &(d, _) in raw_buf_prior {
-            if d.heap_access.untracked_writes || !collect_write_intervals(d, &mut prior_writes) {
+            if !collect_write_intervals(d, &mut prior_writes) {
                 prior_writes_exact = false;
                 break;
             }
@@ -12992,10 +13010,11 @@ mod tests {
         let (p1, p2) = make_test_pipelines(&metal);
         let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
         let (pool, base) = metal.host_buffer(4096).unwrap();
+        let (disjoint_pool, _) = metal.host_buffer(4096).unwrap();
         // SAFETY: `base` backs `pool` for 4096 bytes.
         let typed_ptr = unsafe { base.add(256) };
         // Slot 0: raw buffer in heap; Slot 1: typed SRV reading a disjoint offset of `pool`
-        // (simulating a root UAV writing `typed_ptr` via `d.resources` + `untracked_resources`).
+        // (simulating a root UAV writing `pool` vs a disjoint pool via `d.resources`).
         metal.write_buffer(&heap, 0, &pool, base, 64);
         assert!(metal.write_typed_buffer(
             &heap,
@@ -13006,7 +13025,7 @@ mod tests {
             Format::R32Float,
             false,
         ));
-        let resolve = pool_resolver(&[&pool]);
+        let resolve = pool_resolver(&[&pool, &disjoint_pool]);
 
         let r0_w = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
         let r1_r = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
@@ -13041,9 +13060,21 @@ mod tests {
             count: Option::None,
             barrier_before: None,
         };
-        let d_untracked = mk_writer(true, true, vec![&pool]);
+        let d_empty = mk_writer(true, true, Vec::new());
+        let d_aliasing = mk_writer(true, true, vec![&pool]);
+        let d_disjoint = mk_writer(true, true, vec![&disjoint_pool]);
         let d_root_srv = mk_writer(true, false, vec![&pool]);
         let d_tracked = mk_writer(false, false, Vec::new());
+        let mut d_ro_srv = mk_writer(true, false, vec![&pool]);
+        d_ro_srv.heap_access.ranges = &[];
+        assert!(
+            !dispatch_has_buf_writes(&d_ro_srv, false),
+            "read-only root View::Srv (untracked_resources && !untracked_writes) must not report buffer writes"
+        );
+        assert!(
+            dispatch_has_buf_writes(&d_aliasing, false),
+            "writable root View::Uav (untracked_writes) must report buffer writes"
+        );
         let mk_typed_read = || Dispatch {
             pipeline: &p2,
             root: RootArgs::default(),
@@ -13076,27 +13107,49 @@ mod tests {
         };
         let d_typed_read = mk_typed_read();
 
-        let mut iv = IntervalSet::default();
+        let mut iv_empty = IntervalSet::default();
         assert!(
-            !collect_write_intervals(&d_untracked, &mut iv),
-            "untracked_writes (root UAV) must fail closed in collect_write_intervals"
+            !collect_write_intervals(&d_empty, &mut iv_empty),
+            "negative control: untracked_writes with empty d.resources must fail closed"
         );
+        let mut iv_aliasing = IntervalSet::default();
         assert!(
-            collect_write_intervals(&d_root_srv, &mut iv),
+            collect_write_intervals(&d_aliasing, &mut iv_aliasing),
+            "root View::Uav with aliasing pool extracts backing pool span"
+        );
+        let mut iv_disjoint = IntervalSet::default();
+        assert!(
+            collect_write_intervals(&d_disjoint, &mut iv_disjoint),
+            "positive control: root View::Uav with disjoint pool extracts exact backing pool span"
+        );
+        let mut iv_srv = IntervalSet::default();
+        assert!(
+            collect_write_intervals(&d_root_srv, &mut iv_srv),
             "positive control: read-only root View::Srv (untracked_resources && !untracked_writes) keeps exact write intervals"
         );
+        let mut iv_tracked = IntervalSet::default();
         assert!(
-            collect_write_intervals(&d_tracked, &mut iv),
+            collect_write_intervals(&d_tracked, &mut iv_tracked),
             "positive control: tracked disjoint raw write succeeds in collect_write_intervals"
         );
 
-        let prev_untracked = [(&d_untracked, None)];
+        let prev_empty = [(&d_empty, None)];
+        let prev_aliasing = [(&d_aliasing, None)];
+        let prev_disjoint = [(&d_disjoint, None)];
         let prev_root_srv = [(&d_root_srv, None)];
         let prev_tracked = [(&d_tracked, None)];
         let next_wave = [(&d_typed_read, Title)];
         assert!(
-            !synthetic_raw_waw_safe_despite_wave_tex(&prev_untracked, &next_wave, false),
-            "prior untracked root UAV write must fail closed against next typed-buffer SRV"
+            !synthetic_raw_waw_safe_despite_wave_tex(&prev_empty, &next_wave, false),
+            "empty-resources untracked root UAV write must fail closed against next typed-buffer SRV"
+        );
+        assert!(
+            !synthetic_raw_waw_safe_despite_wave_tex(&prev_aliasing, &next_wave, false),
+            "aliasing root UAV pool span must overlap next typed-buffer SRV and keep hazard"
+        );
+        assert!(
+            synthetic_raw_waw_safe_despite_wave_tex(&prev_disjoint, &next_wave, false),
+            "positive control: disjoint root UAV pool span has zero overlap with next typed-buffer SRV"
         );
         assert!(
             synthetic_raw_waw_safe_despite_wave_tex(&prev_root_srv, &next_wave, false),
@@ -13124,22 +13177,56 @@ mod tests {
         );
         assert_eq!(planned_srv.planned_scope[1], PlannedScope::Buffers);
 
-        let chain_untracked = [d_untracked, mk_typed_read()];
-        let (planned, _) = plan_with_mode(
+        let chain_disjoint = [d_disjoint, mk_typed_read()];
+        let (planned_disjoint, _) = plan_with_mode(
             &metal,
-            &chain_untracked,
+            &chain_disjoint,
             true,
             true,
             DependencyMode::Off,
             dispatch_unbounded_buffers,
             &resolve,
         );
-        assert_eq!(planned.active[1].1, Title);
+        assert_eq!(planned_disjoint.active[1].1, Title);
         assert!(
-            !planned.buffer_only_synthetic[1],
-            "untracked prior write -> typed SRV must keep full Buffers|Textures (not buffer_only_synthetic)"
+            planned_disjoint.buffer_only_synthetic[1],
+            "disjoint root UAV pool -> typed SRV must narrow to Buffers"
         );
-        assert_eq!(planned.planned_scope[1], PlannedScope::Full);
+        assert_eq!(planned_disjoint.planned_scope[1], PlannedScope::Buffers);
+
+        let chain_empty = [d_empty, mk_typed_read()];
+        let (planned_empty, _) = plan_with_mode(
+            &metal,
+            &chain_empty,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_empty.active[1].1, Title);
+        assert!(
+            !planned_empty.buffer_only_synthetic[1],
+            "empty-resources untracked root UAV -> typed SRV must fail closed to Full"
+        );
+        assert_eq!(planned_empty.planned_scope[1], PlannedScope::Full);
+
+        let chain_aliasing = [d_aliasing, mk_typed_read()];
+        let (planned_aliasing, _) = plan_with_mode(
+            &metal,
+            &chain_aliasing,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned_aliasing.active[1].1, Title);
+        assert!(
+            !planned_aliasing.buffer_only_synthetic[1],
+            "aliasing root UAV pool -> typed SRV must keep full Buffers|Textures"
+        );
+        assert_eq!(planned_aliasing.planned_scope[1], PlannedScope::Full);
     }
 
     #[test]

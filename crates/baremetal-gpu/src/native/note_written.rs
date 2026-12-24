@@ -26,6 +26,7 @@ pub(super) fn uav_table_slot_mask(binding: Option<&Binding>) -> Option<u16> {
             {
                 return None;
             }
+            StageHeapElem::RootConstant { writes: true, .. } => return None,
             _ => {}
         }
     }

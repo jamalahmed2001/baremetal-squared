@@ -1274,6 +1274,9 @@ pub enum StageHeapElem {
     Pairs { writes: bool },
     /// A root SRV/UAV heap index filled into this user-data dword at submit.
     RootPair { dword: u32, writes: bool },
+    /// Heap index loaded from root constants at `(slot, dword)`, optionally offset in bytes and
+    /// shifted right by 5 (`byte_shift`), or offset directly in descriptor indices.
+    RootConstant { slot: u8, dword: u8, byte_shift: bool, offset: u32, writes: bool },
     /// Fixed constant heap index `index`.
     Fixed { index: u32, writes: bool },
 }
@@ -1407,8 +1410,6 @@ impl Binding {
         // Prefer a proven texture/buffer split from either classifier. Fail closed to buffers
         // only when an unbounded access is unannotated/unknown — never treat texture-only
         // bindless as `unbounded_buffers` just because list/shader index resolvers disagree.
-        let info_had_unbounded_buf =
-            info.heap_access.unbounded && info.heap_access.unbounded_buffers;
         let mut heap_access = info.heap_access;
         let mut unbounded_buffer_writes = info.unbounded_buffer_writes;
         let mut unbounded_texture_writes = info.unbounded_texture_writes;
@@ -1431,11 +1432,8 @@ impl Binding {
         } else {
             (heap_access.unbounded_textures, heap_access.unbounded_buffers)
         };
-        let shader_added_unbounded_buf = shader_access.any_unbounded()
-            && shader_access.unbounded_buffers
-            && !info_had_unbounded_buf;
         let unbounded_typed_buffers = info.typed_buffers
-            && (info.unbounded_typed_buffers || (unbounded_buffers && shader_added_unbounded_buf));
+            && (info.unbounded_typed_buffers || shader_access.unbounded_typed_buffers);
         let unbounded_write_mask = if !heap_access.unbounded_writes {
             0
         } else {
@@ -1713,16 +1711,23 @@ fn decode_signed(raw: u64) -> i64 {
 
 fn dedup_stage_elems(elems: &mut Vec<StageHeapElem>) {
     let key = |e: &StageHeapElem| match *e {
-        StageHeapElem::Table { slot, offset, writes } => (0u8, slot, offset, !writes),
-        StageHeapElem::Pairs { writes } => (1, 0, 0, !writes),
-        StageHeapElem::RootPair { dword, writes } => (1, 1, dword, !writes),
-        StageHeapElem::Fixed { index, writes } => (2, 0, index, !writes),
+        StageHeapElem::Table { slot, offset, writes } => (0u8, slot, 0u16, offset, !writes),
+        StageHeapElem::Pairs { writes } => (1, 0, 0, 0, !writes),
+        StageHeapElem::RootPair { dword, writes } => (1, 1, 0, dword, !writes),
+        StageHeapElem::Fixed { index, writes } => (2, 0, 0, index, !writes),
+        StageHeapElem::RootConstant { slot, dword, byte_shift, offset, writes } => (
+            3,
+            slot,
+            u16::from(dword) | (u16::from(byte_shift) << 8),
+            offset,
+            !writes,
+        ),
     };
     elems.sort_unstable_by_key(key);
     elems.dedup_by(|b, a| {
         let ka = key(a);
         let kb = key(b);
-        (ka.0, ka.1, ka.2) == (kb.0, kb.1, kb.2)
+        (ka.0, ka.1, ka.2, ka.3) == (kb.0, kb.1, kb.2, kb.3)
     });
 }
 
@@ -2519,6 +2524,10 @@ fn scan_dxil_info(
                                     eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
                                         & eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?,
                                 ),
+                                Node::Or(a, b) => Some(
+                                    eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
+                                        | eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?,
+                                ),
                                 Node::LShr(a, b) => {
                                     let s = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
                                     (s < 32).then(|| {
@@ -2571,6 +2580,116 @@ fn scan_dxil_info(
                                     let k = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
                                     Some((slot, off.wrapping_sub(k)))
                                 }
+                                Node::Or(a, b) => {
+                                    if let (Some((slot, off)), Some(k)) = (
+                                        eval_table_bytes(a, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) && (off & k) == 0 && k < 32
+                                    {
+                                        Some((slot, off | k))
+                                    } else if let (Some(k), Some((slot, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_table_bytes(b, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                    ) && (off & k) == 0 && k < 32
+                                    {
+                                        Some((slot, off | k))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        fn eval_table_index(
+                            v: u32,
+                            depth: u8,
+                            user_data: &[baremetal_shader::emit::UserData],
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                        ) -> Option<(u8, u32)> {
+                            if depth > 16 {
+                                return None;
+                            }
+                            let n = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())?;
+                            match n {
+                                Node::LShr(addr, shift)
+                                    if eval_const(shift, depth + 1, value_base, const_int, inst_base, nodes)
+                                        == Some(5) =>
+                                {
+                                    let (slot, byte_off) = eval_table_bytes(
+                                        addr, depth + 1, user_data, value_base, const_int, inst_base, nodes,
+                                    )?;
+                                    ((byte_off as i32) >= 0).then_some((slot, byte_off >> 5))
+                                }
+                                Node::Add(a, b) => {
+                                    if let (Some((slot, off)), Some(k)) = (
+                                        eval_table_index(a, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, off.checked_add(k)?))
+                                    } else if let (Some(k), Some((slot, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_table_index(b, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, off.checked_add(k)?))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        fn eval_root_const_add(
+                            v: u32,
+                            depth: u8,
+                            user_data: &[baremetal_shader::emit::UserData],
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                        ) -> Option<(u8, u8, u32)> {
+                            if depth > 16 {
+                                return None;
+                            }
+                            let n = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())?;
+                            match n {
+                                Node::UserDword(ud_idx) => user_data
+                                    .iter()
+                                    .find(|u| {
+                                        u.index == ud_idx
+                                            && u.root == RootType::Constants
+                                            && u.slot < 64
+                                    })
+                                    .and_then(|u| u8::try_from(u.dword).ok().map(|dw| (u.slot, dw, 0))),
+                                Node::Add(a, b) => {
+                                    if let (Some((slot, dword, off)), Some(k)) = (
+                                        eval_root_const_add(
+                                            a, depth + 1, user_data, value_base, const_int, inst_base, nodes,
+                                        ),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, dword, off.checked_add(k)?))
+                                    } else if let (Some(k), Some((slot, dword, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_root_const_add(
+                                            b, depth + 1, user_data, value_base, const_int, inst_base, nodes,
+                                        ),
+                                    ) && (k as i32) >= 0
+                                    {
+                                        Some((slot, dword, off.checked_add(k)?))
+                                    } else {
+                                        None
+                                    }
+                                }
                                 _ => None,
                             }
                         }
@@ -2619,8 +2738,26 @@ fn scan_dxil_info(
                                             && matches!(node_b, Some(Node::PairIndex)));
                                     if is_pair_plus_one {
                                         out.push(StageHeapElem::Pairs { writes });
+                                        true
+                                    } else if let Some((slot, offset)) = eval_table_index(
+                                        v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                    ) {
+                                        out.push(StageHeapElem::Table { slot, offset, writes });
+                                        true
+                                    } else if let Some((slot, dword, offset)) = eval_root_const_add(
+                                        v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                    ) {
+                                        out.push(StageHeapElem::RootConstant {
+                                            slot,
+                                            dword,
+                                            byte_shift: false,
+                                            offset,
+                                            writes,
+                                        });
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    is_pair_plus_one
                                 }
                                 Node::UserDword(ud_idx) => {
                                     let is_root_pair = user_data.iter().any(|u| {
@@ -2630,21 +2767,71 @@ fn scan_dxil_info(
                                     });
                                     if is_root_pair {
                                         out.push(StageHeapElem::RootPair { dword: ud_idx, writes });
+                                        true
+                                    } else if let Some((slot, dword, offset)) = eval_root_const_add(
+                                        v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                    ) {
+                                        out.push(StageHeapElem::RootConstant {
+                                            slot,
+                                            dword,
+                                            byte_shift: false,
+                                            offset,
+                                            writes,
+                                        });
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    is_root_pair
                                 }
                                 Node::LShr(addr, shift)
                                     if eval_const(shift, 0, value_base, const_int, inst_base, nodes) == Some(5) =>
                                 {
-                                    if let Some((slot, byte_off)) = eval_table_bytes(
+                                    if let Some((slot, offset)) = eval_table_index(
+                                        v, 0, user_data, value_base, const_int, inst_base, nodes,
+                                    ) {
+                                        out.push(StageHeapElem::Table { slot, offset, writes });
+                                        true
+                                    } else if let Some((slot, dword, byte_off)) = eval_root_const_add(
                                         addr, 0, user_data, value_base, const_int, inst_base, nodes,
                                     ) && (byte_off as i32) >= 0
                                     {
-                                        out.push(StageHeapElem::Table {
+                                        out.push(StageHeapElem::RootConstant {
                                             slot,
-                                            offset: byte_off >> 5,
+                                            dword,
+                                            byte_shift: true,
+                                            offset: byte_off,
                                             writes,
                                         });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Node::Or(a, b) => {
+                                    let pair = if let (Some((slot, off)), Some(k)) = (
+                                        eval_table_index(
+                                            a, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        ),
+                                        eval_const(b, 0, value_base, const_int, inst_base, nodes),
+                                    ) {
+                                        Some((slot, off, k))
+                                    } else if let (Some(k), Some((slot, off))) = (
+                                        eval_const(a, 0, value_base, const_int, inst_base, nodes),
+                                        eval_table_index(
+                                            b, 0, user_data, value_base, const_int, inst_base, nodes,
+                                        ),
+                                    ) {
+                                        Some((slot, off, k))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((slot, off, k)) = pair
+                                        && k.is_power_of_two()
+                                        && k <= 64
+                                        && let Some(off_hi) = off.checked_add(k)
+                                    {
+                                        out.push(StageHeapElem::Table { slot, offset: off, writes });
+                                        out.push(StageHeapElem::Table { slot, offset: off_hi, writes });
                                         true
                                     } else {
                                         false
@@ -5274,11 +5461,15 @@ mod dxil_scanner_tests {
     const TY_FN_ANNOTATE: u64 = 8;
     const TY_FN_RES_NONVOID: u64 = 9;
     const TY_FN_RES_VOID: u64 = 10;
+    const TY_BIND: u64 = 11;
+    const TY_FN_CREATE_BIND: u64 = 12;
 
     enum TestInst {
         Alloca { ty: u64, size: u64 },
         Store { ptr: u64, val: u64 },
         Load { ptr: u64, ty: u64 },
+        Bin { op: u64, lhs: u64, rhs: u64 },
+        Extract { agg: u64, idx: u64 },
         Call { fn_ty: u64, callee: u64, args: Vec<u64>, is_void: bool },
     }
 
@@ -5286,17 +5477,28 @@ mod dxil_scanner_tests {
         funcs: Vec<(String, u64, bool)>,
         i32_consts: Vec<u32>,
         props_consts: Vec<u32>,
+        bind_consts: Vec<(u32, u32, u8)>,
         insts: Vec<TestInst>,
         next_inst: u64,
         inst_base: u64,
         bool_false: u64,
         bool_true: u64,
         props_base: u64,
+        bind_base: u64,
         const_base: u64,
     }
 
     impl MiniDxil {
         fn new(decls: &[(&str, u64)], extra_i32s: &[u32], props: &[u32]) -> Self {
+            Self::new_with_binds(decls, extra_i32s, props, &[])
+        }
+
+        fn new_with_binds(
+            decls: &[(&str, u64)],
+            extra_i32s: &[u32],
+            props: &[u32],
+            binds: &[(u32, u32, u8)],
+        ) -> Self {
             let mut funcs = vec![("main".to_string(), TY_FN_MAIN, true)];
             for &(name, fty) in decls {
                 funcs.push((name.to_string(), fty, false));
@@ -5307,21 +5509,31 @@ mod dxil_scanner_tests {
                     i32_consts.push(v);
                 }
             }
+            for &(lo, sp, cl) in binds {
+                for v in [lo, sp, u32::from(cl)] {
+                    if !i32_consts.contains(&v) {
+                        i32_consts.push(v);
+                    }
+                }
+            }
             let const_base = funcs.len() as u64;
             let bool_false = const_base + i32_consts.len() as u64;
             let bool_true = bool_false + 1;
             let props_base = bool_true + 1;
-            let inst_base = props_base + props.len() as u64;
+            let bind_base = props_base + props.len() as u64;
+            let inst_base = bind_base + binds.len() as u64;
             Self {
                 funcs,
                 i32_consts,
                 props_consts: props.to_vec(),
+                bind_consts: binds.to_vec(),
                 insts: Vec::new(),
                 next_inst: inst_base,
                 inst_base,
                 bool_false,
                 bool_true,
                 props_base,
+                bind_base,
                 const_base,
             }
         }
@@ -5340,6 +5552,11 @@ mod dxil_scanner_tests {
             self.props_base + idx as u64
         }
 
+        fn c_bind(&self, b: (u32, u32, u8)) -> u64 {
+            let idx = self.bind_consts.iter().position(|&x| x == b).expect("bind const");
+            self.bind_base + idx as u64
+        }
+
         fn alloca(&mut self, ty: u64) -> u64 {
             let id = self.next_inst;
             let one = self.c_i32(1);
@@ -5355,6 +5572,20 @@ mod dxil_scanner_tests {
         fn load(&mut self, ptr: u64, ty: u64) -> u64 {
             let id = self.next_inst;
             self.insts.push(TestInst::Load { ptr, ty });
+            self.next_inst += 1;
+            id
+        }
+
+        fn bin(&mut self, op: u64, lhs: u64, rhs: u64) -> u64 {
+            let id = self.next_inst;
+            self.insts.push(TestInst::Bin { op, lhs, rhs });
+            self.next_inst += 1;
+            id
+        }
+
+        fn extract(&mut self, agg: u64, idx: u64) -> u64 {
+            let id = self.next_inst;
+            self.insts.push(TestInst::Extract { agg, idx });
             self.next_inst += 1;
             id
         }
@@ -5379,7 +5610,7 @@ mod dxil_scanner_tests {
 
             // TYPE_BLOCK
             w.enter(17, 4);
-            w.record(1, &[11]);
+            w.record(1, &[13]);
             w.record(2, &[]); // 0: void
             w.record(7, &[32]); // 1: i32
             w.record(7, &[1]); // 2: i1
@@ -5394,6 +5625,9 @@ mod dxil_scanner_tests {
             w.record(21, &[0, TY_HANDLE, TY_I32, TY_HANDLE, TY_PROPS]); // 8: annotateHandle
             w.record(21, &[0, TY_I32, TY_I32, TY_HANDLE, TY_I32]); // 9: res non-void
             w.record(21, &[0, TY_VOID, TY_I32, TY_HANDLE, TY_I32]); // 10: res void
+            w.record(19, &chars("dx.types.ResBind"));
+            w.record(20, &[0, TY_I32, TY_I32, TY_I32, TY_I32]); // 11: dx.types.ResBind
+            w.record(21, &[0, TY_HANDLE, TY_I32, TY_BIND, TY_I32, TY_I1]); // 12: createHandleFromBinding
             w.exit();
 
             for &(_, fty, has_body) in &self.funcs {
@@ -5415,6 +5649,15 @@ mod dxil_scanner_tests {
                 for &p0 in &self.props_consts {
                     let p0_id = self.c_i32(p0);
                     w.record(7, &[p0_id, zero]);
+                }
+            }
+            if !self.bind_consts.is_empty() {
+                w.record(1, &[TY_BIND]);
+                for &(lo, sp, cl) in &self.bind_consts {
+                    let lo_id = self.c_i32(lo);
+                    let sp_id = self.c_i32(sp);
+                    let cl_id = self.c_i32(u32::from(cl));
+                    w.record(7, &[lo_id, lo_id, sp_id, cl_id]);
                 }
             }
             w.exit();
@@ -5443,6 +5686,14 @@ mod dxil_scanner_tests {
                     }
                     TestInst::Load { ptr, ty } => {
                         w.record(20, &[inst_id - ptr, ty, 3, 0]);
+                        inst_id += 1;
+                    }
+                    TestInst::Bin { op, lhs, rhs } => {
+                        w.record(2, &[inst_id - lhs, inst_id - rhs, op]);
+                        inst_id += 1;
+                    }
+                    TestInst::Extract { agg, idx } => {
+                        w.record(26, &[inst_id - agg, idx]);
                         inst_id += 1;
                     }
                     TestInst::Call { fn_ty, callee, args, is_void } => {
@@ -5792,6 +6043,180 @@ mod dxil_scanner_tests {
         assert!(!binding.writes_textures);
         assert!(!binding.effective_unbounded_textures());
         assert!(binding.effective_unbounded_buffers());
+    }
+
+    #[test]
+    fn dxil_post_shift_add_sound_or_and_root_constant_resolve_bounded() {
+        use baremetal_shader::RootType;
+        use baremetal_shader::emit::{USER_DATA_SPACE, UserData};
+
+        let user_data = vec![
+            UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 1, slot: 2, root: RootType::Constants, dword: 3 },
+        ];
+        let mut m = MiniDxil::new_with_binds(
+            &[
+                ("dx.op.createHandleFromBinding", TY_FN_CREATE_BIND),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.cbufferLoadLegacy.i32", TY_FN_RES_NONVOID),
+                ("dx.op.rawBufferStore.f32", TY_FN_RES_VOID),
+            ],
+            &[3, 5, 16, 32, 59, 64, 140, 216, 217, 218],
+            &[11, 11 | 0x1000, 13],
+            &[(0, USER_DATA_SPACE, 2)],
+        );
+        let z = m.c_i32(0);
+        let cbv_raw = m
+            .call(
+                "dx.op.createHandleFromBinding",
+                vec![m.c_i32(217), m.c_bind((0, USER_DATA_SPACE, 2)), z, m.bool_false],
+            )
+            .unwrap();
+        let cbv = m
+            .call("dx.op.annotateHandle", vec![m.c_i32(216), cbv_raw, m.c_props(13)])
+            .unwrap();
+        let row = m.call("dx.op.cbufferLoadLegacy.i32", vec![m.c_i32(59), cbv, z]).unwrap();
+        let tbl_base = m.extract(row, 0);
+        let rc = m.extract(row, 1);
+
+        // (a) Add(LShr(Add(Table, 32), 5), 3) -> Table { slot: 0, offset: 4, writes: false }
+        let tbl_p32 = m.bin(0, tbl_base, m.c_i32(32));
+        let tbl_idx = m.bin(8, tbl_p32, m.c_i32(5));
+        let post_add = m.bin(0, tbl_idx, m.c_i32(3));
+        let h0 = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), post_add, m.bool_false, m.bool_false])
+            .unwrap();
+        let _ = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h0, m.c_props(11)]);
+
+        // (b) LShr(Or(Add(Table, 32), 16), 5) -> Table { slot: 0, offset: 1, writes: false }
+        let bytes_or = m.bin(11, tbl_p32, m.c_i32(16));
+        let idx_bytes_or = m.bin(8, bytes_or, m.c_i32(5));
+        let h1 = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), idx_bytes_or, m.bool_false, m.bool_false])
+            .unwrap();
+        let _ = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h1, m.c_props(11)]);
+
+        // (c) Or(post_add, 1) -> BOTH Table(0, 4) and Table(0, 5)
+        let idx_or = m.bin(11, post_add, m.c_i32(1));
+        let h2 = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), idx_or, m.bool_false, m.bool_false])
+            .unwrap();
+        let _ = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h2, m.c_props(11)]);
+
+        // (d) Direct RootConstant
+        let h3 = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), rc, m.bool_false, m.bool_false])
+            .unwrap();
+        let _ = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h3, m.c_props(11)]);
+
+        // (e) Add(RootConstant, 3)
+        let rc_add = m.bin(0, rc, m.c_i32(3));
+        let h4 = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), rc_add, m.bool_false, m.bool_false])
+            .unwrap();
+        let _ = m.call("dx.op.annotateHandle", vec![m.c_i32(216), h4, m.c_props(11)]);
+
+        // (f) LShr(Add(RootConstant, 64), 5) with rawBufferStore -> byte_shift: true, writes: true
+        let rc_bytes = m.bin(0, rc, m.c_i32(64));
+        let rc_shifted = m.bin(8, rc_bytes, m.c_i32(5));
+        let h5_raw = m
+            .call("dx.op.createHandleFromHeap", vec![m.c_i32(218), rc_shifted, m.bool_false, m.bool_false])
+            .unwrap();
+        let h5 = m
+            .call("dx.op.annotateHandle", vec![m.c_i32(216), h5_raw, m.c_props(11 | 0x1000)])
+            .unwrap();
+        let _ = m.call("dx.op.rawBufferStore.f32", vec![m.c_i32(140), h5, z]);
+
+        let dxil = m.build();
+        let info = analyze_dxil(&dxil, &user_data, true);
+        assert!(!info.heap_access.unbounded, "all 6 patterns must resolve statically bounded");
+        assert!(!info.heap_access.unbounded_writes);
+        assert_eq!(
+            info.heap_access.bounded,
+            vec![
+                StageHeapElem::Table { slot: 0, offset: 1, writes: false },
+                StageHeapElem::Table { slot: 0, offset: 4, writes: false },
+                StageHeapElem::Table { slot: 0, offset: 5, writes: false },
+                StageHeapElem::RootConstant { slot: 2, dword: 3, byte_shift: false, offset: 0, writes: false },
+                StageHeapElem::RootConstant { slot: 2, dword: 3, byte_shift: false, offset: 3, writes: false },
+                StageHeapElem::RootConstant { slot: 2, dword: 3, byte_shift: true, offset: 64, writes: true },
+            ]
+        );
+
+        let mut hs = host_cs(dxil);
+        hs.user_data = user_data.clone();
+        let binding = Binding::of(&hs);
+        assert!(!binding.heap_access.unbounded);
+        assert!(!binding.effective_unbounded_buffers());
+        assert!(!binding.effective_unbounded_textures());
+
+        // Negative control 1: non-power-of-two Or(LShr(Table, 5), 3) must remain unbounded.
+        let mut bad_or = MiniDxil::new_with_binds(
+            &[
+                ("dx.op.createHandleFromBinding", TY_FN_CREATE_BIND),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.cbufferLoadLegacy.i32", TY_FN_RES_NONVOID),
+            ],
+            &[3, 5, 59, 216, 217, 218],
+            &[11, 13],
+            &[(0, USER_DATA_SPACE, 2)],
+        );
+        let z = bad_or.c_i32(0);
+        let cbv_raw = bad_or
+            .call(
+                "dx.op.createHandleFromBinding",
+                vec![bad_or.c_i32(217), bad_or.c_bind((0, USER_DATA_SPACE, 2)), z, bad_or.bool_false],
+            )
+            .unwrap();
+        let cbv = bad_or
+            .call("dx.op.annotateHandle", vec![bad_or.c_i32(216), cbv_raw, bad_or.c_props(13)])
+            .unwrap();
+        let row = bad_or.call("dx.op.cbufferLoadLegacy.i32", vec![bad_or.c_i32(59), cbv, z]).unwrap();
+        let tbl_base = bad_or.extract(row, 0);
+        let tbl_idx = bad_or.bin(8, tbl_base, bad_or.c_i32(5));
+        let bad_idx = bad_or.bin(11, tbl_idx, bad_or.c_i32(3));
+        let h_bad = bad_or
+            .call("dx.op.createHandleFromHeap", vec![bad_or.c_i32(218), bad_idx, bad_or.bool_false, bad_or.bool_false])
+            .unwrap();
+        let _ = bad_or.call("dx.op.annotateHandle", vec![bad_or.c_i32(216), h_bad, bad_or.c_props(11)]);
+        let bad_info = analyze_dxil(&bad_or.build(), &user_data, true);
+        assert!(bad_info.heap_access.unbounded && bad_info.heap_access.unbounded_buffers);
+
+        // Positive control for Fix 3: bounded TypedBuffer (kind 10) + dynamic RawBuffer (kind 11)
+        // keeps `typed_buffers = true` and `effective_unbounded_buffers() = true` while keeping
+        // `effective_unbounded_typed_buffers() = false`.
+        let mut mixed = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.bufferLoad.f32", TY_FN_RES_NONVOID),
+            ],
+            &[68, 93, 216, 218],
+            &[10, 11],
+        );
+        let z = mixed.c_i32(0);
+        let tid = mixed.call("dx.op.threadId.i32", vec![mixed.c_i32(93), z]).unwrap();
+        let h_typed_raw = mixed
+            .call("dx.op.createHandleFromHeap", vec![mixed.c_i32(218), z, mixed.bool_false, mixed.bool_false])
+            .unwrap();
+        let h_typed = mixed
+            .call("dx.op.annotateHandle", vec![mixed.c_i32(216), h_typed_raw, mixed.c_props(10)])
+            .unwrap();
+        let _ = mixed.call("dx.op.bufferLoad.f32", vec![mixed.c_i32(68), h_typed, z]);
+        let h_raw = mixed
+            .call("dx.op.createHandleFromHeap", vec![mixed.c_i32(218), tid, mixed.bool_false, mixed.bool_true])
+            .unwrap();
+        let _ = mixed.call("dx.op.annotateHandle", vec![mixed.c_i32(216), h_raw, mixed.c_props(11)]);
+        let mixed_binding = Binding::of(&host_cs(mixed.build()));
+        assert!(mixed_binding.typed_buffers);
+        assert!(mixed_binding.effective_unbounded_buffers());
+        assert!(
+            !mixed_binding.effective_unbounded_typed_buffers(),
+            "dynamic RawBuffer must not poison unbounded_typed_buffers when all TypedBuffers are bounded"
+        );
     }
 }
 

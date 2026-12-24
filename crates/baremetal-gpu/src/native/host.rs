@@ -978,6 +978,21 @@ fn push_stage_heap_ranges_with<B: GraphicsBackend>(
                 p.heap_ranges_complete &= idx == index as usize;
                 push(idx, idx + 1, writes, false);
             }
+            StageHeapElem::RootConstant { slot, dword, byte_shift, offset, writes } => {
+                if let Some(Some(Root::Constants(words))) = root.get(usize::from(slot))
+                    && let Some(&raw) = words.get(usize::from(dword))
+                    && let Some(sum) = raw.checked_add(offset)
+                {
+                    let idx = (if byte_shift { sum >> 5 } else { sum }) as usize;
+                    if idx <= max_idx {
+                        push(idx, idx + 1, writes, false);
+                    } else {
+                        p.heap_ranges_complete = false;
+                    }
+                } else {
+                    p.heap_ranges_complete = false;
+                }
+            }
         }
     }
     if let (Some(writes), Some((count, pairs))) = (pairs_fallback, bound_heap_info) {
@@ -9168,7 +9183,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             bufs.push(buf.clone());
             p.untracked_resources = true;
-            p.untracked_writes = true;
             p.root = std::mem::take(&mut p.root).address(*gpu);
             return Ok(());
         }
@@ -9179,7 +9193,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             c.locks = Some((locks.buf.clone(), gpu));
         }
         p.untracked_resources = true;
-        p.untracked_writes = true;
         p.root = std::mem::take(&mut p.root).address(gpu);
         Ok(())
     }
@@ -10988,7 +11001,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                                 if b.atomic_locks {
                                     untracked = true;
-                                    untracked_writes = true;
                                 }
                                 let root_start = slab.root_bytes.len() as u32;
                                 slab.root_bytes.extend_from_slice(&scratch_root.0);
@@ -11081,7 +11093,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                                 if b.atomic_locks {
                                     untracked = true;
-                                    untracked_writes = true;
                                 }
                                 let root_start = slab.root_bytes.len() as u32;
                                 slab.root_bytes.extend_from_slice(&scratch_root.0);
@@ -11118,7 +11129,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     }
                                     if ps.atomic_locks {
                                         ps_untracked = true;
-                                        ps_untracked_writes = true;
                                     }
                                     needs_heap = ps_needs;
                                     untracked = ps_untracked;

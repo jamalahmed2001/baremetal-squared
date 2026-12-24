@@ -1659,6 +1659,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if to_promote.is_empty() {
             return;
         }
+        let mut writer: Option<B::HeapWriter<'_>> = None;
         for (index, slot) in to_promote {
             let slot_rec: [u8; 12] = slot[..12].try_into().expect("record");
             let v: [u32; 4] = std::array::from_fn(|i| {
@@ -1691,7 +1692,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.cache_mirrors {
                 let mut cache = self.direct_typed_cache.borrow_mut();
                 if let Some((entry, typed)) = cache.get(cache_key, floor) {
-                    self.backend.write_descriptor(&heap.heap, index, entry);
+                    writer
+                        .get_or_insert_with(|| self.backend.begin_heap_writes(&heap.heap))
+                        .write_descriptor(index, entry);
                     heap.clear_cleared_zero(index);
                     heap.shows_own(index, None);
                     self.typed_views.set(self.typed_views.get() + u64::from(typed));
@@ -1699,6 +1702,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             if !hit {
+                // Flush open dense borrow before `write_typed_buffer` / `capture_descriptor`
+                // borrow `heap.dense` directly.
+                writer = None;
                 let size_u32 = size as u32;
                 let resolved = self
                     .resolve_view(addr, size)
@@ -1738,6 +1744,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .borrow_mut()
                 .mark_typed_promoted(index, slot, memory, floor);
         }
+        drop(writer);
     }
 }
 
@@ -1758,6 +1765,7 @@ mod tests {
         compact_feedback: RefCell<Option<Vec<(u32, [u32; 4])>>>,
         typed_writes: RefCell<Vec<(usize, Format, bool)>>,
         descriptor_writes: RefCell<Vec<usize>>,
+        heap_write_batches: Cell<usize>,
         reject_compact: Cell<bool>,
     }
 
@@ -1889,6 +1897,7 @@ mod tests {
         type Descriptor = RecordedEntry;
         type HeapWriter<'a> = crate::native::host::DirectHeapWriter<'a, Self>;
         fn begin_heap_writes<'a>(&'a self, heap: &'a Self::Heap) -> Self::HeapWriter<'a> {
+            self.heap_write_batches.set(self.heap_write_batches.get() + 1);
             crate::native::host::DirectHeapWriter::new(self, heap)
         }
         fn take_guest_feedback(&self, _: &Self::Heap) -> GuestFeedback {
@@ -2470,6 +2479,77 @@ mod tests {
         assert!(
             host.backend.typed_writes.borrow().len() > writes_before,
             "non-selective refresh must clear DirectTypedCache"
+        );
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    #[test]
+    fn promote_direct_guest_typed_list_batches_cache_hits_and_flushes_before_miss() {
+        use crate::descriptor::View;
+
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = compact_test_host(&mut records);
+
+        let mut res_buf = [0u32; 14];
+        res_buf[0] = 1; // BUFFER
+        let placed_srv = |addr: u64, count: u32, stride: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[6], d[7]) = (0, 1, count, stride);
+            (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+            View::Placed(false, res_buf, d)
+        };
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding_typed = Binding {
+            table_entries: vec![(0, 16)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+
+        // Seed DirectTypedCache with addr 0x7000_1000 via slot 0.
+        assert!(crate::descriptor::try_record_direct_guest_in(
+            heap.start,
+            &placed_srv(0x7000_1000, 16, 8),
+            &host.memory,
+        ));
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(host.backend.typed_writes.borrow().len(), 1);
+        host.backend.descriptor_writes.borrow_mut().clear();
+        host.backend.heap_write_batches.set(0);
+
+        // Stage 3 consecutive cache hits (slots 1, 2, 3), a miss (slot 4), and 2 more hits (slots 5, 6).
+        for (idx, addr) in [
+            (1usize, 0x7000_1000u64),
+            (2, 0x7000_1000),
+            (3, 0x7000_1000),
+            (4, 0x7000_2000),
+            (5, 0x7000_1000),
+            (6, 0x7000_2000),
+        ] {
+            assert!(crate::descriptor::try_record_direct_guest_in(
+                heap.start + (idx as u64) * 32,
+                &placed_srv(addr, 16, 8),
+                &host.memory,
+            ));
+        }
+        host.remirror_tables(&roots, Some(&binding_typed));
+        host.backend.heap_write_batches.set(0);
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+
+        assert_eq!(
+            *host.backend.descriptor_writes.borrow(),
+            vec![1, 2, 3, 5, 6],
+            "all 5 cached hits must replay via HeapWriteBatch::write_descriptor"
+        );
+        assert_eq!(
+            host.backend.typed_writes.borrow().len(),
+            2,
+            "only slot 4 should miss and call write_typed_buffer"
+        );
+        assert_eq!(
+            host.backend.heap_write_batches.get(),
+            2,
+            "slots 1..=3 share batch 1, slot 4 miss flushes it, slots 5..=6 share batch 2"
         );
         crate::descriptor::drain_direct_guest_handles(|_| {});
     }

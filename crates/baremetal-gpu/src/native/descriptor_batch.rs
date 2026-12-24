@@ -17,9 +17,13 @@ pub(super) struct BatchGuestScratch {
     ordered: Vec<usize>,
     runnable: Vec<(usize, [u8; 12], Quick)>,
     merged: Vec<Range<usize>>,
+    promote_merged: Vec<Range<usize>>,
+    quick_promote_slots: Vec<usize>,
     drain: Vec<(usize, [u8; 12], bool)>,
     /// Per-heap `spans` buffers returned after each heap finishes.
     span_pools: Vec<Vec<Range<usize>>>,
+    /// Per-heap `promote_all_spans` buffers returned after each heap finishes.
+    promote_span_pools: Vec<Vec<Range<usize>>>,
     /// Per-heap `promote_slots` buffers returned after each heap finishes.
     slot_pools: Vec<Vec<usize>>,
     /// Recycled [`CleanHeap`] shells so `clean_heaps` push does not allocate every submit.
@@ -30,13 +34,17 @@ pub(super) struct BatchGuestScratch {
 
 fn return_heap_pools(
     spans: &mut Vec<Range<usize>>,
+    promote_all_spans: &mut Vec<Range<usize>>,
     promote_slots: &mut Vec<usize>,
     span_pools: &mut Vec<Vec<Range<usize>>>,
+    promote_span_pools: &mut Vec<Vec<Range<usize>>>,
     slot_pools: &mut Vec<Vec<usize>>,
 ) {
     spans.clear();
+    promote_all_spans.clear();
     promote_slots.clear();
     span_pools.push(std::mem::take(spans));
+    promote_span_pools.push(std::mem::take(promote_all_spans));
     slot_pools.push(std::mem::take(promote_slots));
 }
 
@@ -533,6 +541,36 @@ fn union_into(spans: &mut Vec<Range<usize>>, merged: &mut Vec<Range<usize>>) {
     }
 }
 
+/// Sorted disjoint span membership check: linear for tiny span counts, binary search otherwise.
+#[inline]
+fn span_list_contains(spans: &[Range<usize>], index: usize) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    if spans.len() <= 4 {
+        return spans.iter().any(|r| r.contains(&index));
+    }
+    let i = spans.partition_point(|r| r.end <= index);
+    spans.get(i).is_some_and(|r| r.contains(&index))
+}
+
+/// Per-heap typed-buffer promotion predicate covering bindless whole-heap access, bounded
+/// unmasked table spans, and masked slot indices.
+struct PromoteTyped<'a> {
+    promote_all: bool,
+    spans: &'a [Range<usize>],
+    slots: &'a [usize],
+}
+
+impl PromoteTyped<'_> {
+    #[inline]
+    fn wants(&self, index: usize) -> bool {
+        self.promote_all
+            || span_list_contains(self.spans, index)
+            || self.slots.binary_search(&index).is_ok()
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     /// `spans` = `spans_replaced` (remap gen), not `spans_made` (alloc counter).
     pub(super) fn batch_dependencies(&self) -> table_clean::Dependencies {
@@ -721,6 +759,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap: &'a NativeHeap<B>,
             spans: Vec<Range<usize>>,
             promote_all: bool,
+            promote_all_spans: Vec<Range<usize>>,
             promote_slots: Vec<usize>,
         }
         let mut scratch = self.batch_guest_scratch.take();
@@ -773,7 +812,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let promote_typed = binding.is_some_and(|b| {
                     b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers)
                 });
-                let typed_masks = if promote_typed {
+                let heap_typed = promote_typed
+                    && binding.is_some_and(|b| {
+                        b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
+                    });
+                let typed_masks = if promote_typed && !heap_typed {
                     binding.and_then(|b| match &b.ps {
                         Some(ps) => {
                             super::super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks)
@@ -825,6 +868,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         let mut spans = scratch.span_pools.pop().unwrap_or_default();
                         spans.clear();
+                        let mut promote_all_spans = scratch.promote_span_pools.pop().unwrap_or_default();
+                        promote_all_spans.clear();
                         let mut promote_slots = scratch.slot_pools.pop().unwrap_or_default();
                         promote_slots.clear();
                         heaps.push(HeapBatch {
@@ -832,6 +877,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             heap,
                             spans,
                             promote_all: false,
+                            promote_all_spans,
                             promote_slots,
                         });
                         let i = heaps.len() - 1;
@@ -847,10 +893,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let hb = &mut heaps[hb_i];
                     // Exact consecutive only — overlapping merge would change clean_tables keys.
                     if hb.spans.last() != Some(&span) {
-                        hb.spans.push(span);
+                        hb.spans.push(span.clone());
                     }
                     if promote_typed && !hb.promote_all {
-                        if let Some(m) = typed_masks {
+                        if heap_typed || (span.start == 0 && span.end >= heap.count) {
+                            hb.promote_all = true;
+                        } else if let Some(m) = typed_masks {
                             let mut bits = m.get(slot).copied().unwrap_or(0);
                             while bits != 0 {
                                 let b = bits.trailing_zeros() as usize;
@@ -860,8 +908,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                                 bits &= bits - 1;
                             }
-                        } else {
-                            hb.promote_all = true;
+                        } else if hb.promote_all_spans.last() != Some(&span) {
+                            hb.promote_all_spans.push(span);
                         }
                     }
                 }
@@ -878,17 +926,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 batch_all_covered = false;
                 return_heap_pools(
                     &mut hb.spans,
+                    &mut hb.promote_all_spans,
                     &mut hb.promote_slots,
                     &mut scratch.span_pools,
+                    &mut scratch.promote_span_pools,
                     &mut scratch.slot_pools,
                 );
                 continue;
             }
             if hb.promote_all {
+                hb.promote_all_spans.clear();
+                scratch.promote_merged.clear();
                 hb.promote_slots.clear();
             } else {
+                union_into(&mut hb.promote_all_spans, &mut scratch.promote_merged);
+                scratch.promote_merged.retain_mut(|s| {
+                    s.end = s.end.min(heap.count);
+                    s.start < s.end
+                });
                 hb.promote_slots.sort_unstable();
                 hb.promote_slots.dedup();
+                if !scratch.promote_merged.is_empty() && !hb.promote_slots.is_empty() {
+                    hb.promote_slots
+                        .retain(|&idx| !span_list_contains(&scratch.promote_merged, idx));
+                }
             }
             scratch.blocked.clear();
             scratch.ordered.clear();
@@ -921,14 +982,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(not(target_os = "macos"))]
             let _ = total_scanned;
-            // Cached+typed is quick-promoted; pending-only Cached still lands in typed_pending for materialize.
-            let promote_typed = if hb.promote_all {
-                quick_run::TypedPromote::All
-            } else if !hb.promote_slots.is_empty() {
-                quick_run::TypedPromote::Slots(&hb.promote_slots)
-            } else {
-                quick_run::TypedPromote::None
-            };
             if !scratch.merged.is_empty() {
                 quick.clear();
                 cached_hits.clear();
@@ -945,6 +998,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     fast,
                 );
                 if !quick.is_empty() {
+                    // Cached+typed is quick-promoted; pending-only Cached still lands in typed_pending for materialize.
+                    let promote_filter = PromoteTyped {
+                        promote_all: hb.promote_all,
+                        spans: &scratch.promote_merged,
+                        slots: &hb.promote_slots,
+                    };
+                    let promote_typed = if hb.promote_all {
+                        quick_run::TypedPromote::All
+                    } else if scratch.promote_merged.is_empty() {
+                        if hb.promote_slots.is_empty() {
+                            quick_run::TypedPromote::None
+                        } else {
+                            quick_run::TypedPromote::Slots(&hb.promote_slots)
+                        }
+                    } else {
+                        scratch.quick_promote_slots.clear();
+                        for &(index, _, kind) in &quick {
+                            if matches!(kind, Quick::Cached(_)) && promote_filter.wants(index) {
+                                scratch.quick_promote_slots.push(index);
+                            }
+                        }
+                        if scratch.quick_promote_slots.is_empty() {
+                            quick_run::TypedPromote::None
+                        } else {
+                            quick_run::TypedPromote::Slots(&scratch.quick_promote_slots)
+                        }
+                    };
                     let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
                     // Zero-copy when every quick slot is runnable: skip scratch.runnable copy.
                     if typed.is_empty()
@@ -984,9 +1064,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             match kind {
                                 Quick::General if drain_srv => {
-                                    let promote = hb.promote_all
-                                        || hb.promote_slots.binary_search(&index).is_ok();
-                                    scratch.drain.push((index, record, promote));
+                                    scratch
+                                        .drain
+                                        .push((index, record, promote_filter.wants(index)));
                                 }
                                 Quick::General | Quick::VerifyForeign => {
                                     scratch.blocked.push(index..index + 1);
@@ -1027,8 +1107,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             self.quick.replace(quick);
                             return_heap_pools(
                                 &mut hb.spans,
+                                &mut hb.promote_all_spans,
                                 &mut hb.promote_slots,
                                 &mut scratch.span_pools,
+                                &mut scratch.promote_span_pools,
                                 &mut scratch.slot_pools,
                             );
                             continue;
@@ -1052,13 +1134,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
             scratch.blocked.sort_unstable_by_key(|r| r.start);
             scratch.blocked.dedup();
             if check.dependencies.is_none() {
-                self.batch_materialize_typed_heap(
-                    heap,
-                    &scratch.merged,
-                    &scratch.blocked,
-                    hb.promote_all,
-                    &hb.promote_slots,
-                );
+                if hb.promote_all {
+                    self.batch_materialize_typed_heap(
+                        heap,
+                        &scratch.merged,
+                        &scratch.blocked,
+                        true,
+                        &[],
+                    );
+                } else {
+                    if !scratch.promote_merged.is_empty() {
+                        self.batch_materialize_typed_heap(
+                            heap,
+                            &scratch.promote_merged,
+                            &scratch.blocked,
+                            true,
+                            &[],
+                        );
+                    }
+                    if !hb.promote_slots.is_empty() {
+                        self.batch_materialize_typed_heap(
+                            heap,
+                            &[],
+                            &scratch.blocked,
+                            false,
+                            &hb.promote_slots,
+                        );
+                    }
+                }
             }
             #[cfg(test)]
             {
@@ -1072,8 +1175,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 batch_all_covered = false;
                 return_heap_pools(
                     &mut hb.spans,
+                    &mut hb.promote_all_spans,
                     &mut hb.promote_slots,
                     &mut scratch.span_pools,
+                    &mut scratch.promote_span_pools,
                     &mut scratch.slot_pools,
                 );
                 continue;
@@ -1140,8 +1245,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return_heap_pools(
                 &mut hb.spans,
+                &mut hb.promote_all_spans,
                 &mut hb.promote_slots,
                 &mut scratch.span_pools,
+                &mut scratch.promote_span_pools,
                 &mut scratch.slot_pools,
             );
         }
@@ -3271,6 +3378,157 @@ mod tests {
         assert!(
             check.all_clean_fast,
             "fast==On must certify all_clean_fast without falling back via scratch.ordered"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn unmasked_bounded_table_typed_buffers_promotes_only_its_span_not_whole_heap() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        // Predicate sanity: bounded spans + masked slots match only their union.
+        let spans = [0..16, 24..32];
+        let slots_list = [20, 40];
+        let pred = PromoteTyped {
+            promote_all: false,
+            spans: &spans,
+            slots: &slots_list,
+        };
+        assert!(pred.wants(0));
+        assert!(pred.wants(15));
+        assert!(!pred.wants(16));
+        assert!(pred.wants(20));
+        assert!(pred.wants(24));
+        assert!(!pred.wants(32));
+        assert!(pred.wants(40));
+        assert!(!pred.wants(41));
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.cache_mirrors = true;
+        host.table_clean = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 64;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc0 = [0u32; 16];
+        (desc0[0], desc0[1], desc0[6]) = (2, 1, 8);
+        (desc0[10], desc0[11]) = (0x7000_0000, 0);
+        let mut desc40 = desc0;
+        desc40[10] = 0x7000_0400;
+
+        // Pre-mirror typed-pending slots 0 (in bounded span 0..16) and 40 (in non-typed span 32..48).
+        record(heap.start, View::Placed(false, res, desc0));
+        record(heap.start + 40 * 32, View::Placed(false, res, desc40));
+        assert!(host.mirror(heap.start).unwrap());
+        assert!(host.mirror(heap.start + 40 * 32).unwrap());
+        assert!(heap.typed_pending.borrow().contains(0));
+        assert!(heap.typed_pending.borrow().contains(40));
+
+        let binding_typed_bounded = Binding {
+            table_entries: vec![(0, 16)],
+            typed_buffers: true,
+            typed_buf_masks: None,
+            heap_typed_buffers: false,
+            ..Binding::default()
+        };
+        let binding_plain = Binding {
+            table_entries: vec![(0, 16)],
+            typed_buffers: false,
+            ..Binding::default()
+        };
+        let pso_typed_bounded = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding_typed_bounded),
+        });
+        let pso_plain = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding_plain),
+        });
+
+        let mut list_bounded = NativeList::default();
+        list_bounded.set_heaps(Some(&heap), None);
+        list_bounded.set_compute_pipeline(&pso_typed_bounded);
+        list_bounded.set_compute_root_table(0, &heap, 0);
+        list_bounded.dispatch(1, 1, 1).unwrap();
+        list_bounded.set_compute_pipeline(&pso_plain);
+        list_bounded.set_compute_root_table(0, &heap, 32);
+        list_bounded.dispatch(1, 1, 1).unwrap();
+
+        let typed_before = host.typed_views();
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list_bounded]);
+        }
+        assert!(
+            !heap.typed_pending.borrow().contains(0),
+            "bounded unmasked typed table 0..16 must promote slot 0 inside its span"
+        );
+        assert!(
+            heap.typed_pending.borrow().contains(40),
+            "bounded unmasked typed table 0..16 must NOT promote slot 40 in unrelated span 32..48"
+        );
+        assert!(
+            host.typed_views() > typed_before,
+            "slot 0 inside bounded typed span must materialize a typed view"
+        );
+
+        // Negative control: `heap_typed_buffers == true` (bindless typed heap access) still flips
+        // `promote_all = true` fail-closed and promotes slot 40 across the whole merged heap.
+        let binding_heap_typed = Binding {
+            table_entries: vec![(0, 16)],
+            typed_buffers: true,
+            typed_buf_masks: None,
+            heap_typed_buffers: true,
+            ..Binding::default()
+        };
+        let pso_heap_typed = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding_heap_typed),
+        });
+        let mut list_heap_typed = NativeList::default();
+        list_heap_typed.set_heaps(Some(&heap), None);
+        list_heap_typed.set_compute_pipeline(&pso_heap_typed);
+        list_heap_typed.set_compute_root_table(0, &heap, 0);
+        list_heap_typed.dispatch(1, 1, 1).unwrap();
+        list_heap_typed.set_compute_pipeline(&pso_plain);
+        list_heap_typed.set_compute_root_table(0, &heap, 32);
+        list_heap_typed.dispatch(1, 1, 1).unwrap();
+
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list_heap_typed]);
+        }
+        assert!(
+            !heap.typed_pending.borrow().contains(40),
+            "heap_typed_buffers == true must still set promote_all = true and promote slot 40"
         );
         let _ = slots;
     }

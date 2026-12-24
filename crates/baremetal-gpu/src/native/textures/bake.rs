@@ -2837,6 +2837,10 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     seen_tables_mru: [Option<SeenTableMruKey>; 8],
     seen_tables_mru_sbuf: [u64; 8],
     seen_tables_mru_cursor: u8,
+    /// Reused per-submission command-signature dedup across chunks claimed by this scan.
+    seen_sigs: HashSet<NativeHeapCmdSig>,
+    seen_sigs_mru: [Option<NativeHeapCmdSig>; 8],
+    seen_sigs_mru_cursor: u8,
 }
 
 /// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
@@ -2910,6 +2914,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             seen_tables_mru: [None; 8],
             seen_tables_mru_sbuf: [0; 8],
             seen_tables_mru_cursor: 0,
+            seen_sigs: HashSet::default(),
+            seen_sigs_mru: [None; 8],
+            seen_sigs_mru_cursor: 0,
         }
     }
 
@@ -2992,6 +2999,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.seen_tables_mru = [None; 8];
         self.seen_tables_mru_sbuf = [0; 8];
         self.seen_tables_mru_cursor = 0;
+        self.seen_sigs.clear();
+        self.seen_sigs_mru = [None; 8];
+        self.seen_sigs_mru_cursor = 0;
     }
 
     /// Lightweight reset when taking back a scratch scan that was already cleared on restore.
@@ -3042,6 +3052,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.seen_tables_mru = [None; 8];
         self.seen_tables_mru_sbuf = [0; 8];
         self.seen_tables_mru_cursor = 0;
+        self.seen_sigs.clear();
+        self.seen_sigs_mru = [None; 8];
+        self.seen_sigs_mru_cursor = 0;
     }
 
     pub(crate) fn visit_draw<'a>(
@@ -4261,7 +4274,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         list: &NativeList<B>,
         indices: &[u32],
     ) {
-        if indices.len() >= 16 && self.deps.is_none() {
+        if (indices.len() >= 16 || !self.seen_sigs.is_empty()) && self.deps.is_none() {
             self.visit_native_list_cmd_indices_unique(title, list, indices);
             return;
         }
@@ -4272,26 +4285,32 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
     }
 
-    /// Set-union walk: identical `(dispatch, heap, binding, indirect, roots)` visit once.
+    /// Set-union walk: identical `(dispatch, heap, binding, indirect, roots)` visit once across
+    /// all chunks claimed by this scan in the current submission.
     fn visit_native_list_cmd_indices_unique(
         &mut self,
         title: &Title<B>,
         list: &NativeList<B>,
         indices: &[u32],
     ) {
-        let mut mru: [Option<NativeHeapCmdSig>; 8] = [None; 8];
-        let mut mru_cursor: u8 = 0;
-        let mut seen: HashSet<NativeHeapCmdSig> = HashSet::default();
+        let allow_draw = !record_sources() || list.may_bake;
         for &ci in indices {
             let Some(cmd) = list.cmds.get(ci as usize) else { continue };
             if let Some(sig) = native_heap_cmd_sig(cmd) {
-                if native_heap_sig_mru_hit(&mru, sig) {
+                if !sig.0 && !allow_draw {
                     continue;
                 }
-                if !seen.insert(sig) {
+                if native_heap_sig_mru_hit(&self.seen_sigs_mru, sig) {
                     continue;
                 }
-                native_heap_sig_mru_note(&mut mru, &mut mru_cursor, sig);
+                if !self.seen_sigs.insert(sig) {
+                    continue;
+                }
+                native_heap_sig_mru_note(
+                    &mut self.seen_sigs_mru,
+                    &mut self.seen_sigs_mru_cursor,
+                    sig,
+                );
             }
             self.visit_native_cmd(title, list, cmd);
         }
@@ -4302,19 +4321,24 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             self.visit_native_list_cmd_indices(title, list, &list.heap_draw_cmds);
             return;
         }
-        if list.cmds.len() >= 16 && self.deps.is_none() {
-            let mut mru: [Option<NativeHeapCmdSig>; 8] = [None; 8];
-            let mut mru_cursor: u8 = 0;
-            let mut seen: HashSet<NativeHeapCmdSig> = HashSet::default();
+        if (list.cmds.len() >= 16 || !self.seen_sigs.is_empty()) && self.deps.is_none() {
+            let allow_draw = !record_sources() || list.may_bake;
             for cmd in &list.cmds {
                 if let Some(sig) = native_heap_cmd_sig(cmd) {
-                    if native_heap_sig_mru_hit(&mru, sig) {
+                    if !sig.0 && !allow_draw {
                         continue;
                     }
-                    if !seen.insert(sig) {
+                    if native_heap_sig_mru_hit(&self.seen_sigs_mru, sig) {
                         continue;
                     }
-                    native_heap_sig_mru_note(&mut mru, &mut mru_cursor, sig);
+                    if !self.seen_sigs.insert(sig) {
+                        continue;
+                    }
+                    native_heap_sig_mru_note(
+                        &mut self.seen_sigs_mru,
+                        &mut self.seen_sigs_mru_cursor,
+                        sig,
+                    );
                 } else if !matches!(
                     cmd,
                     Cmd::Draw { .. } | Cmd::Dispatch { .. }
@@ -9418,5 +9442,109 @@ mod tests {
         assert_eq!(t.host.entry_mirror_status(&heap, 4, Some(live_key)).1, "mir=ok");
 
         drop((pool_mem, slots));
+    }
+
+    #[test]
+    fn heap_draw_scan_seen_sigs_dedups_across_128_cmd_chunks_and_resets_on_reuse() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{ComputePso, NativeList};
+        use crate::native::memory::PoolObserver as _;
+        use baremetal_backend::resources::HeapKind;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        pool_mem[0] = 7;
+        pool_mem[64] = 11;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7100_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 64 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 64).unwrap();
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7100_0000, 256));
+        crate::descriptor::record(
+            start + 32,
+            crate::descriptor::View::Constant(0x7100_0100, 256),
+        );
+
+        let heap_b = Binding {
+            heap: true,
+            name: "cross_chunk_sig".into(),
+            table_entries: vec![(0, 1)],
+            bake_buf_masks: Some({
+                let mut m = [0u64; 16];
+                m[0] = 1;
+                m
+            }),
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_b),
+        });
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        // 260 cmds spanning three chunks: 0..128, 128..256, and trailing 256..260 (<16).
+        // Two distinct signatures (root table at 0 and at 1) repeat across every chunk boundary.
+        for i in 0..260 {
+            let at = if i % 2 == 0 { 0 } else { 1 };
+            list.set_compute_root_table(0, &heap, at);
+            list.dispatch(1, 1, 1).unwrap();
+        }
+        assert_eq!(list.heap_draw_cmds.len(), 260);
+
+        let mut scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        for chunk in list.heap_draw_cmds.chunks(128) {
+            scan.visit_native_list_cmd_indices(&title, &list, chunk);
+        }
+        assert_eq!(
+            scan.visit_draw_counts().1,
+            2,
+            "two distinct sigs repeating across 128-cmd chunks must each visit once"
+        );
+        assert_eq!(scan.seen_sigs.len(), 2);
+        let retained_cap = scan.seen_sigs.capacity();
+        assert!(retained_cap >= 2);
+
+        let mut reference = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        for &ci in &list.heap_draw_cmds {
+            if let Some(cmd) = list.cmds.get(ci as usize) {
+                reference.visit_native_cmd(&title, &list, cmd);
+            }
+        }
+        assert_eq!(
+            scan.found_sorted_by_work(),
+            reference.found_sorted_by_work(),
+            "cross-chunk dedup scan must match visiting every command"
+        );
+
+        // `clear_reuse` wipes seen_sigs + MRU while retaining HashSet capacity for the next submit.
+        scan.clear_reuse(mem.clone(), true);
+        assert!(scan.seen_sigs.is_empty());
+        assert!(scan.seen_sigs_mru.iter().all(Option::is_none));
+        assert!(scan.seen_sigs.capacity() >= retained_cap);
+
+        scan.visit_native_list_cmd_indices(&title, &list, &list.heap_draw_cmds[..128]);
+        assert_eq!(
+            scan.visit_draw_counts().1,
+            2,
+            "after clear_reuse, next submission must visit both signatures fresh"
+        );
+
+        // `clear_reuse_keep_caches` also wipes seen_sigs + MRU cleanly.
+        scan.clear_reuse_keep_caches();
+        assert!(scan.seen_sigs.is_empty());
+        assert!(scan.seen_sigs_mru.iter().all(Option::is_none));
+
+        drop((pool_mem, records));
     }
 }
