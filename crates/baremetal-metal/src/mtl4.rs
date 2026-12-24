@@ -387,8 +387,9 @@ pub(crate) fn mtl4_hoist_compute_gates_enabled() -> bool {
 }
 
 /// `BAREMETAL_MTL4_INTRA_ALIASING`: force `Device | ResourceAlias` on all non-`Buffers`
-/// intra-encoder compute barriers (even when `resource_barriers` is exact) to preserve aliased
-/// `MTLHeap` texture coherence (v757a verified 0 rainbow arms / 0 dark face stipple). Default ON.
+/// intra-encoder compute barriers (even when `resource_barriers` is exact). Default OFF (`"0"`)
+/// because forcing aliasing on every exact-resource barrier doubles `fbar` (`236 -> 563+`) and
+/// regresses outdoor GPU to 3.2 FPS (v757b vs v757a).
 pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
@@ -401,7 +402,7 @@ pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
             _ => None,
         }
     });
-    ov.unwrap_or(true)
+    ov.unwrap_or(false)
 }
 
 /// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across
