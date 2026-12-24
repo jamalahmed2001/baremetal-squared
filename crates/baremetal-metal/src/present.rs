@@ -835,13 +835,32 @@ impl Metal {
             mtl4.wait_event(&queue.2, prior_order_seq);
         }
         let new_order_seq = queue.next_event_seq();
+        let m3_epoch = queue.m3_submit_epoch();
         let timing = crate::frame_time::start().map(crate::frame_time::GpuSubmission::begin_present);
         let order_ev = crate::encode_parallel::SendObj(queue.2.clone());
+        let trace_fails = self.trace_fails;
+        let submit_t = std::time::Instant::now();
         mtl4.end_cb();
         mtl4.wait_drawable(presentable);
         mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
             if let Some(timing) = timing {
                 timing.execution(gpu_start, gpu_end);
+            }
+            let gpu_ms = if gpu_start > 0.0 && gpu_end >= gpu_start {
+                (gpu_end - gpu_start) * 1000.0
+            } else {
+                0.0
+            };
+            let wall_ms = submit_t.elapsed().as_secs_f64() * 1000.0;
+            if failed || (trace_fails && (gpu_ms > 500.0 || wall_ms > 500.0)) {
+                tracing::warn!(
+                    new_order_seq,
+                    failed,
+                    gpu_ms = format_args!("{gpu_ms:.1}"),
+                    wall_ms = format_args!("{wall_ms:.1}"),
+                    "metal4: present command buffer {}",
+                    if failed { "failed" } else { "slow (>500ms)" }
+                );
             }
             if failed && order_ev.0.signaledValue() < new_order_seq {
                 order_ev.0.setSignaledValue(new_order_seq);
@@ -850,10 +869,12 @@ impl Metal {
         mtl4.signal_drawable(presentable);
         mtl4.signal_event(&queue.2, new_order_seq);
         mtl4.set_last_order_seq(new_order_seq);
-        mtl4.set_last_m3_epoch(queue.m3_submit_epoch());
+        mtl4.set_last_m3_epoch(m3_epoch);
         mtl4.set_last_queue_stages(crate::mtl4::STAGE_FRAGMENT, true);
         queue.clear_last_enc_render();
         mtl4.signal_completion(mark);
+        drop(mtl4);
+        mtl4_q.set_queued_order(new_order_seq, m3_epoch);
         match real_at {
             Some(at) => crate::mtl4::Mtl4Queue::drawable_present_at_time(presentable, at),
             None => crate::mtl4::Mtl4Queue::drawable_present(presentable),

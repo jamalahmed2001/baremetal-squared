@@ -6286,12 +6286,14 @@ pub(crate) fn flush_mtl4_batch_commit(
 
     let trace_fails = batch.trace_fails;
     // Queue waits happen right before commit (zero orphaned waits on fallback).
+    let mut any_wait_emitted = false;
     let mut emitted_waits: Vec<(SendRetained<ProtocolObject<dyn MTLSharedEvent>>, u64, u64, &'static str)> =
         Vec::new();
     for (ev, raw) in &batch.waits {
         let cur = ev.signaledValue();
         if *raw > 0 && cur < *raw {
             mtl4.wait_event(ev, *raw);
+            any_wait_emitted = true;
             if trace_fails {
                 emitted_waits.push((SendRetained(ev.clone()), cur, *raw, "ext"));
             }
@@ -6301,10 +6303,22 @@ pub(crate) fn flush_mtl4_batch_commit(
         let cur = order_event.signaledValue();
         if cur < prior_order_seq {
             mtl4.wait_event(&order_event, prior_order_seq);
+            any_wait_emitted = true;
             if trace_fails {
                 emitted_waits.push((SendRetained(order_event.clone()), cur, prior_order_seq, "ord"));
             }
         }
+    }
+
+    // Defense-in-depth: if every pass in this CB was elided (`cb_last_stages == 0`) while a queue
+    // wait was emitted, open+close one empty compute encoder so macOS 26 AGX never sees a
+    // 0-encoder CB between `waitForEvent:` and `signalEvent:`.
+    if batch.cb_last_stages == 0
+        && any_wait_emitted
+        && let Some(enc) = mtl4.open_compute_encoder()
+    {
+        mtl4.close_encoder(enc);
+        batch.cb_last_stages = crate::mtl4::STAGE_DISPATCH;
     }
 
     let owed_done = owed.clone();
@@ -7759,15 +7773,143 @@ impl Metal {
                 crate::mtl4::note_mtl4_fallback("zero_pass_unordered_m3_prior");
                 return None;
             }
-            // Encode waits strictly BEFORE signals so a same-fence rewind (`wait(5)` + `signal(1)`)
-            // resolves against the pre-rewind epoch instead of self-deadlocking on the new one.
+            // Collect unsatisfied waits strictly BEFORE `encode_signal` so a same-fence rewind
+            // (`wait(5)` + `signal(1)`) resolves against the pre-rewind epoch instead of
+            // self-deadlocking, AND so we can avoid emitting bare `waitForEvent:` -> `signalEvent:`
+            // without an intervening `commit:` (which wedges macOS 26 AGX until the 4.000s timeout).
+            let mut zero_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+                Vec::with_capacity(work.waits.len() + 1);
             for (f, v) in work.waits {
                 if let Some((ev, raw)) = f.encode_wait(*v)
                     && raw > 0
                     && ev.signaledValue() < raw
                 {
-                    mtl4.wait_event(&ev, raw);
+                    zero_waits.push((ev, raw));
                 }
+            }
+            if prior_order_seq > 0 && !same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
+                zero_waits.push((queue.2.clone(), prior_order_seq));
+            }
+            if !zero_waits.is_empty() {
+                let Some(mark) = mtl4.begin_cb() else {
+                    crate::mtl4::note_mtl4_fallback("zero_pass_begin_cb_exhausted");
+                    return None;
+                };
+                if let Some(enc) = mtl4.open_compute_encoder() {
+                    mtl4.close_encoder(enc);
+                } else {
+                    mtl4.abort_cb(mark);
+                    crate::mtl4::note_mtl4_fallback("zero_pass_compute_enc");
+                    return None;
+                }
+                let mut signal_pairs = Vec::with_capacity(work.signals.len());
+                let mut first_error: Option<String> = None;
+                for (f, v) in work.signals {
+                    match f.encode_signal(&self.dev, *v) {
+                        Ok(pairs) => signal_pairs.extend(pairs),
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                let new_order_seq = queue.next_event_seq();
+                let m3_epoch = queue.m3_submit_epoch();
+                let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+                let mut events = Vec::with_capacity(signal_pairs.len() + 1);
+                events.push((queue.2.clone(), new_order_seq));
+                events.extend(signal_pairs.iter().map(|(ev, raw)| (ev.clone(), *raw)));
+                let owed = std::sync::Arc::new(Owed::from_fills(
+                    events,
+                    Vec::new(),
+                    work.signals.len(),
+                ));
+                {
+                    let mut flying = flights();
+                    flying.push_back(Flight {
+                        serial,
+                        queue: queue_id,
+                        since: std::time::Instant::now(),
+                        owed: owed.clone(),
+                    });
+                    update_min_in_flight(&flying, true);
+                }
+                async_encode::note_committed_serial(serial + 1);
+                let trace_fails = self.trace_fails;
+                let mut emitted_waits: Vec<(SendRetained<ProtocolObject<dyn MTLSharedEvent>>, u64, u64)> =
+                    Vec::new();
+                for (ev, raw) in &zero_waits {
+                    let cur = ev.signaledValue();
+                    if *raw > 0 && cur < *raw {
+                        mtl4.wait_event(ev, *raw);
+                        if trace_fails {
+                            emitted_waits.push((SendRetained(ev.clone()), cur, *raw));
+                        }
+                    }
+                }
+                let submit_t = std::time::Instant::now();
+                let owed_done = owed.clone();
+                mtl4.end_cb();
+                mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
+                    let gpu_ms = if gpu_start > 0.0 && gpu_end >= gpu_start {
+                        (gpu_end - gpu_start) * 1000.0
+                    } else {
+                        0.0
+                    };
+                    let wall_ms = submit_t.elapsed().as_secs_f64() * 1000.0;
+                    if failed || (trace_fails && (gpu_ms > 500.0 || wall_ms > 500.0)) {
+                        let waits_desc: Vec<String> = emitted_waits
+                            .iter()
+                            .map(|(ev, at_commit, raw)| {
+                                let ptr = Retained::as_ptr(&ev.0) as *const u8 as usize;
+                                format!("z:{ptr:x}({at_commit}->{raw},now={})", ev.0.signaledValue())
+                            })
+                            .collect();
+                        tracing::warn!(
+                            serial,
+                            queue = format_args!("{queue_id:x}"),
+                            passes = 0usize,
+                            failed,
+                            gpu_ms = format_args!("{gpu_ms:.1}"),
+                            wall_ms = format_args!("{wall_ms:.1}"),
+                            waits = ?waits_desc,
+                            "metal4: 0-pass command buffer {}",
+                            if failed { "failed" } else { "slow (>500ms)" }
+                        );
+                    }
+                    landed(serial, queue_id, failed);
+                    if failed {
+                        owed_done.recover();
+                    }
+                    owed_done
+                        .completed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if owed_done.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                        owed_done.pay_refund();
+                    }
+                    notify_completion();
+                });
+                mtl4.signal_event(&queue.2, new_order_seq);
+                for (ev, raw) in &signal_pairs {
+                    mtl4.signal_event(ev, *raw);
+                }
+                mtl4.signal_completion(mark);
+                mtl4.set_last_order_seq(new_order_seq);
+                mtl4.set_last_m3_epoch(m3_epoch);
+                mtl4.set_last_queue_stages(crate::mtl4::STAGE_DISPATCH, false);
+                drop(mtl4);
+                mtl4_q.set_queued_order(new_order_seq, m3_epoch);
+                queue.clear_last_enc_render();
+                self.note_mtl4_committed_cbs(1);
+                crate::mtl4::note_mtl4_commit_count();
+                return match first_error {
+                    Some(e) => Some(Err(SubmitFailure {
+                        committed: true,
+                        refused: Vec::new(),
+                        error: e,
+                    })),
+                    None => Some(Ok(())),
+                };
             }
             let mut signal_pairs = Vec::with_capacity(work.signals.len());
             let mut first_error: Option<String> = None;
@@ -7778,9 +7920,6 @@ impl Metal {
                         first_error.get_or_insert_with(|| e.to_string());
                     }
                 }
-            }
-            if prior_order_seq > 0 && !same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
-                mtl4.wait_event(&queue.2, prior_order_seq);
             }
             let new_order_seq = queue.next_event_seq();
             let m3_epoch = queue.m3_submit_epoch();

@@ -3589,8 +3589,12 @@ mod tests {
         )
         .expect("0-pass wait/signal on MTL4");
 
-        assert_eq!(submissions(), subs_before, "0-pass wait/signal must allocate 0 MTL4 CBs");
-        assert_eq!(m.command_buffers(), cbs_before, "0-pass wait/signal must commit 0 CBs");
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "0-pass with unsatisfied wait must commit 1 minimal MTL4 CB (avoids macOS 26 AGX 4s bare wait->signal wedge)"
+        );
+        assert_eq!(m.command_buffers(), cbs_before + 1, "0-pass unsatisfied wait commits 1 MTL4 CB");
         assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "0-pass must stay on MTL4 queue");
         assert_eq!(m.completed(&done), 0, "signal must wait behind gate");
 
@@ -3601,6 +3605,22 @@ mod tests {
             q.3.get(),
             "last_order_seq must track queue.3 after 0-pass submit"
         );
+
+        // Signal-only 0-pass (no unsatisfied waits) still allocates 0 MTL4 CBs.
+        let subs_after_wait = submissions();
+        let cbs_after_wait = m.command_buffers();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[(&gate, 1)],
+                passes: &[],
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("0-pass satisfied-wait signal on MTL4");
+        assert_eq!(submissions(), subs_after_wait, "0-pass with satisfied wait allocates 0 MTL4 CBs");
+        assert_eq!(m.command_buffers(), cbs_after_wait, "0-pass with satisfied wait commits 0 CBs");
+        assert!(m.wait(&done, 2, 5000), "signal-only 0-pass must land");
     }
 
     #[test]
@@ -3881,6 +3901,87 @@ mod tests {
             elapsed
         );
         assert_eq!(m.completed(&fence), 1);
+    }
+
+    #[test]
+    fn mtl4_zero_pass_unsatisfied_wait_then_signal_then_m3_interop_does_not_wedge_4s() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{GraphicsBackend as _, PassSubmission};
+        use objc2_metal::MTLCommandBuffer as _;
+        use objc2_metal::MTLCommandQueue as _;
+        use objc2_metal::MTLSharedEvent as _;
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let gate_a = m.create_fence(0).expect("gate_a");
+        let gate_b = m.create_fence(0).expect("gate_b");
+        let done = m.create_fence(0).expect("done");
+
+        // 1. Unsatisfied 0-pass wait(gate_a=1) + signal(gate_b=1) on MTL4 queue: must commit an
+        //    intervening CB rather than emitting bare `waitForEvent:` -> `signalEvent:`.
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[(&gate_a, 1)],
+                passes: &[],
+                signals: &[(&gate_b, 1)],
+            },
+        )
+        .expect("0-pass unsatisfied wait+signal");
+
+        // 2. Follow with `signal_event_gpu(pre_build=1)` (as `hw_rt_order_after_queue` does),
+        //    a Metal 3 `build_queue` CB waiting on `pre_build=1` and signaling `build_done=1`,
+        //    and an MTL4 submit waiting on `build_done=1` and signaling `done=1`.
+        let pre_build = dev.newSharedEvent().expect("pre_build");
+        let build_done = dev.newSharedEvent().expect("build_done");
+        let _ = q.signal_event_gpu(ProtocolObject::from_ref(&*pre_build), 1);
+
+        let m3_build_q = dev.newCommandQueue().expect("m3 build queue");
+        let m3_cb = m3_build_q.commandBuffer().expect("m3 cb");
+        m3_cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*pre_build), 1);
+        m3_cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*build_done), 1);
+        m3_cb.commit();
+
+        // Wait on `build_done` then commit a 1-pass Fill CB signaling `done=1` (mirrors RTGI CB).
+        let (buf, ptr) = m.host_buffer(64).expect("buf");
+        {
+            let mut slot = q.ensure_mtl4(&m).expect("ensure_mtl4");
+            let mtl4 = slot.as_mut().expect("mtl4").lock();
+            mtl4.wait_event(&build_done, 1);
+        }
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[crate::resources::Pass::Blit(vec![
+                    crate::resources::BlitOp::Fill {
+                        dst: (&buf, ptr as *const u8),
+                        len: 4,
+                        value: 0x5A,
+                    },
+                ])],
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("trailing blit+signal");
+
+        // 3. Release `gate_a=1` ONLY AFTER all submits are queued.
+        let start = std::time::Instant::now();
+        m.signal(&gate_a, 1);
+        assert!(m.wait(&done, 1, 2000), "pipeline wedged waiting for done=1");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "unsatisfied 0-pass wait+signal + M3 interop wedged for {:?} (4.000s AGX timeout!)",
+            elapsed
+        );
+        assert_eq!(m.completed(&gate_b), 1);
+        assert_eq!(build_done.signaledValue(), 1);
     }
 
     #[test]
