@@ -1547,7 +1547,7 @@ struct GlobalBarrier {
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<GlobalBarrier>() == 16);
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 #[inline]
 fn global_barriers_order(gbs: &[GlobalBarrier]) -> bool {
     gbs.iter()
@@ -1562,7 +1562,9 @@ struct BufferBarrierHeader {
     sync_after: u32,
     access_before: u32,
     access_after: u32,
-    _rest: [u8; 24],
+    resource: usize,
+    offset: u64,
+    size: u64,
 }
 
 #[cfg(target_os = "macos")]
@@ -1571,6 +1573,17 @@ const _: () = assert!(size_of::<BufferBarrierHeader>() == 40);
 /// Pure read-only `D3D12_BARRIER_ACCESS` bits (excludes `COMMON = 0`, `NO_ACCESS`, and all writes).
 #[cfg(target_os = "macos")]
 const READ_ONLY_BARRIER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x400 | 0x1000 | 0x4000 | 0x1_0000;
+
+/// Strictly non-compute `D3D12_BARRIER_SYNC` bits: graphics (`DRAW = 0x2`, `INDEX_INPUT = 0x4`,
+/// `VERTEX_SHADING = 0x8`, `PIXEL_SHADING = 0x10`, `DEPTH_STENCIL = 0x20`, `RENDER_TARGET = 0x40`)
+/// and blit/resolve (`COPY = 0x200`, `RESOLVE = 0x400`).
+///
+/// Excludes `ALL = 0x1`, `COMPUTE_SHADING = 0x80`, `RAYTRACING = 0x100`,
+/// `EXECUTE_INDIRECT = 0x800`, `ALL_SHADING = 0x1000`, `NON_PIXEL_SHADING = 0x2000`,
+/// `EMIT_RAYTRACING_... = 0x4000`, `CLEAR_UNORDERED_ACCESS_VIEW = 0x8000`,
+/// `BUILD/COPY_RAYTRACING_AS`, `SPLIT = 0x8000_0000`, and every unknown bit (fail closed).
+#[cfg(target_os = "macos")]
+const NON_COMPUTE_BARRIER_SYNC: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x200 | 0x400;
 
 /// Returns `true` when an enhanced barrier entry requires GPU ordering on Metal.
 ///
@@ -1593,6 +1606,43 @@ fn enhanced_access_orders(
     !(pure_read(access_before) && pure_read(access_after))
 }
 
+/// Returns `true` when BOTH `sync_before` and `sync_after` include a compute-capable (or unknown)
+/// stage, so the barrier may order two consecutive compute dispatches inside one compute pass.
+/// Returns `false` when either side is strictly non-compute graphics/copy stages.
+#[cfg(target_os = "macos")]
+#[inline]
+fn enhanced_sync_orders_compute(sync_before: u32, sync_after: u32) -> bool {
+    (sync_before & !NON_COMPUTE_BARRIER_SYNC) != 0
+        && (sync_after & !NON_COMPUTE_BARRIER_SYNC) != 0
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn buffer_barrier_va_interval(base: u64, len: u64, offset: u64, size: u64) -> Option<(u64, u64)> {
+    if base == 0 || len == 0 || offset >= len {
+        return None;
+    }
+    let avail = len - offset;
+    let eff_len = if size == u64::MAX { avail } else { size.min(avail) };
+    if eff_len == 0 {
+        return None;
+    }
+    let start = base.checked_add(offset)?;
+    let end = start.checked_add(eff_len)?;
+    Some((start, end))
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn resolve_buffer_barrier_interval(b: &BufferBarrierHeader) -> Option<(u64, u64)> {
+    let res = b.resource as This;
+    if res.is_null() || !crate::resource::is_resource(res) {
+        return None;
+    }
+    let (ptr, len) = crate::resource::buffer_bytes(res)?;
+    buffer_barrier_va_interval(ptr as u64, len, b.offset, b.size)
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -1601,6 +1651,7 @@ fn enhanced_access_orders(
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(target_os = "macos")]
     if count > 0 && !_groups.is_null() {
+        use crate::native::list::MAX_BUFFER_BARRIER_TARGETS;
         use baremetal_metal::frame_time::{self, Metric};
         frame_time::count(Metric::BarrierEnhancedCalls, 1);
         const GLOBAL_GROUP: u32 = 0;
@@ -1615,9 +1666,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             return;
         };
         let ownership = crate::native::textures::barrier_ownership();
-        let mut full_orders = false;
-        let mut buf_orders = false;
+        let mut compute_full_orders = false;
+        let mut compute_buf_orders = false;
+        let mut non_compute_orders = false;
         let mut has_aliasing = false;
+        let mut targets = [(0u64, 0u64); MAX_BUFFER_BARRIER_TARGETS];
+        let mut target_count = 0usize;
+        let mut targets_exact = true;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
                 continue;
@@ -1626,69 +1681,114 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                 GLOBAL_GROUP => {
                     let Some(gbs) = title_items(g.barriers.cast::<GlobalBarrier>(), g.count, BARRIERS_REFUSED)
                     else {
-                        full_orders = true;
+                        compute_full_orders = true;
                         continue;
                     };
-                    if global_barriers_order(gbs) {
-                        full_orders = true;
+                    for gb in gbs {
+                        if enhanced_access_orders(
+                            gb.sync_before,
+                            gb.sync_after,
+                            gb.access_before,
+                            gb.access_after,
+                        ) {
+                            if enhanced_sync_orders_compute(gb.sync_before, gb.sync_after) {
+                                compute_full_orders = true;
+                            } else {
+                                non_compute_orders = true;
+                            }
+                        }
                     }
                 }
                 BUFFER_GROUP => {
-                    let Some(bbs) = title_items(g.barriers.cast::<BufferBarrierHeader>(), g.count, BARRIERS_REFUSED)
+                    let Some(bbs) = title_items(g.barriers.cast::<[u8; 40]>(), g.count, BARRIERS_REFUSED)
                     else {
-                        full_orders = true;
+                        compute_full_orders = true;
                         continue;
                     };
-                    if bbs.iter().any(|b| {
-                        enhanced_access_orders(
+                    for raw in bbs {
+                        // SAFETY: `raw` holds 40 bytes of `D3D12_BUFFER_BARRIER` with arbitrary alignment.
+                        let b = unsafe {
+                            std::ptr::read_unaligned(raw.as_ptr().cast::<BufferBarrierHeader>())
+                        };
+                        if !enhanced_access_orders(
                             b.sync_before,
                             b.sync_after,
                             b.access_before,
                             b.access_after,
-                        )
-                    }) {
-                        buf_orders = true;
+                        ) {
+                            continue;
+                        }
+                        if enhanced_sync_orders_compute(b.sync_before, b.sync_after) {
+                            compute_buf_orders = true;
+                            if targets_exact {
+                                match resolve_buffer_barrier_interval(&b) {
+                                    Some(interval) if target_count < MAX_BUFFER_BARRIER_TARGETS => {
+                                        targets[target_count] = interval;
+                                        target_count += 1;
+                                    }
+                                    _ => {
+                                        targets_exact = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            non_compute_orders = true;
+                        }
                     }
                 }
                 TEXTURE_GROUP => {
                     // Its entries unread when refused: ordered on all of them.
                     let Some(tbs) = title_items(g.barriers.cast::<TextureBarrier>(), g.count, BARRIERS_REFUSED)
                     else {
-                        full_orders = true;
+                        compute_full_orders = true;
                         continue;
                     };
                     for tb in tbs {
                         if (tb.flags & FLAG_DISCARD) != 0 {
                             has_aliasing = true;
                         }
-                        if enhanced_access_orders(
+                        if tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0 {
+                            compute_full_orders = true;
+                        } else if enhanced_access_orders(
                             tb.sync_before,
                             tb.sync_after,
                             tb.access_before,
                             tb.access_after,
-                        ) || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
-                        {
-                            full_orders = true;
+                        ) {
+                            if enhanced_sync_orders_compute(tb.sync_before, tb.sync_after) {
+                                compute_full_orders = true;
+                            } else {
+                                non_compute_orders = true;
+                            }
                         }
                         if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {
                             crate::native::glue::barrier_gpu_owned(tb.resource);
                         }
                     }
                 }
-                _ => full_orders = true,
+                _ => compute_full_orders = true,
             }
         }
-        let orders = full_orders || buf_orders;
+        let orders = compute_full_orders || compute_buf_orders || non_compute_orders;
         if crate::native::pass_on() {
             crate::native::glue::pass_note_barrier(this, &describe_groups(groups, orders));
         }
         if has_aliasing {
             crate::native::glue::with_list(this, |_, l| l.list.note_aliasing_barrier());
         }
-        if full_orders {
+        if compute_full_orders {
             crate::native::glue::barrier(this);
-        } else if buf_orders {
-            crate::native::glue::barrier_buffers(this);
+        } else if compute_buf_orders {
+            if targets_exact && target_count > 0 {
+                crate::native::glue::barrier_buffers_targeted(this, &targets[..target_count]);
+            } else {
+                crate::native::glue::barrier_buffers(this);
+            }
+            if non_compute_orders {
+                crate::native::glue::non_compute_barrier(this);
+            }
+        } else if non_compute_orders {
+            crate::native::glue::non_compute_barrier(this);
         }
     }
     let _ = (this, count);
@@ -2672,5 +2772,191 @@ mod tests {
             global_barriers_order(&[gb(0x10, 0x10, NO_ACCESS, SRV)]),
             "NO_ACCESS global barrier must fail closed"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn enhanced_sync_orders_compute_distinguishes_non_compute_from_compute_stages() {
+        const ALL: u32 = 0x1;
+        const DRAW: u32 = 0x2;
+        const VERTEX_SHADING: u32 = 0x8;
+        const PIXEL_SHADING: u32 = 0x10;
+        const DEPTH_STENCIL: u32 = 0x20;
+        const RENDER_TARGET: u32 = 0x40;
+        const COMPUTE_SHADING: u32 = 0x80;
+        const RAYTRACING: u32 = 0x100;
+        const COPY: u32 = 0x200;
+        const RESOLVE: u32 = 0x400;
+        const EXECUTE_INDIRECT: u32 = 0x800;
+        const ALL_SHADING: u32 = 0x1000;
+        const NON_PIXEL_SHADING: u32 = 0x2000;
+        const CLEAR_UAV: u32 = 0x8000;
+        const SPLIT: u32 = 0x8000_0000;
+
+        // Non-compute on either side: must NOT order consecutive compute dispatches.
+        assert!(!enhanced_sync_orders_compute(COMPUTE_SHADING, PIXEL_SHADING));
+        assert!(!enhanced_sync_orders_compute(COMPUTE_SHADING, PIXEL_SHADING | RENDER_TARGET));
+        assert!(!enhanced_sync_orders_compute(RENDER_TARGET, COMPUTE_SHADING));
+        assert!(!enhanced_sync_orders_compute(DEPTH_STENCIL, COMPUTE_SHADING));
+        assert!(!enhanced_sync_orders_compute(COPY, COMPUTE_SHADING));
+        assert!(!enhanced_sync_orders_compute(COMPUTE_SHADING, COPY | RESOLVE));
+        assert!(!enhanced_sync_orders_compute(VERTEX_SHADING, DRAW));
+
+        // Compute-capable or unknown/fail-closed bits on BOTH sides: must keep compute ordering.
+        assert!(enhanced_sync_orders_compute(COMPUTE_SHADING, COMPUTE_SHADING));
+        assert!(enhanced_sync_orders_compute(ALL, COMPUTE_SHADING));
+        assert!(enhanced_sync_orders_compute(COMPUTE_SHADING, ALL));
+        assert!(enhanced_sync_orders_compute(ALL_SHADING, COMPUTE_SHADING));
+        assert!(enhanced_sync_orders_compute(NON_PIXEL_SHADING, COMPUTE_SHADING));
+        assert!(enhanced_sync_orders_compute(COMPUTE_SHADING, EXECUTE_INDIRECT));
+        assert!(enhanced_sync_orders_compute(COMPUTE_SHADING, CLEAR_UAV));
+        assert!(enhanced_sync_orders_compute(COMPUTE_SHADING, RAYTRACING));
+        assert!(enhanced_sync_orders_compute(SPLIT, COMPUTE_SHADING));
+        assert!(enhanced_sync_orders_compute(COMPUTE_SHADING | PIXEL_SHADING, COMPUTE_SHADING));
+        assert!(enhanced_sync_orders_compute(1 << 29, 1 << 29), "unknown sync bits must fail closed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn buffer_barrier_va_interval_validates_bounds_and_whole_buffer_sentinel() {
+        assert_eq!(
+            buffer_barrier_va_interval(0x1000_0000, 0x4000, 0x100, u64::MAX),
+            Some((0x1000_0100, 0x1000_4000))
+        );
+        assert_eq!(
+            buffer_barrier_va_interval(0x1000_0000, 0x4000, 0x100, 0x200),
+            Some((0x1000_0100, 0x1000_0300))
+        );
+        // Oversized length clamps to remaining buffer bytes.
+        assert_eq!(
+            buffer_barrier_va_interval(0x1000_0000, 0x4000, 0x3f00, 0x500),
+            Some((0x1000_3f00, 0x1000_4000))
+        );
+        // Fail closed on invalid/empty/overflow inputs.
+        assert_eq!(buffer_barrier_va_interval(0, 0x1000, 0, u64::MAX), None);
+        assert_eq!(buffer_barrier_va_interval(0x1000, 0, 0, u64::MAX), None);
+        assert_eq!(buffer_barrier_va_interval(0x1000, 0x100, 0x100, u64::MAX), None);
+        assert_eq!(buffer_barrier_va_interval(0x1000, 0x100, 0, 0), None);
+        assert_eq!(buffer_barrier_va_interval(u64::MAX - 8, 16, 0, u64::MAX), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn barrier_groups_records_non_compute_and_targeted_buffer_markers() {
+        use crate::native::list::Cmd;
+        const PIXEL_SHADING: u32 = 0x10;
+        const RENDER_TARGET: u32 = 0x40;
+        const COMPUTE_SHADING: u32 = 0x80;
+        const UAV: u32 = 0x10;
+        const SRV: u32 = 0x80;
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        if crate::native::glue::with_list(list, |_, _| ()).is_none() {
+            let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+            assert_eq!(release(list), 0);
+            assert_eq!(release(allocator), 0);
+            return;
+        }
+        let reset_cmds = || {
+            crate::native::glue::with_list(list, |_, l| l.list.reset()).expect("Metal device");
+        };
+        let snapshot_cmds = || {
+            crate::native::glue::with_list(list, |_, l| l.list.snapshot_cmds()).unwrap()
+        };
+
+        // 1. COMPUTE -> PIXEL_SHADING buffer barrier records ONLY NonComputeBarrier.
+        reset_cmds();
+        let non_comp = BufferBarrierHeader {
+            sync_before: COMPUTE_SHADING,
+            sync_after: PIXEL_SHADING,
+            access_before: UAV,
+            access_after: SRV,
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let g = BarrierGroup { kind: 2, count: 1, barriers: (&raw const non_comp).cast() };
+        barrier_groups(list, 1, (&raw const g).cast());
+        let cmds = snapshot_cmds();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], Cmd::NonComputeBarrier));
+
+        // 2. COMPUTE -> COMPUTE with null resource fails closed to wildcard BufferBarrier.
+        reset_cmds();
+        let comp_null = BufferBarrierHeader {
+            sync_before: COMPUTE_SHADING,
+            sync_after: COMPUTE_SHADING,
+            access_before: UAV,
+            access_after: SRV,
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let g = BarrierGroup { kind: 2, count: 1, barriers: (&raw const comp_null).cast() };
+        barrier_groups(list, 1, (&raw const g).cast());
+        let cmds = snapshot_cmds();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], Cmd::BufferBarrier));
+
+        // 3. COMPUTE -> COMPUTE with a real buffer resource records BufferBarrierTargeted with exact VA.
+        let buf = crate::resource::test_buffer(4096);
+        let (base_ptr, buf_len) = crate::resource::buffer_bytes(buf).expect("test_buffer is a buffer");
+        assert_eq!(buf_len, 4096);
+        let base = base_ptr as u64;
+
+        reset_cmds();
+        let comp_buf = BufferBarrierHeader {
+            sync_before: COMPUTE_SHADING,
+            sync_after: COMPUTE_SHADING,
+            access_before: UAV,
+            access_after: SRV,
+            resource: buf as usize,
+            offset: 256,
+            size: 512,
+        };
+        let g = BarrierGroup { kind: 2, count: 1, barriers: (&raw const comp_buf).cast() };
+        barrier_groups(list, 1, (&raw const g).cast());
+        let cmds = snapshot_cmds();
+        assert_eq!(cmds.len(), 1);
+        match cmds[0] {
+            Cmd::BufferBarrierTargeted { targets, count } => {
+                assert_eq!(count, 1);
+                assert_eq!(targets[0], (base + 256, base + 768));
+            }
+            _ => panic!("expected BufferBarrierTargeted"),
+        }
+
+        // 4. Mixed call (COMPUTE->COMPUTE buffer + COMPUTE->RENDER_TARGET texture) records BOTH
+        //    BufferBarrierTargeted AND NonComputeBarrier.
+        reset_cmds();
+        let tex_non_comp = TextureBarrier {
+            sync_before: COMPUTE_SHADING,
+            sync_after: RENDER_TARGET,
+            access_before: UAV,
+            access_after: 0x8, // RENDER_TARGET
+            layout_before: 1,
+            layout_after: 2,
+            resource: null,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let groups = [
+            BarrierGroup { kind: 2, count: 1, barriers: (&raw const comp_buf).cast() },
+            BarrierGroup { kind: 1, count: 1, barriers: (&raw const tex_non_comp).cast() },
+        ];
+        barrier_groups(list, groups.len() as u32, groups.as_ptr().cast());
+        let cmds = snapshot_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], Cmd::BufferBarrierTargeted { count: 1, .. }));
+        assert!(matches!(cmds[1], Cmd::NonComputeBarrier));
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(buf), 0);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }

@@ -5741,6 +5741,45 @@ pub(crate) fn mtl4_render_gate_hoist_run_end(
     end
 }
 
+#[cfg(test)]
+static MTL4_DISJOINT_RENDER_DEFERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn mtl4_disjoint_render_defers() -> u64 {
+    MTL4_DISJOINT_RENDER_DEFERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+fn render_pass_has_attachments(rp: &RenderPass<'_, Metal>) -> bool {
+    !rp.color.is_empty() || rp.depth.is_some()
+}
+
+fn render_pass_overlaps_roots(rp: &RenderPass<'_, Metal>, roots: &[usize]) -> bool {
+    rp.color
+        .iter()
+        .any(|c| roots.contains(&attachment_key(c.texture).0))
+        || rp
+            .depth
+            .as_ref()
+            .is_some_and(|d| roots.contains(&attachment_key(d.texture).0))
+}
+
+fn record_render_pass_roots(rp: &RenderPass<'_, Metal>, roots: &mut Vec<usize>) {
+    for c in &rp.color {
+        let root = attachment_key(c.texture).0;
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if let Some(d) = &rp.depth {
+        let root = attachment_key(d.texture).0;
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_render_gates_mtl4(
     mtl4: &mut crate::mtl4::Mtl4QueueInner,
@@ -6923,6 +6962,7 @@ fn ensure_compute_enc_mtl4(
                 crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
                 before_stage,
             );
+            batch.unbarriered_render_roots.clear();
             batch.pending_aliasing = false;
             emitted_aliasing = true;
         }
@@ -6939,6 +6979,7 @@ fn ensure_compute_enc_mtl4(
             batch.pending_queue_stages,
             queue_before,
         );
+        batch.unbarriered_render_roots.clear();
         emitted_aliasing = true;
         batch.pending_queue_stages = 0;
         batch.pending_queue_render_only = false;
@@ -6948,6 +6989,7 @@ fn ensure_compute_enc_mtl4(
             crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
             before_stage,
         );
+        batch.unbarriered_render_roots.clear();
         emitted_aliasing = true;
     }
     batch.enc_last_stage = 0;
@@ -7150,6 +7192,7 @@ pub(super) fn execute_mtl4_submission(
             pending_queue_stages,
             pending_queue_render_only: same_mtl4_prev && prev_q_render_only,
             pending_aliasing: true,
+            unbarriered_render_roots: Vec::new(),
             cb_last_stages: 0,
             cb_ended_render_only: prev_q_render_only,
             same_mtl4_prev,
@@ -7527,6 +7570,7 @@ pub(super) fn execute_mtl4_submission(
                                         crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
                                         crate::mtl4::STAGE_DISPATCH,
                                     );
+                                    batch.unbarriered_render_roots.clear();
                                 } else {
                                     crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                                         enc,
@@ -7843,8 +7887,29 @@ pub(super) fn execute_mtl4_submission(
                         batch.enc_last_stage = 0;
                         batch.enc_all_stages = 0;
                     }
+                    let writes_uav = parallel_submit::render_pass_writes_uav(rp);
+                    let has_indirect_draw = rp
+                        .draws
+                        .iter()
+                        .any(|d| d.indirect.is_some() || d.count.is_some());
+                    let can_defer_disjoint = batch.pending_queue_stages != 0
+                        && crate::mtl4::mtl4_render_disjoint_defer_enabled()
+                        && batch.pending_queue_render_only
+                        && !batch.pending_aliasing
+                        && !rp.barrier_before
+                        && !writes_uav
+                        && !(allow_hoisted_indirect && gated_gpu.is_some())
+                        && !has_indirect_draw
+                        && render_pass_has_attachments(rp)
+                        && !batch.unbarriered_render_roots.is_empty()
+                        && !render_pass_overlaps_roots(rp, &batch.unbarriered_render_roots);
                     let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
-                    if batch.pending_queue_stages != 0 {
+                    if can_defer_disjoint {
+                        #[cfg(test)]
+                        MTL4_DISJOINT_RENDER_DEFERS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        record_render_pass_roots(rp, &mut batch.unbarriered_render_roots);
+                    } else if batch.pending_queue_stages != 0 {
                         if batch.pending_aliasing {
                             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                                 renc,
@@ -7874,12 +7939,14 @@ pub(super) fn execute_mtl4_submission(
                                 crate::mtl4::STAGE_RENDER_ALL,
                             );
                         }
+                        batch.unbarriered_render_roots.clear();
                     } else if batch.pending_aliasing {
                         crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
                             crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
                             crate::mtl4::STAGE_RENDER_ALL,
                         );
+                        batch.unbarriered_render_roots.clear();
                     }
                     let emitted_draws = encode_render_draws_mtl4(
                         &mut mtl4,
@@ -7894,7 +7961,6 @@ pub(super) fn execute_mtl4_submission(
                         ctx.rt_ring_idx,
                     )?;
                     mtl4.close_encoder(renc);
-                    let writes_uav = parallel_submit::render_pass_writes_uav(rp);
                     if emitted_draws == 0 {
                         // 0-draw render pass: never wipe prior `pending_queue_stages` or
                         // `pending_aliasing` so subsequent encoders still wait on earlier stages.
@@ -7905,9 +7971,17 @@ pub(super) fn execute_mtl4_submission(
                         batch.pending_queue_stages = crate::mtl4::STAGE_RENDER_ALL;
                         batch.pending_queue_render_only = false;
                     } else {
+                        if !can_defer_disjoint {
+                            record_render_pass_roots(rp, &mut batch.unbarriered_render_roots);
+                        }
                         batch.pending_aliasing = false;
-                        batch.pending_queue_stages =
-                            crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE;
+                        if can_defer_disjoint {
+                            batch.pending_queue_stages |=
+                                crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE;
+                        } else {
+                            batch.pending_queue_stages =
+                                crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE;
+                        }
                         batch.pending_queue_render_only = true;
                     }
                     batch.cb_last_stages |= batch.pending_queue_stages;
@@ -7936,12 +8010,14 @@ pub(super) fn execute_mtl4_submission(
                             batch.pending_queue_stages,
                             crate::mtl4::STAGE_RENDER_ALL,
                         );
+                        batch.unbarriered_render_roots.clear();
                     } else if batch.pending_aliasing {
                         crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
                             crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
                             crate::mtl4::STAGE_RENDER_ALL,
                         );
+                        batch.unbarriered_render_roots.clear();
                     }
                     mtl4.close_encoder(renc);
                     // 0-draw render pass: never wipe prior `pending_queue_stages` or

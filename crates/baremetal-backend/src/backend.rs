@@ -239,6 +239,120 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     pub barrier_before: BarrierBefore,
 }
 
+/// Per-submission side table mapping `&Dispatch` pointers to exact `(start, end)` title-VA byte
+/// intervals from D3D12 enhanced `BUFFER_GROUP` barriers (`BarrierBefore::TitleBuffers`).
+///
+/// Installed via [`TitleBarrierTargetsGuard`] around `GraphicsBackend::submit_passes` on the
+/// submitting thread and queried synchronously during compute-hazard planning before any async
+/// encode workers start. Keeping this out-of-band avoids bloating [`Dispatch`] for non-targeted
+/// dispatches and preserves compatibility with existing `Dispatch { .. }` literals.
+#[derive(Default)]
+pub struct TitleBarrierTargets {
+    /// Sorted by `dispatch_ptr`: `(dispatch_ptr, start_idx, end_idx)` into `intervals`.
+    entries: Vec<(usize, u32, u32)>,
+    /// Flat slab of `(start_va, end_va)` byte intervals referenced by `entries`.
+    intervals: Vec<(u64, u64)>,
+}
+
+impl TitleBarrierTargets {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.intervals.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Associates `dispatch_ptr` (`std::ptr::from_ref(d) as usize`) with exact `(start, end)` VA
+    /// byte intervals. Call [`Self::finish`] before lookup (done automatically by
+    /// [`TitleBarrierTargetsGuard::enter`]).
+    pub fn push(&mut self, dispatch_ptr: usize, targets: &[(u64, u64)]) {
+        if targets.is_empty() {
+            return;
+        }
+        let Ok(start) = u32::try_from(self.intervals.len()) else {
+            return;
+        };
+        let Ok(end) = u32::try_from(self.intervals.len().saturating_add(targets.len())) else {
+            return;
+        };
+        self.intervals.extend_from_slice(targets);
+        self.entries.push((dispatch_ptr, start, end));
+    }
+
+    pub fn finish(&mut self) {
+        if self.entries.windows(2).any(|w| w[0].0 > w[1].0) {
+            self.entries.sort_unstable_by_key(|&(ptr, _, _)| ptr);
+        }
+    }
+
+    #[inline]
+    fn get(&self, dispatch_ptr: usize) -> Option<&[(u64, u64)]> {
+        let idx = self
+            .entries
+            .binary_search_by_key(&dispatch_ptr, |&(ptr, _, _)| ptr)
+            .ok()?;
+        let (_, start, end) = self.entries[idx];
+        self.intervals.get(start as usize..end as usize)
+    }
+}
+
+std::thread_local! {
+    static ACTIVE_TITLE_BARRIER_TARGETS: std::cell::RefCell<TitleBarrierTargets> =
+        std::cell::RefCell::new(TitleBarrierTargets::default());
+}
+
+/// RAII guard installing a [`TitleBarrierTargets`] table on the current thread for one
+/// `submit_passes` call (restores any outer table on drop, including unwind).
+pub struct TitleBarrierTargetsGuard {
+    prev: TitleBarrierTargets,
+}
+
+impl TitleBarrierTargetsGuard {
+    pub fn enter(mut targets: TitleBarrierTargets) -> Self {
+        targets.finish();
+        let prev = ACTIVE_TITLE_BARRIER_TARGETS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), targets));
+        Self { prev }
+    }
+
+    /// Restores the outer table and returns the installed table so callers can recycle capacity.
+    pub fn into_inner(mut self) -> TitleBarrierTargets {
+        let prev = std::mem::take(&mut self.prev);
+        let current = ACTIVE_TITLE_BARRIER_TARGETS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev));
+        std::mem::forget(self);
+        current
+    }
+}
+
+impl Drop for TitleBarrierTargetsGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        ACTIVE_TITLE_BARRIER_TARGETS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Invokes `f` with the targeted `(start, end)` title-VA byte intervals registered for
+/// `dispatch_ptr` on this thread, if any.
+#[inline]
+pub fn with_title_barrier_targets<R>(
+    dispatch_ptr: usize,
+    f: impl FnOnce(Option<&[(u64, u64)]>) -> R,
+) -> R {
+    ACTIVE_TITLE_BARRIER_TARGETS.with(|cell| {
+        let table = cell.borrow();
+        if table.is_empty() {
+            f(None)
+        } else {
+            f(table.get(dispatch_ptr))
+        }
+    })
+}
+
 /// The descriptor heaps a draw or dispatch binds (`SetDescriptorHeaps`): slot 0 and slot 1.
 pub struct Heaps<'a, B: ComputeBackend + ?Sized> {
     pub resource: Option<&'a B::Heap>,

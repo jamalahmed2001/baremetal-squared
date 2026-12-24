@@ -3601,6 +3601,17 @@ pub enum Cmd<B: GraphicsBackend> {
     Barrier,
     /// Title-recorded buffer-only barrier (`BUFFER_GROUP`): orders buffers without texture cache flush.
     BufferBarrier,
+    /// Title-recorded buffer-only barrier (`BUFFER_GROUP`) whose exact `(start, end)` title-VA byte
+    /// ranges all resolved (`1..=MAX_BUFFER_BARRIER_TARGETS`).
+    BufferBarrierTargeted {
+        targets: [(u64, u64); MAX_BUFFER_BARRIER_TARGETS],
+        count: u8,
+    },
+    /// Stage-filtered enhanced barrier whose ordering entries never connect compute to compute
+    /// (e.g. `COMPUTE_SHADING -> PIXEL_SHADING` or `RENDER_TARGET -> COMPUTE_SHADING`). Orders the
+    /// next render, blit, clear, or cross-pass compute entry without splitting consecutive compute
+    /// dispatches inside the same compute pass.
+    NonComputeBarrier,
     #[cfg(target_os = "macos")]
     Ambient {
         request: super::ambient::Request,
@@ -3617,12 +3628,30 @@ pub enum Cmd<B: GraphicsBackend> {
     },
 }
 
+/// Maximum exact `(start, end)` title-VA byte intervals carried inline on
+/// [`Cmd::BufferBarrierTargeted`] before failing closed to wildcard [`Cmd::BufferBarrier`].
+pub const MAX_BUFFER_BARRIER_TARGETS: usize = 8;
+
 impl<B: GraphicsBackend> Cmd<B> {
+    /// Whether this command is a barrier marker (not GPU work).
+    #[inline]
+    pub(super) fn is_barrier(&self) -> bool {
+        matches!(
+            self,
+            Self::Barrier
+                | Self::BufferBarrier
+                | Self::BufferBarrierTargeted { .. }
+                | Self::NonComputeBarrier
+        )
+    }
+
     /// Counts marker visits in queue order and returns the barrier kind (`None` for non-barriers).
     pub(super) fn submit_barrier_kind(&self) -> Option<baremetal_backend::backend::BarrierBefore> {
         let kind = match self {
             Self::Barrier => baremetal_backend::backend::BarrierBefore::Title,
-            Self::BufferBarrier => baremetal_backend::backend::BarrierBefore::TitleBuffers,
+            Self::BufferBarrier | Self::BufferBarrierTargeted { .. } => {
+                baremetal_backend::backend::BarrierBefore::TitleBuffers
+            }
             _ => return None,
         };
         #[cfg(target_os = "macos")]
@@ -3762,6 +3791,10 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             },
             Cmd::Barrier => Cmd::Barrier,
             Cmd::BufferBarrier => Cmd::BufferBarrier,
+            Cmd::BufferBarrierTargeted { targets, count } => {
+                Cmd::BufferBarrierTargeted { targets: *targets, count: *count }
+            }
+            Cmd::NonComputeBarrier => Cmd::NonComputeBarrier,
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
@@ -4313,7 +4346,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier | Cmd::BufferBarrier))
+        self.value_writes.is_empty() && !self.cmds.iter().any(|c| !c.is_barrier())
     }
 
     pub fn barrier(&mut self) {
@@ -4329,6 +4362,28 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn barrier_buffers_targeted(&mut self, targets: &[(u64, u64)]) {
+        if targets.is_empty() || targets.len() > MAX_BUFFER_BARRIER_TARGETS {
+            self.barrier_buffers();
+            return;
+        }
+        let mut buf = [(0u64, 0u64); MAX_BUFFER_BARRIER_TARGETS];
+        buf[..targets.len()].copy_from_slice(targets);
+        self.push_cmd(Cmd::BufferBarrierTargeted {
+            targets: buf,
+            count: targets.len() as u8,
+        });
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn non_compute_barrier(&mut self) {
+        self.push_cmd(Cmd::NonComputeBarrier);
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
+    }
+
+    /// True when the trailing marker already subsumes any wildcard or targeted buffer barrier.
+    #[cfg(target_os = "macos")]
     pub(super) fn ends_with_barrier(&self) -> bool {
         matches!(self.cmds.last(), Some(Cmd::Barrier | Cmd::BufferBarrier))
     }
@@ -4338,9 +4393,19 @@ impl<B: GraphicsBackend> NativeList<B> {
         matches!(self.cmds.last(), Some(Cmd::Barrier))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_non_compute_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier | Cmd::NonComputeBarrier))
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn cmd_count(&self) -> usize {
         self.cmds.len()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn snapshot_cmds(&self) -> Vec<Cmd<B>> {
+        self.cmds.clone()
     }
 
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept

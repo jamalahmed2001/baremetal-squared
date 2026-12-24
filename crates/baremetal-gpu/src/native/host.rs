@@ -421,6 +421,86 @@ const PARALLEL_HIT_CHUNK_GUEST: u8 = 1 << 1;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const PARALLEL_HIT_CHECK_OK: u8 = 1 << 2;
 
+/// Accumulates title/list barrier markers between kept commands in `NativeHost::execute`.
+///
+/// Tracks `NonComputeBarrier` (enhanced barriers whose ordering entries never connect compute to
+/// compute) separately from compute-ordering `kind`, so mid-compute dispatches inside one
+/// `Group::Compute` never pick up spurious `BarrierBefore::Title` while downstream render, clear,
+/// blit, and cross-pass compute boundaries still receive `barrier_before = true`.
+struct PendingBarrierState {
+    kind: BarrierBefore,
+    non_compute: bool,
+    targets: [(u64, u64); 16],
+    target_count: usize,
+    targets_exact: bool,
+}
+
+impl PendingBarrierState {
+    fn new() -> Self {
+        Self {
+            kind: BarrierBefore::None,
+            non_compute: false,
+            targets: [(0, 0); 16],
+            target_count: 0,
+            targets_exact: true,
+        }
+    }
+
+    fn note_kind(&mut self, kind: BarrierBefore) {
+        self.kind = self.kind.max(kind);
+        if kind.is_set() {
+            self.targets_exact = false;
+            self.target_count = 0;
+        }
+    }
+
+    fn note_targeted_buffers(&mut self, intervals: &[(u64, u64)]) {
+        if intervals.is_empty() {
+            self.note_kind(BarrierBefore::TitleBuffers);
+            return;
+        }
+        if self.kind > BarrierBefore::TitleBuffers {
+            return;
+        }
+        if self.kind == BarrierBefore::TitleBuffers && !self.targets_exact {
+            return;
+        }
+        if self.target_count + intervals.len() <= self.targets.len() {
+            for &iv in intervals {
+                self.targets[self.target_count] = iv;
+                self.target_count += 1;
+            }
+            self.kind = BarrierBefore::TitleBuffers;
+            self.targets_exact = true;
+        } else {
+            self.note_kind(BarrierBefore::TitleBuffers);
+        }
+    }
+
+    fn note_non_compute(&mut self) {
+        self.non_compute = true;
+    }
+
+    /// Consumes pending barriers for the next kept command.
+    ///
+    /// When `mid_compute` is `true` (a `Cmd::Dispatch` continuing the same `Group::Compute` as the
+    /// preceding kept command), `non_compute` is NOT applied and stays pending for the next
+    /// non-compute pass (`Render`/`Clear`/`Blit`).
+    fn take_for_cmd(&mut self, mid_compute: bool) -> (BarrierBefore, Option<([(u64, u64); 16], usize)>) {
+        let mut kind = std::mem::take(&mut self.kind);
+        if !mid_compute && std::mem::take(&mut self.non_compute) {
+            kind = kind.max(BarrierBefore::Title);
+        }
+        let targets = (kind == BarrierBefore::TitleBuffers
+            && self.targets_exact
+            && self.target_count > 0)
+            .then_some((self.targets, self.target_count));
+        self.target_count = 0;
+        self.targets_exact = true;
+        (kind, targets)
+    }
+}
+
 pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
@@ -497,6 +577,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     submit_arena: RefCell<arena::SubmitArena<B>>,
+    title_barrier_targets: RefCell<baremetal_backend::backend::TitleBarrierTargets>,
     /// Reused worker outputs for parallel `classify_changes_tiled_guest_with` (no per-submit Vec allocs).
     #[cfg(target_os = "macos")]
     parallel_classify_out:
@@ -2137,6 +2218,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
             submit_arena: RefCell::default(),
+            title_barrier_targets: RefCell::default(),
             #[cfg(target_os = "macos")]
             parallel_classify_out: RefCell::new(None),
             #[cfg(target_os = "macos")]
@@ -10916,7 +10998,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. }
+                | Cmd::Fill { .. }
+                | Cmd::Barrier
+                | Cmd::BufferBarrier
+                | Cmd::BufferBarrierTargeted { .. }
+                | Cmd::NonComputeBarrier => (None, None, None),
             };
             // The depth target (or a copy's destination): the depth side, which the command may
             // write (a draw's depth state is not looked at: at worst one copy more).
@@ -11041,7 +11128,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
                 #[cfg(target_os = "macos")]
                 Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
-                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier | Cmd::BufferBarrier => (None, None, None),
+                Cmd::Copy { .. }
+                | Cmd::Fill { .. }
+                | Cmd::Barrier
+                | Cmd::BufferBarrier
+                | Cmd::BufferBarrierTargeted { .. }
+                | Cmd::NonComputeBarrier => (None, None, None),
             };
             let target_ptr = target.and_then(&mut of_tex).map(|idx| {
                 let t = active_twins[idx];
@@ -12857,7 +12949,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier | Cmd::BufferBarrier => {}
+            Cmd::CopyTexture { .. }
+            | Cmd::Clear { .. }
+            | Cmd::Barrier
+            | Cmd::BufferBarrier
+            | Cmd::BufferBarrierTargeted { .. }
+            | Cmd::NonComputeBarrier => {}
         }
         Ok(())
     }
@@ -12987,7 +13084,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let arena = restore.arena.as_mut().expect("taken above");
         let caps_before = arena.snapshot_caps();
         let mut cmds: Vec<&Cmd<B>> = arena.pass.cmds.take_as();
-        let mut pending_barrier = BarrierBefore::None;
+        let mut pending_barrier = PendingBarrierState::new();
+        let mut cmd_target_ranges: Vec<(usize, u32, u32)> = Vec::new();
+        let mut cmd_target_intervals: Vec<(u64, u64)> = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = arena.pass.dropped.take_as();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
@@ -13021,7 +13120,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .iter()
                         .chain(per_list_value_fills.get(li).into_iter().flatten())
                     {
-                        if c.submit_barrier_kind().is_some() {
+                        if c.is_barrier() {
                             continue;
                         }
                         let no_target = match c {
@@ -13053,7 +13152,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
-                pending_barrier = BarrierBefore::Required;
+                pending_barrier.note_kind(BarrierBefore::Required);
             }
             arena.discarded.clear();
             let mut discard_i = 0usize;
@@ -13071,12 +13170,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 discard_i += 1;
             }
             while aliasing_i < l.aliasing_barriers.len() && l.aliasing_barriers[aliasing_i] <= ci {
-                pending_barrier = pending_barrier.max(BarrierBefore::Aliasing);
+                pending_barrier.note_kind(BarrierBefore::Aliasing);
                 aliasing_i += 1;
             }
-            if let Some(kind) = c.submit_barrier_kind() {
-                pending_barrier = pending_barrier.max(kind);
-                continue;
+            match c {
+                Cmd::Barrier => {
+                    let _ = c.submit_barrier_kind();
+                    pending_barrier.note_kind(BarrierBefore::Title);
+                    continue;
+                }
+                Cmd::BufferBarrier => {
+                    let _ = c.submit_barrier_kind();
+                    pending_barrier.note_kind(BarrierBefore::TitleBuffers);
+                    continue;
+                }
+                Cmd::BufferBarrierTargeted { targets, count } => {
+                    let _ = c.submit_barrier_kind();
+                    pending_barrier.note_targeted_buffers(&targets[..(*count as usize).min(targets.len())]);
+                    continue;
+                }
+                Cmd::NonComputeBarrier => {
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::BarrierMarkersSubmitted, 1);
+                    pending_barrier.note_non_compute();
+                    continue;
+                }
+                _ => {}
             }
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::Cmds, 1);
@@ -13186,8 +13305,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             _ => (0u8, false),
                         }
                     };
-                    arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
-                    arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
+                    let cut_here = dropped.drain(..).any(|d| !same(d, c));
+                    let mid_compute = matches!(c, Cmd::Dispatch { .. })
+                        && !cut_here
+                        && cmds.last().is_some_and(|prev| same(prev, c));
+                    let (eff_barrier, eff_targets) = pending_barrier.take_for_cmd(mid_compute);
+                    let cmd_idx = cmds.len();
+                    arena.prep.cut.push(cut_here);
+                    arena.prep.cmd_barriers.push(eff_barrier);
+                    if let Some((buf, count)) = eff_targets
+                        && matches!(c, Cmd::Dispatch { .. })
+                        && let (Ok(s), Ok(e)) = (
+                            u32::try_from(cmd_target_intervals.len()),
+                            u32::try_from(cmd_target_intervals.len().saturating_add(count)),
+                        )
+                    {
+                        cmd_target_intervals.extend_from_slice(&buf[..count]);
+                        cmd_target_ranges.push((cmd_idx, s, e));
+                    }
                     arena.cmd_discards.push(disc);
                     let prep_idx = arena.prep.preps.len();
                     let has_count = p.count.is_some();
@@ -13261,7 +13396,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Cmd::Ambient { .. } => "ambient",
                             #[cfg(target_os = "macos")]
                             Cmd::Upscale { .. } => "upscale",
-                            Cmd::Barrier | Cmd::BufferBarrier => "barrier",
+                            Cmd::Barrier
+                            | Cmd::BufferBarrier
+                            | Cmd::BufferBarrierTargeted { .. }
+                            | Cmd::NonComputeBarrier => "barrier",
                         };
                         let mut kinds = self.unmapped_kinds.borrow_mut();
                         let key = format!("{kind}: {e}");
@@ -13295,8 +13433,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             frame_time::count(Metric::Cmds, 1);
             match self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check) {
                 Ok(mut p) => {
-                    arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
-                    arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
+                    let cut_here = dropped.drain(..).any(|d| !same(d, c));
+                    let (eff_barrier, _) = pending_barrier.take_for_cmd(false);
+                    arena.prep.cut.push(cut_here);
+                    arena.prep.cmd_barriers.push(eff_barrier);
                     arena.cmd_discards.push((0u8, false));
                     let prep_idx = arena.prep.preps.len();
                     cmds.push(c);
@@ -13349,7 +13489,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Cmd::Ambient { .. } => Group::Ambient(i),
                     #[cfg(target_os = "macos")]
                     Cmd::Upscale { .. } => Group::Upscale(i),
-                    Cmd::Barrier | Cmd::BufferBarrier => unreachable!(),
+                    Cmd::Barrier
+                    | Cmd::BufferBarrier
+                    | Cmd::BufferBarrierTargeted { .. }
+                    | Cmd::NonComputeBarrier => unreachable!(),
                 });
                 i = j;
             }
@@ -13430,11 +13573,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let guest_descriptors = self.guest_mode == PrepMode::On;
         // Single flat `dispatches` slab replaces `Vec<Vec<Dispatch>>`.
         let mut dispatches: Vec<Dispatch<'_, B>> = pass_slabs.dispatches.take_as();
+        let mut dispatch_targets: Vec<(usize, u32, u32)> = Vec::new();
+        let mut target_cursor = 0usize;
         compute_spans.reserve(groups.len());
         for g in groups.iter() {
             let start = dispatches.len();
             if let Group::Compute(a, b) = g {
                 for k in *a..*b {
+                    if !va_aliases && !cmd_target_ranges.is_empty() {
+                        while cmd_target_ranges
+                            .get(target_cursor)
+                            .is_some_and(|&(ci, _, _)| ci < k)
+                        {
+                            target_cursor += 1;
+                        }
+                        if let Some(&(ci, s, e)) = cmd_target_ranges.get(target_cursor)
+                            && ci == k
+                        {
+                            dispatch_targets.push((dispatches.len(), s, e));
+                            target_cursor += 1;
+                        }
+                    }
                     let Cmd::Dispatch {
                         pso,
                         heaps: h,
@@ -13934,6 +14093,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         gpu_waits.extend(waits.iter().map(|(f, v)| (&***f, *v)));
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        let targets_guard = if !dispatch_targets.is_empty() {
+            let mut table = self.title_barrier_targets.take();
+            table.clear();
+            for &(d_idx, s, e) in &dispatch_targets {
+                let ptr = std::ptr::from_ref(&dispatches[d_idx]) as usize;
+                table.push(ptr, &cmd_target_intervals[s as usize..e as usize]);
+            }
+            Some(baremetal_backend::backend::TitleBarrierTargetsGuard::enter(table))
+        } else {
+            None
+        };
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -13942,6 +14112,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        if let Some(guard) = targets_guard {
+            let mut table = guard.into_inner();
+            table.clear();
+            self.title_barrier_targets.replace(table);
+        }
         // Recycle `Pass`, `Dispatch`, `Draw`, and `gpu_waits` back into the arena immediately
         // after `submit_passes` returns so capacities stay warm for the next submission.
         pass_slabs.recycle_passes(passes);
@@ -20060,6 +20235,57 @@ mod tests {
         crate::descriptor::forget(tex_key);
         crate::descriptor::forget(other_key);
         let _ = (slots, mem);
+    }
+
+    #[test]
+    fn non_compute_barrier_orders_render_without_splitting_compute_dispatches() {
+        // Compute0 -> NonComputeBarrier -> Compute1 (mid_compute) -> Render0 (non-compute):
+        // Compute1 must NOT get a mid-compute barrier, while Render0 MUST get BarrierBefore::Title.
+        let mut p = PendingBarrierState::new();
+        p.note_non_compute();
+        let (b_compute1, t_compute1) = p.take_for_cmd(true);
+        assert_eq!(b_compute1, BarrierBefore::None, "mid-compute dispatch must not receive NonComputeBarrier");
+        assert!(t_compute1.is_none());
+        let (b_render0, t_render0) = p.take_for_cmd(false);
+        assert_eq!(b_render0, BarrierBefore::Title, "downstream render pass must receive barrier_before=true");
+        assert!(t_render0.is_none());
+        // Already consumed: next render pass has no leftover barrier.
+        let (b_render1, _) = p.take_for_cmd(false);
+        assert_eq!(b_render1, BarrierBefore::None);
+
+        // Render0 -> NonComputeBarrier -> Compute0 (cross-pass, mid_compute=false) -> Compute1 (mid_compute=true):
+        // Compute0 gets Title (cuts cross-pass fence wave, zero intra-compute barrier at idx 0),
+        // Compute1 gets None.
+        p.note_non_compute();
+        let (b_c0, _) = p.take_for_cmd(false);
+        assert_eq!(b_c0, BarrierBefore::Title);
+        let (b_c1, _) = p.take_for_cmd(true);
+        assert_eq!(b_c1, BarrierBefore::None);
+
+        // Mixed: BufferBarrierTargeted([A]) + NonComputeBarrier before Compute1 -> Render0:
+        // Compute1 receives TitleBuffers + exact [A]; Render0 still receives Title.
+        p.note_targeted_buffers(&[(0x1000, 0x2000)]);
+        p.note_non_compute();
+        let (b_mid, t_mid) = p.take_for_cmd(true);
+        assert_eq!(b_mid, BarrierBefore::TitleBuffers);
+        let (buf, cnt) = t_mid.expect("exact targets preserved for mid-compute dispatch");
+        assert_eq!(&buf[..cnt], &[(0x1000, 0x2000)]);
+        let (b_draw, _) = p.take_for_cmd(false);
+        assert_eq!(b_draw, BarrierBefore::Title, "NonComputeBarrier must survive targeted compute consume");
+
+        // Two targeted buffer barriers coalesce by union; wildcard or Title degrades to None targets.
+        p.note_targeted_buffers(&[(0x1000, 0x2000)]);
+        p.note_targeted_buffers(&[(0x3000, 0x4000)]);
+        let (b_union, t_union) = p.take_for_cmd(true);
+        assert_eq!(b_union, BarrierBefore::TitleBuffers);
+        let (buf, cnt) = t_union.expect("coalesced targets");
+        assert_eq!(&buf[..cnt], &[(0x1000, 0x2000), (0x3000, 0x4000)]);
+
+        p.note_targeted_buffers(&[(0x1000, 0x2000)]);
+        p.note_kind(BarrierBefore::TitleBuffers); // wildcard degrades
+        let (b_wild, t_wild) = p.take_for_cmd(true);
+        assert_eq!(b_wild, BarrierBefore::TitleBuffers);
+        assert!(t_wild.is_none(), "wildcard TitleBuffers must clear exact targets");
     }
 }
 

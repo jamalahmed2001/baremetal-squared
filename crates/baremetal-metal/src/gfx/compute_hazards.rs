@@ -2141,6 +2141,8 @@ fn plan_with_mode_scratch<'d, 'r>(
     dispatch_writes_tex.reserve(dispatches.len());
     dispatch_writes_buf.reserve(dispatches.len());
     let mut carry = BarrierBefore::None;
+    let mut carry_from_skipped = false;
+    let mut skipped_carry_ptrs: Vec<usize> = Vec::new();
     let mut previous_unknown = false;
     // Use the zero-lookup raw-V# title-VA fast path only pass-wide when every active dispatch
     // accesses non-aliased raw guest slots, so title-VA and GPU-VA intervals are never mixed.
@@ -2183,9 +2185,15 @@ fn plan_with_mode_scratch<'d, 'r>(
     for d in dispatches {
         carry = carry.max(d.barrier_before);
         if d.indirect.is_none() && d.groups.contains(&0) {
+            if d.barrier_before.is_set() {
+                carry_from_skipped = true;
+            }
             continue;
         }
         let recorded = std::mem::take(&mut carry);
+        if std::mem::take(&mut carry_from_skipped) {
+            skipped_carry_ptrs.push(std::ptr::from_ref(d) as usize);
+        }
         let mut unknown = false;
         let mut barrier = recorded.is_set() || previous_unknown;
         let mut range_needs_tex = false;
@@ -2346,10 +2354,24 @@ fn plan_with_mode_scratch<'d, 'r>(
         DependencyMode::Off
     };
     let skippable = if dep_mode != DependencyMode::Off && active.iter().any(|(_, b)| b.is_title()) {
-        plan_title_waves(dep_mode, &mut active, |wave, d| {
-            let ub = unbounded_buffers(d);
-            wave.add_with_aliasing(metal, d, ub, false, allow_heap_placed, &resolve);
-        })
+        plan_title_waves(
+            dep_mode,
+            &mut active,
+            |wave, d| {
+                let ub = unbounded_buffers(d);
+                wave.add_with_aliasing(metal, d, ub, false, allow_heap_placed, &resolve);
+            },
+            |d, check| {
+                let ptr = std::ptr::from_ref(d) as usize;
+                if d.heap_access.va_aliases || skipped_carry_ptrs.contains(&ptr) {
+                    check(None);
+                } else {
+                    baremetal_backend::backend::with_title_barrier_targets(ptr, |targets| {
+                        check(targets);
+                    });
+                }
+            },
+        )
     } else {
         0
     };
@@ -5481,12 +5503,32 @@ impl History {
     }
 }
 
+/// Returns `true` when every `(lo, hi)` byte interval in `targets` is non-empty (`lo < hi`) and
+/// disjoint from both `unflushed_writes` and `next_writes` (sorted, coalesced interval slices).
+#[inline]
+fn targeted_buffers_disjoint(
+    targets: &[(u64, u64)],
+    unflushed_writes: &[(u64, u64)],
+    next_writes: &[(u64, u64)],
+) -> bool {
+    !targets.is_empty()
+        && targets.iter().all(|&(lo, hi)| {
+            lo < hi
+                && !overlaps_sorted(unflushed_writes, lo, hi)
+                && !overlaps_sorted(next_writes, lo, hi)
+        })
+}
+
 /// Elide `Title` / `TitleBuffers` barriers when adjacent waves have zero buffer or texture
-/// RAW/WAW/WAR conflicts (never elides `Aliasing` or `Required` list/synthetic boundaries).
+/// RAW/WAW/WAR conflicts, or when a targeted `TitleBuffers` (`BUFFER_GROUP`) barrier's exact VA
+/// ranges are disjoint from all unflushed buffer writes and the next wave's buffer writes (even
+/// under read-only `RAW_BINDLESS`, while failing closed on `HARD_UNKNOWN` or direct interval
+/// conflicts). Never elides `Aliasing` or `Required` list/synthetic boundaries.
 fn plan_title_waves<T: Copy>(
     mode: DependencyMode,
     active: &mut [(T, BarrierBefore)],
     mut add: impl FnMut(&mut Wave, T),
+    mut with_targets: impl FnMut(T, &mut dyn FnMut(Option<&[(u64, u64)]>)),
 ) -> u64 {
     if mode == DependencyMode::Off || !active.iter().any(|&(_, before)| before.is_title()) {
         return 0;
@@ -5505,7 +5547,32 @@ fn plan_title_waves<T: Copy>(
             add(&mut next, d);
         }
         next.finish();
-        if start > 0 && active[start].1.is_title() && prior.can_join(&next) {
+        let boundary = active[start].1;
+        let can_elide = if start > 0 && boundary.is_title() {
+            if prior.can_join(&next) {
+                true
+            } else if boundary == BarrierBefore::TitleBuffers
+                && ((prior.unknown | next.unknown) & HARD_UNKNOWN) == 0
+                && !prior.intervals.conflicts_with(&next.intervals)
+            {
+                let mut disjoint = false;
+                with_targets(active[start].0, &mut |targets| {
+                    if let Some(targets) = targets {
+                        disjoint = targeted_buffers_disjoint(
+                            targets,
+                            &prior.intervals.writes,
+                            &next.intervals.writes,
+                        );
+                    }
+                });
+                disjoint
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if can_elide {
             skippable += 1;
             if mode == DependencyMode::Elide {
                 active[start].1 = BarrierBefore::None;
@@ -20077,5 +20144,127 @@ mod tests {
             "standalone non-buffer texture UAV write must still allow hoisting subsequent indirect dispatch"
         );
         assert_eq!(slots, vec![u32::MAX, 0]);
+    }
+
+    #[test]
+    fn plan_title_waves_targeted_title_buffers_elides_under_raw_bindless_and_fails_closed() {
+        use BarrierBefore::{None as NoBar, Required, Title, TitleBuffers};
+
+        let run = |waves: &[(BarrierBefore, &[(u64, u64, bool)], u16, Option<&[(u64, u64)]>)]| {
+            let mut active: Vec<(usize, BarrierBefore)> = waves
+                .iter()
+                .enumerate()
+                .map(|(i, &(b, _, _, _))| (i, b))
+                .collect();
+            let skipped = plan_title_waves(
+                DependencyMode::Elide,
+                &mut active,
+                |w, idx| {
+                    for &(s, e, writes) in waves[idx].1 {
+                        w.push_span(span(s, e, writes), false);
+                    }
+                    w.unknown |= waves[idx].2;
+                },
+                |idx, check| check(waves[idx].3),
+            );
+            let out: Vec<BarrierBefore> = active.into_iter().map(|(_, b)| b).collect();
+            (skipped, out)
+        };
+
+        let target_t: &[(u64, u64)] = &[(0x8000, 0x9000)];
+
+        // 1. Disjoint targeted TitleBuffers MUST elide even when BOTH waves set RAW_BINDLESS
+        //    (prior.can_join(&next) is false due to RAW_BINDLESS + buffer writes, but target T is
+        //    disjoint from both prior unflushed writes and next writes).
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 1, "disjoint targeted TitleBuffers must elide under RAW_BINDLESS");
+        assert_eq!(out, vec![NoBar, NoBar]);
+
+        // 2a. Fail closed when prior unflushed buffer writes overlap target T.
+        let (sk, out) = run(&[
+            (NoBar, &[(0x8000, 0x8100, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 0, "prior unflushed write overlapping T must keep TitleBuffers");
+        assert_eq!(out, vec![NoBar, TitleBuffers]);
+
+        // 2a-chain. Unflushed writes from Wave 0 survive an elided Wave 1 barrier and block Wave 2
+        //           when Wave 2 targets Wave 0's written range T!
+        let target_u: &[(u64, u64)] = &[(0xA000, 0xB000)];
+        let (sk, out) = run(&[
+            (NoBar, &[(0x8000, 0x8100, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Some(target_u)),
+            (TitleBuffers, &[(0x5000, 0x6000, true)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 1, "Wave 1 elides on disjoint U, Wave 2 must fail closed on Wave 0's unflushed T");
+        assert_eq!(out, vec![NoBar, NoBar, TitleBuffers]);
+
+        // Positive control for reset: a KEPT barrier at Wave 1 flushes Wave 0's write to T, so
+        // Wave 2's targeted TitleBuffers on T elides when Wave 1 only wrote disjoint 0x3000..0x4000.
+        let (sk, out) = run(&[
+            (NoBar, &[(0x8000, 0x8100, true)], RAW_BINDLESS, Option::None),
+            (Required, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x5000, 0x6000, true)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 1, "kept barrier at Wave 1 flushes T so Wave 2 targeting T can elide");
+        assert_eq!(out, vec![NoBar, Required, NoBar]);
+
+        // 2b. Fail closed when next wave's buffer writes overlap target T (WAR / WAW).
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x8800, 0x9000, true)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 0, "next wave write overlapping T must keep TitleBuffers");
+        assert_eq!(out, vec![NoBar, TitleBuffers]);
+
+        // 2c. Fail closed when HARD_UNKNOWN (ALL_WRITES / WHOLE_BUFFER / HEAP_UNKNOWN) is set on either wave.
+        for hard in [ALL_WRITES, WHOLE_BUFFER, HEAP_UNKNOWN] {
+            let (sk_p, out_p) = run(&[
+                (NoBar, &[(0x1000, 0x2000, true)], hard, Option::None),
+                (TitleBuffers, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Some(target_t)),
+            ]);
+            assert_eq!(sk_p, 0, "prior hard unknown {hard:#x} must fail closed");
+            assert_eq!(out_p, vec![NoBar, TitleBuffers]);
+
+            let (sk_n, out_n) = run(&[
+                (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+                (TitleBuffers, &[(0x3000, 0x4000, true)], hard, Some(target_t)),
+            ]);
+            assert_eq!(sk_n, 0, "next hard unknown {hard:#x} must fail closed");
+            assert_eq!(out_n, vec![NoBar, TitleBuffers]);
+        }
+
+        // 2d. Fail closed when targets is None, empty, or degenerate; and never elide Title (full) via targets.
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Option::None),
+        ]);
+        assert_eq!(sk, 0, "targets=None must fail closed");
+        assert_eq!(out, vec![NoBar, TitleBuffers]);
+
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Some(&[])),
+        ]);
+        assert_eq!(sk, 0, "empty targets slice must fail closed");
+        assert_eq!(out, vec![NoBar, TitleBuffers]);
+
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+            (Title, &[(0x3000, 0x4000, true)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 0, "full Title barrier must not use TitleBuffers targeted bypass");
+        assert_eq!(out, vec![NoBar, Title]);
+
+        // 2e. Fail closed when prior and next have a direct buffer conflict outside target T.
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x1000, 0x2000, false)], RAW_BINDLESS, Some(target_t)),
+        ]);
+        assert_eq!(sk, 0, "direct interval RAW conflict outside T must fail closed");
+        assert_eq!(out, vec![NoBar, TitleBuffers]);
     }
 }

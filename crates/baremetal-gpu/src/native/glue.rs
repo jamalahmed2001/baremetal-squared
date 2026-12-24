@@ -5296,6 +5296,26 @@ pub(crate) fn barrier_buffers(this: This) {
     });
 }
 
+pub(crate) fn barrier_buffers_targeted(this: This, targets: &[(u64, u64)]) {
+    if targets.is_empty() || targets.len() > super::list::MAX_BUFFER_BARRIER_TARGETS {
+        barrier_buffers(this);
+        return;
+    }
+    with_plain_list(this, |l| {
+        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
+            l.list.barrier_buffers_targeted(targets);
+        }
+    });
+}
+
+pub(crate) fn non_compute_barrier(this: This) {
+    with_plain_list(this, |l| {
+        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_non_compute_barrier() {
+            l.list.non_compute_barrier();
+        }
+    });
+}
+
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 /// `one`: a rectangle list's variant for instances of one rectangle ([`state::Graphics::one_rect`]).

@@ -83,6 +83,7 @@ thread_local! {
     static FORCE_MTL4_BATCH: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_BATCH_KEEP_FILLS: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_HOIST_RENDER_GATES: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_RENDER_DISJOINT_DEFER: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -112,6 +113,12 @@ pub(crate) fn set_mtl4_batch_keep_fills_for_test(on: Option<bool>) {
 #[allow(dead_code)]
 pub(crate) fn set_mtl4_hoist_render_gates_for_test(on: Option<bool>) {
     FORCE_MTL4_HOIST_RENDER_GATES.with(|c| c.set(on));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_mtl4_render_disjoint_defer_for_test(on: Option<bool>) {
+    FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.set(on));
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -373,6 +380,28 @@ pub(crate) fn mtl4_hoist_render_gates_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         match std::env::var("BAREMETAL_MTL4_HOIST_RENDER_GATES")
+            .ok()
+            .as_deref()
+        {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(true)
+}
+
+/// `BAREMETAL_MTL4_RENDER_DISJOINT_DEFER`: defer inter-pass queue barriers between consecutive
+/// UAV-free `Pass::Render` passes whose color/depth root `MTLTexture` attachments are disjoint.
+/// Default ON on Metal 4; `"0"` disables, `"1"` opts in explicitly.
+pub(crate) fn mtl4_render_disjoint_defer_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.get()) {
+        return on;
+    }
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("BAREMETAL_MTL4_RENDER_DISJOINT_DEFER")
             .ok()
             .as_deref()
         {
@@ -725,6 +754,9 @@ pub(crate) struct OpenBatch {
     pub(crate) pending_queue_stages: u64,
     pub(crate) pending_queue_render_only: bool,
     pub(crate) pending_aliasing: bool,
+    /// Root `MTLTexture` pointers (`attachment_key(t).0`) written by consecutive UAV-free
+    /// `Pass::Render` encoders since the last emitted queue barrier on this CB.
+    pub(crate) unbarriered_render_roots: Vec<usize>,
     pub(crate) cb_last_stages: u64,
     pub(crate) cb_ended_render_only: bool,
     pub(crate) same_mtl4_prev: bool,
@@ -6440,6 +6472,417 @@ mod tests {
             m.gate_dispatches() - gates_untr_before,
             2,
             "untracked_writes on pass 1 must split into 2 gate dispatches"
+        );
+    }
+
+    #[test]
+    fn mtl4_disjoint_render_passes_defer_barrier_while_same_root_barrier_before_and_uav_still_sync()
+    {
+        use crate::backend::{ComputeBackend as _, HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::resources::{
+            BlitOp, ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend as _, Pass,
+            PassSubmission, RenderPass, ResourceBackend as _, TextureDesc, Topology, ViewDesc,
+        };
+        use objc2_metal::{MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct DisjointDeferGuard(Option<bool>);
+        impl Drop for DisjointDeferGuard {
+            fn drop(&mut self) {
+                set_mtl4_render_disjoint_defer_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let prev_defer = FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.replace(Some(true)));
+        let _defer_guard = DisjointDeferGuard(prev_defer);
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) {\n\
+                       float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n\
+                       return float4(p[id % 3], 0, 1);\n\
+                     }\n\
+                     fragment float4 f_red()   { return float4(1, 0, 0, 1); }\n\
+                     fragment float4 f_green() { return float4(0, 1, 0, 1); }\n\
+                     fragment float4 f_blue()  { return float4(0, 0, 1, 1); }",
+                ),
+                None,
+            )
+            .expect("msl");
+        let mk_pipe = |frag_name: &str| {
+            let pd = MTLRenderPipelineDescriptor::new();
+            pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v")).as_deref());
+            pd.setFragmentFunction(
+                lib.newFunctionWithName(&NSString::from_str(frag_name))
+                    .as_deref(),
+            );
+            unsafe {
+                pd.colorAttachments()
+                    .objectAtIndexedSubscript(0)
+                    .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            }
+            crate::gfx::RenderPipeline::test_msl(
+                dev.newRenderPipelineStateWithDescriptor_error(&pd)
+                    .expect("render pso"),
+            )
+        };
+        let pipe_red = mk_pipe("f_red");
+        let pipe_green = mk_pipe("f_green");
+        let pipe_blue = mk_pipe("f_blue");
+
+        let mk_rt = |mips: usize| {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+            d.render_target = true;
+            d.mips = mips;
+            m.create_texture(&d).expect("rt")
+        };
+        let rt0 = mk_rt(2);
+        let rt1 = mk_rt(1);
+        let rt2 = mk_rt(1);
+        // Child view via `newTextureViewWithPixelFormat_textureType_levels_slices` targeting mip 0
+        // of `rt0`: distinct `MTLTexture` object, identical root pointer via `attachment_key(t).0`.
+        let rt0_child = m
+            .create_texture_view(
+                &rt0,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .expect("rt0 child view");
+        assert!(
+            m.is_texture_view_of(&rt0_child, &rt0),
+            "rt0_child must be a real Metal child texture view of rt0"
+        );
+        assert_eq!(
+            crate::gfx::attachment_key(&rt0_child).0,
+            crate::gfx::attachment_key(&rt0).0,
+            "rt0_child must share rt0's root texture pointer"
+        );
+
+        let (rb_buf, rb_base) = m.host_buffer(256).expect("readback buffer");
+        let read_rgba = |offset: usize| -> Vec<[u8; 4]> {
+            // SAFETY: `rb_buf` is a 256-byte shared buffer synchronized by `m.wait(&done, ...)`.
+            let slice = unsafe { std::slice::from_raw_parts(rb_base.add(offset), 64) };
+            slice
+                .chunks_exact(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect()
+        };
+
+        let clean_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+        let uav_range = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let uav_range_access = HeapAccess {
+            ranges: &uav_range,
+            ..clean_access
+        };
+        let untracked_uav_access = HeapAccess {
+            untracked_writes: true,
+            ..clean_access
+        };
+
+        fn mk_rp<'a>(
+            pipe: &'a crate::gfx::RenderPipeline,
+            tex: &'a crate::gfx::Texture,
+            access: HeapAccess<'a>,
+            barrier_before: bool,
+        ) -> RenderPass<'a, Metal> {
+            RenderPass {
+                color: vec![ColorTarget {
+                    texture: tex,
+                    clear: Some([0.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: vec![Draw {
+                    pipeline: pipe,
+                    topology: Topology::Triangles,
+                    state: DrawState::default(),
+                    root: RootArgs::default(),
+                    fragment_root: None,
+                    object_root: None,
+                    heaps: Heaps::default(),
+                    heap_access: access,
+                    resources: Vec::new(),
+                    vertex_buffers: Vec::new(),
+                    index_buffer: None,
+                    call: DrawCall::Arrays {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    indirect: None,
+                    count: None,
+                }],
+                barrier_before,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }
+        }
+
+        // (a) 3 consecutive UAV-free render passes into 3 disjoint textures -> defer 2 barriers
+        //     AND produce pixel-exact Red / Green / Blue in rt0 / rt1 / rt2!
+        let m3_before = q.m3_submit_epoch();
+        let defers_before = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_disjoint = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe_green, &rt1, clean_access, false)),
+            Pass::Render(mk_rp(&pipe_blue, &rt2, clean_access, false)),
+            Pass::Blit(vec![
+                BlitOp::CopyTextureToBuffer {
+                    src: &rt0,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size: [4, 4, 1],
+                    dst: (&rb_buf, rb_base),
+                    row_pitch: 16,
+                    slice_pitch: 64,
+                    len: 64,
+                },
+                BlitOp::CopyTextureToBuffer {
+                    src: &rt1,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size: [4, 4, 1],
+                    // SAFETY: offset 64 is within the 256-byte `rb_buf`.
+                    dst: (&rb_buf, unsafe { rb_base.add(64) }),
+                    row_pitch: 16,
+                    slice_pitch: 64,
+                    len: 64,
+                },
+                BlitOp::CopyTextureToBuffer {
+                    src: &rt2,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size: [4, 4, 1],
+                    // SAFETY: offset 128 is within the 256-byte `rb_buf`.
+                    dst: (&rb_buf, unsafe { rb_base.add(128) }),
+                    row_pitch: 16,
+                    slice_pitch: 64,
+                    len: 64,
+                },
+            ]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_disjoint,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("3-pass disjoint render submit");
+        assert!(m.wait(&done, 1, 5000), "3-pass disjoint render timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_before,
+            2,
+            "3 consecutive disjoint UAV-free render passes must defer exactly 2 inter-pass barriers"
+        );
+        assert_eq!(read_rgba(0), vec![[255, 0, 0, 255]; 16], "rt0 must be pixel-exact Red");
+        assert_eq!(read_rgba(64), vec![[0, 255, 0, 255]; 16], "rt1 must be pixel-exact Green");
+        assert_eq!(read_rgba(128), vec![[0, 0, 255, 255]; 16], "rt2 must be pixel-exact Blue");
+
+        // Positive control: disabling BAREMETAL_MTL4_RENDER_DISJOINT_DEFER defers 0 barriers.
+        set_mtl4_render_disjoint_defer_for_test(Some(false));
+        let defers_off_before = crate::gfx::mtl4_disjoint_render_defers();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_disjoint,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("3-pass disjoint defer-off submit");
+        assert!(m.wait(&done, 2, 5000), "3-pass disjoint defer-off timed out");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_off_before,
+            0,
+            "disabling BAREMETAL_MTL4_RENDER_DISJOINT_DEFER must defer 0 barriers"
+        );
+        set_mtl4_render_disjoint_defer_for_test(Some(true));
+
+        // (b1) 2 consecutive passes targeting the SAME root texture (`rt0` -> `rt0`):
+        //      0 defers (fail closed!) and pixel-exact final color (Blue).
+        let defers_same_before = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_same_root = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe_blue, &rt0, clean_access, false)),
+            Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                src: &rt0,
+                src_mip: 0,
+                src_slice: 0,
+                src_origin: [0, 0, 0],
+                size: [4, 4, 1],
+                dst: (&rb_buf, rb_base),
+                row_pitch: 16,
+                slice_pitch: 64,
+                len: 64,
+            }]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_same_root,
+                signals: &[(&done, 3)],
+            },
+        )
+        .expect("same-root render submit");
+        assert!(m.wait(&done, 3, 5000), "same-root render timed out");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_same_before,
+            0,
+            "same root texture must fail closed with 0 deferred barriers"
+        );
+        assert_eq!(
+            read_rgba(0),
+            vec![[0, 0, 255, 255]; 16],
+            "same-root overwrite must render pixel-exact final Blue"
+        );
+
+        // (b2) 2 consecutive passes targeting `rt0` then its `newTextureViewWithPixelFormat` child
+        //      view `rt0_child`: 0 defers (fail closed!) and pixel-exact final color (Green).
+        let defers_child_before = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_child_view = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe_green, &rt0_child, clean_access, false)),
+            Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                src: &rt0,
+                src_mip: 0,
+                src_slice: 0,
+                src_origin: [0, 0, 0],
+                size: [4, 4, 1],
+                dst: (&rb_buf, rb_base),
+                row_pitch: 16,
+                slice_pitch: 64,
+                len: 64,
+            }]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_child_view,
+                signals: &[(&done, 4)],
+            },
+        )
+        .expect("child-view same-root render submit");
+        assert!(m.wait(&done, 4, 5000), "child-view same-root render timed out");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_child_before,
+            0,
+            "child view sharing root MTLTexture must fail closed with 0 deferred barriers"
+        );
+        assert_eq!(
+            read_rgba(0),
+            vec![[0, 255, 0, 255]; 16],
+            "child-view overwrite must render pixel-exact final Green"
+        );
+
+        // (c1) `rp.barrier_before = true` on pass 1 of disjoint targets -> 0 defers (fail closed!).
+        let defers_bar_before = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_barrier = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe_green, &rt1, clean_access, true)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_barrier,
+                signals: &[(&done, 5)],
+            },
+        )
+        .expect("barrier_before render submit");
+        assert!(m.wait(&done, 5, 5000), "barrier_before render timed out");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_bar_before,
+            0,
+            "rp.barrier_before = true must fail closed with 0 deferred barriers"
+        );
+
+        // (c2) `writes_uav = true` (range UAV write on pass 1) -> 0 defers (fail closed!).
+        let defers_uav_before = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_uav_pass1 = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe_green, &rt1, uav_range_access, false)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_uav_pass1,
+                signals: &[(&done, 6)],
+            },
+        )
+        .expect("uav pass1 render submit");
+        assert!(m.wait(&done, 6, 5000), "uav pass1 render timed out");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_uav_before,
+            0,
+            "writes_uav on pass 1 must fail closed with 0 deferred barriers"
+        );
+
+        // (c3) `writes_uav = true` (untracked UAV write on pass 0) -> 0 defers on pass 1!
+        let defers_uav0_before = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_uav_pass0 = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, untracked_uav_access, false)),
+            Pass::Render(mk_rp(&pipe_green, &rt1, clean_access, false)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_uav_pass0,
+                signals: &[(&done, 7)],
+            },
+        )
+        .expect("uav pass0 render submit");
+        assert!(m.wait(&done, 7, 5000), "uav pass0 render timed out");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_uav0_before,
+            0,
+            "writes_uav on pass 0 must prevent deferring pass 1 (0 deferred barriers)"
         );
     }
 }
