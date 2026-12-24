@@ -387,7 +387,8 @@ pub(crate) fn mtl4_hoist_compute_gates_enabled() -> bool {
 }
 
 /// `BAREMETAL_MTL4_INTRA_ALIASING`: force `Device | ResourceAlias` on all non-`Buffers`
-/// intra-encoder compute barriers (even when `resource_barriers` is exact). Default OFF (`"0"`).
+/// intra-encoder compute barriers (even when `resource_barriers` is exact) to preserve aliased
+/// `MTLHeap` texture coherence (v757a verified 0 rainbow arms / 0 dark face stipple). Default ON.
 pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
@@ -400,7 +401,7 @@ pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
             _ => None,
         }
     });
-    ov.unwrap_or(false)
+    ov.unwrap_or(true)
 }
 
 /// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across
@@ -427,7 +428,7 @@ pub(crate) fn mtl4_hoist_render_gates_enabled() -> bool {
 
 /// `BAREMETAL_MTL4_RENDER_DISJOINT_DEFER`: defer inter-pass queue barriers between consecutive
 /// UAV-free `Pass::Render` passes whose color/depth root `MTLTexture` attachments are disjoint.
-/// Default ON on Metal 4; `"0"` disables, `"1"` opts in explicitly.
+/// Default OFF (`"0"`) until full 5,000f certified; `"1"` opts in explicitly.
 pub(crate) fn mtl4_render_disjoint_defer_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.get()) {
@@ -444,7 +445,7 @@ pub(crate) fn mtl4_render_disjoint_defer_enabled() -> bool {
             _ => None,
         }
     });
-    ov.unwrap_or(true)
+    ov.unwrap_or(false)
 }
 
 #[allow(dead_code)]
