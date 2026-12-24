@@ -1099,33 +1099,44 @@ pub(crate) unsafe fn record_loaded(handle: u64) -> [u8; 12] {
 
 #[cfg(target_os = "macos")]
 impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
-    pub(super) fn mirror_heap_contents(&mut self, heap: &NativeHeap<B>, unordered_now_bytes: u64) {
-        use crate::descriptor::View;
+    pub(super) fn mirror_heap_contents(&mut self, heap: &NativeHeap<B>, _unordered_now_bytes: u64) {
+        use crate::descriptor::CreatedRealize;
         let step = NativeHost::<B>::step(heap.kind);
-        let eager = unordered_now_bytes > 0 && heap.kind == HeapKind::Resource;
+        let is_resource = heap.kind == HeapKind::Resource;
+        let readable = self.host.records_readable(heap);
         for index in 0..heap.count {
             let handle = heap.start + index as u64 * step;
-            if !matches!(self.host.mirror(handle), Ok(false)) || !eager || self.pending.is_empty() {
+            if !matches!(self.host.mirror(handle), Ok(false)) || !is_resource {
                 continue;
             }
-            // Heap-indexed shaders may be the only users of a UAV-only texture, so no list
-            // names it. Ported from readmet3xt-lab/foxhound (GPL-3.0), commit 86ed737 (#230).
-            let record = if self.host.records_readable(heap) {
+            let record = if readable {
                 // SAFETY: the heap's whole range is readable, and `index` is inside it.
                 unsafe { record_loaded(handle) }
             } else {
                 record_at(handle)
             };
-            let Ok(&(View::Shader(key, _) | View::Unordered(key, ..))) = crate::descriptor::view_records().get(record) else {
+            if &record[..4] != b"vVIE" {
                 continue;
+            }
+            let realize = {
+                let views = crate::descriptor::view_records();
+                views.get(record).ok().map(crate::descriptor::view_realize)
             };
-            if self.pending.get(&key).is_some_and(|info| {
-                !info.render_target() && info.desc().is_some_and(|desc| {
-                    desc.unordered_access
-                        && super::textures::host_texture_bytes(&desc)
-                            .saturating_mul(u64::from(info.layout.desc.samples.max(1))) <= unordered_now_bytes
-                })
-            }) && self.realize(key) {
+            let realized = match realize {
+                Some(CreatedRealize::Object(key)) => {
+                    (self.pending.contains_key(&key)
+                        || ((self.textures.contains_key(&key) || self.copies_of.contains_key(&key))
+                            && self.host.texture_at(key).is_none()))
+                        && self.realize(key)
+                }
+                Some(CreatedRealize::Placed(address, res)) if address != 0 => {
+                    let key = super::textures::placed_key(address, &res);
+                    self.make_for_heap_read(key, Some((address, res)));
+                    self.host.texture_at(key).is_some()
+                }
+                _ => false,
+            };
+            if realized {
                 let _ = self.host.mirror(handle);
             }
         }

@@ -107,6 +107,8 @@ pub mod textures;
 mod timer_wake;
 #[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS
 pub use textures::{note_texture_copy, note_texture_write};
+#[cfg(target_os = "macos")]
+pub use glue::note_descriptor_copy;
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]

@@ -1517,6 +1517,7 @@ extern "system" fn resource_release(this: This) -> u32 {
         #[cfg(target_os = "macos")]
         _resource.track_guest_buffer(false);
         unregister_live_resource(this as usize);
+        crate::descriptor::forget(this as usize);
         RESOURCE_OBJECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "macos")]
         crate::native::glue::resource_released(this);
@@ -2344,5 +2345,42 @@ mod tests {
 
         assert_eq!(slot::<Release>(res, 0x10)(res), 0);
         assert!(!is_resource_in_mode(res, ResourceRegistryMode::On));
+    }
+
+    #[test]
+    fn resource_release_forgets_descriptor_views_before_address_reuse() {
+        let null = std::ptr::null();
+        let mut res = null;
+        let hr = create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &texture(16, 16, 28, 1),
+            0,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut res,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!res.is_null());
+
+        let mut slots = [[0u32; 8]; 2];
+        let srv_handle = slots[0].as_mut_ptr() as u64;
+        let uav_handle = slots[1].as_mut_ptr() as u64;
+        let key = res as usize;
+        crate::descriptor::record(srv_handle, crate::descriptor::View::Shader(key, None));
+        crate::descriptor::record(uav_handle, crate::descriptor::View::Unordered(key, 0, None));
+        assert!(crate::descriptor::view(srv_handle).is_some());
+        assert!(crate::descriptor::view(uav_handle).is_some());
+
+        assert_eq!(slot::<Release>(res, 0x10)(res), 0);
+        assert!(
+            crate::descriptor::view(srv_handle).is_none(),
+            "resource_release must immediately invalidate View::Shader in VIEWS"
+        );
+        assert!(
+            crate::descriptor::view(uav_handle).is_none(),
+            "resource_release must immediately invalidate View::Unordered in VIEWS"
+        );
     }
 }

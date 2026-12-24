@@ -1073,6 +1073,9 @@ pub(crate) struct Mtl4QueueInner {
     /// True when the most recent Metal 4 commit ended with a non-UAV render pass (eligible for
     /// Fragment -> Fragment TBDR overlap on a consecutive render pass).
     last_ended_render_only: bool,
+    /// True when the most recent Metal 4 commit ended with an unconsumed aliasing barrier
+    /// (e.g. an empty `BarrierBefore::Aliasing` compute pass or 0-draw render pass right before flush).
+    last_pending_aliasing: bool,
     /// CB commits made asynchronously by watchdog / cross-queue flush, drained into `Metal::committed`.
     unaccounted_commits: u64,
 }
@@ -1441,6 +1444,7 @@ impl Mtl4QueueInner {
             last_m3_epoch: 0,
             last_queue_stages: STAGE_ALL_UNIFIED_RENDER,
             last_ended_render_only: false,
+            last_pending_aliasing: false,
             unaccounted_commits: 0,
         })
     }
@@ -1547,6 +1551,16 @@ impl Mtl4QueueInner {
     pub(crate) fn set_last_queue_stages(&mut self, stages: u64, render_only: bool) {
         self.last_queue_stages = stages;
         self.last_ended_render_only = render_only;
+    }
+
+    #[inline]
+    pub(crate) fn set_last_pending_aliasing(&mut self, pending: bool) {
+        self.last_pending_aliasing = pending;
+    }
+
+    #[inline]
+    pub(crate) fn take_last_pending_aliasing(&mut self) -> bool {
+        std::mem::replace(&mut self.last_pending_aliasing, false)
     }
 
     /// Retain an Objective-C object on the active/pending allocator slot until GPU completion
@@ -2379,16 +2393,28 @@ impl Mtl4Queue {
         }
     }
 
-    /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue`.
-    /// Uses `Device | ResourceAlias` to flush aliased `MTLHeap` VAs and GPU+CPU memory coherence.
+    /// Device-only visibility mask for standard queue/intra-encoder barriers (avoids the
+    /// GPU+CPU system-memory coherence flush that `MTL4VisibilityOptions::ResourceAlias` triggers).
+    pub(crate) const QUEUE_BARRIER_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
+
+    /// Aliasing visibility mask (`Device | ResourceAlias`) reserved for aliased heap VA transitions,
+    /// overlapping CPU-visible blits, and initial cross-queue/M3 CB barriers.
+    pub(crate) const ALIASING_BARRIER_VIS: u64 =
+        (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
+
+    /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue` (`Device` visibility).
     pub(crate) fn barrier_after_queue(
         enc: *mut c_void,
         after_queue_stages: u64,
         before_stages: u64,
     ) {
-        let vis = (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
         unsafe {
-            bm_mtl4_enc_queue_barrier(enc, after_queue_stages, before_stages, vis);
+            bm_mtl4_enc_queue_barrier(
+                enc,
+                after_queue_stages,
+                before_stages,
+                Self::QUEUE_BARRIER_VIS,
+            );
         }
     }
 
@@ -2398,21 +2424,20 @@ impl Mtl4Queue {
         after_queue_stages: u64,
         before_stages: u64,
     ) {
-        let vis = (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
         unsafe {
-            bm_mtl4_enc_queue_barrier(enc, after_queue_stages, before_stages, vis);
+            bm_mtl4_enc_queue_barrier(
+                enc,
+                after_queue_stages,
+                before_stages,
+                Self::ALIASING_BARRIER_VIS,
+            );
         }
     }
 
     /// Stage-accurate intra-encoder barrier (`barrierAfterEncoderStages` + Device visibility).
     pub(crate) fn barrier_stages(enc: *mut c_void, after_stages: u64, before_stages: u64) {
         unsafe {
-            bm_mtl4_enc_barrier(
-                enc,
-                after_stages,
-                before_stages,
-                MTL4VisibilityOptions::Device.0 as u64,
-            );
+            bm_mtl4_enc_barrier(enc, after_stages, before_stages, Self::QUEUE_BARRIER_VIS);
         }
     }
 
@@ -2431,9 +2456,8 @@ impl Mtl4Queue {
 
     /// Stage-accurate intra-encoder aliasing barrier (`Device | ResourceAlias` visibility).
     pub(crate) fn barrier_stages_aliasing(enc: *mut c_void, after_stages: u64, before_stages: u64) {
-        let vis = (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
         unsafe {
-            bm_mtl4_enc_barrier(enc, after_stages, before_stages, vis);
+            bm_mtl4_enc_barrier(enc, after_stages, before_stages, Self::ALIASING_BARRIER_VIS);
         }
     }
 
@@ -5462,5 +5486,179 @@ mod tests {
             m.wait(&done, 2, 5000),
             "signal inside flushed OpenBatch must land (never silently dropped by begin_cb)"
         );
+    }
+
+    #[test]
+    fn mtl4_barrier_visibility_device_only_by_default_and_aliasing_preserved_across_cb() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ClearRect, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission,
+            RenderPass, ResourceBackend as _, TextureDesc,
+        };
+
+        // 1. Visibility masks: standard queue/intra-encoder barriers must use Device only (no
+        //    ResourceAlias GPU+CPU coherence flush); aliasing barriers must keep Device|ResourceAlias.
+        assert_eq!(
+            Mtl4Queue::QUEUE_BARRIER_VIS,
+            MTL4VisibilityOptions::Device.0 as u64,
+            "barrier_after_queue / barrier_stages must use Device-only visibility"
+        );
+        assert_eq!(
+            Mtl4Queue::QUEUE_BARRIER_VIS & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            0,
+            "standard barriers must not include ResourceAlias"
+        );
+        assert_eq!(
+            Mtl4Queue::ALIASING_BARRIER_VIS,
+            (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64,
+            "aliasing barriers must include Device | ResourceAlias"
+        );
+        assert_ne!(
+            STAGE_RENDER_ALL & STAGE_TILE,
+            0,
+            "STAGE_TILE must stay inside STAGE_RENDER_ALL"
+        );
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+        let (a, a_base) = m.host_buffer(256).expect("a");
+        let (b, b_base) = m.host_buffer(256).expect("b");
+        // SAFETY: freshly allocated 256-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0x00, 256);
+            std::ptr::write_bytes(b_base, 0x00, 256);
+        }
+
+        let m3_before = q.m3_submit_epoch();
+        // Submit 1 (first CB on queue -> `!same_mtl4_prev`, initial aliasing barrier) with
+        // consecutive Render -> Render -> ClearColorRects -> Blit -> Render.
+        let r1 = [ClearRect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 8,
+        }];
+        let r2 = [ClearRect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        }];
+        let passes1 = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt,
+                    clear: Some([1.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt,
+                    clear: Some([0.0, 0.0, 1.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::ClearColorRects {
+                target: &rt,
+                color: [0.0, 1.0, 0.0, 1.0],
+                rects: &r1,
+            },
+            Pass::Blit(vec![
+                BlitOp::Fill {
+                    dst: (&a, a_base),
+                    len: 256,
+                    value: 0x5A,
+                },
+                BlitOp::Copy {
+                    src: (&a, a_base),
+                    dst: (&b, b_base),
+                    len: 256,
+                },
+            ]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes1,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("submit 1");
+        assert!(m.wait(&done, 1, 5000), "submit 1 timed out");
+
+        // Submit 2 (same-queue continuation `same_mtl4_prev == true`, Device-only queue barriers).
+        let passes2 = [
+            Pass::ClearColorRects {
+                target: &rt,
+                color: [1.0, 1.0, 0.0, 1.0],
+                rects: &r2,
+            },
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&a, a_base),
+                len: 64,
+                value: 0xC3,
+            }]),
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&a, a_base),
+                dst: (&b, b_base),
+                len: 64,
+            }]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes2,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("submit 2");
+        assert!(m.wait(&done, 2, 5000), "submit 2 timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+
+        // Verify `last_pending_aliasing` round-trips across CB boundaries cleanly.
+        {
+            let mtl4_ref = q.5.borrow();
+            let mut inner = mtl4_ref.as_ref().expect("mtl4").lock();
+            assert!(!inner.take_last_pending_aliasing());
+            inner.set_last_pending_aliasing(true);
+            assert!(inner.take_last_pending_aliasing());
+            assert!(!inner.take_last_pending_aliasing());
+        }
+
+        // Verify GPU results from Device-only inter-pass barriers.
+        let mut px = vec![0u8; 8 * 8 * 4];
+        m.read_texture(&rt, 0, 0, &mut px, 8 * 4, 0);
+        // (0,0) -> yellow (from submit 2 ClearColorRects r2)
+        assert_eq!(&px[..4], &[255, 255, 0, 255], "top-left must be yellow");
+        // (0,4) -> green (from submit 1 ClearColorRects r1)
+        let row4 = 4 * 8 * 4;
+        assert_eq!(&px[row4..row4 + 4], &[0, 255, 0, 255], "bottom-left must be green");
+        // (4,0) -> blue (from submit 1 second Render clear)
+        assert_eq!(&px[4 * 4..5 * 4], &[0, 0, 255, 255], "right half must be blue");
+        // SAFETY: GPU finished; shared buffer is readable.
+        let out_b = unsafe { std::slice::from_raw_parts(b_base, 256) };
+        assert!(out_b[..64].iter().all(|&x| x == 0xC3), "first 64 bytes must be 0xC3");
+        assert!(out_b[64..].iter().all(|&x| x == 0x5A), "remaining bytes must stay 0x5A");
     }
 }

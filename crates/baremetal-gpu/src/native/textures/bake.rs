@@ -6215,11 +6215,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
                 // so draws/dispatches do not sample a stale prior descriptor forever, while
                 // leaving an existing live slot intact if `key` itself could not be realized.
-                let skip_stale_mirror = mir == "mir=rec_stale"
-                    && !covered
-                    && !evicted
-                    && !shows_key
-                    && self.host.texture_at(key).is_none();
+                // Likewise never wipe an un-realizable `mir=ver_stale` slot into `mir=none`.
+                let skip_stale_mirror = self.host.texture_at(key).is_none()
+                    && (mir == "mir=ver_stale"
+                        || (mir == "mir=rec_stale" && !covered && !evicted && !shows_key));
                 let now = if skip_stale_mirror {
                     false
                 } else {
@@ -6279,19 +6278,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 queue_upload = false;
             }
             if queue_upload {
-                found.not_uploaded += 1;
-                let n = bake[3].fetch_add(1, Relaxed);
-                if n < 64 || n.is_power_of_two() {
-                    tracing::warn!(
-                        pipeline,
-                        index,
-                        key = format!("{key:#x}"),
-                        not_uploaded = n + 1,
-                        "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
-                    );
-                }
                 would_change = true;
-                self.unloaded.insert(owner);
+                if self.unloaded.insert(owner) {
+                    found.not_uploaded += 1;
+                    let n = bake[3].fetch_add(1, Relaxed);
+                    if n < 64 || n.is_power_of_two() {
+                        tracing::warn!(
+                            pipeline,
+                            index,
+                            key = format!("{key:#x}"),
+                            not_uploaded = n + 1,
+                            "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
+                        );
+                    }
+                }
             }
             if verify_fast
                 && let Some((p1_rec, Some((fkey, _)))) = fast_skips.get(&index)
@@ -6304,6 +6304,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if memo.is_some() || verify_fast {
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
+                    && !self.unloaded.contains(&owner)
                     && heap.shows_at(index) == Some(key)
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
@@ -6593,11 +6594,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
                     // so draws/dispatches do not sample a stale prior descriptor forever, while
                     // leaving an existing live slot intact if `key` itself could not be realized.
-                    let skip_stale_mirror = mir == "mir=rec_stale"
-                        && !covered
-                        && !evicted
-                        && !shows_key
-                        && self.host.texture_at(key).is_none();
+                    // Likewise never wipe an un-realizable `mir=ver_stale` slot into `mir=none`.
+                    let skip_stale_mirror = self.host.texture_at(key).is_none()
+                        && (mir == "mir=ver_stale"
+                            || (mir == "mir=rec_stale" && !covered && !evicted && !shows_key));
                     let now = if skip_stale_mirror {
                         false
                     } else {
@@ -6661,7 +6661,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 {
                     queue_upload = false;
                 }
-                if queue_upload {
+                if queue_upload && self.unloaded.insert(owner) {
                     found.not_uploaded += 1;
                     let n = bake[3].fetch_add(1, Relaxed);
                     if n < 64 || n.is_power_of_two() {
@@ -6673,10 +6673,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             "a heap-indexed draw names a texture not uploaded yet: its submission uploads it before the draw runs"
                         );
                     }
-                    self.unloaded.insert(owner);
                 }
                 let version = self.host.resource_version(key);
                 let stored = !queue_upload
+                    && !self.unloaded.contains(&owner)
                     && shows_key
                     && self.host.texture_at(key).is_some()
                     && self.host.mirror_carries(heap, index, &record, key, version);
@@ -9646,5 +9646,120 @@ mod tests {
 
         crate::descriptor::forget(key);
         drop((pool_mem, tex_mem, slots));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_sources_preserves_unrealizable_ver_stale_and_skips_unloaded_not_uploaded() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let mut t = Title::new(Recording::default(), std::sync::Arc::new(PoolTable::default()));
+        let slots = [0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+
+        // 1. Un-realizable `mir=ver_stale` slot must NOT be wiped into `mir=none`.
+        // Use a placed texture at unmapped non-zero address `0x1000` (`__PAGEZERO`) so `bake`
+        // classifies it as a texture (`textures == 1`), `make_for_heap_read` cannot realize it
+        // (`texture_at == None`), and the stale mirror guard must keep `"mir=ver_stale"`.
+        let mut stale_res = [0u32; 14];
+        (stale_res[0], stale_res[4], stale_res[6], stale_res[7], stale_res[8], stale_res[9], stale_res[11]) =
+            (3, 16, 16, 1 | (1 << 16), 28, 1, 1);
+        let unmapped_addr = 0x1000u64;
+        let mut stale_srv = [0u32; 16];
+        (stale_srv[0], stale_srv[1], stale_srv[5], stale_srv[10], stale_srv[11]) =
+            (28, 4, 1, unmapped_addr as u32, (unmapped_addr >> 32) as u32);
+        let stale_idx = 1usize;
+        let stale_handle = start + stale_idx as u64 * 32;
+        let stale_key = crate::native::textures::placed_key(unmapped_addr, &stale_res);
+        t.host.register_texture(stale_key, &Rc::new(71));
+        crate::descriptor::record(stale_handle, View::Placed(false, stale_res, stale_srv));
+        assert!(t.host.mirror(stale_handle).is_ok_and(|done| done));
+        // Release the host texture while keeping the slot mirrored to the old version -> `mir=ver_stale`
+        // with `texture_at(stale_key) == None` and unmapped backing memory so re-realize fails.
+        t.host.release_resource(stale_key);
+        assert!(t.host.texture_at(stale_key).is_none());
+        assert_eq!(t.host.entry_mirror_status(&heap, stale_idx, Some(stale_key)).1, "mir=ver_stale");
+
+        for mode in [FastMode::On, FastMode::Off] {
+            let res = t.ensure_sources_with_fast(&heap, &[stale_idx], "ver_stale", 1, Work::Draws, None, mode);
+            assert_eq!(res.textures, 1);
+            assert_eq!(res.null, 1);
+            assert_eq!(res.made, 0);
+            assert_eq!(
+                t.host.entry_mirror_status(&heap, stale_idx, Some(stale_key)).1,
+                "mir=ver_stale",
+                "un-realizable mir=ver_stale must not be wiped to mir=none (mode={mode:?})"
+            );
+        }
+
+        // 2. `not_uploaded` must skip owners already in `self.unloaded`, while keeping
+        //    `EnsureFastSlot::Texture` uncached until `sync_apply` uploads it.
+        let un_idx = 2usize;
+        let un_handle = start + un_idx as u64 * 32;
+        let tex_mem = vec![0x33u8; 4096];
+        let tex_un =
+            crate::resource::test_texture_at(tex_mem.as_ptr() as u64, (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let un_key = tex_un as usize;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 32,
+            height: 32,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        t.texture_created(
+            un_key,
+            crate::native::textures::TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 32,
+                height: 32,
+                depth_or_layers: 1,
+                flags: 0,
+                memory: tex_mem.as_ptr(),
+                size: tex_mem.len(),
+                layout,
+            },
+        );
+        assert!(t.realize(un_key));
+        assert!(t.unloaded.contains(&un_key), "freshly realized texture starts in unloaded");
+        crate::descriptor::record(un_handle, View::Shader(un_key, None));
+        assert!(t.host.mirror(un_handle).is_ok_and(|done| done));
+
+        for mode in [FastMode::On, FastMode::Off] {
+            let res = t.ensure_sources_with_fast(&heap, &[un_idx], "unloaded", 1, Work::Draws, None, mode);
+            assert_eq!(res.textures, 1);
+            assert_eq!(res.not_uploaded, 0, "owner already in self.unloaded must not inflate not_uploaded (mode={mode:?})");
+            assert!(t.unloaded.contains(&un_key));
+            if mode == FastMode::On {
+                assert!(
+                    !matches!(t.ensure_dense[&heap.start].get(un_idx), EnsureFastSlot::Texture { .. }),
+                    "unloaded texture must not be cached in EnsureFastSlot::Texture before sync_apply"
+                );
+            }
+        }
+
+        // Positive control: once removed from `self.unloaded` while still `uploads == 0`,
+        // the first pass records `not_uploaded == 1` and re-inserts into `self.unloaded`,
+        // and the immediate repeat records `not_uploaded == 0`.
+        t.unloaded.remove(&un_key);
+        let first = t.ensure_sources_with_fast(&heap, &[un_idx], "unloaded", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(first.textures, 1);
+        assert_eq!(first.not_uploaded, 1);
+        assert!(t.unloaded.contains(&un_key));
+        let second = t.ensure_sources_with_fast(&heap, &[un_idx], "unloaded", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(second.textures, 1);
+        assert_eq!(second.not_uploaded, 0);
+
+        crate::descriptor::forget(stale_key);
+        crate::descriptor::forget(un_key);
+        drop((tex_mem, slots));
     }
 }

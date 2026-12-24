@@ -1297,6 +1297,9 @@ pub(crate) struct PlanScratch {
     synthetic: Vec<(usize, u16)>,
     /// Persistent across passes (not cleared by `clear_reuse`): immutable `view_token -> GPU span`.
     view_spans: ViewSpanCache,
+    /// Incremental `[window_start..cursor]` accumulator reused across Pass 2 (`since_full_start`)
+    /// and Pass 3 (`unflushed_raw_buf_start`) so barrier narrowing stays O(W).
+    prior_acc: SinceFullAcc,
 }
 
 impl PlanScratch {
@@ -1313,6 +1316,7 @@ impl PlanScratch {
         self.next_raw.clear();
         self.memo.clear_reuse();
         self.synthetic.clear();
+        self.prior_acc.reset(0);
     }
 }
 
@@ -2124,6 +2128,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         memo,
         synthetic,
         view_spans,
+        prior_acc,
     } = scratch;
     let trace = enabled && buffer_barriers && frame_time::enabled();
     let pass_has_aliasing = dispatches
@@ -2381,6 +2386,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         // a later synthetic barrier must not defer that cross-title texture debt via `defer_synth`.
         let mut owed_tex_crossed_title = false;
         let mut since_full_start = 0usize;
+        prior_acc.reset(0);
         let mut start = 0usize;
         let defer_synth = defer_synth_tex_mode();
         while start < active.len() {
@@ -2438,8 +2444,9 @@ fn plan_with_mode_scratch<'d, 'r>(
                         || wave_narrow
                         || active[start].1.is_title())
                     && (!wave_tex
-                        || synthetic_raw_waw_safe_despite_wave_tex_with_cache(
-                            &active[since_full_start..start],
+                        || prior_acc.synthetic_raw_waw_safe_despite_wave_tex(
+                            &active,
+                            start,
                             &active[start..end],
                             has_buf_2d_tex,
                             view_spans,
@@ -2457,12 +2464,14 @@ fn plan_with_mode_scratch<'d, 'r>(
                         || active[start].1.is_title())
                     && ((!owed_buf_for_typed
                         && !wave_writes_tex
-                        && prior_has_no_typed_or_buf_tex_reads(
-                            &active[since_full_start..start],
+                        && prior_acc.prior_has_no_typed_or_buf_tex_reads(
+                            &active,
+                            start,
                             has_buf_2d_tex,
                         ))
-                        || synthetic_raw_waw_safe_despite_wave_tex_with_cache(
-                            &active[since_full_start..start],
+                        || prior_acc.synthetic_raw_waw_safe_despite_wave_tex(
+                            &active,
+                            start,
                             &active[start..end],
                             has_buf_2d_tex,
                             view_spans,
@@ -2487,8 +2496,9 @@ fn plan_with_mode_scratch<'d, 'r>(
                         ))
                 {
                     if !wave_tex
-                        || synthetic_raw_waw_safe_despite_wave_tex_with_cache(
-                            &active[since_full_start..start],
+                        || prior_acc.synthetic_raw_waw_safe_despite_wave_tex(
+                            &active,
+                            start,
                             &active[start..end],
                             has_buf_2d_tex,
                             view_spans,
@@ -2566,6 +2576,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                 owed_tex_unknown = false;
                 owed_typed_write = false;
                 since_full_start = start;
+                prior_acc.reset(start);
             }
             owed_buf_write |= wave_writes_buf;
             owed_buf_for_typed |= wave_writes_buf;
@@ -2592,6 +2603,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         why_trace,
         has_buf_2d_tex,
         view_spans,
+        prior_acc,
     );
     PlannedPass {
         active,
@@ -3416,20 +3428,381 @@ fn dispatch_writes_no_buffer_backed_textures(d: &Dispatch<'_, Metal>) -> bool {
     })
 }
 
-/// True when no dispatch in `prev_wave` could have read a typed-buffer SRV or buffer-backed
-/// texture (so a buffer-only WAR barrier needs no Texture-L1 drain when `!owed_buf_for_typed`
-/// and `!owed_tex_write`).
+/// True when `d` cannot have read a typed-buffer SRV or buffer-backed texture.
+#[inline]
+fn dispatch_no_typed_or_buf_tex_reads(d: &Dispatch<'_, Metal>, has_buf_2d_tex: bool) -> bool {
+    super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access)
+        || (!d.heap_access.reads_typed_buffers
+            && (!has_buf_2d_tex || !d.heap_access.unbounded_textures)
+            && d.heap_access.ranges_complete
+            && image_only_root_views_safe(d, has_buf_2d_tex))
+}
+
+/// Incremental `O(1)`-amortized-per-dispatch accumulator over `active[window_start..cursor]`
+/// reused across Pass 2 (`since_full_start`) and Pass 3 (`unflushed_raw_buf_start`).
+///
+/// Each property maintains its own lazy cursor and only advances when queried, keeping
+/// barrier narrowing strictly `O(W)` even when `since_full_start` spans 100-350 dispatches
+/// while producing 100% bit-exact results vs. scanning `active[window_start..cursor]`.
+#[derive(Default)]
+struct SinceFullAcc {
+    window_start: usize,
+    // 1. `prior_has_no_typed_or_buf_tex_reads`
+    no_typed_reads_end: usize,
+    no_typed_or_buf_tex_reads: bool,
+    // 2. `prev_wave.iter().any(|&(d, _)| dispatch_has_buf_writes(d, false))`
+    has_buf_writes_end: usize,
+    has_buf_writes: bool,
+    // 3. `collect_write_intervals` + incremental per-heap typed-view overlap cache
+    writes_end: usize,
+    writes_ok: bool,
+    writes: IntervalSet,
+    /// Non-subset write intervals appended as `writes` grows.
+    write_deltas: Vec<(u64, u64)>,
+    /// `(heap_ptr, checked_write_deltas_len, no_overlap_so_far)` for
+    /// `for_each_heap_overlapping_typed_views(heap, &writes.writes, ..., |_, _| false)`.
+    heap_overlap_cache: Vec<(usize, usize, bool)>,
+    // 4. `prev_typed_reads` + distinct unbounded-typed resource heaps (WAR sub-check)
+    typed_reads_end: usize,
+    typed_reads_ok: bool,
+    typed_reads: IntervalSet,
+    /// Distinct `(heap_ptr, active_index)` of prior dispatches with
+    /// `reads_typed_buffers && unbounded_typed_buffers && heaps.resource.is_some()`.
+    unbounded_typed_heaps: Vec<(usize, usize)>,
+    // Reusable scratch (zero fresh per-barrier allocations after warmup)
+    tmp_intervals: IntervalSet,
+    next_writes: IntervalSet,
+    next_typed_reads: IntervalSet,
+    merge_scratch: Vec<(u64, u64)>,
+}
+
+impl SinceFullAcc {
+    #[inline]
+    fn reset(&mut self, start: usize) {
+        self.window_start = start;
+        self.no_typed_reads_end = start;
+        self.no_typed_or_buf_tex_reads = true;
+        self.has_buf_writes_end = start;
+        self.has_buf_writes = false;
+        self.writes_end = start;
+        self.writes_ok = true;
+        self.writes.clear();
+        self.write_deltas.clear();
+        self.heap_overlap_cache.clear();
+        self.typed_reads_end = start;
+        self.typed_reads_ok = true;
+        self.typed_reads.clear();
+        self.unbounded_typed_heaps.clear();
+        self.tmp_intervals.clear();
+        self.next_writes.clear();
+        self.next_typed_reads.clear();
+        self.merge_scratch.clear();
+    }
+
+    #[inline]
+    fn prior_has_no_typed_or_buf_tex_reads(
+        &mut self,
+        active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        end: usize,
+        has_buf_2d_tex: bool,
+    ) -> bool {
+        debug_assert!(end >= self.window_start && end >= self.no_typed_reads_end);
+        if !self.no_typed_or_buf_tex_reads {
+            self.no_typed_reads_end = end;
+            return false;
+        }
+        if self.no_typed_reads_end < end {
+            for &(d, _) in &active[self.no_typed_reads_end..end] {
+                if !dispatch_no_typed_or_buf_tex_reads(d, has_buf_2d_tex) {
+                    self.no_typed_or_buf_tex_reads = false;
+                    break;
+                }
+            }
+            self.no_typed_reads_end = end;
+        }
+        self.no_typed_or_buf_tex_reads
+    }
+
+    #[inline]
+    fn prior_has_buf_writes(
+        &mut self,
+        active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        end: usize,
+    ) -> bool {
+        debug_assert!(end >= self.window_start && end >= self.has_buf_writes_end);
+        if self.has_buf_writes {
+            self.has_buf_writes_end = end;
+            return true;
+        }
+        if self.has_buf_writes_end < end {
+            for &(d, _) in &active[self.has_buf_writes_end..end] {
+                if dispatch_has_buf_writes(d, false) {
+                    self.has_buf_writes = true;
+                    break;
+                }
+            }
+            self.has_buf_writes_end = end;
+        }
+        self.has_buf_writes
+    }
+
+    fn ensure_writes(
+        &mut self,
+        active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        end: usize,
+    ) -> bool {
+        debug_assert!(end >= self.window_start && end >= self.writes_end);
+        if !self.writes_ok {
+            self.writes_end = end;
+            return false;
+        }
+        if self.writes_end < end {
+            self.tmp_intervals.clear();
+            for &(d, _) in &active[self.writes_end..end] {
+                if !collect_write_intervals(d, &mut self.tmp_intervals) {
+                    self.writes_ok = false;
+                    self.writes_end = end;
+                    return false;
+                }
+            }
+            self.tmp_intervals.normalize();
+            if !self.tmp_intervals.writes.is_empty() {
+                let mut any_new = false;
+                for &(s, e) in &self.tmp_intervals.writes {
+                    if !is_subset_sorted(&self.writes.writes, &[(s, e)]) {
+                        self.write_deltas.push((s, e));
+                        any_new = true;
+                    }
+                }
+                if any_new {
+                    self.writes
+                        .extend_from_set(&self.tmp_intervals, &mut self.merge_scratch);
+                }
+            }
+            self.writes_end = end;
+        }
+        true
+    }
+
+    fn writes_no_overlapping_typed_views_on_heap(
+        &mut self,
+        heap: &Heap,
+        view_spans: &mut ViewSpanCache,
+    ) -> bool {
+        if self.writes.writes.is_empty() {
+            return true;
+        }
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        let total_deltas = self.write_deltas.len();
+        if let Some(entry) = self
+            .heap_overlap_cache
+            .iter_mut()
+            .find(|(p, _, _)| *p == heap_ptr)
+        {
+            if !entry.2 {
+                return false;
+            }
+            if entry.1 == total_deltas {
+                return true;
+            }
+            let ok = if entry.1 == 0 {
+                for_each_heap_overlapping_typed_views(
+                    heap,
+                    &self.writes.writes,
+                    view_spans,
+                    |_, _| false,
+                )
+            } else {
+                self.merge_scratch.clear();
+                self.merge_scratch
+                    .extend_from_slice(&self.write_deltas[entry.1..total_deltas]);
+                coalesce_sorted(&mut self.merge_scratch);
+                for_each_heap_overlapping_typed_views(
+                    heap,
+                    &self.merge_scratch,
+                    view_spans,
+                    |_, _| false,
+                )
+            };
+            entry.1 = total_deltas;
+            entry.2 = ok;
+            ok
+        } else {
+            let ok = for_each_heap_overlapping_typed_views(
+                heap,
+                &self.writes.writes,
+                view_spans,
+                |_, _| false,
+            );
+            self.heap_overlap_cache.push((heap_ptr, total_deltas, ok));
+            ok
+        }
+    }
+
+    fn ensure_typed_reads(
+        &mut self,
+        active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        end: usize,
+        has_buf_2d_tex: bool,
+    ) -> bool {
+        debug_assert!(end >= self.window_start && end >= self.typed_reads_end);
+        if !self.typed_reads_ok {
+            self.typed_reads_end = end;
+            return false;
+        }
+        if self.typed_reads_end < end {
+            self.tmp_intervals.clear();
+            for (offset, &(d, _)) in active[self.typed_reads_end..end].iter().enumerate() {
+                if d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers {
+                    if let Some(heap) = d.heaps.resource {
+                        let heap_ptr = std::ptr::from_ref(heap) as usize;
+                        if !self
+                            .unbounded_typed_heaps
+                            .iter()
+                            .any(|&(p, _)| p == heap_ptr)
+                        {
+                            self.unbounded_typed_heaps
+                                .push((heap_ptr, self.typed_reads_end + offset));
+                        }
+                    }
+                } else if !collect_typed_read_intervals(d, &mut self.tmp_intervals, has_buf_2d_tex)
+                {
+                    self.typed_reads_ok = false;
+                    self.typed_reads_end = end;
+                    return false;
+                }
+            }
+            self.tmp_intervals.normalize();
+            self.typed_reads
+                .extend_from_set(&self.tmp_intervals, &mut self.merge_scratch);
+            self.typed_reads_end = end;
+        }
+        true
+    }
+
+    fn synthetic_raw_waw_safe_despite_wave_tex(
+        &mut self,
+        active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        prior_end: usize,
+        next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+        has_buf_2d_tex: bool,
+        view_spans: &mut ViewSpanCache,
+    ) -> bool {
+        // Opt-in image-only Wave B → empty typed_reads; skip prev `unbounded_buffers` fail-closed.
+        if image_only_narrow_enabled()
+            && next_wave.iter().all(|&(d, _)| {
+                dispatch_is_image_only_narrow(d) && image_only_root_views_safe(d, has_buf_2d_tex)
+            })
+        {
+            return true;
+        }
+        let has_unbounded_typed = next_wave.iter().any(|&(d, _)| {
+            d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers
+        });
+        if has_unbounded_typed {
+            if has_buf_2d_tex {
+                return false;
+            }
+            if !next_wave
+                .iter()
+                .all(|&(d, _)| dispatch_writes_no_buffer_backed_textures(d))
+            {
+                return false;
+            }
+            // Buffer WAR through AGX Texture L1 (#211): if `next_wave` writes buffers and prior
+            // waves may have read typed buffers, verify `next_wave`'s buffer writes are disjoint
+            // from every prior typed-buffer SRV read before dropping `MTLBarrierScope::Textures`.
+            if next_wave
+                .iter()
+                .any(|&(d, _)| dispatch_has_buf_writes(d, false))
+                && !self.prior_has_no_typed_or_buf_tex_reads(active, prior_end, has_buf_2d_tex)
+            {
+                self.next_writes.clear();
+                for &(d, _) in next_wave {
+                    if !collect_write_intervals(d, &mut self.next_writes) {
+                        return false;
+                    }
+                }
+                self.next_writes.normalize();
+                if !self.ensure_typed_reads(active, prior_end, has_buf_2d_tex) {
+                    return false;
+                }
+                for &(_, idx) in &self.unbounded_typed_heaps {
+                    if let Some(heap) = active[idx].0.heaps.resource
+                        && !for_each_heap_overlapping_typed_views(
+                            heap,
+                            &self.next_writes.writes,
+                            view_spans,
+                            |_, _| false,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                if self.next_writes.conflicts_with(&self.typed_reads) {
+                    return false;
+                }
+            }
+            if !self.ensure_writes(active, prior_end) {
+                return false;
+            }
+            self.next_typed_reads.clear();
+            for &(d, _) in next_wave {
+                if d.heap_access.unbounded_texture_writes() {
+                    return false;
+                }
+                if d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers {
+                    if let Some(heap) = d.heaps.resource
+                        && !self.writes_no_overlapping_typed_views_on_heap(heap, view_spans)
+                    {
+                        return false;
+                    }
+                } else if !collect_typed_read_intervals(
+                    d,
+                    &mut self.next_typed_reads,
+                    has_buf_2d_tex,
+                ) {
+                    return false;
+                }
+            }
+            self.next_typed_reads.normalize();
+            return !self.writes.conflicts_with(&self.next_typed_reads);
+        }
+        self.next_typed_reads.clear();
+        for &(d, _) in next_wave {
+            if !collect_typed_read_intervals(d, &mut self.next_typed_reads, has_buf_2d_tex) {
+                return false;
+            }
+        }
+        self.next_typed_reads.normalize();
+        let next_writes_no_buf_tex = next_wave
+            .iter()
+            .all(|&(d, _)| dispatch_writes_no_buffer_backed_textures(d));
+        if !next_writes_no_buf_tex
+            && (!self.prior_has_no_typed_or_buf_tex_reads(active, prior_end, has_buf_2d_tex)
+                || self.prior_has_buf_writes(active, prior_end))
+        {
+            return false;
+        }
+        if self.next_typed_reads.all.is_empty() && next_writes_no_buf_tex {
+            return true;
+        }
+        if !self.ensure_writes(active, prior_end) {
+            return false;
+        }
+        !self.writes.conflicts_with(&self.next_typed_reads)
+    }
+}
+
+/// Reference slice-scanning version kept under `#[cfg(test)]` as bit-exact oracle for `SinceFullAcc`.
+#[cfg(test)]
 fn prior_has_no_typed_or_buf_tex_reads(
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     has_buf_2d_tex: bool,
 ) -> bool {
-    prev_wave.iter().all(|&(d, _)| {
-        super::compute_barriers::shader_proven_no_texture_hazard(&d.heap_access)
-            || (!d.heap_access.reads_typed_buffers
-                && (!has_buf_2d_tex || !d.heap_access.unbounded_textures)
-                && d.heap_access.ranges_complete
-                && image_only_root_views_safe(d, has_buf_2d_tex))
-    })
+    prev_wave
+        .iter()
+        .all(|&(d, _)| dispatch_no_typed_or_buf_tex_reads(d, has_buf_2d_tex))
 }
 
 /// Synthetic raw-buffer hazard may drop Textures when Wave B's typed SRVs do not alias Wave A's writes.
@@ -3443,6 +3816,7 @@ fn synthetic_raw_waw_safe_despite_wave_tex(
     synthetic_raw_waw_safe_despite_wave_tex_with_cache(prev_wave, next_wave, has_buf_2d_tex, &mut cache)
 }
 
+#[cfg(test)]
 fn synthetic_raw_waw_safe_despite_wave_tex_with_cache(
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
@@ -3992,6 +4366,10 @@ fn resolve_tex_resource_barrier_plan(
     has_buf_2d_tex: bool,
 ) -> Option<TexResourcePlan> {
     let mut cache = ViewSpanCache::default();
+    let mut acc = SinceFullAcc::default();
+    if let Some(s) = l1_raw_buf_start {
+        acc.reset(s);
+    }
     resolve_tex_resource_barrier_plan_with_cache(
         active,
         last_buf_barrier_start,
@@ -4004,6 +4382,7 @@ fn resolve_tex_resource_barrier_plan(
         why_trace,
         has_buf_2d_tex,
         &mut cache,
+        &mut acc,
     )
 }
 
@@ -4020,6 +4399,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     why_trace: bool,
     has_buf_2d_tex: bool,
     view_spans: &mut ViewSpanCache,
+    prior_acc: &mut SinceFullAcc,
 ) -> Option<TexResourcePlan> {
     use std::sync::atomic::Ordering::Relaxed;
     let buf_prior = &active[last_buf_barrier_start..ws];
@@ -4080,17 +4460,23 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     // since the last full `MTLBarrierScope::Textures` flush (`raw_buf_prior`); if any dispatch
     // fails closed in `collect_write_intervals`, include all bounded `next` typed-buffer read
     // views conservatively.
-    let mut prior_writes = IntervalSet::default();
+    let use_l1_acc = l1_raw_buf_start == Some(raw_buf_prior_start);
     let mut prior_writes_exact = next_reads_typed && (!tex_only_scope || l1_raw_buf_start.is_some());
     if prior_writes_exact {
-        for &(d, _) in raw_buf_prior {
-            if !collect_write_intervals(d, &mut prior_writes) {
-                prior_writes_exact = false;
-                break;
+        if use_l1_acc {
+            debug_assert_eq!(prior_acc.window_start, raw_buf_prior_start);
+            prior_writes_exact = prior_acc.ensure_writes(active, ws);
+        } else {
+            prior_acc.next_typed_reads.clear();
+            for &(d, _) in raw_buf_prior {
+                if !collect_write_intervals(d, &mut prior_acc.next_typed_reads) {
+                    prior_writes_exact = false;
+                    break;
+                }
             }
-        }
-        if prior_writes_exact {
-            prior_writes.normalize();
+            if prior_writes_exact {
+                prior_acc.next_typed_reads.normalize();
+            }
         }
     }
     let mut buf_res = Vec::with_capacity(4);
@@ -4147,14 +4533,23 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     let (tracked_alives, any_missing_alive) = owed_alives_state;
     // Proven zero raw-buffer and zero typed-buffer writes since the last full Texture-L1 flush:
     // `next` typed-buffer SRV reads (even bindless) cannot alias any prior write.
+    let prior_writes_empty = if use_l1_acc {
+        prior_acc.writes.writes.is_empty()
+    } else {
+        prior_acc.next_typed_reads.writes.is_empty()
+    };
     let no_prior_buf_writes = ((tex_only_scope && l1_raw_buf_start.is_none())
-        || (prior_writes_exact && prior_writes.writes.is_empty()))
+        || (prior_writes_exact && prior_writes_empty))
         && !owed_typed_write;
     let has_later_waves = end < active.len();
     let prior_may_write_raw_buf = !no_prior_buf_writes
-        && raw_buf_prior
-            .iter()
-            .any(|&(d, _)| dispatch_has_buf_writes(d, false));
+        && if use_l1_acc {
+            prior_acc.prior_has_buf_writes(active, ws)
+        } else {
+            raw_buf_prior
+                .iter()
+                .any(|&(d, _)| dispatch_has_buf_writes(d, false))
+        };
     // Fail closed when THIS `next` wave has `unbounded_textures` after an unflushed prior
     // raw-buffer write (`#211`): when `owed_tex_roots` is empty and `!owed_typed_write`,
     // `all_owed_views_tracked` is vacuously true and cannot cover bindless buffer-backed 2D
@@ -4188,20 +4583,20 @@ fn resolve_tex_resource_barrier_plan_with_cache(
         let any_prior_ub_typed = full_tex_prior.iter().any(|&(d, _)| {
             d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers
         });
-        let mut next_writes = IntervalSet::default();
+        prior_acc.next_writes.clear();
         let mut next_writes_exact = any_prior_ub_typed;
         if next_writes_exact {
             for &(d, _) in next {
-                if !collect_write_intervals(d, &mut next_writes) {
+                if !collect_write_intervals(d, &mut prior_acc.next_writes) {
                     next_writes_exact = false;
                     break;
                 }
             }
             if next_writes_exact {
-                next_writes.normalize();
+                prior_acc.next_writes.normalize();
             }
         }
-        let next_overlap = next_writes_exact.then_some(next_writes.writes.as_slice());
+        let next_overlap = next_writes_exact.then_some(prior_acc.next_writes.writes.as_slice());
         for &(d, _) in full_tex_prior {
             if d.heap_access.reads_typed_buffers
                 && !collect_dispatch_typed_views(
@@ -4265,7 +4660,11 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     };
     let prior_may_read_tex = prior_tex_reads.as_ref().is_none_or(|r| !r.is_empty());
     let mut next_written_alives_state = (Vec::<(usize, crate::metal::Alive)>::new(), false);
-    let overlap_filter = prior_writes_exact.then_some(prior_writes.writes.as_slice());
+    let overlap_filter = prior_writes_exact.then_some(if use_l1_acc {
+        prior_acc.writes.writes.as_slice()
+    } else {
+        prior_acc.next_typed_reads.writes.as_slice()
+    });
     // RAW + WAR: collect next-wave read & write buffers (incl. indirect/count/root CBVs),
     // next-wave root/UAV textures, bound child SRV views of owed roots, and overlapping typed views.
     for &(d, _) in next {
@@ -4533,6 +4932,7 @@ fn resolve_resource_barriers(
     has_buf_2d_tex: bool,
 ) -> Vec<Option<Vec<Res>>> {
     let mut cache = ViewSpanCache::default();
+    let mut acc = SinceFullAcc::default();
     resolve_resource_barriers_with_cache(
         active,
         buffer_only_synthetic,
@@ -4541,9 +4941,11 @@ fn resolve_resource_barriers(
         why_trace,
         has_buf_2d_tex,
         &mut cache,
+        &mut acc,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_resource_barriers_with_cache(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     buffer_only_synthetic: &mut [bool],
@@ -4552,6 +4954,7 @@ fn resolve_resource_barriers_with_cache(
     why_trace: bool,
     has_buf_2d_tex: bool,
     view_spans: &mut ViewSpanCache,
+    prior_acc: &mut SinceFullAcc,
 ) -> Vec<Option<Vec<Res>>> {
     let mut out = vec![None; active.len()];
     let buf_res = resource_barriers_enabled();
@@ -4593,6 +4996,7 @@ fn resolve_resource_barriers_with_cache(
                 .any(|&(d, _)| dispatch_has_buf_writes(d, false))
         {
             unflushed_raw_buf_start = Some(prev_ws);
+            prior_acc.reset(prev_ws);
         }
         let mut end = ws + 1;
         while end < active.len() && !active[end].1.is_set() {
@@ -4614,6 +5018,7 @@ fn resolve_resource_barriers_with_cache(
                     why_trace,
                     has_buf_2d_tex,
                     view_spans,
+                    prior_acc,
                 );
                 if matches!(plan, Some(TexResourcePlan::RetryWithBufScope)) {
                     effective_tex_only = false;
@@ -4629,6 +5034,7 @@ fn resolve_resource_barriers_with_cache(
                         why_trace,
                         has_buf_2d_tex,
                         view_spans,
+                        prior_acc,
                     );
                 }
                 match plan {
@@ -4708,6 +5114,7 @@ fn resolve_resource_barriers_with_cache(
         if narrowed_full_since_l1
             && let Some(l1_start) = unflushed_raw_buf_start
         {
+            debug_assert_eq!(prior_acc.window_start, l1_start);
             let next_may_alias_l1 = active[ws..end].iter().any(|&(d, _)| {
                 d.heap_access.reads_typed_buffers
                     || !d.heap_access.ranges_complete
@@ -4715,8 +5122,9 @@ fn resolve_resource_barriers_with_cache(
                     || !image_only_root_views_safe(d, has_buf_2d_tex)
             });
             if next_may_alias_l1
-                && !synthetic_raw_waw_safe_despite_wave_tex_with_cache(
-                    &active[l1_start..ws],
+                && !prior_acc.synthetic_raw_waw_safe_despite_wave_tex(
+                    active,
+                    ws,
                     &active[ws..end],
                     has_buf_2d_tex,
                     view_spans,
@@ -4736,6 +5144,7 @@ fn resolve_resource_barriers_with_cache(
                         why_trace,
                         has_buf_2d_tex,
                         view_spans,
+                        prior_acc,
                     ) {
                         Some(TexResourcePlan::Resources(resources)) => {
                             out[ws] = Some(resources);
@@ -18435,5 +18844,636 @@ mod tests {
             "negative control: has_buf_2d_tex == true must fail closed to PlannedScope::Full"
         );
         assert!(p_buf2d.resource_barriers[1].is_none());
+    }
+
+    #[test]
+    fn incremental_since_full_acc_matches_reference_bit_exact_and_scales_linearly_over_300_dispatches() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::metal::Pipeline;
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Option::None));
+                TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
+                TEST_SAME_PIPE_WAVE.with(|c| c.set(Option::None));
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(false)));
+        TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(0)));
+        TEST_SAME_PIPE_WAVE.with(|c| c.set(Some(false)));
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 64).unwrap();
+        let (pool_a, base_a) = metal.host_buffer(262_144).unwrap();
+        let (pool_b, base_b) = metal.host_buffer(131_072).unwrap();
+
+        // Slots 0..16: 16 distinct 4 KiB raw buffer UAVs on pool_a [0..64 KiB).
+        for slot in 0..16usize {
+            // SAFETY: base_a backs 262_144 bytes; slot * 4096 + 4096 <= 65_536.
+            let off = unsafe { base_a.add(slot * 4096) };
+            metal.write_buffer(&heap, slot, &pool_a, off, 4096);
+        }
+        // Slots 16..24: 8 disjoint live TypeTextureBuffer SRVs on pool_b [0..32 KiB).
+        for i in 0..8usize {
+            // SAFETY: base_b backs 131_072 bytes; i * 4096 + 4096 <= 32_768.
+            let off = unsafe { base_b.add(i * 4096) };
+            assert!(metal.write_typed_buffer(
+                &heap,
+                16 + i,
+                &pool_b,
+                off,
+                4096,
+                Format::R32Uint,
+                false,
+            ));
+        }
+        // Slots 24..28: 4 disjoint live TypeTextureBuffer SRVs on pool_a [131_072..147_456).
+        for i in 0..4usize {
+            // SAFETY: base_a backs 262_144 bytes; 131_072 + i * 4096 + 4096 <= 147_456.
+            let off = unsafe { base_a.add(131_072 + i * 4096) };
+            assert!(metal.write_typed_buffer(
+                &heap,
+                24 + i,
+                &pool_a,
+                off,
+                4096,
+                Format::R32Uint,
+                false,
+            ));
+        }
+        // Slot 28: aliasing live TypeTextureBuffer SRV on pool_a [12 * 4096 .. 13 * 4096),
+        // overlapping raw buffer slot 12.
+        // SAFETY: base_a backs 262_144 bytes; 12 * 4096 + 4096 <= 53_248.
+        let alias_off = unsafe { base_a.add(12 * 4096) };
+        assert!(metal.write_typed_buffer(
+            &heap,
+            28,
+            &pool_a,
+            alias_off,
+            4096,
+            Format::R32Uint,
+            false,
+        ));
+        // Slot 29: typed-buffer UAV on pool_a [12 * 4096 .. 13 * 4096) for Texture-WAR coverage.
+        assert!(metal.write_typed_buffer(
+            &heap,
+            29,
+            &pool_a,
+            alias_off,
+            4096,
+            Format::R32Uint,
+            true,
+        ));
+        // Slots 30..32: standalone 2D MTLTextures (UAV/SRV).
+        let tex0 = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        let tex1 = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 30, &tex0, 0.0);
+        metal.write_texture(&heap, 31, &tex1, 0.0);
+
+        let resolve = pool_resolver(&[&pool_a, &pool_b]);
+        let raw_w_ranges: Vec<[HeapRange; 1]> = (0..16)
+            .map(|s| {
+                [HeapRange {
+                    start: s,
+                    end: s + 1,
+                    writes: true,
+                    fragment: false,
+                    pool_pairs: false,
+                }]
+            })
+            .collect();
+        let typed_r_disjoint: Vec<[HeapRange; 1]> = (16..28)
+            .map(|s| {
+                [HeapRange {
+                    start: s,
+                    end: s + 1,
+                    writes: false,
+                    fragment: false,
+                    pool_pairs: false,
+                }]
+            })
+            .collect();
+        let typed_r_alias = [HeapRange {
+            start: 28,
+            end: 29,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let typed_w_uav = [HeapRange {
+            start: 29,
+            end: 30,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_w_uav = [HeapRange {
+            start: 30,
+            end: 31,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_r_srv = [HeapRange {
+            start: 31,
+            end: 32,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+
+        #[allow(clippy::too_many_arguments)]
+        fn make_dispatch<'a>(
+            heap: &'a Heap,
+            pipe: &'a Pipeline,
+            ranges: &'a [HeapRange],
+            ranges_complete: bool,
+            writes_tex: bool,
+            reads_typed: bool,
+            ub_typed: bool,
+            ub_bufs: bool,
+            ub_tex: bool,
+            barrier: BarrierBefore,
+        ) -> Dispatch<'a, Metal> {
+            Dispatch {
+                pipeline: pipe,
+                root: RootArgs::default(),
+                resources: Vec::new(),
+                heaps: Heaps {
+                    resource: Some(heap),
+                    sampler: Option::None,
+                },
+                heap_access: HeapAccess {
+                    all_stages: if ub_bufs || ub_tex { 0xff } else { 0 },
+                    all_writes: false,
+                    heap_write_mask: 0,
+                    ranges,
+                    ranges_complete,
+                    guest_descriptors: false,
+                    buffer_only: false,
+                    writes_textures: writes_tex,
+                    reads_typed_buffers: reads_typed,
+                    unbounded_typed_buffers: ub_typed,
+                    unbounded_buffers: ub_bufs,
+                    unbounded_textures: ub_tex,
+                    va_aliases: false,
+                    untracked_resources: false,
+                    untracked_writes: false,
+                    root_cbv_reads: &[],
+                },
+                root_heap_views: Option::None,
+                groups: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                indirect: Option::None,
+                count: Option::None,
+                barrier_before: barrier,
+            }
+        }
+
+        // Part 1: 300-dispatch mixed pass covering raw writes, bounded disjoint typed reads,
+        // unbounded typed reads, aliasing typed reads, typed UAV writes (WAR), standalone
+        // texture UAV/SRV, read-only elision, incomplete ranges (fail-closed), and Full resets.
+        let mut mixed: Vec<Dispatch<'_, Metal>> = Vec::with_capacity(300);
+        for i in 0..300usize {
+            let pipe = if i % 2 == 0 { &p1 } else { &p2 };
+            let barrier = if i == 0 {
+                None
+            } else if i == 150 {
+                BarrierBefore::Aliasing
+            } else if i % 7 == 0 {
+                None
+            } else {
+                Title
+            };
+            let d = match i % 10 {
+                // Disjoint raw buffer UAV write on slots 0..12 (never aliases slot 28).
+                0 | 3 => make_dispatch(
+                    &heap,
+                    pipe,
+                    &raw_w_ranges[i % 12],
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    barrier,
+                ),
+                // Bounded disjoint typed-buffer SRV reader.
+                1 | 6 => make_dispatch(
+                    &heap,
+                    pipe,
+                    &typed_r_disjoint[i % typed_r_disjoint.len()],
+                    true,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    barrier,
+                ),
+                // Unbounded typed-buffer SRV reader (exercises incremental heap overlap cache).
+                2 => make_dispatch(
+                    &heap,
+                    pipe,
+                    &raw_w_ranges[i % 12],
+                    true,
+                    false,
+                    true,
+                    true,
+                    true,
+                    true,
+                    barrier,
+                ),
+                // Pure read-only standalone image SRV (exercises read-only elision + lazy cursor).
+                4 => make_dispatch(
+                    &heap,
+                    pipe,
+                    &tex_r_srv,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    barrier,
+                ),
+                // Standalone 2D texture UAV write.
+                5 => make_dispatch(
+                    &heap,
+                    pipe,
+                    &tex_w_uav,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    barrier,
+                ),
+                // Raw write on slot 12 (aliases slot 28!) + later aliasing typed SRV read.
+                7 => {
+                    if i % 20 == 7 {
+                        make_dispatch(
+                            &heap,
+                            pipe,
+                            &raw_w_ranges[12],
+                            true,
+                            false,
+                            false,
+                            false,
+                            true,
+                            false,
+                            barrier,
+                        )
+                    } else {
+                        make_dispatch(
+                            &heap,
+                            pipe,
+                            &typed_r_alias,
+                            true,
+                            false,
+                            true,
+                            false,
+                            false,
+                            false,
+                            barrier,
+                        )
+                    }
+                }
+                // Typed-buffer UAV write (Texture-WAR / !next_writes_no_buf_tex).
+                8 => make_dispatch(
+                    &heap,
+                    pipe,
+                    &typed_w_uav,
+                    true,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    barrier,
+                ),
+                // Occasional incomplete-range dispatch (fail-closed writes_ok / typed_reads_ok).
+                _ => make_dispatch(
+                    &heap,
+                    pipe,
+                    &raw_w_ranges[i % 12],
+                    i % 30 != 29,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    barrier,
+                ),
+            };
+            mixed.push(d);
+        }
+
+        let mut scratch = PlanScratch::default();
+        let planned = plan_with_mode_scratch(
+            &metal,
+            &mixed,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+            &mut scratch,
+        );
+        assert_eq!(planned.active.len(), 300);
+
+        // Verify bit-exact equivalence of SinceFullAcc against the quadratic slice reference
+        // at EVERY wave boundary across BOTH `has_buf_2d_tex = false` and `has_buf_2d_tex = true`.
+        for has_buf_2d_tex in [false, true] {
+            let mut acc = SinceFullAcc::default();
+            let mut cache_acc = ViewSpanCache::default();
+            let mut cache_ref = ViewSpanCache::default();
+            let mut win_start = 0usize;
+            acc.reset(0);
+            let mut saw_true = 0usize;
+            let mut saw_false = 0usize;
+            let mut start = 0usize;
+            while start < planned.active.len() {
+                let mut end = start + 1;
+                while end < planned.active.len() && !planned.active[end].1.is_set() {
+                    end += 1;
+                }
+                if start > 0 {
+                    let prev_slice = &planned.active[win_start..start];
+                    let next_slice = &planned.active[start..end];
+
+                    let got_no_typed =
+                        acc.prior_has_no_typed_or_buf_tex_reads(&planned.active, start, has_buf_2d_tex);
+                    let want_no_typed =
+                        prior_has_no_typed_or_buf_tex_reads(prev_slice, has_buf_2d_tex);
+                    assert_eq!(
+                        got_no_typed, want_no_typed,
+                        "prior_has_no_typed_or_buf_tex_reads mismatch at wave {start} (win_start={win_start}, has_buf_2d_tex={has_buf_2d_tex})"
+                    );
+
+                    let got_has_buf = acc.prior_has_buf_writes(&planned.active, start);
+                    let want_has_buf = prev_slice
+                        .iter()
+                        .any(|&(d, _)| dispatch_has_buf_writes(d, false));
+                    assert_eq!(
+                        got_has_buf, want_has_buf,
+                        "prior_has_buf_writes mismatch at wave {start} (win_start={win_start})"
+                    );
+
+                    let got_safe = acc.synthetic_raw_waw_safe_despite_wave_tex(
+                        &planned.active,
+                        start,
+                        next_slice,
+                        has_buf_2d_tex,
+                        &mut cache_acc,
+                    );
+                    let want_safe = synthetic_raw_waw_safe_despite_wave_tex_with_cache(
+                        prev_slice,
+                        next_slice,
+                        has_buf_2d_tex,
+                        &mut cache_ref,
+                    );
+                    assert_eq!(
+                        got_safe, want_safe,
+                        "synthetic_raw_waw_safe_despite_wave_tex mismatch at wave {start} (win_start={win_start}, has_buf_2d_tex={has_buf_2d_tex})"
+                    );
+                    if got_safe {
+                        saw_true += 1;
+                    } else {
+                        saw_false += 1;
+                    }
+
+                    // Also check raw write-interval equivalence.
+                    let mut ref_writes = IntervalSet::default();
+                    let mut ref_ok = true;
+                    for &(d, _) in prev_slice {
+                        if !collect_write_intervals(d, &mut ref_writes) {
+                            ref_ok = false;
+                            break;
+                        }
+                    }
+                    if ref_ok {
+                        ref_writes.normalize();
+                    }
+                    let acc_ok = acc.ensure_writes(&planned.active, start);
+                    assert_eq!(acc_ok, ref_ok, "writes_ok mismatch at wave {start}");
+                    if acc_ok {
+                        assert_eq!(
+                            acc.writes.writes, ref_writes.writes,
+                            "coalesced writes mismatch at wave {start}"
+                        );
+                    }
+
+                    if matches!(
+                        planned.planned_scope[start],
+                        PlannedScope::Full | PlannedScope::Textures
+                    ) && planned.resource_barriers[start].is_none()
+                    {
+                        win_start = start;
+                        acc.reset(start);
+                    }
+                }
+                start = end;
+            }
+            assert!(
+                saw_true > 0 && saw_false > 0,
+                "equivalence test must exercise both true ({saw_true}) and false ({saw_false}) decisions (has_buf_2d_tex={has_buf_2d_tex})"
+            );
+        }
+
+        // Confirm diverse PlannedScope outcomes were exercised in the 300-dispatch pass.
+        assert!(
+            planned.planned_scope.contains(&PlannedScope::Buffers),
+            "expected narrowed Buffers barriers"
+        );
+        assert!(
+            planned
+                .planned_scope
+                .contains(&PlannedScope::BuffersScopePlusTexResources),
+            "expected split BuffersScopePlusTexResources barriers"
+        );
+        assert!(
+            planned.planned_scope.contains(&PlannedScope::Full),
+            "expected Full barriers on Aliasing/fail-closed dispatches"
+        );
+
+        // Part 2: Linear O(W) scaling benchmark on a worst-case 300-dispatch pass where
+        // `since_full_start` NEVER resets (all 300 dispatches narrow to Buffers via
+        // `synthetic_raw_waw_safe_despite_wave_tex` with unbounded typed SRV readers).
+        let long_narrow: Vec<Dispatch<'_, Metal>> = (0..300usize)
+            .map(|i| {
+                let pipe = if i % 2 == 0 { &p1 } else { &p2 };
+                // Disjoint raw buffer write on slots 0..12 + unbounded typed-buffer SRV reader
+                // (note slot 28 aliases slot 12, so slots 0..12 have zero overlap with slot 28!).
+                make_dispatch(
+                    &heap,
+                    pipe,
+                    &raw_w_ranges[i % 12],
+                    true,
+                    false,
+                    true,
+                    true,
+                    true,
+                    true,
+                    if i == 0 { None } else { Title },
+                )
+            })
+            .collect();
+
+        // Warm up PlanScratch (ViewSpanCache + Vec capacities, matching steady-state frames).
+        let warm = plan_with_mode_scratch(
+            &metal,
+            &long_narrow,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+            &mut scratch,
+        );
+        assert!(
+            warm.planned_scope[1..]
+                .iter()
+                .all(|&s| s == PlannedScope::Buffers),
+            "all 299 barriers in worst-case pass must narrow to Buffers (since_full_start stays 0)"
+        );
+
+        let t0 = std::time::Instant::now();
+        let measured = plan_with_mode_scratch(
+            &metal,
+            &long_narrow,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+            &mut scratch,
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(measured.active.len(), 300);
+        assert!(
+            elapsed < std::time::Duration::from_millis(2),
+            "300-dispatch worst-case narrowed pass took {:?} (must be < 2 ms in debug/test for O(W) scaling)",
+            elapsed
+        );
+
+        // Part 3: Pass 3 `narrowed_full_since_l1` soundness + O(W) scaling across 300 dispatches:
+        // Wave 0 writes raw slot 12 (aliases slot 28); Wave 1 writes standalone texture UAV (narrowed
+        // by Pass 3 to per-resource, leaving `unflushed_raw_buf_start = Some(0)` + `narrowed_full_since_l1`);
+        // Waves 2..299 are disjoint raw+typed waves narrowed to Buffers in Pass 2 and re-verified in Pass 3;
+        // Wave 299 reads aliasing typed SRV slot 28 and MUST be promoted out of plain Buffers!
+        let mut long_l1: Vec<Dispatch<'_, Metal>> = Vec::with_capacity(300);
+        long_l1.push(make_dispatch(
+            &heap,
+            &p1,
+            &raw_w_ranges[12],
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+        ));
+        long_l1.push(make_dispatch(
+            &heap,
+            &p2,
+            &tex_w_uav,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            Title,
+        ));
+        for i in 2..299usize {
+            let pipe = if i % 2 == 0 { &p1 } else { &p2 };
+            let ranges: &[HeapRange] = if i % 2 == 0 {
+                &raw_w_ranges[i % 12]
+            } else {
+                &typed_r_disjoint[i % typed_r_disjoint.len()]
+            };
+            long_l1.push(make_dispatch(
+                &heap,
+                pipe,
+                ranges,
+                true,
+                false,
+                i % 2 == 1,
+                false,
+                i % 2 == 0,
+                false,
+                Title,
+            ));
+        }
+        long_l1.push(make_dispatch(
+            &heap,
+            &p2,
+            &typed_r_alias,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Title,
+        ));
+        let warm_l1 = plan_with_mode_scratch(
+            &metal,
+            &long_l1,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+            &mut scratch,
+        );
+        assert!(
+            warm_l1.resource_barriers[1].is_some() && warm_l1.resource_barriers[2].is_some(),
+            "waves 1 and 2 must narrow to per-resource barriers so unflushed_raw_buf_start stays Some(0)"
+        );
+        assert!(
+            warm_l1.planned_scope[3..299]
+                .iter()
+                .all(|&s| s == PlannedScope::Buffers),
+            "intermediate disjoint waves 3..299 must remain narrowed to Buffers"
+        );
+        assert!(
+            warm_l1.planned_scope[299] != PlannedScope::Buffers || warm_l1.resource_barriers[299].is_some(),
+            "wave 299 aliasing typed SRV must still flush Texture L1 for wave 0 raw write across 296 narrowed waves"
+        );
+        let t1 = std::time::Instant::now();
+        let measured_l1 = plan_with_mode_scratch(
+            &metal,
+            &long_l1,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+            &mut scratch,
+        );
+        let elapsed_l1 = t1.elapsed();
+        assert_eq!(measured_l1.active.len(), 300);
+        assert!(
+            elapsed_l1 < std::time::Duration::from_millis(2),
+            "300-dispatch Pass 3 l1_start re-verification pass took {:?} (must be < 2 ms in debug/test)",
+            elapsed_l1
+        );
     }
 }

@@ -289,14 +289,14 @@ impl TextureInfo {
         self.flags & (RENDER_TARGET | DEPTH_STENCIL) != 0
     }
 
-    /// Guess (#229): a single-mip 2D `A8_UNORM` (DXGI 65) texture of `MIN_ALPHA_ATLAS..=PROBE_WHOLE`
-    /// bytes (`512x512` up to `2048x2048`) is a UI glyph or coverage atlas written in place a few
-    /// glyphs at a time, whereas smaller single-mip `A8_UNORM` textures are static UI icon masks
-    /// (26 load at boot totaling < 0.6 MiB).
+    /// Guess (#229): a single-mip 2D `R8_UNORM` (DXGI 61) or `A8_UNORM` (DXGI 65) texture of
+    /// `MIN_ALPHA_ATLAS..=PROBE_WHOLE` bytes (`512x512` up to `2048x2048`) is a UI glyph or
+    /// coverage atlas written in place a few glyphs at a time, whereas smaller single-mip alpha
+    /// textures are static UI icon masks (26 load at boot totaling < 0.6 MiB).
     fn is_alpha_atlas(&self) -> bool {
         self.dimension == Dimension::Tex2d
             && self.depth_or_layers == 1
-            && self.format == 65
+            && matches!(self.format, 61 | 65)
             && self.layout.mips.len() <= 1
             && (MIN_ALPHA_ATLAS..=PROBE_WHOLE).contains(&self.size)
             && !self.render_target()
@@ -1884,9 +1884,30 @@ impl<B: ResourceBackend> Tracked<B> {
 /// bytes", has the runs and what it cost); and over 2 KiB a probe reads only samples (whole reads
 /// start at the second upload), so a small first write that misses them, as a glyph cache's can,
 /// still waits for the scanner.
+/// Maximum byte size for a single-mip 2D non-RT non-UAV `RGBA8`/`BGRA8` UI bitmap (e.g.
+/// Scaleform tooltip) to get a bounded `HOT` probe window and whole-hash check after upload 1.
+const UI_BITMAP_PROBE_MAX: usize = 2 * 1024 * 1024;
+
+fn is_ui_rgba_bitmap(info: &TextureInfo) -> bool {
+    let desc = &info.layout.desc;
+    info.dimension == Dimension::Tex2d
+        && info.depth_or_layers == 1
+        && desc.mips == 1
+        && desc.element_bytes == 4
+        && desc.block == 1
+        && info.size <= UI_BITMAP_PROBE_MAX
+        && !info.render_target()
+        && info.flags & UNORDERED_ACCESS == 0
+        && matches!(
+            format(info.format),
+            Some(Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb)
+        )
+}
+
 fn awaits_first_write(info: &TextureInfo) -> bool {
     let desc = &info.layout.desc;
-    desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
+    (desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0)
+        || is_ui_rgba_bitmap(info)
 }
 
 /// The other format of an sRGB pair.
@@ -2024,10 +2045,13 @@ mod probe_watch {
 
     pub(super) fn is_movie_plane<B: ResourceBackend>(t: &Tracked<B>) -> bool {
         const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
-        !t.is_glyph_cache()
+        t.partial_rewrites < GLYPH_CACHE_REWRITES
+            && t.info.format != 65
             && !t.info.render_target()
             && !t.kept_from_memory()
-            && awaits_first_write(&t.info)
+            && t.info.layout.desc.mips == 1
+            && t.info.layout.desc.element_bytes <= 2
+            && t.info.flags & UNORDERED_ACCESS == 0
             && t.info.size >= MIN_MOVIE_PLANE_BYTES
     }
 
@@ -2050,6 +2074,7 @@ mod probe_watch {
             || t.is_blank_glyph_cache()
             || is_movie_plane(t)
             || (awaits_first_write(&t.info) && t.hot_until == u64::MAX)
+            || (t.uploads == 1 && t.hot_until != u64::MAX && is_ui_rgba_bitmap(&t.info))
             || write_watch::TextureState::wants_cpu_path(t)
     }
 
@@ -2768,9 +2793,12 @@ fn apply_probe<B: ResourceBackend>(
         // 8 sampled pages must still trigger a whole-texture read even on `uploads == 1` or >4 MiB
         // streamed terrain/shoreline textures, otherwise the texture stays placeholder/magenta
         // until the slow background scanner sweeps around.
+        let ui_first_write =
+            t.uploads == 1 && t.hot_until != u64::MAX && is_ui_rgba_bitmap(&t.info);
         if !changed
             && !t.is_glyph_cache()
             && ((write_hinted && t.uploads >= 1)
+                || ui_first_write
                 || (t.uploads >= 2 && t.info.size <= PROBE_WHOLE))
         {
             let every = if write_hinted {
@@ -4370,10 +4398,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 t.hot_until != u64::MAX
                     && t.hot_until > recent_floor
                     && t.uploads >= 4
-                    && !t.is_glyph_cache()
+                    && t.partial_rewrites < GLYPH_CACHE_REWRITES
+                    && t.info.format != 65
                     && !t.info.render_target()
                     && !t.kept_from_memory()
-                    && awaits_first_write(&t.info)
+                    && t.info.layout.desc.mips == 1
+                    && t.info.layout.desc.element_bytes <= 2
+                    && t.info.flags & UNORDERED_ACCESS == 0
                     && t.info.size >= MIN_MOVIE_PLANE_BYTES
             })
         })
@@ -4467,10 +4498,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let until = budget.map(|budget| hot + budget);
         probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
         sync_phase(lock_traced(), 3, phase_started);
-        let probe_spent = [(hot - started) + glyph_elapsed[0], hot.elapsed() + glyph_elapsed[1]];
+        let probe_spent = [hot - started, hot.elapsed()];
         self.record_probe_time(frame, probe_spent[0] + probe_spent[1]);
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
-            SyncCost { probe: probe_spent, hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
+            SyncCost { probe: [probe_spent[0] + glyph_elapsed[0], probe_spent[1] + glyph_elapsed[1]], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
         let keys = self.try_gpu_detile_keys(keys_to_sync(&unloaded, &dirty));
@@ -5522,7 +5553,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if t.hot_until == 0 {
                         self.hot_keys.push(key);
                     }
-                    t.hot_until = u64::MAX;
+                    t.hot_until = if is_ui_rgba_bitmap(&t.info) {
+                        self.sync_serial.wrapping_add(u64::from(HOT)).max(1)
+                    } else {
+                        u64::MAX
+                    };
                 }
                 t.blank = blank;
             }
@@ -5703,11 +5738,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                     t.hot_until = sync_serial.wrapping_add(u64::from(HOT));
                 } else if !r.blank && awaits_first_write(&t.info) {
-                    // Its first upload: hot until it is written, which starts the window above.
+                    // Its first upload: hot until it is written, which starts the window above
+                    // (bounded to `HOT` submissions for single-mip RGBA8/BGRA8 UI bitmaps).
                     if t.hot_until == 0 {
                         hot_keys.push(key);
                     }
-                    t.hot_until = u64::MAX;
+                    t.hot_until = if is_ui_rgba_bitmap(&t.info) {
+                        sync_serial.wrapping_add(u64::from(HOT)).max(1)
+                    } else {
+                        u64::MAX
+                    };
                 }
                 t.blank = r.blank;
             }
@@ -5904,7 +5944,11 @@ fn apply_uploaded_metadata(
             if t.hot_until == 0 {
                 hot_keys.push(key);
             }
-            t.hot_until = u64::MAX;
+            t.hot_until = if is_ui_rgba_bitmap(&t.info) {
+                sync_serial.wrapping_add(u64::from(HOT)).max(1)
+            } else {
+                u64::MAX
+            };
         }
         t.blank = args.blank;
     }
@@ -6586,20 +6630,17 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut scratch = Vec::new();
     let mut elapsed = [std::time::Duration::ZERO; 2];
     let glyphs: Vec<(ProbeJob, ProbeSample)> = if spread && jobs.glyphs.len() >= 2 {
-        let (samples, g_elapsed) = helpers::spread_glyphs(&jobs.memory, &jobs.glyphs)
+        let (samples, _g_elapsed) = helpers::spread_glyphs(&jobs.memory, &jobs.glyphs)
             .unwrap_or_else(|| helpers::spread_glyphs_scoped(&jobs.memory, &jobs.glyphs));
-        elapsed[0] += g_elapsed[0];
-        elapsed[1] += g_elapsed[1];
         jobs.glyphs.into_iter().zip(samples).collect()
     } else {
-        let mut out = Vec::with_capacity(jobs.glyphs.len());
-        for job in jobs.glyphs {
-            let t0 = std::time::Instant::now();
-            let sample = probe_glyph_one(&jobs.memory, &job, &mut scratch);
-            elapsed[usize::from(job.blank)] += t0.elapsed();
-            out.push((job, sample));
-        }
-        out
+        jobs.glyphs
+            .into_iter()
+            .map(|job| {
+                let sample = probe_glyph_one(&jobs.memory, &job, &mut scratch);
+                (job, sample)
+            })
+            .collect()
     };
     #[cfg(target_os = "macos")]
     if !glyphs.is_empty() {

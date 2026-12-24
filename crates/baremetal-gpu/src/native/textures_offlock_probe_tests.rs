@@ -674,3 +674,149 @@ fn urgent_requeue_fresh_rotation_and_hot_cursor_isolation() {
         );
     }
 }
+
+#[test]
+fn r8_alpha_atlas_and_single_mip_rgba8_ui_bitmap_probe_rules_and_glyph_budget_exclusion() {
+    let r8_layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 512,
+        height: 512,
+        depth: 1,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let r8_info = TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 61, // DXGI_FORMAT_R8_UNORM
+        width: 512,
+        height: 512,
+        depth_or_layers: 1,
+        flags: 0,
+        layout: r8_layout.clone(),
+        memory: std::ptr::null(),
+        size: 512 * 512,
+    };
+    assert!(r8_info.is_alpha_atlas(), "single-mip 2D R8_UNORM in MIN_ALPHA_ATLAS..=PROBE_WHOLE must be an alpha atlas");
+    let mut r8_rt = r8_info.clone();
+    r8_rt.flags = RENDER_TARGET;
+    assert!(!r8_rt.is_alpha_atlas());
+
+    // Single-mip 2D non-RT non-UAV RGBA8/BGRA8 <= 2 MiB matches `awaits_first_write`.
+    let ui_layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 512,
+        height: 256,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let make_ui = |format: u32, size: usize, flags: u32, mips: u32| {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 256,
+            depth: 1,
+            mips,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        TextureInfo {
+            dimension: Dimension::Tex2d,
+            format,
+            width: 512,
+            height: 256,
+            depth_or_layers: 1,
+            flags,
+            layout,
+            memory: std::ptr::null(),
+            size,
+        }
+    };
+    for fmt in [28, 29, 87, 91] {
+        assert!(awaits_first_write(&make_ui(fmt, 512 * 256 * 4, 0, 1)), "fmt {fmt} <= 2 MiB");
+    }
+    assert!(!awaits_first_write(&make_ui(28, 2 * 1024 * 1024 + 4, 0, 1)), "> 2 MiB excluded");
+    assert!(!awaits_first_write(&make_ui(28, 512 * 256 * 4, RENDER_TARGET, 1)), "RT excluded");
+    assert!(!awaits_first_write(&make_ui(28, 512 * 256 * 4, UNORDERED_ACCESS, 1)), "UAV excluded");
+    assert!(!awaits_first_write(&make_ui(28, 512 * 256 * 4, 0, 2)), "multi-mip excluded");
+
+    // Bounded warm window (`hot_until != u64::MAX`) + whole-hash check on `uploads == 1` even when
+    // sampled pages match (catching bottom-half Scaleform/UI tooltip writes on the very next frame).
+    let mem = vec![0x77u8; 512 * 256 * 4];
+    let mut t = fixture(&mem, 1);
+    {
+        let tr = t.textures.get_mut(&0).unwrap();
+        tr.info.format = 28;
+        tr.info.width = 512;
+        tr.info.height = 256;
+        tr.info.layout = ui_layout;
+        tr.info.size = mem.len();
+        tr.uploads = 1;
+        tr.blank = false;
+        tr.sampled_sees_writes = false;
+        tr.hot_until = t.sync_serial + u64::from(HOT);
+        let mut scratch = Vec::new();
+        tr.probe = Some(probe_hash(
+            Some(&t.host.memory()),
+            tr.info.memory as usize,
+            tr.info.size,
+            Some(&tr.info.layout),
+            false,
+            tr.partial,
+            &mut scratch,
+        ));
+    }
+    let (_, snap) = t.probe_jobs_for_frame(40);
+    assert_eq!(snap.rounds[0].len(), 1);
+    assert!(!snap.rounds[0][0].write_hinted);
+    let res = read_probes_with(snap, false);
+    let dirty = t.apply_probes(res);
+    assert!(
+        dirty.iter().any(|j| j.key == 0),
+        "single-mip RGBA8 UI bitmap in bounded warm window with uploads==1 must trigger whole-hash check"
+    );
+
+    // Glyph whole-hash probes must NOT charge elapsed time against `PROBE_PER_FRAME`.
+    let glyph_mem = vec![0x11u8; 512 * 512];
+    let glyph_t = fixture(&glyph_mem, 1);
+    let make_glyph_job = |key: usize| ProbeJob {
+        key,
+        serial: 1,
+        last: None,
+        uploads: 1,
+        at: glyph_mem.as_ptr() as usize,
+        size: glyph_mem.len(),
+        layout: Arc::new(r8_layout.clone()),
+        partial: false,
+        blank: false,
+        priority: true,
+        write_hinted: false,
+    };
+    let jobs = ProbeJobs {
+        serial: 1,
+        frame: 41,
+        memory: glyph_t.host.memory(),
+        budget: PROBE_BUDGET,
+        glyphs: vec![make_glyph_job(0), make_glyph_job(1)],
+        rounds: [Vec::new(), Vec::new()],
+    };
+    let serial_res = read_probes_with(jobs, false);
+    assert_eq!(serial_res.glyphs.len(), 2);
+    assert!(
+        serial_res.elapsed[0] < std::time::Duration::from_micros(50)
+            && serial_res.elapsed[1] < std::time::Duration::from_micros(50),
+        "glyph whole-hash time must not be charged to results.elapsed: {:?}",
+        serial_res.elapsed
+    );
+}

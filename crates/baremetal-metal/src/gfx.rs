@@ -5829,7 +5829,7 @@ fn encode_render_draws_mtl4(
                     );
                     mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages_aliasing(
+                        Mtl4Queue::barrier_stages(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5879,7 +5879,7 @@ fn encode_render_draws_mtl4(
                     );
                     mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages_aliasing(
+                        Mtl4Queue::barrier_stages(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5967,7 +5967,7 @@ fn encode_render_draws_mtl4(
                 }
             };
             if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                Mtl4Queue::barrier_stages_aliasing(
+                Mtl4Queue::barrier_stages(
                     renc,
                     crate::mtl4::STAGE_FRAGMENT,
                     crate::mtl4::STAGE_FRAGMENT,
@@ -6044,7 +6044,7 @@ fn encode_render_draws_mtl4(
                         frame_time::count(Metric::Draws, 1);
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages_aliasing(
+                        Mtl4Queue::barrier_stages(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -6090,7 +6090,7 @@ fn encode_render_draws_mtl4(
                         frame_time::count(Metric::Draws, 1);
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages_aliasing(
+                        Mtl4Queue::barrier_stages(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -6167,7 +6167,7 @@ fn encode_render_draws_mtl4(
                     frame_time::count(Metric::Draws, 1);
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                    Mtl4Queue::barrier_stages_aliasing(
+                    Mtl4Queue::barrier_stages(
                         renc,
                         crate::mtl4::STAGE_FRAGMENT,
                         crate::mtl4::STAGE_FRAGMENT,
@@ -6267,7 +6267,7 @@ fn encode_render_draws_mtl4(
                     frame_time::count(Metric::Draws, 1);
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                    Mtl4Queue::barrier_stages_aliasing(
+                    Mtl4Queue::barrier_stages(
                         renc,
                         crate::mtl4::STAGE_FRAGMENT,
                         crate::mtl4::STAGE_FRAGMENT,
@@ -6613,6 +6613,7 @@ pub(crate) fn flush_mtl4_batch_commit(
     if batch.cb_last_stages != 0 {
         mtl4.set_last_queue_stages(batch.cb_last_stages, batch.cb_ended_render_only);
     }
+    mtl4.set_last_pending_aliasing(batch.pending_aliasing);
     for (ev, raw) in &signal_pairs {
         mtl4.signal_event(ev, *raw);
     }
@@ -6642,13 +6643,17 @@ fn ensure_compute_enc_mtl4(
         let mut emitted_aliasing = false;
         let want_alias = needs_aliasing || batch.pending_aliasing;
         if batch.enc_all_stages != 0 {
-            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                enc,
-                batch.enc_all_stages,
-                before_stage,
-            );
-            batch.pending_aliasing = false;
-            emitted_aliasing = true;
+            if want_alias {
+                crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                    enc,
+                    batch.enc_all_stages,
+                    before_stage,
+                );
+                batch.pending_aliasing = false;
+                emitted_aliasing = true;
+            } else {
+                crate::mtl4::Mtl4Queue::barrier_stages(enc, batch.enc_all_stages, before_stage);
+            }
         } else if want_alias {
             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                 enc,
@@ -6666,12 +6671,20 @@ fn ensure_compute_enc_mtl4(
     batch.pending_aliasing = false;
     let queue_before = before_stage | crate::mtl4::STAGE_ALL_UNIFIED;
     if batch.pending_queue_stages != 0 {
-        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
-            enc,
-            batch.pending_queue_stages,
-            queue_before,
-        );
-        emitted_aliasing = true;
+        if want_alias {
+            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                enc,
+                batch.pending_queue_stages,
+                queue_before,
+            );
+            emitted_aliasing = true;
+        } else {
+            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                enc,
+                batch.pending_queue_stages,
+                queue_before,
+            );
+        }
         batch.pending_queue_stages = 0;
         batch.pending_queue_render_only = false;
     } else if want_alias {
@@ -6854,12 +6867,18 @@ pub(super) fn execute_mtl4_submission(
             }
         };
         register_mtl4_open_serial(serial);
-        let (_, prev_q_render_only) = mtl4.last_queue_stages();
-        // Always initialize `pending_queue_stages = STAGE_ALL_UNIFIED_RENDER` on new CB open even
-        // when `!same_mtl4_prev` (cross-queue `waitForEvent` / Metal 3 transition) so the first
-        // encoder flushes aliased heap VAs and GPU+CPU coherence across queue/CB boundaries.
-        let pending_queue_stages = crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
+        let (prev_q_stages, prev_q_render_only) = mtl4.last_queue_stages();
+        // Always initialize `pending_queue_stages = STAGE_ALL_UNIFIED_RENDER` when `!same_mtl4_prev`
+        // (cross-queue `waitForEvent` / Metal 3 transition) or when `prev_q_stages == 0`; on
+        // same-queue Metal 4 continuations reuse the accumulated `prev_q_stages`.
+        let pending_queue_stages = if same_mtl4_prev && prev_q_stages != 0 {
+            prev_q_stages
+        } else {
+            crate::mtl4::STAGE_ALL_UNIFIED_RENDER
+        };
         incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
+        let initial_aliasing =
+            !same_mtl4_prev || !incoming_waits.is_empty() || mtl4.take_last_pending_aliasing();
         let mut waited_events = FastMap::default();
         for (ev, raw) in &incoming_waits {
             let key = Retained::as_ptr(ev) as *const () as usize;
@@ -6880,7 +6899,7 @@ pub(super) fn execute_mtl4_submission(
             enc_all_stages: 0,
             pending_queue_stages,
             pending_queue_render_only: same_mtl4_prev && prev_q_render_only,
-            pending_aliasing: false,
+            pending_aliasing: initial_aliasing,
             cb_last_stages: 0,
             cb_ended_render_only: prev_q_render_only,
             same_mtl4_prev,
@@ -7423,19 +7442,34 @@ pub(super) fn execute_mtl4_submission(
                     }
                     let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
                     if batch.pending_queue_stages != 0 {
-                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
-                            renc,
-                            batch.pending_queue_stages,
-                            crate::mtl4::STAGE_RENDER_ALL,
-                        );
-                        batch.pending_aliasing = false;
+                        if batch.pending_aliasing {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                renc,
+                                batch.pending_queue_stages,
+                                crate::mtl4::STAGE_RENDER_ALL,
+                            );
+                        } else if batch.pending_queue_render_only
+                            && rr_frag_wait_enabled()
+                            && render_allows_rr_frag_wait(rp)
+                        {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                renc,
+                                crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE,
+                                crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE,
+                            );
+                        } else {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                renc,
+                                batch.pending_queue_stages,
+                                crate::mtl4::STAGE_RENDER_ALL,
+                            );
+                        }
                     } else if batch.pending_aliasing {
                         crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
                             crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
                             crate::mtl4::STAGE_RENDER_ALL,
                         );
-                        batch.pending_aliasing = false;
                     }
                     let emitted_draws = encode_render_draws_mtl4(
                         &mut mtl4,
@@ -7452,14 +7486,16 @@ pub(super) fn execute_mtl4_submission(
                     mtl4.close_encoder(renc);
                     let writes_uav = parallel_submit::render_pass_writes_uav(rp);
                     if emitted_draws == 0 {
-                        // 0-draw render pass: never wipe prior `pending_queue_stages` so subsequent
-                        // encoders still wait on earlier compute/blit stages.
+                        // 0-draw render pass: never wipe prior `pending_queue_stages` or
+                        // `pending_aliasing` so subsequent encoders still wait on earlier stages.
                         batch.pending_queue_stages |= crate::mtl4::STAGE_RENDER_ALL;
                         batch.pending_queue_render_only = false;
                     } else if writes_uav {
+                        batch.pending_aliasing = false;
                         batch.pending_queue_stages = crate::mtl4::STAGE_RENDER_ALL;
                         batch.pending_queue_render_only = false;
                     } else {
+                        batch.pending_aliasing = false;
                         batch.pending_queue_stages =
                             crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE;
                         batch.pending_queue_render_only = true;
@@ -7485,14 +7521,29 @@ pub(super) fn execute_mtl4_submission(
                     // 0-draw render pass clears `prep.scratch` with exact Metal format conversion.
                     let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
                     if batch.pending_queue_stages != 0 {
+                        if batch.pending_aliasing {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                renc,
+                                batch.pending_queue_stages,
+                                crate::mtl4::STAGE_RENDER_ALL,
+                            );
+                        } else {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                renc,
+                                batch.pending_queue_stages,
+                                crate::mtl4::STAGE_RENDER_ALL,
+                            );
+                        }
+                    } else if batch.pending_aliasing {
                         crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
-                            batch.pending_queue_stages,
+                            crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
                             crate::mtl4::STAGE_RENDER_ALL,
                         );
                     }
                     mtl4.close_encoder(renc);
-                    // 0-draw render pass: never wipe prior `pending_queue_stages`.
+                    // 0-draw render pass: never wipe prior `pending_queue_stages` or
+                    // `pending_aliasing` (cleared by `ensure_compute_enc_mtl4` below).
                     batch.pending_queue_stages |= crate::mtl4::STAGE_RENDER_ALL;
                     batch.pending_queue_render_only = false;
                     batch.cb_last_stages |= crate::mtl4::STAGE_RENDER_ALL;

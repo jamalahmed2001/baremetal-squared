@@ -903,6 +903,36 @@ impl TitleDeferScratch {
     }
 }
 
+fn placed_pool_id(
+    pools: &PoolTable,
+    address: u64,
+    info: &super::textures::TextureInfo,
+) -> Option<usize> {
+    pools
+        .resolve(address, 1)
+        .map(|(p, _)| p.id)
+        .or_else(|| pools.first_pool_in(address, info.size as u64))
+        .or_else(|| {
+            if address == 0 {
+                return None;
+            }
+            let mut probe = [0u8; 1];
+            let tail_off = info.layout.mips.last().map_or(0, |m| m.offset);
+            let end_off = info.size.saturating_sub(1) as u64;
+            let readable = super::safe_read(address as *const u8, &mut probe)
+                || (tail_off != 0
+                    && address
+                        .checked_add(tail_off)
+                        .is_some_and(|a| super::safe_read(a as *const u8, &mut probe)))
+                || (end_off != 0
+                    && end_off != tail_off
+                    && address
+                        .checked_add(end_off)
+                        .is_some_and(|a| super::safe_read(a as *const u8, &mut probe)));
+            readable.then_some(usize::MAX)
+        })
+}
+
 fn apply_realize_fast(
     t: &mut MetalTitle,
     scratch: &mut TitleDeferScratch,
@@ -913,7 +943,7 @@ fn apply_realize_fast(
     match realize {
         crate::descriptor::CreatedRealize::Nothing => {}
         crate::descriptor::CreatedRealize::Object(r) => {
-            if !t.has_pending_texture(r) {
+            if !t.has_pending_texture(r) && t.host.texture_at(r).is_some() {
                 return;
             }
             let _realize = Timer::new(Metric::Realize);
@@ -934,12 +964,7 @@ fn apply_realize_fast(
                     return;
                 }
                 if let Some(info) = crate::resource::placed_info(address, &res)
-                    && let Some(pool_id) = t
-                        .host
-                        .memory()
-                        .resolve(address, 1)
-                        .map(|(p, _)| p.id)
-                        .or_else(|| t.host.memory().first_pool_in(address, info.size as u64))
+                    && let Some(pool_id) = placed_pool_id(&t.host.memory(), address, &info)
                 {
                     let size = info.size;
                     let _realize = Timer::new(Metric::Realize);
@@ -978,12 +1003,7 @@ fn apply_realize_fast(
                 return;
             }
             if let Some(info) = crate::resource::placed_info(address, &res)
-                && let Some(pool_id) = t
-                    .host
-                    .memory()
-                    .resolve(address, 1)
-                    .map(|(p, _)| p.id)
-                    .or_else(|| t.host.memory().first_pool_in(address, info.size as u64))
+                && let Some(pool_id) = placed_pool_id(&t.host.memory(), address, &info)
             {
                 let size = info.size;
                 let _realize = Timer::new(Metric::Realize);
@@ -1039,7 +1059,7 @@ fn apply_prepared_deferred(
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
             }
-            PreparedDeferredOp::Copied { handle, record, realize, placed_key, in_heap } => {
+            PreparedDeferredOp::Copied { handle, mut record, mut realize, mut placed_key, in_heap } => {
                 let resolved = if in_heap {
                     resolve_slot(&t.host, &mut cached_heap, handle)
                 } else {
@@ -1055,7 +1075,24 @@ fn apply_prepared_deferred(
                         super::host::record_at(handle)
                     };
                     if !super::host::same_record(&cur, &record) {
-                        continue;
+                        if &cur[..4] != b"vVIE" {
+                            continue;
+                        }
+                        realize = {
+                            let views = crate::descriptor::view_records();
+                            views
+                                .get(cur)
+                                .ok()
+                                .map(crate::descriptor::view_realize)
+                                .unwrap_or(crate::descriptor::CreatedRealize::Nothing)
+                        };
+                        placed_key = match realize {
+                            crate::descriptor::CreatedRealize::Placed(address, ref res) => {
+                                super::textures::placed_key(address, res)
+                            }
+                            _ => 0,
+                        };
+                        record = cur;
                     }
                 }
                 apply_realize_fast(t, scratch, realize, placed_key, false);
@@ -4860,20 +4897,89 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
 /// The title's shader-visible heaps: start, end, samplers, count, and whether the heap object
 /// owns the descriptor memory (the title did not place it).
 static HEAPS: RwLock<Vec<(u64, u64, bool, usize, bool)>> = RwLock::new(Vec::new());
+static HEAP_HULL_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_HULL_MAX: AtomicU64 = AtomicU64::new(0);
+
+fn refresh_heap_hull(heaps: &[(u64, u64, bool, usize, bool)]) {
+    let (mut min, mut max) = (u64::MAX, 0u64);
+    for &(s, e, ..) in heaps {
+        if s < e {
+            min = min.min(s);
+            max = max.max(e);
+        }
+    }
+    HEAP_HULL_MIN.store(min, Ordering::Release);
+    HEAP_HULL_MAX.store(max, Ordering::Release);
+}
+
+/// Fast lock-free hull check for raw `memcpy` / `memmove` into a shader-visible descriptor heap.
+#[inline]
+pub fn note_descriptor_copy(dst: usize, n: usize) {
+    if n == 0 || dst == 0 {
+        return;
+    }
+    let start = dst as u64;
+    let end = start.saturating_add(n as u64);
+    let hull_min = HEAP_HULL_MIN.load(Ordering::Acquire);
+    let hull_max = HEAP_HULL_MAX.load(Ordering::Acquire);
+    if end <= hull_min || start >= hull_max {
+        return;
+    }
+    note_descriptor_copy_slow(start, end);
+}
+
+fn descriptor_copy_ranges(
+    heaps: &[(u64, u64, bool, usize, bool)],
+    start: u64,
+    end: u64,
+) -> Vec<(u64, u32, u64)> {
+    let mut ranges = Vec::new();
+    for &(hs, he, samplers, _, _) in heaps {
+        if start >= he || end <= hs || hs >= he {
+            continue;
+        }
+        let step = if samplers { 16u64 } else { 32u64 };
+        let lo = start.max(hs);
+        let hi = end.min(he);
+        let first = (lo - hs) / step;
+        let last = (hi - hs).div_ceil(step);
+        if last > first {
+            let slot_start = hs + first * step;
+            let count = u32::try_from(last - first).unwrap_or(u32::MAX);
+            ranges.push((slot_start, count, step));
+        }
+    }
+    ranges
+}
+
+#[cold]
+fn note_descriptor_copy_slow(start: u64, end: u64) {
+    let ranges = {
+        let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        descriptor_copy_ranges(&heaps, start, end)
+    };
+    if !ranges.is_empty() {
+        mirror_copied_ranges(&ranges);
+    }
+}
 
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool) {
     let step = if samplers { 16 } else { 32 };
-    HEAPS
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((start, start + step * count as u64, samplers, count, owned));
+    let end = start.saturating_add(step * count as u64);
+    let mut heaps = HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    heaps.push((start, end, samplers, count, owned));
+    if count > 0 {
+        HEAP_HULL_MIN.fetch_min(start, Ordering::Release);
+        HEAP_HULL_MAX.fetch_max(end, Ordering::Release);
+    }
 }
 
 pub(crate) fn heap_released(start: u64) {
-    HEAPS
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|h| h.0 != start);
+    {
+        let mut heaps = HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.retain(|h| h.0 != start);
+        refresh_heap_hull(&heaps);
+    }
     if FAILED.load(Ordering::Relaxed) {
         forget_offlock_heap(start);
         return;
@@ -5120,12 +5226,7 @@ fn apply_realize(
             }
             if (placement || !t.host.knows(key))
                 && let Some(info) = crate::resource::placed_info(address, &res)
-                && let Some(pool_id) = t
-                    .host
-                    .memory()
-                    .resolve(address, 1)
-                    .map(|(p, _)| p.id)
-                    .or_else(|| t.host.memory().first_pool_in(address, info.size as u64))
+                && let Some(pool_id) = placed_pool_id(&t.host.memory(), address, &info)
             {
                 let _realize = Timer::new(Metric::Realize);
                 t.placed_view(address, key, pool_id, info, placement);
@@ -11219,4 +11320,127 @@ fn rtgi_soft_hashes_parse_defaults_and_overrides() {
 
     let mixed = parse_rtgi_soft_hashes(Some("b5aeed17cd88c433,not-a-hash,3048643ae4211a69"));
     assert_eq!(mixed, vec!["b5aeed17cd88c433", "3048643ae4211a69"]);
+}
+
+#[cfg(test)]
+#[test]
+fn note_descriptor_copy_hull_check_aligns_and_queues_heap_copies() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+
+    // Pure alignment & boundary clipping across resource (32B) and sampler (16B) heaps.
+    let heaps = [
+        (0x1000u64, 0x1080u64, false, 4usize, true),
+        (0x2000u64, 0x2040u64, true, 4usize, true),
+    ];
+    assert_eq!(descriptor_copy_ranges(&heaps, 0x0f00, 0x1000), Vec::new());
+    assert_eq!(descriptor_copy_ranges(&heaps, 0x1080, 0x1100), Vec::new());
+    assert_eq!(descriptor_copy_ranges(&heaps, 0x1010, 0x1030), vec![(0x1000, 2, 32)]);
+    assert_eq!(descriptor_copy_ranges(&heaps, 0x0fe0, 0x1020), vec![(0x1000, 1, 32)]);
+    assert_eq!(descriptor_copy_ranges(&heaps, 0x2008, 0x2024), vec![(0x2000, 3, 16)]);
+
+    // Live hull + deferred queueing when raw memcpy writes into a shader-visible heap.
+    let mut slots = Box::new([[0u32; 8]; 4]);
+    let start = slots.as_mut_ptr() as u64;
+    let end = start + 4 * 32;
+    let outside = Box::new([0u32; 8]);
+    let _ = take_deferred();
+
+    heap_created(start, false, 4, false);
+    assert!(HEAP_HULL_MIN.load(Ordering::Acquire) <= start);
+    assert!(HEAP_HULL_MAX.load(Ordering::Acquire) >= end);
+
+    let key = 0x5d00_1234usize;
+    crate::descriptor::record(outside.as_ptr() as u64, crate::descriptor::View::Shader(key, None));
+    let rec: [u8; 12] = unsafe { std::ptr::read_unaligned(outside.as_ptr().cast()) };
+
+    {
+        let _defer = TestDeferGuard::enter();
+        // Copy completely outside the heap hull: fast-path no-op, queues nothing.
+        note_descriptor_copy(0x1000, 32);
+        assert!(take_deferred().is_empty(), "copy outside HEAP_HULL must enqueue nothing");
+
+        // Raw byte copy into slot 1 of the shader-visible heap + note_descriptor_copy.
+        slots[1] = *outside;
+        note_descriptor_copy((start + 32 + 4) as usize, 16);
+        let ops = take_deferred();
+        assert_eq!(ops.len(), 1, "raw copy into heap must enqueue aligned mirror op");
+        assert!(matches!(
+            ops[0],
+            DeferredOp::Copied { handle, record, in_heap: true } if handle == start + 32 && record == rec
+        ));
+    }
+
+    crate::descriptor::forget(key);
+    heap_released(start);
+    let _ = take_deferred();
+    drop((outside, slots));
+}
+
+#[cfg(test)]
+#[test]
+fn apply_prepared_deferred_mirrors_overwritten_vvie_record_in_heap() {
+    use super::memory::{PoolInfo, PoolObserver};
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_info = PoolInfo { id: usize::MAX - 0x199, base, len: 0x4000, memory_entry: None };
+    let mut slots = Box::new([[0u32; 8]; 4]);
+    let start = slots.as_mut_ptr() as u64;
+
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x4000, &pool_info, 0);
+    heap_created(start, false, 4, false);
+    let cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
+    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+
+    let slot0 = start;
+    let mut staging_b = [0u32; 8];
+    crate::descriptor::create_cbv(std::ptr::null_mut(), &[base as u32, (base >> 32) as u32, 256, 0], slot0);
+    let rec_a: [u8; 12] = unsafe { std::ptr::read_unaligned(slot0 as *const [u8; 12]) };
+    crate::descriptor::create_cbv(
+        std::ptr::null_mut(),
+        &[(base + 256) as u32, ((base + 256) >> 32) as u32, 256, 0],
+        staging_b.as_mut_ptr() as u64,
+    );
+    let rec_b: [u8; 12] = unsafe { std::ptr::read_unaligned(staging_b.as_ptr().cast()) };
+    assert_ne!(rec_a, rec_b);
+    assert_eq!(&rec_b[..4], b"vVIE");
+
+    let _ = take_deferred();
+    {
+        let _defer = TestDeferGuard::enter();
+        // Enqueue a deferred `Copied` for `rec_a`, then overwrite the slot in place with `rec_b`
+        // (simulating an untracked write before drain).
+        enqueue_deferred(DeferredOp::Copied { handle: slot0, record: rec_a, in_heap: true });
+        slots[0] = staging_b;
+    }
+
+    let mut prepared = prepare_deferred_offlock();
+    with_title_draining_kind(Metric::HoldSubmit, &mut prepared, |t| {
+        assert_eq!(
+            t.host.mirrored_record(slot0),
+            Some(rec_b),
+            "apply_prepared_deferred must realize+mirror overwritten vVIE record instead of dropping it"
+        );
+    });
+    drain_offlock_arenas();
+    recycle_prepared(prepared);
+
+    drop(cleanup);
+    drop(slots);
+    drop(region);
 }

@@ -22,7 +22,10 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     // SAFETY: the title's buffers; they do not overlap by contract.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
     #[cfg(target_os = "macos")]
-    baremetal_gpu::native::note_texture_copy(dst as usize, n);
+    {
+        baremetal_gpu::native::note_texture_copy(dst as usize, n);
+        baremetal_gpu::native::note_descriptor_copy(dst as usize, n);
+    }
     dst
 }
 
@@ -33,7 +36,10 @@ pub extern "system" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u
     // SAFETY: the title's buffers.
     unsafe { std::ptr::copy(src, dst, n) };
     #[cfg(target_os = "macos")]
-    baremetal_gpu::native::note_texture_copy(dst as usize, n);
+    {
+        baremetal_gpu::native::note_texture_copy(dst as usize, n);
+        baremetal_gpu::native::note_descriptor_copy(dst as usize, n);
+    }
     dst
 }
 

@@ -4161,20 +4161,17 @@ fn the_trace_off_keeps_nothing_of_what_a_submission_needs() {
 
 #[test]
 #[cfg(target_os = "macos")]
-fn importing_heap_views_realizes_only_small_uav_only_textures() {
+fn importing_heap_views_realizes_object_and_placed_textures_regardless_of_unordered_limit() {
     use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
     use crate::descriptor::{self, View};
     use crate::native::{textures::TextureInfo, title::Title};
 
     const MIB: u64 = 1 << 20;
-    for (width, height, mips, flags, limit, expected) in [
-        (256, 256, 6, 4, MIB, true),
-        (256, 256, 6, 4, 0, false),
-        (512, 1024, 1, 4, MIB, true),
-        (512, 1024, 2, 4, MIB, false),
-        (256, 256, 6, 0, MIB, false),
-        (256, 256, 6, 5, MIB, false),
-        (256, 256, 6, 6, MIB, false),
+    for (width, height, mips, flags, limit) in [
+        (256, 256, 6, 4, MIB),
+        (256, 256, 6, 4, 0),
+        (512, 1024, 1, 4, 0),
+        (256, 256, 6, 0, 0),
     ] {
         let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
         let mut slots = [0u32; 16];
@@ -4195,10 +4192,28 @@ fn importing_heap_views_realizes_only_small_uav_only_textures() {
         title.mirror_heap_contents(&heap, limit);
         descriptor::forget(key);
 
-        assert_eq!(title.host.knows(key), expected, "{width}x{height}, {mips} mips, flags {flags:#x}, limit {limit}");
-        assert_eq!(heap.shown(0), expected.then_some(key));
-        assert_eq!(heap.shown(1), expected.then_some(key));
+        assert!(title.host.knows(key), "{width}x{height}, {mips} mips, flags {flags:#x}, limit {limit}");
+        assert_eq!(heap.shown(0), Some(key));
+        assert_eq!(heap.shown(1), Some(key));
     }
+
+    // Also verifies `View::Placed` with `address != 0` is realized and mirrored on heap import.
+    let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    let mut slots = [0u32; 8];
+    let tex_mem = vec![0x5Au8; 4096];
+    let start = slots.as_mut_ptr() as u64;
+    let addr = tex_mem.as_ptr() as u64;
+    let mut res = [0u32; 14];
+    (res[0], res[4], res[6], res[7], res[8], res[9], res[11]) = (3, 16, 16, 1 | (1 << 16), 28, 1, 1);
+    let mut srv = [0u32; 16];
+    (srv[0], srv[1], srv[5], srv[10], srv[11]) = (28, 4, 1, addr as u32, (addr >> 32) as u32);
+    let placed_key = super::super::textures::placed_key(addr, &res);
+    descriptor::record(start, View::Placed(false, res, srv));
+    let heap = title.host.heap(HeapKind::Resource, start, 1).unwrap();
+    title.mirror_heap_contents(&heap, 0);
+    assert!(title.host.knows(placed_key), "placed texture must be realized on heap import");
+    assert_eq!(heap.shown(0), Some(placed_key));
+    drop((tex_mem, slots));
 }
 
 #[test]
