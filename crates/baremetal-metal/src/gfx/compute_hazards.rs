@@ -1455,23 +1455,25 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
 }
 
 /// Static (no-heap) part of [`dispatch_has_tex_writes`]: returns `Some(ans)` when decided by
-/// `HeapAccess` flags alone.
+/// `HeapAccess` flags alone; `None` defers to heap root-view inspection.
 ///
-/// Static DXIL analysis (`baremetal_gpu::native::list::scan_dxil_info`) is fail-closed on all
-/// texture stores, typed-buffer stores, texture/typed atomics, unannotated/unknown handles,
-/// unknown `dx.op.*` intrinsics, and incomplete parses (`HeapAccess::default()` also defaults
-/// `writes_textures = true`). When `!writes_textures && !unbounded_texture_writes()`, the shader
-/// provably executes zero texture or typed-buffer UAV writes (raw-buffer -> typed-buffer #211 L1
-/// debt is tracked independently via `owed_buf_for_typed` / `unflushed_raw_buf_start`).
+/// Fails closed when `range_writes_tex` is true unless `access.buffer_only` or
+/// `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1` is explicitly enabled (proven required in v755b
+/// where skipping `range_writes_tex` caused rainbow wall/poster corruption in `present_1750.png`).
 fn heap_access_has_tex_writes_static(
     access: &crate::backend::HeapAccess<'_>,
-    _range_writes_tex: bool,
+    range_writes_tex: bool,
 ) -> Option<bool> {
     if access.writes_textures || access.unbounded_texture_writes() {
         return Some(true);
     }
-    let _ = trust_no_tex_writes_enabled();
-    Some(false)
+    if access.buffer_only || trust_no_tex_writes_enabled() {
+        return Some(false);
+    }
+    if range_writes_tex {
+        return Some(true);
+    }
+    None
 }
 
 /// Owed `Textures` invalidation. `buffer_only` ignores unresolved raw `range_writes_tex` (no tex/typed ops).
@@ -19712,8 +19714,16 @@ mod tests {
     }
 
     #[test]
-    fn heap_access_has_tex_writes_static_uses_fail_closed_dxil_proof() {
+    fn heap_access_has_tex_writes_static_fails_closed_on_range_writes_tex_unless_trusted() {
         use crate::backend::{HEAP_WRITE_TEXTURES, HeapAccess};
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
 
         let access = HeapAccess {
             all_stages: 0,
@@ -19734,18 +19744,18 @@ mod tests {
             root_cbv_reads: &[],
         };
 
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(false)));
         assert_eq!(
             heap_access_has_tex_writes_static(&access, true),
-            Some(false),
-            "sound DXIL writes_textures=false & !unbounded_texture_writes proves zero texture writes"
-        );
-        let mut with_tex_write = access;
-        with_tex_write.writes_textures = true;
-        assert_eq!(
-            heap_access_has_tex_writes_static(&with_tex_write, false),
             Some(true),
-            "writes_textures=true must always fail closed to Some(true)"
+            "range_writes_tex=true must fail closed when BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=0"
         );
+        assert_eq!(
+            heap_access_has_tex_writes_static(&access, false),
+            Option::None,
+            "range_writes_tex=false with buffer_only=false must defer to root-view check"
+        );
+
         let mut with_unbounded_tex_uav = access;
         with_unbounded_tex_uav.all_writes = true;
         with_unbounded_tex_uav.unbounded_textures = true;
@@ -19754,6 +19764,13 @@ mod tests {
             heap_access_has_tex_writes_static(&with_unbounded_tex_uav, false),
             Some(true),
             "unbounded_texture_writes must always fail closed to Some(true)"
+        );
+
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(true)));
+        assert_eq!(
+            heap_access_has_tex_writes_static(&access, true),
+            Some(false),
+            "explicit BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1 may override range_writes_tex"
         );
     }
 
