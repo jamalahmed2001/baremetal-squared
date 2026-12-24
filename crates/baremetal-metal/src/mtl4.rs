@@ -369,6 +369,40 @@ pub(crate) fn mtl4_batch_keep_fills_enabled() -> bool {
     ov.unwrap_or(true)
 }
 
+/// `BAREMETAL_MTL4_HOIST_COMPUTE_GATES`: hoist independent indirect compute `gates_pso` dispatches
+/// into ONE pass-start dispatch + ONE barrier. Default ON on Metal 4; `"0"` disables.
+pub(crate) fn mtl4_hoist_compute_gates_enabled() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("BAREMETAL_MTL4_HOIST_COMPUTE_GATES")
+            .ok()
+            .as_deref()
+        {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(true)
+}
+
+/// `BAREMETAL_MTL4_INTRA_ALIASING`: force `Device | ResourceAlias` on all non-`Buffers`
+/// intra-encoder compute barriers (even when `resource_barriers` is exact). Default OFF (`"0"`).
+pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("BAREMETAL_MTL4_INTRA_ALIASING")
+            .ok()
+            .as_deref()
+        {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(false)
+}
+
 /// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across
 /// consecutive UAV-free `Pass::Render` runs into ONE compute encoder + ONE barrier.
 /// Default ON on Metal 4; `"0"` disables, `"1"` opts in explicitly.

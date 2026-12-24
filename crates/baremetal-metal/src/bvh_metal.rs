@@ -1743,6 +1743,9 @@ impl BvhMetalCache {
             }
             self.pending_encoder_phase = None;
             let committed = if let Some(cb) = self.pending_cb.take() {
+                if crate::mtl4::has_any_open_batch() {
+                    crate::mtl4::flush_mtl4_open_batches_now();
+                }
                 self.commit_rt_command_buffer(cb, false);
                 true
             } else {
@@ -3785,6 +3788,9 @@ impl crate::metal::Metal {
             }
         };
         let next = cache.pre_build_serial.wrapping_add(1);
+        if crate::mtl4::has_any_open_batch() {
+            crate::mtl4::flush_mtl4_open_batches_now();
+        }
         match queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
             crate::metal::SignalEventOutcome::Signaled => {
                 cache.pre_build_serial = next;

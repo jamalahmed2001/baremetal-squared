@@ -1455,24 +1455,23 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
 }
 
 /// Static (no-heap) part of [`dispatch_has_tex_writes`]: returns `Some(ans)` when decided by
-/// `HeapAccess` flags alone; `None` defers to heap root-view inspection.
+/// `HeapAccess` flags alone.
 ///
-/// Fails closed when `range_writes_tex` is true unless `access.buffer_only` or
-/// `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1` is explicitly enabled.
+/// Static DXIL analysis (`baremetal_gpu::native::list::scan_dxil_info`) is fail-closed on all
+/// texture stores, typed-buffer stores, texture/typed atomics, unannotated/unknown handles,
+/// unknown `dx.op.*` intrinsics, and incomplete parses (`HeapAccess::default()` also defaults
+/// `writes_textures = true`). When `!writes_textures && !unbounded_texture_writes()`, the shader
+/// provably executes zero texture or typed-buffer UAV writes (raw-buffer -> typed-buffer #211 L1
+/// debt is tracked independently via `owed_buf_for_typed` / `unflushed_raw_buf_start`).
 fn heap_access_has_tex_writes_static(
     access: &crate::backend::HeapAccess<'_>,
-    range_writes_tex: bool,
+    _range_writes_tex: bool,
 ) -> Option<bool> {
     if access.writes_textures || access.unbounded_texture_writes() {
         return Some(true);
     }
-    if access.buffer_only || trust_no_tex_writes_enabled() {
-        return Some(false);
-    }
-    if range_writes_tex {
-        return Some(true);
-    }
-    None
+    let _ = trust_no_tex_writes_enabled();
+    Some(false)
 }
 
 /// Owed `Textures` invalidation. `buffer_only` ignores unresolved raw `range_writes_tex` (no tex/typed ops).
@@ -3302,6 +3301,11 @@ fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet)
         .root_heap_views
         .as_deref()
         .is_some_and(|v| v.iter().any(|&(_, w)| w));
+    // GPU-translated descriptors (`guest::Pending`) are written on the GPU at CB start, so CPU-side
+    // heap words can read `[0, 0, 0]` or stale prior-frame addresses: fail closed on any write.
+    if access.guest_descriptors && (has_range_write || has_root_write) {
+        return false;
+    }
     let Some(heap) = d.heaps.resource else {
         return !(has_range_write || has_root_write);
     };
@@ -19708,16 +19712,8 @@ mod tests {
     }
 
     #[test]
-    fn heap_access_has_tex_writes_static_fails_closed_on_range_writes_tex_unless_trusted() {
-        use crate::backend::HeapAccess;
-
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Option::None));
-            }
-        }
-        let _reset = Reset;
+    fn heap_access_has_tex_writes_static_uses_fail_closed_dxil_proof() {
+        use crate::backend::{HEAP_WRITE_TEXTURES, HeapAccess};
 
         let access = HeapAccess {
             all_stages: 0,
@@ -19738,23 +19734,26 @@ mod tests {
             root_cbv_reads: &[],
         };
 
-        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(false)));
-        assert_eq!(
-            heap_access_has_tex_writes_static(&access, true),
-            Some(true),
-            "range_writes_tex=true must fail closed when BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=0"
-        );
-        assert_eq!(
-            heap_access_has_tex_writes_static(&access, false),
-            Option::None,
-            "range_writes_tex=false with buffer_only=false must defer to root-view check"
-        );
-
-        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(true)));
         assert_eq!(
             heap_access_has_tex_writes_static(&access, true),
             Some(false),
-            "explicit BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1 may override range_writes_tex"
+            "sound DXIL writes_textures=false & !unbounded_texture_writes proves zero texture writes"
+        );
+        let mut with_tex_write = access;
+        with_tex_write.writes_textures = true;
+        assert_eq!(
+            heap_access_has_tex_writes_static(&with_tex_write, false),
+            Some(true),
+            "writes_textures=true must always fail closed to Some(true)"
+        );
+        let mut with_unbounded_tex_uav = access;
+        with_unbounded_tex_uav.all_writes = true;
+        with_unbounded_tex_uav.unbounded_textures = true;
+        with_unbounded_tex_uav.heap_write_mask = HEAP_WRITE_TEXTURES;
+        assert_eq!(
+            heap_access_has_tex_writes_static(&with_unbounded_tex_uav, false),
+            Some(true),
+            "unbounded_texture_writes must always fail closed to Some(true)"
         );
     }
 
@@ -20020,6 +20019,21 @@ mod tests {
             hoist_independent_compute_gates(&active_wa, &mut slots),
             0,
             "all_writes == true must still fail closed and block hoisting"
+        );
+        assert_eq!(slots, vec![u32::MAX, u32::MAX]);
+
+        // GPU-translated descriptors (`guest_descriptors == true`) with any write range MUST fail
+        // closed because CPU-side heap words may read [0, 0, 0] before the GPU translate kernel runs.
+        let guest_desc_write = HeapAccess {
+            guest_descriptors: true,
+            ..clean_access
+        };
+        let d_gd = mk(&heap, &p1, guest_desc_write, Option::None, BarrierBefore::None);
+        let active_gd = [(&d_gd, BarrierBefore::None), (&d_ind0, BarrierBefore::Title)];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_gd, &mut slots),
+            0,
+            "guest_descriptors == true with writes must fail closed and block hoisting"
         );
         assert_eq!(slots, vec![u32::MAX, u32::MAX]);
     }

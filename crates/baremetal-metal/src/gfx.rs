@@ -7534,10 +7534,16 @@ pub(super) fn execute_mtl4_submission(
 
                     // Hoist all independent indirect `gates_pso` records into ONE pass-start
                     // dispatch + ONE barrier so independent waves avoid per-wave GPU stalls.
-                    let hoisted_count = compute_hazards::hoist_independent_compute_gates(
-                        active,
-                        &mut hoisted_gate_slots,
-                    );
+                    let hoisted_count = if crate::mtl4::mtl4_hoist_compute_gates_enabled() {
+                        compute_hazards::hoist_independent_compute_gates(
+                            active,
+                            &mut hoisted_gate_slots,
+                        )
+                    } else {
+                        hoisted_gate_slots.clear();
+                        hoisted_gate_slots.resize(active.len(), u32::MAX);
+                        0
+                    };
                     hoisted_gate_addrs.clear();
                     hoisted_gate_addrs.resize(active.len(), 0);
                     if hoisted_count > 0 {
@@ -7622,8 +7628,10 @@ pub(super) fn execute_mtl4_submission(
                                 // VAs cannot be ruled out (`PlannedScope::Full` without an exact
                                 // non-aliasing resource list). Verified 100% spotless and
                                 // -14.4 ms GPU vs forcing ResourceAlias on all Texture-L1 scopes.
-                                if planned_scope == compute_hazards::PlannedScope::Full
-                                    && planned.resource_barriers[i].is_none()
+                                if (planned_scope == compute_hazards::PlannedScope::Full
+                                    && planned.resource_barriers[i].is_none())
+                                    || (crate::mtl4::mtl4_intra_aliasing_enabled()
+                                        && planned_scope != compute_hazards::PlannedScope::Buffers)
                                 {
                                     crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                                         enc,
