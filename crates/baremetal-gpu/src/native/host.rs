@@ -1498,7 +1498,7 @@ fn parallel_remirror_config() -> (bool, usize) {
         std::env::var("BAREMETAL_PARALLEL_REMIRROR_MIN")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(256)
+            .unwrap_or(2048)
     });
     (parallel_on, min_slots)
 }
@@ -5234,7 +5234,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let mut direct_batch = self
                 .direct_pool_slots(heap)
-                .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
             // `claim_loaded_slot` borrows `heap.mirrored` / `pending_mirror`, so only hoist when
             // the direct-pool batch path is idle.
             let hoist_stamps = direct_batch.is_none();
@@ -5469,6 +5469,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     .as_deref()
                                     .is_none_or(|im| im.of.get(index).is_none()))
                         {
+                            c.observed_frame.set(cache.touch());
                             let hit_idx = cached_hits.len() as u32;
                             cached_hits.push(Rc::clone(c));
                             Quick::Cached(hit_idx)
@@ -6487,7 +6488,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         guest_state.sync_promoted_memory(self.mem_dep_effective_floor(dependencies.memory));
         let mut batch_ready = FAST != 1;
         let mut direct_batch = (FAST != 1)
-            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c)))
+            .then(|| self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c)))
             .flatten();
         let mut views = None;
         let mut stamps = mirrored.cursor();
@@ -6573,7 +6574,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     keep_placed_srv: self.keep_placed_srv,
                     heap_kind: heap.kind,
                     deps: dependencies,
-                    mem_dep_floor: self.mem_dep_floor.get(),
+                    mem_dep_floor: self.mem_dep_effective_floor(dependencies.memory),
                     span_gen: self.span_generation.get(),
                     view_tag,
                 };
@@ -6979,7 +6980,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cleared_zero_ref = None;
                 if FAST == 1 && !batch_ready {
                     batch_ready = true;
-                    direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                    direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
                 }
                 match origin {
                     SlotOrigin::ParallelGuest { tail, check_ok } => {

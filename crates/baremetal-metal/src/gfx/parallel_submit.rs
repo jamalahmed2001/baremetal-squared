@@ -3062,11 +3062,12 @@ fn tbdr_after_render_encoded(
     }
 }
 
-/// Pure fail-closed UAV-write predicate for a draw's descriptor-heap access.
+/// Pure fail-closed UAV-write predicate for a draw's descriptor-heap and root-view access.
 #[inline]
 pub(super) fn heap_access_may_write_uav(access: &HeapAccess<'_>) -> bool {
     !access.ranges_complete
         || access.all_writes
+        || access.untracked_writes
         || access.ranges.iter().any(|r| r.writes)
 }
 
@@ -7882,6 +7883,15 @@ mod render_pass_merge_tests {
         assert!(
             super::heap_access_may_write_uav(&incomplete),
             "incomplete descriptor ranges must fail closed as potential UAV writes"
+        );
+
+        let untracked = HeapAccess {
+            untracked_writes: true,
+            ..clean
+        };
+        assert!(
+            super::heap_access_may_write_uav(&untracked),
+            "untracked root UAV writes must fail closed as potential UAV writes"
         );
     }
 

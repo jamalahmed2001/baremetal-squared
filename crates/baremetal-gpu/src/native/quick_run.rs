@@ -582,10 +582,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cache = None;
         let mut pool_chunks = None;
         let mut foreign_miss = None;
+        #[cfg(target_os = "macos")]
+        let mut cache_working = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let trace_mirrors = self.trace_mirrors;
+        #[cfg(target_os = "macos")]
+        let trace_frame = trace_mirrors.then(crate::frame::current);
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
         let mut image_mirrored_changed = false;
@@ -595,6 +599,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut local_pool_last = 0u64;
         #[cfg(target_os = "macos")]
         let mut local_mirror_cached = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_cache_working = 0u64;
         for &(index, record, kind) in entries {
             let verify_foreign = FAST == 2 && matches!(kind, Quick::VerifyForeign);
             let kind = if verify_foreign {
@@ -607,8 +613,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Already validated and captured in `classify_changes` under the exact same
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
-                    if trace_mirrors {
-                        self.observe_cached_record(c, record);
+                    // `classify_changes` / `parallel_hits` already touched `observed_frame`; only
+                    // touch here if untouched (avoids duplicate `try_borrow()` + `touch()` churn).
+                    if c.observed_frame.get() == 0
+                        && let Some(mc) = mirror_cache.as_deref()
+                    {
+                        c.observed_frame.set(mc.touch());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(frame) = trace_frame {
+                        let working = cache_working.get_or_insert_with(|| {
+                            let mut w = self.cache_working.borrow_mut();
+                            if w.0 != frame {
+                                w.0 = frame;
+                                w.1.clear();
+                            }
+                            w
+                        });
+                        if working.1.insert(record) {
+                            local_cache_working += 1;
+                        }
                     }
                     // Field-wise copy with the current memory generation (avoids clone-then-mutate).
                     let extra = if c.title.is_none() { STAMP_NO_TITLE } else { 0 }
@@ -949,7 +973,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     match reason {
                         Nothing::Foreign => {
-                            if super::ForeignMissCache::is_cacheable(&record) {
+                            if !(will_set_cz && super::cleared_zero_skip_enabled())
+                                && super::ForeignMissCache::is_cacheable(&record)
+                            {
                                 foreign_miss
                                     .get_or_insert_with(|| self.foreign_miss.borrow_mut())
                                     .insert(&record);
@@ -969,6 +995,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             processed += 1;
         }
         drop(foreign_miss);
+        #[cfg(target_os = "macos")]
+        drop(cache_working);
         if !deferred_tables.is_empty() {
             flush_table_writes(
                 &deferred_tables,
@@ -1000,6 +1028,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if local_mirror_cached != 0 {
                 frame_time::count(Metric::MirrorCached, local_mirror_cached);
+            }
+            if local_cache_working != 0 {
+                frame_time::count(Metric::CacheWorking, local_cache_working);
             }
             if local_entry_hits != 0 {
                 frame_time::count(Metric::EntryCacheHits, local_entry_hits);
@@ -2264,6 +2295,107 @@ mod tests {
         assert_eq!(done_raw, 1);
         assert_eq!(host.typed_views(), typed_before + 2, "skip!=0 must not write c.typed under TypedPromote::None");
         assert!(heap.typed_pending.borrow().contains(3), "skip!=0 must keep lazy typed_pending");
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_nothing_foreign_skips_foreign_miss_when_cleared_zero_set() {
+        use super::mirror_tests::Recording;
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.cache_mirrors = true;
+        host.trace_mirrors = true;
+        let mut slots = [0u32; 8 * 8];
+        let heap = host.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 8).unwrap();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let views = Views::new();
+
+        // Slot 1 has no aux views -> will_set_cz == true -> sets cleared_zero and skips foreign_miss.
+        let foreign_cz: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        heap.clear_cleared_zero(1);
+        let entries = [(
+            1usize,
+            foreign_cz,
+            Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) },
+        )];
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &[],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done, 1);
+        assert!(heap.is_cleared_zero(1), "slot 1 must set cleared_zero");
+        assert!(
+            !host.foreign_miss.borrow().contains(&foreign_cz),
+            "when will_set_cz && cleared_zero_skip_enabled(), quick_run must skip foreign_miss insert"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_cached_does_not_double_touch_already_observed_entry() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.cache_mirrors = true;
+        host.trace_mirrors = true;
+        let tex = Rc::new(77usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        host.register_texture(tex_key, &tex);
+        let mut slots = [0u32; 8 * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = host.heap(HeapKind::Resource, start, 8).unwrap();
+        record(start, View::Shader(tex_key, None));
+        let rec = unsafe { record_loaded(start) };
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        assert!(host.mirror_record(&heap, 0, rec, deps.0, deps.1).unwrap());
+        let c = host.mirror_cache.borrow().get(&rec).expect("cached texture SRV").clone();
+
+        // Simulate parallel_hits having already touched `c.observed_frame`.
+        let pre_touch = 42_000u64;
+        c.observed_frame.set(pre_touch);
+        let views = Views::new();
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &[(1, rec, Quick::Cached(0))],
+            &[c.clone()],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done, 1);
+        assert_eq!(
+            c.observed_frame.get(),
+            pre_touch,
+            "already-touched Quick::Cached entry must not be double-touched in quick_run"
+        );
+
+        // Positive control: an untouched entry (observed_frame == 0) gets touched once via borrowed cache.
+        c.observed_frame.set(0);
+        let done2 = host.run_quick_batch_promoted(
+            &heap,
+            &[(2, rec, Quick::Cached(0))],
+            &[c.clone()],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done2, 1);
+        assert_ne!(
+            c.observed_frame.get(),
+            0,
+            "untouched Quick::Cached entry must still be touched"
+        );
+        crate::descriptor::forget(tex_key);
         let _ = slots;
     }
 }

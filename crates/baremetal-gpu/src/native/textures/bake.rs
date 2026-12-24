@@ -349,7 +349,7 @@ fn rescan_age() -> Option<(u64, bool)> {
 }
 
 /// `BAREMETAL_BAKE_HELD_ONCE`: `1` (unset) or `verify` (cached segments are scanned anyway and misses counted); `0` or `off` is off.
-fn held_once() -> Option<bool> {
+pub(crate) fn held_once() -> Option<bool> {
     static ONCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| match baremetal_core::switches::BAKE_HELD_ONCE.value().as_str() {
         "1" => Some(false),
@@ -1287,7 +1287,7 @@ fn hash_ptr_fast(ptr: *const u8, len: usize) -> HeldHash {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HeldHash {
+pub(crate) struct HeldHash {
     used: u64,
     wide_in_verify: u64,
 }
@@ -1391,6 +1391,10 @@ pub(crate) enum HeldHashMode {
 }
 
 impl HeldHashMode {
+    pub(crate) fn current() -> Self {
+        Self::from_switch()
+    }
+
     fn from_switch() -> Self {
         static MODE: std::sync::OnceLock<HeldHashMode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| match baremetal_core::switches::BAKE_HELD_WIDE_HASH.var().as_deref() {
@@ -1401,7 +1405,7 @@ impl HeldHashMode {
         })
     }
 
-    fn bytes(self, bytes: &[u8]) -> HeldHash {
+    pub(crate) fn bytes(self, bytes: &[u8]) -> HeldHash {
         let legacy = || fold(fold_words(0, bytes), bytes.len() as u64);
         match self {
             Self::Legacy => HeldHash::new(legacy()),
@@ -1411,7 +1415,7 @@ impl HeldHashMode {
         }
     }
 
-    fn records(self, records: &[[u8; 12]]) -> HeldHash {
+    pub(crate) fn records(self, records: &[[u8; 12]]) -> HeldHash {
         match self {
             Self::Legacy => HeldHash::new(records.iter().fold(0, fold_record)),
             Self::Wide => HeldHash::new(records.iter().fold(0, fold_record_wide)),
@@ -1601,6 +1605,25 @@ impl<B: PresentBackend + DescriptorBackend> HeldDeps<B> {
             records_raw: Vec::new(),
             worker_mode,
             words: Vec::new(),
+            hash_mode,
+            pool_gen: std::cell::Cell::new(pool_gen),
+            validated_frame: std::cell::Cell::new(validated_frame),
+            ensured: std::cell::Cell::new(None),
+        }
+    }
+
+    pub(crate) fn from_prepared(
+        hash_mode: HeldHashMode,
+        pool_gen: u64,
+        validated_frame: u64,
+        records: Vec<(Rc<NativeHeap<B>>, usize, usize, HeldHash)>,
+        words: Vec<(u64, Option<[u8; 4]>)>,
+    ) -> Self {
+        Self {
+            records,
+            records_raw: Vec::new(),
+            worker_mode: false,
+            words,
             hash_mode,
             pool_gen: std::cell::Cell::new(pool_gen),
             validated_frame: std::cell::Cell::new(validated_frame),
@@ -1803,11 +1826,39 @@ impl<B: PresentBackend + DescriptorBackend> Clone for KeepListScanChunk<B> {
 impl<B: PresentBackend + DescriptorBackend> Copy for KeepListScanChunk<B> {}
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
-fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -> u64 {
+pub(crate) fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -> u64 {
     let fp = deps.records.iter().fold(fp, |h, (heap, at, end, hash)| {
         fold(fold(fold(fold(h, heap.start), *at as u64), *end as u64), hash.used)
     });
     deps.words.iter().fold(fp, |h, &(addr, word)| fold(fold(h, addr), word.map_or(u64::MAX, |w| u64::from(u32::from_le_bytes(w)))))
+}
+
+/// Deterministic fingerprint for a `PreparedBake`-seeded held segment entry.
+pub(crate) fn prepared_seed_fp<B: PresentBackend + DescriptorBackend>(
+    bufs: &[BufRec],
+    deps: &HeldDeps<B>,
+) -> u64 {
+    let base = bufs.iter().fold(0u64, |h, b| {
+        fold(fold(fold(h, b.addr), b.len as u64), b.hash.used)
+    });
+    deps_fp(base, deps)
+}
+
+/// One validated segment entry captured by `packet_prep::bake` and seeded into `Title::held_scanned`
+/// when `Title::submit_with_signals` wraps it in `Rc<NativeList<B>>`.
+pub(crate) struct PreparedHeldSeed<B: PresentBackend + DescriptorBackend> {
+    pub(crate) expected_cmds: usize,
+    pub(crate) found: HeapFound<B>,
+    pub(crate) fp: u64,
+    pub(crate) bufs: Vec<BufRec>,
+    pub(crate) deps: HeldDeps<B>,
+}
+
+/// Submission-scoped stash of validated per-segment held seeds handed from `packet_prep::bake::apply`
+/// to `Title::submit_with_signals` (cleared on consume or any mismatch).
+pub(crate) struct PreparedHeldSeeds<B: PresentBackend + DescriptorBackend> {
+    pub(crate) pool_gen: u64,
+    pub(crate) entries: Vec<PreparedHeldSeed<B>>,
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -2859,6 +2910,23 @@ pub(crate) struct BufRec {
     hash: HeldHash,
     src: &'static str,
     pool: Option<usize>,
+}
+
+impl BufRec {
+    pub(crate) fn new(
+        addr: u64,
+        len: usize,
+        fallback: bool,
+        hash: HeldHash,
+        src: &'static str,
+        pool: Option<usize>,
+    ) -> Self {
+        Self { addr, len, fallback, hash, src, pool }
+    }
+
+    pub(crate) fn key(&self) -> (u64, usize, bool) {
+        (self.addr, self.len, self.fallback)
+    }
 }
 
 impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
@@ -5005,7 +5073,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let _ = self.scan_held_in_stats(scan, once, age, hash_mode);
     }
 
-    fn scan_held_in_stats(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) -> (u64, u64, u64) {
+    pub(crate) fn scan_held_in_stats(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) -> (u64, u64, u64) {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
         let mut rs = std::mem::take(&mut self.held_reval_scratch);

@@ -82,6 +82,7 @@ thread_local! {
     static FORCE_MTL4_RENDER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_BATCH: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_BATCH_KEEP_FILLS: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_HOIST_RENDER_GATES: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -105,6 +106,12 @@ pub(crate) fn set_mtl4_batch_for_test(on: Option<bool>) {
 #[allow(dead_code)]
 pub(crate) fn set_mtl4_batch_keep_fills_for_test(on: Option<bool>) {
     FORCE_MTL4_BATCH_KEEP_FILLS.with(|c| c.set(on));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_mtl4_hoist_render_gates_for_test(on: Option<bool>) {
+    FORCE_MTL4_HOIST_RENDER_GATES.with(|c| c.set(on));
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -344,6 +351,28 @@ pub(crate) fn mtl4_batch_keep_fills_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         match std::env::var("BAREMETAL_METAL4_BATCH_KEEP_FILLS")
+            .ok()
+            .as_deref()
+        {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(true)
+}
+
+/// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across
+/// consecutive UAV-free `Pass::Render` runs into ONE compute encoder + ONE barrier.
+/// Default ON on Metal 4; `"0"` disables, `"1"` opts in explicitly.
+pub(crate) fn mtl4_hoist_render_gates_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_HOIST_RENDER_GATES.with(|c| c.get()) {
+        return on;
+    }
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("BAREMETAL_MTL4_HOIST_RENDER_GATES")
             .ok()
             .as_deref()
         {
@@ -6117,5 +6146,300 @@ mod tests {
         // Immediate flush (0 µs) stays 0 µs even with owed_fills.
         let (w_now, _) = effective_batch_deadlines(true, 0, OPEN_BATCH_MAX_AGE_US);
         assert_eq!(w_now, Duration::ZERO);
+    }
+
+    #[test]
+    fn mtl4_render_gate_hoist_batches_consecutive_passes_and_respects_barriers_and_uav() {
+        use crate::backend::{ComputeBackend as _, HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend as _, Pass,
+            PassSubmission, RenderPass, ResourceBackend as _, TextureDesc, Topology,
+        };
+        use objc2_metal::{MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct HoistGuard(Option<bool>);
+        impl Drop for HoistGuard {
+            fn drop(&mut self) {
+                set_mtl4_hoist_render_gates_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let prev_hoist = FORCE_MTL4_HOIST_RENDER_GATES.with(|c| c.replace(Some(true)));
+        let _hoist_guard = HoistGuard(prev_hoist);
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) {\n\
+                       float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n\
+                       return float4(p[id % 3], 0, 1);\n\
+                     }\n\
+                     fragment float4 f() { return float4(0, 1, 0, 1); }",
+                ),
+                None,
+            )
+            .expect("msl");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v")).as_deref());
+        pd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("f")).as_deref());
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipe = crate::gfx::RenderPipeline::test_msl(
+            dev.newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("render pso"),
+        );
+
+        let mk_rt = || {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+            d.render_target = true;
+            m.create_texture(&d).expect("rt")
+        };
+        let rt0 = mk_rt();
+        let rt1 = mk_rt();
+        let rt2 = mk_rt();
+        let (ind_buf, ind_base) = m.host_buffer(4096).expect("ind_buf");
+        // Write valid MTLDrawPrimitivesIndirectArguments: [vertexCount=3, instanceCount=1, vertexStart=0, baseInstance=0]
+        for off in [0usize, 16, 32] {
+            // SAFETY: fresh 4096-byte shared buffer, 4-byte aligned.
+            unsafe {
+                let p = ind_base.add(off).cast::<u32>();
+                p.write(3);
+                p.add(1).write(1);
+                p.add(2).write(0);
+                p.add(3).write(0);
+            }
+        }
+
+        let clean_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+        let uav_range = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let uav_range_access = HeapAccess {
+            ranges: &uav_range,
+            ..clean_access
+        };
+        let untracked_uav_access = HeapAccess {
+            untracked_writes: true,
+            ..clean_access
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        fn mk_rp<'a>(
+            pipe: &'a crate::gfx::RenderPipeline,
+            ind_buf: &'a crate::metal::Buffer,
+            ind_base: *mut u8,
+            tex: &'a crate::gfx::Texture,
+            arg_off: usize,
+            access: HeapAccess<'a>,
+            barrier_before: bool,
+        ) -> RenderPass<'a, Metal> {
+            RenderPass {
+                color: vec![ColorTarget {
+                    texture: tex,
+                    clear: Some([0.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: vec![Draw {
+                    pipeline: pipe,
+                    topology: Topology::Triangles,
+                    state: DrawState::default(),
+                    root: RootArgs::default(),
+                    fragment_root: None,
+                    object_root: None,
+                    heaps: Heaps::default(),
+                    heap_access: access,
+                    resources: Vec::new(),
+                    vertex_buffers: Vec::new(),
+                    index_buffer: None,
+                    call: DrawCall::Arrays {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    // SAFETY: `arg_off` is 0, 16, or 32 inside the 4096-byte `ind_buf`.
+                    indirect: Some((ind_buf, unsafe { ind_base.add(arg_off).cast_const() })),
+                    count: None,
+                }],
+                barrier_before,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }
+        }
+
+        // (a) 3 consecutive UAV-free indirect Pass::Render passes -> MUST hoist into 1 gate batch!
+        let passes_3 = [
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt0, 0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt1, 16, clean_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt2, 32, clean_access, false)),
+        ];
+        assert_eq!(
+            crate::gfx::mtl4_render_gate_hoist_run_end(&passes_3, 0),
+            3,
+            "3 consecutive UAV-free render passes must plan into one hoist run"
+        );
+        let m3_before = q.m3_submit_epoch();
+        let gates_before = m.gate_dispatches();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_3,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("3-pass hoisted render submit");
+        assert!(m.wait(&done, 1, 5000), "3-pass hoisted render timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+        assert_eq!(
+            m.gate_dispatches() - gates_before,
+            1,
+            "3 consecutive UAV-free indirect render passes must hoist into 1 single gate dispatch"
+        );
+
+        // Positive control: disabling BAREMETAL_MTL4_HOIST_RENDER_GATES emits 3 separate gate dispatches.
+        set_mtl4_hoist_render_gates_for_test(Some(false));
+        let gates_off_before = m.gate_dispatches();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_3,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("3-pass non-hoisted render submit");
+        assert!(m.wait(&done, 2, 5000), "3-pass non-hoisted render timed out");
+        assert_eq!(
+            m.gate_dispatches() - gates_off_before,
+            3,
+            "non-hoisted path must emit 1 gate dispatch per indirect render pass"
+        );
+        set_mtl4_hoist_render_gates_for_test(Some(true));
+
+        // (b) barrier_before on pass 1 starts a new run (never hoists past barrier_before):
+        //     Run 1 = [pass 0], Run 2 = [pass 1, pass 2] -> 2 gate dispatches total.
+        let passes_barrier = [
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt0, 0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt1, 16, clean_access, true)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt2, 32, clean_access, false)),
+        ];
+        assert_eq!(
+            crate::gfx::mtl4_render_gate_hoist_run_end(&passes_barrier, 0),
+            1,
+            "barrier_before on pass 1 must stop run 0 before pass 1"
+        );
+        assert_eq!(
+            crate::gfx::mtl4_render_gate_hoist_run_end(&passes_barrier, 1),
+            3,
+            "run starting at pass 1 (with barrier_before) still hoists pass 1 + pass 2"
+        );
+        let gates_bar_before = m.gate_dispatches();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_barrier,
+                signals: &[(&done, 3)],
+            },
+        )
+        .expect("barrier split render submit");
+        assert!(m.wait(&done, 3, 5000), "barrier split render timed out");
+        assert_eq!(
+            m.gate_dispatches() - gates_bar_before,
+            2,
+            "barrier_before on pass 1 must split into 2 gate dispatches"
+        );
+
+        // (c1) Pass 1 writing a UAV via `ranges` terminates the run immediately after itself:
+        //      Run 1 = [pass 0, pass 1], Run 2 = [pass 2] -> 2 gate dispatches total.
+        let passes_uav_range = [
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt0, 0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt1, 16, uav_range_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt2, 32, clean_access, false)),
+        ];
+        assert_eq!(
+            crate::gfx::mtl4_render_gate_hoist_run_end(&passes_uav_range, 0),
+            2,
+            "UAV range write on pass 1 must terminate run after pass 1 so pass 2 never hoists past it"
+        );
+        let gates_uav_before = m.gate_dispatches();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_uav_range,
+                signals: &[(&done, 4)],
+            },
+        )
+        .expect("UAV range split render submit");
+        assert!(m.wait(&done, 4, 5000), "UAV range split render timed out");
+        assert_eq!(
+            m.gate_dispatches() - gates_uav_before,
+            2,
+            "UAV range write on pass 1 must split into 2 gate dispatches"
+        );
+
+        // (c2) Pass 1 writing a root UAV via `untracked_writes = true` ALSO terminates the run
+        //      immediately after itself so pass 2 NEVER hoists past the root UAV write!
+        let passes_uav_untracked = [
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt0, 0, clean_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt1, 16, untracked_uav_access, false)),
+            Pass::Render(mk_rp(&pipe, &ind_buf, ind_base, &rt2, 32, clean_access, false)),
+        ];
+        assert_eq!(
+            crate::gfx::mtl4_render_gate_hoist_run_end(&passes_uav_untracked, 0),
+            2,
+            "untracked_writes on pass 1 must terminate run after pass 1 so pass 2 never hoists past it"
+        );
+        let gates_untr_before = m.gate_dispatches();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_uav_untracked,
+                signals: &[(&done, 5)],
+            },
+        )
+        .expect("untracked UAV split render submit");
+        assert!(m.wait(&done, 5, 5000), "untracked UAV split render timed out");
+        assert_eq!(
+            m.gate_dispatches() - gates_untr_before,
+            2,
+            "untracked_writes on pass 1 must split into 2 gate dispatches"
+        );
     }
 }

@@ -88,6 +88,42 @@ pub(super) fn direct_guest_tile_noop(
     direct_guest_tile_classify(head, tail, prev_stamp, mem_dep_floor, memory).is_none()
 }
 
+#[inline]
+fn set_cleared_zero_bit(bits: &mut Vec<u64>, index: usize, set: bool) {
+    let word = index >> 6;
+    if set {
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (index & 63);
+    } else if let Some(w) = bits.get_mut(word) {
+        *w &= !(1u64 << (index & 63));
+    }
+}
+
+#[inline]
+fn has_slot_view_bit(bits: &[u64], index: usize) -> bool {
+    bits.get(index >> 6)
+        .is_some_and(|word| word & (1u64 << (index & 63)) != 0)
+}
+
+enum ClearedZeroSink<'a> {
+    #[cfg(target_os = "macos")]
+    Direct(&'a mut Vec<u64>),
+    Deferred(&'a mut Vec<(usize, bool)>),
+}
+
+impl ClearedZeroSink<'_> {
+    #[inline]
+    fn set(&mut self, index: usize, val: bool) {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Direct(bits) => set_cleared_zero_bit(bits, index, val),
+            Self::Deferred(ops) => ops.push((index, val)),
+        }
+    }
+}
+
 /// Deferred host metadata updates accumulated while `heap.mirrored` is immutably borrowed during
 /// a tiled table scan (`classify_changes_tiled_guest`).
 pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
@@ -96,6 +132,10 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
     pairs_ready: bool,
     addresses: std::cell::Ref<'a, Option<Rc<addr::Pages<B>>>>,
     strides: std::cell::Ref<'a, Option<Rc<addr::Pages<B>>>>,
+    slot_views: std::cell::Ref<'a, Vec<u64>>,
+    mru: std::cell::RefMut<'a, DirectPoolMru>,
+    title_views: std::cell::RefMut<'a, crate::native::list::TitleViews>,
+    cz_ops: Vec<(usize, bool)>,
     stamps: Vec<(usize, MirrorStamp)>,
     release: Vec<usize>,
     cleanup: Vec<usize>,
@@ -104,13 +144,22 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
 
 impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     #[inline]
-    pub(super) fn new(heap: &'a NativeHeap<B>, slots_ptr: *mut [u64; 3], slot_count: usize) -> Self {
+    pub(super) fn new(
+        host: &'a NativeHost<B>,
+        heap: &'a NativeHeap<B>,
+        slots_ptr: *mut [u64; 3],
+        slot_count: usize,
+    ) -> Self {
         Self {
             slots_ptr,
             slot_count,
             pairs_ready: false,
             addresses: heap.addresses.borrow(),
             strides: heap.strides.borrow(),
+            slot_views: heap.slot_has_views.borrow(),
+            mru: host.direct_pool_mru.borrow_mut(),
+            title_views: heap.title_views.borrow_mut(),
+            cz_ops: Vec::new(),
             stamps: Vec::new(),
             release: Vec::new(),
             cleanup: Vec::new(),
@@ -215,7 +264,7 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             head,
             tail,
             prev_stamp,
-            host.mem_dep_floor.get(),
+            host.mem_dep_effective_floor(memory),
             memory,
         )?;
         self.claim_classified(
@@ -259,8 +308,20 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
         }
         if index < self.slot_count
             && let Some(stamp) = host.try_write_direct_vsharp(
-                heap, self.slots_ptr, &mut self.pairs_ready, index, record, tail,
-                self.addresses.as_deref(), self.strides.as_deref(), memory, resources,
+                heap,
+                self.slots_ptr,
+                &mut self.pairs_ready,
+                index,
+                record,
+                tail,
+                self.addresses.as_deref(),
+                self.strides.as_deref(),
+                &self.slot_views,
+                &mut self.mru,
+                &mut self.title_views,
+                ClearedZeroSink::Deferred(&mut self.cz_ops),
+                memory,
+                resources,
             )
         {
             if guest_state.deactivate(index) {
@@ -283,7 +344,13 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
     }
 
     pub(super) fn finish(self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
-        drop((self.addresses, self.strides));
+        drop((self.addresses, self.strides, self.slot_views, self.mru, self.title_views));
+        if !self.cz_ops.is_empty() {
+            let mut cz = heap.cleared_zero.borrow_mut();
+            for (index, set) in self.cz_ops {
+                set_cleared_zero_bit(&mut cz, index, set);
+            }
+        }
         if !self.stamps.is_empty() {
             let mut mirrored = heap.mirrored.borrow_mut();
             for (index, stamp) in self.stamps { mirrored.insert(index, stamp); }
@@ -317,7 +384,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(super) fn try_write_direct_vsharp(
+    fn try_write_direct_vsharp(
         &self,
         heap: &NativeHeap<B>,
         slots_ptr: *mut [u64; 3],
@@ -327,6 +394,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         tail: [u8; 16],
         addresses: Option<&addr::Pages<B>>,
         strides: Option<&addr::Pages<B>>,
+        slot_views: &[u64],
+        mru: &mut DirectPoolMru,
+        title_views: &mut crate::native::list::TitleViews,
+        mut cleared_zero: ClearedZeroSink<'_>,
         memory: u64,
         epoch: u64,
     ) -> Option<MirrorStamp> {
@@ -346,9 +417,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unsafe { slots_ptr.add(index).write([0, 0, 0]) };
             if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
             if let Some(pages) = strides { Self::write_stride_words(pages, index, 0, 0); }
-            heap.title_views.borrow_mut().remove(&index);
-            if !heap.slot_has_views(index) {
-                heap.set_cleared_zero(index);
+            title_views.remove(&index);
+            if !has_slot_view_bit(slot_views, index) {
+                cleared_zero.set(index, true);
             }
             return Some(Self::direct_pool_stamp(record, tail, memory, epoch, true));
         }
@@ -360,24 +431,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !self.ensure_pairs_written(heap) { return None; }
             *pairs_ready = true;
         }
-        let hit = self.direct_pool_mru.borrow().lookup(addr, end, memory);
-        let gpu_addr = match hit {
+        let gpu_addr = match mru.lookup(addr, end, memory) {
             Some(gpu) => gpu,
-            None => self.resolve_direct_pool_gpu(heap, addr, size, end, memory)?,
+            None => self.resolve_direct_pool_gpu(heap, mru, addr, size, end, memory)?,
         };
         // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
         unsafe { slots_ptr.add(index).write([gpu_addr, 0, size]) };
-        heap.clear_cleared_zero(index);
+        cleared_zero.set(index, false);
         if let Some(pages) = addresses { pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]); }
         if let Some(pages) = strides { Self::write_stride_words(pages, index, stride, 0); }
         // Bindless slots may never appear in a root table. Follow their VA on remaps (#1066).
-        heap.title_views.borrow_mut().insert(index, (addr, size, None));
+        title_views.insert(index, (addr, size, None));
         Some(Self::direct_pool_stamp(record, tail, memory, epoch, false))
     }
 
     fn resolve_direct_pool_gpu(
         &self,
         heap: &NativeHeap<B>,
+        mru: &mut DirectPoolMru,
         addr: u64,
         size: u64,
         end: u64,
@@ -408,7 +479,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu_lo = self.backend.gpu_address(&buf, (m.base + lo_pool as usize) as *const u8);
         if gpu_lo == 0 { return None; }
         let gpu_delta = gpu_lo.wrapping_sub(va_start);
-        self.direct_pool_mru.borrow_mut().insert(va_start, va_end, gpu_delta, memory);
+        mru.insert(va_start, va_end, gpu_delta, memory);
         Some(addr.wrapping_add(gpu_delta))
     }
 
@@ -451,7 +522,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (mut guest, mut mirrored, mut pending) = (
                 heap.guest.borrow_mut(), heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut(),
             );
-            let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+            let (addresses, strides, slot_views) = (
+                heap.addresses.borrow(),
+                heap.strides.borrow(),
+                heap.slot_has_views.borrow(),
+            );
+            let mut mru = self.direct_pool_mru.borrow_mut();
+            let mut title_views = heap.title_views.borrow_mut();
+            let mut cleared_zero = heap.cleared_zero.borrow_mut();
             guest.sync_promoted_memory(memory);
             let has_pending = !pending.is_empty();
             let mut apply = |index: usize, head: [u8; 16], tail: [u8; 16]| {
@@ -461,8 +539,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }) { return; }
                 if index < slot_count
                     && let Some(stamp) = self.try_write_direct_vsharp(
-                        heap, slots_ptr, &mut pairs_ready, index, record, tail,
-                        addresses.as_deref(), strides.as_deref(), memory, epoch,
+                        heap,
+                        slots_ptr,
+                        &mut pairs_ready,
+                        index,
+                        record,
+                        tail,
+                        addresses.as_deref(),
+                        strides.as_deref(),
+                        &slot_views,
+                        &mut mru,
+                        &mut title_views,
+                        ClearedZeroSink::Direct(&mut cleared_zero),
+                        memory,
+                        epoch,
                     )
                 {
                     if guest.deactivate(index) { self.backend.clear_guest_active(&heap.heap, index); }
@@ -795,6 +885,10 @@ mod tests {
         write_guest_slot(&mut records[0], u32::MAX, 11, v_cbv);
         write_guest_slot(&mut records[1], u32::MAX, 22, v_srv);
         write_guest_slot(&mut records[2], u32::MAX, 33, NULL_VSHARP);
+        // Pre-flip cleared_zero bits to prove DirectVsharpBatch flushes both clear & set ops.
+        heap.set_cleared_zero(0);
+        heap.clear_cleared_zero(2);
+        heap.title_views.borrow_mut().insert(2, (0x7000_0000, 64, None));
 
         let roots = [Some(Root::Table(heap.clone(), 0))];
         let binding = Binding {
@@ -826,6 +920,12 @@ mod tests {
         assert_eq!(unsafe { *stride_ptr.add(0) }, 4, "CBV stride is 4");
         assert_eq!(unsafe { *stride_ptr.add(1) }, 32, "structured SRV stride is element size");
         assert_eq!(unsafe { *stride_ptr.add(2) }, 0, "null V# stride is 0");
+        assert!(!heap.is_cleared_zero(0), "valid V# clears cleared_zero");
+        assert!(!heap.is_cleared_zero(1), "valid V# clears cleared_zero");
+        assert!(heap.is_cleared_zero(2), "NULL_VSHARP sets cleared_zero");
+        assert_eq!(heap.title_views.borrow().get(&0).copied(), Some((0x7000_0400, 256, None)));
+        assert_eq!(heap.title_views.borrow().get(&1).copied(), Some((0x7000_1000, 320, None)));
+        assert!(heap.title_views.borrow().get(&2).is_none(), "NULL_VSHARP removes title_views");
 
         // Re-scanning unchanged slots hits direct_pool stamps with zero rewrites.
         unsafe { (heap.heap.slots.as_ptr() as *mut [u64; 3]).add(0).write([0x9999, 0, 1]) };

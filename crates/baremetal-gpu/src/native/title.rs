@@ -709,6 +709,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
     #[cfg(target_os = "macos")]
     pub(super) held_scanned: HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
+    /// Validated per-segment held-scan seeds stashed by `packet_prep::bake::apply` and consumed
+    /// (or discarded on any mismatch) by the matching `submit_with_signals`.
+    #[cfg(target_os = "macos")]
+    pub(super) prepared_held_seeds: Option<super::textures::bake::PreparedHeldSeeds<B>>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -924,6 +928,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_reval_scratch: Default::default(),
             #[cfg(target_os = "macos")]
             held_scanned: Default::default(),
+            #[cfg(target_os = "macos")]
+            prepared_held_seeds: None,
             hot_keys: Vec::new(),
             hot_cursor: 0,
             fresh_cursor: 0,
@@ -1203,12 +1209,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         signals: &[(usize, u64, u64)],
     ) {
         (self.handles.pause)();
+        #[cfg(target_os = "macos")]
+        let seed_pool_gen = self.host.memory().generation();
+        #[cfg(target_os = "macos")]
+        let mut seed_iter = self
+            .prepared_held_seeds
+            .take()
+            .filter(|s| s.pool_gen == seed_pool_gen && s.entries.len() == segments.len())
+            .map(|s| s.entries.into_iter());
+        #[cfg(target_os = "macos")]
+        let mut pending_seeds: Vec<(std::rc::Weak<NativeList<B>>, usize, super::textures::bake::PreparedHeldSeed<B>)> =
+            Vec::new();
         let mut lower = self.lower.borrow_mut();
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
             let seg = Rc::new(list);
             let ptr = Rc::as_ptr(&seg) as usize;
+            #[cfg(target_os = "macos")]
+            if let Some(seed) = seed_iter.as_mut().and_then(Iterator::next)
+                && seg.cmds.len() == seed.expected_cmds
+                && seg.has_heap_work()
+            {
+                pending_seeds.push((Rc::downgrade(&seg), ptr, seed));
+            }
             if !waits.is_empty() {
                 lower.segment_waits.insert(ptr, waits.clone());
             }
@@ -1235,6 +1259,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.enqueue_signal_no_pump(queue, fence, initial, value);
         }
         self.pump();
+        #[cfg(target_os = "macos")]
+        if !pending_seeds.is_empty() && self.host.memory().generation() == seed_pool_gen {
+            let serial = self.sync_serial;
+            for (weak, ptr, seed) in pending_seeds {
+                if weak.strong_count() > 0 {
+                    self.held_scanned.insert(
+                        ptr,
+                        (weak, serial, seed.found, seed.fp, seed.bufs, 0, seed.deps),
+                    );
+                }
+            }
+        }
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head

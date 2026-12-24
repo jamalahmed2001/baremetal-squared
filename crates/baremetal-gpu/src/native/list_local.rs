@@ -962,6 +962,65 @@ impl FastState<Metal> {
         self.bake_draws.len()
     }
 
+    /// Counts fast commands routed to each segment `0..=done_len` (matches `build_segments`).
+    pub(super) fn segment_cmd_counts(&self, done_len: usize) -> Vec<usize> {
+        let mut counts = vec![0usize; done_len + 1];
+        for (seg, _, _) in &self.cmds {
+            counts[(*seg).min(done_len)] += 1;
+        }
+        counts
+    }
+
+    /// Visits fast bake draws/dispatches into per-segment `(draws, dispatches)` `ReadScan`s
+    /// indexed by `seg.min(done_len)` (exact 1:1 parity with `build_segments`).
+    pub(super) fn visit_bake_draws_per_segment(
+        &self,
+        done_len: usize,
+        seg_scans: &mut [(super::textures::bake::ReadScan, super::textures::bake::ReadScan)],
+        reads: &impl super::textures::bake::ReadViews,
+    ) {
+        use super::textures::bake::{HeapRead, ReadRoot};
+        let heap = |index: u32| {
+            let heap = self.heaps[index as usize].inner.as_deref().unwrap();
+            (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| HeapRead::new(heap))
+        };
+        let mut draw_indices = self.bake_draws.iter().copied().peekable();
+        for (index, (seg, _, cmd)) in self.cmds.iter().enumerate() {
+            let (draws, dispatches) = &mut seg_scans[(*seg).min(done_len)];
+            let (scan, binding, roots, h) = match cmd {
+                FastCmd::Draw { pipe, roots, heaps: (Some(h), _), .. }
+                    if draw_indices.next_if_eq(&index).is_some() =>
+                {
+                    let Some(binding) = self.render_pipes.get(*pipe as usize).and_then(|e| e.1.as_ref()) else {
+                        continue;
+                    };
+                    let Some(binding) = binding.inner.as_deref() else { continue };
+                    (&mut *draws, binding, *roots, h)
+                }
+                FastCmd::Dispatch { pso, roots, heaps: (Some(h), _), .. } => {
+                    let Some(binding) = self.compute_pipes.get(*pso as usize).and_then(|p| p.inner.as_deref()).and_then(|p| p.binding.as_ref()) else {
+                        continue;
+                    };
+                    (&mut *dispatches, binding, *roots, h)
+                }
+                _ => continue,
+            };
+            let Some(h) = heap(*h) else { continue };
+            let root_entries = &self.root_entries[roots.range()];
+            let roots = root_entries.iter().enumerate().filter_map(|(slot, entry)| {
+                let root = match entry {
+                    FastRootEntry::None => return None,
+                    FastRootEntry::View(a) => ReadRoot::View(*a),
+                    FastRootEntry::Table(th, idx) => ReadRoot::Table(heap(*th)?, *idx),
+                    FastRootEntry::Constants(w) => ReadRoot::Constants(&self.root_words[w.range()]),
+                };
+                Some((slot, root))
+            });
+            scan.visit(reads, binding, h, roots, |_, _| {}, false);
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn visit_bake_draws(
         &self,
         draws: &mut super::textures::bake::ReadScan,

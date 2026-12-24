@@ -746,6 +746,15 @@ impl ReadViews for Input<'_> {
     }
 
     fn record_and_direct(&self, table: HeapRead, index: usize) -> ([u8; 12], Option<(u64, u32, bool)>) {
+        let (rec, _, direct) = self.record_and_direct_dep(table, index);
+        (rec, direct)
+    }
+
+    fn record_and_direct_dep(
+        &self,
+        table: HeapRead,
+        index: usize,
+    ) -> ([u8; 12], [u8; 12], Option<(u64, u32, bool)>) {
         self.tables.borrow_mut().insert(table);
         let mut slot = [0u8; 32];
         let mut direct = None;
@@ -756,12 +765,14 @@ impl ReadViews for Input<'_> {
                 .borrow_mut()
                 .record(address, &slot, readable, Some(32));
             let rec: [u8; 12] = slot[..12].try_into().expect("12 bytes");
+            let mut dep_rec = rec;
             if readable && is_direct_guest_rec(&rec) {
+                dep_rec[4..8].copy_from_slice(&slot[12..16]);
                 direct = decode_direct_guest_buf(&slot);
             }
-            return (rec, direct);
+            return (rec, dep_rec, direct);
         }
-        ([0; 12], None)
+        ([0; 12], [0; 12], None)
     }
 
     fn records(&self, table: HeapRead, start: usize, end: usize, out: &mut Vec<[u8; 12]>) {
@@ -777,6 +788,19 @@ impl ReadViews for Input<'_> {
         out: &mut Vec<[u8; 12]>,
         direct: &mut Vec<(usize, (u64, u32, bool))>,
     ) {
+        let mut dep_unused = Vec::new();
+        self.records_with_direct_dep(table, start, end, out, &mut dep_unused, direct);
+    }
+
+    fn records_with_direct_dep(
+        &self,
+        table: HeapRead,
+        start: usize,
+        end: usize,
+        out: &mut Vec<[u8; 12]>,
+        dep_out: &mut Vec<[u8; 12]>,
+        direct: &mut Vec<(usize, (u64, u32, bool))>,
+    ) {
         if start >= end {
             return;
         }
@@ -790,21 +814,25 @@ impl ReadViews for Input<'_> {
                 .record(address, &block, true, Some(32));
             for (k, raw_slot) in block.chunks_exact(32).enumerate() {
                 let rec: [u8; 12] = raw_slot[..12].try_into().expect("12 bytes");
+                let mut dep_rec = rec;
                 if is_direct_guest_rec(&rec) {
+                    dep_rec[4..8].copy_from_slice(&raw_slot[12..16]);
                     let slot32: &[u8; 32] = raw_slot.try_into().expect("32 bytes");
                     if let Some(buf) = decode_direct_guest_buf(slot32) {
                         direct.push((k, buf));
                     }
                 }
                 out.push(rec);
+                dep_out.push(dep_rec);
             }
         } else {
             for (k, index) in (start..end).enumerate() {
-                let (rec, buf) = self.record_and_direct(table, index);
+                let (rec, dep_rec, buf) = self.record_and_direct_dep(table, index);
                 if let Some(buf) = buf {
                     direct.push((k, buf));
                 }
                 out.push(rec);
+                dep_out.push(dep_rec);
             }
         }
     }
@@ -836,10 +864,18 @@ fn shape(list: &MetalList) -> Shape {
     )
 }
 
-struct Piece {
-    shape: Shape,
+struct SegmentPiece {
+    expected_cmds: usize,
     sources: DrawSources,
     dispatches: DrawSources,
+    bufs: Vec<BufRec>,
+    dep_records: Vec<(HeapRead, usize, usize, HeldHash)>,
+    dep_words: Vec<(u64, Option<[u8; 4]>)>,
+}
+
+struct Piece {
+    shape: Shape,
+    segments: Vec<SegmentPiece>,
     observations: Observations,
     tables: HashSet<HeapRead>,
 }
@@ -923,9 +959,15 @@ pub(in crate::native) fn test_scan(
     let tables = reads.tables.into_inner();
     let pieces = vec![Piece {
         shape: (0, vec![], 0),
-        sources: scan.by_heap,
+        segments: vec![SegmentPiece {
+            expected_cmds: segment.cmds.len(),
+            sources: scan.by_heap,
+            dispatches: Default::default(),
+            bufs: Vec::new(),
+            dep_records: Vec::new(),
+            dep_words: Vec::new(),
+        }],
         tables,
-        dispatches: Default::default(),
         observations,
     }];
     let _lock = crate::native::glue::lock_for_test();
@@ -938,7 +980,7 @@ pub(in crate::native) fn test_scan(
         &mut Vec::new(),
         false,
     ));
-    let (draws, dispatches, heaps) = combine(title, pieces).expect("validated heap");
+    let (draws, dispatches, heaps, _) = combine(title, pieces, None).expect("validated heap");
     finish_prepared_sources(title, draws, dispatches, &heaps, began);
     let apply = began.elapsed();
     let validation_reads = TEST_READS.with(std::cell::Cell::get) - initial;
@@ -949,24 +991,109 @@ pub(in crate::native) fn test_scan(
     actual
 }
 
+fn merge_segment_deps(
+    draws: Option<ReadDeps>,
+    dispatches: Option<ReadDeps>,
+) -> (
+    Vec<BufRec>,
+    Vec<(HeapRead, usize, usize, HeldHash)>,
+    Vec<(u64, Option<[u8; 4]>)>,
+) {
+    match (draws, dispatches) {
+        (None, None) => (Vec::new(), Vec::new(), Vec::new()),
+        (Some(d), None) | (None, Some(d)) => (d.bufs, d.records, d.words),
+        (Some(mut a), Some(b)) => {
+            if !b.bufs.is_empty() {
+                if a.bufs.is_empty() {
+                    a.bufs = b.bufs;
+                } else {
+                    let mut seen: baremetal_core::fast_hash::HashSet<(u64, usize, bool)> =
+                        a.bufs.iter().map(BufRec::key).collect();
+                    for rec in b.bufs {
+                        if seen.insert(rec.key()) {
+                            a.bufs.push(rec);
+                        }
+                    }
+                }
+            }
+            if !b.records.is_empty() {
+                if a.records.is_empty() {
+                    a.records = b.records;
+                } else {
+                    let mut seen: baremetal_core::fast_hash::HashSet<(u64, usize, usize)> =
+                        a.records.iter().map(|&(h, at, end, _)| (h.start, at, end)).collect();
+                    for rec in b.records {
+                        if seen.insert((rec.0.start, rec.1, rec.2)) {
+                            a.records.push(rec);
+                        }
+                    }
+                }
+            }
+            if !b.words.is_empty() {
+                if a.words.is_empty() {
+                    a.words = b.words;
+                } else {
+                    let mut seen: baremetal_core::fast_hash::HashSet<u64> =
+                        a.words.iter().map(|&(addr, _)| addr).collect();
+                    for w in b.words {
+                        if seen.insert(w.0) {
+                            a.words.push(w);
+                        }
+                    }
+                }
+            }
+            (a.bufs, a.records, a.words)
+        }
+    }
+}
+
 fn capture(list: &MetalList, snap: &Snapshot) -> Piece {
-    let mut scan = ReadScan::new(snap.memory.clone());
-    let mut dispatches = ReadScan::new(snap.memory.clone());
+    let capture_deps = held_once().is_some();
+    let hash_mode = HeldHashMode::current();
+    let done_len = list.done.len();
+    let seg_count = done_len + 1;
+    let fast_counts = list.fast.segment_cmd_counts(done_len);
+    let make_scan = || {
+        if capture_deps {
+            ReadScan::new_with_deps(snap.memory.clone(), hash_mode)
+        } else {
+            ReadScan::new(snap.memory.clone())
+        }
+    };
+    let mut seg_scans: Vec<(ReadScan, ReadScan)> =
+        (0..seg_count).map(|_| (make_scan(), make_scan())).collect();
     let reads = Input {
         snap,
         tables: RefCell::default(),
         block: RefCell::default(),
         observations: RefCell::default(),
     };
-    for (segment, _) in segments(list) {
-        visit_segment(segment, &mut scan, &mut dispatches, &reads);
+    let mut base_cmds = Vec::with_capacity(seg_count);
+    for (seg_idx, (segment, _)) in segments(list).enumerate() {
+        base_cmds.push(segment.cmds.len());
+        let (draws, dispatches) = &mut seg_scans[seg_idx];
+        visit_segment(segment, draws, dispatches, &reads);
     }
     list.fast
-        .visit_bake_draws(&mut scan, &mut dispatches, &reads);
+        .visit_bake_draws_per_segment(done_len, &mut seg_scans, &reads);
+    let seg_pieces = seg_scans
+        .into_iter()
+        .enumerate()
+        .map(|(seg_idx, (draws, dispatches))| {
+            let (bufs, dep_records, dep_words) = merge_segment_deps(draws.deps, dispatches.deps);
+            SegmentPiece {
+                expected_cmds: base_cmds[seg_idx] + fast_counts[seg_idx],
+                sources: draws.by_heap,
+                dispatches: dispatches.by_heap,
+                bufs,
+                dep_records,
+                dep_words,
+            }
+        })
+        .collect();
     Piece {
         shape: shape(list),
-        sources: scan.by_heap,
-        dispatches: dispatches.by_heap,
+        segments: seg_pieces,
         observations: reads.observations.into_inner(),
         tables: reads.tables.into_inner(),
     }
@@ -1190,7 +1317,14 @@ fn apply_mode(
     if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
         return false;
     }
-    let Some((mut draws, mut dispatches, heaps)) = combine(title, packet.pieces) else {
+    let seed_ctx = (!check && held_once().is_some()).then(|| {
+        (
+            HeldHashMode::current(),
+            packet.snapshot.memory_epoch,
+            crate::frame::current(),
+        )
+    });
+    let Some((mut draws, mut dispatches, heaps, seeds)) = combine(title, packet.pieces, seed_ctx) else {
         return false;
     };
     if check {
@@ -1249,47 +1383,118 @@ fn apply_mode(
         return true;
     }
     finish_prepared_sources(title, draws, dispatches, &heaps, packet.started);
+    if title.host.memory().generation() == packet.snapshot.memory_epoch {
+        title.prepared_held_seeds = seeds;
+    }
     true
 }
 
 fn combine(
     title: &MetalTitle,
     pieces: Vec<Piece>,
+    seed_ctx: Option<(HeldHashMode, u64, u64)>,
 ) -> Option<(
     DrawSources,
     DrawSources,
     HashMap<HeapRead, Rc<crate::native::list::NativeHeap<Metal>>, baremetal_core::fast_hash::FxBuildHasher>,
+    Option<PreparedHeldSeeds<Metal>>,
 )> {
     let mut draws = DrawSources::default();
     let mut dispatches = DrawSources::default();
     let mut heaps = HashMap::default();
-    for piece in pieces {
-        for key in piece
-            .tables
-            .into_iter()
-            .chain(piece.sources.keys().copied())
-            .chain(piece.dispatches.keys().copied())
-        {
-            if heaps.contains_key(&key) {
-                continue;
-            }
-            let (heap, index) = title.host.heap_at(key.start)?;
-            if index != 0 || !key.matches(heap.as_ref()) {
-                return None;
-            }
-            heaps.insert(key, heap);
+    let mut seed_entries = seed_ctx.map(|_| {
+        let cap: usize = pieces.iter().map(|p| p.segments.len()).sum();
+        Vec::with_capacity(cap)
+    });
+    let resolve_heap = |heaps: &mut HashMap<
+        HeapRead,
+        Rc<crate::native::list::NativeHeap<Metal>>,
+        baremetal_core::fast_hash::FxBuildHasher,
+    >,
+                        key: HeapRead|
+     -> Option<()> {
+        if heaps.contains_key(&key) {
+            return Some(());
         }
-        for (part, sources) in [(&mut draws, piece.sources), (&mut dispatches, piece.dispatches)] {
-            for (heap, (indices, name, n)) in sources {
-                let entry = part.entry(heap).or_insert_with(|| (Vec::new(), name, 0));
-                entry.0.extend(indices);
-                entry.2 += n;
+        let (heap, index) = title.host.heap_at(key.start)?;
+        if index != 0 || !key.matches(heap.as_ref()) {
+            return None;
+        }
+        heaps.insert(key, heap);
+        Some(())
+    };
+    for piece in pieces {
+        for key in piece.tables {
+            resolve_heap(&mut heaps, key)?;
+        }
+        for seg in piece.segments {
+            for &key in seg
+                .sources
+                .keys()
+                .chain(seg.dispatches.keys())
+                .chain(seg.dep_records.iter().map(|(h, ..)| h))
+            {
+                resolve_heap(&mut heaps, key)?;
+            }
+            if let (Some((hash_mode, pool_gen, validated_frame)), Some(entries)) =
+                (seed_ctx, seed_entries.as_mut())
+            {
+                let mut found: HeapFound<Metal> =
+                    Vec::with_capacity(seg.sources.len() + seg.dispatches.len());
+                for (part, sources, work) in [
+                    (&mut draws, seg.sources, Work::Draws),
+                    (&mut dispatches, seg.dispatches, Work::Dispatches),
+                ] {
+                    for (heap_key, (mut indices, name, n)) in sources {
+                        indices.sort_unstable();
+                        indices.dedup();
+                        let entry = part
+                            .entry(heap_key)
+                            .or_insert_with(|| (Vec::new(), name.clone(), 0));
+                        entry.0.extend_from_slice(&indices);
+                        entry.2 += n;
+                        let heap = Rc::clone(&heaps[&heap_key]);
+                        found.push((heap, indices, Rc::from(name.as_str()), n, work));
+                    }
+                }
+                let records = seg
+                    .dep_records
+                    .into_iter()
+                    .map(|(heap_key, at, end, hash)| (Rc::clone(&heaps[&heap_key]), at, end, hash))
+                    .collect();
+                let deps = HeldDeps::from_prepared(
+                    hash_mode,
+                    pool_gen,
+                    validated_frame,
+                    records,
+                    seg.dep_words,
+                );
+                let fp = prepared_seed_fp(&seg.bufs, &deps);
+                entries.push(PreparedHeldSeed {
+                    expected_cmds: seg.expected_cmds,
+                    found,
+                    fp,
+                    bufs: seg.bufs,
+                    deps,
+                });
+            } else {
+                for (part, sources) in [(&mut draws, seg.sources), (&mut dispatches, seg.dispatches)]
+                {
+                    for (heap, (indices, name, n)) in sources {
+                        let entry = part.entry(heap).or_insert_with(|| (Vec::new(), name, 0));
+                        entry.0.extend(indices);
+                        entry.2 += n;
+                    }
+                }
             }
         }
     }
     normalize(&mut draws);
     normalize(&mut dispatches);
-    Some((draws, dispatches, heaps))
+    let seeds = seed_ctx.zip(seed_entries).map(|((_, pool_gen, _), entries)| {
+        PreparedHeldSeeds { pool_gen, entries }
+    });
+    Some((draws, dispatches, heaps, seeds))
 }
 
 #[cfg(test)]
@@ -1640,5 +1845,203 @@ mod tests {
         assert!(!obs.unchanged_with_gen(&mem, Some(mem_gen), mem_gen, 1, &mut scratch, false));
         backing_b[1024 + 23 * 64 + 17] ^= 0x80;
         assert!(obs.unchanged_with_gen(&mem, Some(mem_gen), mem_gen, 1, &mut scratch, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn validated_prepared_bake_seeds_held_scanned_and_fails_closed_on_remap_or_mutation() {
+        use crate::native::list::{Binding, ComputePso, View as ListView};
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use crate::native::title::Wait;
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = with_title(|_| ()) else {
+            return;
+        };
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+
+        let bump_frame = || {
+            let mut token = 0u64;
+            let _ = crate::frame::wait(
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                2, // TOKEN_ON_TIMEOUT
+                &mut token,
+            );
+            crate::frame::current()
+        };
+        if crate::frame::current() == 0 {
+            bump_frame();
+        }
+        assert_ne!(crate::frame::current(), 0);
+
+        with_title(|t| {
+            let prev_held = std::mem::take(&mut t.held);
+            let prev_scanned = std::mem::take(&mut t.held_scanned);
+            let prev_seeds = t.prepared_held_seeds.take();
+
+            let mut cbv_backing = [0u32; 1024];
+            cbv_backing[0] = 7;
+            let mut cbv_remapped = [0u32; 1024];
+            cbv_remapped[0] = 19;
+            let va = 0x5800_0000usize;
+            let pool1 = PoolInfo {
+                id: 9901,
+                base: cbv_backing.as_mut_ptr() as usize,
+                len: std::mem::size_of_val(&cbv_backing),
+                memory_entry: None,
+            };
+            let pool2 = PoolInfo {
+                id: 9902,
+                base: cbv_remapped.as_mut_ptr() as usize,
+                len: std::mem::size_of_val(&cbv_remapped),
+                memory_entry: None,
+            };
+            let mem = t.host.memory();
+            mem.pool_created(&pool1);
+            mem.mapped(va, pool1.len, &pool1, 0);
+
+            let views = vec![0u32; 64 * 8];
+            let heap = t
+                .host
+                .heap(HeapKind::Resource, views.as_ptr() as u64, 64)
+                .expect("test heap");
+            let pso = Rc::new(ComputePso {
+                binding: Some(Binding {
+                    name: "seed_held_scanned_test".into(),
+                    heap: true,
+                    views: vec![(0, ListView::Cbv)],
+                    ..Default::default()
+                }),
+                ..Rc::into_inner(
+                    t.host
+                        .compute_pipeline(&dxil, [64, 1, 1])
+                        .expect("compute pipeline"),
+                )
+                .expect("unique compute pso")
+            });
+
+            let mut ml = MetalList::default();
+            ml.list.set_heaps(Some(&heap), None);
+            ml.list.set_compute_pipeline(&pso);
+            ml.list.set_compute_root_view(0, va as u64);
+            ml.list.dispatch(1, 1, 1).expect("dispatch");
+
+            let wait_word = 0u32;
+            let unsatisfied = Wait {
+                address: (&wait_word as *const u32) as u64,
+                bytes: 4,
+                comparison: 3, // EQUAL
+                reference: 1,
+                mask: u64::MAX,
+            };
+
+            // 1. Validated PreparedBake -> apply_mode -> submit_with_signals seeds held_scanned.
+            let refs = [&ml];
+            let lists = Lists::Owned(&refs);
+            let snap = snapshot(t);
+            let piece = capture(&ml, &snap);
+            let packet = PreparedBake::new(snap, vec![piece], std::time::Instant::now());
+            assert!(apply_mode(t, &lists, Some(packet), RecordMode::On));
+            assert!(
+                t.prepared_held_seeds.is_some(),
+                "validated PreparedBake must stash prepared_held_seeds on Title"
+            );
+
+            t.submit_with_signals(0x5EED, vec![(ml.list.snapshot(), vec![unsatisfied])], &[]);
+            assert!(
+                t.prepared_held_seeds.is_none(),
+                "submit_with_signals must consume/clear prepared_held_seeds"
+            );
+            assert_eq!(
+                t.held_scanned.len(),
+                1,
+                "held segment must be seeded into Title::held_scanned"
+            );
+
+            // 2. Immediate next scan_held hits bake_held_skipped with 0 re-scans!
+            let hash_mode = HeldHashMode::current();
+            let mut scan = HeapDrawScan::new_fast(mem.clone(), true);
+            let (scanned, skipped, revalidated) =
+                t.scan_held_in_stats(&mut scan, Some(false), None, hash_mode);
+            assert_eq!(
+                (scanned, skipped, revalidated),
+                (0, 1, 0),
+                "seeded held segment must hit same-frame warm skip with 0 re-scans"
+            );
+            assert_eq!(scan.found().0, vec![7]);
+
+            // 3. Next frame without mutation revalidates via seeded BufRec hash (0 re-scans).
+            bump_frame();
+            let mut scan_reval = HeapDrawScan::new_fast(mem.clone(), true);
+            let (scanned, skipped, revalidated) =
+                t.scan_held_in_stats(&mut scan_reval, Some(false), None, hash_mode);
+            assert_eq!(
+                (scanned, skipped, revalidated),
+                (0, 1, 1),
+                "next frame unchanged CBV must revalidate cleanly from seeded BufRec"
+            );
+            assert_eq!(scan_reval.found().0, vec![7]);
+
+            // 4. Next frame WITH CBV mutation invalidates seeded BufRec and forces a fresh scan.
+            cbv_backing[0] = 13;
+            bump_frame();
+            let mut scan_mut = HeapDrawScan::new_fast(mem.clone(), true);
+            let (scanned, skipped, revalidated) =
+                t.scan_held_in_stats(&mut scan_mut, Some(false), None, hash_mode);
+            assert_eq!(
+                (scanned, skipped, revalidated),
+                (1, 0, 0),
+                "mutated CBV on next frame must invalidate seeded cache and re-scan"
+            );
+            assert_eq!(scan_mut.found().0, vec![13]);
+
+            // 5. Pool remap overlapping the seeded CBV on the SAME frame fails closed -> re-scan!
+            t.held = Default::default();
+            t.held_scanned.clear();
+            let snap2 = snapshot(t);
+            let piece2 = capture(&ml, &snap2);
+            let packet2 = PreparedBake::new(snap2, vec![piece2], std::time::Instant::now());
+            assert!(apply_mode(t, &lists, Some(packet2), RecordMode::On));
+            t.submit_with_signals(0x5EED, vec![(ml.list.snapshot(), vec![unsatisfied])], &[]);
+            assert_eq!(t.held_scanned.len(), 1);
+
+            mem.pool_created(&pool2);
+            mem.mapped(va, pool2.len, &pool2, 0);
+            let mut scan_remap = HeapDrawScan::new_fast(mem.clone(), true);
+            let (scanned, skipped, revalidated) =
+                t.scan_held_in_stats(&mut scan_remap, Some(false), None, hash_mode);
+            assert_eq!(
+                (scanned, skipped, revalidated),
+                (1, 0, 0),
+                "overlapping pool remap must fail closed and re-scan seeded held segment"
+            );
+            assert_eq!(scan_remap.found().0, vec![19]);
+
+            // 6. Pool remap between apply_mode and submit_with_signals fails closed (does not seed).
+            t.held = Default::default();
+            t.held_scanned.clear();
+            let snap3 = snapshot(t);
+            let piece3 = capture(&ml, &snap3);
+            let packet3 = PreparedBake::new(snap3, vec![piece3], std::time::Instant::now());
+            assert!(apply_mode(t, &lists, Some(packet3), RecordMode::On));
+            mem.mapped(va, pool1.len, &pool1, 0);
+            t.submit_with_signals(0x5EED, vec![(ml.list.snapshot(), vec![unsatisfied])], &[]);
+            assert!(t.prepared_held_seeds.is_none());
+            assert!(
+                t.held_scanned.is_empty(),
+                "pool_gen mismatch before submit_with_signals must fail closed without seeding"
+            );
+
+            mem.unmapped(va, pool1.len);
+            t.held = prev_held;
+            t.held_scanned = prev_scanned;
+            t.prepared_held_seeds = prev_seeds;
+            drop((views, cbv_backing, cbv_remapped));
+        });
     }
 }

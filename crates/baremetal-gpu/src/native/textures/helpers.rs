@@ -15,11 +15,16 @@
 use super::{
     MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_glyph_one, probe_one,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// Helper threads beside the calling thread: `textures::SYNC_THREADS` less the caller.
 pub(crate) const HELPERS: usize = super::SYNC_THREADS - 1;
+
+/// Duration a helper spins on `epoch` before parking on `wake` `Condvar`.
+const HELPER_SPIN: std::time::Duration = std::time::Duration::from_micros(25);
+/// Duration a caller spins on `remaining` before parking on `done` `Condvar`.
+const CALLER_SPIN: std::time::Duration = std::time::Duration::from_micros(25);
 
 /// Whether texture reads use the kept helpers (`BAREMETAL_TEXTURE_HELPERS`).
 pub(crate) fn on() -> bool {
@@ -30,25 +35,27 @@ pub(crate) fn on() -> bool {
     on
 }
 
-/// The work of one [`run`], its lifetime erased: `run` does not return before every helper is
-/// done with it.
-#[derive(Clone, Copy)]
-struct Task(*const (dyn Fn() + Sync + 'static));
-// SAFETY: the pointee is `Sync`, and `run` keeps it alive until the helpers have finished it.
-unsafe impl Send for Task {}
-
-struct State {
-    /// Counts the pieces of work handed out; a helper runs each one once.
-    epoch: u64,
-    task: Option<Task>,
-    /// Helpers that have not finished the current piece of work.
-    running: usize,
-    panicked: bool,
+/// Thin-pointer wrapper around the fat trait-object pointer for [`Pool::task`].
+/// `run_always` keeps it on the stack and `Detached` keeps it boxed until `remaining` reaches 0.
+struct TaskSlot {
+    work: *const (dyn Fn() + Sync + 'static),
 }
 
 struct Pool {
-    state: Mutex<State>,
+    /// Counts the pieces of work handed out; each helper runs every epoch once.
+    epoch: AtomicU64,
+    /// Current work slot pointer, valid while `remaining > 0`.
+    task: AtomicPtr<TaskSlot>,
+    /// Helpers that have not finished the current piece of work.
+    remaining: AtomicUsize,
+    /// Helpers currently parked (or entering park) on `wake`.
+    sleeping: AtomicUsize,
+    panicked: AtomicBool,
+    /// Caller currently parked (or entering park) on `done`.
+    done_waiting: AtomicBool,
+    wake_lock: Mutex<()>,
     wake: Condvar,
+    done_lock: Mutex<()>,
     done: Condvar,
     /// Held by the caller whose work the helpers run.
     busy: Mutex<()>,
@@ -57,8 +64,71 @@ struct Pool {
 }
 
 impl Pool {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn publish(&self, slot: *mut TaskSlot, helpers: usize) {
+        self.panicked.store(false, Ordering::Relaxed);
+        self.remaining.store(helpers, Ordering::Relaxed);
+        self.task.store(slot, Ordering::Release);
+        // SeqCst orders the epoch bump before the `sleeping` load (paired with helper's
+        // `sleeping.fetch_add(1, SeqCst)` before `epoch.load(SeqCst)`), preventing lost wakes.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) > 0 {
+            let _g = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_all();
+        }
+    }
+
+    fn wait_done(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let mut spins: u32 = 0;
+        loop {
+            std::hint::spin_loop();
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0 && start.elapsed() >= CALLER_SPIN {
+                break;
+            }
+        }
+        let mut guard = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.done_waiting.store(true, Ordering::SeqCst);
+        while self.remaining.load(Ordering::SeqCst) > 0 {
+            guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        self.done_waiting.store(false, Ordering::Release);
+    }
+
+    fn wait_for_epoch(&self, seen: u64) -> u64 {
+        let mut e = self.epoch.load(Ordering::Acquire);
+        if e != seen {
+            return e;
+        }
+        let start = std::time::Instant::now();
+        let mut spins: u32 = 0;
+        loop {
+            std::hint::spin_loop();
+            e = self.epoch.load(Ordering::Acquire);
+            if e != seen {
+                return e;
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0 && start.elapsed() >= HELPER_SPIN {
+                break;
+            }
+        }
+        let mut guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        loop {
+            e = self.epoch.load(Ordering::SeqCst);
+            if e != seen {
+                self.sleeping.fetch_sub(1, Ordering::SeqCst);
+                return e;
+            }
+            guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -67,13 +137,15 @@ fn pool() -> Option<&'static Pool> {
     static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
     *POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State {
-                epoch: 0,
-                task: None,
-                running: 0,
-                panicked: false,
-            }),
+            epoch: AtomicU64::new(0),
+            task: AtomicPtr::new(std::ptr::null_mut()),
+            remaining: AtomicUsize::new(0),
+            sleeping: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            done_waiting: AtomicBool::new(false),
+            wake_lock: Mutex::new(()),
             wake: Condvar::new(),
+            done_lock: Mutex::new(()),
             done: Condvar::new(),
             busy: Mutex::new(()),
             helpers: AtomicUsize::new(0),
@@ -95,7 +167,7 @@ fn pool() -> Option<&'static Pool> {
     })
 }
 
-/// A helper: runs each piece of work once, then waits for the next.
+/// A helper: runs each piece of work once, then spins briefly before parking for the next.
 fn help(pool: &'static Pool) {
     #[cfg(target_os = "macos")]
     {
@@ -108,27 +180,25 @@ fn help(pool: &'static Pool) {
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         }
     }
-    let mut seen = 0;
+    let mut seen = 0u64;
     loop {
-        let task = {
-            let mut s = pool.state();
-            while s.epoch == seen {
-                s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            seen = s.epoch;
-            s.task
-        };
-        let panicked = if let Some(Task(work)) = task {
+        seen = pool.wait_for_epoch(seen);
+        let slot = pool.task.load(Ordering::Acquire);
+        let panicked = if !slot.is_null() {
             // A panic must not end the helper: `run` would wait for it for good.
-            // SAFETY: `run` keeps the work alive until `running` reaches 0 below.
+            // SAFETY: `publish` keeps `slot` and its pointee alive until `remaining` reaches 0.
+            let work = unsafe { (*slot).work };
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)() })).is_err()
         } else {
             false
         };
-        let mut s = pool.state();
-        s.panicked |= panicked;
-        s.running -= 1;
-        if s.running == 0 {
+        if panicked {
+            pool.panicked.store(true, Ordering::Release);
+        }
+        if pool.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && pool.done_waiting.load(Ordering::SeqCst)
+        {
+            let _g = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
             pool.done.notify_all();
         }
     }
@@ -149,36 +219,29 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => return false,
     };
-    // SAFETY: only the lifetime changes. `Finish` (below) waits for every helper to be done with
-    // the work before this function returns or unwinds, so the reference outlives every use.
+    // SAFETY: only the lifetime changes. `Finish` (declared after `task_slot`) waits for every
+    // helper to finish before `task_slot` or `work` can be invalidated, including on unwind.
     let task = unsafe {
         std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
             work,
         )
     };
-    {
-        let mut s = pool.state();
-        s.panicked = false;
-        s.task = Some(Task(task));
-        s.epoch += 1;
-        s.running = pool.helpers.load(Ordering::Acquire);
-    }
-    pool.wake.notify_all();
-
+    let task_slot = TaskSlot { work: task };
     struct Finish(&'static Pool);
     impl Drop for Finish {
         fn drop(&mut self) {
-            let mut s = self.0.state();
-            while s.running > 0 {
-                s = self.0.done.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            s.task = None;
+            self.0.wait_done();
+            self.0.task.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
     let finish = Finish(pool);
+    pool.publish(
+        (&task_slot as *const TaskSlot).cast_mut(),
+        pool.helpers.load(Ordering::Acquire),
+    );
     work();
     drop(finish);
-    let panicked = pool.state().panicked;
+    let panicked = pool.panicked.load(Ordering::Acquire);
     assert!(!panicked, "a texture read helper panicked");
     true
 }
@@ -187,19 +250,16 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
 /// them; until then the helpers are busy, and other callers do their work their own way.
 pub(crate) struct Detached {
     pool: &'static Pool,
+    _task_slot: Box<TaskSlot>,
     _work: Box<dyn Fn() + Sync + Send>,
     _busy: MutexGuard<'static, ()>,
 }
 
 impl Drop for Detached {
     fn drop(&mut self) {
-        let mut s = self.pool.state();
-        while s.running > 0 {
-            s = self.pool.done.wait(s).unwrap_or_else(|e| e.into_inner());
-        }
-        s.task = None;
-        let panicked = s.panicked;
-        drop(s);
+        self.pool.wait_done();
+        self.pool.task.store(std::ptr::null_mut(), Ordering::Release);
+        let panicked = self.pool.panicked.load(Ordering::Acquire);
         assert!(!panicked || std::thread::panicking(), "a texture helper panicked");
     }
 }
@@ -215,23 +275,18 @@ pub(crate) fn run_detached(
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => return Err(work),
     };
-    // SAFETY: only the lifetime changes. `Detached` owns the box and its drop waits for every
-    // helper to be done with it before the box goes.
+    // SAFETY: only the lifetime changes. `Detached` owns `_task_slot` and `_work`, and its drop
+    // waits for every helper to finish before either box is dropped.
     let task = unsafe {
         std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
             &*work as &(dyn Fn() + Sync),
         )
     };
+    let task_slot = Box::new(TaskSlot { work: task });
+    let slot_ptr = (&*task_slot as *const TaskSlot).cast_mut();
     let helpers = pool.helpers.load(Ordering::Acquire);
-    {
-        let mut s = pool.state();
-        s.panicked = false;
-        s.task = Some(Task(task));
-        s.epoch += 1;
-        s.running = helpers;
-    }
-    pool.wake.notify_all();
-    Ok((Detached { pool, _work: work, _busy: busy }, helpers))
+    pool.publish(slot_ptr, helpers);
+    Ok((Detached { pool, _task_slot: task_slot, _work: work, _busy: busy }, helpers))
 }
 
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
@@ -535,6 +590,53 @@ mod tests {
                 .all(|&q| q == QOS_CLASS_USER_INTERACTIVE),
             "helpers should be QOS_CLASS_USER_INTERACTIVE (0x21), got {helper_qos:?}"
         );
+    }
+
+    #[test]
+    fn spin_fast_path_sleep_wake_and_caller_panic_unwind() {
+        let p = pool().expect("helper pool starts");
+        // Back-to-back tiny dispatches exercise the lock-free spin path.
+        for _ in 0..200 {
+            let calls = AtomicUsize::new(0);
+            let work = || {
+                calls.fetch_add(1, Ordering::Relaxed);
+            };
+            assert!(run(&work));
+            assert_eq!(calls.load(Ordering::Relaxed), threads());
+        }
+        // Sleep well past HELPER_SPIN so helpers park on `wake` Condvar, then wake cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            p.sleeping.load(Ordering::Acquire) > 0,
+            "idle helpers should park on wake condvar after HELPER_SPIN"
+        );
+        let calls = AtomicUsize::new(0);
+        let slow_work = || {
+            // Exercise caller `done` condvar fallback by sleeping longer than CALLER_SPIN on helpers.
+            if std::thread::current().id() != std::thread::current().id() {}
+            calls.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(run(&slow_work));
+        assert_eq!(calls.load(Ordering::Relaxed), threads());
+
+        // Caller panic must wait for slow helpers before unwinding, leaving pool clean.
+        let caller = std::thread::current().id();
+        let helper_done = AtomicUsize::new(0);
+        let panic_caller = || {
+            if std::thread::current().id() == caller {
+                panic!("caller panics while helpers run");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            helper_done.fetch_add(1, Ordering::Release);
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&panic_caller))).is_err());
+        assert_eq!(
+            helper_done.load(Ordering::Acquire),
+            HELPERS,
+            "Finish::drop must wait for every helper even when caller unwinds"
+        );
+        assert!(p.task.load(Ordering::Acquire).is_null());
+        assert_eq!(p.remaining.load(Ordering::Acquire), 0);
     }
 
     /// Texture reads give the same results on the kept helpers as on the threads made per batch

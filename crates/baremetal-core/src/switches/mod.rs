@@ -299,7 +299,8 @@ mod tests {
         }
         for s in [
             &BAKE_SCAN_FAST, &ENSURE_FAST, &DRAIN_DEFERRED_FAST, &MEMORY_TABLE_FAST,
-            &NOTE_WRITTEN_FAST, &POOL_MAP_SIGNATURE, &QUICK_BUFFER_CLEANUP, &RESOURCE_REGISTRY,
+            &NOTE_WRITTEN_FAST, &POOL_MAP_SIGNATURE, &QUICK_BUFFER_CLEANUP, &REMIRROR_FAST,
+            &RESOURCE_REGISTRY,
         ] {
             assert_eq!((s.rule, s.default), (Rule::Value, "1"), "{}", s.name);
         }

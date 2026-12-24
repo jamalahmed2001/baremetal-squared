@@ -134,10 +134,99 @@ pub(crate) trait ReadViews {
         }
     }
 
+    /// Reads `table[index]` once, returning `(record, dep_record, decoded_direct_buf)`.
+    /// `dep_record` substitutes bytes `12..16` (the FNV check word) into `4..8` for direct-guest
+    /// slots, matching `textures::bake::dep_record`.
+    fn record_and_direct_dep(
+        &self,
+        table: HeapRead,
+        index: usize,
+    ) -> ([u8; 12], [u8; 12], Option<(u64, u32, bool)>) {
+        let (rec, direct) = self.record_and_direct(table, index);
+        (rec, rec, direct)
+    }
+
+    /// Reads `start..end` slots, pushing 12-byte headers into `out`, `dep_record` fingerprints
+    /// into `dep_out`, and decoded direct-guest buffers into `direct`.
+    fn records_with_direct_dep(
+        &self,
+        table: HeapRead,
+        start: usize,
+        end: usize,
+        out: &mut Vec<[u8; 12]>,
+        dep_out: &mut Vec<[u8; 12]>,
+        direct: &mut Vec<(usize, (u64, u32, bool))>,
+    ) {
+        let base = out.len();
+        self.records_with_direct(table, start, end, out, direct);
+        dep_out.extend_from_slice(&out[base..]);
+    }
+
     fn bytes(&self, memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
         read_title_bytes(memory, addr, out)
     }
     fn buffer(&self, view: &View) -> Option<(u64, u32)>;
+}
+
+/// Optional per-segment held dependency capture collected alongside [`ReadScan`].
+pub(crate) struct ReadDeps {
+    pub(crate) hash_mode: super::HeldHashMode,
+    pub(crate) bufs: Vec<super::BufRec>,
+    pub(crate) records: Vec<(HeapRead, usize, usize, super::HeldHash)>,
+    pub(crate) words: Vec<(u64, Option<[u8; 4]>)>,
+    seen_bufs: HashSet<(u64, usize, bool), FxBuild>,
+    seen_records: HashSet<(u64, usize, usize), FxBuild>,
+    seen_words: HashSet<u64, FxBuild>,
+}
+
+impl ReadDeps {
+    pub(crate) fn new(hash_mode: super::HeldHashMode) -> Self {
+        Self {
+            hash_mode,
+            bufs: Vec::new(),
+            records: Vec::new(),
+            words: Vec::new(),
+            seen_bufs: HashSet::default(),
+            seen_records: HashSet::default(),
+            seen_words: HashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn note_record(&mut self, table: HeapRead, at: usize, end: usize, dep_records: &[[u8; 12]]) {
+        if self.seen_records.insert((table.start, at, end)) {
+            self.records
+                .push((table, at, end, self.hash_mode.records(dep_records)));
+        }
+    }
+
+    #[inline]
+    fn note_word(&mut self, addr: u64, word: Option<[u8; 4]>) {
+        if self.seen_words.insert(addr) {
+            self.words.push((addr, word));
+        }
+    }
+
+    #[inline]
+    fn note_buf(
+        &mut self,
+        addr: u64,
+        max_len: usize,
+        fallback_256: bool,
+        bytes: &[u8],
+        src: &'static str,
+    ) {
+        if self.seen_bufs.insert((addr, max_len, fallback_256)) {
+            self.bufs.push(super::BufRec::new(
+                addr,
+                max_len,
+                fallback_256,
+                self.hash_mode.bytes(bytes),
+                src,
+                None,
+            ));
+        }
+    }
 }
 
 fn texture_index_address<'a>(
@@ -145,6 +234,7 @@ fn texture_index_address<'a>(
     memory: &PoolTable,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, ReadRoot<'a>)> + Clone,
+    mut deps: Option<&mut ReadDeps>,
 ) -> Option<u64> {
     if source.wide && !switch::on(switch::TABLE_TEXTURE_INDICES_FROM_VIEWS) {
         return None;
@@ -152,10 +242,13 @@ fn texture_index_address<'a>(
     let root = |slot| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
     // A bound table's buffer view (a constant buffer one only when `constant`, as a stage may
     // read one as raw words): its title address and size.
-    let raw_view = |slot: u8, entry: u32, constant: bool| {
+    let raw_view = |slot: u8, entry: u32, constant: bool, deps: &mut Option<&mut ReadDeps>| {
         let ReadRoot::Table(table, start) = root(slot)? else { return None };
         let entry = start.checked_add(entry as usize)?;
-        let (rec, direct) = reads.record_and_direct(table, entry);
+        let (rec, dep_rec, direct) = reads.record_and_direct_dep(table, entry);
+        if let Some(d) = deps.as_deref_mut() {
+            d.note_record(table, entry, entry + 1, std::slice::from_ref(&dep_rec));
+        }
         if is_direct_guest_rec(&rec) {
             let (address, size, is_cbv) = direct?;
             return (!is_cbv || constant).then_some((address, size));
@@ -173,19 +266,24 @@ fn texture_index_address<'a>(
         }
         // A dword of another raw view, in title memory (a character's per-figure block, #230).
         Some((slot, entry)) => {
-            let (address, size) = raw_view(slot, entry, true)?;
+            let (address, size) = raw_view(slot, entry, true, &mut deps)?;
             let at = source.dword.checked_mul(4)?;
             if at.checked_add(4)? > size {
                 return None;
             }
+            let address = address.checked_add(u64::from(at))?;
             let mut word = [0; 4];
-            if !reads.bytes(memory, address.checked_add(u64::from(at))?, &mut word) {
+            let read = reads.bytes(memory, address, &mut word);
+            if let Some(d) = deps.as_deref_mut() {
+                d.note_word(address, read.then_some(word));
+            }
+            if !read {
                 return None;
             }
             u32::from_le_bytes(word)
         }
     } & source.mask;
-    let (address, size) = raw_view(source.table, source.entry, false)?;
+    let (address, size) = raw_view(source.table, source.entry, false, &mut deps)?;
     let offset = base.wrapping_add(source.byte_offset);
     if offset.checked_add(4)? > size {
         return None;
@@ -195,17 +293,11 @@ fn texture_index_address<'a>(
 
 /// The title addresses of the index dwords `source` names for a draw: one, or one per material
 /// slot inside the view when its offset adds a slot stride (#230).
-fn texture_index_addresses<'a>(
-    reads: &impl ReadViews,
-    memory: &PoolTable,
-    source: StageTextureIndex,
-    roots: impl Iterator<Item = (usize, ReadRoot<'a>)> + Clone,
-) -> impl Iterator<Item = u64> {
+fn texture_index_slots(source: StageTextureIndex) -> impl Iterator<Item = StageTextureIndex> {
     let slots = if source.stride == 0 { 1 } else { TEXTURE_INDEX_SLOTS };
-    (0..slots).map_while(move |slot| {
+    (0..slots).map(move |slot| {
         let byte_offset = source.byte_offset.wrapping_add(slot * source.stride);
-        let source = StageTextureIndex { byte_offset, ..source };
-        texture_index_address(reads, memory, source, roots.clone())
+        StageTextureIndex { byte_offset, ..source }
     })
 }
 
@@ -246,8 +338,9 @@ pub(crate) type DrawSources = HashMap<HeapRead, (Vec<usize>, String, u64), FxBui
 pub(crate) struct ReadScan {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
-    /// Scratch of a bound table's span: its records, decoded direct-guest buffers, and table sources.
+    /// Scratch of a bound table's span: its records, dep fingerprints, decoded direct-guest buffers, and table sources.
     records: Vec<[u8; 12]>,
+    dep_records: Vec<[u8; 12]>,
     direct: Vec<(usize, (u64, u32, bool))>,
     found: Vec<TableSource>,
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
@@ -255,15 +348,28 @@ pub(crate) struct ReadScan {
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
     seen_indices: HashSet<(u64, usize), FxBuild>,
     pub(crate) by_heap: DrawSources,
+    pub(crate) deps: Option<ReadDeps>,
     pub(crate) since: Option<std::time::Instant>,
 }
 
 impl ReadScan {
     pub(crate) fn new(memory: std::sync::Arc<PoolTable>) -> Self {
+        Self::new_in(memory, None)
+    }
+
+    pub(crate) fn new_with_deps(
+        memory: std::sync::Arc<PoolTable>,
+        hash_mode: super::HeldHashMode,
+    ) -> Self {
+        Self::new_in(memory, Some(ReadDeps::new(hash_mode)))
+    }
+
+    fn new_in(memory: std::sync::Arc<PoolTable>, deps: Option<ReadDeps>) -> Self {
         Self {
             memory,
             buf: Vec::new(),
             records: Vec::new(),
+            dep_records: Vec::new(),
             direct: Vec::new(),
             found: Vec::new(),
             seen_buffers: HashSet::default(),
@@ -271,6 +377,7 @@ impl ReadScan {
             seen_tables: HashSet::default(),
             seen_indices: HashSet::default(),
             by_heap: HashMap::default(),
+            deps,
             since: None,
         }
     }
@@ -290,7 +397,7 @@ impl ReadScan {
         if self.since.is_none() {
             self.since = Some(std::time::Instant::now());
         }
-        let Self { memory, buf, records, direct, found, seen_buffers, seen_texture_words, seen_tables, seen_indices, by_heap, .. } = self;
+        let Self { memory, buf, records, dep_records, direct, found, seen_buffers, seen_texture_words, seen_tables, seen_indices, by_heap, deps, .. } = self;
         let entry = by_heap
             .entry(heap)
             .or_insert_with(|| (Vec::new(), b.name.to_string(), 0));
@@ -300,12 +407,19 @@ impl ReadScan {
         let prepare = switch::on(switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
             for source in texture_index_sources(b) {
-                for address in texture_index_addresses(reads, memory, source.1, roots.clone()) {
+                for slot in texture_index_slots(source.1) {
+                    let Some(address) = texture_index_address(reads, memory, slot, roots.clone(), deps.as_mut()) else {
+                        break;
+                    };
                     if !seen_texture_words.insert((heap_start, address)) {
                         continue;
                     }
                     let mut word = [0; 4];
-                    if reads.bytes(memory, address, &mut word) {
+                    let read = reads.bytes(memory, address, &mut word);
+                    if let Some(d) = deps.as_mut() {
+                        d.note_word(address, read.then_some(word));
+                    }
+                    if read {
                         let index = texture_index(word);
                         if trace {
                             trace_word(source, (address, index));
@@ -319,9 +433,11 @@ impl ReadScan {
         }
         let mut scan_bytes = |indices: &mut Vec<usize>,
                               seen_indices: &mut HashSet<(u64, usize), FxBuild>,
+                              deps: &mut Option<ReadDeps>,
                               addr: u64,
                               max_len: usize,
-                              fallback_256: bool| {
+                              fallback_256: bool,
+                              src: &'static str| {
             if addr == 0 || max_len == 0 || !seen_buffers.insert((heap_start, addr, max_len)) {
                 return;
             }
@@ -338,6 +454,9 @@ impl ReadScan {
             } else {
                 0
             };
+            if let Some(d) = deps.as_mut() {
+                d.note_buf(addr, max_len, fallback_256, &buf[..n], src);
+            }
             for c in buf[..n].as_chunks::<4>().0 {
                 let idx = u32::from_le_bytes(*c) as usize;
                 // Skip zero padding words in constant/parameter buffers.
@@ -358,7 +477,7 @@ impl ReadScan {
                     }
                 }
                 ReadRoot::View(a) if a != 0 && is_root_cbv(b, slot) => {
-                    scan_bytes(&mut entry.0, seen_indices, a, CBV_BYTES, true);
+                    scan_bytes(&mut entry.0, seen_indices, deps, a, CBV_BYTES, true, "root_cbv");
                 }
                 ReadRoot::Table(th, at) => {
                     let end = table_span_end(b, slot, at, th.count);
@@ -373,7 +492,13 @@ impl ReadScan {
                     // after the lock is dropped.
                     records.clear();
                     direct.clear();
-                    reads.records_with_direct(th, at, end, records, direct);
+                    if let Some(d) = deps.as_mut() {
+                        dep_records.clear();
+                        reads.records_with_direct_dep(th, at, end, records, dep_records, direct);
+                        d.note_record(th, at, end, dep_records);
+                    } else {
+                        reads.records_with_direct(th, at, end, records, direct);
+                    }
                     found.clear();
                     for &(k, (addr, size, is_cbv)) in direct.iter() {
                         if is_cbv {
@@ -407,13 +532,13 @@ impl ReadScan {
                     for source in found.drain(..) {
                         match source {
                             TableSource::Constant(cb_addr, len) => {
-                                scan_bytes(&mut entry.0, seen_indices, cb_addr, len, false);
+                                scan_bytes(&mut entry.0, seen_indices, deps, cb_addr, len, false, "table_cbv");
                             }
                             TableSource::Parameters(view) => {
                                 if let Some((sb_addr, sb_size)) = reads.buffer(&view)
                                     && (sb_size as usize) <= SBUF_BYTES
                                 {
-                                    scan_bytes(&mut entry.0, seen_indices, sb_addr, sb_size as usize, false);
+                                    scan_bytes(&mut entry.0, seen_indices, deps, sb_addr, sb_size as usize, false, "table_sbuf");
                                 }
                             }
                         }

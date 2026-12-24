@@ -491,8 +491,14 @@ pub(super) fn same_attachment_tex(a: &Texture, b: &Texture) -> bool {
     a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
 }
 
-fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
-    if d.indirect.is_some() || d.count.is_some() || !d.resources.is_empty() {
+fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>, allow_hoisted_indirect: bool) -> bool {
+    if !allow_hoisted_indirect && (d.indirect.is_some() || d.count.is_some()) {
+        return true;
+    }
+    if d.indirect.is_none() && d.count.is_some() {
+        return true;
+    }
+    if !d.resources.is_empty() {
         return true;
     }
     let access = &d.heap_access;
@@ -503,7 +509,16 @@ fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
 }
 
 fn render_allows_rr_frag_wait(rp: &RenderPass<'_, Metal>) -> bool {
-    rp.draws.iter().all(|d| !draw_blocks_rr_frag_wait(d))
+    render_allows_rr_frag_wait_with_hoist(rp, false)
+}
+
+fn render_allows_rr_frag_wait_with_hoist(
+    rp: &RenderPass<'_, Metal>,
+    allow_hoisted_indirect: bool,
+) -> bool {
+    rp.draws
+        .iter()
+        .all(|d| !draw_blocks_rr_frag_wait(d, allow_hoisted_indirect))
 }
 
 #[cfg(test)]
@@ -610,12 +625,145 @@ mod cb_carry_tests {
             count: None,
         };
         assert!(
-            !draw_blocks_rr_frag_wait(&mk_draw(true)),
+            !draw_blocks_rr_frag_wait(&mk_draw(true), false),
             "complete fragment-only draw may use fragment-only wait"
         );
         assert!(
-            draw_blocks_rr_frag_wait(&mk_draw(false)),
+            draw_blocks_rr_frag_wait(&mk_draw(false), false),
             "incomplete ranges must fail closed and block fragment-only wait"
+        );
+    }
+
+    #[test]
+    fn draw_blocks_rr_frag_wait_allows_only_hoisted_indirect_and_still_blocks_pre_frag_reads() {
+        let metal = Metal::new().expect("Metal device");
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                ),
+                None,
+            )
+            .expect("msl lib");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(
+            lib.newFunctionWithName(&objc2_foundation::NSString::from_str("v"))
+                .as_deref(),
+        );
+        pd.setFragmentFunction(
+            lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f"))
+                .as_deref(),
+        );
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let rp = RenderPipeline::test_msl(
+            metal
+                .dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("pso"),
+        );
+        let (buf, ptr) = metal.host_buffer(64).expect("host buffer");
+        let frag_only_range = [crate::backend::HeapRange {
+            start: 0,
+            end: 4,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let vs_read_range = [crate::backend::HeapRange {
+            start: 0,
+            end: 4,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+
+        let mk_base = || Draw {
+            pipeline: &rp,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: crate::backend::HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &frag_only_range,
+                ranges_complete: true,
+                ..Default::default()
+            },
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: Some((&buf, ptr.cast_const())),
+            count: None,
+        };
+
+        // 1. Indirect draw with clean VS/MS/OS bindings:
+        //    - Non-hoisted (`allow_hoisted_indirect == false`): MUST block.
+        //    - Hoisted (`allow_hoisted_indirect == true`): MUST allow.
+        let clean_ind = mk_base();
+        assert!(
+            draw_blocks_rr_frag_wait(&clean_ind, false),
+            "non-hoisted indirect draw must block rr_frag_wait"
+        );
+        assert!(
+            !draw_blocks_rr_frag_wait(&clean_ind, true),
+            "hoisted indirect draw with clean VS/MS/OS bindings may use rr_frag_wait"
+        );
+
+        // 2. Hoisted counted indirect draw: allowed when hoisted, blocked when non-hoisted.
+        let mut counted_ind = mk_base();
+        counted_ind.count = Some((&buf, ptr.cast_const(), 0));
+        assert!(
+            draw_blocks_rr_frag_wait(&counted_ind, false),
+            "non-hoisted counted indirect draw must block rr_frag_wait"
+        );
+        assert!(
+            !draw_blocks_rr_frag_wait(&counted_ind, true),
+            "hoisted counted indirect draw with clean VS/MS/OS bindings may use rr_frag_wait"
+        );
+
+        // 3. Even when hoisted, VS/MS/OS heap ranges, STAGE_FIRST unbounded reads, incomplete
+        //    ranges, or non-empty root resources MUST still fail closed and block!
+        let mut with_vs_range = mk_base();
+        with_vs_range.heap_access.ranges = &vs_read_range;
+        assert!(
+            draw_blocks_rr_frag_wait(&with_vs_range, true),
+            "hoisted indirect draw with VS/MS/OS heap range must still block rr_frag_wait"
+        );
+
+        let mut with_stage_first = mk_base();
+        with_stage_first.heap_access.all_stages = STAGE_FIRST;
+        assert!(
+            draw_blocks_rr_frag_wait(&with_stage_first, true),
+            "hoisted indirect draw with STAGE_FIRST unbounded access must still block rr_frag_wait"
+        );
+
+        let mut incomplete = mk_base();
+        incomplete.heap_access.ranges_complete = false;
+        assert!(
+            draw_blocks_rr_frag_wait(&incomplete, true),
+            "hoisted indirect draw with incomplete ranges must still block rr_frag_wait"
+        );
+
+        let mut with_resources = mk_base();
+        with_resources.resources.push(&buf);
+        assert!(
+            draw_blocks_rr_frag_wait(&with_resources, true),
+            "hoisted indirect draw with root resources must still block rr_frag_wait"
         );
     }
 }
@@ -5539,6 +5687,84 @@ fn conservative_repeat_mtl4(
     sent.viewport = Some(base);
 }
 
+/// Cap on hoisted indirect gate records across one Metal 4 consecutive `Pass::Render` run
+/// (8192 × 40 B = 320 KiB, well inside TLAB).
+const MTL4_RENDER_GATE_HOIST_MAX_RECORDS: usize = compute_hazards::GATE_HOIST_MAX_RECORDS;
+
+/// Pre-encoded indirect gate slice for one `Pass::Render` inside an active Metal 4 hoisted run.
+struct HoistedRenderGateSlice {
+    gates: Vec<Option<usize>>,
+    /// Base GPU address of this pass's `record_count` output slots (`0` when `record_count == 0`).
+    out_gpu_slice: u64,
+    record_count: usize,
+    /// True ONLY for passes strictly after the hoist run's start (`pass_idx > run_start`) whose
+    /// indirect args were encoded by `run_start`'s gate batch.
+    from_prior_hoist: bool,
+}
+
+/// Exclusive end of a consecutive `Pass::Render` run starting at `start` that may share ONE
+/// hoisted Metal 4 `gates_pso` compute encoder.
+///
+/// Stops:
+/// - BEFORE any non-`Pass::Render` pass,
+/// - BEFORE any `k > start` with `rp.barrier_before`,
+/// - AFTER the first pass in the run where `parallel_submit::render_pass_writes_uav(rp)` is true
+///   (that pass's own indirect args are still read before any render pass in the run executes,
+///   while no later pass can hoist past its UAV write).
+pub(crate) fn mtl4_render_gate_hoist_run_end(
+    passes: &[Pass<'_, Metal>],
+    start: usize,
+) -> usize {
+    if start >= passes.len() || !matches!(passes[start], Pass::Render(_)) {
+        return start;
+    }
+    let mut end = start + 1;
+    // Start pass may write a UAV: its own indirect args can still hoist into this batch because
+    // no earlier pass in the run wrote a UAV, but nothing after it may hoist past it.
+    if matches!(&passes[start], Pass::Render(rp) if parallel_submit::render_pass_writes_uav(rp)) {
+        return end;
+    }
+    while end < passes.len() {
+        match &passes[end] {
+            Pass::Render(rp) => {
+                if rp.barrier_before {
+                    break;
+                }
+                end += 1;
+                if parallel_submit::render_pass_writes_uav(rp) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_render_gates_mtl4(
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
+    batch: &mut crate::mtl4::OpenBatch,
+    gates_pso: Option<&ProtocolObject<dyn MTLComputePipelineState>>,
+    records: &[GateRecord<'_>],
+    gate_table_bytes: &mut Vec<u8>,
+    gate_records_count: &mut u64,
+    gate_dispatches_count: &mut u64,
+) -> Result<Option<u64>, ()> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let pso = gates_pso.ok_or(())?;
+    let (cenc, _) = ensure_compute_enc_mtl4(mtl4, batch, crate::mtl4::STAGE_DISPATCH, false)?;
+    let out_gpu = encode_render_gates_mtl4(mtl4, cenc, pso, records, gate_table_bytes)?;
+    batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+    batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+    batch.cb_last_stages |= crate::mtl4::STAGE_DISPATCH;
+    *gate_records_count += records.len() as u64;
+    *gate_dispatches_count += 1;
+    Ok(Some(out_gpu))
+}
+
 fn encode_render_gates_mtl4(
     mtl4: &mut crate::mtl4::Mtl4QueueInner,
     cenc: *mut std::ffi::c_void,
@@ -7122,6 +7348,11 @@ pub(super) fn execute_mtl4_submission(
     let mut gate_table_bytes: Vec<u8> = Vec::new();
     let mut hoisted_gate_slots: Vec<u32> = Vec::new();
     let mut hoisted_gate_addrs: Vec<u64> = Vec::new();
+    let hoist_render_gates_on = crate::mtl4::mtl4_hoist_render_gates_enabled();
+    let mut hoisted_render_run_end: usize = 0;
+    let mut hoisted_render_slices: Vec<Option<HoistedRenderGateSlice>> = Vec::new();
+    let mut hoisted_render_records: Vec<GateRecord<'_>> = Vec::new();
+    let mut hoisted_render_pass_offsets: Vec<(usize, Vec<Option<usize>>, usize, usize)> = Vec::new();
     let args = mtl4.args_raw();
 
     let encode_ok = (|| -> Result<(), ()> {
@@ -7503,30 +7734,103 @@ pub(super) fn execute_mtl4_submission(
                         }
                         continue;
                     };
-                    let (gates, records) = collect_render_gate_records(rp, Some(prep.rt_size));
-                    let gated_gpu = if records.is_empty() {
-                        None
+                    let (gates, gated_gpu, allow_hoisted_indirect) = if hoist_render_gates_on {
+                        if pass_idx >= hoisted_render_run_end {
+                            let planned_end =
+                                mtl4_render_gate_hoist_run_end(input.passes, pass_idx);
+                            if hoisted_render_slices.len() < input.passes.len() {
+                                hoisted_render_slices.resize_with(input.passes.len(), || None);
+                            }
+                            hoisted_render_records.clear();
+                            hoisted_render_pass_offsets.clear();
+                            let mut actual_end = pass_idx;
+                            for k in pass_idx..planned_end {
+                                let Pass::Render(rp_k) = &input.passes[k] else {
+                                    break;
+                                };
+                                let rt_size_k = if k == pass_idx {
+                                    Some(prep.rt_size)
+                                } else {
+                                    match input.prepared_renders.get(k).and_then(Option::as_ref) {
+                                        Some(p) => Some(p.rt_size),
+                                        None => {
+                                            actual_end = k + 1;
+                                            continue;
+                                        }
+                                    }
+                                };
+                                let (g_k, recs_k) = collect_render_gate_records(rp_k, rt_size_k);
+                                let rec_count = recs_k.len();
+                                if k > pass_idx
+                                    && hoisted_render_records.len().saturating_add(rec_count)
+                                        > MTL4_RENDER_GATE_HOIST_MAX_RECORDS
+                                {
+                                    break;
+                                }
+                                let rec_base = hoisted_render_records.len();
+                                hoisted_render_records.extend(recs_k);
+                                hoisted_render_pass_offsets.push((k, g_k, rec_base, rec_count));
+                                actual_end = k + 1;
+                            }
+                            let batch_out_gpu = dispatch_render_gates_mtl4(
+                                &mut mtl4,
+                                &mut batch,
+                                ctx.gates_pso,
+                                &hoisted_render_records,
+                                &mut gate_table_bytes,
+                                &mut gate_records_count,
+                                &mut gate_dispatches_count,
+                            )?;
+                            for (k, g_k, rec_base, rec_count) in
+                                hoisted_render_pass_offsets.drain(..)
+                            {
+                                let slice_gpu = match batch_out_gpu {
+                                    Some(base) if rec_count > 0 => {
+                                        base + (rec_base * GATE_STRIDE) as u64
+                                    }
+                                    _ => 0,
+                                };
+                                hoisted_render_slices[k] = Some(HoistedRenderGateSlice {
+                                    gates: g_k,
+                                    out_gpu_slice: slice_gpu,
+                                    record_count: rec_count,
+                                    from_prior_hoist: batch_out_gpu.is_some() && k > pass_idx,
+                                });
+                            }
+                            hoisted_render_run_end = actual_end;
+                        }
+                        if let Some(slice) = hoisted_render_slices
+                            .get_mut(pass_idx)
+                            .and_then(Option::take)
+                        {
+                            let g_gpu = (slice.record_count > 0).then_some(slice.out_gpu_slice);
+                            (slice.gates, g_gpu, slice.from_prior_hoist)
+                        } else {
+                            let (gates, records) =
+                                collect_render_gate_records(rp, Some(prep.rt_size));
+                            let gated_gpu = dispatch_render_gates_mtl4(
+                                &mut mtl4,
+                                &mut batch,
+                                ctx.gates_pso,
+                                &records,
+                                &mut gate_table_bytes,
+                                &mut gate_records_count,
+                                &mut gate_dispatches_count,
+                            )?;
+                            (gates, gated_gpu, false)
+                        }
                     } else {
-                        let pso = ctx.gates_pso.ok_or(())?;
-                        let (cenc, _) = ensure_compute_enc_mtl4(
+                        let (gates, records) = collect_render_gate_records(rp, Some(prep.rt_size));
+                        let gated_gpu = dispatch_render_gates_mtl4(
                             &mut mtl4,
                             &mut batch,
-                            crate::mtl4::STAGE_DISPATCH,
-                            false,
-                        )?;
-                        let out_gpu = encode_render_gates_mtl4(
-                            &mut mtl4,
-                            cenc,
-                            pso,
+                            ctx.gates_pso,
                             &records,
                             &mut gate_table_bytes,
+                            &mut gate_records_count,
+                            &mut gate_dispatches_count,
                         )?;
-                        batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
-                        batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
-                        batch.cb_last_stages |= crate::mtl4::STAGE_DISPATCH;
-                        gate_records_count += records.len() as u64;
-                        gate_dispatches_count += 1;
-                        Some(out_gpu)
+                        (gates, gated_gpu, false)
                     };
                     if let Some(cenc) = batch.open_compute_enc.take() {
                         mtl4.close_encoder(cenc);
@@ -7547,7 +7851,7 @@ pub(super) fn execute_mtl4_submission(
                             );
                         } else if batch.pending_queue_render_only
                             && rr_frag_wait_enabled()
-                            && render_allows_rr_frag_wait(rp)
+                            && render_allows_rr_frag_wait_with_hoist(rp, allow_hoisted_indirect)
                         {
                             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                                 renc,

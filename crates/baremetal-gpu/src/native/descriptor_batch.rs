@@ -4,10 +4,14 @@ use super::*;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// `BAREMETAL_BATCH_DRAIN_SRV=1` (default off): drain General/typed-promote in `batch_tables_guest`.
+fn batch_drain_srv_for(val: Option<&std::ffi::OsStr>) -> bool {
+    val != Some(std::ffi::OsStr::new("0"))
+}
+
+/// `BAREMETAL_BATCH_DRAIN_SRV=0` disables draining General/typed-promote in `batch_tables_guest` (default on).
 fn batch_drain_srv_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_BATCH_DRAIN_SRV").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| batch_drain_srv_for(std::env::var_os("BAREMETAL_BATCH_DRAIN_SRV").as_deref()))
 }
 
 /// Reused scratch for [`NativeHost::batch_tables_guest`] (take/replace across submissions).
@@ -1028,7 +1032,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
                     // Zero-copy when every quick slot is runnable: skip scratch.runnable copy.
                     if typed.is_empty()
-                        && !drain_srv
                         && !quick
                             .iter()
                             .any(|(_, _, k)| matches!(k, Quick::General | Quick::VerifyForeign))
@@ -1097,7 +1100,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if drain_srv && !scratch.drain.is_empty() {
                         if self
-                            .drain_batch_srv(heap, &scratch.drain, dependencies)
+                            .drain_batch_srv(heap, &scratch.drain, dependencies, &mut scratch.blocked)
                             .is_err()
                         {
                             batch_all_covered = false;
@@ -1216,19 +1219,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Mark partial spans before clean spans so a larger overlapping partial span never
             // cuts out a clean sub-span marked in the same submission.
-            if scratch.ordered.is_empty() {
+            if scratch.ordered.is_empty() && scratch.blocked.is_empty() {
+                for span in &scratch.merged {
+                    let table = (heap.start, identity, span.start, span.end);
+                    self.clean_tables.mark(table, mark_deps);
+                }
+            } else if scratch.ordered.is_empty() {
                 for span in &hb.spans {
-                    if !merge_blocked {
-                        let first = scratch
-                            .blocked
-                            .partition_point(|bad| bad.end <= span.start);
-                        if scratch
-                            .blocked
-                            .get(first)
-                            .is_some_and(|bad| bad.start < span.end)
-                        {
-                            continue;
-                        }
+                    let first = scratch
+                        .blocked
+                        .partition_point(|bad| bad.end <= span.start);
+                    if scratch
+                        .blocked
+                        .get(first)
+                        .is_some_and(|bad| bad.start < span.end)
+                    {
+                        continue;
                     }
                     let table = (heap.start, identity, span.start, span.end);
                     self.clean_tables.mark(table, mark_deps);
@@ -1293,12 +1299,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.batch_guest_scratch.replace(scratch);
     }
 
-    /// Ordered `mirror_record_typed` drain; `Err(())` fail-closed if a slot errors or deps change.
+    /// Ordered `mirror_record_typed` drain; pushes individual slot errors into `blocked` and
+    /// fails closed (`Err(())`) if `batch_dependencies()` changed (twin creation / pool remap).
     fn drain_batch_srv(
         &self,
         heap: &NativeHeap<B>,
         slots: &[(usize, [u8; 12], bool)],
         dependencies: table_clean::Dependencies,
+        blocked: &mut Vec<Range<usize>>,
     ) -> Result<(), ()> {
         let res_gen = dependencies.resources;
         for &(index, record, promote) in slots {
@@ -1321,7 +1329,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         );
                     }
                 }
-                Err(_) => return Err(()),
+                Err(_) => {
+                    blocked.push(index..index + 1);
+                }
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors {
@@ -2059,10 +2069,12 @@ mod tests {
         heap.pending_mirror.borrow_mut().clear();
         host.mirror_cache.borrow_mut().clear();
 
+        let mut blocked = Vec::new();
         assert!(
-            host.drain_batch_srv(&heap, &drain, deps).is_ok(),
+            host.drain_batch_srv(&heap, &drain, deps, &mut blocked).is_ok(),
             "drain_srv must succeed when dependencies stay put"
         );
+        assert!(blocked.is_empty());
         for i in 0..N {
             assert_eq!(
                 host.backend.argument_words(&heap.heap, i),
@@ -3413,6 +3425,125 @@ mod tests {
     }
 
     #[test]
+    fn batch_drain_srv_defaults_on_and_zero_opts_out() {
+        use std::ffi::OsStr;
+        assert!(batch_drain_srv_for(None), "unset must default ON");
+        assert!(batch_drain_srv_for(Some(OsStr::new("1"))), "1 must be ON");
+        assert!(!batch_drain_srv_for(Some(OsStr::new("0"))), "0 must opt out");
+    }
+
+    #[test]
+    fn drain_batch_srv_isolates_single_slot_error_into_blocked_and_fails_closed_on_dep_change() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let host = NativeHost::new(Recording::default());
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        let mut slots = [0u32; 8 * 4];
+        let heap = host.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 4).unwrap();
+        // Slot 0: unmapped buffer -> mirror_record_typed returns Err (real production error).
+        // Slot 1: mapped buffer -> mirror_record_typed succeeds cleanly.
+        record(heap.start, View::Constant(0x8000_0000, 256));
+        record(heap.start + 32, View::Constant(0x7000_0200, 256));
+        let rec0 = super::super::record_at(heap.start);
+        let rec1 = super::super::record_at(heap.start + 32);
+
+        let deps = host.batch_dependencies();
+        let mut blocked = Vec::new();
+        assert!(
+            host.drain_batch_srv(&heap, &[(0, rec0, false), (1, rec1, false)], deps, &mut blocked).is_ok(),
+            "single slot Err must isolate into blocked instead of aborting whole heap"
+        );
+        assert_eq!(blocked, vec![0..1], "only failing slot 0 must be blocked");
+        assert!(heap.heap.borrow().contains_key(&1), "sibling slot 1 must still be mirrored");
+
+        // Fail closed when batch dependencies change (e.g. pool remap / twin creation).
+        let stale_deps = table_clean::Dependencies {
+            memory: deps.memory.wrapping_sub(1),
+            ..deps
+        };
+        let mut blocked2 = Vec::new();
+        assert!(
+            host.drain_batch_srv(&heap, &[(1, rec1, false)], stale_deps, &mut blocked2).is_err(),
+            "dependency mismatch must fail closed with Err(())"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_marks_merged_spans_clean_covering_all_overlapping_subspans() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 32;
+        let mut slots = [0u32; 8 * N];
+        let heap = host.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N).unwrap();
+        for i in 0..N as u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 8)],
+                ..Binding::default()
+            }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        // 8 overlapping/adjacent 8-slot sub-spans across 0..24 that merge into one 0..24 span.
+        for start in [0usize, 2, 4, 8, 10, 12, 14, 16] {
+            list.set_compute_root_table(0, &heap, start);
+            list.dispatch(1, 1, 1).unwrap();
+        }
+
+        let _scope = host.clean_tables.begin(true);
+        let deps = host.batch_dependencies();
+        let check = host.batch_tables(&[&list]);
+        assert!(check.all_clean_fast);
+        let id = Rc::as_ptr(&heap).cast();
+        // Every original overlapping sub-span AND the merged 0..24 span must be clean.
+        assert!(host.clean_tables.is_clean((heap.start, id, 0, 24), deps));
+        for start in [0usize, 2, 4, 8, 10, 12, 14, 16] {
+            assert!(
+                host.clean_tables.is_clean((heap.start, id, start, start + 8), deps),
+                "sub-span {start}..{} must be covered by merged clean mark",
+                start + 8
+            );
+        }
+        let _ = slots;
+    }
+
+    #[test]
     fn unmasked_bounded_table_typed_buffers_promotes_only_its_span_not_whole_heap() {
         use super::mirror_tests::Recording;
         use crate::descriptor::{View, record};
@@ -3599,14 +3730,11 @@ mod tests {
         heap.records.set(crate::native::list::Records::Owned);
 
         // Slot 0: constant buffer with warmed pool cache (settled by batch, so 0..16 is clean).
-        // Slot 24: uncached texture SRV (Quick::General -> blocked/ordered in 0..32, NOT in 0..16).
+        // Slot 24: unmapped buffer (stalls into blocked/ordered in 0..32, NOT in 0..16).
         record(heap.start, View::Constant(0x7100_0000, 256));
         assert_eq!(host.mirror(heap.start), Ok(true));
         record(heap.start + 32, View::Constant(0x7100_0100, 256));
-        let tex = Rc::new(777usize);
-        let tex_key = Rc::as_ptr(&tex) as usize;
-        host.register_texture(tex_key, &tex);
-        record(heap.start + 24 * 32, View::Shader(tex_key, None));
+        record(heap.start + 24 * 32, View::Constant(0x8000_0000, 256));
 
         // Dispatch 1 binds clean span 0..16; Dispatch 2 binds larger overlapping span 0..32 (blocked at 24).
         let pso_small = Rc::new(ComputePso {
@@ -3648,7 +3776,6 @@ mod tests {
             "0..32 must retain its ordered_slots range for slot 24"
         );
 
-        crate::descriptor::forget(tex_key);
         let _ = (slots, backing);
     }
 }

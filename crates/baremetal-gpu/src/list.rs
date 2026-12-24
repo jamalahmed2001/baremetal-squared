@@ -1551,7 +1551,7 @@ const _: () = assert!(size_of::<GlobalBarrier>() == 16);
 #[inline]
 fn global_barriers_order(gbs: &[GlobalBarrier]) -> bool {
     gbs.iter()
-        .any(|g| enhanced_access_orders(g.sync_before, g.access_before, g.access_after))
+        .any(|g| enhanced_access_orders(g.sync_before, g.sync_after, g.access_before, g.access_after))
 }
 
 #[cfg(target_os = "macos")]
@@ -1575,12 +1575,18 @@ const READ_ONLY_BARRIER_ACCESS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x
 /// Returns `true` when an enhanced barrier entry requires GPU ordering on Metal.
 ///
 /// Only strictly pure read-to-read transitions (both sides non-zero subsets of read-only access
-/// bits, excluding `COMMON = 0`, `NO_ACCESS`, and every write access) or `sync_before == 0` are
-/// elided; all RAW, WAR, WAW, and unknown/common transitions keep ordering.
+/// bits, excluding `COMMON = 0`, `NO_ACCESS`, and every write access) or `sync_before == 0` /
+/// `sync_after == 0` (`D3D12_BARRIER_SYNC_NONE`) are elided; all RAW, WAR, WAW, and unknown/common
+/// transitions keep ordering.
 #[cfg(target_os = "macos")]
 #[inline]
-fn enhanced_access_orders(sync_before: u32, access_before: u32, access_after: u32) -> bool {
-    if sync_before == 0 {
+fn enhanced_access_orders(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) -> bool {
+    if sync_before == 0 || sync_after == 0 {
         return false;
     }
     let pure_read = |a: u32| a != 0 && (a & !READ_ONLY_BARRIER_ACCESS) == 0;
@@ -1633,7 +1639,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         full_orders = true;
                         continue;
                     };
-                    if bbs.iter().any(|b| enhanced_access_orders(b.sync_before, b.access_before, b.access_after)) {
+                    if bbs.iter().any(|b| {
+                        enhanced_access_orders(
+                            b.sync_before,
+                            b.sync_after,
+                            b.access_before,
+                            b.access_after,
+                        )
+                    }) {
                         buf_orders = true;
                     }
                 }
@@ -1648,8 +1661,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         if (tb.flags & FLAG_DISCARD) != 0 {
                             has_aliasing = true;
                         }
-                        if enhanced_access_orders(tb.sync_before, tb.access_before, tb.access_after)
-                            || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
+                        if enhanced_access_orders(
+                            tb.sync_before,
+                            tb.sync_after,
+                            tb.access_before,
+                            tb.access_after,
+                        ) || (tb.sync_before != 0 && (tb.flags & FLAG_DISCARD) != 0)
                         {
                             full_orders = true;
                         }
@@ -2342,8 +2359,15 @@ mod tests {
         barrier_groups(list, 1, (&raw const g_buf_init).cast());
         assert_eq!(cmds_len(), 0);
 
+        let mut buf_sync_none_after = [0u8; 40];
+        buf_sync_none_after[..4].copy_from_slice(&8u32.to_le_bytes());
+        let g_buf_none_after = BarrierGroup { kind: 2, count: 1, barriers: buf_sync_none_after.as_ptr() };
+        barrier_groups(list, 1, (&raw const g_buf_none_after).cast());
+        assert_eq!(cmds_len(), 0, "sync_after == 0 (SYNC_NONE) must not emit a barrier");
+
         let mut buf_sync = [0u8; 40];
         buf_sync[..4].copy_from_slice(&8u32.to_le_bytes());
+        buf_sync[4..8].copy_from_slice(&8u32.to_le_bytes());
         let g_buf = BarrierGroup { kind: 2, count: 1, barriers: buf_sync.as_ptr() };
         barrier_groups(list, 1, (&raw const g_buf).cast());
         assert_eq!(cmds_len(), 1);
@@ -2583,18 +2607,20 @@ mod tests {
         const COMMON: u32 = 0;
         const NO_ACCESS: u32 = 0x8000_0000;
 
-        // Pure read -> read transitions need no Metal barrier.
-        assert!(!enhanced_access_orders(0x10, SRV, COPY_SRC));
-        assert!(!enhanced_access_orders(0x10, DSV_READ, SRV));
-        assert!(!enhanced_access_orders(0, UAV, SRV), "sync_before=0 never orders");
+        // Pure read -> read transitions and SYNC_NONE on either side need no Metal barrier.
+        assert!(!enhanced_access_orders(0x10, 0x10, SRV, COPY_SRC));
+        assert!(!enhanced_access_orders(0x10, 0x10, DSV_READ, SRV));
+        assert!(!enhanced_access_orders(0, 0x10, UAV, SRV), "sync_before=0 never orders");
+        assert!(!enhanced_access_orders(0x10, 0, UAV, SRV), "sync_after=0 never orders");
+        assert!(!enhanced_access_orders(0x10, 0, RT, COMMON), "sync_after=0 with COMMON never orders");
 
-        // RAW, WAR, WAW, COMMON, and NO_ACCESS must keep ordering.
-        assert!(enhanced_access_orders(0x10, UAV, SRV), "RAW must order");
-        assert!(enhanced_access_orders(0x10, SRV, UAV), "WAR must order");
-        assert!(enhanced_access_orders(0x10, RT, COPY_DST), "WAW must order");
-        assert!(enhanced_access_orders(0x10, COMMON, SRV), "COMMON before must order");
-        assert!(enhanced_access_orders(0x10, SRV, COMMON), "COMMON after must order");
-        assert!(enhanced_access_orders(0x10, NO_ACCESS, SRV), "NO_ACCESS must order");
+        // RAW, WAR, WAW, COMMON, and NO_ACCESS with non-zero sync on both sides must keep ordering.
+        assert!(enhanced_access_orders(0x10, 0x10, UAV, SRV), "RAW must order");
+        assert!(enhanced_access_orders(0x10, 0x10, SRV, UAV), "WAR must order");
+        assert!(enhanced_access_orders(0x10, 0x10, RT, COPY_DST), "WAW must order");
+        assert!(enhanced_access_orders(0x10, 0x10, COMMON, SRV), "COMMON before must order");
+        assert!(enhanced_access_orders(0x10, 0x10, SRV, COMMON), "COMMON after must order");
+        assert!(enhanced_access_orders(0x10, 0x10, NO_ACCESS, SRV), "NO_ACCESS must order");
     }
 
     #[cfg(target_os = "macos")]
@@ -2617,6 +2643,10 @@ mod tests {
         assert!(
             !global_barriers_order(&[gb(0, 0x10, UAV, SRV)]),
             "sync_before == 0 global barrier must not force full_orders"
+        );
+        assert!(
+            !global_barriers_order(&[gb(0x10, 0, UAV, SRV)]),
+            "sync_after == 0 global barrier must not force full_orders"
         );
         assert!(
             !global_barriers_order(&[gb(0x10, 0x10, SRV, COPY_SRC), gb(0x10, 0x10, DSV_READ, SRV)]),
