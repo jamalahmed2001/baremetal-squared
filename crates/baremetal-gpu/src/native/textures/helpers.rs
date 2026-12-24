@@ -250,8 +250,8 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
 /// them; until then the helpers are busy, and other callers do their work their own way.
 pub(crate) struct Detached {
     pool: &'static Pool,
-    _task_slot: Box<TaskSlot>,
-    _work: Box<dyn Fn() + Sync + Send>,
+    task_slot: *mut TaskSlot,
+    work: *mut (dyn Fn() + Sync + Send),
     _busy: MutexGuard<'static, ()>,
 }
 
@@ -259,6 +259,12 @@ impl Drop for Detached {
     fn drop(&mut self) {
         self.pool.wait_done();
         self.pool.task.store(std::ptr::null_mut(), Ordering::Release);
+        // SAFETY: `wait_done()` joined every helper and cleared `pool.task`, so we hold exclusive
+        // ownership of both raw allocations produced by `Box::into_raw` in `run_detached`.
+        unsafe {
+            drop(Box::from_raw(self.task_slot));
+            drop(Box::from_raw(self.work));
+        }
         let panicked = self.pool.panicked.load(Ordering::Acquire);
         assert!(!panicked || std::thread::panicking(), "a texture helper panicked");
     }
@@ -275,18 +281,19 @@ pub(crate) fn run_detached(
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
         Err(TryLockError::WouldBlock) => return Err(work),
     };
-    // SAFETY: only the lifetime changes. `Detached` owns `_task_slot` and `_work`, and its drop
-    // waits for every helper to finish before either box is dropped.
+    // Convert both boxes into raw pointers *before* publishing so moving `Detached` never moves a
+    // `Box` (`noalias`) while helpers concurrently dereference it.
+    let work_ptr = Box::into_raw(work);
+    // SAFETY: `Detached::drop` waits for every helper before reclaiming `task_slot` and `work`.
     let task = unsafe {
         std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
-            &*work as &(dyn Fn() + Sync),
+            work_ptr as *const (dyn Fn() + Sync),
         )
     };
-    let task_slot = Box::new(TaskSlot { work: task });
-    let slot_ptr = (&*task_slot as *const TaskSlot).cast_mut();
+    let slot_ptr = Box::into_raw(Box::new(TaskSlot { work: task }));
     let helpers = pool.helpers.load(Ordering::Acquire);
     pool.publish(slot_ptr, helpers);
-    Ok((Detached { pool, _task_slot: task_slot, _work: work, _busy: busy }, helpers))
+    Ok((Detached { pool, task_slot: slot_ptr, work: work_ptr, _busy: busy }, helpers))
 }
 
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
@@ -611,9 +618,12 @@ mod tests {
             "idle helpers should park on wake condvar after HELPER_SPIN"
         );
         let calls = AtomicUsize::new(0);
+        let caller_slow = std::thread::current().id();
         let slow_work = || {
             // Exercise caller `done` condvar fallback by sleeping longer than CALLER_SPIN on helpers.
-            if std::thread::current().id() != std::thread::current().id() {}
+            if std::thread::current().id() != caller_slow {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             calls.fetch_add(1, Ordering::Relaxed);
         };
         assert!(run(&slow_work));

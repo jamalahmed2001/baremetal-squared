@@ -7794,7 +7794,9 @@ pub(super) fn execute_mtl4_submission(
                                     gates: g_k,
                                     out_gpu_slice: slice_gpu,
                                     record_count: rec_count,
-                                    from_prior_hoist: batch_out_gpu.is_some() && k > pass_idx,
+                                    from_prior_hoist: batch_out_gpu.is_some()
+                                        && rec_count > 0
+                                        && k > pass_idx,
                                 });
                             }
                             hoisted_render_run_end = actual_end;
@@ -7853,6 +7855,13 @@ pub(super) fn execute_mtl4_submission(
                             && rr_frag_wait_enabled()
                             && render_allows_rr_frag_wait_with_hoist(rp, allow_hoisted_indirect)
                         {
+                            if allow_hoisted_indirect && gated_gpu.is_some() {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                    renc,
+                                    crate::mtl4::STAGE_DISPATCH,
+                                    crate::mtl4::STAGE_RENDER_ALL,
+                                );
+                            }
                             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                                 renc,
                                 crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE,
