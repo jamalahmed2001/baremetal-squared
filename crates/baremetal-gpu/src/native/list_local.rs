@@ -1663,7 +1663,9 @@ pub(super) fn build_segments(
 /// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
 pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
     let mut tables = Vec::new();
+    let mut last_heap: (*const (), bool) = (std::ptr::null(), false);
     let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                           last_heap: &mut (*const (), bool),
                            h: &Rc<NativeHeap<Metal>>,
                            slot: usize,
                            at: usize,
@@ -1671,11 +1673,24 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
         if h.kind == baremetal_backend::resources::HeapKind::Resource {
             let span = super::host::NativeHost::table_span(h, slot, at, binding);
             if !span.is_empty() {
-                tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
+                let ptr = Rc::as_ptr(h).cast::<()>();
+                let readable = if ptr == last_heap.0 {
+                    last_heap.1
+                } else {
+                    let r = t.host.records_readable_heap(h);
+                    *last_heap = (ptr, r);
+                    r
+                };
+                let entry = (h.start, span.start, span.end, readable);
+                if tables.last() != Some(&entry) {
+                    tables.push(entry);
+                }
             }
         }
     };
-    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>, list: &super::list::NativeList<Metal>| {
+    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                          last_heap: &mut (*const (), bool),
+                          list: &super::list::NativeList<Metal>| {
         for cmd in &list.cmds {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -1684,16 +1699,16 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             };
             for (slot, r) in root.iter().enumerate() {
                 if let Some(Root::Table(h, at)) = r {
-                    push_heap_table(tables, h, slot, *at, binding);
+                    push_heap_table(tables, last_heap, h, slot, *at, binding);
                 }
             }
         }
     };
     lists.each(|l| {
         for (seg_list, _) in &l.done {
-            push_list_cmds(&mut tables, seg_list);
+            push_list_cmds(&mut tables, &mut last_heap, seg_list);
         }
-        push_list_cmds(&mut tables, &l.list);
+        push_list_cmds(&mut tables, &mut last_heap, &l.list);
         for (_, _, fcmd) in &l.fast.cmds {
             let (roots, binding) = match fcmd {
                 FastCmd::Draw { pipe, roots, .. } => {
@@ -1707,13 +1722,13 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
                 if let FastRootEntry::Table(th_slot, at) = entry {
                     let h = l.fast.heaps[th_slot as usize].get(t);
-                    push_heap_table(&mut tables, h, slot, at, binding);
+                    push_heap_table(&mut tables, &mut last_heap, h, slot, at, binding);
                 }
             }
         }
     });
     for list in t.held.segments() {
-        push_list_cmds(&mut tables, list);
+        push_list_cmds(&mut tables, &mut last_heap, list);
     }
     t.host.resources_named_from_tables(tables)
 }

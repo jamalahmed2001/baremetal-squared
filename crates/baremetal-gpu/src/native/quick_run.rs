@@ -581,6 +581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool = None;
         let mut cache = None;
         let mut pool_chunks = None;
+        let mut foreign_miss = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
@@ -588,6 +589,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
         let mut image_mirrored_changed = false;
+        let mut local_miss_foreign = 0u64;
+        let mut local_miss_empty = 0u64;
         #[cfg(target_os = "macos")]
         let mut local_pool_last = 0u64;
         #[cfg(target_os = "macos")]
@@ -944,12 +947,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         self.remirror_foreign_difference(heap, index);
                     }
-                    self.count_quick(record, Some(reason), false); // keeps #[cfg(test)] counter
+                    match reason {
+                        Nothing::Foreign => {
+                            if super::ForeignMissCache::is_cacheable(&record) {
+                                foreign_miss
+                                    .get_or_insert_with(|| self.foreign_miss.borrow_mut())
+                                    .insert(&record);
+                            }
+                            local_miss_foreign += 1;
+                        }
+                        Nothing::Empty => {
+                            local_miss_empty += 1;
+                        }
+                        _ => {
+                            self.count_quick(record, Some(reason), false);
+                        }
+                    }
                 }
                 _ => break,
             }
             processed += 1;
         }
+        drop(foreign_miss);
         if !deferred_tables.is_empty() {
             flush_table_writes(
                 &deferred_tables,
@@ -968,6 +987,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if local_entry_hits != 0 {
             self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
         }
+        let local_zero_nothing = local_miss_foreign + local_miss_empty;
+        #[cfg(test)]
+        if local_zero_nothing != 0 {
+            self.quick_mirrored
+                .set(self.quick_mirrored.get() + local_zero_nothing);
+        }
         #[cfg(target_os = "macos")]
         if trace_mirrors {
             if processed != 0 {
@@ -981,6 +1006,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if local_pool_last != 0 {
                 frame_time::count(Metric::PoolLast, local_pool_last);
+            }
+            if local_zero_nothing != 0 {
+                let reason = if !self.cache_mirrors {
+                    mirror_cache::Miss::Disabled
+                } else {
+                    mirror_cache::Miss::Uncacheable
+                };
+                frame_time::count(reason.metric(), local_zero_nothing);
+                if local_miss_foreign != 0 {
+                    frame_time::count(Metric::MissForeign, local_miss_foreign);
+                }
+                if local_miss_empty != 0 {
+                    frame_time::count(Metric::MissEmpty, local_miss_empty);
+                }
+                frame_time::count(Metric::MirrorQuick, local_zero_nothing);
             }
         }
         processed

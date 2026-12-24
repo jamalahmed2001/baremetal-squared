@@ -325,6 +325,62 @@ impl Inner {
     }
 }
 
+/// A contiguous linear title-to-host mapping valid for the lifetime of a [`PoolReadView`].
+#[derive(Clone, Copy)]
+pub(in crate::native) struct LinearRange {
+    title_start: usize,
+    title_end: usize,
+    host_base: usize,
+}
+
+impl LinearRange {
+    #[inline(always)]
+    pub(in crate::native) fn ptr_for(&self, addr: usize, end: usize) -> Option<*const u8> {
+        (addr >= self.title_start && end <= self.title_end)
+            .then(|| (self.host_base + (addr - self.title_start)) as *const u8)
+    }
+}
+
+/// Read-locked view over [`PoolTable`] mappings shared across threads inside [`PoolTable::with_read_view`].
+pub(in crate::native) struct PoolReadView<'a>(&'a Inner);
+
+impl PoolReadView<'_> {
+    #[inline(always)]
+    pub(in crate::native) fn generation(&self) -> u64 {
+        self.0.generation
+    }
+
+    /// Resolves a contiguous linear mapping covering `[addr, addr + len)` under the already-held
+    /// read lock, returning the full maximal `[title_start, title_end)` run for caller TLB reuse.
+    #[inline]
+    pub(in crate::native) fn linear_range(&self, addr: u64, len: u64) -> Option<LinearRange> {
+        let (addr, len) = (
+            usize::try_from(addr).ok()?,
+            usize::try_from(len.max(1)).ok()?,
+        );
+        let (&at, m) = self.0.maps.range(..=addr).next_back()?;
+        if addr >= at + m.len {
+            return None;
+        }
+        let end = addr.checked_add(len)?;
+        let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
+        while end > title_end {
+            let next = self.0.maps.get(&title_end)?;
+            if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
+                return None;
+            }
+            title_end += next.len;
+            pool_end += next.len;
+        }
+        let pool = self.0.pools.get(&m.pool)?;
+        Some(LinearRange {
+            title_start: at,
+            title_end,
+            host_base: pool.base + m.offset,
+        })
+    }
+}
+
 static NEXT_POOL_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The title page to pool table. Thread safe: the observer is called from title threads.
@@ -478,6 +534,14 @@ impl PoolTable {
         }
         let pool = g.pools.get(&m.pool)?;
         Some(use_mapping(pool, (pool.base + m.offset + (addr - at)) as *const u8, mapped_at))
+    }
+
+    /// Runs `f` under one shared `PoolTable` read lock so batched/parallel callers can resolve
+    /// many ranges with a local TLB instead of re-acquiring the `RwLock` per range.
+    pub(in crate::native) fn with_read_view<T>(&self, f: impl FnOnce(&PoolReadView<'_>) -> T) -> T {
+        let g = self.read();
+        let view = PoolReadView(&g);
+        f(&view)
     }
 
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,

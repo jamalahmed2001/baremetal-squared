@@ -944,33 +944,110 @@ struct CachedTypedViewSpan {
     view_end: u64,
 }
 
-const VIEW_SPAN_CACHE_CAP: usize = 16_384;
+const VIEW_SPAN_CACHE_CAP: usize = 131_072;
+const SMALL_TYPED_VIEW_MAX_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct IndexedTypedView {
+    view_start: u64,
+    view_end: u64,
+    alloc_id: u32,
+    view_id: u32,
+}
+
+#[derive(Default)]
+struct CachedHeapSpanIndex {
+    heap_ptr: usize,
+    views_version: u64,
+    fail_closed: bool,
+    small: Vec<IndexedTypedView>,
+    small_prefix_max_end: Vec<u64>,
+    large: Vec<IndexedTypedView>,
+}
 
 /// Persistent per-`Metal` cache mapping `Dense` `view_token: u64` -> verified
-/// `MTLTextureTypeTextureBuffer` GPU byte span (`None` = non-typed or unresolvable, fail closed).
-/// Survives across passes without invalidation because every `ViewEntry` gets a globally unique
-/// monotonic token and every Metal `MTLTexture` view's `(buffer, offset, bytesPerRow)` is immutable.
+/// `MTLTextureTypeTextureBuffer` GPU byte span (`None` = non-typed or unresolvable, fail closed),
+/// plus an augmented sorted interval index (`O(log N + K)` worst-case even with giant >1 MiB
+/// views) rebuilt only when `Dense::views_version()` changes.
 #[derive(Default)]
 struct ViewSpanCache {
     entries: HashMap<u64, Option<CachedTypedViewSpan>>,
+    heap_index: CachedHeapSpanIndex,
 }
 
 impl ViewSpanCache {
-    #[inline]
-    fn get_or_classify(
+    fn ensure_heap_index(
         &mut self,
-        token: u64,
-        view: &super::TextureObject,
-    ) -> Option<CachedTypedViewSpan> {
-        if let Some(&cached) = self.entries.get(&token) {
-            return cached;
+        heap: &Heap,
+        dense: &crate::dense::Dense<super::DenseAlloc, super::TextureObject>,
+    ) {
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        let ver = dense.views_version();
+        if self.heap_index.heap_ptr == heap_ptr && self.heap_index.views_version == ver {
+            return;
         }
-        if self.entries.len() >= VIEW_SPAN_CACHE_CAP {
-            self.entries.clear();
+        self.heap_index.heap_ptr = heap_ptr;
+        self.heap_index.views_version = ver;
+        self.heap_index.fail_closed = false;
+        self.heap_index.small.clear();
+        self.heap_index.small_prefix_max_end.clear();
+        self.heap_index.large.clear();
+
+        let entries_map = &mut self.entries;
+        let small = &mut self.heap_index.small;
+        let large = &mut self.heap_index.large;
+        let mut fail_closed = false;
+        dense.for_each_alloc_id_with_views(|alloc_id, alloc, overflow, views| {
+            if alloc.is_texture {
+                return true;
+            }
+            if overflow {
+                fail_closed = true;
+                return false;
+            }
+            views.for_each_with_id(|view_id, token, view| {
+                let span = if let Some(&cached) = entries_map.get(&token) {
+                    cached
+                } else {
+                    if entries_map.len() >= VIEW_SPAN_CACHE_CAP {
+                        entries_map.clear();
+                    }
+                    let s = classify_typed_view_span(view);
+                    entries_map.insert(token, s);
+                    s
+                };
+                let Some(span) = span else {
+                    fail_closed = true;
+                    return false;
+                };
+                let entry = IndexedTypedView {
+                    view_start: span.view_start,
+                    view_end: span.view_end,
+                    alloc_id,
+                    view_id,
+                };
+                if span.view_end - span.view_start > SMALL_TYPED_VIEW_MAX_BYTES {
+                    large.push(entry);
+                } else {
+                    small.push(entry);
+                }
+                true
+            })
+        });
+        if fail_closed {
+            self.heap_index.fail_closed = true;
+            self.heap_index.small.clear();
+            self.heap_index.large.clear();
+            return;
         }
-        let span = classify_typed_view_span(view);
-        self.entries.insert(token, span);
-        span
+        small.sort_unstable_by_key(|e| e.view_start);
+        let pmax = &mut self.heap_index.small_prefix_max_end;
+        pmax.reserve(small.len());
+        let mut running_max = 0u64;
+        for e in small.iter() {
+            running_max = running_max.max(e.view_end);
+            pmax.push(running_max);
+        }
     }
 }
 
@@ -1002,13 +1079,12 @@ fn classify_typed_view_span(view: &super::TextureObject) -> Option<CachedTypedVi
 }
 
 /// Visit every live `MTLTextureTypeTextureBuffer` view in `heap` whose GPU byte range overlaps
-/// sorted, non-overlapping `written` intervals.
+/// sorted, non-overlapping `written` intervals in `O(|written| * (log N + K) + |large|)` time.
 ///
-/// Uses `Dense`'s O(1)-maintained `allocs_with_views` list and `ViewSpanCache`:
-/// - Skips standalone/child textures (`alloc.is_texture == true`) in 1 bool check.
-/// - Skips non-overlapping `MTLBuffer` pools (and all their views) in 1 binary search.
-/// - Fails closed (`false`) on non-dense heaps with live typed views, multi-owner overflow,
-///   non-`TypeTextureBuffer` buffer views, or if `visit` returns `false`.
+/// Uses `ViewSpanCache::ensure_heap_index` (rebuilt only when `Dense::views_version()` changes),
+/// avoiding per-barrier linear scans and ObjC message sends. Fails closed (`false`) on non-dense
+/// heaps with live typed views, multi-owner overflow, non-`TypeTextureBuffer` buffer views, or if
+/// `visit` returns `false`.
 fn for_each_heap_overlapping_typed_views(
     heap: &Heap,
     written: &[(u64, u64)],
@@ -1022,33 +1098,49 @@ fn for_each_heap_overlapping_typed_views(
         return heap.typed_views.get() == 0;
     };
     let dense = dense_cell.borrow();
-    dense.for_each_alloc_with_views(|_, alloc, overflow, views| {
-        if alloc.is_texture {
-            return true;
-        }
-        if overflow {
-            return false;
-        }
-        let Some((first_token, first_view)) = views.first() else {
-            return true;
-        };
-        let Some(first_span) = view_spans.get_or_classify(first_token, first_view) else {
-            return false;
-        };
-        if !overlaps_sorted(written, first_span.buf_start, first_span.buf_end) {
-            return true;
-        }
-        views.for_each(|token, view| {
-            let Some(span) = view_spans.get_or_classify(token, view) else {
+    view_spans.ensure_heap_index(heap, &dense);
+    let idx = &view_spans.heap_index;
+    if idx.fail_closed {
+        return false;
+    }
+    for &e in &idx.large {
+        if overlaps_sorted(written, e.view_start, e.view_end) {
+            let Some((alloc, view)) = dense.alloc_and_view(e.alloc_id, e.view_id) else {
                 return false;
             };
-            if overlaps_sorted(written, span.view_start, span.view_end) {
-                visit(&alloc.res, view)
-            } else {
-                true
+            if !visit(&alloc.res, view) {
+                return false;
             }
-        })
-    })
+        }
+    }
+    if idx.small.is_empty() {
+        return true;
+    }
+    for (wi, &(w_start, w_end)) in written.iter().enumerate() {
+        if w_start >= w_end {
+            continue;
+        }
+        let min_start = w_start.saturating_sub(SMALL_TYPED_VIEW_MAX_BYTES);
+        let lo = idx.small.partition_point(|e| e.view_start <= min_start);
+        let mut i = idx.small.partition_point(|e| e.view_start < w_end);
+        while i > lo && idx.small_prefix_max_end[i - 1] > w_start {
+            i -= 1;
+            let e = idx.small[i];
+            if e.view_end > w_start
+                && (wi == 0
+                    || e.view_start >= written[wi - 1].1
+                    || !overlaps_sorted(&written[..wi], e.view_start, e.view_end))
+            {
+                let Some((alloc, view)) = dense.alloc_and_view(e.alloc_id, e.view_id) else {
+                    return false;
+                };
+                if !visit(&alloc.res, view) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Reusable per-pass scratch owned by `Metal` so `plan_pass` avoids allocating fresh `HashMap`

@@ -1214,26 +1214,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 scratch.ordered.sort_unstable();
                 scratch.ordered.dedup();
             }
-            for span in &hb.spans {
-                if !merge_blocked {
-                    let first = scratch
-                        .blocked
-                        .partition_point(|bad| bad.end <= span.start);
-                    if scratch
-                        .blocked
-                        .get(first)
-                        .is_some_and(|bad| bad.start < span.end)
-                    {
-                        continue;
+            // Mark partial spans before clean spans so a larger overlapping partial span never
+            // cuts out a clean sub-span marked in the same submission.
+            if scratch.ordered.is_empty() {
+                for span in &hb.spans {
+                    if !merge_blocked {
+                        let first = scratch
+                            .blocked
+                            .partition_point(|bad| bad.end <= span.start);
+                        if scratch
+                            .blocked
+                            .get(first)
+                            .is_some_and(|bad| bad.start < span.end)
+                        {
+                            continue;
+                        }
                     }
-                }
-                let table = (heap.start, identity, span.start, span.end);
-                let typed = scratch.ordered.partition_point(|&i| i < span.start)
-                    ..scratch.ordered.partition_point(|&i| i < span.end);
-                if typed.is_empty() {
+                    let table = (heap.start, identity, span.start, span.end);
                     self.clean_tables.mark(table, mark_deps);
-                } else {
-                    self.clean_tables.mark_partial(table, mark_deps, typed);
+                }
+            } else {
+                for pass in 0..2 {
+                    for span in &hb.spans {
+                        if !merge_blocked {
+                            let first = scratch
+                                .blocked
+                                .partition_point(|bad| bad.end <= span.start);
+                            if scratch
+                                .blocked
+                                .get(first)
+                                .is_some_and(|bad| bad.start < span.end)
+                            {
+                                continue;
+                            }
+                        }
+                        let typed = scratch.ordered.partition_point(|&i| i < span.start)
+                            ..scratch.ordered.partition_point(|&i| i < span.end);
+                        if pass == 0 && !typed.is_empty() {
+                            let table = (heap.start, identity, span.start, span.end);
+                            self.clean_tables.mark_partial(table, mark_deps, typed);
+                        } else if pass == 1 && typed.is_empty() {
+                            let table = (heap.start, identity, span.start, span.end);
+                            self.clean_tables.mark(table, mark_deps);
+                        }
+                    }
                 }
             }
             if !scratch.ordered.is_empty() {
@@ -3539,4 +3563,92 @@ mod tests {
         let _ = slots;
     }
 
+    #[test]
+    fn overlapping_partial_and_clean_spans_preserve_clean_subspan() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let mut host = NativeHost::new(Recording::default());
+        host.descriptor_batch = Mode::On;
+        host.guest_mode = PrepMode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        let mut backing = vec![0u8; 65536];
+        host.memory.mapped(
+            0x7100_0000,
+            backing.len(),
+            &PoolInfo {
+                id: 1,
+                base: backing.as_mut_ptr() as usize,
+                len: backing.len(),
+                memory_entry: None,
+            },
+            0,
+        );
+        host.refresh_spans();
+        let mut slots = [0u32; 8 * 32];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 32)
+            .unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+
+        // Slot 0: constant buffer with warmed pool cache (settled by batch, so 0..16 is clean).
+        // Slot 24: uncached texture SRV (Quick::General -> blocked/ordered in 0..32, NOT in 0..16).
+        record(heap.start, View::Constant(0x7100_0000, 256));
+        assert_eq!(host.mirror(heap.start), Ok(true));
+        record(heap.start + 32, View::Constant(0x7100_0100, 256));
+        let tex = Rc::new(777usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        host.register_texture(tex_key, &tex);
+        record(heap.start + 24 * 32, View::Shader(tex_key, None));
+
+        // Dispatch 1 binds clean span 0..16; Dispatch 2 binds larger overlapping span 0..32 (blocked at 24).
+        let pso_small = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding { table_entries: vec![(0, 16)], ..Binding::default() }),
+        });
+        let pso_large = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding { table_entries: vec![(0, 32)], ..Binding::default() }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso_small);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+        list.set_compute_pipeline(&pso_large);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let _check = host.batch_tables(&[&list]);
+        let deps = host.batch_dependencies();
+        let id = Rc::as_ptr(&heap).cast::<()>();
+        // Clean sub-range 2..10 inside 0..16 must remain clean even though 0..32 was marked partial!
+        assert!(
+            host.clean_tables.is_clean((heap.start, id, 2, 10), deps),
+            "overlapping mark_partial(0..32) must not cut clean sub-range 0..16"
+        );
+        assert!(
+            !host.clean_tables.is_clean((heap.start, id, 0, 32), deps),
+            "0..32 with blocked slot 24 must stay partial"
+        );
+        assert!(
+            host.clean_tables
+                .ordered_slots((heap.start, id, 0, 32), deps)
+                .is_some(),
+            "0..32 must retain its ordered_slots range for slot 24"
+        );
+
+        crate::descriptor::forget(tex_key);
+        let _ = (slots, backing);
+    }
 }

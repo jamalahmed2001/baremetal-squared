@@ -50,6 +50,8 @@ trait ByteSource {
     fn read_u64(&self, off: usize) -> u64;
     fn read_u32(&self, off: usize) -> u32;
     fn read_u8(&self, off: usize) -> u8;
+    #[inline(always)]
+    fn acquire_fence(&self) {}
 }
 
 struct SliceSource<'a>(&'a [u8]);
@@ -129,6 +131,11 @@ impl ByteSource for VolatilePtrSource {
         // SAFETY: caller guarantees `ptr..ptr+len` is mapped readable.
         unsafe { self.ptr.add(off).read_volatile() }
     }
+
+    #[inline(always)]
+    fn acquire_fence(&self) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -185,47 +192,94 @@ unsafe fn hash_source_crc<S: ByteSource>(src: &S, descriptor_stride: Option<usiz
     if let Some(stride) = descriptor_stride.filter(|&s| s > 0) {
         let mut off = 0usize;
         let step2 = stride.saturating_mul(2);
+        // Batch 8 pairs (16 slots) per tile so at most one Acquire fence fires per 16 slots
+        // instead of per direct-guest slot, while keeping the exact same CRC pair-lane digest.
+        const TILE_PAIRS: usize = 8;
+        let mut tile_lo = [0u64; TILE_PAIRS * 2];
+        let mut tile_hi = [0u32; TILE_PAIRS * 2];
+        let mut tile_chk = [0u32; TILE_PAIRS * 2];
+        let mut tile_dg = [false; TILE_PAIRS * 2];
         while off.saturating_add(stride).saturating_add(12) <= len {
-            let lo0 = src.read_u64(off);
-            let hi0 = src.read_u32(off + 8);
-            c0 = __crc32cd(c0, lo0);
-            c1 = __crc32d(c1, lo0);
-            c0 = __crc32cw(c0, hi0);
-            c1 = __crc32w(c1, hi0);
-            if is_direct_guest_lo(lo0) && off + 32 <= len {
-                let chk0 = src.read_u32(off + 12);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                let t0 = src.read_u64(off + 16);
-                let t1 = src.read_u64(off + 24);
-                c0 = __crc32cw(c0, chk0);
-                c1 = __crc32w(c1, chk0);
-                c0 = __crc32cd(c0, t0);
-                c1 = __crc32d(c1, t0);
-                c0 = __crc32cd(c0, t1);
-                c1 = __crc32d(c1, t1);
+            let mut pairs = 0usize;
+            let mut any_dg = false;
+            let mut p = off;
+            while pairs < TILE_PAIRS && p.saturating_add(stride).saturating_add(12) <= len {
+                let lo0 = src.read_u64(p);
+                let hi0 = src.read_u32(p + 8);
+                let dg0 = is_direct_guest_lo(lo0) && p + 32 <= len;
+                let chk0 = if dg0 {
+                    any_dg = true;
+                    src.read_u32(p + 12)
+                } else {
+                    0
+                };
+                let s1 = p + stride;
+                let lo1 = src.read_u64(s1);
+                let hi1 = src.read_u32(s1 + 8);
+                let dg1 = is_direct_guest_lo(lo1) && s1 + 32 <= len;
+                let chk1 = if dg1 {
+                    any_dg = true;
+                    src.read_u32(s1 + 12)
+                } else {
+                    0
+                };
+                let i = pairs * 2;
+                tile_lo[i] = lo0;
+                tile_hi[i] = hi0;
+                tile_chk[i] = chk0;
+                tile_dg[i] = dg0;
+                tile_lo[i + 1] = lo1;
+                tile_hi[i + 1] = hi1;
+                tile_chk[i + 1] = chk1;
+                tile_dg[i + 1] = dg1;
+                pairs += 1;
+                p += step2;
             }
-
-            let s1 = off + stride;
-            let lo1 = src.read_u64(s1);
-            let hi1 = src.read_u32(s1 + 8);
-            d0 = __crc32cd(d0, lo1);
-            d1 = __crc32d(d1, lo1);
-            d0 = __crc32cw(d0, hi1);
-            d1 = __crc32w(d1, hi1);
-            if is_direct_guest_lo(lo1) && s1 + 32 <= len {
-                let chk1 = src.read_u32(s1 + 12);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                let t0 = src.read_u64(s1 + 16);
-                let t1 = src.read_u64(s1 + 24);
-                d0 = __crc32cw(d0, chk1);
-                d1 = __crc32w(d1, chk1);
-                d0 = __crc32cd(d0, t0);
-                d1 = __crc32d(d1, t0);
-                d0 = __crc32cd(d0, t1);
-                d1 = __crc32d(d1, t1);
+            if any_dg {
+                src.acquire_fence();
             }
+            let mut p = off;
+            for k in 0..pairs {
+                let i = k * 2;
+                let lo0 = tile_lo[i];
+                let hi0 = tile_hi[i];
+                c0 = __crc32cd(c0, lo0);
+                c1 = __crc32d(c1, lo0);
+                c0 = __crc32cw(c0, hi0);
+                c1 = __crc32w(c1, hi0);
+                if tile_dg[i] {
+                    let chk0 = tile_chk[i];
+                    let t0 = src.read_u64(p + 16);
+                    let t1 = src.read_u64(p + 24);
+                    c0 = __crc32cw(c0, chk0);
+                    c1 = __crc32w(c1, chk0);
+                    c0 = __crc32cd(c0, t0);
+                    c1 = __crc32d(c1, t0);
+                    c0 = __crc32cd(c0, t1);
+                    c1 = __crc32d(c1, t1);
+                }
 
-            off += step2;
+                let s1 = p + stride;
+                let lo1 = tile_lo[i + 1];
+                let hi1 = tile_hi[i + 1];
+                d0 = __crc32cd(d0, lo1);
+                d1 = __crc32d(d1, lo1);
+                d0 = __crc32cw(d0, hi1);
+                d1 = __crc32w(d1, hi1);
+                if tile_dg[i + 1] {
+                    let chk1 = tile_chk[i + 1];
+                    let t0 = src.read_u64(s1 + 16);
+                    let t1 = src.read_u64(s1 + 24);
+                    d0 = __crc32cw(d0, chk1);
+                    d1 = __crc32w(d1, chk1);
+                    d0 = __crc32cd(d0, t0);
+                    d1 = __crc32d(d1, t0);
+                    d0 = __crc32cd(d0, t1);
+                    d1 = __crc32d(d1, t1);
+                }
+                p += step2;
+            }
+            off = p;
         }
         if off + 12 <= len {
             let lo = src.read_u64(off);
@@ -236,7 +290,7 @@ unsafe fn hash_source_crc<S: ByteSource>(src: &S, descriptor_stride: Option<usiz
             c1 = __crc32w(c1, hi);
             if is_direct_guest_lo(lo) && off + 32 <= len {
                 let chk = src.read_u32(off + 12);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                src.acquire_fence();
                 let t0 = src.read_u64(off + 16);
                 let t1 = src.read_u64(off + 24);
                 c0 = __crc32cw(c0, chk);
@@ -326,7 +380,7 @@ fn hash_source_fx<S: ByteSource>(src: &S, descriptor_stride: Option<usize>) -> u
             h0 = fx_fold(h0, hi0);
             if is_direct_guest_lo(lo0) && off + 32 <= len {
                 let chk0 = u64::from(src.read_u32(off + 12));
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                src.acquire_fence();
                 h0 = fx_fold(h0, chk0);
                 h0 = fx_fold(h0, src.read_u64(off + 16));
                 h0 = fx_fold(h0, src.read_u64(off + 24));
@@ -339,7 +393,7 @@ fn hash_source_fx<S: ByteSource>(src: &S, descriptor_stride: Option<usize>) -> u
             h1 = fx_fold(h1, hi1);
             if is_direct_guest_lo(lo1) && s1 + 32 <= len {
                 let chk1 = u64::from(src.read_u32(s1 + 12));
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                src.acquire_fence();
                 h1 = fx_fold(h1, chk1);
                 h1 = fx_fold(h1, src.read_u64(s1 + 16));
                 h1 = fx_fold(h1, src.read_u64(s1 + 24));
@@ -353,7 +407,7 @@ fn hash_source_fx<S: ByteSource>(src: &S, descriptor_stride: Option<usize>) -> u
             h0 = fx_fold(h0, u64::from(src.read_u32(off + 8)));
             if is_direct_guest_lo(lo) && off + 32 <= len {
                 let chk = u64::from(src.read_u32(off + 12));
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                src.acquire_fence();
                 h0 = fx_fold(h0, chk);
                 h0 = fx_fold(h0, src.read_u64(off + 16));
                 h0 = fx_fold(h0, src.read_u64(off + 24));
@@ -425,8 +479,41 @@ unsafe fn hash_observed_ptr(
     hash_observed_source(&src, descriptor_stride)
 }
 
-fn hash_title_range(
-    memory: &PoolTable,
+#[derive(Default)]
+struct RangeTlb {
+    entries: [Option<crate::native::memory::LinearRange>; 4],
+    next: usize,
+}
+
+impl RangeTlb {
+    #[inline(always)]
+    fn lookup(
+        &mut self,
+        view: &crate::native::memory::PoolReadView<'_>,
+        address: u64,
+        len: usize,
+    ) -> Option<*const u8> {
+        let addr_u = usize::try_from(address).ok()?;
+        let end_u = addr_u.checked_add(len.max(1))?;
+        for entry in &self.entries {
+            if let Some(r) = entry
+                && let Some(ptr) = r.ptr_for(addr_u, end_u)
+            {
+                return Some(ptr);
+            }
+        }
+        let range = view.linear_range(address, len as u64)?;
+        let slot = self.next & 3;
+        self.next = self.next.wrapping_add(1);
+        self.entries[slot] = Some(range);
+        range.ptr_for(addr_u, end_u)
+    }
+}
+
+#[inline]
+fn hash_title_range_in_view(
+    view: &crate::native::memory::PoolReadView<'_>,
+    tlb: &mut RangeTlb,
     address: u64,
     len: usize,
     descriptor_stride: Option<usize>,
@@ -435,12 +522,10 @@ fn hash_title_range(
     if len == 0 || address == 0 {
         return None;
     }
-    if let Some(hash) = memory.with_linear_mapping(address, len as u64, |_, ptr, _| {
-        // SAFETY: `with_linear_mapping` holds `PoolTable`'s read lock over a linear mapping
-        // covering `ptr..ptr + len`; volatile reads handle concurrent title stores safely.
-        unsafe { hash_observed_ptr(ptr, len, descriptor_stride) }
-    }) {
-        return Some(hash);
+    if let Some(ptr) = tlb.lookup(view, address, len) {
+        // SAFETY: `view` holds `PoolTable`'s read lock over a linear mapping covering
+        // `ptr..ptr + len`; volatile reads handle concurrent title stores safely.
+        return Some(unsafe { hash_observed_ptr(ptr, len, descriptor_stride) });
     }
     scratch.resize(len, 0);
     #[cfg(target_os = "macos")]
@@ -481,15 +566,16 @@ impl Observations {
         }
     }
 
-    fn validate_one(
+    #[inline]
+    fn validate_one_in_view(
         range: &Observed,
-        memory: &PoolTable,
+        view: &crate::native::memory::PoolReadView<'_>,
+        tlb: &mut RangeTlb,
         scratch: &mut Vec<u8>,
     ) -> Option<Option<u64>> {
-        #[cfg(test)]
-        TEST_READS.with(|reads| reads.set(reads.get() + 1));
-        let current = hash_title_range(
-            memory,
+        let current = hash_title_range_in_view(
+            view,
+            tlb,
             range.address,
             range.len,
             range.descriptor_stride,
@@ -498,9 +584,10 @@ impl Observations {
         (current != range.hash).then_some(current)
     }
 
-    fn unchanged(
+    fn unchanged_with_gen(
         &self,
         memory: &PoolTable,
+        expected_gen: Option<u64>,
         generation: u64,
         buffer_generation: u64,
         scratch: &mut Vec<u8>,
@@ -509,50 +596,97 @@ impl Observations {
         if self.conflict && !check {
             return false;
         }
-        if !check && self.ranges.len() >= 64 {
-            let next = AtomicUsize::new(0);
-            let mismatch = std::sync::atomic::AtomicBool::new(false);
-            let ranges = &self.ranges;
-            let work = || {
-                let mut local_scratch = Vec::new();
-                loop {
-                    if mismatch.load(Relaxed) {
-                        break;
-                    }
-                    let idx = next.fetch_add(1, Relaxed);
-                    let Some(range) = ranges.get(idx) else { break };
-                    if Self::validate_one(range, memory, &mut local_scratch).is_some() {
-                        mismatch.store(true, Relaxed);
-                        break;
-                    }
-                }
-            };
-            if !helpers::run(&work) {
-                work();
+        // Hold one shared PoolTable read lock across the whole validation pass so parallel
+        // workers never bounce on RwLock refcounts and mappings stay frozen for the entire check.
+        memory.with_read_view(|view| {
+            if let Some(want) = expected_gen
+                && view.generation() != want
+            {
+                return false;
             }
-            return !mismatch.load(Relaxed);
-        }
-        let mut unchanged = !self.conflict;
-        for range in &self.ranges {
-            if let Some(current) = Self::validate_one(range, memory, scratch) {
-                if !check {
-                    return false;
+            if !check && self.ranges.len() >= 16 {
+                let ranges = &self.ranges;
+                let chunk = (ranges.len() / 12).clamp(4, 32);
+                let next = AtomicUsize::new(0);
+                let mismatch = std::sync::atomic::AtomicBool::new(false);
+                #[cfg(test)]
+                let worker_reads = AtomicUsize::new(0);
+                let work = || {
+                    let mut tlb = RangeTlb::default();
+                    let mut local_scratch = Vec::new();
+                    #[cfg(test)]
+                    let mut local_reads = 0usize;
+                    loop {
+                        if mismatch.load(Relaxed) {
+                            break;
+                        }
+                        let start = next.fetch_add(chunk, Relaxed);
+                        if start >= ranges.len() {
+                            break;
+                        }
+                        let end = (start + chunk).min(ranges.len());
+                        for range in &ranges[start..end] {
+                            #[cfg(test)]
+                            {
+                                local_reads += 1;
+                            }
+                            if Self::validate_one_in_view(range, view, &mut tlb, &mut local_scratch)
+                                .is_some()
+                            {
+                                mismatch.store(true, Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    if local_reads != 0 {
+                        worker_reads.fetch_add(local_reads, Relaxed);
+                    }
+                };
+                if !helpers::run(&work) {
+                    work();
                 }
-                unchanged = false;
-                tracing::info!(
-                    source = if range.descriptor_stride.is_some() { "descriptor" } else { "buffer" },
-                    address = range.address,
-                    source_len = range.len,
-                    old_hash = ?range.hash,
-                    new_hash = ?current,
-                    memory_generation = generation,
-                    buffer_generation,
-                    frame = crate::frame::current(),
-                    "off-lock bake source changed"
-                );
+                #[cfg(test)]
+                TEST_READS.with(|reads| reads.set(reads.get() + worker_reads.load(Relaxed)));
+                return !mismatch.load(Relaxed);
             }
-        }
-        unchanged
+            let mut tlb = RangeTlb::default();
+            let mut unchanged = !self.conflict;
+            for range in &self.ranges {
+                #[cfg(test)]
+                TEST_READS.with(|reads| reads.set(reads.get() + 1));
+                if let Some(current) = Self::validate_one_in_view(range, view, &mut tlb, scratch) {
+                    if !check {
+                        return false;
+                    }
+                    unchanged = false;
+                    tracing::info!(
+                        source = if range.descriptor_stride.is_some() { "descriptor" } else { "buffer" },
+                        address = range.address,
+                        source_len = range.len,
+                        old_hash = ?range.hash,
+                        new_hash = ?current,
+                        memory_generation = generation,
+                        buffer_generation,
+                        frame = crate::frame::current(),
+                        "off-lock bake source changed"
+                    );
+                }
+            }
+            unchanged
+        })
+    }
+
+    #[cfg(test)]
+    fn unchanged(
+        &self,
+        memory: &PoolTable,
+        generation: u64,
+        buffer_generation: u64,
+        scratch: &mut Vec<u8>,
+        check: bool,
+    ) -> bool {
+        self.unchanged_with_gen(memory, None, generation, buffer_generation, scratch, check)
     }
 }
 
@@ -990,12 +1124,20 @@ pub(in crate::native) fn apply(
     apply_mode(title, lists, packet, record_mode())
 }
 
+fn shape_matches(list: &MetalList, expected: &Shape) -> bool {
+    list.packet_epoch == expected.0
+        && list.fast.bake_draw_count() == expected.2
+        && segments(list)
+            .map(|(segment, _)| segment.cmds.len())
+            .eq(expected.1.iter().copied())
+}
+
 fn list_shapes_match(lists: &Lists<'_>, pieces: &[Piece]) -> bool {
     let mut i = 0;
     let mut ok = true;
     lists.each(|list| {
         if ok {
-            if pieces.get(i).is_none_or(|piece| shape(list) != piece.shape) {
+            if pieces.get(i).is_none_or(|piece| !shape_matches(list, &piece.shape)) {
                 ok = false;
             }
             i += 1;
@@ -1021,19 +1163,30 @@ fn apply_mode(
     }
     let check = mode == RecordMode::Check;
     let mut scratch = Vec::new();
-    let unchanged = packet.observations.unchanged(
-        &packet.snapshot.memory,
-        packet.snapshot.memory_epoch,
-        packet.snapshot.resource_epoch,
-        &mut scratch,
-        check,
-    );
+    let mut validate = || {
+        packet.observations.unchanged_with_gen(
+            &packet.snapshot.memory,
+            Some(packet.snapshot.memory_epoch),
+            packet.snapshot.memory_epoch,
+            packet.snapshot.resource_epoch,
+            &mut scratch,
+            check,
+        )
+    };
+    let unchanged = if !check
+        && packet.observations.ranges.len() >= 16
+        && crate::native::offlock_prep::unlock_enabled()
+    {
+        crate::native::glue::with_title_unlocked(validate)
+    } else {
+        validate()
+    };
     if !unchanged && !check {
         // The caller runs the ordered scan while it still owns TITLE.
         return false;
     }
     // Pool mappings can change outside TITLE. Do not publish a packet if they changed
-    // while validation was reading its ranges.
+    // after validation released the PoolTable read lock.
     if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
         return false;
     }
@@ -1117,11 +1270,14 @@ fn combine(
             .chain(piece.sources.keys().copied())
             .chain(piece.dispatches.keys().copied())
         {
+            if heaps.contains_key(&key) {
+                continue;
+            }
             let (heap, index) = title.host.heap_at(key.start)?;
             if index != 0 || !key.matches(heap.as_ref()) {
                 return None;
             }
-            heaps.entry(key).or_insert(heap);
+            heaps.insert(key, heap);
         }
         for (part, sources) in [(&mut draws, piece.sources), (&mut dispatches, piece.dispatches)] {
             for (heap, (indices, name, n)) in sources {
@@ -1396,5 +1552,93 @@ mod tests {
                 assert!(obs.unchanged(&mem, 1, 1, &mut scratch, false));
             }
         }
+    }
+
+    #[test]
+    fn tiled_crc_and_read_view_tlb_match_slice_hash_across_direct_guest_and_24_ranges() {
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_backend::guest_descriptor::{VIEW_TAG, buffer_dword3, checked_words};
+
+        // 20 consecutive 32-byte slots (1 full 16-slot tile + 2 pairs) + 24 CBV ranges across 2 pools.
+        let mut backing_a = vec![0u8; 8192];
+        let mut backing_b = vec![0u8; 8192];
+        for (i, b) in backing_a.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(19).wrapping_add(7)) as u8;
+        }
+        for (i, b) in backing_b.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(43).wrapping_add(3)) as u8;
+        }
+        let va_a: u64 = 0x6200_0000;
+        let va_b: u64 = 0x6300_0000;
+        // Write direct-guest headers into slots 0, 7, 15 (first tile) and 16, 19 (second tile).
+        for slot in [0usize, 7, 15, 16, 19] {
+            let v = [
+                (va_b + slot as u64 * 64) as u32,
+                ((va_b + slot as u64 * 64) >> 32) as u32,
+                64,
+                buffer_dword3(true),
+            ];
+            let tail = checked_words([crate::descriptor::DIRECT_GUEST_INDEX, slot as u32 + 1], v);
+            let words = [
+                VIEW_TAG,
+                crate::descriptor::DIRECT_GUEST_INDEX,
+                slot as u32 + 1,
+                tail[0],
+                tail[1],
+                tail[2],
+                tail[3],
+                tail[4],
+            ];
+            for (w_i, w) in words.iter().enumerate() {
+                backing_a[slot * 32 + w_i * 4..slot * 32 + (w_i + 1) * 4]
+                    .copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let pool_a = PoolInfo { id: 1, base: backing_a.as_ptr() as usize, len: backing_a.len(), memory_entry: None };
+        let pool_b = PoolInfo { id: 2, base: backing_b.as_ptr() as usize, len: backing_b.len(), memory_entry: None };
+        let mem = PoolTable::default();
+        mem.pool_created(&pool_a);
+        mem.pool_created(&pool_b);
+        mem.mapped(va_a as usize, backing_a.len(), &pool_a, 0);
+        mem.mapped(va_b as usize, backing_b.len(), &pool_b, 0);
+        let mem_gen = mem.generation();
+
+        let mut obs = Observations::default();
+        // 20-slot descriptor range (640B) + 24 CBV ranges alternating across pool_a and pool_b (>= 16 parallel).
+        obs.record(va_a, &backing_a[0..20 * 32], true, Some(32));
+        for k in 0..24usize {
+            let off = 1024 + k * 64;
+            if k % 2 == 0 {
+                obs.record(va_a + off as u64, &backing_a[off..off + 64], true, None);
+            } else {
+                obs.record(va_b + off as u64, &backing_b[off..off + 64], true, None);
+            }
+        }
+        assert_eq!(obs.ranges.len(), 25);
+
+        let mut scratch = Vec::new();
+        assert!(obs.unchanged_with_gen(&mem, Some(mem_gen), mem_gen, 1, &mut scratch, false));
+        assert!(
+            !obs.unchanged_with_gen(&mem, Some(mem_gen + 1), mem_gen, 1, &mut scratch, false),
+            "mismatched expected_gen must fail closed before hashing"
+        );
+
+        // Mutating direct-guest tail bytes in both the 16-slot tile and trailing pairs must invalidate.
+        for slot in [0usize, 7, 15, 16, 19] {
+            for byte in [12usize, 16, 24, 31] {
+                let idx = slot * 32 + byte;
+                backing_a[idx] ^= 0x04;
+                assert!(
+                    !obs.unchanged_with_gen(&mem, Some(mem_gen), mem_gen, 1, &mut scratch, false),
+                    "direct-guest slot {slot} byte {byte} mutation must fail tiled CRC validation"
+                );
+                backing_a[idx] ^= 0x04;
+            }
+        }
+        // Mutating a CBV range on the second pool must also invalidate under parallel RangeTlb.
+        backing_b[1024 + 23 * 64 + 17] ^= 0x80;
+        assert!(!obs.unchanged_with_gen(&mem, Some(mem_gen), mem_gen, 1, &mut scratch, false));
+        backing_b[1024 + 23 * 64 + 17] ^= 0x80;
+        assert!(obs.unchanged_with_gen(&mem, Some(mem_gen), mem_gen, 1, &mut scratch, false));
     }
 }

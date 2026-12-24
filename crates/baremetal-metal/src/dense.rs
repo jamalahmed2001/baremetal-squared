@@ -117,6 +117,18 @@ impl<'a, V> DenseAllocViews<'a, V> {
         }
         true
     }
+
+    #[inline]
+    pub(crate) fn for_each_with_id(&self, mut f: impl FnMut(u32, u64, &'a V) -> bool) -> bool {
+        for &vid in self.ids {
+            if let Some(entry) = self.views[vid as usize].as_ref()
+                && !f(vid, entry.token, &entry.view)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Stable pointer identity of a view object interned by [`Dense`].
@@ -209,6 +221,8 @@ pub(crate) struct Dense<R, V> {
     retired_ids: Vec<u32>,
     /// Live allocation ids with `!live_views.is_empty() || views_overflow` (O(1) maintained).
     allocs_with_views: Vec<u32>,
+    /// Monotonic version bumped whenever any allocation's `live_views` or `views_overflow` mutates.
+    views_version: u64,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
     keep_retired: bool,
@@ -246,8 +260,44 @@ impl<R, V> Dense<R, V> {
             sticky_ids: Vec::new(),
             retired_ids: Vec::new(),
             allocs_with_views: Vec::new(),
+            views_version: 1,
             keep_retired,
         }
+    }
+
+    /// Monotonic generation bumped whenever any live view attaches, detaches, or overflows.
+    #[inline]
+    pub(crate) fn views_version(&self) -> u64 {
+        self.views_version
+    }
+
+    /// Direct O(1) lookup by `(alloc_id, view_id)` for cached interval indices valid at `views_version()`.
+    #[inline]
+    pub(crate) fn alloc_and_view(&self, alloc_id: u32, view_id: u32) -> Option<(&R, &V)> {
+        let a = self.allocations.get(alloc_id as usize)?.as_ref()?;
+        let v = self.view_entries.get(view_id as usize)?.as_ref()?;
+        Some((&a.resource, &v.view))
+    }
+
+    /// Visits every allocation with >= 1 attached view, passing `(alloc_id, &R, overflow, views)` (zero-alloc).
+    #[inline]
+    pub(crate) fn for_each_alloc_id_with_views(
+        &self,
+        mut f: impl FnMut(u32, &R, bool, DenseAllocViews<'_, V>) -> bool,
+    ) -> bool {
+        for &alloc_id in &self.allocs_with_views {
+            let Some(a) = self.allocations[alloc_id as usize].as_ref() else {
+                continue;
+            };
+            let views = DenseAllocViews {
+                ids: &a.live_views,
+                views: &self.view_entries,
+            };
+            if !f(alloc_id, &a.resource, a.views_overflow, views) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Visits every allocation that currently has >= 1 attached view (or view-owner overflow).
@@ -520,6 +570,7 @@ impl<R, V> Dense<R, V> {
         if became_empty {
             self.remove_alloc_from_with_views(owner);
         }
+        self.views_version = self.views_version.wrapping_add(1);
     }
 
     #[cold]
@@ -546,6 +597,7 @@ impl<R, V> Dense<R, V> {
                 self.ensure_alloc_in_with_views(id);
             }
         }
+        self.views_version = self.views_version.wrapping_add(1);
     }
 
     #[inline]
@@ -571,6 +623,7 @@ impl<R, V> Dense<R, V> {
             let v = self.view_entries[view_id as usize].as_mut().expect("named view");
             v.owner_alloc = alloc_id;
             v.live_idx = live_idx;
+            self.views_version = self.views_version.wrapping_add(1);
         } else {
             self.mark_view_multi_owner(view_id, owner, alloc_id);
         }

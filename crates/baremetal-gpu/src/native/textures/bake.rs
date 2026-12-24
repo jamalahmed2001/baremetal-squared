@@ -441,7 +441,9 @@ pub(crate) fn finish_prepared_sources<B: PresentBackend + DescriptorBackend>(
     for (part, work) in [(draws, Work::Draws), (dispatches, Work::Dispatches)] {
         for (key, (mut indices, pipeline, n)) in part {
             let Some(heap) = heaps.get(&key) else { continue };
-            indices.sort_unstable();
+            if indices.len() > 1 && !indices.is_sorted() {
+                indices.sort_unstable();
+            }
             title.ensure_heap_draw_sources(heap, &indices, &pipeline, n, work);
         }
     }
