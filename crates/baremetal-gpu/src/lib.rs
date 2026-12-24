@@ -49,9 +49,13 @@ mod switch;
 mod variant;
 pub mod native;
 
-/// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
+/// Stops the background texture scanner, then wakes and drains the GPU's queued work before the
+/// process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::gfx::stop_gpu;
+pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
+    native::textures::stop_scanner();
+    baremetal_metal::gfx::stop_gpu(wait, longest)
+}
 /// Writes the pipelines still queued for the archives before the process exits
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]

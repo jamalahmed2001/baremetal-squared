@@ -1830,6 +1830,32 @@ enum StageDir<'a> {
     Read(&'a mut [u8]),
 }
 
+fn mtl_pixel_format_block_dim(fmt: MTLPixelFormat) -> usize {
+    match fmt {
+        MTLPixelFormat::BC1_RGBA
+        | MTLPixelFormat::BC1_RGBA_sRGB
+        | MTLPixelFormat::BC2_RGBA
+        | MTLPixelFormat::BC2_RGBA_sRGB
+        | MTLPixelFormat::BC3_RGBA
+        | MTLPixelFormat::BC3_RGBA_sRGB
+        | MTLPixelFormat::BC4_RUnorm
+        | MTLPixelFormat::BC4_RSnorm
+        | MTLPixelFormat::BC5_RGUnorm
+        | MTLPixelFormat::BC5_RGSnorm
+        | MTLPixelFormat::BC6H_RGBFloat
+        | MTLPixelFormat::BC6H_RGBUfloat
+        | MTLPixelFormat::BC7_RGBAUnorm
+        | MTLPixelFormat::BC7_RGBAUnorm_sRGB => 4,
+        _ => 1,
+    }
+}
+
+fn stage_texture_transfer_bytes(fmt: MTLPixelFormat, h: usize, row_pitch: usize) -> usize {
+    let block_dim = mtl_pixel_format_block_dim(fmt);
+    let rows = if block_dim > 1 { h.div_ceil(block_dim) } else { h };
+    row_pitch * rows
+}
+
 /// Blit-stages CPU upload/readback for `MTLStorageMode::Private` textures on a dedicated queue.
 /// Returns `true` if the blit completed (or had 0 bytes to transfer).
 fn stage_texture_raw(
@@ -1851,20 +1877,35 @@ fn stage_texture_raw(
         tracing::warn!("private texture stage skipped: no command queue");
         return false;
     };
-    let bytes = row_pitch * h;
+    let bytes = stage_texture_transfer_bytes(tex.pixelFormat(), h, row_pitch);
     if bytes == 0 {
         return true;
     }
     let buf = match &dir {
         StageDir::Upload(data) => {
-            let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return false };
-            // SAFETY: `data` covers at least `bytes.min(data.len())` bytes (`transfer_fits_raw`).
-            unsafe {
-                dev.newBufferWithBytes_length_options(
-                    ptr,
-                    bytes.min(data.len()),
-                    MTLResourceOptions::StorageModeShared,
-                )
+            if data.len() >= bytes {
+                let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else {
+                    return false;
+                };
+                // SAFETY: `data.len() >= bytes` verified above.
+                unsafe {
+                    dev.newBufferWithBytes_length_options(
+                        ptr,
+                        bytes,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                }
+            } else {
+                let b = dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared);
+                if let Some(ref b) = b {
+                    let dst = b.contents().as_ptr().cast::<u8>();
+                    // SAFETY: `b` holds `bytes` bytes and `data.len() < bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                        std::ptr::write_bytes(dst.add(data.len()), 0, bytes - data.len());
+                    }
+                }
+                b
             }
         }
         StageDir::Read(_) => dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
@@ -5829,7 +5870,7 @@ fn encode_render_draws_mtl4(
                     );
                     mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5879,7 +5920,7 @@ fn encode_render_draws_mtl4(
                     );
                     mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5967,7 +6008,7 @@ fn encode_render_draws_mtl4(
                 }
             };
             if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                Mtl4Queue::barrier_stages(
+                Mtl4Queue::barrier_stages_aliasing(
                     renc,
                     crate::mtl4::STAGE_FRAGMENT,
                     crate::mtl4::STAGE_FRAGMENT,
@@ -6044,7 +6085,7 @@ fn encode_render_draws_mtl4(
                         frame_time::count(Metric::Draws, 1);
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -6090,7 +6131,7 @@ fn encode_render_draws_mtl4(
                         frame_time::count(Metric::Draws, 1);
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -6167,7 +6208,7 @@ fn encode_render_draws_mtl4(
                     frame_time::count(Metric::Draws, 1);
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                    Mtl4Queue::barrier_stages(
+                    Mtl4Queue::barrier_stages_aliasing(
                         renc,
                         crate::mtl4::STAGE_FRAGMENT,
                         crate::mtl4::STAGE_FRAGMENT,
@@ -6267,7 +6308,7 @@ fn encode_render_draws_mtl4(
                     frame_time::count(Metric::Draws, 1);
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                    Mtl4Queue::barrier_stages(
+                    Mtl4Queue::barrier_stages_aliasing(
                         renc,
                         crate::mtl4::STAGE_FRAGMENT,
                         crate::mtl4::STAGE_FRAGMENT,
@@ -6643,17 +6684,13 @@ fn ensure_compute_enc_mtl4(
         let mut emitted_aliasing = false;
         let want_alias = needs_aliasing || batch.pending_aliasing;
         if batch.enc_all_stages != 0 {
-            if want_alias {
-                crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                    enc,
-                    batch.enc_all_stages,
-                    before_stage,
-                );
-                batch.pending_aliasing = false;
-                emitted_aliasing = true;
-            } else {
-                crate::mtl4::Mtl4Queue::barrier_stages(enc, batch.enc_all_stages, before_stage);
-            }
+            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                enc,
+                batch.enc_all_stages,
+                before_stage,
+            );
+            batch.pending_aliasing = false;
+            emitted_aliasing = true;
         } else if want_alias {
             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                 enc,
@@ -6671,20 +6708,12 @@ fn ensure_compute_enc_mtl4(
     batch.pending_aliasing = false;
     let queue_before = before_stage | crate::mtl4::STAGE_ALL_UNIFIED;
     if batch.pending_queue_stages != 0 {
-        if want_alias {
-            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
-                enc,
-                batch.pending_queue_stages,
-                queue_before,
-            );
-            emitted_aliasing = true;
-        } else {
-            crate::mtl4::Mtl4Queue::barrier_after_queue(
-                enc,
-                batch.pending_queue_stages,
-                queue_before,
-            );
-        }
+        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+            enc,
+            batch.pending_queue_stages,
+            queue_before,
+        );
+        emitted_aliasing = true;
         batch.pending_queue_stages = 0;
         batch.pending_queue_render_only = false;
     } else if want_alias {
@@ -6867,18 +6896,13 @@ pub(super) fn execute_mtl4_submission(
             }
         };
         register_mtl4_open_serial(serial);
-        let (prev_q_stages, prev_q_render_only) = mtl4.last_queue_stages();
-        // Always initialize `pending_queue_stages = STAGE_ALL_UNIFIED_RENDER` when `!same_mtl4_prev`
-        // (cross-queue `waitForEvent` / Metal 3 transition) or when `prev_q_stages == 0`; on
-        // same-queue Metal 4 continuations reuse the accumulated `prev_q_stages`.
-        let pending_queue_stages = if same_mtl4_prev && prev_q_stages != 0 {
-            prev_q_stages
-        } else {
-            crate::mtl4::STAGE_ALL_UNIFIED_RENDER
-        };
+        let (_, prev_q_render_only) = mtl4.last_queue_stages();
+        // Always initialize `pending_queue_stages = STAGE_ALL_UNIFIED_RENDER` and
+        // `pending_aliasing = true` on every new CB open (never narrow `afterQueueStages` across
+        // CB boundaries — `present.rs` only records `STAGE_FRAGMENT`).
+        let pending_queue_stages = crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
+        let _ = mtl4.take_last_pending_aliasing();
         incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
-        let initial_aliasing =
-            !same_mtl4_prev || !incoming_waits.is_empty() || mtl4.take_last_pending_aliasing();
         let mut waited_events = FastMap::default();
         for (ev, raw) in &incoming_waits {
             let key = Retained::as_ptr(ev) as *const () as usize;
@@ -6899,7 +6923,7 @@ pub(super) fn execute_mtl4_submission(
             enc_all_stages: 0,
             pending_queue_stages,
             pending_queue_render_only: same_mtl4_prev && prev_q_render_only,
-            pending_aliasing: initial_aliasing,
+            pending_aliasing: true,
             cb_last_stages: 0,
             cb_ended_render_only: prev_q_render_only,
             same_mtl4_prev,
@@ -7096,6 +7120,8 @@ pub(super) fn execute_mtl4_submission(
     let mut clear_passes_count: u64 = 0;
     let mut had_any_compute = false;
     let mut gate_table_bytes: Vec<u8> = Vec::new();
+    let mut hoisted_gate_slots: Vec<u32> = Vec::new();
+    let mut hoisted_gate_addrs: Vec<u64> = Vec::new();
     let args = mtl4.args_raw();
 
     let encode_ok = (|| -> Result<(), ()> {
@@ -7183,6 +7209,74 @@ pub(super) fn execute_mtl4_submission(
                         compute_barriers_full_count += 1;
                     }
 
+                    let push_gate_record =
+                        |out: &mut Vec<u8>,
+                         bd: &crate::backend::Dispatch<'_, Metal>,
+                         rec: (&crate::metal::Buffer, *const u8)| {
+                            let counted = u32::from(bd.count.is_some());
+                            let (cnt_buf, cnt_at, idx) = bd.count.unwrap_or((rec.0, rec.1, 0));
+                            let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                            out.extend(cnt_buf.gpu_address_at(cnt_at).to_le_bytes());
+                            out.extend(rec.0.gpu_address_at(rec.1).to_le_bytes());
+                            for w in [idx, 3u32, counted, 2u32, pipe, 0u32] {
+                                out.extend(w.to_le_bytes());
+                            }
+                        };
+
+                    // Hoist all independent indirect `gates_pso` records into ONE pass-start
+                    // dispatch + ONE barrier so independent waves avoid per-wave GPU stalls.
+                    let hoisted_count = compute_hazards::hoist_independent_compute_gates(
+                        active,
+                        &mut hoisted_gate_slots,
+                    );
+                    hoisted_gate_addrs.clear();
+                    hoisted_gate_addrs.resize(active.len(), 0);
+                    if hoisted_count > 0 {
+                        gate_table_bytes.clear();
+                        for (idx, &(bd, _)) in active.iter().enumerate() {
+                            if hoisted_gate_slots[idx] != u32::MAX
+                                && let Some(rec) = bd.indirect
+                            {
+                                push_gate_record(&mut gate_table_bytes, bd, rec);
+                            }
+                        }
+                        let pso = ctx.gates_pso.ok_or(())?;
+                        let tbl_gpu = mtl4
+                            .tlab_copy_or_overflow(&gate_table_bytes)
+                            .ok_or(())?;
+                        let out_bytes = hoisted_count.checked_mul(GATE_STRIDE).ok_or(())?;
+                        let (out_gpu, _) = mtl4.tlab_alloc_or_overflow(out_bytes).ok_or(())?;
+                        let trace_words: [u32; 4] = [0, 0, hoisted_count as u32, 0];
+                        let trace_gpu = mtl4
+                            .tlab_copy_or_overflow(pod_bytes(&trace_words))
+                            .ok_or(())?;
+                        crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
+                        crate::mtl4::Mtl4Queue::arg_set_address(args, tbl_gpu, 20);
+                        crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 22);
+                        crate::mtl4::Mtl4Queue::arg_set_address(args, trace_gpu, 24);
+                        crate::mtl4::Mtl4Queue::arg_set_address(args, out_gpu, 25);
+                        crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+                        let width = hoisted_count.min(64);
+                        crate::mtl4::Mtl4Queue::dispatch_direct(
+                            enc,
+                            [hoisted_count.div_ceil(width), 1, 1],
+                            [width, 1, 1],
+                        );
+                        crate::mtl4::Mtl4Queue::barrier_stages(
+                            enc,
+                            crate::mtl4::STAGE_DISPATCH,
+                            crate::mtl4::STAGE_DISPATCH,
+                        );
+                        for (idx, &slot) in hoisted_gate_slots.iter().enumerate() {
+                            if slot != u32::MAX {
+                                hoisted_gate_addrs[idx] =
+                                    out_gpu + (slot as usize * GATE_STRIDE) as u64;
+                            }
+                        }
+                        gate_records_count += hoisted_count as u64;
+                        gate_dispatches_count += 1;
+                    }
+
                     let mut wave_end = 0usize;
                     let mut wave_gate_out_gpu: u64 = 0;
                     let mut wave_gate_idx = 0usize;
@@ -7211,22 +7305,30 @@ pub(super) fn execute_mtl4_submission(
                                 }
                                 compute_barriers_full_count += 1;
                             } else if i > 0 {
-                                if planned_scope == compute_hazards::PlannedScope::Full
-                                    && planned.resource_barriers[i].is_none()
-                                {
-                                    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                                        enc,
-                                        crate::mtl4::STAGE_DISPATCH,
-                                        crate::mtl4::STAGE_DISPATCH,
-                                    );
-                                    compute_barriers_full_count += 1;
-                                } else {
-                                    crate::mtl4::Mtl4Queue::barrier_stages(
-                                        enc,
-                                        crate::mtl4::STAGE_DISPATCH,
-                                        crate::mtl4::STAGE_DISPATCH,
-                                    );
-                                    compute_barriers_buffers_count += 1;
+                                // Metal 4 has no per-resource Texture-L1 barrier: ALWAYS emit
+                                // `barrier_stages_aliasing` for any Texture-L1 scope (even when
+                                // `planned.resource_barriers[i].is_some()`); reserve Device-only
+                                // `barrier_stages` strictly for `PlannedScope::Buffers`.
+                                match planned_scope {
+                                    compute_hazards::PlannedScope::None => {}
+                                    compute_hazards::PlannedScope::Buffers => {
+                                        crate::mtl4::Mtl4Queue::barrier_stages(
+                                            enc,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                        compute_barriers_buffers_count += 1;
+                                    }
+                                    compute_hazards::PlannedScope::Textures
+                                    | compute_hazards::PlannedScope::BuffersScopePlusTexResources
+                                    | compute_hazards::PlannedScope::Full => {
+                                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                            enc,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                            crate::mtl4::STAGE_DISPATCH,
+                                        );
+                                        compute_barriers_full_count += 1;
+                                    }
                                 }
                             }
                         }
@@ -7237,21 +7339,11 @@ pub(super) fn execute_mtl4_submission(
                             }
                             gate_table_bytes.clear();
                             let mut n_recs = 0usize;
-                            for &(bd, _) in &active[i..end] {
-                                if let Some(rec) = bd.indirect {
-                                    let counted = u32::from(bd.count.is_some());
-                                    let (cnt_buf, cnt_at, idx) =
-                                        bd.count.unwrap_or((rec.0, rec.1, 0));
-                                    let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8
-                                        as usize
-                                        as u32;
-                                    gate_table_bytes
-                                        .extend(cnt_buf.gpu_address_at(cnt_at).to_le_bytes());
-                                    gate_table_bytes
-                                        .extend(rec.0.gpu_address_at(rec.1).to_le_bytes());
-                                    for w in [idx, 3u32, counted, 2u32, pipe, 0u32] {
-                                        gate_table_bytes.extend(w.to_le_bytes());
-                                    }
+                            for (k, &(bd, _)) in active[i..end].iter().enumerate() {
+                                if hoisted_gate_addrs[i + k] == 0
+                                    && let Some(rec) = bd.indirect
+                                {
+                                    push_gate_record(&mut gate_table_bytes, bd, rec);
                                     n_recs += 1;
                                 }
                             }
@@ -7340,11 +7432,16 @@ pub(super) fn execute_mtl4_submission(
                             compute_table_bound = true;
                         }
                         if d.indirect.is_some() {
-                            let at = (wave_gate_idx * GATE_STRIDE) as u64;
-                            wave_gate_idx += 1;
+                            let ind_gpu = if hoisted_gate_addrs[i] != 0 {
+                                hoisted_gate_addrs[i]
+                            } else {
+                                let at = (wave_gate_idx * GATE_STRIDE) as u64;
+                                wave_gate_idx += 1;
+                                wave_gate_out_gpu + at
+                            };
                             crate::mtl4::Mtl4Queue::dispatch_indirect(
                                 enc,
-                                wave_gate_out_gpu + at,
+                                ind_gpu,
                                 d.threads_per_group,
                             );
                         } else {
@@ -7452,13 +7549,13 @@ pub(super) fn execute_mtl4_submission(
                             && rr_frag_wait_enabled()
                             && render_allows_rr_frag_wait(rp)
                         {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                                 renc,
                                 crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE,
                                 crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE,
                             );
                         } else {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue(
+                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                                 renc,
                                 batch.pending_queue_stages,
                                 crate::mtl4::STAGE_RENDER_ALL,
@@ -7521,19 +7618,11 @@ pub(super) fn execute_mtl4_submission(
                     // 0-draw render pass clears `prep.scratch` with exact Metal format conversion.
                     let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
                     if batch.pending_queue_stages != 0 {
-                        if batch.pending_aliasing {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
-                                renc,
-                                batch.pending_queue_stages,
-                                crate::mtl4::STAGE_RENDER_ALL,
-                            );
-                        } else {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue(
-                                renc,
-                                batch.pending_queue_stages,
-                                crate::mtl4::STAGE_RENDER_ALL,
-                            );
-                        }
+                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                            renc,
+                            batch.pending_queue_stages,
+                            crate::mtl4::STAGE_RENDER_ALL,
+                        );
                     } else if batch.pending_aliasing {
                         crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
@@ -7667,17 +7756,23 @@ pub(super) fn execute_mtl4_submission(
     }
 
     // Accumulate CPU-recovery fills, take guest ownership, encode signals, and advance pass count.
-    // Flush immediately on CPU-visible `WriteValue` (`BlitOp::Fill` targeting `StorageModeShared`)
-    // and shared-buffer `CopyTextureToBuffer` readbacks; ordinary `BlitOp::Copy` and same-queue
-    // title signals coalesce into `OpenBatch` (auto-flushed by cross-queue waits, `wait`/`present`,
-    // `completed(&fence)` 250 µs stale polling, and the 1.5 ms idle watchdog).
+    // Flush immediately on shared-buffer `CopyTextureToBuffer` readbacks (and on shared
+    // `BlitOp::Fill` only when `BAREMETAL_METAL4_BATCH_KEEP_FILLS=0`); when `keep_fills` is ON
+    // (default under `BAREMETAL_METAL4_BATCH=1`), `BlitOp::Fill` breadcrumbs coalesce inside
+    // `OpenBatch` alongside `BlitOp::Copy` and same-queue title signals (auto-flushed by
+    // cross-queue waits, `wait`/`present`, `completed(&fence)` 250 µs stale polling, the
+    // watchdog, and `flush_mtl4_open_batches_now()`).
+    let keep_fills = crate::mtl4::mtl4_batch_keep_fills_enabled();
     let mut has_flush_blit = false;
     for pass in input.passes {
         if let Pass::Blit(ops) = pass {
             for op in ops {
                 match op {
                     BlitOp::Fill { dst, len, value } => {
-                        if *len > 0 && dst.0.buf.storageMode() == MTLStorageMode::Shared {
+                        if !keep_fills
+                            && *len > 0
+                            && dst.0.buf.storageMode() == MTLStorageMode::Shared
+                        {
                             has_flush_blit = true;
                         }
                         batch.owed_fills.push((
@@ -9155,7 +9250,7 @@ fn encode_blit_mtl4(
                             Retained::cast_unchecked(scratch.clone())
                         });
                         if had_any_op {
-                            crate::mtl4::Mtl4Queue::barrier_stages(
+                            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                                 enc,
                                 crate::mtl4::STAGE_BLIT,
                                 crate::mtl4::STAGE_BLIT,
@@ -9179,12 +9274,12 @@ fn encode_blit_mtl4(
                                 depth_plane(src),
                             );
                         }
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
                         );
-                        // SAFETY: regions validated above; barrier orders texture->buf before buf->texture.
+                        // SAFETY: regions validated above; aliasing barrier orders texture->buf before buf->texture.
                         unsafe {
                             e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                                 &scratch,
@@ -9201,6 +9296,7 @@ fn encode_blit_mtl4(
                         }
                         had_any_op = true;
                         had_tex_op = true;
+                        batch.pending_aliasing = true;
                         continue;
                     }
                     if !fits_region(&src.tex, *src_mip, *src_slice, *src_origin, *sz)
@@ -9239,7 +9335,7 @@ fn encode_blit_mtl4(
                         continue;
                     }
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -9265,6 +9361,7 @@ fn encode_blit_mtl4(
                     }
                     had_any_op = true;
                     had_tex_op = true;
+                    batch.pending_aliasing = true;
                 }
                 BlitOp::CopyDepthPlane {
                     texture,
@@ -15669,6 +15766,92 @@ mod conservative_tests {
             "targetless Fragment->Fragment UAV barrier must encode and complete cleanly: {:?}",
             cb.error()
         );
+    }
+
+    #[test]
+    fn stage_texture_bc_private_upload_and_readback_rows() {
+        use super::{
+            StageDir, mtl_pixel_format_block_dim, stage_texture_raw, stage_texture_transfer_bytes,
+        };
+        use objc2_metal::{
+            MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage,
+        };
+
+        for bc in [
+            MTLPixelFormat::BC1_RGBA,
+            MTLPixelFormat::BC1_RGBA_sRGB,
+            MTLPixelFormat::BC2_RGBA,
+            MTLPixelFormat::BC2_RGBA_sRGB,
+            MTLPixelFormat::BC3_RGBA,
+            MTLPixelFormat::BC3_RGBA_sRGB,
+            MTLPixelFormat::BC4_RUnorm,
+            MTLPixelFormat::BC4_RSnorm,
+            MTLPixelFormat::BC5_RGUnorm,
+            MTLPixelFormat::BC5_RGSnorm,
+            MTLPixelFormat::BC6H_RGBFloat,
+            MTLPixelFormat::BC6H_RGBUfloat,
+            MTLPixelFormat::BC7_RGBAUnorm,
+            MTLPixelFormat::BC7_RGBAUnorm_sRGB,
+        ] {
+            assert_eq!(mtl_pixel_format_block_dim(bc), 4, "{bc:?} must have block_dim=4");
+        }
+        assert_eq!(mtl_pixel_format_block_dim(MTLPixelFormat::RGBA8Unorm), 1);
+        assert_eq!(mtl_pixel_format_block_dim(MTLPixelFormat::R32Uint), 1);
+
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+
+        // 16x16 BC1 Private texture (4x4 blocks, 8 bytes/block -> row_pitch=32, rows=4, bytes=128).
+        // Also test a 2x2 sub-block mip (rows = 2.div_ceil(4) = 1, bytes = 8).
+        for (fmt, w, h, row_pitch, rows) in [
+            (MTLPixelFormat::BC1_RGBA, 16usize, 16usize, 32usize, 4usize),
+            (MTLPixelFormat::BC1_RGBA, 2usize, 2usize, 8usize, 1usize),
+            (MTLPixelFormat::BC7_RGBAUnorm, 8usize, 8usize, 32usize, 2usize),
+        ] {
+            let desc = MTLTextureDescriptor::new();
+            desc.setPixelFormat(fmt);
+            // SAFETY: non-zero valid texture dimensions and mip count.
+            unsafe {
+                desc.setWidth(w);
+                desc.setHeight(h);
+                desc.setMipmapLevelCount(1);
+            }
+            desc.setStorageMode(MTLStorageMode::Private);
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let tex = metal.dev.newTextureWithDescriptor(&desc).expect("private bc tex");
+
+            let exact_bytes = row_pitch * rows;
+            assert_eq!(
+                stage_texture_transfer_bytes(fmt, h, row_pitch),
+                exact_bytes,
+                "stage_texture_transfer_bytes must use block rows (not texel height) for {fmt:?} {w}x{h}"
+            );
+            let upload: Vec<u8> = (0..exact_bytes)
+                .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                .collect();
+            assert!(
+                stage_texture_raw(&tex, (0, 0), [0, 0], [w, h], row_pitch, StageDir::Upload(&upload)),
+                "BC private upload failed for {fmt:?} {w}x{h}"
+            );
+
+            let mut readback = vec![0u8; exact_bytes];
+            assert!(
+                stage_texture_raw(
+                    &tex,
+                    (0, 0),
+                    [0, 0],
+                    [w, h],
+                    row_pitch,
+                    StageDir::Read(&mut readback),
+                ),
+                "BC private readback failed for {fmt:?} {w}x{h}"
+            );
+            assert_eq!(
+                readback, upload,
+                "BC private upload/readback mismatch for {fmt:?} {w}x{h}"
+            );
+        }
     }
 }
 

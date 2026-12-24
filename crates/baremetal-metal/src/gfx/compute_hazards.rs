@@ -1455,25 +1455,24 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
 }
 
 /// Static (no-heap) part of [`dispatch_has_tex_writes`]: returns `Some(ans)` when decided by
-/// `HeapAccess` flags alone.
+/// `HeapAccess` flags alone; `None` defers to heap root-view inspection.
 ///
-/// Static DXIL analysis (`baremetal_gpu::native::list::scan_dxil_info`) is fail-closed on all
-/// texture stores, typed-buffer stores, texture/typed atomics, unannotated/unknown handles,
-/// unknown `dx.op.*` intrinsics, and incomplete parses (`HeapAccess::default()` also defaults
-/// `writes_textures = true`). When `!writes_textures && !unbounded_texture_writes()`, the shader
-/// provably executes zero texture or typed-buffer UAV writes (raw-buffer -> typed-buffer #211 L1
-/// debt is tracked independently via `owed_buf_for_typed` / `unflushed_raw_buf_start`).
+/// Fails closed when `range_writes_tex` is true unless `access.buffer_only` or
+/// `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1` is explicitly enabled.
 fn heap_access_has_tex_writes_static(
     access: &crate::backend::HeapAccess<'_>,
-    _range_writes_tex: bool,
+    range_writes_tex: bool,
 ) -> Option<bool> {
     if access.writes_textures || access.unbounded_texture_writes() {
         return Some(true);
     }
-    // Keep test override hook functional while defaulting to sound DXIL proof even with
-    // `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=0`.
-    let _ = trust_no_tex_writes_enabled();
-    Some(false)
+    if access.buffer_only || trust_no_tex_writes_enabled() {
+        return Some(false);
+    }
+    if range_writes_tex {
+        return Some(true);
+    }
+    None
 }
 
 /// Owed `Textures` invalidation. `buffer_only` ignores unresolved raw `range_writes_tex` (no tex/typed ops).
@@ -3231,6 +3230,124 @@ fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bo
     for_each_access_slot(d, true, false, |index| {
         push_slot_interval(heap, index, true, out)
     })
+}
+
+/// Cap on pass-start hoisted indirect gate records (8192 × 40 B = 320 KiB, well inside TLAB).
+pub(super) const GATE_HOIST_MAX_RECORDS: usize = 8192;
+
+/// Strict fail-closed GPU-VA write interval collector for hoisting indirect `gates_pso` reads.
+/// Returns `false` (`prior_unknown`) on `unbounded_buffers`, `all_writes`, `unbounded_buffer_writes`,
+/// `va_aliases`, `!ranges_complete`, whole-buffer (`pool_pairs` without exact roots or `size == 0`),
+/// out-of-bounds write ranges, or any unresolved descriptor slot.
+fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
+    let access = d.heap_access;
+    if access.unbounded_buffers
+        || access.all_writes
+        || access.unbounded_buffer_writes()
+        || access.va_aliases
+        || !access.ranges_complete
+    {
+        return false;
+    }
+    if access.untracked_writes {
+        if d.resources.is_empty() {
+            return false;
+        }
+        let mut pushed_any = false;
+        for buf in &d.resources {
+            let cached_gpu = buf.gpu.load(std::sync::atomic::Ordering::Relaxed);
+            let start = if cached_gpu != 0 {
+                cached_gpu
+            } else {
+                buf.buf.gpuAddress()
+            };
+            let len = buf.buf.length() as u64;
+            if start != 0 && len != 0 {
+                out.push(start, start.saturating_add(len), true);
+                pushed_any = true;
+            }
+        }
+        if !pushed_any {
+            return false;
+        }
+    }
+    let has_range_write = access.ranges.iter().any(|r| r.writes);
+    let has_root_write = d
+        .root_heap_views
+        .as_deref()
+        .is_some_and(|v| v.iter().any(|&(_, w)| w));
+    let Some(heap) = d.heaps.resource else {
+        return !(has_range_write || has_root_write);
+    };
+    if access.ranges.iter().any(|r| r.writes && r.end > heap.count) {
+        return false;
+    }
+    for_each_access_slot(d, true, false, |index| {
+        if index >= heap.count {
+            return false;
+        }
+        let Some([gpu, _, metadata]) = heap.effective_argument_words(index) else {
+            return false;
+        };
+        let size = u64::from(metadata as u32);
+        if gpu != 0 {
+            if size == 0 {
+                return false;
+            }
+            out.push(gpu, gpu.saturating_add(size), true);
+        }
+        true
+    })
+}
+
+/// Identifies indirect compute dispatches in `active` whose 12-byte indirect args range and
+/// optional 4-byte count range have provably zero overlap with any earlier dispatch's writes in
+/// this pass, so they can be batched into ONE pass-start `gates_pso` dispatch + ONE barrier.
+///
+/// Writes `hoisted_slot[i] = slot_index` (`0..returned_count`) for each hoisted dispatch and
+/// `u32::MAX` for non-hoisted / direct dispatches. Stops hoisting immediately once `prior_unknown`
+/// becomes true (fail-closed).
+pub(super) fn hoist_independent_compute_gates(
+    active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
+    hoisted_slot: &mut Vec<u32>,
+) -> usize {
+    hoisted_slot.clear();
+    hoisted_slot.resize(active.len(), u32::MAX);
+
+    let mut prior_writes = IntervalSet::default();
+    let mut prior_unknown = false;
+    let mut hoisted_count = 0usize;
+
+    for (i, &(d, _)) in active.iter().enumerate() {
+        if prior_unknown {
+            break;
+        }
+        if let Some((arg_buf, arg_at)) = d.indirect
+            && hoisted_count < GATE_HOIST_MAX_RECORDS
+        {
+            prior_writes.normalize();
+            let arg_s = arg_buf.gpu_address_at(arg_at);
+            let arg_e = arg_s.saturating_add(12);
+            let arg_ok = arg_s != 0 && !overlaps_sorted(&prior_writes.writes, arg_s, arg_e);
+            let cnt_ok = match d.count {
+                Some((cnt_buf, cnt_at, _)) => {
+                    let cnt_s = cnt_buf.gpu_address_at(cnt_at);
+                    let cnt_e = cnt_s.saturating_add(4);
+                    cnt_s != 0 && !overlaps_sorted(&prior_writes.writes, cnt_s, cnt_e)
+                }
+                None => true,
+            };
+            if arg_ok && cnt_ok {
+                hoisted_slot[i] = hoisted_count as u32;
+                hoisted_count += 1;
+            }
+        }
+        if !collect_write_intervals_exact(d, &mut prior_writes) {
+            prior_unknown = true;
+        }
+    }
+
+    hoisted_count
 }
 
 /// GPU-VA buffer write spans `[gpu_start, gpu_end)` for a compute dispatch (used by HW-RT BLAS
@@ -11845,8 +11962,8 @@ mod tests {
         assert_eq!(heap_access_needs_tex_barrier_static(&buf_only_bindless, false), Some(false));
         assert_eq!(heap_access_has_tex_writes_static(&buf_only_bindless, false), Some(false));
 
-        // 2. Image-SRV + bindless buffer-only UAV writer: hardened DXIL `writes_textures == false`
-        //    + `!unbounded_texture_writes()` proves zero texture writes statically.
+        // 2. Image-SRV + bindless buffer-only UAV writer: fails closed on `range_writes_tex`
+        //    and defers to heap root inspection (`None`) unless `TRUST_NO_TEX_WRITES=1`.
         let img_srv_buf_uav = HeapAccess {
             heap_write_mask: HEAP_WRITE_BUFFERS,
             buffer_only: false,
@@ -11856,7 +11973,8 @@ mod tests {
         assert!(!img_srv_buf_uav.unbounded_texture_writes());
         assert!(heap_access_is_image_only(&img_srv_buf_uav));
         assert_eq!(heap_access_needs_tex_barrier_static(&img_srv_buf_uav, false), Option::None);
-        assert_eq!(heap_access_has_tex_writes_static(&img_srv_buf_uav, false), Some(false));
+        assert_eq!(heap_access_has_tex_writes_static(&img_srv_buf_uav, false), Option::None);
+        assert_eq!(heap_access_has_tex_writes_static(&img_srv_buf_uav, true), Some(true));
 
         // 3. Texture-only bindless UAV writer: triggers texture barrier/writes, NOT buffer unbounded writes.
         let tex_only_bindless = HeapAccess {
@@ -14377,10 +14495,8 @@ mod tests {
             barrier_before: None,
         };
 
-        // Under EXACT_HAZARDS=0 (`root_heap_views == None`), `pool_pairs: true` still fails closed
-        // for read-view safety (`image_only_root_views_safe` / `dispatch_needs_tex_barrier`),
-        // while `dispatch_has_tex_writes` trusts hardened DXIL `writes_textures == false` and fails
-        // closed when `writes_textures == true`.
+        // Under EXACT_HAZARDS=0 (`root_heap_views == None`), `pool_pairs: true` must fail closed
+        // across all three helpers (unless `TRUST_NO_TEX_WRITES=1` overrides `dispatch_has_tex_writes`).
         let d_pp_none = mk(&pp_range, true, Option::None);
         assert!(
             !image_only_root_views_safe(&d_pp_none, false),
@@ -14391,8 +14507,8 @@ mod tests {
             "pool_pairs + root_heap_views=None must fail closed in dispatch_needs_tex_barrier"
         );
         assert!(
-            !dispatch_has_tex_writes(&d_pp_none, false),
-            "hardened writes_textures=false proves zero texture UAV writes"
+            dispatch_has_tex_writes(&d_pp_none, false),
+            "pool_pairs + root_heap_views=None must fail closed in dispatch_has_tex_writes"
         );
         let mut d_pp_tex = mk(&pp_range, true, Option::None);
         d_pp_tex.heap_access.writes_textures = true;
@@ -19474,6 +19590,194 @@ mod tests {
             elapsed_l1 < std::time::Duration::from_millis(2),
             "300-dispatch Pass 3 l1_start re-verification pass took {:?} (must be < 2 ms in debug/test)",
             elapsed_l1
+        );
+    }
+
+    #[test]
+    fn heap_access_has_tex_writes_static_fails_closed_on_range_writes_tex_unless_trusted() {
+        use crate::backend::HeapAccess;
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+
+        let access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(false)));
+        assert_eq!(
+            heap_access_has_tex_writes_static(&access, true),
+            Some(true),
+            "range_writes_tex=true must fail closed when BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=0"
+        );
+        assert_eq!(
+            heap_access_has_tex_writes_static(&access, false),
+            Option::None,
+            "range_writes_tex=false with buffer_only=false must defer to root-view check"
+        );
+
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(true)));
+        assert_eq!(
+            heap_access_has_tex_writes_static(&access, true),
+            Some(false),
+            "explicit BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1 may override range_writes_tex"
+        );
+    }
+
+    #[test]
+    fn hoist_independent_compute_gates_hoists_three_waves_and_fails_closed_on_overlap_or_unknown() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+
+        // Separate buffers for writes, indirect args, and counts.
+        let (w_buf, w_base) = metal.host_buffer(4096).unwrap();
+        let (arg_buf, arg_base) = metal.host_buffer(4096).unwrap();
+        let (cnt_buf, cnt_base) = metal.host_buffer(4096).unwrap();
+
+        // Slot 0: writes w_buf[0..256) (disjoint from arg_buf & cnt_buf).
+        metal.write_buffer(&heap, 0, &w_buf, w_base, 256);
+        // Slot 1: writes arg_buf[0..64) (overlaps indirect args at arg_base + 16).
+        metal.write_buffer(&heap, 1, &arg_buf, arg_base, 64);
+        // Slot 2: writes cnt_buf[0..64) (overlaps indirect count at cnt_base + 4).
+        metal.write_buffer(&heap, 2, &cnt_buf, cnt_base, 64);
+
+        let w_disjoint = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let w_arg_hit = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        let w_cnt_hit = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+        let w_pool_pair = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: true }];
+
+        #[allow(clippy::too_many_arguments)]
+        fn mk<'a>(
+            heap: &'a super::Heap,
+            pipe: &'a crate::metal::Pipeline,
+            ranges: &'a [HeapRange],
+            indirect: Option<(&'a crate::metal::Buffer, *const u8)>,
+            count: Option<(&'a crate::metal::Buffer, *const u8, u32)>,
+            unbounded_buffers: bool,
+            all_writes: bool,
+            barrier: BarrierBefore,
+        ) -> Dispatch<'a, Metal> {
+            Dispatch {
+                pipeline: pipe,
+                root: RootArgs::default(),
+                resources: Vec::new(),
+                heaps: Heaps { resource: Some(heap), sampler: Option::None },
+                heap_access: HeapAccess {
+                    all_stages: if unbounded_buffers || all_writes { 0xff } else { 0 },
+                    all_writes,
+                    heap_write_mask: if all_writes { crate::backend::HEAP_WRITE_BUFFERS } else { 0 },
+                    ranges,
+                    ranges_complete: true,
+                    guest_descriptors: false,
+                    buffer_only: true,
+                    writes_textures: false,
+                    reads_typed_buffers: false,
+                    unbounded_typed_buffers: false,
+                    unbounded_buffers,
+                    unbounded_textures: false,
+                    va_aliases: false,
+                    untracked_resources: false,
+                    untracked_writes: false,
+                    root_cbv_reads: &[],
+                },
+                root_heap_views: Option::None,
+                groups: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                indirect,
+                count,
+                barrier_before: barrier,
+            }
+        }
+
+        let mut slots = Vec::new();
+        // SAFETY: offsets stay strictly within the 4096-byte shared buffers.
+        let arg0 = arg_base.cast_const();
+        let arg16 = unsafe { arg_base.add(16).cast_const() };
+        let arg128 = unsafe { arg_base.add(128).cast_const() };
+        let cnt0 = cnt_base.cast_const();
+        let cnt4 = unsafe { cnt_base.add(4).cast_const() };
+
+        // (a) 3 waves of independent indirect dispatches (each writing disjoint w_buf[0..256)):
+        //     ALL 3 MUST hoist into ONE single pass-start batch (`slots == [0, 1, 2]`).
+        let d0 = mk(&heap, &p1, &w_disjoint, Some((&arg_buf, arg0)), Option::None, false, false, None);
+        let d1 = mk(&heap, &p2, &w_disjoint, Some((&arg_buf, arg16)), Some((&cnt_buf, cnt0, 0)), false, false, Title);
+        let d2 = mk(&heap, &p1, &w_disjoint, Some((&arg_buf, arg128)), Some((&cnt_buf, cnt4, 1)), false, false, Title);
+        let active_3 = [(&d0, None), (&d1, Title), (&d2, Title)];
+        let hoisted = hoist_independent_compute_gates(&active_3, &mut slots);
+        assert_eq!(hoisted, 3, "3 independent waves must all hoist into 1 pass-start gate batch");
+        assert_eq!(slots, vec![0, 1, 2]);
+
+        // (b1) Exact overlap on indirect args buffer: Wave 0 writes arg_buf[0..64),
+        //      Wave 1 reads arg_buf[16..28) -> Wave 1 MUST NOT hoist, Wave 2 reading arg_buf[128..140) CAN hoist!
+        let d_wa0 = mk(&heap, &p1, &w_arg_hit, Option::None, Option::None, false, false, None);
+        let d_wa1 = mk(&heap, &p2, &w_disjoint, Some((&arg_buf, arg16)), Option::None, false, false, Title);
+        let d_wa2 = mk(&heap, &p1, &w_disjoint, Some((&arg_buf, arg128)), Option::None, false, false, Title);
+        let active_arg = [(&d_wa0, None), (&d_wa1, Title), (&d_wa2, Title)];
+        let h_arg = hoist_independent_compute_gates(&active_arg, &mut slots);
+        assert_eq!(h_arg, 1);
+        assert_eq!(slots, vec![u32::MAX, u32::MAX, 0], "overlapping arg buffer must not hoist");
+
+        // (b2) Exact overlap on count buffer: Wave 0 writes cnt_buf[0..64),
+        //      Wave 1 has disjoint args (arg128) but count at cnt_buf[4..8) -> MUST NOT hoist!
+        let d_wc0 = mk(&heap, &p1, &w_cnt_hit, Option::None, Option::None, false, false, None);
+        let d_wc1 = mk(&heap, &p2, &w_disjoint, Some((&arg_buf, arg128)), Some((&cnt_buf, cnt4, 0)), false, false, Title);
+        let active_cnt = [(&d_wc0, None), (&d_wc1, Title)];
+        let h_cnt = hoist_independent_compute_gates(&active_cnt, &mut slots);
+        assert_eq!(h_cnt, 0, "overlapping count buffer must never hoist");
+        assert_eq!(slots, vec![u32::MAX, u32::MAX]);
+
+        // (b3) Fail-closed on `prior_unknown`: Wave 0 has `unbounded_buffers = true`,
+        //      Wave 1 has completely disjoint indirect args -> MUST NOT hoist!
+        let d_ub0 = mk(&heap, &p1, &w_disjoint, Option::None, Option::None, true, false, None);
+        let d_ub1 = mk(&heap, &p2, &w_disjoint, Some((&arg_buf, arg128)), Option::None, false, false, Title);
+        let active_ub = [(&d_ub0, None), (&d_ub1, Title)];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_ub, &mut slots),
+            0,
+            "unbounded_buffers must set prior_unknown and stop all subsequent hoisting"
+        );
+        assert_eq!(slots, vec![u32::MAX, u32::MAX]);
+
+        // (b4) Fail-closed on `all_writes = true` and `whole_buffer` (`pool_pairs` + `root_heap_views=None`).
+        let d_aw0 = mk(&heap, &p1, &w_disjoint, Option::None, Option::None, false, true, None);
+        let active_aw = [(&d_aw0, None), (&d_ub1, Title)];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_aw, &mut slots),
+            0,
+            "all_writes must set prior_unknown and stop all subsequent hoisting"
+        );
+        let d_pp0 = mk(&heap, &p1, &w_pool_pair, Option::None, Option::None, false, false, None);
+        let active_pp = [(&d_pp0, None), (&d_ub1, Title)];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_pp, &mut slots),
+            0,
+            "whole-buffer pool_pairs without exact roots must fail closed"
         );
     }
 }

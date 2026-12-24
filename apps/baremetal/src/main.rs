@@ -202,6 +202,7 @@ fn save_pipelines_at_exit() {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     extern "C" fn at_exit() {
+        shutdown_gpu();
         save_pipelines_before_exit();
     }
     // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
@@ -381,7 +382,10 @@ fn main() -> Result<()> {
         "host allocator"
     );
     #[cfg(target_os = "macos")]
-    stop_gpu_on_signals();
+    {
+        baremetal_hle::set_pre_exit_hook(shutdown_gpu);
+        stop_gpu_on_signals();
+    }
     let cli = Cli::parse();
     #[cfg(target_os = "macos")]
     save_pipelines_at_exit();

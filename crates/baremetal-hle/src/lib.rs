@@ -44,6 +44,26 @@ pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use baremetal_gpu::console;
 
+static PRE_EXIT_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static PRE_EXIT_RAN: std::sync::Once = std::sync::Once::new();
+
+/// Registers a one-shot callback invoked right before title-initiated process termination
+/// (`ExitProcess`, `TerminateProcess`, UCRT `exit`/`_exit`/`quick_exit`), so the host can drain
+/// GPU work and release Metal residency sets before exiting.
+pub fn set_pre_exit_hook(hook: fn()) {
+    let _ = PRE_EXIT_HOOK.set(hook);
+}
+
+pub(crate) fn run_pre_exit_hook() {
+    run_pre_exit_hook_once(&PRE_EXIT_HOOK, &PRE_EXIT_RAN);
+}
+
+fn run_pre_exit_hook_once(hook: &std::sync::OnceLock<fn()>, ran: &std::sync::Once) {
+    if let Some(&f) = hook.get() {
+        ran.call_once(f);
+    }
+}
+
 use baremetal_loader::{ImportResolver, Provenance, Resolution};
 use baremetal_pe::ImportSymbol;
 
@@ -141,6 +161,47 @@ mod tests {
         }
         // A call we do not implement is not passed to the host either.
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
+    }
+
+    #[test]
+    fn pre_exit_hook_runs_idempotently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OTHER: AtomicUsize = AtomicUsize::new(0);
+        fn first() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn second() {
+            OTHER.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // Running before registration must be a no-op and not burn the Once gate.
+        let local_hook = std::sync::OnceLock::new();
+        let local_ran = std::sync::Once::new();
+        run_pre_exit_hook_once(&local_hook, &local_ran);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        let _ = local_hook.set(first as fn());
+        let _ = local_hook.set(second as fn());
+        run_pre_exit_hook_once(&local_hook, &local_ran);
+        run_pre_exit_hook_once(&local_hook, &local_ran);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(OTHER.load(Ordering::SeqCst), 0);
+
+        // Public global API: set_pre_exit_hook + run_pre_exit_hook also run at most once.
+        static GLOBAL_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn global_first() {
+            GLOBAL_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn global_second() {
+            GLOBAL_CALLS.fetch_add(100, Ordering::SeqCst);
+        }
+        set_pre_exit_hook(global_first);
+        set_pre_exit_hook(global_second);
+        run_pre_exit_hook();
+        run_pre_exit_hook();
+        assert_eq!(GLOBAL_CALLS.load(Ordering::SeqCst), 1);
     }
 }
 

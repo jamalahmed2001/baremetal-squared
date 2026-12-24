@@ -77,6 +77,7 @@ thread_local! {
     static FORCE_MTL4: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_RENDER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_BATCH: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_BATCH_KEEP_FILLS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -94,6 +95,12 @@ pub(crate) fn set_mtl4_render_for_test(on: Option<bool>) {
 #[allow(dead_code)]
 pub(crate) fn set_mtl4_batch_for_test(on: Option<bool>) {
     FORCE_MTL4_BATCH.with(|c| c.set(on));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_mtl4_batch_keep_fills_for_test(on: Option<bool>) {
+    FORCE_MTL4_BATCH_KEEP_FILLS.with(|c| c.set(on));
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -319,6 +326,31 @@ pub(crate) fn mtl4_batch_enabled() -> bool {
     ov.unwrap_or_else(mtl4_render_enabled)
 }
 
+/// `BAREMETAL_METAL4_BATCH_KEEP_FILLS`: keep `BlitOp::Fill` (`WriteValue` breadcrumbs) coalesced
+/// inside `OpenBatch` instead of force-flushing on every fill.
+/// Default ON when `mtl4_batch_enabled()` is true; `"0"` disables, `"1"` opts in explicitly.
+pub(crate) fn mtl4_batch_keep_fills_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_BATCH_KEEP_FILLS.with(|c| c.get()) {
+        return on;
+    }
+    if !mtl4_batch_enabled() {
+        return false;
+    }
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("BAREMETAL_METAL4_BATCH_KEEP_FILLS")
+            .ok()
+            .as_deref()
+        {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(true)
+}
+
 #[allow(dead_code)]
 pub(crate) fn submissions() -> u64 {
     MTL4_SUBMISSIONS.load(Ordering::Relaxed)
@@ -479,6 +511,7 @@ impl Mtl4ExtraResidency {
         if allocs.is_empty() {
             return;
         }
+        let prev_len = self.extra_entries.len();
         let mut to_add: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
         for (ptr, obj, alive) in allocs {
             let key = ptr.as_ptr() as *const () as usize;
@@ -488,6 +521,12 @@ impl Mtl4ExtraResidency {
             }
         }
         if !to_add.is_empty() {
+            let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
+                for (ptr, _, _) in self.extra_entries.drain(prev_len..) {
+                    self.extra_ids.remove(&(ptr.as_ptr() as *const () as usize));
+                }
+                return;
+            };
             if let Some(ptr) = std::ptr::NonNull::new(to_add.as_mut_ptr()) {
                 // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers retained in `self.extra_entries`.
                 unsafe {
@@ -528,6 +567,9 @@ impl Mtl4ExtraResidency {
         if self.retiring.is_empty() {
             return 0;
         }
+        let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
+            return 0;
+        };
         let mut to_remove: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
         let mut to_drop: Vec<Retained<AnyObject>> = Vec::new();
         let mut i = 0;
@@ -894,7 +936,6 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
 
 /// Flushes every open batched Metal 4 CB that has been idle for at least `stale_us` µs (or past
 /// `OPEN_BATCH_MAX_AGE_US`), regardless of event.
-#[allow(dead_code)]
 pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
     if !has_any_open_batch() {
         return 0;
@@ -925,6 +966,12 @@ pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
         });
     }
     flushed
+}
+
+/// Immediately commits every open batched Metal 4 command buffer across all queues (0 µs delay).
+/// Used by CPU `WaitForMemory` / shutdown paths so buffered `BlitOp::Fill` writes become visible.
+pub fn flush_mtl4_open_batches_now() -> usize {
+    flush_all_mtl4_open_batches_if_stale(0)
 }
 
 fn wake_batch_watchdog() {
@@ -2393,16 +2440,21 @@ impl Mtl4Queue {
         }
     }
 
-    /// Device-only visibility mask for standard queue/intra-encoder barriers (avoids the
-    /// GPU+CPU system-memory coherence flush that `MTL4VisibilityOptions::ResourceAlias` triggers).
-    pub(crate) const QUEUE_BARRIER_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
+    /// Queue barrier visibility mask (`Device | ResourceAlias`) guaranteeing aliased `MTLHeap` VA
+    /// and GPU+CPU coherence across encoders and command buffers.
+    pub(crate) const QUEUE_BARRIER_VIS: u64 =
+        (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
 
-    /// Aliasing visibility mask (`Device | ResourceAlias`) reserved for aliased heap VA transitions,
-    /// overlapping CPU-visible blits, and initial cross-queue/M3 CB barriers.
+    /// Aliasing visibility mask (`Device | ResourceAlias`) for aliased heap VA transitions,
+    /// Texture-L1 flushes, overlapping CPU-visible blits, and cross-encoder/CB barriers.
     pub(crate) const ALIASING_BARRIER_VIS: u64 =
         (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
 
-    /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue` (`Device` visibility).
+    /// Device-only visibility mask reserved strictly for intra-encoder non-aliasing
+    /// `PlannedScope::Buffers` compute barriers (`barrier_stages`).
+    pub(crate) const INTRA_BUFFER_BARRIER_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
+
+    /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue` (`Device | ResourceAlias`).
     pub(crate) fn barrier_after_queue(
         enc: *mut c_void,
         after_queue_stages: u64,
@@ -2434,10 +2486,16 @@ impl Mtl4Queue {
         }
     }
 
-    /// Stage-accurate intra-encoder barrier (`barrierAfterEncoderStages` + Device visibility).
+    /// Stage-accurate intra-encoder barrier (`barrierAfterEncoderStages` + Device-only visibility,
+    /// reserved strictly for non-aliasing `PlannedScope::Buffers` compute barriers and gate output).
     pub(crate) fn barrier_stages(enc: *mut c_void, after_stages: u64, before_stages: u64) {
         unsafe {
-            bm_mtl4_enc_barrier(enc, after_stages, before_stages, Self::QUEUE_BARRIER_VIS);
+            bm_mtl4_enc_barrier(
+                enc,
+                after_stages,
+                before_stages,
+                Self::INTRA_BUFFER_BARRIER_VIS,
+            );
         }
     }
 
@@ -5489,29 +5547,35 @@ mod tests {
     }
 
     #[test]
-    fn mtl4_barrier_visibility_device_only_by_default_and_aliasing_preserved_across_cb() {
+    fn mtl4_barrier_visibility_resource_alias_contract_and_intra_buffer_device_only() {
         use crate::backend::ComputeBackend as _;
         use crate::resources::{
             BlitOp, ClearRect, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission,
             RenderPass, ResourceBackend as _, TextureDesc,
         };
 
-        // 1. Visibility masks: standard queue/intra-encoder barriers must use Device only (no
-        //    ResourceAlias GPU+CPU coherence flush); aliasing barriers must keep Device|ResourceAlias.
+        // 1. Visibility masks: queue and aliasing barriers MUST include `Device | ResourceAlias`
+        //    to guarantee aliased heap VA and GPU+CPU coherence; only intra-encoder non-aliasing
+        //    `PlannedScope::Buffers` compute barriers (`barrier_stages`) use `Device` only.
         assert_eq!(
             Mtl4Queue::QUEUE_BARRIER_VIS,
-            MTL4VisibilityOptions::Device.0 as u64,
-            "barrier_after_queue / barrier_stages must use Device-only visibility"
-        );
-        assert_eq!(
-            Mtl4Queue::QUEUE_BARRIER_VIS & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
-            0,
-            "standard barriers must not include ResourceAlias"
+            (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64,
+            "barrier_after_queue must include Device | ResourceAlias"
         );
         assert_eq!(
             Mtl4Queue::ALIASING_BARRIER_VIS,
             (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64,
             "aliasing barriers must include Device | ResourceAlias"
+        );
+        assert_eq!(
+            Mtl4Queue::INTRA_BUFFER_BARRIER_VIS,
+            MTL4VisibilityOptions::Device.0 as u64,
+            "intra-encoder non-aliasing buffer barriers must use Device-only visibility"
+        );
+        assert_eq!(
+            Mtl4Queue::INTRA_BUFFER_BARRIER_VIS & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            0,
+            "intra-encoder non-aliasing buffer barriers must not include ResourceAlias"
         );
         assert_ne!(
             STAGE_RENDER_ALL & STAGE_TILE,
@@ -5660,5 +5724,269 @@ mod tests {
         let out_b = unsafe { std::slice::from_raw_parts(b_base, 256) };
         assert!(out_b[..64].iter().all(|&x| x == 0xC3), "first 64 bytes must be 0xC3");
         assert!(out_b[64..].iter().all(|&x| x == 0x5A), "remaining bytes must stay 0x5A");
+    }
+
+    #[test]
+    fn mtl4_open_batch_keeps_blit_fill_coalesced_and_flushes_immediately_on_flush_now() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct KeepFillsReset;
+        impl Drop for KeepFillsReset {
+            fn drop(&mut self) {
+                set_mtl4_batch_keep_fills_for_test(None);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let _kf_reset = KeepFillsReset;
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let (a, a_base) = m.host_buffer(64).expect("a");
+        let (b, b_base) = m.host_buffer(64).expect("b");
+        // SAFETY: fresh 64-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0x00, 64);
+            std::ptr::write_bytes(b_base, 0x00, 64);
+        }
+
+        // (a) With `keep_fills` ON, consecutive `BlitOp::Fill` submits coalesce inside ONE OpenBatch.
+        set_mtl4_batch_keep_fills_for_test(Some(true));
+        let subs_before = submissions();
+        let m3_before = q.m3_submit_epoch();
+
+        let fill1 = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&a, a_base),
+            len: 64,
+            value: 0x3C,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &fill1,
+                signals: &[],
+            },
+        )
+        .expect("fill 1");
+        assert!(
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "BlitOp::Fill must stay coalesced in OpenBatch when keep_fills is ON"
+        );
+        assert_eq!(submissions(), subs_before, "fill 1 must not flush OpenBatch");
+
+        let fill2 = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&b, b_base),
+            len: 64,
+            value: 0x7E,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &fill2,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("fill 2");
+        assert!(
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "second consecutive BlitOp::Fill must remain coalesced in the same OpenBatch"
+        );
+        assert_eq!(submissions(), subs_before, "fill 2 must still be coalesced");
+
+        // (b) `flush_mtl4_open_batches_now()` commits the buffered OpenBatch immediately (0 µs).
+        let flushed = flush_mtl4_open_batches_now();
+        assert!(flushed >= 1, "flush_mtl4_open_batches_now must commit the pending OpenBatch");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "OpenBatch must be empty immediately after flush_mtl4_open_batches_now"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "both fills must have committed together as 1 single CB"
+        );
+        assert!(m.wait(&done, 1, 5000), "flushed CB signal must land");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+        // SAFETY: GPU finished; shared buffers are readable.
+        let out_a = unsafe { std::slice::from_raw_parts(a_base, 64) };
+        let out_b = unsafe { std::slice::from_raw_parts(b_base, 64) };
+        assert!(out_a.iter().all(|&x| x == 0x3C), "a mismatch: {:?}", &out_a[..8]);
+        assert!(out_b.iter().all(|&x| x == 0x7E), "b mismatch: {:?}", &out_b[..8]);
+
+        // Negative control: with `keep_fills` OFF, shared `BlitOp::Fill` flushes immediately.
+        set_mtl4_batch_keep_fills_for_test(Some(false));
+        let subs_neg = submissions();
+        let fill3 = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&a, a_base),
+            len: 64,
+            value: 0x99,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &fill3,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("fill 3");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "keep_fills=false must force-flush OpenBatch immediately on shared BlitOp::Fill"
+        );
+        assert_eq!(submissions(), subs_neg + 1);
+        assert!(m.wait(&done, 2, 5000), "fill 3 did not land");
+    }
+
+    #[test]
+    fn mtl4_compute_hoists_independent_indirect_gates_into_one_pass_start_dispatch() {
+        use crate::backend::{
+            BarrierBefore, ComputeBackend as _, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs,
+        };
+        use crate::resources::{
+            GraphicsBackend as _, HeapKind, Pass, PassSubmission, ResourceBackend as _,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let lib = dev
+            .newLibraryWithSource_options_error(&NSString::from_str("kernel void noop() {}"), None)
+            .expect("msl");
+        let f = lib
+            .newFunctionWithName(&NSString::from_str("noop"))
+            .expect("noop");
+        let pso = dev
+            .newComputePipelineStateWithFunction_error(&f)
+            .expect("pso");
+        let pipe = crate::metal::Pipeline(pso, None, true, false, None);
+
+        let heap = m.create_heap(HeapKind::Resource, 8).expect("heap");
+        let (w_buf, w_base) = m.host_buffer(4096).expect("w_buf");
+        let (arg_buf, arg_base) = m.host_buffer(4096).expect("arg_buf");
+        // Write valid indirect dispatch args [1, 1, 1] at offsets 0, 16, 32.
+        for off in [0usize, 16, 32] {
+            // SAFETY: fresh 4096-byte shared buffer, 4-byte aligned.
+            unsafe {
+                let p = arg_base.add(off).cast::<u32>();
+                p.write(1);
+                p.add(1).write(1);
+                p.add(2).write(1);
+            }
+        }
+        m.write_buffer(&heap, 0, &w_buf, w_base, 256);
+        m.write_buffer(&heap, 1, &arg_buf, arg_base, 64);
+
+        let w_disjoint = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let w_overlap = [HeapRange {
+            start: 1,
+            end: 2,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk_ind = |ranges, arg_off: usize, barrier| Dispatch {
+            pipeline: &pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            // SAFETY: `arg_off` is 0, 16, or 32 inside the 4096-byte `arg_buf`.
+            indirect: Some((&arg_buf, unsafe { arg_base.add(arg_off).cast_const() })),
+            count: None,
+            barrier_before: barrier,
+        };
+
+        // 1. 3 waves of independent indirect dispatches -> MUST emit exactly 1 hoisted gate dispatch!
+        let m3_before = q.m3_submit_epoch();
+        let gates_before = m.gate_dispatches();
+        let disps_indep = [
+            mk_ind(&w_disjoint, 0, BarrierBefore::None),
+            mk_ind(&w_disjoint, 16, BarrierBefore::Title),
+            mk_ind(&w_disjoint, 32, BarrierBefore::Title),
+        ];
+        let passes_indep = [Pass::Compute(&disps_indep)];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_indep,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("3-wave hoisted submit");
+        assert!(m.wait(&done, 1, 5000), "3-wave hoisted submit timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+        assert_eq!(
+            m.gate_dispatches() - gates_before,
+            1,
+            "3 independent indirect compute waves must hoist into 1 single pass-start gate dispatch"
+        );
+
+        // 2. Dependent wave: Wave 0 writes arg_buf[0..64), Wave 1 reads arg_buf[16..28) ->
+        //    Wave 0 hoists (1 pass-start gate), Wave 1 CANNOT hoist (1 per-wave gate) => 2 total!
+        let gates_dep_before = m.gate_dispatches();
+        let disps_dep = [
+            mk_ind(&w_overlap, 0, BarrierBefore::None),
+            mk_ind(&w_disjoint, 16, BarrierBefore::Title),
+        ];
+        let passes_dep = [Pass::Compute(&disps_dep)];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_dep,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("dependent indirect submit");
+        assert!(m.wait(&done, 2, 5000), "dependent indirect submit timed out");
+        assert_eq!(
+            m.gate_dispatches() - gates_dep_before,
+            2,
+            "wave whose indirect arg buffer overlaps an earlier write must NOT hoist (2 gate dispatches)"
+        );
     }
 }

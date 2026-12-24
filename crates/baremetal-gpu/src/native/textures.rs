@@ -1616,6 +1616,9 @@ fn scan_targets() -> bool {
 /// `targets` ([`scan_targets`]).
 fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
     let mut count = RoundCount::default();
+    if SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+        return count;
+    }
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
         let Watch { entries, pools, seen, partial, epoch, .. } = w;
         pools.retain(|k, _| entries.contains_key(k));
@@ -1627,6 +1630,9 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
     #[cfg(target_os = "macos")]
     let audit_round = SCAN_ROUND[1].load(std::sync::atomic::Ordering::Relaxed) % 6;
     for &(key, entry) in &list {
+        if SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
         let (at, size, target, _) = entry;
         if target && !targets {
             continue;
@@ -1650,9 +1656,15 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         let mut h = crate::native::content_hash::Hasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
+            if SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+                return count;
+            }
             let n = buf.len().min(size - off);
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
             h.update(&buf[..n]);
+            if SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+                return count;
+            }
             scan_pace(n);
         }
         let h = h.finalize();
@@ -1728,40 +1740,81 @@ const PLACED_WHOLE: usize = 64 << 10;
 /// For the trace: how long the scanner's last round took (ms), and its rounds so far.
 static SCAN_ROUND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Set by [`stop_scanner`] before process exit so the scanner thread exits cleanly instead of
+/// reading `PoolTable::maps` while `std::process::exit()` tears down statics.
+static SCANNER_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCANNER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the background texture scanner thread to exit before process teardown, waiting briefly
+/// for an in-flight round to leave `scan_round`.
+pub fn stop_scanner() {
+    SCANNER_STOP.store(true, std::sync::atomic::Ordering::Release);
+    if !SCANNER_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while SCANNER_RUNNING.load(std::sync::atomic::Ordering::Acquire)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Whether [`stop_scanner`] has been called.
+pub fn scanner_stopped() -> bool {
+    SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn start_scanner() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("baremetal texture scan".into()).spawn(|| {
-            let mut buf = vec![0u8; 1 << 20];
-            let mut traced = std::time::Instant::now();
-            let (mut counted, mut rounds) = (RoundCount::default(), 0u64);
-            loop {
-                let started = std::time::Instant::now();
-                if crate::native::cpu_kind::trace_on() && traced.elapsed().as_secs() >= 10 {
-                    traced = started;
-                    trace_watched_protection(&WATCH);
-                    let [t, tb, td] = counted.targets;
-                    let [x, xb, xd] = counted.textures;
-                    tracing::info!(
-                        rounds,
-                        targets_read = t,
-                        targets_mib = tb >> 20,
-                        targets_changed = td,
-                        textures_read = x,
-                        textures_mib = xb >> 20,
-                        textures_changed = xd,
-                        "texture scanner marks since the last line"
-                    );
-                    (counted, rounds) = (RoundCount::default(), 0);
-                }
-                counted.add(scan_round(&WATCH, &mut buf, scan_targets()));
-                rounds += 1;
-                SCAN_ROUND[0].store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
-                SCAN_ROUND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(5));
+    if SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if SCANNER_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("baremetal texture scan".into()).spawn(|| {
+        struct RunningGuard;
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                SCANNER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             }
-        });
+        }
+        let _guard = RunningGuard;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut traced = std::time::Instant::now();
+        let (mut counted, mut rounds) = (RoundCount::default(), 0u64);
+        while !SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+            let started = std::time::Instant::now();
+            if crate::native::cpu_kind::trace_on() && traced.elapsed().as_secs() >= 10 {
+                traced = started;
+                trace_watched_protection(&WATCH);
+                let [t, tb, td] = counted.targets;
+                let [x, xb, xd] = counted.textures;
+                tracing::info!(
+                    rounds,
+                    targets_read = t,
+                    targets_mib = tb >> 20,
+                    targets_changed = td,
+                    textures_read = x,
+                    textures_mib = xb >> 20,
+                    textures_changed = xd,
+                    "texture scanner marks since the last line"
+                );
+                (counted, rounds) = (RoundCount::default(), 0);
+            }
+            counted.add(scan_round(&WATCH, &mut buf, scan_targets()));
+            if SCANNER_STOP.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            rounds += 1;
+            SCAN_ROUND[0].store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            SCAN_ROUND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     });
+    if spawned.is_err() {
+        SCANNER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A texture the host keeps for a title texture.
@@ -5830,6 +5883,7 @@ struct AppliedMetaArgs {
     blank: bool,
     detiled_mips: u32,
     detiled: Result<(), String>,
+    parts: subresource::Fresh,
     comparison: Option<write_watch::Comparison>,
 }
 
@@ -5845,6 +5899,7 @@ struct PendingUpload {
     blank: bool,
     detiled_mips: u32,
     detiled: Result<(), String>,
+    parts: subresource::Fresh,
     comparison: Option<write_watch::Comparison>,
 }
 
@@ -5969,6 +6024,7 @@ fn apply_uploaded_metadata(
         record_watch_upload(key, &t.info, t.uploads, args.blank, reason);
     }
     barrier_mapped.remove(&key);
+    t.parts = subresource::Record::after(args.parts, args.hash, args.detiled.is_ok());
     t.last = Some(args.hash);
     match args.detiled {
         Ok(()) => {
@@ -6059,6 +6115,7 @@ impl Title<baremetal_metal::metal::Metal> {
                     blank: r.blank,
                     detiled_mips,
                     detiled,
+                    parts: r.parts,
                     comparison: r.comparison,
                 });
             } else {
@@ -6082,6 +6139,7 @@ impl Title<baremetal_metal::metal::Metal> {
                         blank: r.blank,
                         detiled_mips,
                         detiled,
+                        parts: r.parts,
                         comparison: r.comparison,
                     },
                 );
@@ -6138,6 +6196,7 @@ impl Title<baremetal_metal::metal::Metal> {
                     blank: u.blank,
                     detiled_mips: u.detiled_mips,
                     detiled: u.detiled,
+                    parts: u.parts,
                     comparison: u.comparison,
                 },
             );
@@ -6758,6 +6817,26 @@ struct Ready {
 pub(super) struct Prepared {
     ready: Vec<Ready>,
     took: std::time::Duration,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Job {
+    pub(super) fn enable_subresource_parts_for_test(
+        &mut self,
+        prior: Option<Arc<[crate::native::content_hash::Hash]>>,
+    ) {
+        self.parts = Some(prior);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
+    pub(super) fn recorded_parts_for_test(
+        &self,
+        key: usize,
+    ) -> Option<(crate::native::content_hash::Hash, usize, Arc<[crate::native::content_hash::Hash]>)> {
+        self.textures.get(&key)?.parts.snapshot()
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

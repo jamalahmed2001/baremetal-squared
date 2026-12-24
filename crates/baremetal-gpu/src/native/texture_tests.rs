@@ -5704,6 +5704,47 @@ fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
     assert_eq!(t.uploads_of(k2), 1);
 }
 
+#[test]
+fn offlock_sync_apply_preserves_subresource_parts() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let k1 = budget_texture(&mut t, &pool, 0, 0, 0x33);
+    let mut jobs = t.jobs(vec![k1]);
+    assert_eq!(jobs.len(), 1);
+    jobs[0].enable_subresource_parts_for_test(None);
+
+    let prepared = crate::native::textures::prepare(&jobs);
+    let pending = t.begin_sync_apply(prepared);
+    assert!(pending.has_uploads());
+    crate::native::textures::execute_sync_uploads(&pending);
+    t.finish_sync_apply(pending);
+
+    let (first_hash, first_skip, first_parts) = t
+        .recorded_parts_for_test(k1)
+        .expect("off-lock apply_uploaded_metadata must persist r.parts into t.parts");
+    assert_eq!(first_skip, 0);
+    assert!(!first_parts.is_empty());
+
+    // A second off-lock write using the recorded part hashes must update t.parts to the new hash.
+    pool.write(0, &[0x77u8; 64]);
+    let mut jobs2 = t.jobs(vec![k1]);
+    assert_eq!(jobs2.len(), 1);
+    jobs2[0].enable_subresource_parts_for_test(Some(first_parts.clone()));
+
+    let prepared2 = crate::native::textures::prepare(&jobs2);
+    let pending2 = t.begin_sync_apply(prepared2);
+    assert!(pending2.has_uploads());
+    crate::native::textures::execute_sync_uploads(&pending2);
+    t.finish_sync_apply(pending2);
+
+    let (second_hash, second_skip, second_parts) = t
+        .recorded_parts_for_test(k1)
+        .expect("subsequent off-lock upload must keep t.parts updated");
+    assert_eq!(second_skip, 0);
+    assert_ne!(second_hash, first_hash);
+    assert_eq!(second_parts.len(), first_parts.len());
+    assert_ne!(second_parts, first_parts);
+}
+
 /// End-to-end differential test: bucketed `refresh_pool_aliases()` produces the exact same
 /// `pool_origin`, `at_pool`, and `copies_of` alias state as a linear-scan oracle across pool
 /// remaps, unmaps, and cross-VA pool-aliased sharers.

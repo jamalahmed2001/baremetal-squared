@@ -317,6 +317,36 @@ fn scanner_starts_over_for_a_render_target_made_again_under_a_released_key() {
 }
 
 #[test]
+fn stop_scanner_marks_stopped_and_aborts_scan_round() {
+    struct RestoreScanner {
+        was_running: bool,
+    }
+    impl Drop for RestoreScanner {
+        fn drop(&mut self) {
+            SCANNER_STOP.store(false, std::sync::atomic::Ordering::Release);
+            if self.was_running {
+                start_scanner();
+            }
+        }
+    }
+
+    let _restore = RestoreScanner {
+        was_running: SCANNER_RUNNING.load(std::sync::atomic::Ordering::Acquire),
+    };
+    let bytes = [1u8, 2, 3, 4];
+    let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), false, 0))]);
+
+    assert!(!scanner_stopped());
+    stop_scanner();
+    assert!(scanner_stopped());
+    assert_eq!(
+        scan_round(&w, &mut [0; 2], true),
+        RoundCount::default(),
+        "scan_round must exit immediately once stop_scanner has been called"
+    );
+}
+
+#[test]
 fn water_readback_selects_the_four_windows_texture_kinds() {
     use baremetal_formats::texture::{Desc, Swizzle};
 

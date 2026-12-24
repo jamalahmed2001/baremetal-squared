@@ -559,6 +559,7 @@ mod host {
     }
 
     pub(super) fn exit(code: i32) -> ! {
+        crate::run_pre_exit_hook();
         #[cfg(target_os = "macos")]
         crate::host_posix::ucrt::run_exit_handlers();
         std::process::exit(code)
@@ -569,6 +570,7 @@ mod host {
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
+        crate::run_pre_exit_hook();
         std::process::exit(code as i32)
     }
 

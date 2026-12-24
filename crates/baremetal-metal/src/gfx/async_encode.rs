@@ -303,7 +303,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Whether Metal 4 submissions offload encoding onto the dedicated FIFO `metal-async-encode`
-/// worker thread (`enabled()` AND `BAREMETAL_METAL4_ASYNC != "0"`, honoring `ASYNC_ENCODE_TEST`).
+/// worker thread (`enabled()` AND `BAREMETAL_METAL4_ASYNC == "1"`, honoring `ASYNC_ENCODE_TEST`).
 pub(crate) fn mtl4_async_enabled() -> bool {
     if !enabled() {
         return false;
@@ -312,10 +312,10 @@ pub(crate) fn mtl4_async_enabled() -> bool {
     if ASYNC_ENCODE_TEST.with(|c| c.get()) == Some(true) {
         return true;
     }
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    let disabled = *DISABLED
-        .get_or_init(|| std::env::var("BAREMETAL_METAL4_ASYNC").ok().as_deref() == Some("0"));
-    !disabled
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BAREMETAL_METAL4_ASYNC").ok().as_deref() == Some("1")
+    })
 }
 
 /// Records that every async command buffer with serial below `end_serial` has registered its
@@ -6757,6 +6757,31 @@ mod tests {
             assert!(
                 crate::mtl4::fallbacks() > fb_before && q.m3_submit_epoch() > m3_before,
                 "mismatched layered slice counts must fail-closed to Metal 3 before async MTL4 handoff"
+            );
+        }
+    }
+
+    #[test]
+    fn mtl4_async_enabled_defaults_off_while_test_override_works() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ASYNC_ENCODE_TEST.with(|c| c.set(None));
+            }
+        }
+        let _reset = Reset;
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(false)));
+        assert!(!mtl4_async_enabled(), "disabled async encode must keep mtl4_async_enabled=false");
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(Some(true)));
+        assert!(mtl4_async_enabled(), "ASYNC_ENCODE_TEST=Some(true) must keep unit tests working");
+
+        ASYNC_ENCODE_TEST.with(|c| c.set(None));
+        if std::env::var("BAREMETAL_METAL4_ASYNC").ok().as_deref() != Some("1") {
+            assert!(
+                !mtl4_async_enabled(),
+                "mtl4_async_enabled must default to OFF unless BAREMETAL_METAL4_ASYNC=1"
             );
         }
     }

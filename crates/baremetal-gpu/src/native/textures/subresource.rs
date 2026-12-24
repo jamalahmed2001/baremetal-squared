@@ -33,6 +33,11 @@ impl Record {
                 .map(|(skip, parts)| (hash, skip, parts)),
         )
     }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> Option<(Hash, usize, Arc<[Hash]>)> {
+        self.0.clone()
+    }
 }
 
 /// Base part hashes for a [`Job`]: `None` if ineligible (e.g. GPU-written), `Some(None)` if

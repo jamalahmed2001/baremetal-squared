@@ -39,6 +39,8 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 pub(crate) mod mtl4;
 #[cfg(target_os = "macos")]
+pub use mtl4::flush_mtl4_open_batches_now;
+#[cfg(target_os = "macos")]
 pub mod metalfx_temporal;
 #[cfg(target_os = "macos")]
 pub mod metalfx_interpolate;

@@ -276,16 +276,19 @@ pub extern "system" fn _cexit() {
 pub extern "system" fn _c_exit() {}
 
 pub extern "system" fn exit(code: i32) {
+    crate::run_pre_exit_hook();
     _cexit();
     std::process::exit(code);
 }
 
 pub extern "system" fn _exit(code: i32) {
+    crate::run_pre_exit_hook();
     // SAFETY: ends the process.
     unsafe { libc::_exit(code) }
 }
 
 pub extern "system" fn quick_exit(code: i32) {
+    crate::run_pre_exit_hook();
     run_handlers(&AT_QUICK_EXIT);
     // SAFETY: ends the process.
     unsafe { libc::_exit(code) }
@@ -370,6 +373,7 @@ pub extern "system" fn raise(sig: i32) -> i32 {
             if sig == SIGABRT || sig == 6 {
                 std::process::abort();
             }
+            crate::run_pre_exit_hook();
             std::process::exit(3);
         }
         f => {
