@@ -6885,4 +6885,559 @@ mod tests {
             "writes_uav on pass 0 must prevent deferring pass 1 (0 deferred barriers)"
         );
     }
+
+    #[test]
+    fn mtl4_coalesced_same_queue_submissions_do_not_defer_render_barrier() {
+        use crate::backend::{ComputeBackend as _, HeapAccess, Heaps, RootArgs};
+        use crate::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend as _, Pass,
+            PassSubmission, RenderPass, ResourceBackend as _, TextureDesc, Topology,
+        };
+        use objc2_metal::{MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct DisjointDeferGuard(Option<bool>);
+        impl Drop for DisjointDeferGuard {
+            fn drop(&mut self) {
+                set_mtl4_render_disjoint_defer_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let prev_defer = FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.replace(Some(true)));
+        let _defer_guard = DisjointDeferGuard(prev_defer);
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) {\n\
+                       float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n\
+                       return float4(p[id % 3], 0, 1);\n\
+                     }\n\
+                     fragment float4 f_red() { return float4(1, 0, 0, 1); }",
+                ),
+                None,
+            )
+            .expect("msl");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v")).as_deref());
+        pd.setFragmentFunction(
+            lib.newFunctionWithName(&NSString::from_str("f_red"))
+                .as_deref(),
+        );
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipe_red = crate::gfx::RenderPipeline::test_msl(
+            dev.newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("render pso"),
+        );
+
+        let mk_rt = || {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+            d.render_target = true;
+            m.create_texture(&d).expect("rt")
+        };
+        let rt0 = mk_rt();
+        let rt1 = mk_rt();
+        let clean_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+        fn mk_rp<'a>(
+            pipe: &'a crate::gfx::RenderPipeline,
+            tex: &'a crate::gfx::Texture,
+            access: HeapAccess<'a>,
+        ) -> RenderPass<'a, Metal> {
+            RenderPass {
+                color: vec![ColorTarget {
+                    texture: tex,
+                    clear: Some([0.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: vec![Draw {
+                    pipeline: pipe,
+                    topology: Topology::Triangles,
+                    state: DrawState::default(),
+                    root: RootArgs::default(),
+                    fragment_root: None,
+                    object_root: None,
+                    heaps: Heaps::default(),
+                    heap_access: access,
+                    resources: Vec::new(),
+                    vertex_buffers: Vec::new(),
+                    index_buffer: None,
+                    call: DrawCall::Arrays {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    indirect: None,
+                    count: None,
+                }],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }
+        }
+
+        // Positive control: two disjoint render passes in ONE submission defer 1 barrier.
+        let m3_before = q.m3_submit_epoch();
+        let defers_pos = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_pos = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access)),
+            Pass::Render(mk_rp(&pipe_red, &rt1, clean_access)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_pos,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("positive control submit");
+        assert!(m.wait(&done, 1, 5000), "positive control timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_pos,
+            1,
+            "same-submission disjoint render passes must defer 1 barrier"
+        );
+
+        // Two consecutive same-queue submissions coalesced into ONE OpenBatch MUST NOT
+        // defer Submission 2's initial render barrier (`defers == 0`).
+        let subs_before = submissions();
+        let defers_p03 = crate::gfx::mtl4_disjoint_render_defers();
+        let sub1 = [Pass::Render(mk_rp(&pipe_red, &rt0, clean_access))];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &sub1,
+                signals: &[],
+            },
+        )
+        .expect("coalesced sub 1");
+        assert!(
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "submission 1 must stay open in OpenBatch"
+        );
+        let sub2 = [Pass::Render(mk_rp(&pipe_red, &rt1, clean_access))];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &sub2,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("coalesced sub 2");
+        assert!(
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "submission 2 must coalesce into the same OpenBatch"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before,
+            "both submissions must remain coalesced inside one uncommitted OpenBatch"
+        );
+        assert!(m.wait(&done, 2, 5000), "coalesced batch timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_p03,
+            0,
+            "coalesced submission 2 must NOT defer its initial render barrier"
+        );
+    }
+
+    #[test]
+    fn mtl4_zero_group_compute_barrier_prevents_disjoint_render_defer() {
+        use crate::backend::{
+            BarrierBefore, ComputeBackend as _, Dispatch, HeapAccess, Heaps, RootArgs,
+        };
+        use crate::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend as _, Pass,
+            PassSubmission, RenderPass, ResourceBackend as _, TextureDesc, Topology,
+        };
+        use objc2_metal::{MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct DisjointDeferGuard(Option<bool>);
+        impl Drop for DisjointDeferGuard {
+            fn drop(&mut self) {
+                set_mtl4_render_disjoint_defer_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let prev_defer = FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.replace(Some(true)));
+        let _defer_guard = DisjointDeferGuard(prev_defer);
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) {\n\
+                       float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n\
+                       return float4(p[id % 3], 0, 1);\n\
+                     }\n\
+                     fragment float4 f_red() { return float4(1, 0, 0, 1); }\n\
+                     kernel void noop() {}",
+                ),
+                None,
+            )
+            .expect("msl");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v")).as_deref());
+        pd.setFragmentFunction(
+            lib.newFunctionWithName(&NSString::from_str("f_red"))
+                .as_deref(),
+        );
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipe_red = crate::gfx::RenderPipeline::test_msl(
+            dev.newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("render pso"),
+        );
+        let noop_fn = lib
+            .newFunctionWithName(&NSString::from_str("noop"))
+            .expect("noop");
+        let compute_pipe = crate::metal::Pipeline(
+            dev.newComputePipelineStateWithFunction_error(&noop_fn)
+                .expect("compute pso"),
+            None,
+            true,
+            false,
+            None,
+        );
+
+        let mk_rt = || {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+            d.render_target = true;
+            m.create_texture(&d).expect("rt")
+        };
+        let rt0 = mk_rt();
+        let rt1 = mk_rt();
+        let clean_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+        fn mk_rp<'a>(
+            pipe: &'a crate::gfx::RenderPipeline,
+            tex: &'a crate::gfx::Texture,
+            access: HeapAccess<'a>,
+        ) -> RenderPass<'a, Metal> {
+            RenderPass {
+                color: vec![ColorTarget {
+                    texture: tex,
+                    clear: Some([0.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: vec![Draw {
+                    pipeline: pipe,
+                    topology: Topology::Triangles,
+                    state: DrawState::default(),
+                    root: RootArgs::default(),
+                    fragment_root: None,
+                    object_root: None,
+                    heaps: Heaps::default(),
+                    heap_access: access,
+                    resources: Vec::new(),
+                    vertex_buffers: Vec::new(),
+                    index_buffer: None,
+                    call: DrawCall::Arrays {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    indirect: None,
+                    count: None,
+                }],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }
+        }
+
+        let m3_before = q.m3_submit_epoch();
+        let defers_p04 = crate::gfx::mtl4_disjoint_render_defers();
+        let zero_group_disp = [Dispatch {
+            pipeline: &compute_pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: clean_access,
+            root_heap_views: None,
+            groups: [0, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::Title,
+        }];
+        let passes_p04 = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access)),
+            Pass::Compute(&zero_group_disp),
+            Pass::Render(mk_rp(&pipe_red, &rt1, clean_access)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_p04,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("p04 submit");
+        assert!(m.wait(&done, 1, 5000), "p04 timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_p04,
+            0,
+            "0-group compute dispatch with barrier_before=Title must prevent deferring rt1"
+        );
+    }
+
+    #[test]
+    fn mtl4_heap_placed_attachment_fails_closed_for_disjoint_render_defer() {
+        use crate::backend::{ComputeBackend as _, HeapAccess, Heaps, RootArgs};
+        use crate::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend as _, Pass,
+            PassSubmission, RenderPass, ResourceBackend as _, TextureDesc, Topology,
+        };
+        use objc2_metal::{
+            MTLDevice as _, MTLHeap as _, MTLHeapDescriptor, MTLPixelFormat,
+            MTLRenderPipelineDescriptor, MTLResource, MTLStorageMode, MTLTextureDescriptor,
+            MTLTextureType, MTLTextureUsage,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct DisjointDeferGuard(Option<bool>);
+        impl Drop for DisjointDeferGuard {
+            fn drop(&mut self) {
+                set_mtl4_render_disjoint_defer_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let prev_defer = FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.replace(Some(true)));
+        let _defer_guard = DisjointDeferGuard(prev_defer);
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) {\n\
+                       float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n\
+                       return float4(p[id % 3], 0, 1);\n\
+                     }\n\
+                     fragment float4 f_red() { return float4(1, 0, 0, 1); }",
+                ),
+                None,
+            )
+            .expect("msl");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v")).as_deref());
+        pd.setFragmentFunction(
+            lib.newFunctionWithName(&NSString::from_str("f_red"))
+                .as_deref(),
+        );
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipe_red = crate::gfx::RenderPipeline::test_msl(
+            dev.newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("render pso"),
+        );
+
+        let mk_rt = || {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+            d.render_target = true;
+            m.create_texture(&d).expect("rt")
+        };
+        let rt0 = mk_rt();
+        let rt1 = mk_rt();
+        let clean_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+        fn mk_rp<'a>(
+            pipe: &'a crate::gfx::RenderPipeline,
+            tex: &'a crate::gfx::Texture,
+            access: HeapAccess<'a>,
+        ) -> RenderPass<'a, Metal> {
+            RenderPass {
+                color: vec![ColorTarget {
+                    texture: tex,
+                    clear: Some([0.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: vec![Draw {
+                    pipeline: pipe,
+                    topology: Topology::Triangles,
+                    state: DrawState::default(),
+                    root: RootArgs::default(),
+                    fragment_root: None,
+                    object_root: None,
+                    heaps: Heaps::default(),
+                    heap_access: access,
+                    resources: Vec::new(),
+                    vertex_buffers: Vec::new(),
+                    index_buffer: None,
+                    call: DrawCall::Arrays {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    indirect: None,
+                    count: None,
+                }],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }
+        }
+
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(1 << 20);
+        hd.setStorageMode(MTLStorageMode::Private);
+        let mtl_heap = dev
+            .newHeapWithDescriptor(&hd)
+            .expect("MTLHeap for aliasable attachment test");
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        // SAFETY: plain size properties of a fresh descriptor.
+        unsafe {
+            td.setWidth(4);
+            td.setHeight(4);
+            td.setMipmapLevelCount(1);
+        }
+        td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        td.setStorageMode(MTLStorageMode::Private);
+        let placed = mtl_heap
+            .newTextureWithDescriptor(&td)
+            .expect("heap-placed render target");
+        assert!(
+            MTLResource::heap(&*placed).is_some(),
+            "placed texture must report a backing MTLHeap"
+        );
+        let heap_rt = crate::gfx::Texture::from_raw_for_test(placed, Format::Rgba8Unorm);
+
+        let m3_before = q.m3_submit_epoch();
+        let defers_p11_a = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_p11_a = [
+            Pass::Render(mk_rp(&pipe_red, &rt0, clean_access)),
+            Pass::Render(mk_rp(&pipe_red, &heap_rt, clean_access)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_p11_a,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("p11 pass1 heap_rt submit");
+        assert!(m.wait(&done, 1, 5000), "p11 pass1 heap_rt timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_p11_a,
+            0,
+            "heap-placed attachment on pass 1 must fail closed with 0 deferred barriers"
+        );
+
+        let defers_p11_b = crate::gfx::mtl4_disjoint_render_defers();
+        let passes_p11_b = [
+            Pass::Render(mk_rp(&pipe_red, &heap_rt, clean_access)),
+            Pass::Render(mk_rp(&pipe_red, &rt1, clean_access)),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes_p11_b,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("p11 pass0 heap_rt submit");
+        assert!(m.wait(&done, 2, 5000), "p11 pass0 heap_rt timed out");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        assert_eq!(
+            crate::gfx::mtl4_disjoint_render_defers() - defers_p11_b,
+            0,
+            "heap-placed attachment on pass 0 must prevent deferring pass 1 (0 deferred barriers)"
+        );
+    }
 }

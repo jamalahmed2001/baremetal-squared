@@ -2248,6 +2248,28 @@ impl Texture {
         (self.meta.width, self.meta.height)
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(
+        tex: Retained<ProtocolObject<dyn MTLTexture>>,
+        format: Format,
+    ) -> Self {
+        let gpu_id = resource_id(tex.gpuResourceID());
+        let root_ptr = Retained::as_ptr(&tex) as *const u8 as usize;
+        let meta = TextureMeta::of(&tex);
+        Texture {
+            tex,
+            gpu_id,
+            root_ptr,
+            can_write: false,
+            format,
+            meta,
+            alive: crate::metal::Alive::inert(),
+            target_layers: 1,
+            present_view: std::cell::OnceCell::new(),
+            views: RefCell::default(),
+        }
+    }
+
     pub(super) fn shallow_snapshot(&self) -> Self {
         Texture {
             tex: self.tex.clone(),
@@ -5755,6 +5777,12 @@ fn render_pass_has_attachments(rp: &RenderPass<'_, Metal>) -> bool {
     !rp.color.is_empty() || rp.depth.is_some()
 }
 
+fn render_pass_has_aliasable_attachment(rp: &RenderPass<'_, Metal>) -> bool {
+    let aliasable = |t: &Texture| t.meta.is_buffer || MTLResource::heap(&*t.tex).is_some();
+    rp.color.iter().any(|c| aliasable(c.texture))
+        || rp.depth.as_ref().is_some_and(|d| aliasable(d.texture))
+}
+
 fn render_pass_overlaps_roots(rp: &RenderPass<'_, Metal>, roots: &[usize]) -> bool {
     rp.color
         .iter()
@@ -7361,6 +7389,9 @@ pub(super) fn execute_mtl4_submission(
     });
 
     let mut batch = mtl4.open_batch.take().expect("open_batch initialized");
+    if appended_to_existing {
+        batch.unbarriered_render_roots.clear();
+    }
     // Commit newly-seen sticky allocations eagerly (0 commits in steady state) so `extra_ids`
     // fast-path deduplicates subsequent submits inside the same OpenBatch.
     if !collector.extra_allocs.is_empty() {
@@ -7464,6 +7495,10 @@ pub(super) fn execute_mtl4_submission(
                         .ok_or(())?;
                     let active = &planned.active;
                     if active.is_empty() {
+                        if dispatches.iter().any(|d| d.barrier_before.is_set()) {
+                            batch.unbarriered_render_roots.clear();
+                            batch.pending_queue_render_only = false;
+                        }
                         if dispatches
                             .iter()
                             .any(|d| d.barrier_before == crate::backend::BarrierBefore::Aliasing)
@@ -7736,6 +7771,8 @@ pub(super) fn execute_mtl4_submission(
                 }
                 Pass::Blit(ops) => {
                     if copy_back::blit_ops_needing_encoder(ops) == 0 {
+                        batch.unbarriered_render_roots.clear();
+                        batch.pending_queue_render_only = false;
                         continue;
                     }
                     let (enc, _) = ensure_compute_enc_mtl4(
@@ -7766,6 +7803,7 @@ pub(super) fn execute_mtl4_submission(
                     let Some(prep) = input.prepared_renders.get_mut(pass_idx).and_then(Option::take)
                     else {
                         if rp.barrier_before {
+                            batch.unbarriered_render_roots.clear();
                             batch.pending_queue_render_only = false;
                             batch.cb_ended_render_only = false;
                             if batch.open_compute_enc.is_none() && batch.pending_queue_stages == 0 {
@@ -7888,6 +7926,7 @@ pub(super) fn execute_mtl4_submission(
                         batch.enc_all_stages = 0;
                     }
                     let writes_uav = parallel_submit::render_pass_writes_uav(rp);
+                    let has_aliasable_attachment = render_pass_has_aliasable_attachment(rp);
                     let has_indirect_draw = rp
                         .draws
                         .iter()
@@ -7898,6 +7937,7 @@ pub(super) fn execute_mtl4_submission(
                         && !batch.pending_aliasing
                         && !rp.barrier_before
                         && !writes_uav
+                        && !has_aliasable_attachment
                         && !(allow_hoisted_indirect && gated_gpu.is_some())
                         && !has_indirect_draw
                         && render_pass_has_attachments(rp)
@@ -7971,7 +8011,7 @@ pub(super) fn execute_mtl4_submission(
                         batch.pending_queue_stages = crate::mtl4::STAGE_RENDER_ALL;
                         batch.pending_queue_render_only = false;
                     } else {
-                        if !can_defer_disjoint {
+                        if !can_defer_disjoint && !has_aliasable_attachment {
                             record_render_pass_roots(rp, &mut batch.unbarriered_render_roots);
                         }
                         batch.pending_aliasing = false;
@@ -7982,7 +8022,7 @@ pub(super) fn execute_mtl4_submission(
                             batch.pending_queue_stages =
                                 crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE;
                         }
-                        batch.pending_queue_render_only = true;
+                        batch.pending_queue_render_only = !has_aliasable_attachment;
                     }
                     batch.cb_last_stages |= batch.pending_queue_stages;
                     batch.cb_ended_render_only = batch.pending_queue_render_only;
@@ -7991,6 +8031,8 @@ pub(super) fn execute_mtl4_submission(
                 Pass::ClearColorRects { target, .. } if ctx.render_on => {
                     let Some(prep) = input.prepared_clears.get_mut(pass_idx).and_then(Option::take)
                     else {
+                        batch.unbarriered_render_roots.clear();
+                        batch.pending_queue_render_only = false;
                         continue;
                     };
                     if let Some(cenc) = batch.open_compute_enc.take() {

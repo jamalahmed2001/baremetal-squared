@@ -493,7 +493,7 @@ fn extract_trailing_value_writes<B: GraphicsBackend>(
         for cmd in list.cmds.iter().rev() {
             match *cmd {
                 Cmd::Fill { dst, len: 1, value } => tail_rev.push((dst, value)),
-                Cmd::Barrier | Cmd::BufferBarrier => continue,
+                ref c if c.is_barrier() => continue,
                 _ => break 'outer,
             }
         }
@@ -4219,5 +4219,45 @@ mod gpu_wait_lowering_tests {
         t.forget_queue(2);
         assert!(!t.lower.borrow().value_fences.contains_key(&2));
         assert!(t.lower.borrow().value_fences.contains_key(&1));
+    }
+
+    #[test]
+    fn trailing_value_writes_extracted_across_non_compute_and_targeted_barriers() {
+        let va: u64 = 0x5400_0000;
+
+        // Fallback 1-byte Fill tail followed by NonComputeBarrier must still extract the 4-byte write.
+        let mut list_nc = NativeList::<EventWaitBackend>::default();
+        for (i, b) in 0x0403_0201u32.to_le_bytes().into_iter().enumerate() {
+            list_nc.fill(va + i as u64, 1, b);
+        }
+        list_nc.non_compute_barrier();
+        assert_eq!(
+            extract_trailing_value_writes(&[&list_nc]),
+            vec![(va, 4, 0x0403_0201u64, false)],
+            "trailing NonComputeBarrier must not hide trailing 1-byte Fill value writes"
+        );
+
+        // Fallback 1-byte Fill tail followed by BufferBarrierTargeted must still extract the 8-byte write.
+        let mut list_tgt = NativeList::<EventWaitBackend>::default();
+        let val64 = 0x1122_3344_5566_7788u64;
+        for (i, b) in val64.to_le_bytes().into_iter().enumerate() {
+            list_tgt.fill(va + 16 + i as u64, 1, b);
+        }
+        list_tgt.barrier_buffers_targeted(&[(va + 0x1000, va + 0x2000)]);
+        assert_eq!(
+            extract_trailing_value_writes(&[&list_tgt]),
+            vec![(va + 16, 8, val64, false)],
+            "trailing BufferBarrierTargeted must not hide trailing 1-byte Fill value writes"
+        );
+
+        // Explicit write_value followed by both barrier kinds also extracts cleanly.
+        let mut list_exp = NativeList::<EventWaitBackend>::default();
+        list_exp.write_value(va + 32, 0xDEAD_BEEF, 4);
+        list_exp.non_compute_barrier();
+        list_exp.barrier_buffers_targeted(&[(va + 0x2000, va + 0x3000)]);
+        assert_eq!(
+            extract_trailing_value_writes(&[&list_exp]),
+            vec![(va + 32, 4, 0xDEAD_BEEFu64, false)],
+        );
     }
 }

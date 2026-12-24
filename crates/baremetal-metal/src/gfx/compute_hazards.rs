@@ -1917,6 +1917,43 @@ impl Wave {
         Some(())
     }
 
+    fn has_texture_conflict(&self, next: &Self) -> bool {
+        // Same-root texture RAW / WAW / WAR and unbounded texture hazards must keep the barrier.
+        if self.unbounded_tex_writes
+            && (!next.tex_writes.is_empty()
+                || !next.tex_reads.is_empty()
+                || next.unbounded_tex_writes
+                || next.unbounded_tex_reads)
+        {
+            return true;
+        }
+        if next.unbounded_tex_writes
+            && (!self.tex_writes.is_empty()
+                || !self.tex_reads.is_empty()
+                || self.unbounded_tex_writes
+                || self.unbounded_tex_reads)
+        {
+            return true;
+        }
+        if self.unbounded_tex_reads && !next.tex_writes.is_empty() {
+            return true;
+        }
+        if next.unbounded_tex_reads && !self.tex_writes.is_empty() {
+            return true;
+        }
+        for &w in &self.tex_writes {
+            if next.tex_writes.contains(&w) || next.tex_reads.contains(&w) {
+                return true;
+            }
+        }
+        for &r in &self.tex_reads {
+            if next.tex_writes.contains(&r) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn can_join(&self, next: &Self) -> bool {
         if ((self.unknown | next.unknown) & HARD_UNKNOWN) != 0 {
             return false;
@@ -1933,40 +1970,7 @@ impl Wave {
         if self.intervals.conflicts_with(&next.intervals) {
             return false;
         }
-        // Same-root texture RAW / WAW / WAR and unbounded texture hazards must keep the barrier.
-        if self.unbounded_tex_writes
-            && (!next.tex_writes.is_empty()
-                || !next.tex_reads.is_empty()
-                || next.unbounded_tex_writes
-                || next.unbounded_tex_reads)
-        {
-            return false;
-        }
-        if next.unbounded_tex_writes
-            && (!self.tex_writes.is_empty()
-                || !self.tex_reads.is_empty()
-                || self.unbounded_tex_writes
-                || self.unbounded_tex_reads)
-        {
-            return false;
-        }
-        if self.unbounded_tex_reads && !next.tex_writes.is_empty() {
-            return false;
-        }
-        if next.unbounded_tex_reads && !self.tex_writes.is_empty() {
-            return false;
-        }
-        for &w in &self.tex_writes {
-            if next.tex_writes.contains(&w) || next.tex_reads.contains(&w) {
-                return false;
-            }
-        }
-        for &r in &self.tex_reads {
-            if next.tex_writes.contains(&r) {
-                return false;
-            }
-        }
-        true
+        !self.has_texture_conflict(next)
     }
 }
 
@@ -5536,6 +5540,8 @@ fn plan_title_waves<T: Copy>(
     let mut prior = Wave::default();
     let mut next = Wave::default();
     let mut merge_scratch: Vec<(u64, u64)> = Vec::new();
+    let mut prior_elided_wildcard = false;
+    let mut prior_elided_targets: Vec<(u64, u64)> = Vec::new();
     let mut start = 0;
     let mut skippable = 0;
     while start < active.len() {
@@ -5552,8 +5558,16 @@ fn plan_title_waves<T: Copy>(
             if prior.can_join(&next) {
                 true
             } else if boundary == BarrierBefore::TitleBuffers
+                && !prior_elided_wildcard
                 && ((prior.unknown | next.unknown) & HARD_UNKNOWN) == 0
                 && !prior.intervals.conflicts_with(&next.intervals)
+                && !prior.has_texture_conflict(&next)
+                && (prior_elided_targets.is_empty()
+                    || targeted_buffers_disjoint(
+                        &prior_elided_targets,
+                        &prior.intervals.writes,
+                        &next.intervals.writes,
+                    ))
             {
                 let mut disjoint = false;
                 with_targets(active[start].0, &mut |targets| {
@@ -5577,12 +5591,30 @@ fn plan_title_waves<T: Copy>(
             if mode == DependencyMode::Elide {
                 active[start].1 = BarrierBefore::None;
             }
+            if boundary == BarrierBefore::TitleBuffers {
+                let mut recorded_targets = false;
+                with_targets(active[start].0, &mut |targets| {
+                    if let Some(t) = targets
+                        && !t.is_empty()
+                    {
+                        prior_elided_targets.extend_from_slice(t);
+                        recorded_targets = true;
+                    }
+                });
+                if !recorded_targets {
+                    prior_elided_wildcard = true;
+                }
+            } else {
+                prior_elided_wildcard = true;
+            }
             prior
                 .intervals
                 .extend_from_set(&next.intervals, &mut merge_scratch);
             prior.unknown |= next.unknown;
             prior.merge_tex_from(&next);
         } else {
+            prior_elided_wildcard = false;
+            prior_elided_targets.clear();
             std::mem::swap(&mut prior, &mut next);
         }
         next.clear();
@@ -20266,5 +20298,204 @@ mod tests {
         ]);
         assert_eq!(sk, 0, "direct interval RAW conflict outside T must fail closed");
         assert_eq!(out, vec![NoBar, TitleBuffers]);
+    }
+
+    #[test]
+    fn plan_title_waves_title_buffers_bypass_keeps_barrier_on_texture_conflict() {
+        use BarrierBefore::{None as NoBar, Title, TitleBuffers};
+
+        struct WaveSpec<'a> {
+            barrier: BarrierBefore,
+            bufs: &'a [(u64, u64, bool)],
+            unknown: u16,
+            tex_writes: &'a [usize],
+            tex_reads: &'a [usize],
+            targets: Option<&'a [(u64, u64)]>,
+        }
+
+        let run = |waves: &[WaveSpec<'_>]| {
+            let mut active: Vec<(usize, BarrierBefore)> = waves
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, w.barrier))
+                .collect();
+            let skipped = plan_title_waves(
+                DependencyMode::Elide,
+                &mut active,
+                |w, idx| {
+                    for &(s, e, writes) in waves[idx].bufs {
+                        w.push_span(span(s, e, writes), false);
+                    }
+                    w.unknown |= waves[idx].unknown;
+                    w.tex_writes.extend_from_slice(waves[idx].tex_writes);
+                    w.tex_reads.extend_from_slice(waves[idx].tex_reads);
+                },
+                |idx, check| check(waves[idx].targets),
+            );
+            let out: Vec<BarrierBefore> = active.into_iter().map(|(_, b)| b).collect();
+            (skipped, out)
+        };
+
+        const T_TEX: usize = 0xCAFE_0001;
+        let b_other: &[(u64, u64)] = &[(0x8000, 0x9000)];
+        let b_other_2: &[(u64, u64)] = &[(0xA000, 0xB000)];
+
+        // 1. W0(writes T_tex) -> [Title] -> W1(writes B1, elided) -> [TitleBuffers(B_other)] -> W2(reads T_tex):
+        //    W1's Title barrier elides, carrying W0's unflushed T_tex write into `prior`; W2 MUST keep its barrier!
+        let (sk, out) = run(&[
+            WaveSpec {
+                barrier: NoBar,
+                bufs: &[],
+                unknown: 0,
+                tex_writes: &[T_TEX],
+                tex_reads: &[],
+                targets: Option::None,
+            },
+            WaveSpec {
+                barrier: Title,
+                bufs: &[(0x1000, 0x2000, true)],
+                unknown: 0,
+                tex_writes: &[],
+                tex_reads: &[],
+                targets: Option::None,
+            },
+            WaveSpec {
+                barrier: TitleBuffers,
+                bufs: &[],
+                unknown: 0,
+                tex_writes: &[],
+                tex_reads: &[T_TEX],
+                targets: Some(b_other),
+            },
+        ]);
+        assert_eq!(sk, 1, "W1 elides, W2 must keep barrier for unflushed T_tex RAW");
+        assert_eq!(out, vec![NoBar, NoBar, TitleBuffers]);
+
+        // 2. Direct TitleBuffers bypass with no prior elided wildcard: W0(writes T_tex) ->
+        //    [TitleBuffers(B_other1)] -> W1(writes B1, elided) -> [TitleBuffers(B_other2)] -> W2(reads T_tex)
+        //    MUST keep W2's barrier solely via `!prior.has_texture_conflict(&next)`.
+        let (sk, out) = run(&[
+            WaveSpec {
+                barrier: NoBar,
+                bufs: &[],
+                unknown: 0,
+                tex_writes: &[T_TEX],
+                tex_reads: &[],
+                targets: Option::None,
+            },
+            WaveSpec {
+                barrier: TitleBuffers,
+                bufs: &[(0x1000, 0x2000, true)],
+                unknown: 0,
+                tex_writes: &[],
+                tex_reads: &[],
+                targets: Some(b_other),
+            },
+            WaveSpec {
+                barrier: TitleBuffers,
+                bufs: &[],
+                unknown: 0,
+                tex_writes: &[],
+                tex_reads: &[T_TEX],
+                targets: Some(b_other_2),
+            },
+        ]);
+        assert_eq!(sk, 1, "TitleBuffers bypass must never elide across a texture RAW conflict");
+        assert_eq!(out, vec![NoBar, NoBar, TitleBuffers]);
+
+        // 3. Direct 2-wave texture RAW under TitleBuffers(B_other) must keep barrier.
+        let (sk, out) = run(&[
+            WaveSpec {
+                barrier: NoBar,
+                bufs: &[],
+                unknown: RAW_BINDLESS,
+                tex_writes: &[T_TEX],
+                tex_reads: &[],
+                targets: Option::None,
+            },
+            WaveSpec {
+                barrier: TitleBuffers,
+                bufs: &[],
+                unknown: RAW_BINDLESS,
+                tex_writes: &[],
+                tex_reads: &[T_TEX],
+                targets: Some(b_other),
+            },
+        ]);
+        assert_eq!(sk, 0, "2-wave texture RAW must fail closed on TitleBuffers bypass");
+        assert_eq!(out, vec![NoBar, TitleBuffers]);
+    }
+
+    #[test]
+    fn plan_title_waves_deferred_elided_barriers_block_raw_and_war_bypass() {
+        use BarrierBefore::{None as NoBar, Required, Title, TitleBuffers};
+
+        let run = |waves: &[(BarrierBefore, &[(u64, u64, bool)], u16, Option<&[(u64, u64)]>)]| {
+            let mut active: Vec<(usize, BarrierBefore)> = waves
+                .iter()
+                .enumerate()
+                .map(|(i, &(b, _, _, _))| (i, b))
+                .collect();
+            let skipped = plan_title_waves(
+                DependencyMode::Elide,
+                &mut active,
+                |w, idx| {
+                    for &(s, e, writes) in waves[idx].1 {
+                        w.push_span(span(s, e, writes), false);
+                    }
+                    w.unknown |= waves[idx].2;
+                },
+                |idx, check| check(waves[idx].3),
+            );
+            let out: Vec<BarrierBefore> = active.into_iter().map(|(_, b)| b).collect();
+            (skipped, out)
+        };
+
+        let target_x: &[(u64, u64)] = &[(0x1000, 0x2000)];
+        let target_z: &[(u64, u64)] = &[(0x9000, 0xA000)];
+
+        // 1. Deferred RAW: W0(writes X) -> [TitleBuffers(X)] -> W1(writes Y, elided) ->
+        //    [TitleBuffers(Z)] -> W2(RAW_BINDLESS). W1 elides via can_join, deferring target X;
+        //    W2 MUST keep its barrier because prior_elided_targets(X) overlaps prior writes(X)!
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], 0, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], 0, Some(target_x)),
+            (TitleBuffers, &[], RAW_BINDLESS, Some(target_z)),
+        ]);
+        assert_eq!(sk, 1, "W1 elides, W2 must keep barrier for deferred target X RAW");
+        assert_eq!(out, vec![NoBar, NoBar, TitleBuffers]);
+
+        // 2. Deferred WAR: W0(RAW_BINDLESS) -> [TitleBuffers(X)] -> W1(reads, elided) ->
+        //    [TitleBuffers(Z)] -> W2(writes X). W1 elides via can_join, deferring target X;
+        //    W2 MUST keep its barrier because prior_elided_targets(X) overlaps next writes(X)!
+        let (sk, out) = run(&[
+            (NoBar, &[], RAW_BINDLESS, Option::None),
+            (TitleBuffers, &[(0x5000, 0x6000, false)], 0, Some(target_x)),
+            (TitleBuffers, &[(0x1000, 0x2000, true)], 0, Some(target_z)),
+        ]);
+        assert_eq!(sk, 1, "W1 elides, W2 must keep barrier for deferred target X WAR");
+        assert_eq!(out, vec![NoBar, NoBar, TitleBuffers]);
+
+        // 3. Deferred wildcard: W0(writes X) -> [Title] -> W1(writes Y, elided) ->
+        //    [TitleBuffers(Z)] -> W2(RAW_BINDLESS). W1 elided a wildcard barrier, so W2 cannot
+        //    use the TitleBuffers bypass and MUST keep its barrier!
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], 0, Option::None),
+            (Title, &[(0x3000, 0x4000, true)], 0, Option::None),
+            (TitleBuffers, &[], RAW_BINDLESS, Some(target_z)),
+        ]);
+        assert_eq!(sk, 1, "W1 elides wildcard Title, W2 must keep TitleBuffers");
+        assert_eq!(out, vec![NoBar, NoBar, TitleBuffers]);
+
+        // 4. Positive control: a KEPT barrier resets deferred elided state so a later disjoint
+        //    TitleBuffers(Z) can still elide under RAW_BINDLESS.
+        let (sk, out) = run(&[
+            (NoBar, &[(0x1000, 0x2000, true)], 0, Option::None),
+            (TitleBuffers, &[(0x3000, 0x4000, true)], 0, Some(target_x)),
+            (Required, &[(0x5000, 0x6000, true)], 0, Option::None),
+            (TitleBuffers, &[], RAW_BINDLESS, Some(target_z)),
+        ]);
+        assert_eq!(sk, 2, "kept Required barrier resets deferred target X so W3 elides on Z");
+        assert_eq!(out, vec![NoBar, NoBar, Required, NoBar]);
     }
 }
