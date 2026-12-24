@@ -1875,9 +1875,14 @@ fn plan_with_mode_scratch<'d, 'r>(
                     }
                 } else {
                     let cross_conflict = !same_pipe_wave
-                        || wave_by_pipe
-                            .iter()
-                            .any(|(p, set)| *p != d_pipe && set.conflicts_with(next));
+                        || wave_by_pipe.iter().any(|(p, set)| {
+                            *p != d_pipe
+                                && if waw_min_skip > 0 {
+                                    set.conflicts_raw_war_or_small_waw(next, waw_min_skip)
+                                } else {
+                                    set.conflicts_with(next)
+                                }
+                        });
                     if !cross_conflict {
                         if trace_pairs {
                             record_synth_pair_and_maybe_log(2);
@@ -1926,6 +1931,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     set.extend_from_set(next, merge_scratch);
                 } else {
                     let mut set = IntervalSet::default();
+                    set.set_track_waw_max(waw_min_skip);
                     set.extend_from_set(next, merge_scratch);
                     wave_by_pipe.push((d_pipe, set));
                 }
