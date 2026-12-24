@@ -362,9 +362,11 @@ struct GpuWaitLowering<B: PresentBackend + super::host::DescriptorBackend> {
     committed_signals: HashMap<usize, CommittedSignal<B>>,
     /// In-flight committed trailing `Write32/64BitValueBottomOfPipeX` entries.
     committed_value_writes: Vec<CommittedValueWrite<B>>,
-    /// Host-only fence + monotonic sequence for committed bottom-of-pipe value writes (never
-    /// added to `Title::fences`, so never surfaced via `completed()`).
-    value_fence: Option<(Rc<B::Fence>, u64)>,
+    /// Host-only fence + monotonic sequence per producer queue for committed bottom-of-pipe value
+    /// writes (one per queue so a fast queue signaling `seq+1` can never prematurely satisfy a wait
+    /// on a slower queue's `seq` or evict its in-flight write; never added to `Title::fences`, so
+    /// never surfaced via `completed()`).
+    value_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     /// Per-queue FIFO mirror of `Title::held`.
     queue_items: HashMap<usize, VecDeque<QueueItem>>,
     /// Per-wait-token `(consumer_queue, target_value)`.
@@ -384,7 +386,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Default for GpuWaitLowe
         Self {
             committed_signals: Default::default(),
             committed_value_writes: Vec::new(),
-            value_fence: None,
+            value_fences: Default::default(),
             queue_items: Default::default(),
             wait_meta: Default::default(),
             segment_waits: Default::default(),
@@ -1078,6 +1080,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn forget_queue(&mut self, key: usize) {
         self.queues.remove(&key);
         self.back.forget_queue(key);
+        self.lower.borrow_mut().value_fences.remove(&key);
     }
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own
@@ -1974,12 +1977,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .collect();
             let value_sig = if !trailing_writes.is_empty() {
                 let mut l = lower.borrow_mut();
-                if l.value_fence.is_none()
+                if !l.value_fences.contains_key(&queue)
                     && let Ok(f) = host.backend.create_fence(0)
                 {
-                    l.value_fence = Some((Rc::new(f), 0));
+                    l.value_fences.insert(queue, (Rc::new(f), 0));
                 }
-                l.value_fence.as_mut().map(|(f, seq)| {
+                l.value_fences.get_mut(&queue).map(|(f, seq)| {
                     *seq += 1;
                     (f.clone(), *seq)
                 })
@@ -3771,7 +3774,7 @@ mod gpu_wait_lowering_tests {
             p_done.write_value(flag_done, 1, 4);
             t.submit_synced(1, vec![(p_done, vec![])]);
             let _ = t.host.backend.take_submits();
-            if let Some((vf, seq)) = t.lower.borrow().value_fence.clone() {
+            if let Some((vf, seq)) = t.lower.borrow().value_fences.get(&1).cloned() {
                 t.host.backend.signal(&vf, seq);
             }
             let wait_done = Wait { address: flag_done, bytes: 4, comparison: 3, reference: 1, mask: u32::MAX as u64 };
@@ -4044,7 +4047,7 @@ mod gpu_wait_lowering_tests {
         // 4. Even after frame 1 completes on GPU (advancing memory 7067 -> 7068), consumer on q3
         // waiting on `sem_a >= 7069` still lowers cleanly to `seq2`!
         unsafe { (&*((base + 0x100) as *const AtomicU64)).store(7068, Ordering::Release) };
-        if let Some((f, _)) = t.lower.borrow().value_fence.clone() {
+        if let Some((f, _)) = t.lower.borrow().value_fences.get(&1).cloned() {
             t.host.backend.signal(&f, seq1);
         }
         let w_a_69 = Wait { address: sem_a, bytes: 8, comparison: 7, reference: 7069, mask: u64::MAX };
@@ -4086,5 +4089,91 @@ mod gpu_wait_lowering_tests {
             "fence signal must be attached to the work CB: {:?}",
             coalesced[0].signals
         );
+    }
+
+    /// Each producer queue must own its own internal `value_fence` so a fast producer queue
+    /// completing a later `WriteValue` never prematurely satisfies a consumer's GPU wait on a
+    /// slower producer queue's `WriteValue` or evicts the slower queue's in-flight entry.
+    #[test]
+    fn per_queue_value_fences_prevent_fast_queue_from_unblocking_slow_queue_waiter() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let va: usize = 0x5900_0000;
+        let (backing, memory) = test_pool(310, va);
+        let base = backing.0.as_ptr() as usize;
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let q3 = *t.queue(3).unwrap();
+        let q4 = *t.queue(4).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+        t.host.backend.set_in_flight(q2, 1);
+
+        let sem_a = (va + 0x100) as u64;
+        let sem_b = (va + 0x108) as u64;
+        unsafe {
+            (&*((base + 0x100) as *const AtomicU64)).store(1682, Ordering::Release);
+            (&*((base + 0x108) as *const AtomicU64)).store(1682, Ordering::Release);
+        }
+
+        // Slow producer Q1 writes sem_a = 1683; fast producer Q2 writes sem_b = 1683.
+        let mut prod1 = NativeList::default();
+        prod1.write_value(sem_a, 1683, 8);
+        t.submit_synced(1, vec![(prod1, vec![])]);
+        let s1 = t.host.backend.take_submits();
+        assert_eq!(s1.len(), 1);
+        let (vf1, seq1) = *s1[0].signals.last().expect("Q1 value_fence signal");
+
+        let mut prod2 = NativeList::default();
+        prod2.write_value(sem_b, 1683, 8);
+        t.submit_synced(2, vec![(prod2, vec![])]);
+        let s2 = t.host.backend.take_submits();
+        assert_eq!(s2.len(), 1);
+        let (vf2, seq2) = *s2[0].signals.last().expect("Q2 value_fence signal");
+
+        assert_ne!(
+            vf1, vf2,
+            "distinct producer queues must use distinct internal value_fences"
+        );
+
+        // Consumer Q3 waits on Q1's sem_a >= 1683 -> lowers to (vf1, seq1).
+        let wait_a = Wait {
+            address: sem_a,
+            bytes: 8,
+            comparison: 7,
+            reference: 1683,
+            mask: u64::MAX,
+        };
+        t.submit_synced(3, vec![(fill_list((va + 0x200) as u64, 1), vec![wait_a])]);
+        assert!(!t.held.holds_work(3));
+        let c3 = t.host.backend.take_submits();
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].queue, q3);
+        assert_eq!(c3[0].waits, vec![(vf1, seq1)]);
+
+        // Fast producer Q2 completes on GPU BEFORE slow producer Q1 finishes.
+        let (vf1_rc, _) = t.lower.borrow().value_fences.get(&1).cloned().expect("vf1");
+        let (vf2_rc, _) = t.lower.borrow().value_fences.get(&2).cloned().expect("vf2");
+        t.host.backend.signal(&vf2_rc, seq2);
+        assert!(
+            t.host.backend.completed(&vf1_rc) < seq1,
+            "fast Q2 completion must NEVER prematurely advance slow Q1's value_fence"
+        );
+
+        // A second consumer Q4 waiting on Q1's sem_a >= 1683 must STILL see Q1's live
+        // CommittedValueWrite and lower onto (vf1, seq1) (not prematurely evicted by Q2!).
+        t.submit_synced(4, vec![(fill_list((va + 0x280) as u64, 2), vec![wait_a])]);
+        assert!(!t.held.holds_work(4));
+        let c4 = t.host.backend.take_submits();
+        assert_eq!(c4.len(), 1);
+        assert_eq!(c4[0].queue, q4);
+        assert_eq!(c4[0].waits, vec![(vf1, seq1)]);
+
+        // Forgetting Q2 cleans up only Q2's internal value_fence.
+        t.forget_queue(2);
+        assert!(!t.lower.borrow().value_fences.contains_key(&2));
+        assert!(t.lower.borrow().value_fences.contains_key(&1));
     }
 }

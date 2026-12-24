@@ -612,17 +612,20 @@ impl Queue {
     /// Number of committed command buffers on this queue not yet completed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_cbs(&self) -> u64 {
-        if self.1.get() {
-            if self.fence_started() {
-                let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
-                crate::gfx::queue_flights_in_flight(queue_id)
-                    .saturating_add(crate::gfx::async_encode::queued_for_queue(queue_id))
-            } else {
-                self.3.get().saturating_sub(self.2.signaledValue())
-            }
+        if self.fence_started() {
+            let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
+            crate::gfx::queue_flights_in_flight(queue_id)
+                .saturating_add(crate::gfx::async_encode::queued_for_queue(queue_id))
+        } else if self.1.get()
+            || (crate::mtl4::mtl4_enabled()
+                && self.5.borrow().is_some()
+                && self.3.get() > 0)
+        {
+            self.3.get().saturating_sub(self.2.signaledValue())
         } else {
             let queue_id = Retained::as_ptr(&self.0) as *const u8 as usize;
             crate::gfx::queue_flights_in_flight(queue_id)
+                .saturating_add(crate::gfx::async_encode::queued_for_queue(queue_id))
         }
     }
 
@@ -1803,6 +1806,13 @@ impl Metal {
 
 impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
     pub fn create_queue(&self) -> Result<Queue, String> {
+        self.create_queue_with_extra(None)
+    }
+
+    pub(crate) fn create_queue_with_extra(
+        &self,
+        shared_extra: Option<std::sync::Arc<std::sync::Mutex<crate::mtl4::Mtl4ExtraResidency>>>,
+    ) -> Result<Queue, String> {
         // Default MTLCommandQueue allows 64 uncompleted command buffers; a single world frame
         // submits ~70-90 CBs, so give each queue 256 slots to avoid driver-side ring stalls.
         const QUEUE_MAX_COMMAND_BUFFERS: usize = 256;
@@ -1832,7 +1842,11 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
         );
         if crate::mtl4::mtl4_enabled() {
             // Eager create so residency mirroring and first submit share one fail-closed path.
-            if let Some(mtl4) = crate::mtl4::Mtl4Queue::try_create(self.dev.borrow()) {
+            let mtl4 = match shared_extra {
+                Some(extra) => crate::mtl4::Mtl4Queue::try_create_shared(self.dev.borrow(), extra),
+                None => crate::mtl4::Mtl4Queue::try_create(self.dev.borrow()),
+            };
+            if let Some(mtl4) = mtl4 {
                 *queue.5.borrow_mut() = Some(mtl4);
             }
         }
@@ -1853,7 +1867,10 @@ impl ComputeBackend for Metal {
     type Heap = crate::gfx::Heap;
 
     fn create_queue(&self) -> Result<Queue, String> {
-        self.sync_device().create_queue()
+        let extra = (crate::mtl4::mtl4_enabled() && !self.mtl4.dead.get())
+            .then(|| self.mtl4.shared_extra(&self.dev))
+            .flatten();
+        self.sync_device().create_queue_with_extra(extra)
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1877,17 +1894,24 @@ impl ComputeBackend for Metal {
     }
 
     fn queue_commit_progress(&self, queue: &Self::Queue) -> Option<(u64, u64)> {
-        if !queue.1.get() {
-            return None;
-        }
-        if self.queue_fence_order || queue.fence_started() {
+        if queue.fence_started() {
+            if !queue.1.get() {
+                return None;
+            }
             let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
             let committed = queue.submitted_count();
             let in_flight = crate::gfx::queue_flights_in_flight(queue_id)
                 .saturating_add(crate::gfx::async_encode::queued_for_queue(queue_id));
-            Some((committed, committed.saturating_sub(in_flight)))
-        } else {
+            return Some((committed, committed.saturating_sub(in_flight)));
+        }
+        if queue.1.get()
+            || (crate::mtl4::mtl4_enabled()
+                && queue.5.borrow().is_some()
+                && queue.3.get() > 0)
+        {
             Some((queue.3.get(), queue.2.signaledValue()))
+        } else {
+            None
         }
     }
 

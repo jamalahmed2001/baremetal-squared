@@ -531,6 +531,7 @@ impl PresentBackend for Metal {
             let target = drawable.texture();
             crate::gfx::async_encode::drain();
             crate::gfx::async_encode::sync_queue_fence_state(queue);
+            crate::gfx::flush_mtl4_open_batch_on_queue_counted(self, queue);
             if crate::mtl4::mtl4_enabled()
                 && crate::mtl4::mtl4_render_enabled()
                 && !counting_green()
@@ -672,6 +673,12 @@ impl Metal {
             return Ok(None);
         };
         let mut mtl4 = mtl4_q.lock();
+        if let Some((qid, serial)) = mtl4.open_batch.as_ref().map(|b| (b.queue_id, b.serial)) {
+            let _ = crate::gfx::flush_mtl4_batch_commit(&mut mtl4);
+            crate::mtl4::unregister_open_batch_queue(qid, serial);
+            let n = mtl4.take_unaccounted_commits();
+            self.note_mtl4_committed_cbs(n);
+        }
         let prior_order_seq = queue.3.get();
         let same_mtl4_prev = !queue.fence_started()
             && prior_order_seq > 0

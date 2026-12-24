@@ -1932,6 +1932,11 @@ impl Mtl4QueueInner {
 
     /// Begin a multi-encoder `MTL4CommandBuffer` recording session; returns `completion_mark`.
     pub(crate) fn begin_cb(&mut self) -> Option<u64> {
+        // Never silently drop a live `OpenBatch` carrying encoded work/fills/signals; commit it first.
+        if let Some((qid, serial)) = self.open_batch.as_ref().map(|b| (b.queue_id, b.serial)) {
+            let _ = crate::gfx::flush_mtl4_batch_commit(self);
+            unregister_open_batch_queue(qid, serial);
+        }
         // Early-return paths in the submitter may skip `abort_cb`; reclaim before reuse.
         if self.pending_slot.is_some() || self.active_slot.is_some() {
             self.abort_orphan_recording();
@@ -5078,9 +5083,14 @@ mod tests {
                 live_size_after_all_queues >= 8 * 1024 * 1024,
                 "shared extra_set should cover the 4 MiB RT + 4 MiB buffer, got {live_size_after_all_queues}"
             );
+            let q0_extra = Arc::clone(&q0.lock().extra);
             for (qi, q) in queues.iter().enumerate() {
                 let mtl4_ref = q.5.borrow();
                 let inner = mtl4_ref.as_ref().expect("mtl4").lock();
+                assert!(
+                    Arc::ptr_eq(&q0_extra, &inner.extra),
+                    "queue {qi} must share the exact same Arc<Mutex<Mtl4ExtraResidency>>"
+                );
                 assert_eq!(
                     inner.allocated_transient_sets(),
                     0,
@@ -5348,5 +5358,109 @@ mod tests {
         // SAFETY: GPU finished; shared buffer is readable.
         let out = unsafe { std::slice::from_raw_parts(b_base, 64) };
         assert!(out.iter().all(|&x| x == 0x91), "got {:?}", &out[..8]);
+    }
+
+    #[test]
+    fn mtl4_queue_commit_progress_tracks_order_seq_under_qfo_and_begin_cb_flushes_open_batch() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        // Mirror live config: `BAREMETAL_QUEUE_FENCE_ORDER=1` + `BAREMETAL_METAL4=1`.
+        let m = Metal::new()
+            .expect("Metal")
+            .with_heap_sets()
+            .with_queue_fence_order(true);
+        let q = m.create_queue().expect("queue");
+        let gate = m.create_fence(0).expect("gate");
+        let done = m.create_fence(0).expect("done");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+
+        // 1. Submit a Metal 4 CB gated on unsignaled `gate=1` with `BATCH=0`-like immediate flush
+        //    via a shared `BlitOp::Fill`: `queue_commit_progress(&q)` MUST report `committed > completed`
+        //    instead of `(0, 0)` even though `with_queue_fence_order(true)` is enabled.
+        let (buf, buf_base) = m.host_buffer(64).expect("buf");
+        unsafe { std::ptr::write_bytes(buf_base, 0, 64) };
+        let fill_pass = [Pass::Blit(vec![crate::resources::BlitOp::Fill {
+            dst: (&buf, buf_base),
+            len: 8,
+            value: 0x33,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[(&gate, 1)],
+                passes: &fill_pass,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("gated mtl4 submit");
+        let (committed, completed) = m
+            .queue_commit_progress(&q)
+            .expect("Metal 4 queue must report commit progress under QFO=1");
+        assert!(
+            committed > completed,
+            "in-flight Metal 4 CB must report committed ({committed}) > completed ({completed}), not (0, 0)"
+        );
+        m.signal(&gate, 1);
+        assert!(m.wait(&done, 1, 5000), "gated mtl4 submit timed out");
+        let (committed2, completed2) = m
+            .queue_commit_progress(&q)
+            .expect("progress after completion");
+        assert!(
+            completed2 >= committed2,
+            "completed ({completed2}) must catch up to committed ({committed2})"
+        );
+
+        // 2. Leave a live `OpenBatch` carrying a pending signal `done=2` on `q`, then invoke
+        //    `begin_cb()` directly (as `try_present_mtl4` does): `begin_cb()` MUST flush the
+        //    `OpenBatch` instead of dropping it via `abort_orphan_recording()`.
+        let clear = [Pass::Render(RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([0.0, 1.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        })];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &clear,
+                signals: &[(&done, 2)],
+            },
+        )
+        .expect("open batch render submit");
+        assert!(
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "render submit should sit open in OpenBatch"
+        );
+        {
+            let mtl4_ref = q.5.borrow();
+            let mut inner = mtl4_ref.as_ref().expect("mtl4").lock();
+            let mark = inner.begin_cb().expect("begin_cb after open_batch");
+            assert!(
+                !inner.has_open_batch(),
+                "begin_cb must flush prior OpenBatch before opening a new CB"
+            );
+            inner.abort_cb(mark);
+        }
+        assert!(
+            m.wait(&done, 2, 5000),
+            "signal inside flushed OpenBatch must land (never silently dropped by begin_cb)"
+        );
     }
 }
