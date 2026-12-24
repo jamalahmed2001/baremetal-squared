@@ -7621,15 +7621,16 @@ pub(super) fn execute_mtl4_submission(
                                 }
                                 compute_barriers_full_count += 1;
                             } else if i > 0 {
-                                // On Apple Silicon Metal 4, `MTL4VisibilityOptionsDevice`
-                                // (`barrier_stages`) flushes BOTH Buffer L1 and Texture L1 for
-                                // same-resource UAV->SRV transitions; `ResourceAlias`
-                                // (`barrier_stages_aliasing`) is required only when aliased heap
-                                // VAs cannot be ruled out (`PlannedScope::Full` without an exact
-                                // non-aliasing resource list). Verified 100% spotless and
-                                // -14.4 ms GPU vs forcing ResourceAlias on all Texture-L1 scopes.
-                                if (planned_scope == compute_hazards::PlannedScope::Full
-                                    && planned.resource_barriers[i].is_none())
+                                // On Apple Silicon Metal 4, always emit `Device | ResourceAlias`
+                                // (`barrier_stages_aliasing`) on any barrier touching textures,
+                                // placed MTLHeaps, or aliased VAs (`va_aliases`), reserving
+                                // `Device`-only (`barrier_stages`) strictly for non-aliasing
+                                // `PlannedScope::Buffers` transitions.
+                                let has_va_alias = d.heap_access.va_aliases
+                                    || active[i - 1].0.heap_access.va_aliases;
+                                if has_va_alias
+                                    || (planned_scope == compute_hazards::PlannedScope::Full
+                                        && planned.resource_barriers[i].is_none())
                                     || (crate::mtl4::mtl4_intra_aliasing_enabled()
                                         && planned_scope != compute_hazards::PlannedScope::Buffers)
                                 {

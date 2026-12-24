@@ -386,10 +386,10 @@ pub(crate) fn mtl4_hoist_compute_gates_enabled() -> bool {
     ov.unwrap_or(true)
 }
 
-/// `BAREMETAL_MTL4_INTRA_ALIASING`: force `Device | ResourceAlias` on all non-`Buffers`
-/// intra-encoder compute barriers (even when `resource_barriers` is exact). Default OFF (`"0"`)
-/// because forcing aliasing on every exact-resource barrier doubles `fbar` (`236 -> 563+`) and
-/// regresses outdoor GPU to 3.2 FPS (v757b vs v757a).
+/// `BAREMETAL_MTL4_INTRA_ALIASING`: emit `Device | ResourceAlias` on all non-`Buffers`
+/// intra-encoder compute barriers (textures, placed `MTLHeap` memory, and aliased VAs).
+/// Default ON (`"1"`): Apple Silicon Metal 4 requires `ResourceAlias` whenever placed heap
+/// textures/buffers may alias; `"0"` opts out only for isolated A/B experiments.
 pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
@@ -402,7 +402,7 @@ pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
             _ => None,
         }
     });
-    ov.unwrap_or(false)
+    ov.unwrap_or(true)
 }
 
 /// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across

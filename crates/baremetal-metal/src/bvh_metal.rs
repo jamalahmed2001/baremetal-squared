@@ -1743,6 +1743,9 @@ impl BvhMetalCache {
             }
             self.pending_encoder_phase = None;
             let committed = if let Some(cb) = self.pending_cb.take() {
+                if crate::gfx::async_encode::mtl4_async_enabled() {
+                    crate::gfx::async_encode::drain();
+                }
                 if crate::mtl4::has_any_open_batch() {
                     crate::mtl4::flush_mtl4_open_batches_now();
                 }
@@ -3788,6 +3791,9 @@ impl crate::metal::Metal {
             }
         };
         let next = cache.pre_build_serial.wrapping_add(1);
+        if crate::gfx::async_encode::mtl4_async_enabled() {
+            crate::gfx::async_encode::drain();
+        }
         if crate::mtl4::has_any_open_batch() {
             crate::mtl4::flush_mtl4_open_batches_now();
         }
