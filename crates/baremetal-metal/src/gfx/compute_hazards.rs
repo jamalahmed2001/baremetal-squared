@@ -940,170 +940,291 @@ impl RangeMemo {
     }
 }
 
-/// Live `MTLTextureTypeTextureBuffer` entry indexed by [`CachedHeapTypedViews`].
-#[derive(Clone, Copy)]
-struct CachedTypedEntry {
-    start: u64,
-    end: u64,
-    /// Monotonic running `max(entries[0..=i].end)` for O(log N) interval overlap binary search.
-    prefix_max_end: u64,
-    slot: usize,
-}
+/// Typed-buffer spans larger than 1 MiB are stored in [`CachedHeapTypedViews::large`] so
+/// `by_start` range queries only need to look back at most `LARGE_TYPED_SPAN` bytes.
+const LARGE_TYPED_SPAN: u64 = 1 << 20;
 
-/// Lazy, read-only spatial snapshot of live `TypeTextureBuffer` slots in a descriptor heap,
-/// stored in [`PlanScratch`] so descriptor writes / remirror pay zero overhead.
+/// Incremental spatial index of live `MTLTextureTypeTextureBuffer` slots in a descriptor heap,
+/// stored in [`PlanScratch`] so descriptor writes pay 1 counter bump only for typed-buffer writes
+/// (zero overhead on raw buffers, standalone textures, and child texture views).
 ///
-/// Rebuilt on demand only when a compute barrier encounters bindless typed-buffer reads, and
-/// reused in O(1) across compute passes while `(heap_ptr, heap_gpu_address, entry_writes,
-/// heap_entries, heap_typed)` is unchanged.
+/// Built once on first use and updated in O(K log N) for the `K` typed-buffer slots mutated since
+/// the last barrier check; O(1) hit when `heap.typed_version()` is unchanged; O(log N + K) overlap
+/// queries via `by_start` + `large`.
 #[derive(Default)]
 struct CachedHeapTypedViews {
     valid: bool,
-    complete: bool,
+    heap_id: u64,
     heap_ptr: usize,
     heap_gpu_address: u64,
-    entry_writes: u64,
+    heap_typed_version: u64,
     heap_entries: usize,
     heap_typed: usize,
-    entries: Vec<CachedTypedEntry>,
+    /// Live indexed `TypeTextureBuffer` slots: `slot -> (start, end)` with `end > start`.
+    slot_spans: super::FastMap<usize, (u64, u64)>,
+    /// Live spans with `end - start <= LARGE_TYPED_SPAN`: `(start, slot) -> end`.
+    by_start: std::collections::BTreeMap<(u64, usize), u64>,
+    /// Live spans with `end - start > LARGE_TYPED_SPAN`: `slot -> (start, end)`.
+    large: super::FastMap<usize, (u64, u64)>,
+    /// Non-texture view slots that failed `effective_argument_words` or `TypeTextureBuffer`
+    /// verification; the index is complete iff `unknown_slots.is_empty()`.
+    unknown_slots: super::FastSet<usize>,
+    /// Non-texture view slots masked by `heap.guest.is_active_slot` (empty in production).
+    guest_masked_slots: Vec<usize>,
+    /// Reused buffer for draining dirty slot indices from `heap` without per-call allocations.
+    dirty_scratch: Vec<usize>,
+    #[cfg(test)]
+    full_rebuilds: usize,
+    #[cfg(test)]
+    incremental_refreshes: usize,
+    #[cfg(test)]
+    cache_hits: usize,
 }
 
 impl CachedHeapTypedViews {
-    fn ensure(&mut self, heap: &Heap, entry_writes: Option<u64>) {
-        let heap_ptr = std::ptr::from_ref(heap) as usize;
-        let heap_gpu_address = heap.gpu_address;
-        let (heap_entries, heap_typed) = if let Some(dense_cell) = &heap.dense {
-            let dense = dense_cell.borrow();
-            (dense.entries(), dense.typed())
-        } else {
-            (heap.refs.borrow().len(), heap.typed_views.get())
-        };
-        if let Some(ew) = entry_writes
-            && self.valid
-            && self.heap_ptr == heap_ptr
-            && self.heap_gpu_address == heap_gpu_address
-            && self.entry_writes == ew
-            && self.heap_entries == heap_entries
-            && self.heap_typed == heap_typed
+    #[inline]
+    fn remove_slot(&mut self, slot: usize) {
+        if let Some((old_start, old_end)) = self.slot_spans.remove(&slot) {
+            if old_end - old_start <= LARGE_TYPED_SPAN {
+                self.by_start.remove(&(old_start, slot));
+            } else {
+                self.large.remove(&slot);
+            }
+        }
+        self.unknown_slots.remove(&slot);
+        if !self.guest_masked_slots.is_empty()
+            && let Some(pos) = self.guest_masked_slots.iter().position(|&s| s == slot)
         {
+            self.guest_masked_slots.swap_remove(pos);
+        }
+    }
+
+    #[inline]
+    fn insert_span(&mut self, slot: usize, start: u64, end: u64) {
+        self.slot_spans.insert(slot, (start, end));
+        if end - start <= LARGE_TYPED_SPAN {
+            self.by_start.insert((start, slot), end);
+        } else {
+            self.large.insert(slot, (start, end));
+        }
+    }
+
+    #[inline]
+    fn track_guest_masked(&mut self, slot: usize) {
+        if !self.guest_masked_slots.contains(&slot) {
+            self.guest_masked_slots.push(slot);
+        }
+    }
+
+    #[inline]
+    fn classify_dense_slot(&mut self, heap: &Heap, slot: usize, view: &super::TextureObject) {
+        if heap.guest.is_active_slot(slot) {
+            self.track_guest_masked(slot);
             return;
         }
-        self.valid = entry_writes.is_some();
-        self.complete = true;
+        let Some([gpu, texture, metadata]) = heap.effective_argument_words(slot) else {
+            self.unknown_slots.insert(slot);
+            return;
+        };
+        let texture = if texture != 0 {
+            texture
+        } else {
+            heap.argument_words(slot)[1]
+        };
+        if texture == 0 {
+            return;
+        }
+        if gpu == 0 || view.textureType() != objc2_metal::MTLTextureType::TypeTextureBuffer {
+            self.unknown_slots.insert(slot);
+            return;
+        }
+        let size = u64::from(metadata as u32);
+        let end = gpu.saturating_add(size);
+        if end > gpu {
+            self.insert_span(slot, gpu, end);
+        }
+    }
+
+    #[inline]
+    fn classify_refs_slot(
+        &mut self,
+        heap: &Heap,
+        slot: usize,
+        res: &Res,
+        view: &super::TextureObject,
+    ) {
+        use objc2_foundation::NSObjectProtocol;
+        if heap.guest.is_active_slot(slot) {
+            self.track_guest_masked(slot);
+            return;
+        }
+        let Some([gpu, texture, metadata]) = heap.effective_argument_words(slot) else {
+            self.unknown_slots.insert(slot);
+            return;
+        };
+        let texture = if texture != 0 {
+            texture
+        } else {
+            heap.argument_words(slot)[1]
+        };
+        if texture == 0 {
+            return;
+        }
+        if gpu == 0 {
+            if !res.respondsToSelector(objc2::sel!(textureType)) {
+                self.unknown_slots.insert(slot);
+            }
+            return;
+        }
+        if view.textureType() != objc2_metal::MTLTextureType::TypeTextureBuffer {
+            self.unknown_slots.insert(slot);
+            return;
+        }
+        let size = u64::from(metadata as u32);
+        let end = gpu.saturating_add(size);
+        if end > gpu {
+            self.insert_span(slot, gpu, end);
+        }
+    }
+
+    fn refresh_slots(&mut self, heap: &Heap, slots: &[usize]) {
+        if let Some(dense_cell) = &heap.dense {
+            let dense = dense_cell.borrow();
+            for &slot in slots {
+                self.remove_slot(slot);
+                let Some((_, alloc, Some(view))) = dense.get(slot) else {
+                    continue;
+                };
+                if alloc.is_texture {
+                    continue;
+                }
+                self.classify_dense_slot(heap, slot, view);
+            }
+        } else {
+            let refs = heap.refs.borrow();
+            for &slot in slots {
+                self.remove_slot(slot);
+                let Some(r) = refs.get(&slot) else {
+                    continue;
+                };
+                let Some(view) = r.1.as_ref() else {
+                    continue;
+                };
+                self.classify_refs_slot(heap, slot, &r.0, view);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.incremental_refreshes += slots.len();
+        }
+    }
+
+    fn full_rebuild(
+        &mut self,
+        heap: &Heap,
+        heap_ptr: usize,
+        heap_gpu_address: u64,
+        heap_entries: usize,
+        heap_typed: usize,
+    ) {
+        let tv = heap.reset_typed_dirty();
+        self.valid = true;
+        self.heap_id = heap.id;
         self.heap_ptr = heap_ptr;
         self.heap_gpu_address = heap_gpu_address;
-        self.entry_writes = entry_writes.unwrap_or(0);
+        self.heap_typed_version = tv;
         self.heap_entries = heap_entries;
         self.heap_typed = heap_typed;
-        self.entries.clear();
+        self.slot_spans.clear();
+        self.by_start.clear();
+        self.large.clear();
+        self.unknown_slots.clear();
+        self.guest_masked_slots.clear();
+        self.dirty_scratch.clear();
+        #[cfg(test)]
+        {
+            self.full_rebuilds += 1;
+        }
         if heap_typed == 0 {
             return;
         }
         if let Some(dense_cell) = &heap.dense {
             let dense = dense_cell.borrow();
-            for (slot, _key, alloc, view) in dense.iter() {
-                let Some(view) = view else {
-                    continue;
-                };
-                if alloc.is_texture || heap.guest.is_active_slot(slot) {
-                    continue;
-                }
-                let Some([gpu, texture, metadata]) = heap.effective_argument_words(slot) else {
-                    self.complete = false;
-                    self.entries.clear();
-                    return;
-                };
-                let texture = if texture != 0 {
-                    texture
-                } else {
-                    heap.argument_words(slot)[1]
-                };
-                if texture == 0 {
-                    continue;
-                }
-                if gpu == 0
-                    || view.textureType() != objc2_metal::MTLTextureType::TypeTextureBuffer
-                {
-                    self.complete = false;
-                    self.entries.clear();
-                    return;
-                }
-                let size = u64::from(metadata as u32);
-                let end = gpu.saturating_add(size);
-                if end > gpu {
-                    self.entries.push(CachedTypedEntry {
-                        start: gpu,
-                        end,
-                        prefix_max_end: end,
-                        slot,
-                    });
-                }
+            for (slot, _alloc, view) in dense.iter_typed_views() {
+                self.classify_dense_slot(heap, slot, view);
             }
         } else {
-            use objc2_foundation::NSObjectProtocol;
             let refs = heap.refs.borrow();
             for (&slot, r) in refs.iter() {
                 let Some(view) = r.1.as_ref() else {
                     continue;
                 };
-                if heap.guest.is_active_slot(slot) {
-                    continue;
-                }
-                let Some([gpu, texture, metadata]) = heap.effective_argument_words(slot) else {
-                    self.complete = false;
-                    self.entries.clear();
-                    return;
-                };
-                let texture = if texture != 0 {
-                    texture
-                } else {
-                    heap.argument_words(slot)[1]
-                };
-                if texture == 0 {
-                    continue;
-                }
-                if gpu == 0 {
-                    if !r.0.respondsToSelector(objc2::sel!(textureType)) {
-                        self.complete = false;
-                        self.entries.clear();
-                        return;
-                    }
-                    continue;
-                }
-                if view.textureType() != objc2_metal::MTLTextureType::TypeTextureBuffer {
-                    self.complete = false;
-                    self.entries.clear();
-                    return;
-                }
-                let size = u64::from(metadata as u32);
-                let end = gpu.saturating_add(size);
-                if end > gpu {
-                    self.entries.push(CachedTypedEntry {
-                        start: gpu,
-                        end,
-                        prefix_max_end: end,
-                        slot,
-                    });
-                }
-            }
-        }
-        if self.entries.len() > 1 {
-            self.entries.sort_unstable_by_key(|e| e.start);
-            let mut running_max = 0u64;
-            for e in &mut self.entries {
-                if e.end > running_max {
-                    running_max = e.end;
-                }
-                e.prefix_max_end = running_max;
+                self.classify_refs_slot(heap, slot, &r.0, view);
             }
         }
     }
 
+    fn ensure(&mut self, heap: &Heap) {
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        let heap_gpu_address = heap.gpu_address;
+        let (tv, heap_entries, heap_typed) = heap.typed_cache_key();
+        let same_heap = self.valid
+            && self.heap_id == heap.id
+            && self.heap_ptr == heap_ptr
+            && self.heap_gpu_address == heap_gpu_address;
+        if same_heap && self.heap_typed_version == tv && self.guest_masked_slots.is_empty() {
+            self.heap_entries = heap_entries;
+            self.heap_typed = heap_typed;
+            #[cfg(test)]
+            {
+                self.cache_hits += 1;
+            }
+            return;
+        }
+        if same_heap {
+            let overflow = if self.heap_typed_version != tv {
+                heap.take_typed_dirty(self.heap_typed_version, &mut self.dirty_scratch)
+            } else {
+                self.dirty_scratch.clear();
+                false
+            };
+            if !overflow {
+                if !self.guest_masked_slots.is_empty() {
+                    let mut i = 0;
+                    while i < self.guest_masked_slots.len() {
+                        let slot = self.guest_masked_slots[i];
+                        if !heap.guest.is_active_slot(slot) {
+                            self.guest_masked_slots.swap_remove(i);
+                            self.dirty_scratch.push(slot);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if !self.dirty_scratch.is_empty() {
+                    if self.dirty_scratch.len() > 1 {
+                        self.dirty_scratch.sort_unstable();
+                        self.dirty_scratch.dedup();
+                    }
+                    let mut dirty = std::mem::take(&mut self.dirty_scratch);
+                    self.refresh_slots(heap, &dirty);
+                    dirty.clear();
+                    self.dirty_scratch = dirty;
+                }
+                self.heap_typed_version = tv;
+                self.heap_entries = heap_entries;
+                self.heap_typed = heap_typed;
+                return;
+            }
+        }
+        self.full_rebuild(heap, heap_ptr, heap_gpu_address, heap_entries, heap_typed);
+    }
+
     /// True when the heap holds >= 1 live `TypeTextureBuffer` view or could not be proven complete.
     #[inline]
-    fn has_live_or_unknown(&mut self, heap: &Heap, entry_writes: Option<u64>) -> bool {
-        self.ensure(heap, entry_writes);
-        !self.complete || !self.entries.is_empty()
+    fn has_live_or_unknown(&mut self, heap: &Heap) -> bool {
+        self.ensure(heap);
+        !self.unknown_slots.is_empty() || !self.slot_spans.is_empty()
     }
 
     /// Visit every live `TypeTextureBuffer` slot overlapping sorted, non-overlapping `written`.
@@ -1111,30 +1232,45 @@ impl CachedHeapTypedViews {
     fn for_each_overlapping_slot(
         &mut self,
         heap: &Heap,
-        entry_writes: Option<u64>,
         written: &[(u64, u64)],
         mut f: impl FnMut(usize) -> bool,
     ) -> bool {
-        self.ensure(heap, entry_writes);
-        if !self.complete {
+        self.ensure(heap);
+        if !self.unknown_slots.is_empty() {
             return false;
         }
-        if self.entries.is_empty() || written.is_empty() {
+        if self.slot_spans.is_empty() || written.is_empty() {
             return true;
         }
+        let dedup = written.len() > 1;
         let mut seen: Vec<usize> = Vec::new();
-        for &(ws, we) in written {
-            if ws >= we {
+        for &(w_start, w_end) in written {
+            if w_end <= w_start {
                 continue;
             }
-            let start_idx = self.entries.partition_point(|e| e.prefix_max_end <= ws);
-            for e in &self.entries[start_idx..] {
-                if e.start >= we {
-                    break;
+            let lo = w_start.saturating_sub(LARGE_TYPED_SPAN);
+            for (&(start, slot), &end) in self.by_start.range((lo, 0)..(w_end, 0)) {
+                if end > w_start && start < w_end {
+                    if dedup {
+                        if seen.contains(&slot) {
+                            continue;
+                        }
+                        seen.push(slot);
+                    }
+                    if !f(slot) {
+                        return false;
+                    }
                 }
-                if e.end > ws && !seen.contains(&e.slot) {
-                    seen.push(e.slot);
-                    if !f(e.slot) {
+            }
+            for (&slot, &(start, end)) in &self.large {
+                if end > w_start && start < w_end {
+                    if dedup {
+                        if seen.contains(&slot) {
+                            continue;
+                        }
+                        seen.push(slot);
+                    }
+                    if !f(slot) {
                         return false;
                     }
                 }
@@ -1159,7 +1295,7 @@ pub(crate) struct PlanScratch {
     next_raw: Vec<Access>,
     memo: RangeMemo,
     synthetic: Vec<(usize, u16)>,
-    /// Persists across passes while heap writes are unchanged; invalidated by `(heap, entry_writes, entries, typed)`.
+    /// Persists across passes; incrementally tracks typed-buffer mutations via `heap.typed_version()`.
     typed_views_cache: CachedHeapTypedViews,
 }
 
@@ -2448,7 +2584,6 @@ fn plan_with_mode_scratch<'d, 'r>(
         buffer_barriers,
         why_trace,
         has_buf_2d_tex,
-        Some(metal.counts.get().entry_writes),
         typed_views_cache,
     );
     PlannedPass {
@@ -3492,12 +3627,11 @@ fn heap_slot_typed_view(heap: &Heap, index: usize) -> Option<HeapSlotTyped> {
 /// or `out` would exceed `RESOURCE_BARRIER_MAX`.
 fn collect_heap_overlapping_typed_views(
     heap: &Heap,
-    entry_writes: Option<u64>,
     written: &[(u64, u64)],
     typed_cache: &mut CachedHeapTypedViews,
     out: &mut Vec<Res>,
 ) -> bool {
-    typed_cache.for_each_overlapping_slot(heap, entry_writes, written, |slot| {
+    typed_cache.for_each_overlapping_slot(heap, written, |slot| {
         match heap_slot_typed_view(heap, slot) {
             Some(HeapSlotTyped::Typed { buf, view, .. }) => {
                 push_unique_res(out, buf) && push_unique_res(out, view)
@@ -3528,7 +3662,6 @@ fn collect_dispatch_typed_views(
     reads_only: bool,
     overlap_writes: Option<&[(u64, u64)]>,
     has_buf_2d_tex: bool,
-    entry_writes: Option<u64>,
     typed_cache: &mut CachedHeapTypedViews,
     out: &mut Vec<Res>,
 ) -> bool {
@@ -3546,13 +3679,13 @@ fn collect_dispatch_typed_views(
         if has_buf_2d_tex {
             return false;
         }
-        if !typed_cache.has_live_or_unknown(heap, entry_writes) {
+        if !typed_cache.has_live_or_unknown(heap) {
             return true;
         }
         let Some(written) = overlap_writes else {
             return false;
         };
-        return collect_heap_overlapping_typed_views(heap, entry_writes, written, typed_cache, out);
+        return collect_heap_overlapping_typed_views(heap, written, typed_cache, out);
     }
     if !access.ranges_complete {
         return false;
@@ -3766,7 +3899,6 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     tex_only_scope: bool,
     why_trace: bool,
     has_buf_2d_tex: bool,
-    entry_writes: Option<u64>,
     typed_cache: &mut CachedHeapTypedViews,
 ) -> Option<TexResourcePlan> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3889,7 +4021,6 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                 false,
                 None,
                 has_buf_2d_tex,
-                entry_writes,
                 typed_cache,
                 &mut tex_res,
             )
@@ -3930,7 +4061,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                             || (!prior_writes_exact
                                 && d.heaps
                                     .resource
-                                    .is_some_and(|h| typed_cache.has_live_or_unknown(h, entry_writes))))))
+                                    .is_some_and(|h| typed_cache.has_live_or_unknown(h))))))
         })
     {
         if why_trace {
@@ -3942,7 +4073,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                         && d.heap_access.unbounded_typed_buffers
                         && d.heaps
                             .resource
-                            .is_some_and(|h| typed_cache.has_live_or_unknown(h, entry_writes))
+                            .is_some_and(|h| typed_cache.has_live_or_unknown(h))
                 })
             {
                 BARRIER_WHY
@@ -4000,7 +4131,6 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                 false,
                 next_overlap,
                 has_buf_2d_tex,
-                entry_writes,
                 typed_cache,
                 &mut tex_res,
             ) {
@@ -4011,7 +4141,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                         && !has_buf_2d_tex
                         && d.heaps
                             .resource
-                            .is_some_and(|h| typed_cache.has_live_or_unknown(h, entry_writes))
+                            .is_some_and(|h| typed_cache.has_live_or_unknown(h))
                     {
                         BARRIER_WHY
                             .trb_ub_typed_prior_inexact
@@ -4083,7 +4213,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                 || (!prior_writes_exact
                     && d.heaps
                         .resource
-                        .is_some_and(|h| typed_cache.has_live_or_unknown(h, entry_writes))));
+                        .is_some_and(|h| typed_cache.has_live_or_unknown(h))));
         // Bounded typed-buffer SRVs (`reads_typed_buffers && !unbounded_typed_buffers`) and bindless
         // typed SRVs under `prior_writes_exact && !has_buf_2d_tex` are collected below via
         // `collect_dispatch_typed_views` / `typed_cache`; when `no_prior_buf_writes` or the heap
@@ -4185,7 +4315,6 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                 false,
                 None,
                 has_buf_2d_tex,
-                entry_writes,
                 typed_cache,
                 &mut tex_res,
             )
@@ -4206,7 +4335,6 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                     false,
                     overlap_filter,
                     has_buf_2d_tex,
-                    entry_writes,
                     typed_cache,
                     &mut tex_res,
                 ) {
@@ -4217,7 +4345,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                             && !has_buf_2d_tex
                             && d.heaps
                                 .resource
-                                .is_some_and(|h| typed_cache.has_live_or_unknown(h, entry_writes))
+                                .is_some_and(|h| typed_cache.has_live_or_unknown(h))
                         {
                             BARRIER_WHY
                                 .trb_ub_typed_prior_inexact
@@ -4360,7 +4488,6 @@ fn resolve_tex_resource_barrier_plan(
         tex_only_scope,
         why_trace,
         has_buf_2d_tex,
-        None,
         &mut cache,
     )
 }
@@ -4427,7 +4554,6 @@ fn resolve_resource_barriers(
         allow_buffers_only,
         why_trace,
         has_buf_2d_tex,
-        None,
         &mut cache,
     )
 }
@@ -4440,7 +4566,6 @@ fn resolve_resource_barriers_with_cache(
     allow_buffers_only: bool,
     why_trace: bool,
     has_buf_2d_tex: bool,
-    entry_writes: Option<u64>,
     typed_cache: &mut CachedHeapTypedViews,
 ) -> Vec<Option<Vec<Res>>> {
     let mut out = vec![None; active.len()];
@@ -4503,7 +4628,6 @@ fn resolve_resource_barriers_with_cache(
                     tex_only_scope,
                     why_trace,
                     has_buf_2d_tex,
-                    entry_writes,
                     typed_cache,
                 );
                 if matches!(plan, Some(TexResourcePlan::RetryWithBufScope)) {
@@ -4519,7 +4643,6 @@ fn resolve_resource_barriers_with_cache(
                         false,
                         why_trace,
                         has_buf_2d_tex,
-                        entry_writes,
                         typed_cache,
                     );
                 }
@@ -4626,7 +4749,6 @@ fn resolve_resource_barriers_with_cache(
                         false,
                         why_trace,
                         has_buf_2d_tex,
-                        entry_writes,
                         typed_cache,
                     ) {
                         Some(TexResourcePlan::Resources(resources)) => {
@@ -18546,5 +18668,150 @@ mod tests {
                 .is_none(),
             "negative control: tex_only_scope empty tex_res with has_buf_2d_tex=true and unbounded_textures must fail closed"
         );
+    }
+
+    #[test]
+    fn cached_heap_typed_views_incremental_updates_and_o1_hits_for_small_and_large_spans() {
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        // Allocate a 4 MiB buffer so we can test both <= 1 MiB (`by_start`) and > 1 MiB (`large`) spans.
+        let (pool, base) = metal.host_buffer(4 * 1024 * 1024).unwrap();
+        let base_gpu = metal.gpu_address(&pool, base);
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+
+        for dense_mode in [true, false] {
+            let heap = metal.create_heap_as(HeapKind::Resource, 16, dense_mode).unwrap();
+            let mut cache = CachedHeapTypedViews::default();
+
+            // Slot 0: small typed buffer [0 .. 256) (<= LARGE_TYPED_SPAN -> `by_start`).
+            assert!(metal.write_typed_buffer(&heap, 0, &pool, base, 256, Format::R32Uint, false));
+            let captured_small = heap.capture_descriptor(0);
+
+            // First query builds the cache once.
+            assert!(cache.has_live_or_unknown(&heap));
+            assert_eq!((cache.full_rebuilds, cache.incremental_refreshes), (1, 0));
+            assert_eq!((cache.by_start.len(), cache.large.len()), (1, 0));
+
+            // (a) Unrelated non-typed write_buffer & write_texture must NOT bump typed_version or dirty the cache.
+            let tv_before = heap.typed_version();
+            let hits_before = cache.cache_hits;
+            metal.write_buffer(&heap, 4, &pool, base, 64);
+            metal.write_texture(&heap, 5, &tex, 0.0);
+            {
+                let mut batch = metal.begin_heap_writes(&heap);
+                // SAFETY: `base` backs 4 MiB; offset 4096 + 64 fits.
+                batch.write_buffer(6, &pool, unsafe { base.add(4096) }, 64);
+            }
+            assert_eq!(
+                heap.typed_version(),
+                tv_before,
+                "dense={dense_mode}: raw buffer and standalone texture writes must not bump typed_version"
+            );
+            assert!(cache.has_live_or_unknown(&heap));
+            assert_eq!(cache.full_rebuilds, 1, "dense={dense_mode}: must not full-rebuild");
+            assert_eq!(
+                cache.incremental_refreshes, 0,
+                "dense={dense_mode}: must have zero incremental refreshes on non-typed writes"
+            );
+            assert_eq!(cache.cache_hits, hits_before + 1, "dense={dense_mode}: must hit O(1) cache");
+
+            // (b) Insert a > 1 MiB (`large`) typed buffer at slot 1: [2 MiB .. 3 MiB + 4 KiB).
+            let large_off = 2 * 1024 * 1024usize;
+            let large_size = (LARGE_TYPED_SPAN as u32) + 4096;
+            // SAFETY: `base` backs 4 MiB; 2 MiB + (1 MiB + 4 KiB) <= 4 MiB.
+            assert!(metal.write_typed_buffer(
+                &heap,
+                1,
+                &pool,
+                unsafe { base.add(large_off) },
+                large_size,
+                Format::R32Uint,
+                false,
+            ));
+            let mut hits = Vec::new();
+            assert!(cache.for_each_overlapping_slot(
+                &heap,
+                &[(base_gpu + large_off as u64 + 8192, base_gpu + large_off as u64 + 8256)],
+                |s| {
+                    hits.push(s);
+                    true
+                },
+            ));
+            assert_eq!(hits, [1], "dense={dense_mode}: large span overlap must find slot 1");
+            assert_eq!((cache.full_rebuilds, cache.incremental_refreshes), (1, 1));
+            assert_eq!((cache.by_start.len(), cache.large.len()), (1, 1));
+
+            // Disjoint probe between small [0..256) and large [2 MiB..3 MiB+4 KiB) returns empty.
+            hits.clear();
+            assert!(cache.for_each_overlapping_slot(
+                &heap,
+                &[(base_gpu + 4096, base_gpu + 8192)],
+                |s| {
+                    hits.push(s);
+                    true
+                },
+            ));
+            assert!(hits.is_empty(), "dense={dense_mode}: disjoint range must match 0 slots");
+            assert_eq!(cache.full_rebuilds, 1);
+
+            // Update slot 0 in place to a new offset [4096 .. 4352): incremental refresh updates ONLY slot 0.
+            // SAFETY: `base` backs 4 MiB; 4096 + 256 <= 4 MiB.
+            assert!(metal.write_typed_buffer(
+                &heap,
+                0,
+                &pool,
+                unsafe { base.add(4096) },
+                256,
+                Format::R32Uint,
+                false,
+            ));
+            hits.clear();
+            assert!(cache.for_each_overlapping_slot(&heap, &[(base_gpu, base_gpu + 64)], |s| {
+                hits.push(s);
+                true
+            }));
+            assert!(hits.is_empty(), "dense={dense_mode}: old span of slot 0 must no longer match");
+            assert!(cache.for_each_overlapping_slot(
+                &heap,
+                &[(base_gpu + 4096, base_gpu + 4160)],
+                |s| {
+                    hits.push(s);
+                    true
+                },
+            ));
+            assert_eq!(hits, [0], "dense={dense_mode}: updated span of slot 0 must match");
+            assert_eq!((cache.full_rebuilds, cache.incremental_refreshes), (1, 2));
+
+            // Clear slot 0 and slot 1 -> incremental evictions remove both spans cleanly.
+            metal.clear_entry(&heap, 0);
+            metal.clear_entry(&heap, 1);
+            assert!(!cache.has_live_or_unknown(&heap));
+            assert_eq!((cache.full_rebuilds, cache.incremental_refreshes), (1, 4));
+            assert!(cache.by_start.is_empty() && cache.large.is_empty() && cache.slot_spans.is_empty());
+
+            // (c) HeapWriteBatch replay of a captured typed descriptor bumps typed_version & dirties slot 2 incrementally.
+            let tv_before_batch = heap.typed_version();
+            {
+                let mut batch = metal.begin_heap_writes(&heap);
+                batch.write_descriptor(2, &captured_small);
+            }
+            assert_ne!(
+                heap.typed_version(),
+                tv_before_batch,
+                "dense={dense_mode}: HeapWriteBatch::write_descriptor of typed view must bump typed_version"
+            );
+            hits.clear();
+            assert!(cache.for_each_overlapping_slot(&heap, &[(base_gpu, base_gpu + 64)], |s| {
+                hits.push(s);
+                true
+            }));
+            assert_eq!(hits, [2], "dense={dense_mode}: HeapWriteBatch replayed typed view must be indexed at slot 2");
+            assert_eq!((cache.full_rebuilds, cache.incremental_refreshes), (1, 5));
+        }
     }
 }

@@ -66,6 +66,11 @@ impl crate::dense::StickyAlive for DenseAlloc {
     fn is_alive(&self) -> bool {
         self.alive.is_alive()
     }
+
+    #[inline]
+    fn is_texture(&self) -> bool {
+        self.is_texture
+    }
 }
 
 impl crate::dense::ViewKey for TextureObject {
@@ -799,7 +804,10 @@ const UNIFORMS: usize = 5;
 const VERTEX_BUFFERS: usize = 6;
 const STAGE_IN_ATTRIBUTES: usize = 11;
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Heap {
+    id: u64,
     buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     contents: NonNull<[u64; 3]>,
     gpu_address: u64,
@@ -816,6 +824,11 @@ pub struct Heap {
     refs: RefCell<FastMap<usize, Rc<HeapRef>>>,
     /// Entries holding a typed buffer view.
     typed_views: Cell<usize>,
+    /// Fallback typed-buffer dirty tracking when `dense` is `None` (`BAREMETAL_DENSE_ENTRIES=0`).
+    refs_typed_version: Cell<u64>,
+    refs_typed_dirty: RefCell<Vec<usize>>,
+    refs_typed_dirty_overflow: Cell<bool>,
+    refs_typed_dirty_start_version: Cell<u64>,
     /// The distinct allocations `refs` names, by raw `MTLResource` pointer, with how many entries
     /// name each: the desired membership of `set`, reconciled only at commit.
     /// Removed objects stay in `retired` until commit; without a set each is named once per encoder.
@@ -939,6 +952,90 @@ impl Heap {
     #[inline]
     pub(super) fn contents_ptr(&self) -> *mut [u64; 3] {
         self.contents.as_ptr()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(super) fn typed_version(&self) -> u64 {
+        if let Some(dense) = &self.dense {
+            dense.borrow().typed_version()
+        } else {
+            self.refs_typed_version.get()
+        }
+    }
+
+    #[inline]
+    pub(super) fn typed_cache_key(&self) -> (u64, usize, usize) {
+        if let Some(dense_cell) = &self.dense {
+            let dense = dense_cell.borrow();
+            (dense.typed_version(), dense.entries(), dense.typed())
+        } else {
+            (
+                self.refs_typed_version.get(),
+                self.refs.borrow().len(),
+                self.typed_views.get(),
+            )
+        }
+    }
+
+    #[inline]
+    fn note_refs_typed_dirty(&self, index: usize) {
+        self.refs_typed_version
+            .set(self.refs_typed_version.get().wrapping_add(1));
+        if !self.refs_typed_dirty_overflow.get() {
+            let mut dirty = self.refs_typed_dirty.borrow_mut();
+            if dirty.len() < crate::dense::TYPED_DIRTY_CAP {
+                dirty.push(index);
+            } else {
+                self.refs_typed_dirty_overflow.set(true);
+                dirty.clear();
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_typed_dirty_if_typed(&self, index: usize) {
+        if let Some(dense_cell) = &self.dense {
+            let mut dense = dense_cell.borrow_mut();
+            if dense.is_typed_entry(index) {
+                dense.note_typed_dirty(index);
+            }
+        } else if self.refs.borrow().get(&index).is_some_and(|r| r.1.is_some()) {
+            self.note_refs_typed_dirty(index);
+        }
+    }
+
+    pub(super) fn take_typed_dirty(&self, since_version: u64, out: &mut Vec<usize>) -> bool {
+        if let Some(dense) = &self.dense {
+            dense.borrow_mut().take_typed_dirty(since_version, out)
+        } else {
+            out.clear();
+            let mut dirty = self.refs_typed_dirty.borrow_mut();
+            let current = self.refs_typed_version.get();
+            let missed = self.refs_typed_dirty_overflow.get()
+                || since_version != self.refs_typed_dirty_start_version.get();
+            if missed {
+                dirty.clear();
+                self.refs_typed_dirty_overflow.set(false);
+                self.refs_typed_dirty_start_version.set(current);
+                return true;
+            }
+            out.append(&mut *dirty);
+            self.refs_typed_dirty_start_version.set(current);
+            false
+        }
+    }
+
+    pub(super) fn reset_typed_dirty(&self) -> u64 {
+        if let Some(dense) = &self.dense {
+            dense.borrow_mut().reset_typed_dirty()
+        } else {
+            let current = self.refs_typed_version.get();
+            self.refs_typed_dirty.borrow_mut().clear();
+            self.refs_typed_dirty_overflow.set(false);
+            self.refs_typed_dirty_start_version.set(current);
+            current
+        }
     }
 
     #[inline]
@@ -1067,6 +1164,7 @@ impl Heap {
 
     pub(super) fn shallow_snapshot(&self) -> Self {
         Heap {
+            id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buf: self.buf.clone(),
             contents: self.contents,
             gpu_address: self.gpu_address,
@@ -1078,6 +1176,10 @@ impl Heap {
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
+            refs_typed_version: Cell::new(0),
+            refs_typed_dirty: RefCell::default(),
+            refs_typed_dirty_overflow: Cell::new(false),
+            refs_typed_dirty_start_version: Cell::new(0),
             alloc_counts: RefCell::default(),
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
@@ -2852,7 +2954,10 @@ impl Metal {
     }
 
     pub fn clear_guest_active(&self, heap: &Heap, index: usize) {
-        if heap.guest.has_active() { heap.guest.clear_active(index); }
+        if heap.guest.has_active() && heap.guest.is_active_slot(index) {
+            heap.guest.clear_active(index);
+            heap.note_typed_dirty_if_typed(index);
+        }
     }
 
     /// Release dense/ref allocation ownership for entries that the GPU guest pass is about
@@ -2914,7 +3019,8 @@ impl Metal {
         can_write: bool,
     ) {
         assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
-        if heap.guest.has_active() {
+        let was_guest_active = heap.guest.has_active() && heap.guest.is_active_slot(index);
+        if was_guest_active {
             heap.guest.clear_active(index);
         }
         // SAFETY: index is inside the coherent shared heap. The title must not change an entry
@@ -2950,6 +3056,9 @@ impl Metal {
                 || new_view.expect("view key present").clone(),
                 read_only,
             ) else {
+                if was_guest_active && dense.is_typed_entry(index) {
+                    dense.note_typed_dirty(index);
+                }
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return;
             };
@@ -2973,6 +3082,7 @@ impl Metal {
         let mut refs = heap.refs.borrow_mut();
         let old = refs.get(&index);
         let old_id = old.map(allocation);
+        let old_has_view = old.is_some_and(|r| r.1.is_some());
         let same_allocation = old_id == new_id;
         let same_view = match (old.and_then(|r| r.1.as_ref()), keep.and_then(|r| r.1.as_ref())) {
             (None, None) => true,
@@ -2981,6 +3091,10 @@ impl Metal {
         };
         // SAFETY: all three words belong to the checked slot inside coherent shared memory.
         if same_allocation && same_view && unsafe { slot_ptr.read() } == words {
+            if was_guest_active && old_has_view {
+                drop(refs);
+                heap.note_refs_typed_dirty(index);
+            }
             if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             return;
         }
@@ -2990,6 +3104,9 @@ impl Metal {
         if heap.trace_mirrors { frame_time::count(kind, 1); }
         if same_allocation && same_view {
             drop(refs);
+            if old_has_view {
+                heap.note_refs_typed_dirty(index);
+            }
             heap.note_entry(index, new_id.is_some() && !can_write, false);
             return;
         }
@@ -3008,6 +3125,9 @@ impl Metal {
         drop(refs);
         heap.note_entry(index, new_id.is_some() && !can_write, added || retired.is_some());
         let removed_typed = old.as_ref().is_some_and(|r| r.1.is_some());
+        if added_typed || removed_typed {
+            heap.note_refs_typed_dirty(index);
+        }
         if added_typed != removed_typed {
             let n = heap.typed_views.get();
             heap.typed_views.set(if added_typed { n + 1 } else { n - 1 });
@@ -3076,6 +3196,7 @@ impl Metal {
         let gpu_address = buf.gpuAddress();
         let sticky = dense && set.is_some();
         let heap = Heap {
+            id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dense: dense.then(|| RefCell::new(crate::dense::Dense::new(count, set.is_some()))),
             buf: Some(buf),
             contents,
@@ -3088,6 +3209,10 @@ impl Metal {
             raw_buffers: RefCell::default(),
             refs: RefCell::default(),
             typed_views: Cell::new(0),
+            refs_typed_version: Cell::new(0),
+            refs_typed_dirty: RefCell::default(),
+            refs_typed_dirty_overflow: Cell::new(false),
+            refs_typed_dirty_start_version: Cell::new(0),
             alloc_counts: RefCell::default(),
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
@@ -3960,7 +4085,8 @@ impl ResourceBackend for Metal {
         let words = [gpu, tex_id, metadata];
         if let Some(dense_cell) = &heap.dense {
             assert!(index < heap.count);
-            if heap.guest.has_active() {
+            let was_guest_active = heap.guest.has_active() && heap.guest.is_active_slot(index);
+            if was_guest_active {
                 heap.guest.clear_active(index);
             }
             let mut dense = dense_cell.borrow_mut();
@@ -3974,6 +4100,9 @@ impl ResourceBackend for Metal {
             // SAFETY: index is inside the coherent shared heap.
             let slot_ptr = unsafe { heap.contents_ptr().add(index) };
             if same_entry && unsafe { slot_ptr.read() } == words {
+                if was_guest_active {
+                    dense.note_typed_dirty(index);
+                }
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return true;
             }
@@ -3982,6 +4111,7 @@ impl ResourceBackend for Metal {
             self.count(|c| c.entry_writes += 1);
             if heap.trace_mirrors { frame_time::count(Metric::MirrorTyped, 1); }
             if same_entry {
+                dense.note_typed_dirty(index);
                 let changed = dense.set_read_only(index, false);
                 drop(dense);
                 if changed { heap.slices_dirty.set(true); }
@@ -4021,7 +4151,8 @@ impl ResourceBackend for Metal {
         }
         if let Some(dense_cell) = &heap.dense {
             assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
-            if heap.guest.has_active() {
+            let was_guest_active = heap.guest.has_active() && heap.guest.is_active_slot(index);
+            if was_guest_active {
                 heap.guest.clear_active(index);
             }
             let mut dense = dense_cell.borrow_mut();
@@ -4037,6 +4168,9 @@ impl ResourceBackend for Metal {
             // SAFETY: index is inside the coherent shared heap.
             let slot_ptr = unsafe { heap.contents_ptr().add(index) };
             if same_ref && unsafe { slot_ptr.read() } == words {
+                if was_guest_active && t.meta.is_buffer {
+                    dense.note_typed_dirty(index);
+                }
                 if heap.trace_mirrors {
                     frame_time::count(Metric::EntrySame, 1);
                 }
@@ -4050,6 +4184,9 @@ impl ResourceBackend for Metal {
             }
             let read_only = !t.can_write;
             if same_ref {
+                if t.meta.is_buffer {
+                    dense.note_typed_dirty(index);
+                }
                 let changed = dense.set_read_only(index, read_only);
                 drop(dense);
                 if changed {

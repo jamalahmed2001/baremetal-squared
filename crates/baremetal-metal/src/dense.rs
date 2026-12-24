@@ -15,6 +15,7 @@ use baremetal_core::fast_hash::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const PAGE: usize = 4096;
+pub(crate) const TYPED_DIRTY_CAP: usize = 16_384;
 
 /// Pages and their bytes made by every live heap (`BAREMETAL_TRACE_MEMORY`).
 static PAGES: AtomicUsize = AtomicUsize::new(0);
@@ -115,6 +116,13 @@ pub(crate) trait StickyAlive {
     fn is_alive(&self) -> bool {
         true
     }
+
+    /// Whether this allocation is a standalone or child `MTLTexture` (not an `MTLBuffer`
+    /// backing a typed-buffer view). Used to filter typed-buffer dirty tracking in [`Dense`].
+    #[inline]
+    fn is_texture(&self) -> bool {
+        false
+    }
 }
 
 impl<T> StickyAlive for std::rc::Rc<T> {}
@@ -167,6 +175,14 @@ pub(crate) struct Dense<R, V> {
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
     keep_retired: bool,
+    /// Monotonic counter bumped only when a non-texture typed-view slot is inserted, updated,
+    /// overwritten, or removed (zero bumps on raw-buffer / standalone-texture / child-texture writes).
+    typed_version: u64,
+    /// Bounded list of slot indices whose non-texture typed-view state changed since
+    /// `typed_dirty_start_version`; cleared on overflow (`typed_dirty_overflow = true`).
+    typed_dirty: Vec<usize>,
+    typed_dirty_overflow: bool,
+    typed_dirty_start_version: u64,
 }
 
 impl<R, V> Drop for Dense<R, V> {
@@ -201,6 +217,10 @@ impl<R, V> Dense<R, V> {
             sticky_ids: Vec::new(),
             retired_ids: Vec::new(),
             keep_retired,
+            typed_version: 0,
+            typed_dirty: Vec::new(),
+            typed_dirty_overflow: false,
+            typed_dirty_start_version: 0,
         }
     }
 
@@ -252,6 +272,94 @@ impl<R, V> Dense<R, V> {
                 Some((p * PAGE + i, a.key, &a.resource, view))
             })
         })
+    }
+
+    /// Every entry holding a view (`view_id != 0`) whose allocation is not a standalone/child
+    /// texture, skipping raw buffers and standalone textures with a single `view_id == 0` check.
+    pub(crate) fn iter_typed_views(&self) -> impl Iterator<Item = (usize, &R, &V)>
+    where
+        R: StickyAlive,
+    {
+        let allocations = &self.allocations;
+        let views = &self.view_entries;
+        self.pages.iter().enumerate().flat_map(move |(p, page)| {
+            page.iter().flat_map(|slots| slots.iter().enumerate()).filter_map(move |(i, slot)| {
+                let vid = slot.view_id();
+                if vid == 0 {
+                    return None;
+                }
+                let a = allocations[slot.allocation as usize].as_ref()?;
+                if a.resource.is_texture() {
+                    return None;
+                }
+                let view = &views[vid as usize].as_ref()?.view;
+                Some((p * PAGE + i, &a.resource, view))
+            })
+        })
+    }
+
+    #[inline(always)]
+    fn is_typed_slot(&self, alloc_id: u32, view_id: u32) -> bool
+    where
+        R: StickyAlive,
+    {
+        view_id != 0
+            && self.allocations[alloc_id as usize]
+                .as_ref()
+                .is_none_or(|a| !a.resource.is_texture())
+    }
+
+    #[inline]
+    pub(crate) fn is_typed_entry(&self, index: usize) -> bool
+    where
+        R: StickyAlive,
+    {
+        self.slot(index)
+            .is_some_and(|s| self.is_typed_slot(s.allocation, s.view_id()))
+    }
+
+    #[inline]
+    pub(crate) fn note_typed_dirty(&mut self, index: usize) {
+        self.typed_version = self.typed_version.wrapping_add(1);
+        if !self.typed_dirty_overflow {
+            if self.typed_dirty.len() < TYPED_DIRTY_CAP {
+                self.typed_dirty.push(index);
+            } else {
+                self.typed_dirty_overflow = true;
+                self.typed_dirty.clear();
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn typed_version(&self) -> u64 {
+        self.typed_version
+    }
+
+    /// Drains dirty typed-buffer slots since `since_version` into `out`.
+    /// Returns `true` if the dirty list overflowed or `since_version` no longer matches
+    /// the start of the dirty buffer (caller must perform a full rebuild).
+    pub(crate) fn take_typed_dirty(&mut self, since_version: u64, out: &mut Vec<usize>) -> bool {
+        out.clear();
+        let missed = self.typed_dirty_overflow || since_version != self.typed_dirty_start_version;
+        if missed {
+            self.typed_dirty.clear();
+            self.typed_dirty_overflow = false;
+            self.typed_dirty_start_version = self.typed_version;
+            return true;
+        }
+        out.append(&mut self.typed_dirty);
+        self.typed_dirty_start_version = self.typed_version;
+        false
+    }
+
+    /// Clears the dirty buffer after a full rebuild and returns the anchored `typed_version`.
+    #[inline]
+    pub(crate) fn reset_typed_dirty(&mut self) -> u64 {
+        self.typed_dirty.clear();
+        self.typed_dirty_overflow = false;
+        self.typed_dirty_start_version = self.typed_version;
+        self.typed_version
     }
 
     /// The allocations entries name, with how many name each.
@@ -569,6 +677,9 @@ impl<R, V> Dense<R, V> {
         write_words();
         let new_ro = key.is_some() && read_only;
         if old_key == key && same_view {
+            if self.is_typed_slot(old_id, old_view_id) {
+                self.note_typed_dirty(index);
+            }
             let ro_changed = if let Some(page) = self.pages[page_idx].as_deref_mut() {
                 page[slot_idx].set_read_only(new_ro)
             } else {
@@ -586,6 +697,7 @@ impl<R, V> Dense<R, V> {
             PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
             self.pages[page_idx] = Some(made);
         }
+        let old_was_typed = self.is_typed_slot(old_id, old_view_id);
         let new_id = if old_key == key {
             old_id
         } else {
@@ -596,6 +708,7 @@ impl<R, V> Dense<R, V> {
         } else {
             view_key.map_or(0, |vk| self.view_id(vk, make_view))
         };
+        let new_is_typed = self.is_typed_slot(new_id, new_view_id);
         let change = if old_id != new_id {
             self.update_allocation_counts(old_id, new_id)
         } else {
@@ -605,6 +718,9 @@ impl<R, V> Dense<R, V> {
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
         slot.set_view_and_ro(new_view_id, new_id != 0 && read_only);
+        if old_was_typed || new_is_typed {
+            self.note_typed_dirty(index);
+        }
         if change.retired && !self.keep_retired {
             drop(self.release(old_id));
         }
@@ -641,6 +757,7 @@ impl<R, V> Dense<R, V> {
         let prev_slot = self.pages[page_idx].as_ref().expect("made")[slot_idx];
         let old_id = prev_slot.allocation;
         let old_view_id = prev_slot.view_id();
+        let old_was_typed = self.is_typed_slot(old_id, old_view_id);
         let old_key = self.allocations[old_id as usize].as_ref().map(|a| a.key);
         let new_id = if old_key == key { old_id } else { key.map_or(0, |k| self.id(k, make)) };
         let new_view_id = match view {
@@ -654,6 +771,7 @@ impl<R, V> Dense<R, V> {
             }
             None => 0,
         };
+        let new_is_typed = self.is_typed_slot(new_id, new_view_id);
         let change = if old_id != new_id {
             self.update_allocation_counts(old_id, new_id)
         } else {
@@ -663,6 +781,9 @@ impl<R, V> Dense<R, V> {
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
         slot.set_view_and_ro(new_view_id, new_id != 0 && read_only);
+        if old_was_typed || new_is_typed {
+            self.note_typed_dirty(index);
+        }
         if change.retired && !self.keep_retired { drop(self.release(old_id)); }
         change
     }
@@ -1233,5 +1354,59 @@ mod tests {
         assert_eq!(dense.live(), PERSISTENT);
         assert_eq!(dense.retired(), 0);
         assert_eq!(dense.reconcile(|_| unreachable!(), |_| unreachable!()), (0, 0));
+    }
+
+    #[test]
+    fn typed_dirty_tracking_ignores_raw_and_textures_tracks_typed_and_handles_overflow() {
+        struct TestRes {
+            is_tex: bool,
+        }
+        impl StickyAlive for TestRes {
+            fn is_texture(&self) -> bool {
+                self.is_tex
+            }
+        }
+
+        let mut dense = Dense::<TestRes, Rc<usize>>::new(32, false);
+        let v_buf = Rc::new(1);
+        let v_tex = Rc::new(2);
+        let mut dirty = Vec::new();
+
+        // Raw buffers, standalone textures, and child texture views must NOT bump typed_version.
+        dense.set_entry(0, Some(10), || TestRes { is_tex: false }, None, false);
+        dense.set_entry(1, Some(20), || TestRes { is_tex: true }, None, true);
+        dense.set_entry(2, Some(20), || unreachable!(), Some(v_tex.clone()), true);
+        assert_eq!(dense.typed_version(), 0);
+        assert!(!dense.take_typed_dirty(0, &mut dirty));
+        assert!(dirty.is_empty());
+
+        // Inserting a typed buffer bumps typed_version and records only that slot.
+        dense.set_entry(3, Some(10), || unreachable!(), Some(v_buf.clone()), false);
+        assert_eq!(dense.typed_version(), 1);
+        // Same-slot in-place words update via write_entry_fused also marks the typed slot dirty.
+        let r = dense.write_entry_fused(
+            3, Some(10), Some(v_buf.view_key()), || false, || {},
+            || unreachable!(), || unreachable!(), false,
+        );
+        assert!(r.is_some());
+        assert_eq!(dense.typed_version(), 2);
+        // Overwriting a typed buffer with a raw buffer marks the slot dirty so it gets evicted.
+        dense.set_entry(3, Some(10), || unreachable!(), None, false);
+        assert_eq!(dense.typed_version(), 3);
+        assert!(!dense.take_typed_dirty(0, &mut dirty));
+        assert_eq!(dirty, [3, 3, 3]);
+
+        // Mismatched since_version fails closed (returns overflow=true).
+        dense.set_entry(4, Some(10), || unreachable!(), Some(v_buf.clone()), false);
+        assert!(dense.take_typed_dirty(0, &mut dirty));
+        assert!(dirty.is_empty());
+
+        // Exceeding TYPED_DIRTY_CAP overflows cleanly without growing unboundedly.
+        let base_v = dense.reset_typed_dirty();
+        for _ in 0..=TYPED_DIRTY_CAP {
+            dense.note_typed_dirty(4);
+        }
+        assert!(dense.take_typed_dirty(base_v, &mut dirty));
+        assert!(dirty.is_empty());
     }
 }
