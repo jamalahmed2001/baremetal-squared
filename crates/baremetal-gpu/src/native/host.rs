@@ -2672,6 +2672,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Translate a guest buffer barrier interval `[guest_start, guest_end)` into the backend's
+    /// GPU virtual address space (`MTLBuffer.gpuAddress()`), matching `compute_hazards::Wave`.
+    /// Fails closed (`None`) on unmapped, empty, straddling, or zero-GPU-VA ranges so callers
+    /// degrade safely to wildcard `BarrierBefore::TitleBuffers`.
+    fn resolve_barrier_target_gpu_interval(
+        &self,
+        guest_start: u64,
+        guest_end: u64,
+    ) -> Option<(u64, u64)> {
+        let len = guest_end.checked_sub(guest_start)?;
+        if len == 0 {
+            return None;
+        }
+        let (buf, ptr) = if self.fast_buffers
+            && let Ok(Some(hit)) = self.resolve_pool_cached(guest_start, len)
+        {
+            hit
+        } else if let Some((pool, ptr)) = self.memory.resolve(guest_start, len) {
+            let buf = self
+                .pool_buf_at(pool.id, pool.base, pool.len, ptr, len)
+                .ok()?;
+            (buf, ptr)
+        } else if let Some(hit) = self.own_buffer(guest_start, len) {
+            hit
+        } else {
+            return None;
+        };
+        let gpu_start = self.backend.gpu_address(&buf, ptr);
+        if gpu_start == 0 {
+            return None;
+        }
+        let gpu_end = gpu_start.checked_add(len)?;
+        Some((gpu_start, gpu_end))
+    }
+
     /// [`Self::resolve`] for a heap entry: also the span the view is shown through, if it is
     /// (its key and the buffer's version), for [`Self::refresh_spans`], and the host-memory buffer
     /// key if it resolved through [`Self::own_buffer`].
@@ -13186,7 +13221,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Cmd::BufferBarrierTargeted { targets, count } => {
                     let _ = c.submit_barrier_kind();
-                    pending_barrier.note_targeted_buffers(&targets[..(*count as usize).min(targets.len())]);
+                    let raw = &targets[..(*count as usize).min(targets.len())];
+                    let mut gpu_targets =
+                        [(0u64, 0u64); crate::native::list::MAX_BUFFER_BARRIER_TARGETS];
+                    let mut gpu_count = 0usize;
+                    let mut all_resolved = !raw.is_empty();
+                    for &(gs, ge) in raw {
+                        match self.resolve_barrier_target_gpu_interval(gs, ge) {
+                            Some(interval) if gpu_count < gpu_targets.len() => {
+                                gpu_targets[gpu_count] = interval;
+                                gpu_count += 1;
+                            }
+                            _ => {
+                                all_resolved = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_resolved {
+                        pending_barrier.note_targeted_buffers(&gpu_targets[..gpu_count]);
+                    } else {
+                        pending_barrier.note_kind(BarrierBefore::TitleBuffers);
+                    }
                     continue;
                 }
                 Cmd::NonComputeBarrier => {
@@ -20286,6 +20342,53 @@ mod tests {
         let (b_wild, t_wild) = p.take_for_cmd(true);
         assert_eq!(b_wild, BarrierBefore::TitleBuffers);
         assert!(t_wild.is_none(), "wildcard TitleBuffers must clear exact targets");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_barrier_target_gpu_interval_maps_guest_va_to_metal_gpu_va_and_fails_closed() {
+        use baremetal_backend::backend::ComputeBackend as _;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        let host = NativeHost::new(super::mirror_tests::Recording::default());
+        let mut backing = vec![0u8; 4096];
+        let guest_base = 0x7c00_0000u64;
+        host.memory.mapped(
+            guest_base as usize,
+            backing.len(),
+            &PoolInfo {
+                id: 999_001,
+                base: backing.as_mut_ptr() as usize,
+                len: backing.len(),
+                memory_entry: None,
+            },
+            0,
+        );
+        let off = 256u64;
+        let len = 512u64;
+        let guest_start = guest_base + off;
+        let guest_end = guest_start + len;
+
+        let (gpu_start, gpu_end) = host
+            .resolve_barrier_target_gpu_interval(guest_start, guest_end)
+            .expect("mapped pool interval must resolve to backend GPU VA");
+        let (buf, ptr) = host.resolve(guest_start, len).expect("resolve mapped pool");
+        let expected_gpu = host.backend.gpu_address(&buf, ptr);
+        assert_ne!(expected_gpu, 0);
+        assert_eq!(
+            gpu_start, expected_gpu,
+            "barrier target must use backend GPU VA, not guest VA"
+        );
+        assert_eq!(gpu_end, expected_gpu + len);
+        assert_ne!(
+            gpu_start, guest_start,
+            "backend GPU VA must differ from guest VA (regression guard)"
+        );
+
+        // Unmapped, reversed, and empty intervals must fail closed to None (wildcard TitleBuffers).
+        assert!(host.resolve_barrier_target_gpu_interval(guest_start, guest_start).is_none());
+        assert!(host.resolve_barrier_target_gpu_interval(guest_end, guest_start).is_none());
+        assert!(host.resolve_barrier_target_gpu_interval(0x1000, 0x2000).is_none());
+        host.memory.unmapped(guest_base as usize, backing.len());
     }
 }
 

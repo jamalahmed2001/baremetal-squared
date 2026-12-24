@@ -1588,9 +1588,10 @@ const NON_COMPUTE_BARRIER_SYNC: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2
 /// Returns `true` when an enhanced barrier entry requires GPU ordering on Metal.
 ///
 /// Only strictly pure read-to-read transitions (both sides non-zero subsets of read-only access
-/// bits, excluding `COMMON = 0`, `NO_ACCESS`, and every write access) or `sync_before == 0` /
-/// `sync_after == 0` (`D3D12_BARRIER_SYNC_NONE`) are elided; all RAW, WAR, WAW, and unknown/common
-/// transitions keep ordering.
+/// bits, excluding `COMMON = 0`, `NO_ACCESS`, and every write access), layout/discard-only
+/// `sync_before == 0 && sync_after == 0`, or `SYNC_NONE` with no prior writes (`NO_ACCESS` or
+/// pure read) are elided. Write-release barriers (`sync_before != 0`, `sync_after == 0` with
+/// non-read `access_before`) keep ordering so caches flush before cross-queue signals/readbacks.
 #[cfg(target_os = "macos")]
 #[inline]
 fn enhanced_access_orders(
@@ -1599,10 +1600,16 @@ fn enhanced_access_orders(
     access_before: u32,
     access_after: u32,
 ) -> bool {
-    if sync_before == 0 || sync_after == 0 {
+    const NO_ACCESS: u32 = 0x8000_0000;
+    let pure_read = |a: u32| a != 0 && (a & !READ_ONLY_BARRIER_ACCESS) == 0;
+    if sync_before == 0 && sync_after == 0 {
         return false;
     }
-    let pure_read = |a: u32| a != 0 && (a & !READ_ONLY_BARRIER_ACCESS) == 0;
+    if (sync_before == 0 || sync_after == 0)
+        && (access_before == NO_ACCESS || pure_read(access_before))
+    {
+        return false;
+    }
     !(pure_read(access_before) && pure_read(access_after))
 }
 
@@ -2707,12 +2714,20 @@ mod tests {
         const COMMON: u32 = 0;
         const NO_ACCESS: u32 = 0x8000_0000;
 
-        // Pure read -> read transitions and SYNC_NONE on either side need no Metal barrier.
+        // Pure read -> read transitions, layout/discard-only SYNC_NONE->SYNC_NONE, and
+        // SYNC_NONE with no prior writes (NO_ACCESS or pure read) need no Metal barrier.
         assert!(!enhanced_access_orders(0x10, 0x10, SRV, COPY_SRC));
         assert!(!enhanced_access_orders(0x10, 0x10, DSV_READ, SRV));
-        assert!(!enhanced_access_orders(0, 0x10, UAV, SRV), "sync_before=0 never orders");
-        assert!(!enhanced_access_orders(0x10, 0, UAV, SRV), "sync_after=0 never orders");
-        assert!(!enhanced_access_orders(0x10, 0, RT, COMMON), "sync_after=0 with COMMON never orders");
+        assert!(!enhanced_access_orders(0, 0, UAV, SRV), "sync_before=0 && sync_after=0 is discard/layout only");
+        assert!(!enhanced_access_orders(0, 0x10, NO_ACCESS, SRV), "acquire from NO_ACCESS never orders");
+        assert!(!enhanced_access_orders(0x10, 0, SRV, NO_ACCESS), "release of pure read never orders");
+        assert!(!enhanced_access_orders(0x10, 0, NO_ACCESS, COMMON), "release of NO_ACCESS never orders");
+
+        // Write-release barriers (sync_after=0 after a write/COMMON) must keep ordering so
+        // caches flush before cross-queue signals/readbacks.
+        assert!(enhanced_access_orders(0x10, 0, UAV, NO_ACCESS), "write-release sync_after=0 must order");
+        assert!(enhanced_access_orders(0x10, 0, RT, COMMON), "RT write-release sync_after=0 must order");
+        assert!(enhanced_access_orders(0, 0x10, UAV, SRV), "sync_before=0 with UAV access_before fails closed");
 
         // RAW, WAR, WAW, COMMON, and NO_ACCESS with non-zero sync on both sides must keep ordering.
         assert!(enhanced_access_orders(0x10, 0x10, UAV, SRV), "RAW must order");
@@ -2741,12 +2756,20 @@ mod tests {
 
         assert!(!global_barriers_order(&[]));
         assert!(
-            !global_barriers_order(&[gb(0, 0x10, UAV, SRV)]),
-            "sync_before == 0 global barrier must not force full_orders"
+            !global_barriers_order(&[gb(0, 0, UAV, SRV)]),
+            "sync_before == 0 && sync_after == 0 discard/layout global barrier must not force full_orders"
         );
         assert!(
-            !global_barriers_order(&[gb(0x10, 0, UAV, SRV)]),
-            "sync_after == 0 global barrier must not force full_orders"
+            !global_barriers_order(&[gb(0, 0x10, NO_ACCESS, SRV)]),
+            "acquire from NO_ACCESS global barrier must not force full_orders"
+        );
+        assert!(
+            !global_barriers_order(&[gb(0x10, 0, SRV, NO_ACCESS)]),
+            "pure-read release global barrier must not force full_orders"
+        );
+        assert!(
+            global_barriers_order(&[gb(0x10, 0, UAV, NO_ACCESS)]),
+            "write-release sync_after == 0 global barrier must keep full_orders"
         );
         assert!(
             !global_barriers_order(&[gb(0x10, 0x10, SRV, COPY_SRC), gb(0x10, 0x10, DSV_READ, SRV)]),
