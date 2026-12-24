@@ -12,9 +12,13 @@
 //!   [`Dense::finish_commit`], which the caller runs only after the set was published, so a
 //!   pending removal always names a live object and its address cannot be reused meanwhile.
 use baremetal_core::fast_hash::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 const PAGE: usize = 4096;
+
+/// Globally unique token assigned to each newly-created [`ViewEntry`] so cached view spans in
+/// `compute_hazards` never alias across freed/reused Objective-C pointer addresses.
+static NEXT_VIEW_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Pages and their bytes made by every live heap (`BAREMETAL_TRACE_MEMORY`).
 static PAGES: AtomicUsize = AtomicUsize::new(0);
@@ -77,9 +81,42 @@ impl Slot {
 
 struct ViewEntry<V> {
     key: usize,
+    /// Globally unique, never-reused token for this interned view entry.
+    token: u64,
     view: V,
     count: usize,
     retired_queued: bool,
+    /// Owning allocation slab id while `count > 0` (`0` = unattached, `u32::MAX` = multi-owner fail-closed).
+    owner_alloc: u32,
+    /// Index of this view id inside `allocations[owner_alloc].live_views` for O(1) swap-remove.
+    live_idx: u32,
+}
+
+/// Zero-alloc view cursor over the live interned views currently attached to one [`Dense`] allocation.
+pub(crate) struct DenseAllocViews<'a, V> {
+    ids: &'a [u32],
+    views: &'a [Option<ViewEntry<V>>],
+}
+
+impl<'a, V> DenseAllocViews<'a, V> {
+    #[inline]
+    pub(crate) fn first(&self) -> Option<(u64, &'a V)> {
+        let &vid = self.ids.first()?;
+        let entry = self.views[vid as usize].as_ref()?;
+        Some((entry.token, &entry.view))
+    }
+
+    #[inline]
+    pub(crate) fn for_each(&self, mut f: impl FnMut(u64, &'a V) -> bool) -> bool {
+        for &vid in self.ids {
+            if let Some(entry) = self.views[vid as usize].as_ref()
+                && !f(entry.token, &entry.view)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Stable pointer identity of a view object interned by [`Dense`].
@@ -105,6 +142,12 @@ struct Allocation<R> {
     dirty: bool,
     /// Already queued in `Dense::sticky_ids` (was `committed && count == 0`).
     sticky: bool,
+    /// Distinct live `view_id`s currently attached to slots of this allocation.
+    live_views: Vec<u32>,
+    /// Fail-closed marker when a view was attached across two different allocations.
+    views_overflow: bool,
+    /// Index in `Dense::allocs_with_views`, or `u32::MAX` when absent.
+    allocs_with_views_idx: u32,
 }
 
 /// Whether a resource held by [`Dense`] is still live outside the heap (for sticky residency).
@@ -164,6 +207,8 @@ pub(crate) struct Dense<R, V> {
     sticky_ids: Vec<u32>,
     /// Allocation ids confirmed non-resident by reconciliation, waiting for [`Self::finish_commit`].
     retired_ids: Vec<u32>,
+    /// Live allocation ids with `!live_views.is_empty() || views_overflow` (O(1) maintained).
+    allocs_with_views: Vec<u32>,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
     keep_retired: bool,
@@ -200,8 +245,31 @@ impl<R, V> Dense<R, V> {
             dirty_ids: Vec::new(),
             sticky_ids: Vec::new(),
             retired_ids: Vec::new(),
+            allocs_with_views: Vec::new(),
             keep_retired,
         }
+    }
+
+    /// Visits every allocation that currently has >= 1 attached view (or view-owner overflow).
+    /// Returns `false` if `f` stops early. Zero heap allocations and zero per-slot scans.
+    #[inline]
+    pub(crate) fn for_each_alloc_with_views(
+        &self,
+        mut f: impl FnMut(usize, &R, bool, DenseAllocViews<'_, V>) -> bool,
+    ) -> bool {
+        for &alloc_id in &self.allocs_with_views {
+            let Some(a) = self.allocations[alloc_id as usize].as_ref() else {
+                continue;
+            };
+            let views = DenseAllocViews {
+                ids: &a.live_views,
+                views: &self.view_entries,
+            };
+            if !f(a.key, &a.resource, a.views_overflow, views) {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -321,6 +389,9 @@ impl<R, V> Dense<R, V> {
                     committed: false,
                     dirty: false,
                     sticky: false,
+                    live_views: Vec::new(),
+                    views_overflow: false,
+                    allocs_with_views_idx: u32::MAX,
                 });
                 let id = match self.free.pop() {
                     Some(id) => {
@@ -365,9 +436,12 @@ impl<R, V> Dense<R, V> {
             None => {
                 let entry = Some(ViewEntry {
                     key,
+                    token: NEXT_VIEW_TOKEN.fetch_add(1, Relaxed),
                     view: make(),
                     count: 0,
                     retired_queued: false,
+                    owner_alloc: 0,
+                    live_idx: 0,
                 });
                 let id = match self.view_free.pop() {
                     Some(id) => {
@@ -392,8 +466,125 @@ impl<R, V> Dense<R, V> {
     }
 
     #[inline]
-    fn update_view_counts(&mut self, old_view_id: u32, new_view_id: u32) -> bool {
+    fn ensure_alloc_in_with_views(&mut self, alloc_id: u32) {
+        let a = self.allocations[alloc_id as usize].as_mut().expect("named allocation");
+        if a.allocs_with_views_idx == u32::MAX {
+            a.allocs_with_views_idx = self.allocs_with_views.len() as u32;
+            self.allocs_with_views.push(alloc_id);
+        }
+    }
+
+    #[inline]
+    fn remove_alloc_from_with_views(&mut self, alloc_id: u32) {
+        let idx = self.allocations[alloc_id as usize]
+            .as_mut()
+            .map_or(u32::MAX, |a| std::mem::replace(&mut a.allocs_with_views_idx, u32::MAX));
+        if idx == u32::MAX {
+            return;
+        }
+        let idx = idx as usize;
+        self.allocs_with_views.swap_remove(idx);
+        if let Some(&swapped_id) = self.allocs_with_views.get(idx)
+            && let Some(swapped) = self.allocations[swapped_id as usize].as_mut()
+        {
+            swapped.allocs_with_views_idx = idx as u32;
+        }
+    }
+
+    #[inline]
+    fn detach_view_from_owner(&mut self, view_id: u32) {
+        let (owner, live_idx) = {
+            let v = self.view_entries[view_id as usize].as_mut().expect("counted view");
+            let o = v.owner_alloc;
+            let li = v.live_idx;
+            v.owner_alloc = 0;
+            v.live_idx = 0;
+            (o, li)
+        };
+        if owner == 0 || owner == u32::MAX {
+            return;
+        }
+        let (swapped_vid, became_empty) = {
+            let a = self.allocations[owner as usize].as_mut().expect("owning allocation");
+            let li = live_idx as usize;
+            debug_assert_eq!(a.live_views.get(li), Some(&view_id));
+            a.live_views.swap_remove(li);
+            let swapped = a.live_views.get(li).copied();
+            (swapped, a.live_views.is_empty() && !a.views_overflow)
+        };
+        if let Some(sv) = swapped_vid
+            && let Some(sv_entry) = self.view_entries[sv as usize].as_mut()
+        {
+            sv_entry.live_idx = live_idx;
+        }
+        if became_empty {
+            self.remove_alloc_from_with_views(owner);
+        }
+    }
+
+    #[cold]
+    fn mark_view_multi_owner(&mut self, view_id: u32, alloc_a: u32, alloc_b: u32) {
+        let prev_owner = self.view_entries[view_id as usize]
+            .as_ref()
+            .map_or(0, |v| v.owner_alloc);
+        if prev_owner != 0 && prev_owner != u32::MAX {
+            self.detach_view_from_owner(view_id);
+            if let Some(a) = self.allocations[prev_owner as usize].as_mut() {
+                a.views_overflow = true;
+            }
+            self.ensure_alloc_in_with_views(prev_owner);
+        }
+        if let Some(v) = self.view_entries[view_id as usize].as_mut() {
+            v.owner_alloc = u32::MAX;
+            v.live_idx = 0;
+        }
+        for id in [alloc_a, alloc_b] {
+            if id != 0
+                && let Some(a) = self.allocations[id as usize].as_mut()
+            {
+                a.views_overflow = true;
+                self.ensure_alloc_in_with_views(id);
+            }
+        }
+    }
+
+    #[inline]
+    fn attach_view_to_alloc(&mut self, view_id: u32, alloc_id: u32) {
+        if alloc_id == 0 {
+            return;
+        }
+        let owner = self.view_entries[view_id as usize]
+            .as_ref()
+            .expect("named view")
+            .owner_alloc;
+        if owner == alloc_id {
+            return;
+        }
+        if owner == 0 {
+            self.ensure_alloc_in_with_views(alloc_id);
+            let live_idx = {
+                let a = self.allocations[alloc_id as usize].as_mut().expect("named allocation");
+                let idx = a.live_views.len() as u32;
+                a.live_views.push(view_id);
+                idx
+            };
+            let v = self.view_entries[view_id as usize].as_mut().expect("named view");
+            v.owner_alloc = alloc_id;
+            v.live_idx = live_idx;
+        } else {
+            self.mark_view_multi_owner(view_id, owner, alloc_id);
+        }
+    }
+
+    #[inline]
+    fn update_view_counts(&mut self, old_id: u32, old_view_id: u32, new_id: u32, new_view_id: u32) -> bool {
+        if old_view_id == 0 && new_view_id == 0 {
+            return false;
+        }
         if old_view_id == new_view_id {
+            if old_id != new_id {
+                self.mark_view_multi_owner(new_view_id, old_id, new_id);
+            }
             return false;
         }
         if new_view_id != 0 {
@@ -402,15 +593,21 @@ impl<R, V> Dense<R, V> {
                 self.retired_views_count -= 1;
             }
             v.count += 1;
+            self.attach_view_to_alloc(new_view_id, new_id);
         }
         let mut view_retired = false;
         if old_view_id != 0 {
-            let v = self.view_entries[old_view_id as usize].as_mut().expect("counted view");
-            v.count -= 1;
-            if v.count == 0 {
+            let dropped_to_zero = {
+                let v = self.view_entries[old_view_id as usize].as_mut().expect("counted view");
+                v.count -= 1;
+                v.count == 0
+            };
+            if dropped_to_zero {
+                self.detach_view_from_owner(old_view_id);
                 self.retired_views_count += 1;
                 if self.keep_retired {
                     view_retired = true;
+                    let v = self.view_entries[old_view_id as usize].as_mut().expect("counted view");
                     if !v.retired_queued {
                         v.retired_queued = true;
                         self.retired_view_ids.push(old_view_id);
@@ -601,7 +798,7 @@ impl<R, V> Dense<R, V> {
         } else {
             Change::default()
         };
-        let view_retired = self.update_view_counts(old_view_id, new_view_id);
+        let view_retired = self.update_view_counts(old_id, old_view_id, new_id, new_view_id);
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
         slot.set_view_and_ro(new_view_id, new_id != 0 && read_only);
@@ -659,7 +856,7 @@ impl<R, V> Dense<R, V> {
         } else {
             Change::default()
         };
-        self.update_view_counts(old_view_id, new_view_id);
+        self.update_view_counts(old_id, old_view_id, new_id, new_view_id);
         let slot = &mut self.pages[page_idx].as_mut().expect("made")[slot_idx];
         slot.allocation = new_id;
         slot.set_view_and_ro(new_view_id, new_id != 0 && read_only);
@@ -669,6 +866,7 @@ impl<R, V> Dense<R, V> {
 
     /// Slab slot `id` has no entry and nothing pending in Metal: the heap lets the object go.
     fn release(&mut self, id: u32) -> R {
+        self.remove_alloc_from_with_views(id);
         let a = self.allocations[id as usize].take().expect("a retired allocation");
         assert!(a.count == 0 && !a.committed, "only an allocation Metal no longer holds is released");
         self.ids.remove(&a.key);
@@ -1233,5 +1431,76 @@ mod tests {
         assert_eq!(dense.live(), PERSISTENT);
         assert_eq!(dense.retired(), 0);
         assert_eq!(dense.reconcile(|_| unreachable!(), |_| unreachable!()), (0, 0));
+    }
+
+    #[test]
+    fn live_views_per_alloc_tracks_add_refcount_swap_remove_and_multi_owner_fail_closed() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(32, true);
+        let r_raw = Rc::new(1);
+        let r_pool_a = Rc::new(2);
+        let r_pool_b = Rc::new(3);
+        let v_a1 = Rc::new(101);
+        let v_a2 = Rc::new(102);
+        let v_b1 = Rc::new(201);
+
+        let snapshot = |d: &Dense<Rc<usize>, Rc<usize>>| -> Vec<(usize, bool, Vec<usize>)> {
+            let mut out = Vec::new();
+            d.for_each_alloc_with_views(|key, _, overflow, views| {
+                let mut vs = Vec::new();
+                views.for_each(|_, v| {
+                    vs.push(**v);
+                    true
+                });
+                vs.sort_unstable();
+                out.push((key, overflow, vs));
+                true
+            });
+            out.sort_by_key(|&(k, _, _)| k);
+            out
+        };
+
+        // Raw-only buffers are never added to allocs_with_views.
+        dense.set(0, Some(10), || r_raw.clone(), None);
+        assert!(snapshot(&dense).is_empty());
+
+        // Add two views on pool A (with v_a1 referenced by 2 slots) and one view on pool B.
+        dense.set(1, Some(20), || r_pool_a.clone(), Some(v_a1.clone()));
+        dense.set(2, Some(20), || unreachable!(), Some(v_a1.clone()));
+        dense.set(3, Some(20), || unreachable!(), Some(v_a2.clone()));
+        dense.set(4, Some(30), || r_pool_b.clone(), Some(v_b1.clone()));
+        assert_eq!(
+            snapshot(&dense),
+            vec![(20, false, vec![101, 102]), (30, false, vec![201])]
+        );
+
+        // Clearing one of two slots for v_a1 keeps v_a1 live!
+        dense.set(1, Some(20), || unreachable!(), None);
+        assert_eq!(
+            snapshot(&dense),
+            vec![(20, false, vec![101, 102]), (30, false, vec![201])]
+        );
+
+        // Clearing the second slot for v_a1 removes v_a1 via swap_remove while keeping v_a2 valid!
+        dense.set(2, None, || unreachable!(), None);
+        assert_eq!(
+            snapshot(&dense),
+            vec![(20, false, vec![102]), (30, false, vec![201])]
+        );
+
+        // Clearing v_a2 empties pool A and removes it from allocs_with_views via swap_remove.
+        dense.set(3, None, || unreachable!(), None);
+        assert_eq!(snapshot(&dense), vec![(30, false, vec![201])]);
+
+        // Clearing v_b1 empties allocs_with_views completely.
+        dense.set(4, None, || unreachable!(), None);
+        assert!(snapshot(&dense).is_empty());
+
+        // Multi-owner synthetic reuse of one view across two allocations marks overflow (fail-closed).
+        let shared = Rc::new(999);
+        dense.set(5, Some(20), || r_pool_a.clone(), Some(shared.clone()));
+        dense.set(6, Some(30), || r_pool_b.clone(), Some(shared.clone()));
+        let snap = snapshot(&dense);
+        assert_eq!(snap.len(), 2);
+        assert!(snap.iter().all(|&(_, overflow, _)| overflow));
     }
 }

@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use baremetal_core::fast_hash::{HashMap as FastMap, HashSet as FastSet};
 use objc2::Message;
@@ -27,12 +27,16 @@ const OVERFLOW_TLAB_MIN_BYTES: usize = 4 * 1024 * 1024;
 /// `ALLOCATOR_RING` × `SLOT_TLAB_BYTES` — one partition per allocator slot (no wrap-around).
 const TLAB_BYTES: usize = ALLOCATOR_RING * SLOT_TLAB_BYTES;
 const TLAB_ALIGN: usize = 16;
-/// Default pass cap before flushing an open batched Metal 4 command buffer.
-pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 96;
+/// Default pass cap before flushing an open batched Metal 4 command buffer (matches Metal 3 coalesce).
+pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 160;
 /// Minimum remaining primary TLAB headroom required to keep appending into an open batched CB.
-pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 128 * 1024;
+/// Any single pass exceeding remaining headroom still succeeds via `tlab_alloc_or_overflow`.
+pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 64 * 1024;
 /// Max wall-clock age before the background watchdog auto-flushes an open batched CB.
 const OPEN_BATCH_MAX_AGE_US: u64 = 8_000;
+/// Idle threshold (µs) before a CPU `completed(&fence)` poller auto-flushes an open batched CB
+/// carrying a pending signal for that fence (prevents `in_flight=0` stalls without splitting mid-frame).
+pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 250;
 /// Prune dead (`retainCount == 1`) allocations from sticky `extra_set` when entries reach this cap
 /// even if `evicted_gen` did not bump (e.g. raw `MTLBuffer`/`MTLTexture` without `Alive`).
 const EXTRA_SET_PRUNE_THRESHOLD: usize = 256;
@@ -125,6 +129,16 @@ unsafe extern "C" {
     fn bm_mtl4_cb_compute_encoder(command_buffer: *mut c_void) -> *mut c_void;
     fn bm_mtl4_cb_render_encoder(command_buffer: *mut c_void, rpd: *mut c_void) -> *mut c_void;
     fn bm_mtl4_commit(mtl4_queue: *mut c_void, command_buffer: *mut c_void);
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn bm_mtl4_commit_batch_with_feedback(
+        mtl4_queue: *mut c_void,
+        command_buffers: *const *mut c_void,
+        count: u64,
+        shared_event: *mut c_void,
+        value: u64,
+        on_complete: Option<FeedbackTrampoline>,
+        ctx: *mut c_void,
+    );
     fn bm_mtl4_commit_with_feedback(
         mtl4_queue: *mut c_void,
         command_buffer: *mut c_void,
@@ -576,14 +590,26 @@ pub(crate) type ExtraAlloc = (
 );
 
 /// `BAREMETAL_METAL4_BATCH_WAIT_US`: idle delay before the watchdog auto-flushes an open batched CB
-/// (default 2000 µs; clamped 100..=20000 µs). Guarantees CPU `wait`/`completed`/`blocker` never stall.
+/// (default 1500 µs; clamped 100..=20000 µs). Guarantees CPU `wait`/`completed`/`blocker` and
+/// shared-memory `BlitOp::Copy` pollers never stall.
 pub(crate) fn mtl4_batch_wait_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
     *US.get_or_init(|| {
         std::env::var("BAREMETAL_METAL4_BATCH_WAIT_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .map_or(2000, |n| n.clamp(100, 20_000))
+            .map_or(1_500, |n| n.clamp(100, 20_000))
+    })
+}
+
+/// `BAREMETAL_METAL4_BATCH_MAX_PASSES`: pass cap per coalesced Metal 4 CB (default 160; 4..=256).
+pub(crate) fn mtl4_batch_max_passes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("BAREMETAL_METAL4_BATCH_MAX_PASSES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(OPEN_BATCH_MAX_PASSES, |n| n.clamp(4, 256))
     })
 }
 
@@ -738,6 +764,13 @@ struct AllocSlot {
 /// Strict leaf lock: NEVER lock any `Mtl4QueueInner` while holding `MTL4_OPEN_QUEUES`.
 static MTL4_OPEN_QUEUES: Mutex<Vec<(usize, u64, Weak<Mutex<Mtl4QueueInner>>)>> =
     Mutex::new(Vec::new());
+/// Lock-free count of entries in `MTL4_OPEN_QUEUES` for 0-lock fast-path checks in `completed()`.
+static MTL4_OPEN_BATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn has_any_open_batch() -> bool {
+    MTL4_OPEN_BATCH_COUNT.load(Ordering::Acquire) > 0
+}
 
 fn watchdog_sync() -> &'static (Mutex<bool>, Condvar) {
     static SYNC: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
@@ -754,6 +787,7 @@ pub(crate) fn register_open_batch_queue(
         .unwrap_or_else(|e| e.into_inner());
     g.retain(|(qid, _, w)| *qid != queue_id && w.strong_count() > 0);
     g.push((queue_id, serial, Arc::downgrade(inner)));
+    MTL4_OPEN_BATCH_COUNT.store(g.len(), Ordering::Release);
     drop(g);
     wake_batch_watchdog();
 }
@@ -763,6 +797,7 @@ pub(crate) fn unregister_open_batch_queue(queue_id: usize, serial: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     g.retain(|(qid, s, w)| !(*qid == queue_id && *s == serial) && w.strong_count() > 0);
+    MTL4_OPEN_BATCH_COUNT.store(g.len(), Ordering::Release);
 }
 
 pub(crate) fn unregister_all_for_queue(queue_id: usize) {
@@ -770,6 +805,7 @@ pub(crate) fn unregister_all_for_queue(queue_id: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     g.retain(|(qid, _, w)| *qid != queue_id && w.strong_count() > 0);
+    MTL4_OPEN_BATCH_COUNT.store(g.len(), Ordering::Release);
 }
 
 pub(crate) fn snapshot_other_open_batch_queues(
@@ -788,6 +824,7 @@ pub(crate) fn snapshot_other_open_batch_queues(
         }
         true
     });
+    MTL4_OPEN_BATCH_COUNT.store(g.len(), Ordering::Release);
     out
 }
 
@@ -803,7 +840,91 @@ fn snapshot_all_open_batch_queues() -> Vec<(usize, u64, Arc<Mutex<Mtl4QueueInner
         out.push((*qid, *s, arc));
         true
     });
+    MTL4_OPEN_BATCH_COUNT.store(g.len(), Ordering::Release);
     out
+}
+
+/// Flushes any open batched Metal 4 CB whose pending signals cover `event_ptr` (or any pending
+/// signal when `any_event` is true) once idle for at least `stale_us` µs (or past `OPEN_BATCH_MAX_AGE_US`).
+/// Called on the fast path of `SyncDevice::completed(&fence)` so CPU fence polling never wedges
+/// while one-shot mid-frame `GetCompletedValue()` queries keep coalescing intact.
+pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
+    event_ptr: usize,
+    any_event: bool,
+    stale_us: u64,
+) -> usize {
+    if !has_any_open_batch() {
+        return 0;
+    }
+    let queues = snapshot_all_open_batch_queues();
+    if queues.is_empty() {
+        return 0;
+    }
+    let stale_dur = std::time::Duration::from_micros(stale_us);
+    let max_age = std::time::Duration::from_micros(OPEN_BATCH_MAX_AGE_US);
+    let mut flushed = 0usize;
+    for (qid, reg_serial, q) in queues {
+        objc2::rc::autoreleasepool(|_| {
+            let mut inner = q.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref batch) = inner.open_batch else {
+                drop(inner);
+                unregister_open_batch_queue(qid, reg_serial);
+                return;
+            };
+            let matches_event = if any_event {
+                !batch.signal_pairs.is_empty()
+            } else {
+                batch.signaled_events.contains_key(&event_ptr)
+            };
+            if !matches_event {
+                return;
+            }
+            let batch_serial = batch.serial;
+            if batch.last_append_at.elapsed() >= stale_dur || batch.opened_at.elapsed() >= max_age {
+                if crate::gfx::flush_mtl4_batch_commit(&mut inner).unwrap_or(false) {
+                    flushed += 1;
+                }
+                drop(inner);
+                unregister_open_batch_queue(qid, batch_serial);
+            }
+        });
+    }
+    flushed
+}
+
+/// Flushes every open batched Metal 4 CB that has been idle for at least `stale_us` µs (or past
+/// `OPEN_BATCH_MAX_AGE_US`), regardless of event.
+#[allow(dead_code)]
+pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
+    if !has_any_open_batch() {
+        return 0;
+    }
+    let queues = snapshot_all_open_batch_queues();
+    if queues.is_empty() {
+        return 0;
+    }
+    let stale_dur = std::time::Duration::from_micros(stale_us);
+    let max_age = std::time::Duration::from_micros(OPEN_BATCH_MAX_AGE_US);
+    let mut flushed = 0usize;
+    for (qid, reg_serial, q) in queues {
+        objc2::rc::autoreleasepool(|_| {
+            let mut inner = q.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref batch) = inner.open_batch else {
+                drop(inner);
+                unregister_open_batch_queue(qid, reg_serial);
+                return;
+            };
+            let batch_serial = batch.serial;
+            if batch.last_append_at.elapsed() >= stale_dur || batch.opened_at.elapsed() >= max_age {
+                if crate::gfx::flush_mtl4_batch_commit(&mut inner).unwrap_or(false) {
+                    flushed += 1;
+                }
+                drop(inner);
+                unregister_open_batch_queue(qid, batch_serial);
+            }
+        });
+    }
+    flushed
 }
 
 fn wake_batch_watchdog() {
@@ -2027,6 +2148,48 @@ impl Mtl4QueueInner {
                 cb_raw,
                 as_void(&*self.completion_event),
                 m,
+                Some(trampoline::<F>),
+                ctx,
+            );
+        }
+    }
+
+    /// Commit a batch of already-ended `MTL4CommandBuffer`s in a single `[q commit:bufs count:N options:opts]`
+    /// call with one shared feedback callback and completion mark.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn commit_batch_raw_with_feedback<F>(
+        &mut self,
+        cbs: &[*mut c_void],
+        completion_mark: u64,
+        on_complete: F,
+    ) where
+        F: FnOnce(bool, f64, f64) + Send + 'static,
+    {
+        unsafe extern "C" fn trampoline<F: FnOnce(bool, f64, f64) + Send + 'static>(
+            ctx: *mut c_void,
+            failed: bool,
+            gpu_start: f64,
+            gpu_end: f64,
+        ) {
+            if !ctx.is_null() {
+                // SAFETY: ctx came from Box::into_raw below and Metal invokes feedback once.
+                let cb = unsafe { Box::from_raw(ctx.cast::<F>()) };
+                cb(failed, gpu_start, gpu_end);
+            }
+        }
+        if cbs.is_empty() {
+            on_complete(false, 0.0, 0.0);
+            return;
+        }
+        let ctx = Box::into_raw(Box::new(on_complete)).cast::<c_void>();
+        // SAFETY: every CB in `cbs` is ended; trampoline frees `ctx` on completion (success or error).
+        unsafe {
+            bm_mtl4_commit_batch_with_feedback(
+                self.queue_raw,
+                cbs.as_ptr(),
+                cbs.len() as u64,
+                as_void(&*self.completion_event),
+                completion_mark,
                 Some(trampoline::<F>),
                 ctx,
             );
@@ -3979,7 +4142,7 @@ mod tests {
             "open batch must not commit CB until a flush trigger"
         );
 
-        // Submit 2 (with signal + copies): appends into the SAME OpenBatch and flushes immediately.
+        // Submit 2 (with signal + copies): stays merged inside the SAME OpenBatch until flush/wait.
         let copy = [Pass::Blit(vec![
             BlitOp::Copy {
                 src: (&src, src_base),
@@ -4002,20 +4165,24 @@ mod tests {
         )
         .expect("batched submit 2");
         assert!(
-            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "submit with title signal/Copy must flush the merged OpenBatch immediately"
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "same-queue signal + Copy must stay coalesced inside OpenBatch"
         );
         assert_eq!(
             submissions(),
-            subs_before + 1,
-            "two consecutive submits must commit as exactly 1 merged CB on signal flush"
+            subs_before,
+            "coalesced OpenBatch must not commit a CB before flush/wait"
         );
         assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "zero Metal 3 fallbacks");
         assert!(m.wait(&fence, 1, 5000), "batched CB signal did not land");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "OpenBatch must be flushed after wait"
+        );
         assert_eq!(
             submissions(),
             subs_before + 1,
-            "wait must not commit any extra CB"
+            "two consecutive submits must commit as exactly 1 merged CB on wait flush"
         );
 
         // SAFETY: GPU finished; shared host buffer is readable.
@@ -4395,7 +4562,7 @@ mod tests {
         let q1_m3_before = q1.m3_submit_epoch();
         let q2_m3_before = q2.m3_submit_epoch();
 
-        // Submit 1 on q1: Copy a -> b, signals f1 = 1 -> MUST flush immediately (never strand signal/Copy).
+        // Submit 1 on q1: Copy a -> b, signals f1 = 1 -> stays open inside OpenBatch.
         let copy1 = [Pass::Blit(vec![BlitOp::Copy {
             src: (&a, a_base),
             dst: (&b, b_base),
@@ -4411,12 +4578,12 @@ mod tests {
         )
         .expect("q1 submit 1");
         assert!(
-            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
-            "q1 submit 1 with signal/Copy must flush immediately"
+            q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "q1 submit 1 must stay open with accumulated signal"
         );
-        assert_eq!(submissions(), subs_before + 1);
+        assert_eq!(submissions(), subs_before);
 
-        // Submit 2 on q1: waits on f1 = 1, Copy b -> c, signals f1 = 2 -> flushes immediately.
+        // Submit 2 on q1: waits on f1 = 1 (self-signaled inside q1 OpenBatch!), Copy b -> c, signals f1 = 2.
         let copy2 = [Pass::Blit(vec![BlitOp::Copy {
             src: (&b, b_base),
             dst: (&c, c_base),
@@ -4432,12 +4599,16 @@ mod tests {
         )
         .expect("q1 submit 2");
         assert!(
-            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
-            "q1 submit 2 with signal/Copy must flush immediately"
+            q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "same-queue self-signaled wait must stay in the same OpenBatch without splitting"
         );
-        assert_eq!(submissions(), subs_before + 2);
+        assert_eq!(
+            submissions(),
+            subs_before,
+            "same-queue signal->wait must hold 0 committed CBs before cross-queue flush"
+        );
 
-        // Submit 3 on q2 (DIFFERENT queue): waits on f1 = 2, Copy c -> d, signals f2 = 1.
+        // Submit 3 on q2 (DIFFERENT queue): waits on f1 = 2 -> MUST flush q1's OpenBatch immediately!
         let copy3 = [Pass::Blit(vec![BlitOp::Copy {
             src: (&c, c_base),
             dst: (&d, d_base),
@@ -4453,15 +4624,24 @@ mod tests {
         )
         .expect("q2 submit 3");
         assert!(
-            !q2.5.borrow().as_ref().expect("mtl4 q2").has_open_batch(),
-            "q2 submit 3 with signal/Copy must flush immediately"
+            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "cross-queue wait on q2 must flush q1's OpenBatch immediately"
         );
-        assert_eq!(submissions(), subs_before + 3);
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "q1's two same-queue submits must have flushed as 1 single CB"
+        );
 
-        // Wait on q2's f2 = 1: full cross-queue chain completes cleanly with zero stall.
+        // Wait on q2's f2 = 1: flushes q2 and completes the full cross-queue chain cleanly.
         assert!(
             m.wait(&f2, 1, 5000),
             "cross-queue chain q1(signal->wait->signal) -> q2(wait->signal) stalled or deadlocked"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before + 2,
+            "total CBs must be exactly 2 (1 merged on q1 + 1 on q2)"
         );
         assert_eq!(q1.m3_submit_epoch(), q1_m3_before, "zero M3 fallbacks on q1");
         assert_eq!(q2.m3_submit_epoch(), q2_m3_before, "zero M3 fallbacks on q2");
@@ -4677,8 +4857,9 @@ mod tests {
             std::ptr::write_bytes(dst_base, 0x00, 256);
         }
 
-        // 1. Title signal on a render pass MUST flush immediately so a CPU poller calling
-        //    `completed(&fence)` (which never flushes `open_batch`) cannot stall with in_flight=0.
+        // 1. Title signal on a render pass stays coalesced in `OpenBatch`, AND a CPU poller
+        //    calling `completed(&fence)` auto-flushes the stale batch within `OPEN_BATCH_POLL_STALE_US`
+        //    so polling can never stall with in_flight=0.
         let subs0 = submissions();
         let clear = [Pass::Render(RenderPass {
             color: vec![ColorTarget {
@@ -4701,10 +4882,10 @@ mod tests {
         )
         .expect("render + signal");
         assert!(
-            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "title signal MUST flush open_batch immediately"
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "same-queue title signal must keep OpenBatch open for coalescing"
         );
-        assert_eq!(submissions(), subs0 + 1);
+        assert_eq!(submissions(), subs0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
         while m.completed(&fence) < 1 {
             assert!(
@@ -4713,8 +4894,10 @@ mod tests {
             );
             std::thread::yield_now();
         }
+        assert_eq!(submissions(), subs0 + 1);
 
-        // 2. BlitOp::Copy (no signals) MUST flush immediately so CPU memory value waits never stall.
+        // 2. BlitOp::Copy (no signals) stays open for coalescing, AND the idle watchdog flushes
+        //    it automatically so a direct CPU memory poller (no wait/completed) never stalls.
         let subs1 = submissions();
         let copy = [Pass::Blit(vec![BlitOp::Copy {
             src: (&src, src_base),
@@ -4731,12 +4914,21 @@ mod tests {
         )
         .expect("copy without signal");
         assert!(
-            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "BlitOp::Copy MUST flush open_batch immediately"
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "BlitOp::Copy must stay open in OpenBatch for coalescing"
         );
+        let copy_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        // SAFETY: `dst_base` points to a live 256-byte shared buffer written by GPU.
+        while unsafe { std::ptr::read_volatile(dst_base) } != 0x33 {
+            assert!(
+                std::time::Instant::now() < copy_deadline,
+                "BlitOp::Copy without signal stalled CPU memory poller"
+            );
+            std::thread::yield_now();
+        }
         assert_eq!(submissions(), subs1 + 1);
 
-        // 3. BlitOp::CopyTextureToBuffer (no signals) MUST flush immediately.
+        // 3. BlitOp::CopyTextureToBuffer into shared memory (no signals) MUST flush immediately.
         let subs2 = submissions();
         let readback = [Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
             src: &rt,
@@ -4948,5 +5140,213 @@ mod tests {
                 .extra_set_live_len(),
             0
         );
+    }
+
+    #[test]
+    fn mtl4_commit_batch_with_feedback_commits_multiple_cbs_and_completes() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut q = Mtl4QueueInner::try_create(&dev).expect("Mtl4QueueInner");
+        let shared = MTLResourceOptions::StorageModeShared;
+        let b0 = dev.newBufferWithLength_options(64, shared).expect("b0");
+        let b1 = dev.newBufferWithLength_options(64, shared).expect("b1");
+        let b2 = dev.newBufferWithLength_options(64, shared).expect("b2");
+        let set = Mtl4QueueInner::new_residency_set(&dev, "batch test set").expect("set");
+        set.addAllocation(ProtocolObject::from_ref(&*b0));
+        set.addAllocation(ProtocolObject::from_ref(&*b1));
+        set.addAllocation(ProtocolObject::from_ref(&*b2));
+        set.commit();
+        q.ensure_queue_residency_set(&set);
+
+        // SAFETY: 64-byte shared buffers zeroed before GPU batch runs.
+        unsafe {
+            std::ptr::write_bytes(b0.contents().as_ptr().cast::<u8>(), 0, 64);
+            std::ptr::write_bytes(b1.contents().as_ptr().cast::<u8>(), 0, 64);
+            std::ptr::write_bytes(b2.contents().as_ptr().cast::<u8>(), 0, 64);
+        }
+
+        // Record 3 separate MTL4CommandBuffers using 3 distinct allocator slots, then commit all 3
+        // in ONE `[q commit:bufs count:3 options:opts]` call.
+        let mut raw_cbs = Vec::with_capacity(3);
+        let mut slots = Vec::with_capacity(3);
+        let mut last_mark = 0u64;
+        for step in 0..3 {
+            let mark = q.begin_cb().expect("begin_cb");
+            last_mark = mark;
+            let slot_idx = q.pending_slot.take().expect("pending_slot");
+            let _ = q.pending_completion.take();
+            q.allocators[slot_idx].busy_until = mark;
+            let enc = q.open_compute_encoder().expect("enc");
+            match step {
+                0 => Mtl4Queue::fill_buffer(enc, &b0, 0, 64, 0x5E),
+                1 => {
+                    Mtl4Queue::barrier_after_queue_aliasing(enc, STAGE_BLIT, STAGE_BLIT);
+                    Mtl4Queue::copy_buffer(enc, &b0, 0, &b1, 0, 64);
+                }
+                _ => {
+                    Mtl4Queue::barrier_after_queue_aliasing(enc, STAGE_BLIT, STAGE_BLIT);
+                    Mtl4Queue::copy_buffer(enc, &b1, 0, &b2, 0, 64);
+                }
+            }
+            q.close_encoder(enc);
+            q.end_cb();
+            raw_cbs.push(q.allocators[slot_idx].cb_raw);
+            slots.push(slot_idx);
+        }
+        let landed = Arc::new(AtomicBool::new(false));
+        let failed_flag = Arc::new(AtomicBool::new(false));
+        let l2 = Arc::clone(&landed);
+        let f2 = Arc::clone(&failed_flag);
+        q.commit_batch_raw_with_feedback(&raw_cbs, last_mark, move |failed, _, _| {
+            f2.store(failed, Ordering::Release);
+            l2.store(true, Ordering::Release);
+        });
+        q.signal_completion(last_mark);
+        assert!(
+            q.completion_event
+                .waitUntilSignaledValue_timeoutMS(last_mark, 5_000),
+            "batch commit completion event did not land"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while !landed.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch commit feedback handler did not run"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!failed_flag.load(Ordering::Acquire), "batch commit failed");
+        // SAFETY: GPU finished; shared b2 is readable.
+        let out = unsafe { std::slice::from_raw_parts(b2.contents().as_ptr().cast::<u8>(), 64) };
+        assert!(
+            out.iter().all(|&b| b == 0x5E),
+            "3-CB batch commit did not chain Fill->Copy->Copy: {:?}",
+            &out[..8]
+        );
+        q.reclaim_allocators();
+        for idx in slots {
+            assert_eq!(q.allocators[idx].busy_until, 0, "slot {idx} must be reclaimed");
+        }
+    }
+
+    #[test]
+    fn mtl4_open_batch_coalesces_many_signaled_submits_and_zero_pass_signals_into_single_cb() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let fence = m.create_fence(0).expect("fence");
+
+        let (a, a_base) = m.host_buffer(64).expect("a");
+        let (b, b_base) = m.host_buffer(64).expect("b");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+        // SAFETY: freshly allocated 64-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0x91, 64);
+            std::ptr::write_bytes(b_base, 0x00, 64);
+        }
+
+        let subs_before = submissions();
+        let m3_before = q.m3_submit_epoch();
+        let mut val = 0u64;
+        // Simulate a fence-bounded frame segment: 10 consecutive signaled submits interleaved with
+        // standalone 0-pass `Signal`s -> ALL must coalesce into 1 single Metal 4 CB!
+        for step in 0..10u64 {
+            val += 1;
+            let clear = [Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt,
+                    clear: Some([0.0, 1.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            })];
+            let waits: Vec<(&crate::metal::Fence, u64)> = if step > 0 {
+                vec![(&fence, val - 1)]
+            } else {
+                Vec::new()
+            };
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &waits,
+                    passes: &clear,
+                    signals: &[(&fence, val)],
+                },
+            )
+            .expect("signaled render submit");
+
+            // Standalone 0-pass `Signal` between submits must attach to OpenBatch, NOT split!
+            val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[],
+                    signals: &[(&fence, val)],
+                },
+            )
+            .expect("standalone 0-pass signal");
+        }
+        val += 1;
+        let copy = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&a, a_base),
+            dst: (&b, b_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[(&fence, val - 1)],
+                passes: &copy,
+                signals: &[(&fence, val)],
+            },
+        )
+        .expect("trailing copy submit");
+
+        assert!(
+            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "all 21 same-queue submits + 0-pass signals must stay in 1 OpenBatch"
+        );
+        assert_eq!(
+            submissions(),
+            subs_before,
+            "0 CBs committed before poll/wait flush"
+        );
+
+        // CPU polling `completed(&fence)` auto-flushes the stale OpenBatch cleanly within ~250µs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while m.completed(&fence) < val {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "CPU completed(&fence) stalled waiting for coalesced val={val}"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "21 signaled submits + 0-pass signals must commit as EXACTLY 1 coalesced Metal 4 CB"
+        );
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        // SAFETY: GPU finished; shared buffer is readable.
+        let out = unsafe { std::slice::from_raw_parts(b_base, 64) };
+        assert!(out.iter().all(|&x| x == 0x91), "got {:?}", &out[..8]);
     }
 }

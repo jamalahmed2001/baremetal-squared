@@ -1632,6 +1632,59 @@ struct DxilInfo {
     bake_buf_masks: Option<[u64; 16]>,
 }
 
+/// Allowlist of DXIL `dx.op.*` intrinsics that never mutate a texture or typed-buffer UAV.
+/// Any `dx.op.*` outside the recognized write ops and this allowlist fails `no_texture_writes`
+/// and `buffer_only` closed in [`scan_dxil_info`].
+fn is_known_non_writing_dxil_op(name: &[u8]) -> bool {
+    name.starts_with(b"dx.op.rawBufferLoad.")
+        || name.starts_with(b"dx.op.cbufferLoadLegacy.")
+        || name.starts_with(b"dx.op.cbufferLoad.")
+        || name.starts_with(b"dx.op.calculateLOD.")
+        || name == b"dx.op.checkAccessFullyMapped"
+        || name.starts_with(b"dx.op.unary.")
+        || name.starts_with(b"dx.op.unaryBits.")
+        || name.starts_with(b"dx.op.binary.")
+        || name.starts_with(b"dx.op.binaryWithTwoOutputs.")
+        || name.starts_with(b"dx.op.tertiary.")
+        || name.starts_with(b"dx.op.quaternary.")
+        || name.starts_with(b"dx.op.isSpecialFloat.")
+        || name.starts_with(b"dx.op.dot2.")
+        || name.starts_with(b"dx.op.dot3.")
+        || name.starts_with(b"dx.op.dot4.")
+        || name.starts_with(b"dx.op.dot2AddHalf.")
+        || name.starts_with(b"dx.op.dot4AddPacked.")
+        || name == b"dx.op.legacyF32ToF16"
+        || name == b"dx.op.legacyF16ToF32"
+        || name == b"dx.op.makeDouble"
+        || name == b"dx.op.splitDouble"
+        || name.starts_with(b"dx.op.threadId.")
+        || name.starts_with(b"dx.op.threadIdInGroup.")
+        || name.starts_with(b"dx.op.groupId.")
+        || name.starts_with(b"dx.op.flattenedThreadIdInGroup.")
+        || name == b"dx.op.barrier"
+        || name.starts_with(b"dx.op.barrier.")
+        || name.starts_with(b"dx.op.wave")
+        || name.starts_with(b"dx.op.quad")
+        || name == b"dx.op.allocateRayQuery"
+        || name.starts_with(b"dx.op.rayQuery_")
+        || name.starts_with(b"dx.op.loadInput.")
+        || name.starts_with(b"dx.op.storeOutput.")
+        || name.starts_with(b"dx.op.storeVertexOutput.")
+        || name.starts_with(b"dx.op.storePrimitiveOutput.")
+        || name == b"dx.op.emitIndices"
+        || name == b"dx.op.setMeshOutputCounts"
+        || name == b"dx.op.emitStream"
+        || name == b"dx.op.cutStream"
+        || name == b"dx.op.discard"
+        || name == b"dx.op.isHelperLane"
+        || name.starts_with(b"dx.op.isHelperLane.")
+        || name.starts_with(b"dx.op.coverage.")
+        || name.starts_with(b"dx.op.sampleIndex.")
+        || name.starts_with(b"dx.op.attributeAtVertex.")
+        || name.starts_with(b"dx.op.eval")
+        || name.starts_with(b"dx.op.deriv")
+}
+
 /// DXIL `ResourceKind` 1..=9 are textures/samplers; everything else (incl. unknown) is buffer-like.
 const fn dxil_texture_kind(kind: u32) -> bool {
     matches!(kind, 1..=9)
@@ -2050,6 +2103,14 @@ fn scan_dxil_info(
                                             || scratch.starts_with(b"dx.op.atomicCompareExchange.")
                                         {
                                             write_fns.push((val_id, WriteOpKind::Atomic));
+                                        } else if scratch.starts_with(b"dx.op.")
+                                            && !is_known_non_writing_dxil_op(&scratch)
+                                        {
+                                            // Fail closed on unrecognized DXIL intrinsics (e.g.
+                                            // `dx.op.writeSamplerFeedback*` or future UAV stores)
+                                            // so `writes_textures == false` is mathematically sound.
+                                            buffer_only = false;
+                                            no_texture_writes = false;
                                         }
                                     } else {
                                         for _ in 0..n {
@@ -6001,6 +6062,119 @@ mod dxil_scanner_tests {
         assert!(load_info.typed_buffers);
         assert!(load_info.reads_typed_buffers);
         assert!(!load_info.writes_textures);
+    }
+
+    #[test]
+    fn dxil_unknown_op_fails_closed_for_writes_textures_and_buffer_only() {
+        // Positive control: texture SRV + rawBufferStore + atomicBinOp on raw buffer proves
+        // writes_textures == false (buffer-only writer that also samples a texture SRV).
+        let mut raw_writer = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.textureLoad.f32", TY_FN_RES_NONVOID),
+                ("dx.op.rawBufferStore.f32", TY_FN_RES_VOID),
+                ("dx.op.atomicBinOp.i32", TY_FN_RES_NONVOID),
+            ],
+            &[66, 78, 93, 140, 216, 218],
+            &[2, 11 | 0x1000],
+        );
+        let z = raw_writer.c_i32(0);
+        let tid = raw_writer
+            .call("dx.op.threadId.i32", vec![raw_writer.c_i32(93), z])
+            .unwrap();
+        let h_tex_raw = raw_writer
+            .call(
+                "dx.op.createHandleFromHeap",
+                vec![raw_writer.c_i32(218), tid, raw_writer.bool_false, raw_writer.bool_true],
+            )
+            .unwrap();
+        let h_tex = raw_writer
+            .call(
+                "dx.op.annotateHandle",
+                vec![raw_writer.c_i32(216), h_tex_raw, raw_writer.c_props(2)],
+            )
+            .unwrap();
+        let _ = raw_writer.call("dx.op.textureLoad.f32", vec![raw_writer.c_i32(66), h_tex, z]);
+        let h_buf_raw = raw_writer
+            .call(
+                "dx.op.createHandleFromHeap",
+                vec![raw_writer.c_i32(218), tid, raw_writer.bool_false, raw_writer.bool_true],
+            )
+            .unwrap();
+        let h_buf = raw_writer
+            .call(
+                "dx.op.annotateHandle",
+                vec![raw_writer.c_i32(216), h_buf_raw, raw_writer.c_props(11 | 0x1000)],
+            )
+            .unwrap();
+        let _ = raw_writer.call("dx.op.rawBufferStore.f32", vec![raw_writer.c_i32(140), h_buf, z]);
+        let _ = raw_writer.call("dx.op.atomicBinOp.i32", vec![raw_writer.c_i32(78), h_buf, z]);
+        let raw_info = analyze_dxil(&raw_writer.build(), &[], true);
+        assert!(!raw_info.writes_textures, "texture SRV + rawBufferStore/atomic must prove writes_textures=false");
+        assert!(!raw_info.buffer_only, "texture SRV keeps buffer_only=false");
+
+        // Negative control 1: unknown dx.op.* (e.g. writeSamplerFeedback) MUST fail closed!
+        let mut unk_op = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.writeSamplerFeedback", TY_FN_RES_VOID),
+            ],
+            &[93, 174, 216, 218],
+            &[11 | 0x1000],
+        );
+        let z = unk_op.c_i32(0);
+        let tid = unk_op.call("dx.op.threadId.i32", vec![unk_op.c_i32(93), z]).unwrap();
+        let h_raw = unk_op
+            .call(
+                "dx.op.createHandleFromHeap",
+                vec![unk_op.c_i32(218), tid, unk_op.bool_false, unk_op.bool_true],
+            )
+            .unwrap();
+        let h_buf = unk_op
+            .call(
+                "dx.op.annotateHandle",
+                vec![unk_op.c_i32(216), h_raw, unk_op.c_props(11 | 0x1000)],
+            )
+            .unwrap();
+        let _ = unk_op.call("dx.op.writeSamplerFeedback", vec![unk_op.c_i32(174), h_buf, z]);
+        let unk_info = analyze_dxil(&unk_op.build(), &[], true);
+        assert!(unk_info.writes_textures, "unknown dx.op.* must fail closed to writes_textures=true");
+        assert!(!unk_info.buffer_only, "unknown dx.op.* must fail closed to buffer_only=false");
+
+        // Negative control 2: atomicBinOp on texture UAV MUST set writes_textures=true.
+        let mut tex_atomic = MiniDxil::new(
+            &[
+                ("dx.op.threadId.i32", TY_FN_TID),
+                ("dx.op.createHandleFromHeap", TY_FN_CREATE_HEAP),
+                ("dx.op.annotateHandle", TY_FN_ANNOTATE),
+                ("dx.op.atomicBinOp.i32", TY_FN_RES_NONVOID),
+            ],
+            &[78, 93, 216, 218],
+            &[2 | 0x1000],
+        );
+        let z = tex_atomic.c_i32(0);
+        let tid = tex_atomic
+            .call("dx.op.threadId.i32", vec![tex_atomic.c_i32(93), z])
+            .unwrap();
+        let h_raw = tex_atomic
+            .call(
+                "dx.op.createHandleFromHeap",
+                vec![tex_atomic.c_i32(218), tid, tex_atomic.bool_false, tex_atomic.bool_true],
+            )
+            .unwrap();
+        let h_tex = tex_atomic
+            .call(
+                "dx.op.annotateHandle",
+                vec![tex_atomic.c_i32(216), h_raw, tex_atomic.c_props(2 | 0x1000)],
+            )
+            .unwrap();
+        let _ = tex_atomic.call("dx.op.atomicBinOp.i32", vec![tex_atomic.c_i32(78), h_tex, z]);
+        let tex_atomic_info = analyze_dxil(&tex_atomic.build(), &[], true);
+        assert!(tex_atomic_info.writes_textures, "atomic on texture UAV must set writes_textures=true");
     }
 
     #[test]

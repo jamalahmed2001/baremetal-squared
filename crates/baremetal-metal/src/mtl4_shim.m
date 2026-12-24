@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdbool.h>
 
 #if defined(__MAC_26_0)
@@ -256,15 +257,16 @@ void bm_mtl4_commit(void *mtl4_queue, void *command_buffer) {
 // queue/title events unsignaled.
 typedef void (*bm_mtl4_feedback_fn)(void *ctx, bool failed, double gpu_start, double gpu_end);
 
-void bm_mtl4_commit_with_feedback(
+void bm_mtl4_commit_batch_with_feedback(
     void *mtl4_queue,
-    void *command_buffer,
+    void *const *command_buffers,
+    uint64_t count,
     void *shared_event,
     uint64_t value,
     bm_mtl4_feedback_fn on_complete,
     void *ctx
 ) {
-    if (mtl4_queue == NULL || command_buffer == NULL) {
+    if (mtl4_queue == NULL || command_buffers == NULL || count == 0) {
         if (on_complete != NULL) {
             on_complete(ctx, true, 0.0, 0.0);
         }
@@ -273,12 +275,39 @@ void bm_mtl4_commit_with_feedback(
     if (@available(macOS 26.0, *)) {
         @autoreleasepool {
             id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
-            id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
-            id<MTL4CommandBuffer> bufs[1] = { cb };
+            __unsafe_unretained id<MTL4CommandBuffer> stack_bufs[16];
+            __unsafe_unretained id<MTL4CommandBuffer> *bufs = stack_bufs;
+            bool heap_alloc = (count > 16);
+            if (heap_alloc) {
+                bufs = (__unsafe_unretained id<MTL4CommandBuffer> *)malloc(
+                    (size_t)count * sizeof(__unsafe_unretained id<MTL4CommandBuffer>)
+                );
+                if (bufs == NULL) {
+                    if (on_complete != NULL) {
+                        on_complete(ctx, true, 0.0, 0.0);
+                    }
+                    return;
+                }
+            }
+            for (uint64_t i = 0; i < count; i++) {
+                if (command_buffers[i] == NULL) {
+                    if (heap_alloc) {
+                        free(bufs);
+                    }
+                    if (on_complete != NULL) {
+                        on_complete(ctx, true, 0.0, 0.0);
+                    }
+                    return;
+                }
+                bufs[i] = (__bridge id<MTL4CommandBuffer>)command_buffers[i];
+            }
             id<MTLSharedEvent> ev =
                 (shared_event != NULL && value != 0) ? (__bridge id<MTLSharedEvent>)shared_event : nil;
             if (ev == nil && on_complete == NULL) {
-                [q commit:bufs count:1];
+                [q commit:(const id<MTL4CommandBuffer> *)bufs count:(NSUInteger)count];
+                if (heap_alloc) {
+                    free(bufs);
+                }
                 return;
             }
             // Strong capture: feedback may run after this stack frame returns.
@@ -307,11 +336,32 @@ void bm_mtl4_commit_with_feedback(
                     ev.signaledValue = value;
                 }
             }];
-            [q commit:bufs count:1 options:opts];
+            [q commit:(const id<MTL4CommandBuffer> *)bufs count:(NSUInteger)count options:opts];
+            if (heap_alloc) {
+                free(bufs);
+            }
         }
     } else if (on_complete != NULL) {
         on_complete(ctx, true, 0.0, 0.0);
     }
+}
+
+void bm_mtl4_commit_with_feedback(
+    void *mtl4_queue,
+    void *command_buffer,
+    void *shared_event,
+    uint64_t value,
+    bm_mtl4_feedback_fn on_complete,
+    void *ctx
+) {
+    if (command_buffer == NULL) {
+        if (on_complete != NULL) {
+            on_complete(ctx, true, 0.0, 0.0);
+        }
+        return;
+    }
+    void *bufs[1] = { command_buffer };
+    bm_mtl4_commit_batch_with_feedback(mtl4_queue, bufs, 1, shared_event, value, on_complete, ctx);
 }
 
 void bm_mtl4_commit_with_completion(
@@ -721,6 +771,12 @@ void *bm_mtl4_cb_compute_encoder(void *cb) { (void)cb; return NULL; }
 void *bm_mtl4_cb_render_encoder(void *cb, void *rpd) { (void)cb; (void)rpd; return NULL; }
 void bm_mtl4_commit(void *q, void *cb) { (void)q; (void)cb; }
 typedef void (*bm_mtl4_feedback_fn)(void *ctx, bool failed, double gpu_start, double gpu_end);
+void bm_mtl4_commit_batch_with_feedback(
+    void *q, void *const *cbs, uint64_t n, void *ev, uint64_t v, bm_mtl4_feedback_fn on_complete, void *ctx
+) {
+    (void)q; (void)cbs; (void)n; (void)ev; (void)v;
+    if (on_complete != NULL) { on_complete(ctx, true, 0.0, 0.0); }
+}
 void bm_mtl4_commit_with_feedback(
     void *q, void *cb, void *ev, uint64_t v, bm_mtl4_feedback_fn on_complete, void *ctx
 ) {

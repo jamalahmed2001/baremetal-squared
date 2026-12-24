@@ -5051,6 +5051,235 @@ fn first_compute_needs_aliasing(dispatches: &[crate::backend::Dispatch<'_, Metal
     false
 }
 
+/// Pure-Rust fail-closed attachment validator matching the two `Err` branches of
+/// [`prepare_mtl4_render_pass_desc`] (zero ObjC calls, zero allocations) so invalid render
+/// passes still fall back to Metal 3 on `TITLE` before async handoff.
+fn validate_mtl4_render_pass_attachments(rp: &RenderPass<'_, Metal>) -> Result<(), &'static str> {
+    let mut samples: Option<usize> = None;
+    let mut max_layers: usize = 1;
+    let mut min_layers: usize = usize::MAX;
+    for t in rp
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.as_ref().map(|d| d.texture))
+    {
+        let n = t.meta.sample_count;
+        if let Some(want) = samples
+            && want != n
+        {
+            return Err("prepare_render_pass_desc");
+        }
+        samples = Some(n);
+        max_layers = max_layers.max(t.target_layers);
+        min_layers = min_layers.min(t.target_layers);
+    }
+    if max_layers > 1 && min_layers != max_layers {
+        return Err("prepare_render_pass_desc");
+    }
+    Ok(())
+}
+
+/// Build all `PreparedRender` entries (`store_elide::plan`, `plan_dead_clear_only`, clear-folding,
+/// `Mtl4ClearedColorTracker`, and `MTL4RenderPassDescriptor` creation) for `passes`.
+/// Runs on the async `metal-async-encode` worker when `can_async` is true (keeping ~150 ObjC
+/// descriptor allocations + `store_elide` texture queries completely off `TITLE`).
+pub(super) fn build_mtl4_prepared_renders(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    passes: &[Pass<'_, Metal>],
+) -> Result<Vec<Option<PreparedRender>>, ()> {
+    if !passes.iter().any(|p| matches!(p, Pass::Render(_))) {
+        return Ok(Vec::new());
+    }
+    let elides = store_elide::plan(passes);
+    let dead_clear_only = parallel_submit::plan_dead_clear_only(passes, 0, passes.len());
+    let fold_clears_on = parallel_submit::clear_fold_enabled();
+    let mut folded_away: Vec<bool> = Vec::new();
+    let mut folded_into: Vec<Vec<usize>> = Vec::new();
+    if fold_clears_on {
+        folded_away.resize(passes.len(), false);
+        folded_into.resize_with(passes.len(), Vec::new);
+        let mut pending_clears: Vec<usize> = Vec::new();
+        for n in 0..passes.len() {
+            if dead_clear_only.get(n).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Pass::Render(rp) = &passes[n] {
+                if parallel_submit::is_clear_only_render(rp)
+                    && let Some((fold_start, _)) =
+                        parallel_submit::plan_multi_clear_fold(passes, n, passes.len())
+                    && fold_start == n
+                {
+                    folded_away[n] = true;
+                    pending_clears.push(n);
+                    continue;
+                }
+                if !pending_clears.is_empty()
+                    && !parallel_submit::is_noop_empty_render_pass(
+                        rp.draws.len(),
+                        rp.color.iter().any(|c| c.clear.is_some()),
+                        rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                        rp.depth
+                            .as_ref()
+                            .is_some_and(|d| d.clear_stencil.is_some()),
+                        false,
+                    )
+                {
+                    let mut taken = Vec::new();
+                    pending_clears.retain(|&ci| {
+                        if let Pass::Render(c) = &passes[ci]
+                            && parallel_submit::clear_fold_compatible(c, rp)
+                        {
+                            taken.push(ci);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !taken.is_empty() {
+                        folded_into[n] = taken;
+                    }
+                }
+            }
+        }
+        for ci in pending_clears {
+            folded_away[ci] = false;
+        }
+    }
+
+    let mut prepared_renders: Vec<Option<PreparedRender>> = Vec::with_capacity(passes.len());
+    let tbdr_elide = mtl4_tbdr_load_elide_enabled();
+    let mut cleared_colors = Mtl4ClearedColorTracker::default();
+    let mut coalesced_skip: Vec<bool> = vec![false; passes.len()];
+    for (pass_idx, pass) in passes.iter().enumerate() {
+        match pass {
+            Pass::Compute(dispatches) => {
+                if tbdr_elide && mtl4_compute_dispatches_may_write_textures(dispatches) {
+                    cleared_colors.clear_all();
+                }
+                prepared_renders.push(None);
+            }
+            Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Upscale(_) => {
+                if tbdr_elide {
+                    cleared_colors.clear_all();
+                }
+                prepared_renders.push(None);
+            }
+            Pass::Render(rp) => {
+                if coalesced_skip[pass_idx] {
+                    prepared_renders.push(None);
+                    continue;
+                }
+                let is_noop = parallel_submit::is_noop_empty_render_pass(
+                    rp.draws.len(),
+                    rp.color.iter().any(|c| c.clear.is_some()),
+                    rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                    rp.depth
+                        .as_ref()
+                        .is_some_and(|d| d.clear_stencil.is_some()),
+                    false,
+                );
+                if is_noop
+                    || dead_clear_only.get(pass_idx).copied().unwrap_or(false)
+                    || folded_away.get(pass_idx).copied().unwrap_or(false)
+                {
+                    prepared_renders.push(None);
+                    continue;
+                }
+                let folded_idxs = folded_into
+                    .get(pass_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                // Coalesce consecutive orphan same-geometry clear-only (0-draw) render passes
+                // into ONE multi-attachment encoder (never merges passes with draws).
+                if fold_clears_on
+                    && folded_idxs.is_empty()
+                    && parallel_submit::is_clear_only_render(rp)
+                {
+                    let mut coalesce_end = passes.len();
+                    for k in (pass_idx + 1)..passes.len() {
+                        if dead_clear_only.get(k).copied().unwrap_or(false)
+                            || folded_away.get(k).copied().unwrap_or(false)
+                        {
+                            coalesce_end = k;
+                            break;
+                        }
+                    }
+                    if let Some(run_end) =
+                        parallel_submit::plan_coalesced_clear_only(passes, pass_idx, coalesce_end)
+                    {
+                        let packed = pack_coalesced_clear_only_mtl4(passes, pass_idx, run_end);
+                        match prepare_mtl4_render_pass_desc(
+                            dev,
+                            &packed,
+                            store_elide::StoreElide::default(),
+                            &[None; 8],
+                        ) {
+                            Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
+                                if tbdr_elide {
+                                    for c in &packed.color {
+                                        if let Some(val) = c.clear {
+                                            cleared_colors.record_clear(c.texture, val);
+                                        }
+                                    }
+                                }
+                                for k in (pass_idx + 1)..run_end {
+                                    coalesced_skip[k] = true;
+                                }
+                                prepared_renders.push(Some(PreparedRender {
+                                    rpd: SendRetained(desc),
+                                    rt_size,
+                                    targetless,
+                                    targetless_1x,
+                                }));
+                                continue;
+                            }
+                            Ok(None) => {
+                                for k in (pass_idx + 1)..run_end {
+                                    coalesced_skip[k] = true;
+                                }
+                                prepared_renders.push(None);
+                                continue;
+                            }
+                            Err(_) => return Err(()),
+                        }
+                    }
+                }
+                let elide = elides.get(pass_idx).copied().unwrap_or_default();
+                let elide_clears = if tbdr_elide {
+                    cleared_colors.plan_elide_clears(rp, passes, folded_idxs)
+                } else {
+                    [None; 8]
+                };
+                match prepare_mtl4_render_pass_desc(dev, rp, elide, &elide_clears) {
+                    Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
+                        for &ci in folded_idxs {
+                            if let Pass::Render(clear) = &passes[ci] {
+                                apply_folded_clear_mtl4(&desc, clear, rp);
+                            }
+                        }
+                        if tbdr_elide {
+                            cleared_colors.after_render(rp, passes, folded_idxs);
+                        }
+                        prepared_renders.push(Some(PreparedRender {
+                            rpd: SendRetained(desc),
+                            rt_size,
+                            targetless,
+                            targetless_1x,
+                        }));
+                    }
+                    Ok(None) => prepared_renders.push(None),
+                    Err(_) => return Err(()),
+                }
+            }
+            _ => {
+                prepared_renders.push(None);
+            }
+        }
+    }
+    Ok(prepared_renders)
+}
+
 /// Build an `MTL4RenderPassDescriptor` matching `prepare_render_pass_desc` + `store_elide` + `tbdr_load_elide`.
 #[allow(clippy::type_complexity)]
 fn prepare_mtl4_render_pass_desc(
@@ -7387,13 +7616,19 @@ pub(super) fn execute_mtl4_submission(
     }
 
     // Accumulate CPU-recovery fills, take guest ownership, encode signals, and advance pass count.
+    // Flush immediately on CPU-visible `WriteValue` (`BlitOp::Fill` targeting `StorageModeShared`)
+    // and shared-buffer `CopyTextureToBuffer` readbacks; ordinary `BlitOp::Copy` and same-queue
+    // title signals coalesce into `OpenBatch` (auto-flushed by cross-queue waits, `wait`/`present`,
+    // `completed(&fence)` 250 µs stale polling, and the 1.5 ms idle watchdog).
     let mut has_flush_blit = false;
     for pass in input.passes {
         if let Pass::Blit(ops) = pass {
             for op in ops {
                 match op {
                     BlitOp::Fill { dst, len, value } => {
-                        has_flush_blit = true;
+                        if *len > 0 && dst.0.buf.storageMode() == MTLStorageMode::Shared {
+                            has_flush_blit = true;
+                        }
                         batch.owed_fills.push((
                             dst.0.buf.clone(),
                             dst.1 as usize - dst.0.base as usize,
@@ -7401,7 +7636,10 @@ pub(super) fn execute_mtl4_submission(
                             *value,
                         ));
                     }
-                    BlitOp::Copy { .. } | BlitOp::CopyTextureToBuffer { .. } => {
+                    BlitOp::CopyTextureToBuffer { dst, .. }
+                        if copy_back::blit_op_encodes_work(op)
+                            && dst.0.buf.storageMode() == MTLStorageMode::Shared =>
+                    {
                         has_flush_blit = true;
                     }
                     _ => {}
@@ -7481,14 +7719,14 @@ pub(super) fn execute_mtl4_submission(
             .fetch_add(gate_dispatches_count, std::sync::atomic::Ordering::Relaxed);
     }
 
-    // Flush immediately when batching is disabled, a CPU-visible blit (`Fill` / `Copy` /
-    // `CopyTextureToBuffer`) was encoded, any title fence signal is pending, leaving QFO
-    // (`queue.fence_started()`), or a signal error occurred.
+    // Flush immediately only when batching is disabled, a CPU-visible `WriteValue` fill or
+    // shared texture readback was encoded, leaving QFO (`queue.fence_started()`), or a signal
+    // error occurred. Same-queue title signals and buffer copies stay open inside `OpenBatch`
+    // (auto-flushed by cross-queue waits, `wait`/`present`, `completed(&fence)` stale poll, and
+    // the background watchdog).
     let fence_started = sync_owner.is_some_and(|(_, q)| q.fence_started());
-    let has_title_signals = input.title_signals_count > 0 || !batch.signal_pairs.is_empty();
     let must_flush = !ctx.batch_enabled
         || has_flush_blit
-        || has_title_signals
         || fence_started
         || batch.first_error.is_some();
     if must_flush {
@@ -7701,11 +7939,101 @@ impl Metal {
             return None;
         }
 
-        // Item 2: Handle 0-pass wait/signal directly on `mtl4.queue` with ZERO CBs allocated.
+        // Item 2: Handle 0-pass wait/signal cleanly:
+        // - When async MTL4 is enabled, enqueue onto the FIFO `metal-async-encode` worker with
+        //   ZERO `async_encode::drain()` and ZERO `Mtl4QueueInner` lock on `TITLE` (standalone
+        //   `Signal`s attach straight into an open `OpenBatch` without splitting the CB!).
+        // - On the sync path, also attach standalone/self-satisfied signals into `OpenBatch` when
+        //   open, or signal directly on `mtl4.queue` with ZERO CBs allocated when idle.
         if work.passes.is_empty() && guest.is_empty() {
             if work.waits.is_empty() && work.signals.is_empty() {
                 return Some(Ok(()));
             }
+            let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+            let can_async_zero = async_encode::mtl4_async_enabled()
+                && !queue.fence_started()
+                && !async_encode::has_worker_fence_state_for(queue_id);
+            if can_async_zero {
+                let mut mtl4_slot = queue.ensure_mtl4(self)?;
+                let mtl4_q = mtl4_slot.as_mut()?;
+                let prior_order_seq = queue.3.get();
+                let m3_epoch = queue.m3_submit_epoch();
+                let same_mtl4_prev = prior_order_seq > 0
+                    && prior_order_seq == mtl4_q.queued_order_seq()
+                    && mtl4_q.queued_m3_epoch() == m3_epoch;
+                if !same_mtl4_prev && !queue.1.get() && m3_epoch != mtl4_q.queued_m3_epoch() {
+                    crate::mtl4::note_mtl4_fallback("zero_pass_unordered_m3_prior");
+                    return None;
+                }
+                // Collect waits strictly BEFORE signals (preserves same-fence rewind ordering).
+                let mut incoming_waits: Vec<(
+                    crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
+                    u64,
+                )> = Vec::with_capacity(work.waits.len());
+                for (f, v) in work.waits {
+                    if let Some((ev, raw)) = f.encode_wait(*v)
+                        && raw > 0
+                        && ev.signaledValue() < raw
+                    {
+                        incoming_waits.push((crate::encode_parallel::SendObj(ev), raw));
+                    }
+                }
+                let mut signal_pairs: Vec<(
+                    crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
+                    u64,
+                )> = Vec::with_capacity(work.signals.len());
+                let mut signal_error: Option<String> = None;
+                for (f, v) in work.signals {
+                    match f.encode_signal(&self.dev, *v) {
+                        Ok(pairs) => {
+                            signal_pairs.extend(
+                                pairs
+                                    .into_iter()
+                                    .map(|(ev, raw)| (crate::encode_parallel::SendObj(ev), raw)),
+                            );
+                        }
+                        Err(e) => {
+                            signal_error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let end_serial = serial + 1;
+                let order_seq = queue.next_event_seq();
+                queue.clear_last_enc_render();
+                mtl4_q.set_queued_order(order_seq, m3_epoch);
+                let mtl4_inner = mtl4_q.clone_inner_arc();
+                drop(mtl4_slot);
+
+                let params = async_encode::Mtl4ZeroPassParams {
+                    queue_id,
+                    mtl4_inner,
+                    order_event: crate::encode_parallel::SendObj(queue.2.clone()),
+                    serial,
+                    end_serial,
+                    prior_order_seq,
+                    order_seq,
+                    m3_epoch,
+                    incoming_waits,
+                    signal_pairs,
+                    title_signals_count: work.signals.len(),
+                    signal_error: signal_error.clone(),
+                    batch_enabled: crate::mtl4::mtl4_batch_enabled(),
+                    trace_fails: self.trace_fails,
+                };
+                if let Err(e) = async_encode::enqueue_mtl4_zero_pass(params) {
+                    return Some(Err(e));
+                }
+                return match signal_error {
+                    Some(error) => Some(Err(SubmitFailure {
+                        committed: true,
+                        refused: Vec::new(),
+                        error,
+                    })),
+                    None => Some(Ok(())),
+                };
+            }
+
             if async_encode::enabled() {
                 async_encode::drain();
             }
@@ -7714,15 +8042,77 @@ impl Metal {
                 crate::mtl4::note_mtl4_fallback("zero_pass_qfo_fence_started");
                 return None;
             }
-            if !work.waits.is_empty() {
+            // Collect unsatisfied waits strictly BEFORE `encode_signal` so a same-fence rewind
+            // (`wait(5)` + `signal(1)`) resolves against the pre-rewind epoch instead of
+            // self-deadlocking, AND so we can check if an open batch already satisfies them.
+            let mut zero_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+                Vec::with_capacity(work.waits.len() + 1);
+            for (f, v) in work.waits {
+                if let Some((ev, raw)) = f.encode_wait(*v)
+                    && raw > 0
+                    && ev.signaledValue() < raw
+                {
+                    zero_waits.push((ev, raw));
+                }
+            }
+            let batch_enabled = crate::mtl4::mtl4_batch_enabled();
+            let mut mtl4_slot = queue.ensure_mtl4(self)?;
+            let mtl4_q = mtl4_slot.as_mut()?;
+            // If this queue holds an open batch that already satisfies every wait (e.g. standalone
+            // `Signal` or self-signaled wait), attach signals directly without flushing the CB.
+            if batch_enabled {
+                let mut mtl4 = mtl4_q.lock();
+                self.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
+                let can_attach = mtl4.open_batch.as_ref().is_some_and(|b| {
+                    zero_waits.iter().all(|(ev, raw)| b.wait_satisfied(ev, *raw))
+                });
+                if can_attach {
+                    let mut first_error: Option<String> = None;
+                    let batch = mtl4.open_batch.as_mut().expect("open_batch checked");
+                    for (f, v) in work.signals {
+                        match f.encode_signal(&self.dev, *v) {
+                            Ok(pairs) => {
+                                for (ev, raw) in pairs {
+                                    batch.record_signal_pair(ev, raw);
+                                }
+                            }
+                            Err(e) => {
+                                first_error.get_or_insert_with(|| e.to_string());
+                            }
+                        }
+                    }
+                    batch.title_signals_count = batch
+                        .title_signals_count
+                        .saturating_add(work.signals.len());
+                    batch.last_append_at = std::time::Instant::now();
+                    if let Some(ref e) = first_error {
+                        batch.first_error.get_or_insert_with(|| e.clone());
+                        let res = self.flush_mtl4_open_batch_locked(queue, &mut mtl4);
+                        let seq = mtl4.last_order_seq();
+                        let ep = mtl4.last_m3_epoch();
+                        drop(mtl4);
+                        mtl4_q.set_queued_order(seq, ep);
+                        return Some(res.map(|_| ()));
+                    }
+                    let seq = batch.reserved_order_seq;
+                    let ep = batch.m3_epoch;
+                    let b_serial = batch.serial;
+                    let inner_arc = mtl4_q.clone_inner_arc();
+                    drop(mtl4);
+                    if seq > 0 {
+                        mtl4_q.set_queued_order(seq, ep);
+                    }
+                    crate::mtl4::register_open_batch_queue(queue_id, b_serial, &inner_arc);
+                    return Some(Ok(()));
+                }
+            }
+            if !zero_waits.is_empty() {
                 let other = flush_other_mtl4_open_batches(queue);
                 if other > 0 {
                     self.note_mtl4_committed_cbs(other as u64);
                     self.retire_gate_rings(work_mark());
                 }
             }
-            let mut mtl4_slot = queue.ensure_mtl4(self)?;
-            let mtl4_q = mtl4_slot.as_mut()?;
             let mut mtl4 = mtl4_q.lock();
             self.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
             if mtl4.has_open_batch() {
@@ -7762,20 +8152,7 @@ impl Metal {
                 crate::mtl4::note_mtl4_fallback("zero_pass_unordered_m3_prior");
                 return None;
             }
-            // Collect unsatisfied waits strictly BEFORE `encode_signal` so a same-fence rewind
-            // (`wait(5)` + `signal(1)`) resolves against the pre-rewind epoch instead of
-            // self-deadlocking, AND so we can avoid emitting bare `waitForEvent:` -> `signalEvent:`
-            // without an intervening `commit:` (which wedges macOS 26 AGX until the 4.000s timeout).
-            let mut zero_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
-                Vec::with_capacity(work.waits.len() + 1);
-            for (f, v) in work.waits {
-                if let Some((ev, raw)) = f.encode_wait(*v)
-                    && raw > 0
-                    && ev.signaledValue() < raw
-                {
-                    zero_waits.push((ev, raw));
-                }
-            }
+            zero_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
             if prior_order_seq > 0 && !same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
                 zero_waits.push((queue.2.clone(), prior_order_seq));
             }
@@ -8018,6 +8395,10 @@ impl Metal {
                 }
                 Pass::Render(rp) if render_on => {
                     has_render = true;
+                    if let Err(reason) = validate_mtl4_render_pass_attachments(rp) {
+                        crate::mtl4::note_mtl4_fallback(reason);
+                        return None;
+                    }
                     for d in &rp.draws {
                         if d.topology == Topology::Rectangles
                             && !matches!(d.call, DrawCall::Arrays { .. })
@@ -8177,218 +8558,6 @@ impl Metal {
             None
         };
 
-        let elides = if has_render {
-            store_elide::plan(work.passes)
-        } else {
-            Vec::new()
-        };
-        let dead_clear_only = if has_render {
-            parallel_submit::plan_dead_clear_only(work.passes, 0, work.passes.len())
-        } else {
-            Vec::new()
-        };
-        let fold_clears_on = has_render && parallel_submit::clear_fold_enabled();
-        let mut folded_away: Vec<bool> = Vec::new();
-        let mut folded_into: Vec<Vec<usize>> = Vec::new();
-        if fold_clears_on {
-            folded_away.resize(work.passes.len(), false);
-            folded_into.resize_with(work.passes.len(), Vec::new);
-            let mut pending_clears: Vec<usize> = Vec::new();
-            for n in 0..work.passes.len() {
-                if dead_clear_only.get(n).copied().unwrap_or(false) {
-                    continue;
-                }
-                if let Pass::Render(rp) = &work.passes[n] {
-                    if parallel_submit::is_clear_only_render(rp)
-                        && let Some((fold_start, _)) = parallel_submit::plan_multi_clear_fold(
-                            work.passes,
-                            n,
-                            work.passes.len(),
-                        )
-                        && fold_start == n
-                    {
-                        folded_away[n] = true;
-                        pending_clears.push(n);
-                        continue;
-                    }
-                    if !pending_clears.is_empty()
-                        && !parallel_submit::is_noop_empty_render_pass(
-                            rp.draws.len(),
-                            rp.color.iter().any(|c| c.clear.is_some()),
-                            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-                            rp.depth
-                                .as_ref()
-                                .is_some_and(|d| d.clear_stencil.is_some()),
-                            false,
-                        )
-                    {
-                        let mut taken = Vec::new();
-                        pending_clears.retain(|&ci| {
-                            if let Pass::Render(c) = &work.passes[ci]
-                                && parallel_submit::clear_fold_compatible(c, rp)
-                            {
-                                taken.push(ci);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        if !taken.is_empty() {
-                            folded_into[n] = taken;
-                        }
-                    }
-                }
-            }
-            for ci in pending_clears {
-                folded_away[ci] = false;
-            }
-        }
-
-        // Pre-build all MTL4RenderPassDescriptors BEFORE mutating any open batched CB so an
-        // invalid pass descriptor falls back cleanly to Metal 3 with zero side effects.
-        let mut prepared_renders: Vec<Option<PreparedRender>> =
-            Vec::with_capacity(if has_render { work.passes.len() } else { 0 });
-        if has_render {
-            let tbdr_elide = mtl4_tbdr_load_elide_enabled();
-            let mut cleared_colors = Mtl4ClearedColorTracker::default();
-            let mut coalesced_skip: Vec<bool> = vec![false; work.passes.len()];
-            for (pass_idx, pass) in work.passes.iter().enumerate() {
-                match pass {
-                    Pass::Compute(dispatches) => {
-                        if tbdr_elide && mtl4_compute_dispatches_may_write_textures(dispatches) {
-                            cleared_colors.clear_all();
-                        }
-                        prepared_renders.push(None);
-                    }
-                    Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Upscale(_) => {
-                        if tbdr_elide {
-                            cleared_colors.clear_all();
-                        }
-                        prepared_renders.push(None);
-                    }
-                    Pass::Render(rp) => {
-                        if coalesced_skip[pass_idx] {
-                            prepared_renders.push(None);
-                            continue;
-                        }
-                        let is_noop = parallel_submit::is_noop_empty_render_pass(
-                            rp.draws.len(),
-                            rp.color.iter().any(|c| c.clear.is_some()),
-                            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-                            rp.depth
-                                .as_ref()
-                                .is_some_and(|d| d.clear_stencil.is_some()),
-                            false,
-                        );
-                        if is_noop
-                            || dead_clear_only.get(pass_idx).copied().unwrap_or(false)
-                            || folded_away.get(pass_idx).copied().unwrap_or(false)
-                        {
-                            prepared_renders.push(None);
-                            continue;
-                        }
-                        let folded_idxs = folded_into
-                            .get(pass_idx)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        // Coalesce consecutive orphan same-geometry clear-only (0-draw) render passes
-                        // into ONE multi-attachment encoder (never merges passes with draws).
-                        if fold_clears_on
-                            && folded_idxs.is_empty()
-                            && parallel_submit::is_clear_only_render(rp)
-                        {
-                            let mut coalesce_end = work.passes.len();
-                            for k in (pass_idx + 1)..work.passes.len() {
-                                if dead_clear_only.get(k).copied().unwrap_or(false)
-                                    || folded_away.get(k).copied().unwrap_or(false)
-                                {
-                                    coalesce_end = k;
-                                    break;
-                                }
-                            }
-                            if let Some(run_end) = parallel_submit::plan_coalesced_clear_only(
-                                work.passes,
-                                pass_idx,
-                                coalesce_end,
-                            ) {
-                                let packed =
-                                    pack_coalesced_clear_only_mtl4(work.passes, pass_idx, run_end);
-                                match prepare_mtl4_render_pass_desc(
-                                    &self.dev,
-                                    &packed,
-                                    store_elide::StoreElide::default(),
-                                    &[None; 8],
-                                ) {
-                                    Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
-                                        if tbdr_elide {
-                                            for c in &packed.color {
-                                                if let Some(val) = c.clear {
-                                                    cleared_colors.record_clear(c.texture, val);
-                                                }
-                                            }
-                                        }
-                                        for k in (pass_idx + 1)..run_end {
-                                            coalesced_skip[k] = true;
-                                        }
-                                        prepared_renders.push(Some(PreparedRender {
-                                            rpd: SendRetained(desc),
-                                            rt_size,
-                                            targetless,
-                                            targetless_1x,
-                                        }));
-                                        continue;
-                                    }
-                                    Ok(None) => {
-                                        for k in (pass_idx + 1)..run_end {
-                                            coalesced_skip[k] = true;
-                                        }
-                                        prepared_renders.push(None);
-                                        continue;
-                                    }
-                                    Err(_) => {
-                                        crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                        let elide = elides.get(pass_idx).copied().unwrap_or_default();
-                        let elide_clears = if tbdr_elide {
-                            cleared_colors.plan_elide_clears(rp, work.passes, folded_idxs)
-                        } else {
-                            [None; 8]
-                        };
-                        match prepare_mtl4_render_pass_desc(&self.dev, rp, elide, &elide_clears) {
-                            Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
-                                for &ci in folded_idxs {
-                                    if let Pass::Render(clear) = &work.passes[ci] {
-                                        apply_folded_clear_mtl4(&desc, clear, rp);
-                                    }
-                                }
-                                if tbdr_elide {
-                                    cleared_colors.after_render(rp, work.passes, folded_idxs);
-                                }
-                                prepared_renders.push(Some(PreparedRender {
-                                    rpd: SendRetained(desc),
-                                    rt_size,
-                                    targetless,
-                                    targetless_1x,
-                                }));
-                            }
-                            Ok(None) => prepared_renders.push(None),
-                            Err(_) => {
-                                crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
-                                return None;
-                            }
-                        }
-                    }
-                    _ => {
-                        prepared_renders.push(None);
-                    }
-                }
-            }
-        }
-
         // Commit all dirty heap residency sets UP FRONT before draining async Metal 3 encode work
         // and syncing QFO fence state: calling `use_heap_cb` inside an open MTL4 encoder could
         // invoke `async_encode::drain()` (unlocking TITLE) while `queue.5` is borrowed.
@@ -8505,9 +8674,10 @@ impl Metal {
             }
         }
 
+        let batch_pass_cap = crate::mtl4::mtl4_batch_max_passes();
         let max_batch_passes = match self.passes_per_buffer {
-            Some(p) if p > 0 => p.min(crate::mtl4::OPEN_BATCH_MAX_PASSES),
-            _ => crate::mtl4::OPEN_BATCH_MAX_PASSES,
+            Some(p) if p > 0 => p.min(batch_pass_cap),
+            _ => batch_pass_cap,
         };
         let batch_enabled = crate::mtl4::mtl4_batch_enabled();
         let rt_ring_idx = rt_bind.as_ref().map(|((_, idx, _), _)| *idx);
@@ -8599,7 +8769,7 @@ impl Metal {
                 signal_pairs,
                 title_signals_count: work.signals.len(),
                 signal_error: signal_error.clone(),
-                prepared_renders,
+                has_render,
                 prepared_clears,
                 guest: std::mem::take(guest),
             };
@@ -8619,6 +8789,17 @@ impl Metal {
         }
 
         // Sync fallback path (`BAREMETAL_METAL_ENCODE_WORKER=0`, `Upscale(capture_only)`, or QFO).
+        let mut prepared_renders = if has_render {
+            match build_mtl4_prepared_renders(&self.dev, work.passes) {
+                Ok(v) => v,
+                Err(()) => {
+                    crate::mtl4::note_mtl4_fallback("prepare_render_pass_desc");
+                    return None;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let mut incoming_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.waits.len() + usize::from(hw_rt_wait.is_some()));
         if let Some((ev, val)) = hw_rt_wait {
@@ -11722,6 +11903,9 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
     // Drain any queued off-lock Metal encode jobs before closing residency so enqueued CBs commit
     // or recover cleanly.
     async_encode::drain();
+    if crate::mtl4::mtl4_enabled() {
+        flush_other_mtl4_open_batches_by_id(0);
+    }
     // Close the residency/commit gate first so no concurrent submit/present/detile thread can
     // commit a new command buffer during drain or after residency sets are emptied (#357).
     drop(RESIDENCY.stop());

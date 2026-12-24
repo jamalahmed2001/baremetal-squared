@@ -2277,6 +2277,15 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
     }
 
     pub fn completed(&self, fence: &Fence) -> u64 {
+        if crate::mtl4::has_any_open_batch() {
+            let ev_ptr = Retained::as_ptr(&fence.0) as *const () as usize;
+            let any_event = !fence.2.load(Ordering::Acquire);
+            crate::mtl4::flush_mtl4_open_batches_for_event_if_stale(
+                ev_ptr,
+                any_event,
+                crate::mtl4::OPEN_BATCH_POLL_STALE_US,
+            );
+        }
         if fence.2.load(Ordering::Acquire) {
             let raw = fence.0.signaledValue();
             if raw < (1 << 62) {
