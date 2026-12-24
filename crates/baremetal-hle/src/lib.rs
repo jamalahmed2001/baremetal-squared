@@ -54,6 +54,9 @@ pub fn set_pre_exit_hook(hook: fn()) {
     let _ = PRE_EXIT_HOOK.set(hook);
 }
 
+#[cfg(target_os = "macos")]
+pub use host_posix::set_wait_flush_hook;
+
 pub(crate) fn run_pre_exit_hook() {
     run_pre_exit_hook_once(&PRE_EXIT_HOOK, &PRE_EXIT_RAN);
 }

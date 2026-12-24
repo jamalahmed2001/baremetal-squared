@@ -1493,6 +1493,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.held.is_empty() || self.host.holds_fills() {
             (self.handles.pause)();
         }
+        #[cfg(target_os = "macos")]
+        if self.held.has_polling_head() && baremetal_metal::has_any_mtl4_open_batch() {
+            baremetal_metal::flush_mtl4_open_batches_now();
+        }
         self.host.pay_held_fills();
         if self.held.is_empty() {
             if !self.prepared_held.is_empty() {
@@ -2350,6 +2354,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         });
         *actions = actions_cell.into_inner();
         *queues = queues_cell.into_inner();
+        #[cfg(target_os = "macos")]
+        if held.has_polling_head() && baremetal_metal::has_any_mtl4_open_batch() {
+            baremetal_metal::flush_mtl4_open_batches_now();
+        }
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
         for (_, kind, held_for) in &done.released {

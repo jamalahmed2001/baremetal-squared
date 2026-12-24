@@ -384,6 +384,9 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         baremetal_hle::set_pre_exit_hook(shutdown_gpu);
+        baremetal_hle::set_wait_flush_hook(|| {
+            baremetal_gpu::flush_mtl4_open_batches_now();
+        });
         stop_gpu_on_signals();
     }
     let cli = Cli::parse();

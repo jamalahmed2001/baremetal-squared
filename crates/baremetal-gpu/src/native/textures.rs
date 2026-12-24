@@ -1711,6 +1711,47 @@ fn the_scan_rate_defaults_to_300_and_0_means_no_limit() {
     assert_eq!(scan_rate(Some("fast")), None);
 }
 
+#[cfg(test)]
+#[test]
+fn sleep_interruptible_wakes_promptly_on_stop_signal() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    // Already stopped: returns immediately without sleeping.
+    let already = AtomicBool::new(true);
+    let t0 = Instant::now();
+    sleep_interruptible(Duration::from_millis(500), &already);
+    assert!(t0.elapsed() < Duration::from_millis(10));
+
+    // Stopped mid-sleep: wakes within the 5 ms chunk (well under stop_scanner's 50 ms deadline).
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(8));
+        stop_bg.store(true, Ordering::Release);
+    });
+    let t1 = Instant::now();
+    sleep_interruptible(Duration::from_millis(500), &stop);
+    let elapsed = t1.elapsed();
+    bg.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(45),
+        "sleep_interruptible must exit promptly on stop (took {elapsed:?})"
+    );
+
+    // Positive control: without stop, sleeps the requested duration.
+    let never = AtomicBool::new(false);
+    let t2 = Instant::now();
+    sleep_interruptible(Duration::from_millis(12), &never);
+    assert!(
+        t2.elapsed() >= Duration::from_millis(10),
+        "sleep_interruptible must sleep full duration when stop stays false"
+    );
+}
+
 /// `BAREMETAL_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
 /// (300 when unset or empty; 0: as fast as it can, as before; tests keep no limit). Measured on an
 /// M5 Max (Series S, lit world, 3 alternating runs each): 442 -> 365 ms a settled world frame,
@@ -1718,6 +1759,16 @@ fn the_scan_rate_defaults_to_300_and_0_means_no_limit() {
 /// memory each round; on a Mac near its memory limit that keeps pulling the title's cold texture
 /// pages back out of the compressor. With a limit, a write to a texture that is neither hot nor
 /// blank is seen later (a round takes the watched bytes divided by the rate).
+fn sleep_interruptible(total: std::time::Duration, stop: &std::sync::atomic::AtomicBool) {
+    const CHUNK: std::time::Duration = std::time::Duration::from_millis(5);
+    let mut rem = total;
+    while !rem.is_zero() && !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let step = rem.min(CHUNK);
+        std::thread::sleep(step);
+        rem = rem.saturating_sub(step);
+    }
+}
+
 fn scan_pace(bytes: usize) {
     static RATE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let Some(rate) = *RATE.get_or_init(|| {
@@ -1728,7 +1779,7 @@ fn scan_pace(bytes: usize) {
     };
     // The time `bytes` are allowed to take at `rate` MiB a second, slept after the read.
     let nanos = (bytes as u64).saturating_mul(1_000_000_000) / (rate << 20);
-    std::thread::sleep(std::time::Duration::from_nanos(nanos));
+    sleep_interruptible(std::time::Duration::from_nanos(nanos), &SCANNER_STOP);
 }
 
 /// For the trace: placements of a description whose copy the host still had, and those of them

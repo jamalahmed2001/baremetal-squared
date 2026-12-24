@@ -523,6 +523,21 @@ unsafe fn read_addr_pair(
     }
 }
 
+static WAIT_FLUSH_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers an optional hook invoked by [`WaitOnAddress`] right before parking a thread,
+/// used on macOS to flush any open Metal 4 command-buffer batch before the thread sleeps.
+pub fn set_wait_flush_hook(hook: fn()) {
+    let _ = WAIT_FLUSH_HOOK.set(hook);
+}
+
+#[inline]
+fn run_wait_flush_hook() {
+    if let Some(&hook) = WAIT_FLUSH_HOOK.get() {
+        hook();
+    }
+}
+
 pub extern "system" fn WaitOnAddress(
     address: *const c_void,
     compare: *const c_void,
@@ -559,6 +574,7 @@ pub extern "system" fn WaitOnAddress(
         stripe.push(Arc::clone(&waiter));
         waiter
     };
+    run_wait_flush_hook();
     while waiter.woken.load(Ordering::Acquire) == 0 {
         let left = match deadline {
             None => None,
@@ -965,5 +981,51 @@ mod tests {
         let expected = 7u32;
         assert_eq!(WaitOnAddress(addr, (&raw const expected).cast(), 4, 5), 0);
         assert_eq!(ADDR_COUNTS[idx].load(Ordering::Acquire), before);
+    }
+
+    #[test]
+    fn wait_on_address_invokes_wait_flush_hook_before_parking() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static WAKE_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+        fn test_hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            let target = WAKE_ADDR.load(Ordering::Acquire);
+            if target != 0 {
+                WakeByAddressSingle(target as *mut c_void);
+            }
+        }
+
+        set_wait_flush_hook(test_hook);
+        let val = AtomicU32::new(42);
+        let addr = (&raw const val) as *const c_void;
+
+        // Fast-path mismatch: must return 1 immediately without invoking the flush hook.
+        let different = 99u32;
+        let before_fast = CALLS.load(Ordering::SeqCst);
+        assert_eq!(WaitOnAddress(addr, (&raw const different).cast(), 4, 1_000), 1);
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            before_fast,
+            "fast-path mismatch must not call wait_flush_hook"
+        );
+
+        // Contended path: hook must run AFTER registering the waiter and BEFORE parking, so
+        // waking `addr` inside the hook returns 1 immediately without hitting the timeout.
+        WAKE_ADDR.store(addr as usize, Ordering::Release);
+        let expected = 42u32;
+        let before_park = CALLS.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let rc = WaitOnAddress(addr, (&raw const expected).cast(), 4, 2_000);
+        WAKE_ADDR.store(0, Ordering::Release);
+        assert_eq!(rc, 1, "wait_flush_hook waking registered waiter must return 1");
+        assert!(
+            CALLS.load(Ordering::SeqCst) > before_park,
+            "contended WaitOnAddress must invoke wait_flush_hook before parking"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "hook wake must prevent parking until timeout"
+        );
     }
 }

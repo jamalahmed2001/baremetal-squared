@@ -1551,6 +1551,8 @@ fn refresh_with_mode(t: &mut MetalTitle, allow_pump: bool) {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
         TIMER_PRELOCK_YIELDED.store(false, Ordering::Release);
+    } else if t.timer_poll_needed() && baremetal_metal::has_any_mtl4_open_batch() {
+        baremetal_metal::flush_mtl4_open_batches_now();
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {

@@ -34,6 +34,10 @@ pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 160;
 pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 64 * 1024;
 /// Max wall-clock age before the background watchdog auto-flushes an open batched CB.
 const OPEN_BATCH_MAX_AGE_US: u64 = 8_000;
+/// Tighter idle/age caps (µs) when an open batched CB carries `owed_fills` (`WriteValue`),
+/// so even a lifted x86-64 CPU spin-loop sees the fill within `<= 250 µs`–`1 ms`.
+const OPEN_BATCH_OWED_FILL_WAIT_US: u64 = 250;
+const OPEN_BATCH_OWED_FILL_MAX_AGE_US: u64 = 1_000;
 /// Idle threshold (µs) before a CPU `completed(&fence)` poller auto-flushes an open batched CB
 /// carrying a pending signal for that fence (prevents `in_flight=0` stalls without splitting mid-frame).
 pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 250;
@@ -511,7 +515,26 @@ impl Mtl4ExtraResidency {
         if allocs.is_empty() {
             return;
         }
-        let prev_len = self.extra_entries.len();
+        if allocs
+            .iter()
+            .all(|(ptr, _, _)| self.extra_ids.contains(&(ptr.as_ptr() as *const () as usize)))
+        {
+            return;
+        }
+        let Some(gate) = crate::gfx::RESIDENCY.changes() else {
+            return;
+        };
+        self.ensure_allocations_with_gate(allocs, &gate);
+    }
+
+    pub(crate) fn ensure_allocations_with_gate(
+        &mut self,
+        allocs: &[ExtraAlloc],
+        _gate: &std::sync::RwLockReadGuard<'_, bool>,
+    ) {
+        if allocs.is_empty() {
+            return;
+        }
         let mut to_add: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
         for (ptr, obj, alive) in allocs {
             let key = ptr.as_ptr() as *const () as usize;
@@ -521,12 +544,6 @@ impl Mtl4ExtraResidency {
             }
         }
         if !to_add.is_empty() {
-            let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
-                for (ptr, _, _) in self.extra_entries.drain(prev_len..) {
-                    self.extra_ids.remove(&(ptr.as_ptr() as *const () as usize));
-                }
-                return;
-            };
             if let Some(ptr) = std::ptr::NonNull::new(to_add.as_mut_ptr()) {
                 // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers retained in `self.extra_entries`.
                 unsafe {
@@ -810,8 +827,28 @@ static MTL4_OPEN_QUEUES: Mutex<Vec<(usize, u64, Weak<Mutex<Mtl4QueueInner>>)>> =
 static MTL4_OPEN_BATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-pub(crate) fn has_any_open_batch() -> bool {
+pub fn has_any_open_batch() -> bool {
     MTL4_OPEN_BATCH_COUNT.load(Ordering::Acquire) > 0
+}
+
+#[inline]
+fn effective_batch_deadlines(
+    has_owed_fills: bool,
+    base_wait_us: u64,
+    base_max_age_us: u64,
+) -> (std::time::Duration, std::time::Duration) {
+    let (wait_us, max_age_us) = if has_owed_fills {
+        (
+            base_wait_us.min(OPEN_BATCH_OWED_FILL_WAIT_US),
+            base_max_age_us.min(OPEN_BATCH_OWED_FILL_MAX_AGE_US),
+        )
+    } else {
+        (base_wait_us, base_max_age_us)
+    };
+    (
+        std::time::Duration::from_micros(wait_us),
+        std::time::Duration::from_micros(max_age_us),
+    )
 }
 
 fn watchdog_sync() -> &'static (Mutex<bool>, Condvar) {
@@ -902,8 +939,6 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
     if queues.is_empty() {
         return 0;
     }
-    let stale_dur = std::time::Duration::from_micros(stale_us);
-    let max_age = std::time::Duration::from_micros(OPEN_BATCH_MAX_AGE_US);
     let mut flushed = 0usize;
     for (qid, reg_serial, q) in queues {
         objc2::rc::autoreleasepool(|_| {
@@ -922,6 +957,11 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
                 return;
             }
             let batch_serial = batch.serial;
+            let (stale_dur, max_age) = effective_batch_deadlines(
+                !batch.owed_fills.is_empty(),
+                stale_us,
+                OPEN_BATCH_MAX_AGE_US,
+            );
             if batch.last_append_at.elapsed() >= stale_dur || batch.opened_at.elapsed() >= max_age {
                 if crate::gfx::flush_mtl4_batch_commit(&mut inner).unwrap_or(false) {
                     flushed += 1;
@@ -935,7 +975,8 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
 }
 
 /// Flushes every open batched Metal 4 CB that has been idle for at least `stale_us` µs (or past
-/// `OPEN_BATCH_MAX_AGE_US`), regardless of event.
+/// `OPEN_BATCH_MAX_AGE_US`), regardless of event. Batches carrying `owed_fills` (`WriteValue`)
+/// cap their idle/max-age thresholds to `<= 250 µs` / `<= 1 ms`.
 pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
     if !has_any_open_batch() {
         return 0;
@@ -944,8 +985,6 @@ pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
     if queues.is_empty() {
         return 0;
     }
-    let stale_dur = std::time::Duration::from_micros(stale_us);
-    let max_age = std::time::Duration::from_micros(OPEN_BATCH_MAX_AGE_US);
     let mut flushed = 0usize;
     for (qid, reg_serial, q) in queues {
         objc2::rc::autoreleasepool(|_| {
@@ -956,6 +995,11 @@ pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
                 return;
             };
             let batch_serial = batch.serial;
+            let (stale_dur, max_age) = effective_batch_deadlines(
+                !batch.owed_fills.is_empty(),
+                stale_us,
+                OPEN_BATCH_MAX_AGE_US,
+            );
             if batch.last_append_at.elapsed() >= stale_dur || batch.opened_at.elapsed() >= max_age {
                 if crate::gfx::flush_mtl4_batch_commit(&mut inner).unwrap_or(false) {
                     flushed += 1;
@@ -994,8 +1038,8 @@ fn wake_batch_watchdog() {
                         if queues.is_empty() {
                             break;
                         }
-                        let wait_dur = std::time::Duration::from_micros(mtl4_batch_wait_us());
-                        let max_age = std::time::Duration::from_micros(OPEN_BATCH_MAX_AGE_US);
+                        let base_wait_us = mtl4_batch_wait_us();
+                        let fallback_wait = std::time::Duration::from_micros(base_wait_us);
                         let mut next_sleep: Option<std::time::Duration> = None;
                         let mut any_open = false;
                         for (qid, reg_serial, q) in queues {
@@ -1007,6 +1051,11 @@ fn wake_batch_watchdog() {
                                     return;
                                 };
                                 let batch_serial = batch.serial;
+                                let (wait_dur, max_age) = effective_batch_deadlines(
+                                    !batch.owed_fills.is_empty(),
+                                    base_wait_us,
+                                    OPEN_BATCH_MAX_AGE_US,
+                                );
                                 let idle = batch.last_append_at.elapsed();
                                 let age = batch.opened_at.elapsed();
                                 if idle >= wait_dur || age >= max_age {
@@ -1029,7 +1078,7 @@ fn wake_batch_watchdog() {
                             break;
                         }
                         let sleep_for = next_sleep
-                            .unwrap_or(wait_dur)
+                            .unwrap_or(fallback_wait)
                             .max(std::time::Duration::from_micros(100));
                         let (lock, cv) = watchdog_sync();
                         let mut armed = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1659,6 +1708,20 @@ impl Mtl4QueueInner {
         }
         let mut ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
         ex.ensure_allocations(allocs);
+    }
+
+    /// Same as [`Self::ensure_extra_allocations`], reusing an already-held `RESIDENCY.changes()`
+    /// read guard to avoid a reentrant `RwLock::read` deadlock against `RESIDENCY.stop()`.
+    pub(crate) fn ensure_extra_allocations_with_gate(
+        &mut self,
+        allocs: &[ExtraAlloc],
+        gate: &std::sync::RwLockReadGuard<'_, bool>,
+    ) {
+        if allocs.is_empty() {
+            return;
+        }
+        let mut ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        ex.ensure_allocations_with_gate(allocs, gate);
     }
 
     #[cfg(test)]
@@ -5988,5 +6051,71 @@ mod tests {
             2,
             "wave whose indirect arg buffer overlaps an earlier write must NOT hoist (2 gate dispatches)"
         );
+    }
+
+    #[test]
+    fn ensure_extra_allocations_with_gate_commits_while_holding_residency_gate_without_reentrant_lock() {
+        use crate::resources::{Format, ResourceBackend as _, TextureDesc};
+        use std::sync::mpsc;
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4Queue");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        let rt = m.create_texture(&desc).expect("rt");
+        let pool_ids = m.pool_set_ids.borrow();
+
+        let mut cold = crate::gfx::Mtl4TransientCollector::new();
+        m4.with_extra_ids(|extra_ids| cold.push_tex(&rt, &pool_ids, extra_ids));
+        assert_eq!(cold.extra_allocs_len(), 1);
+
+        // Hold a RESIDENCY.changes() read guard AND queue a pending writer on RESIDENCY (exactly
+        // the shutdown race with `RESIDENCY.stop()`). Any reentrant `RESIDENCY.changes()` read
+        // lock inside `ensure_extra_allocations_with_gate` would self-deadlock on macOS.
+        let gate = crate::gfx::RESIDENCY
+            .changes()
+            .expect("residency gate active");
+        let (writer_started_tx, writer_started_rx) = mpsc::channel();
+        let (writer_done_tx, writer_done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            writer_started_tx.send(()).unwrap();
+            let _w = crate::gfx::RESIDENCY.write_lock_for_test();
+            writer_done_tx.send(()).unwrap();
+        });
+        writer_started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        m4.ensure_extra_allocations_with_gate(cold.extra_allocs(), &gate);
+        assert_eq!(m4.extra_set_commits(), 1);
+        assert_eq!(m4.extra_set_live_len(), 1);
+
+        drop(gate);
+        writer_done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("queued writer must acquire lock once read guard drops");
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn owed_fills_caps_watchdog_idle_and_max_age_deadlines() {
+        use std::time::Duration;
+
+        // Without owed_fills: base wait and OPEN_BATCH_MAX_AGE_US apply unchanged.
+        let (w_plain, age_plain) = effective_batch_deadlines(false, 1_500, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_plain, Duration::from_micros(1_500));
+        assert_eq!(age_plain, Duration::from_micros(OPEN_BATCH_MAX_AGE_US));
+
+        // With owed_fills: idle capped at 250 µs and max-age capped at 1000 µs.
+        let (w_fill, age_fill) = effective_batch_deadlines(true, 1_500, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_fill, Duration::from_micros(250));
+        assert_eq!(age_fill, Duration::from_micros(1_000));
+
+        // Immediate flush (0 µs) stays 0 µs even with owed_fills.
+        let (w_now, _) = effective_batch_deadlines(true, 0, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_now, Duration::ZERO);
     }
 }

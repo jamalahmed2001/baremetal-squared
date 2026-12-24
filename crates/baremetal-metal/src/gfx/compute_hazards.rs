@@ -3282,12 +3282,18 @@ fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet)
     if access.ranges.iter().any(|r| r.writes && r.end > heap.count) {
         return false;
     }
+    let mut lookup = None;
     for_each_access_slot(d, true, false, |index| {
         if index >= heap.count {
             return false;
         }
-        let Some([gpu, _, metadata]) = heap.effective_argument_words(index) else {
+        let Some([gpu, texture, metadata]) = heap.effective_argument_words(index) else {
             return false;
+        };
+        let texture = if gpu == 0 && texture == 0 && access.guest_descriptors {
+            heap.argument_words(index)[1]
+        } else {
+            texture
         };
         let size = u64::from(metadata as u32);
         if gpu != 0 {
@@ -3295,6 +3301,12 @@ fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet)
                 return false;
             }
             out.push(gpu, gpu.saturating_add(size), true);
+        } else if texture != 0
+            && !lookup
+                .get_or_insert_with(|| HeapTexLookup::borrow(heap))
+                .is_non_buffer_texture(index)
+        {
+            return false;
         }
         true
     })
@@ -3306,7 +3318,7 @@ fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet)
 ///
 /// Writes `hoisted_slot[i] = slot_index` (`0..returned_count`) for each hoisted dispatch and
 /// `u32::MAX` for non-hoisted / direct dispatches. Stops hoisting immediately once `prior_unknown`
-/// becomes true (fail-closed).
+/// becomes true (fail-closed) or upon a mid-pass `BarrierBefore::Aliasing`.
 pub(super) fn hoist_independent_compute_gates(
     active: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     hoisted_slot: &mut Vec<u32>,
@@ -3318,7 +3330,10 @@ pub(super) fn hoist_independent_compute_gates(
     let mut prior_unknown = false;
     let mut hoisted_count = 0usize;
 
-    for (i, &(d, _)) in active.iter().enumerate() {
+    for (i, &(d, before)) in active.iter().enumerate() {
+        if i > 0 && before == BarrierBefore::Aliasing {
+            break;
+        }
         if prior_unknown {
             break;
         }
@@ -19779,5 +19794,159 @@ mod tests {
             0,
             "whole-buffer pool_pairs without exact roots must fail closed"
         );
+    }
+
+    #[test]
+    fn hoist_independent_compute_gates_stops_at_midpass_aliasing_and_buffer_backed_texture_uav() {
+        use crate::backend::{BarrierBefore, HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+
+        let (arg_buf, arg_base) = metal.host_buffer(4096).unwrap();
+        let mut backing = vec![0u8; 65536];
+        let backing_buf = metal
+            .wrap_title_memory(backing.as_mut_ptr(), backing.len())
+            .unwrap();
+        let standalone_tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        let aliased_tex = metal
+            .create_texture_over_memory(
+                &backing_buf,
+                backing.as_ptr(),
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+
+        // Slot 0: standalone non-buffer texture UAV (`gpu == 0, texture != 0, is_non_buffer_texture == true`).
+        metal.write_texture(&heap, 0, &standalone_tex, 0.0);
+        // Slot 1: buffer-backed 2D texture UAV (`gpu == 0, texture != 0, is_non_buffer_texture == false`).
+        metal.write_texture(&heap, 1, &aliased_tex, 0.0);
+
+        let w_standalone = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let w_aliased = [HeapRange {
+            start: 1,
+            end: 2,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+
+        fn mk<'a>(
+            heap: &'a super::Heap,
+            pipe: &'a crate::metal::Pipeline,
+            ranges: &'a [HeapRange],
+            indirect: Option<(&'a crate::metal::Buffer, *const u8)>,
+            barrier: BarrierBefore,
+        ) -> Dispatch<'a, Metal> {
+            Dispatch {
+                pipeline: pipe,
+                root: RootArgs::default(),
+                resources: Vec::new(),
+                heaps: Heaps {
+                    resource: Some(heap),
+                    sampler: Option::None,
+                },
+                heap_access: HeapAccess {
+                    all_stages: 0,
+                    all_writes: false,
+                    heap_write_mask: 0,
+                    ranges,
+                    ranges_complete: true,
+                    guest_descriptors: false,
+                    buffer_only: false,
+                    writes_textures: true,
+                    reads_typed_buffers: false,
+                    unbounded_typed_buffers: false,
+                    unbounded_buffers: false,
+                    unbounded_textures: false,
+                    va_aliases: false,
+                    untracked_resources: false,
+                    untracked_writes: false,
+                    root_cbv_reads: &[],
+                },
+                root_heap_views: Option::None,
+                groups: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                indirect,
+                count: Option::None,
+                barrier_before: barrier,
+            }
+        }
+
+        let arg0 = arg_base.cast_const();
+        // SAFETY: offset 64 stays strictly within the 4096-byte shared buffer.
+        let arg64 = unsafe { arg_base.add(64).cast_const() };
+        // SAFETY: offset 128 stays strictly within the 4096-byte shared buffer.
+        let arg128 = unsafe { arg_base.add(128).cast_const() };
+
+        // (a) Mid-pass `BarrierBefore::Aliasing` at `i > 0` MUST stop hoisting at & after it,
+        //     while `i == 0` (before aliasing, or even with `BarrierBefore::Aliasing` at i == 0) still hoists.
+        let d0 = mk(&heap, &p1, &[], Some((&arg_buf, arg0)), BarrierBefore::Aliasing);
+        let d1 = mk(&heap, &p2, &[], Some((&arg_buf, arg64)), BarrierBefore::Aliasing);
+        let d2 = mk(&heap, &p1, &[], Some((&arg_buf, arg128)), BarrierBefore::Title);
+        let mut slots = Vec::new();
+        let active_alias = [
+            (&d0, BarrierBefore::Aliasing),
+            (&d1, BarrierBefore::Aliasing),
+            (&d2, BarrierBefore::Title),
+        ];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_alias, &mut slots),
+            1,
+            "mid-pass BarrierBefore::Aliasing must prevent hoisting dispatches at or after it"
+        );
+        assert_eq!(slots, vec![0, u32::MAX, u32::MAX]);
+
+        // (b) Buffer-backed 2D texture UAV write MUST fail closed in `collect_write_intervals_exact`
+        //     and stop hoisting subsequent indirect dispatches.
+        let d_write_aliased = mk(&heap, &p1, &w_aliased, Option::None, BarrierBefore::None);
+        let d_ind = mk(&heap, &p2, &[], Some((&arg_buf, arg64)), BarrierBefore::Title);
+        let mut intervals = IntervalSet::default();
+        assert!(
+            !collect_write_intervals_exact(&d_write_aliased, &mut intervals),
+            "buffer-backed 2D texture UAV write must fail closed (return false)"
+        );
+        let active_tex_alias = [
+            (&d_write_aliased, BarrierBefore::None),
+            (&d_ind, BarrierBefore::Title),
+        ];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_tex_alias, &mut slots),
+            0,
+            "buffer-backed 2D texture UAV write must stop hoisting subsequent indirect dispatches"
+        );
+        assert_eq!(slots, vec![u32::MAX, u32::MAX]);
+
+        // Positive control: standalone non-buffer texture UAV write does not alias buffer args,
+        // so `collect_write_intervals_exact` succeeds and the following indirect dispatch hoists.
+        let d_write_standalone = mk(&heap, &p1, &w_standalone, Option::None, BarrierBefore::None);
+        let mut intervals_ok = IntervalSet::default();
+        assert!(
+            collect_write_intervals_exact(&d_write_standalone, &mut intervals_ok),
+            "standalone non-buffer texture UAV write must not poison buffer write intervals"
+        );
+        let active_tex_ok = [
+            (&d_write_standalone, BarrierBefore::None),
+            (&d_ind, BarrierBefore::Title),
+        ];
+        assert_eq!(
+            hoist_independent_compute_gates(&active_tex_ok, &mut slots),
+            1,
+            "standalone non-buffer texture UAV write must still allow hoisting subsequent indirect dispatch"
+        );
+        assert_eq!(slots, vec![u32::MAX, 0]);
     }
 }

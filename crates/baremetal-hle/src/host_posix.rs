@@ -33,6 +33,7 @@ mod mf;
 mod mixer;
 mod unwinding;
 mod sync;
+pub use sync::set_wait_flush_hook;
 mod system;
 pub(crate) mod ucrt;
 mod winhttp;

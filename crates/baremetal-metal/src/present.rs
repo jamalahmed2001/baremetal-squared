@@ -818,7 +818,7 @@ impl Metal {
             mtl4.abort_cb(mark);
             return Ok(Some(false));
         };
-        mtl4.ensure_extra_allocations(&extra_allocs);
+        mtl4.ensure_extra_allocations_with_gate(&extra_allocs, &commit_gate);
         if !mtl4.prepare_transient_residency(&target_transient) {
             mtl4.abort_cb(mark);
             return Ok(None);

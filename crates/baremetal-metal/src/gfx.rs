@@ -6480,7 +6480,7 @@ pub(crate) fn flush_mtl4_batch_commit(
     };
 
     // Ensure sticky queue-level residency for non-pool/non-heap allocations (0 commits in steady state).
-    mtl4.ensure_extra_allocations(&batch.extra_allocs);
+    mtl4.ensure_extra_allocations_with_gate(&batch.extra_allocs, &_commit_gate);
     // Commit slot.transient_set ONLY when one-off scratch or overflow TLAB buffers were used.
     if !mtl4.prepare_transient_residency(&batch.transient_ptrs) {
         mtl4.abort_cb(batch.mark);
@@ -9400,7 +9400,7 @@ fn encode_blit_mtl4(
                     }
                     let scratch = depth_scratch?;
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -9430,7 +9430,7 @@ fn encode_blit_mtl4(
                             src_options,
                         );
                     }
-                    crate::mtl4::Mtl4Queue::barrier_stages(
+                    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                         enc,
                         crate::mtl4::STAGE_BLIT,
                         crate::mtl4::STAGE_BLIT,
@@ -9452,6 +9452,7 @@ fn encode_blit_mtl4(
                     }
                     had_any_op = true;
                     had_tex_op = true;
+                    batch.pending_aliasing = true;
                 }
                 BlitOp::CopyBufferToTexture {
                     src,
@@ -9479,7 +9480,7 @@ fn encode_blit_mtl4(
                         continue;
                     };
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -9504,6 +9505,7 @@ fn encode_blit_mtl4(
                     }
                     had_any_op = true;
                     had_tex_op = true;
+                    batch.pending_aliasing = true;
                 }
                 BlitOp::CopyTextureToBuffer {
                     src,
@@ -9531,7 +9533,7 @@ fn encode_blit_mtl4(
                         continue;
                     };
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -9556,6 +9558,7 @@ fn encode_blit_mtl4(
                     }
                     had_any_op = true;
                     had_tex_op = true;
+                    batch.pending_aliasing = true;
                 }
             }
         }
@@ -11806,6 +11809,11 @@ impl ResidencyGate {
         let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
         *guard = false;
         guard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_lock_for_test(&self) -> std::sync::RwLockWriteGuard<'_, bool> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
     }
 }
 
