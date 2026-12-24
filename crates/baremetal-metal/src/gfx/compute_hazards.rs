@@ -946,13 +946,15 @@ struct CachedTypedViewSpan {
 
 const VIEW_SPAN_CACHE_CAP: usize = 131_072;
 const SMALL_TYPED_VIEW_MAX_BYTES: u64 = 1024 * 1024;
+const TYPED_VIEW_BUCKET_SHIFT: u32 = 20; // 1 MiB buckets (small views touch <= 2 buckets)
+const BUCKET_DIRECT_SCAN_MAX_SPAN: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-struct IndexedTypedView {
+struct IndexedViewMeta {
+    alloc_id: u32,
     view_start: u64,
     view_end: u64,
-    alloc_id: u32,
-    view_id: u32,
+    is_large: bool,
 }
 
 #[derive(Default)]
@@ -960,15 +962,80 @@ struct CachedHeapSpanIndex {
     heap_ptr: usize,
     views_version: u64,
     fail_closed: bool,
-    small: Vec<IndexedTypedView>,
-    small_prefix_max_end: Vec<u64>,
-    large: Vec<IndexedTypedView>,
+    by_view_id: Vec<Option<IndexedViewMeta>>,
+    small_buckets: HashMap<u64, Vec<u32>>,
+    large: Vec<u32>,
+}
+
+impl CachedHeapSpanIndex {
+    fn clear_all(&mut self) {
+        self.fail_closed = false;
+        self.by_view_id.clear();
+        self.small_buckets.clear();
+        self.large.clear();
+    }
+
+    #[inline]
+    fn insert_view(&mut self, alloc_id: u32, view_id: u32, view_start: u64, view_end: u64) {
+        let vid = view_id as usize;
+        if vid >= self.by_view_id.len() {
+            self.by_view_id.resize(vid + 1, None);
+        }
+        if self.by_view_id[vid].is_some() {
+            self.remove_view(view_id);
+        }
+        let is_large = view_end.saturating_sub(view_start) > SMALL_TYPED_VIEW_MAX_BYTES;
+        self.by_view_id[vid] = Some(IndexedViewMeta {
+            alloc_id,
+            view_start,
+            view_end,
+            is_large,
+        });
+        if is_large {
+            self.large.push(view_id);
+        } else {
+            let b0 = view_start >> TYPED_VIEW_BUCKET_SHIFT;
+            let b1 = (view_end - 1) >> TYPED_VIEW_BUCKET_SHIFT;
+            self.small_buckets.entry(b0).or_default().push(view_id);
+            if b1 != b0 {
+                self.small_buckets.entry(b1).or_default().push(view_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_view(&mut self, view_id: u32) {
+        let vid = view_id as usize;
+        let Some(meta) = self.by_view_id.get_mut(vid).and_then(Option::take) else {
+            return;
+        };
+        if meta.is_large {
+            if let Some(pos) = self.large.iter().position(|&id| id == view_id) {
+                self.large.swap_remove(pos);
+            }
+        } else {
+            let b0 = meta.view_start >> TYPED_VIEW_BUCKET_SHIFT;
+            let b1 = (meta.view_end - 1) >> TYPED_VIEW_BUCKET_SHIFT;
+            for b in [b0, b1] {
+                if let Some(vec) = self.small_buckets.get_mut(&b) {
+                    if let Some(pos) = vec.iter().position(|&id| id == view_id) {
+                        vec.swap_remove(pos);
+                    }
+                    if vec.is_empty() {
+                        self.small_buckets.remove(&b);
+                    }
+                }
+                if b1 == b0 {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Persistent per-`Metal` cache mapping `Dense` `view_token: u64` -> verified
 /// `MTLTextureTypeTextureBuffer` GPU byte span (`None` = non-typed or unresolvable, fail closed),
-/// plus an augmented sorted interval index (`O(log N + K)` worst-case even with giant >1 MiB
-/// views) rebuilt only when `Dense::views_version()` changes.
+/// plus an `O(1)`-updated `1 MiB`-bucket interval index updated incrementally via `Dense::view_deltas_since`.
 #[derive(Default)]
 struct ViewSpanCache {
     entries: HashMap<u64, Option<CachedTypedViewSpan>>,
@@ -976,6 +1043,23 @@ struct ViewSpanCache {
 }
 
 impl ViewSpanCache {
+    #[inline]
+    fn classify_cached(
+        entries: &mut HashMap<u64, Option<CachedTypedViewSpan>>,
+        token: u64,
+        view: &super::TextureObject,
+    ) -> Option<CachedTypedViewSpan> {
+        if let Some(&cached) = entries.get(&token) {
+            return cached;
+        }
+        if entries.len() >= VIEW_SPAN_CACHE_CAP {
+            entries.clear();
+        }
+        let s = classify_typed_view_span(view);
+        entries.insert(token, s);
+        s
+    }
+
     fn ensure_heap_index(
         &mut self,
         heap: &Heap,
@@ -986,16 +1070,60 @@ impl ViewSpanCache {
         if self.heap_index.heap_ptr == heap_ptr && self.heap_index.views_version == ver {
             return;
         }
+        // Fast path: incremental O(deltas) update when same heap and delta window is intact.
+        if self.heap_index.heap_ptr == heap_ptr
+            && !self.heap_index.fail_closed
+            && let Some(deltas) = dense.view_deltas_since(self.heap_index.views_version)
+        {
+            for &delta in deltas {
+                match delta {
+                    crate::dense::ViewDelta::Attach {
+                        alloc_id,
+                        view_id,
+                        token,
+                    } => {
+                        let Some((alloc, view)) = dense.alloc_and_view(alloc_id, view_id) else {
+                            continue;
+                        };
+                        if alloc.is_texture {
+                            continue;
+                        }
+                        let Some(span) = Self::classify_cached(&mut self.entries, token, view)
+                        else {
+                            self.heap_index.clear_all();
+                            self.heap_index.fail_closed = true;
+                            self.heap_index.views_version = ver;
+                            return;
+                        };
+                        self.heap_index.insert_view(
+                            alloc_id,
+                            view_id,
+                            span.view_start,
+                            span.view_end,
+                        );
+                    }
+                    crate::dense::ViewDelta::Detach { view_id } => {
+                        self.heap_index.remove_view(view_id);
+                    }
+                    crate::dense::ViewDelta::Overflow => {
+                        self.heap_index.clear_all();
+                        self.heap_index.fail_closed = true;
+                        self.heap_index.views_version = ver;
+                        return;
+                    }
+                }
+            }
+            self.heap_index.views_version = ver;
+            return;
+        }
+
+        // Cold path (first pass on heap or >2048 deltas): one-time full index build.
         self.heap_index.heap_ptr = heap_ptr;
         self.heap_index.views_version = ver;
-        self.heap_index.fail_closed = false;
-        self.heap_index.small.clear();
-        self.heap_index.small_prefix_max_end.clear();
-        self.heap_index.large.clear();
+        self.heap_index.clear_all();
 
         let entries_map = &mut self.entries;
-        let small = &mut self.heap_index.small;
-        let large = &mut self.heap_index.large;
+        let heap_idx = &mut self.heap_index;
         let mut fail_closed = false;
         dense.for_each_alloc_id_with_views(|alloc_id, alloc, overflow, views| {
             if alloc.is_texture {
@@ -1006,47 +1134,17 @@ impl ViewSpanCache {
                 return false;
             }
             views.for_each_with_id(|view_id, token, view| {
-                let span = if let Some(&cached) = entries_map.get(&token) {
-                    cached
-                } else {
-                    if entries_map.len() >= VIEW_SPAN_CACHE_CAP {
-                        entries_map.clear();
-                    }
-                    let s = classify_typed_view_span(view);
-                    entries_map.insert(token, s);
-                    s
-                };
-                let Some(span) = span else {
+                let Some(span) = Self::classify_cached(entries_map, token, view) else {
                     fail_closed = true;
                     return false;
                 };
-                let entry = IndexedTypedView {
-                    view_start: span.view_start,
-                    view_end: span.view_end,
-                    alloc_id,
-                    view_id,
-                };
-                if span.view_end - span.view_start > SMALL_TYPED_VIEW_MAX_BYTES {
-                    large.push(entry);
-                } else {
-                    small.push(entry);
-                }
+                heap_idx.insert_view(alloc_id, view_id, span.view_start, span.view_end);
                 true
             })
         });
         if fail_closed {
+            self.heap_index.clear_all();
             self.heap_index.fail_closed = true;
-            self.heap_index.small.clear();
-            self.heap_index.large.clear();
-            return;
-        }
-        small.sort_unstable_by_key(|e| e.view_start);
-        let pmax = &mut self.heap_index.small_prefix_max_end;
-        pmax.reserve(small.len());
-        let mut running_max = 0u64;
-        for e in small.iter() {
-            running_max = running_max.max(e.view_end);
-            pmax.push(running_max);
         }
     }
 }
@@ -1079,12 +1177,11 @@ fn classify_typed_view_span(view: &super::TextureObject) -> Option<CachedTypedVi
 }
 
 /// Visit every live `MTLTextureTypeTextureBuffer` view in `heap` whose GPU byte range overlaps
-/// sorted, non-overlapping `written` intervals in `O(|written| * (log N + K) + |large|)` time.
+/// sorted, non-overlapping `written` intervals in `O(1)` per 1 MiB bucket (+ `|large|`).
 ///
-/// Uses `ViewSpanCache::ensure_heap_index` (rebuilt only when `Dense::views_version()` changes),
-/// avoiding per-barrier linear scans and ObjC message sends. Fails closed (`false`) on non-dense
-/// heaps with live typed views, multi-owner overflow, non-`TypeTextureBuffer` buffer views, or if
-/// `visit` returns `false`.
+/// Maintained incrementally via `Dense::view_deltas_since` (zero per-submit rebuilds/sorts).
+/// Fails closed (`false`) on non-dense heaps with live typed views, multi-owner overflow,
+/// non-`TypeTextureBuffer` buffer views, or if `visit` returns `false`.
 fn for_each_heap_overlapping_typed_views(
     heap: &Heap,
     written: &[(u64, u64)],
@@ -1103,9 +1200,12 @@ fn for_each_heap_overlapping_typed_views(
     if idx.fail_closed {
         return false;
     }
-    for &e in &idx.large {
-        if overlaps_sorted(written, e.view_start, e.view_end) {
-            let Some((alloc, view)) = dense.alloc_and_view(e.alloc_id, e.view_id) else {
+    for &view_id in &idx.large {
+        let Some(meta) = idx.by_view_id.get(view_id as usize).and_then(|m| *m) else {
+            return false;
+        };
+        if overlaps_sorted(written, meta.view_start, meta.view_end) {
+            let Some((alloc, view)) = dense.alloc_and_view(meta.alloc_id, view_id) else {
                 return false;
             };
             if !visit(&alloc.res, view) {
@@ -1113,29 +1213,66 @@ fn for_each_heap_overlapping_typed_views(
             }
         }
     }
-    if idx.small.is_empty() {
+    if idx.small_buckets.is_empty() {
         return true;
     }
     for (wi, &(w_start, w_end)) in written.iter().enumerate() {
         if w_start >= w_end {
             continue;
         }
-        let min_start = w_start.saturating_sub(SMALL_TYPED_VIEW_MAX_BYTES);
-        let lo = idx.small.partition_point(|e| e.view_start <= min_start);
-        let mut i = idx.small.partition_point(|e| e.view_start < w_end);
-        while i > lo && idx.small_prefix_max_end[i - 1] > w_start {
-            i -= 1;
-            let e = idx.small[i];
-            if e.view_end > w_start
-                && (wi == 0
-                    || e.view_start >= written[wi - 1].1
-                    || !overlaps_sorted(&written[..wi], e.view_start, e.view_end))
-            {
-                let Some((alloc, view)) = dense.alloc_and_view(e.alloc_id, e.view_id) else {
-                    return false;
+        let b0 = w_start >> TYPED_VIEW_BUCKET_SHIFT;
+        let b1 = (w_end - 1) >> TYPED_VIEW_BUCKET_SHIFT;
+        if w_end - w_start <= BUCKET_DIRECT_SCAN_MAX_SPAN {
+            for b in b0..=b1 {
+                let Some(bucket) = idx.small_buckets.get(&b) else {
+                    continue;
                 };
-                if !visit(&alloc.res, view) {
-                    return false;
+                for &view_id in bucket {
+                    let Some(meta) = idx.by_view_id.get(view_id as usize).and_then(|m| *m) else {
+                        return false;
+                    };
+                    // Visit each 2-bucket view at most once per `written` interval and once across `written`.
+                    if (b == b0 || (meta.view_start >> TYPED_VIEW_BUCKET_SHIFT) == b)
+                        && meta.view_start < w_end
+                        && meta.view_end > w_start
+                        && (wi == 0
+                            || meta.view_start >= written[wi - 1].1
+                            || !overlaps_sorted(&written[..wi], meta.view_start, meta.view_end))
+                    {
+                        let Some((alloc, view)) = dense.alloc_and_view(meta.alloc_id, view_id)
+                        else {
+                            return false;
+                        };
+                        if !visit(&alloc.res, view) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&b, bucket) in &idx.small_buckets {
+                if b < b0 || b > b1 {
+                    continue;
+                }
+                for &view_id in bucket {
+                    let Some(meta) = idx.by_view_id.get(view_id as usize).and_then(|m| *m) else {
+                        return false;
+                    };
+                    if (b == b0 || (meta.view_start >> TYPED_VIEW_BUCKET_SHIFT) == b)
+                        && meta.view_start < w_end
+                        && meta.view_end > w_start
+                        && (wi == 0
+                            || meta.view_start >= written[wi - 1].1
+                            || !overlaps_sorted(&written[..wi], meta.view_start, meta.view_end))
+                    {
+                        let Some((alloc, view)) = dense.alloc_and_view(meta.alloc_id, view_id)
+                        else {
+                            return false;
+                        };
+                        if !visit(&alloc.res, view) {
+                            return false;
+                        }
+                    }
                 }
             }
         }

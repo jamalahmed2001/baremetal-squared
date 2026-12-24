@@ -92,6 +92,18 @@ struct ViewEntry<V> {
     live_idx: u32,
 }
 
+/// Incremental view-attachment delta recorded by [`Dense`] so downstream interval indices can
+/// update in `O(deltas)` without rescanning all live views on every submit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ViewDelta {
+    Attach { alloc_id: u32, view_id: u32, token: u64 },
+    Detach { view_id: u32 },
+    Overflow,
+}
+
+const VIEW_DELTA_MAX_LEN: usize = 4096;
+const VIEW_DELTA_TRIM_LEN: usize = 2048;
+
 /// Zero-alloc view cursor over the live interned views currently attached to one [`Dense`] allocation.
 pub(crate) struct DenseAllocViews<'a, V> {
     ids: &'a [u32],
@@ -223,6 +235,9 @@ pub(crate) struct Dense<R, V> {
     allocs_with_views: Vec<u32>,
     /// Monotonic version bumped whenever any allocation's `live_views` or `views_overflow` mutates.
     views_version: u64,
+    /// Rolling delta log of view attach/detach/overflow events starting at `view_delta_base_seq`.
+    view_deltas: Vec<ViewDelta>,
+    view_delta_base_seq: u64,
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
     keep_retired: bool,
@@ -261,14 +276,37 @@ impl<R, V> Dense<R, V> {
             retired_ids: Vec::new(),
             allocs_with_views: Vec::new(),
             views_version: 1,
+            view_deltas: Vec::new(),
+            view_delta_base_seq: 1,
             keep_retired,
         }
+    }
+
+    #[inline]
+    fn push_view_delta(&mut self, delta: ViewDelta) {
+        if self.view_deltas.len() >= VIEW_DELTA_MAX_LEN {
+            self.view_deltas.drain(..VIEW_DELTA_TRIM_LEN);
+            self.view_delta_base_seq = self.view_delta_base_seq.wrapping_add(VIEW_DELTA_TRIM_LEN as u64);
+        }
+        self.view_deltas.push(delta);
+        self.views_version = self.view_delta_base_seq.wrapping_add(self.view_deltas.len() as u64);
     }
 
     /// Monotonic generation bumped whenever any live view attaches, detaches, or overflows.
     #[inline]
     pub(crate) fn views_version(&self) -> u64 {
         self.views_version
+    }
+
+    /// Returns incremental [`ViewDelta`]s since `since_version` if still inside the rolling window,
+    /// or `None` if the consumer must perform a one-time full rebuild.
+    #[inline]
+    pub(crate) fn view_deltas_since(&self, since_version: u64) -> Option<&[ViewDelta]> {
+        if since_version < self.view_delta_base_seq || since_version > self.views_version {
+            return None;
+        }
+        let off = (since_version - self.view_delta_base_seq) as usize;
+        self.view_deltas.get(off..)
     }
 
     /// Direct O(1) lookup by `(alloc_id, view_id)` for cached interval indices valid at `views_version()`.
@@ -570,7 +608,7 @@ impl<R, V> Dense<R, V> {
         if became_empty {
             self.remove_alloc_from_with_views(owner);
         }
-        self.views_version = self.views_version.wrapping_add(1);
+        self.push_view_delta(ViewDelta::Detach { view_id });
     }
 
     #[cold]
@@ -597,7 +635,7 @@ impl<R, V> Dense<R, V> {
                 self.ensure_alloc_in_with_views(id);
             }
         }
-        self.views_version = self.views_version.wrapping_add(1);
+        self.push_view_delta(ViewDelta::Overflow);
     }
 
     #[inline]
@@ -620,10 +658,17 @@ impl<R, V> Dense<R, V> {
                 a.live_views.push(view_id);
                 idx
             };
-            let v = self.view_entries[view_id as usize].as_mut().expect("named view");
-            v.owner_alloc = alloc_id;
-            v.live_idx = live_idx;
-            self.views_version = self.views_version.wrapping_add(1);
+            let token = {
+                let v = self.view_entries[view_id as usize].as_mut().expect("named view");
+                v.owner_alloc = alloc_id;
+                v.live_idx = live_idx;
+                v.token
+            };
+            self.push_view_delta(ViewDelta::Attach {
+                alloc_id,
+                view_id,
+                token,
+            });
         } else {
             self.mark_view_multi_owner(view_id, owner, alloc_id);
         }
