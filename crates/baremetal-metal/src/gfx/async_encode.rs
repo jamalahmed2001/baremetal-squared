@@ -105,12 +105,25 @@ fn has_worker_fence_state(queue_id: usize) -> bool {
             .contains_key(&queue_id)
 }
 
+#[inline]
+pub(crate) fn has_worker_fence_state_for(queue_id: usize) -> bool {
+    if WORKER_FENCE_STATE.get().is_none() && WORKER_EVENT_SEQ.get().is_none() {
+        return false;
+    }
+    has_worker_fence_state(queue_id)
+}
+
 #[cfg(test)]
 thread_local! {
     static ASYNC_ENCODE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ASYNC_CB_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ASYNC_CB_COALESCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ASYNC_CB_SAME_QUEUE_MERGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_async_encode_for_test(on: Option<bool>) -> Option<bool> {
+    ASYNC_ENCODE_TEST.with(|c| c.replace(on))
 }
 
 fn async_cb_batch_enabled() -> bool {
@@ -287,6 +300,29 @@ pub(crate) fn enabled() -> bool {
         return override_on;
     }
     env_on
+}
+
+/// Whether Metal 4 submissions offload encoding onto the dedicated FIFO `metal-async-encode`
+/// worker thread (`enabled()` AND `BAREMETAL_METAL4_ASYNC != "0"`, honoring `ASYNC_ENCODE_TEST`).
+pub(crate) fn mtl4_async_enabled() -> bool {
+    if !enabled() {
+        return false;
+    }
+    #[cfg(test)]
+    if ASYNC_ENCODE_TEST.with(|c| c.get()) == Some(true) {
+        return true;
+    }
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    let disabled = *DISABLED
+        .get_or_init(|| std::env::var("BAREMETAL_METAL4_ASYNC").ok().as_deref() == Some("0"));
+    !disabled
+}
+
+/// Records that every async command buffer with serial below `end_serial` has registered its
+/// `Flight` (or been CPU-recovered), unblocking `work_done(mark)`.
+#[inline]
+pub(crate) fn note_committed_serial(end_serial: u64) {
+    ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
 }
 
 /// Fast atomic check for `work_done(mark)`: returns `false` if any command buffer below `mark`
@@ -477,6 +513,7 @@ struct OwnedDraw {
     indirect: Option<(u32, usize)>,
     count: Option<(u32, usize, u32)>,
     pre_frag_heap_read: bool,
+    writes_uav: bool,
 }
 
 struct OwnedRenderPass {
@@ -554,6 +591,7 @@ enum OwnedPass {
     Compute(SliceRange),
     Render(OwnedRenderPass),
     Blit(SliceRange),
+    ClearColorRects(u32),
     Ambient,
 }
 
@@ -1357,8 +1395,10 @@ impl OwnedPassBundle {
                             call: d.call,
                             indirect: d.indirect.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
                             count: d.count.map(|(b, ptr, idx)| (intern.buf(b), ptr as usize, idx)),
-                            pre_frag_heap_read: (d.heap_access.all_stages & STAGE_FIRST != 0)
+                            pre_frag_heap_read: !d.heap_access.ranges_complete
+                                || (d.heap_access.all_stages & STAGE_FIRST != 0)
                                 || d.heap_access.ranges.iter().any(|r| !r.fragment && r.start < r.end),
+                            writes_uav: parallel_submit::heap_access_may_write_uav(&d.heap_access),
                         };
                         intern.draws.push(item);
                     }
@@ -1495,11 +1535,15 @@ impl OwnedPassBundle {
                     }));
                     owned_plans.push(None);
                 }
+                Pass::ClearColorRects { target, .. } => {
+                    owned_passes.push(OwnedPass::ClearColorRects(intern.tex(target)));
+                    owned_plans.push(None);
+                }
                 Pass::Ambient(_) => {
                     owned_passes.push(OwnedPass::Ambient);
                     owned_plans.push(None);
                 }
-                _ => unreachable!("only Compute/Render/Blit/Ambient routed to async encode"),
+                _ => unreachable!("only Compute/Render/Blit/ClearColorRects/Ambient routed to async encode"),
             }
         }
 
@@ -1617,6 +1661,8 @@ impl OwnedPassBundle {
                             },
                             heap_access: HeapAccess {
                                 all_stages: if d.pre_frag_heap_read { STAGE_FIRST } else { 0 },
+                                all_writes: d.writes_uav,
+                                ranges_complete: !d.writes_uav,
                                 ..HeapAccess::default()
                             },
                             resources: scratch
@@ -1750,6 +1796,11 @@ impl OwnedPassBundle {
                     }
                     Pass::Blit(ops)
                 }
+                OwnedPass::ClearColorRects(tex_idx) => Pass::ClearColorRects {
+                    target: &self.textures[*tex_idx as usize],
+                    color: [0.0; 4],
+                    rects: &[],
+                },
                 OwnedPass::Ambient => Pass::Blit(scratch.take_blit_vec()),
             });
         }
@@ -1881,10 +1932,180 @@ struct AsyncSignalEvent {
     wait_seq: u64,
 }
 
+pub(super) struct Mtl4EnqueueParams {
+    pub(super) dev: SendObj<dyn MTLDevice>,
+    pub(super) default_depth: SendObj<dyn MTLDepthStencilState>,
+    pub(super) gates_pso: Option<SendObj<dyn MTLComputePipelineState>>,
+    pub(super) guest_kernels: Option<[SendObj<dyn MTLComputePipelineState>; 3]>,
+    pub(super) depth_scratch: Option<SendObj<dyn MTLBuffer>>,
+    pub(super) pool_set_ids: Arc<FastSet<usize>>,
+    pub(super) heap_sets: Vec<SendObj<dyn MTLResidencySet>>,
+    pub(super) rt_set: Option<SendObj<dyn MTLResidencySet>>,
+    pub(super) rt_ring_idx: Option<usize>,
+    pub(super) hazard_untracked: bool,
+    pub(super) trace_fails: bool,
+    pub(super) max_batch_passes: usize,
+    pub(super) batch_enabled: bool,
+    pub(super) render_on: bool,
+    pub(super) gate_dispatches: Arc<AtomicU64>,
+    pub(super) queue_id: usize,
+    pub(super) queue_ordered: bool,
+    pub(super) mtl4_inner: Arc<Mutex<crate::mtl4::Mtl4QueueInner>>,
+    pub(super) order_event: SendObj<dyn MTLSharedEvent>,
+    pub(super) serial: u64,
+    pub(super) end_serial: u64,
+    pub(super) prior_order_seq: u64,
+    pub(super) order_seq: u64,
+    pub(super) m3_epoch: u64,
+    pub(super) incoming_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    pub(super) signal_pairs: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    pub(super) title_signals_count: usize,
+    pub(super) signal_error: Option<String>,
+    pub(super) prepared_renders: Vec<Option<super::PreparedRender>>,
+    pub(super) prepared_clears: Vec<Option<super::PreparedClearRect>>,
+    pub(super) guest: Vec<guest::Pending>,
+}
+
+struct AsyncMtl4Job {
+    params: Mtl4EnqueueParams,
+    bundle: OwnedPassBundle,
+}
+
+struct AsyncMtl4SignalEvent {
+    mtl4_inner: Arc<Mutex<crate::mtl4::Mtl4QueueInner>>,
+    event: SendObj<dyn MTLSharedEvent>,
+    val: u64,
+}
+
 enum WorkerMsg {
     Job(AsyncJob),
     SignalEvent(AsyncSignalEvent),
+    Mtl4Job(Box<AsyncMtl4Job>),
+    Mtl4SignalEvent(AsyncMtl4SignalEvent),
     Flush,
+}
+
+/// Enqueues a Metal 4 submission onto the dedicated FIFO `metal-async-encode` worker thread
+/// with ZERO `Mtl4QueueInner` mutex locks on `TITLE`.
+pub(super) fn enqueue_mtl4_job(
+    params: Mtl4EnqueueParams,
+    passes: &[Pass<'_, Metal>],
+    compute_plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
+) -> Result<(), SubmitFailure> {
+    let bundle = if passes.is_empty() {
+        OwnedPassBundle::empty()
+    } else {
+        OwnedPassBundle::capture(passes, compute_plans)
+    };
+    let queue_id = params.queue_id;
+    {
+        let (lock, _) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
+        ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+    }
+    add_queued_for_queue(queue_id, 1);
+    let tx = worker_tx();
+    let msg = WorkerMsg::Mtl4Job(Box::new(AsyncMtl4Job { params, bundle }));
+    if let Err(mpsc::SendError(WorkerMsg::Mtl4Job(job))) = tx.send(msg) {
+        sub_queued_for_queue(queue_id, 1);
+        let (lock, cv) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+        if *pending == 0 {
+            cv.notify_all();
+        }
+        let mut owed_fills = Vec::new();
+        for pass in passes {
+            if let Pass::Blit(ops) = pass {
+                for op in ops {
+                    if let BlitOp::Fill { dst, len, value } = op {
+                        owed_fills.push((
+                            dst.0.buf.clone(),
+                            dst.1 as usize - dst.0.base as usize,
+                            *len,
+                            *value,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut events = Vec::with_capacity(job.params.signal_pairs.len() + 1);
+        if job.params.order_seq > 0 {
+            events.push((job.params.order_event.0, job.params.order_seq));
+        }
+        events.extend(job.params.signal_pairs.into_iter().map(|(e, v)| (e.0, v)));
+        let owed = Arc::new(Owed::from_fills(
+            events,
+            owed_fills,
+            job.params.title_signals_count,
+        ));
+        owed.recover();
+        owed.completed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+            owed.pay_refund();
+        }
+        note_committed_serial(job.params.end_serial);
+        return Err(SubmitFailure::uncommitted("async encode worker stopped"));
+    }
+    Ok(())
+}
+
+/// Non-blocking async fast path for [`Queue::signal_event_gpu`] on a Metal 4 queue: enqueues an
+/// ordered GPU event signal onto the single FIFO `metal-async-encode` worker (flushing the queue's
+/// open MTL4 batch first) so `hw_rt_order_after_queue` never stalls `TITLE` in `drain()` mid-frame.
+pub(crate) fn try_enqueue_mtl4_signal_event(
+    queue: &Queue,
+    event: &ProtocolObject<dyn MTLSharedEvent>,
+    val: u64,
+) -> Option<crate::metal::SignalEventOutcome> {
+    if !mtl4_async_enabled() || queue.fence_started() {
+        return None;
+    }
+    let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+    if has_worker_fence_state_for(queue_id) {
+        return None;
+    }
+    let mtl4_inner = {
+        let mtl4_ref = queue.5.borrow();
+        let mtl4_q = mtl4_ref.as_ref()?;
+        let target = queue.3.get();
+        let mtl4_owns_tip = target > 0
+            && target == mtl4_q.queued_order_seq()
+            && mtl4_q.queued_m3_epoch() == queue.m3_submit_epoch();
+        if !mtl4_owns_tip {
+            return None;
+        }
+        if queue.2.signaledValue() >= target {
+            return Some(crate::metal::SignalEventOutcome::AlreadyIdle);
+        }
+        mtl4_q.clone_inner_arc()
+    };
+    {
+        let (lock, _) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
+        ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+    }
+    let tx = worker_tx();
+    let msg = WorkerMsg::Mtl4SignalEvent(AsyncMtl4SignalEvent {
+        mtl4_inner,
+        event: SendObj(event.retain()),
+        val,
+    });
+    if tx.send(msg).is_err() {
+        let (lock, cv) = idle_sync();
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        ASYNC_PENDING.store(*pending, AtomicOrdering::Release);
+        if *pending == 0 {
+            cv.notify_all();
+        }
+        return Some(crate::metal::SignalEventOutcome::Failed);
+    }
+    Some(crate::metal::SignalEventOutcome::Signaled)
 }
 
 /// Non-blocking async fast path for [`Queue::signal_event_gpu`]: enqueues an ordered GPU event
@@ -2063,6 +2284,12 @@ fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
                         WorkerMsg::SignalEvent(sig) => {
                             run_signal_event_job(sig, &mut single_ctx, &mut open_cbs);
                         }
+                        WorkerMsg::Mtl4Job(job) => {
+                            run_mtl4_job(job, &mut single_ctx, &mut open_cbs);
+                        }
+                        WorkerMsg::Mtl4SignalEvent(sig) => {
+                            run_mtl4_signal_event_job(sig, &mut single_ctx, &mut open_cbs);
+                        }
                         WorkerMsg::Job(job) => {
                             let job_qid = job.queue_id;
                             handle_async_job(
@@ -2103,6 +2330,200 @@ fn worker_tx() -> &'static mpsc::SyncSender<WorkerMsg> {
             .expect("spawn metal-async-encode worker thread");
         tx
     })
+}
+
+fn run_mtl4_signal_event_job(
+    sig: AsyncMtl4SignalEvent,
+    single_ctx: &mut EncodeContext,
+    open_cbs: &mut HashMap<usize, OpenBatchCb>,
+) {
+    let _pool = SubmitPool::push();
+    if !open_cbs.is_empty() {
+        let qids: Vec<usize> = open_cbs.keys().copied().collect();
+        for qid in qids {
+            if let Some(open) = open_cbs.remove(&qid) {
+                commit_open_cb(qid, open, single_ctx);
+            }
+        }
+    }
+    let AsyncMtl4SignalEvent {
+        mtl4_inner,
+        event,
+        val,
+    } = sig;
+    let mut inner = mtl4_inner.lock().unwrap_or_else(|e| e.into_inner());
+    let qid_serial = if inner.has_open_batch() {
+        let qs = inner.open_batch.as_ref().map(|b| (b.queue_id, b.serial));
+        let _ = super::flush_mtl4_batch_commit(&mut inner);
+        qs
+    } else {
+        None
+    };
+    if RESIDENCY.changes().is_some() {
+        inner.signal_event(&event.0, val);
+    } else {
+        raise_at_least(&event.0, val);
+    }
+    drop(inner);
+    if let Some((qid, serial)) = qid_serial {
+        crate::mtl4::unregister_open_batch_queue(qid, serial);
+    }
+}
+
+fn run_mtl4_job(
+    job: Box<AsyncMtl4Job>,
+    single_ctx: &mut EncodeContext,
+    open_cbs: &mut HashMap<usize, OpenBatchCb>,
+) {
+    let _pool = SubmitPool::push();
+    // Flush any M3 open CBs first so mixed M3->MTL4 transitions never stall.
+    if !open_cbs.is_empty() {
+        let qids: Vec<usize> = open_cbs.keys().copied().collect();
+        for qid in qids {
+            if let Some(open) = open_cbs.remove(&qid) {
+                commit_open_cb(qid, open, single_ctx);
+            }
+        }
+    }
+    let AsyncMtl4Job { params, bundle } = *job;
+    let Mtl4EnqueueParams {
+        dev,
+        default_depth,
+        gates_pso,
+        guest_kernels,
+        depth_scratch,
+        pool_set_ids,
+        heap_sets,
+        rt_set,
+        rt_ring_idx,
+        hazard_untracked,
+        trace_fails,
+        max_batch_passes,
+        batch_enabled,
+        render_on,
+        gate_dispatches,
+        queue_id,
+        queue_ordered,
+        mtl4_inner,
+        order_event,
+        serial,
+        end_serial,
+        prior_order_seq,
+        order_seq,
+        m3_epoch,
+        incoming_waits,
+        signal_pairs,
+        title_signals_count,
+        signal_error,
+        mut prepared_renders,
+        mut prepared_clears,
+        guest,
+    } = params;
+
+    let heap_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> =
+        heap_sets.into_iter().map(SendObj::into_inner).collect();
+    let rt_set = rt_set.map(SendObj::into_inner);
+    let incoming_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> = incoming_waits
+        .into_iter()
+        .map(|(e, v)| (e.into_inner(), v))
+        .collect();
+    let signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> = signal_pairs
+        .into_iter()
+        .map(|(e, v)| (e.into_inner(), v))
+        .collect();
+    let guest_kernel_refs = guest_kernels
+        .as_ref()
+        .map(|[a, b, c]| [&*a.0, &*b.0, &*c.0]);
+
+    WORKER_REBUILD.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut compute_storage = bundle.build_compute_storage(&mut scratch);
+        let mut passes = bundle.build_passes(&compute_storage, &mut scratch);
+        let plans = bundle.build_plans(&compute_storage);
+
+        let ctx = super::Mtl4ExecContext {
+            dev: &dev.0,
+            default_depth: &default_depth.0,
+            gates_pso: gates_pso.as_ref().map(|p| &*p.0),
+            guest_kernels: guest_kernel_refs,
+            depth_scratch: depth_scratch.as_ref().map(|b| &*b.0),
+            pool_set_ids: &pool_set_ids,
+            heap_sets: &heap_sets,
+            rt_set: rt_set.as_ref(),
+            rt_ring_idx,
+            hazard_untracked,
+            trace_fails,
+            max_batch_passes,
+            batch_enabled,
+            render_on,
+            gate_dispatches: &gate_dispatches,
+            interp_inputs: None,
+        };
+        let input = super::Mtl4ExecInput {
+            queue_id,
+            queue_ordered,
+            mtl4_arc: &mtl4_inner,
+            order_event: order_event.into_inner(),
+            reserved_serial: Some((serial, end_serial)),
+            reserved_order: Some((prior_order_seq, order_seq)),
+            m3_epoch,
+            incoming_waits,
+            signal_pairs,
+            sync_signals: None,
+            title_signals_count,
+            signal_error,
+            passes: &passes,
+            compute_plans: &plans,
+            prepared_renders: &mut prepared_renders,
+            prepared_clears: &mut prepared_clears,
+            guest,
+        };
+
+        if let super::Mtl4ExecOutcome::Fallback {
+            guest: failed_guest,
+            order_event: failed_order_event,
+            signal_pairs: failed_signals,
+        } = super::execute_mtl4_submission(&ctx, input, None)
+        {
+            // Fail-closed worker recovery: CPU-recover owed fills, queue order event, and title
+            // signals, then advance `ASYNC_COMMITTED_SERIAL` so nothing can wedge.
+            let mut owed_fills = Vec::new();
+            for pass in &passes {
+                if let Pass::Blit(ops) = pass {
+                    for op in ops {
+                        if let BlitOp::Fill { dst, len, value } = op {
+                            owed_fills.push((
+                                dst.0.buf.clone(),
+                                dst.1 as usize - dst.0.base as usize,
+                                *len,
+                                *value,
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut events = Vec::with_capacity(failed_signals.len() + 1);
+            if order_seq > 0 {
+                events.push((failed_order_event, order_seq));
+            }
+            events.extend(failed_signals);
+            let owed = Arc::new(Owed::from_fills(events, owed_fills, title_signals_count));
+            owed.recover();
+            owed.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                owed.pay_refund();
+            }
+            drop(failed_guest);
+            note_committed_serial(end_serial);
+        }
+
+        drop(plans);
+        scratch.reclaim_passes(&mut passes);
+        scratch.reclaim_compute(&mut compute_storage);
+        return_recycled_bundle(bundle);
+        sub_queued_for_queue(queue_id, 1);
+    });
 }
 
 fn run_signal_event_job(
@@ -5241,5 +5662,603 @@ mod tests {
         );
         assert_eq!(get(1, 0), 82);
         assert_eq!(get(1, N - 1), 82);
+    }
+
+    struct Mtl4AsyncTestGuard {
+        prev_async: Option<bool>,
+    }
+
+    impl Mtl4AsyncTestGuard {
+        fn new(render: bool, batch: bool) -> Self {
+            let prev_async = set_async_encode_for_test(Some(true));
+            crate::mtl4::set_mtl4_for_test(Some(true));
+            crate::mtl4::set_mtl4_render_for_test(Some(render));
+            crate::mtl4::set_mtl4_batch_for_test(Some(batch));
+            Self { prev_async }
+        }
+    }
+
+    impl Drop for Mtl4AsyncTestGuard {
+        fn drop(&mut self) {
+            drain();
+            crate::gfx::flush_other_mtl4_open_batches_by_id(0);
+            crate::mtl4::set_mtl4_batch_for_test(None);
+            crate::mtl4::set_mtl4_render_for_test(None);
+            crate::mtl4::set_mtl4_for_test(None);
+            set_async_encode_for_test(self.prev_async);
+        }
+    }
+
+    #[test]
+    fn mtl4_async_encode_merges_open_batch_and_completes_on_apple9() {
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            TextureDesc,
+        };
+
+        let Some(m) = Metal::new().ok() else { return };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets();
+        let _guard = Mtl4AsyncTestGuard::new(true, true);
+
+        let q = m.create_queue().expect("queue");
+        let fence = m.create_fence(0).expect("fence");
+        let (src, src_base) = m.host_buffer(64).expect("src");
+        let (mid, mid_base) = m.host_buffer(64).expect("mid");
+        let (dst, dst_base) = m.host_buffer(64).expect("dst");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+
+        // SAFETY: freshly allocated 64-byte shared host buffers.
+        unsafe {
+            std::ptr::write_bytes(src_base, 0x5A, 64);
+            std::ptr::write_bytes(mid_base, 0, 64);
+            std::ptr::write_bytes(dst_base, 0, 64);
+        }
+
+        let subs_before = crate::mtl4::submissions();
+        let m3_before = q.m3_submit_epoch();
+
+        // Submit 1 (no signals): enqueues `Mtl4Job`, stays open in `OpenBatch`.
+        let p1 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&mid, mid_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &p1,
+                signals: &[],
+            },
+        )
+        .expect("async mtl4 submit 1");
+
+        // Submit 2 (render clear + dependent copy + signal): merges into the same `OpenBatch`.
+        let p2 = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt,
+                    clear: Some([0.0, 0.0, 1.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&mid, mid_base),
+                dst: (&dst, dst_base),
+                len: 64,
+            }]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &p2,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .expect("async mtl4 submit 2");
+
+        // `Metal::wait` drains async encode + flushes open MTL4 batches immediately.
+        assert!(m.wait(&fence, 1, 5_000), "async MTL4 merged batch did not complete");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+        assert_eq!(
+            crate::mtl4::submissions(),
+            subs_before + 1,
+            "two consecutive async MTL4 submits must merge into 1 committed CB"
+        );
+
+        // SAFETY: GPU finished; shared host buffer is readable.
+        let out = unsafe { std::slice::from_raw_parts(dst_base, 64) };
+        assert!(out.iter().all(|&b| b == 0x5A), "got {:?}", &out[..8]);
+        let mut px = vec![0u8; 4 * 4 * 4];
+        m.read_texture(&rt, 0, 0, &mut px, 16, 0);
+        assert_eq!(&px[..4], &[0, 0, 255, 255], "async MTL4 render clear must produce blue");
+    }
+
+    #[test]
+    fn mtl4_async_encode_cross_queue_wait_and_m3_fallback_order() {
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            TextureDesc,
+        };
+
+        let Some(m) = Metal::new().ok() else { return };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets();
+        let _guard = Mtl4AsyncTestGuard::new(true, true);
+
+        let q1 = m.create_queue().expect("q1");
+        let q2 = m.create_queue().expect("q2");
+        let f1 = m.create_fence(0).expect("f1");
+        let f2 = m.create_fence(0).expect("f2");
+        let f3 = m.create_fence(0).expect("f3");
+
+        let (a, a_base) = m.host_buffer(64).expect("a");
+        let (b, b_base) = m.host_buffer(64).expect("b");
+        let (c, c_base) = m.host_buffer(64).expect("c");
+        let (d, d_base) = m.host_buffer(64).expect("d");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+
+        // SAFETY: freshly allocated 64-byte shared host buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0xCC, 64);
+            std::ptr::write_bytes(b_base, 0, 64);
+            std::ptr::write_bytes(c_base, 0, 64);
+            std::ptr::write_bytes(d_base, 0, 64);
+        }
+
+        // 1. Cross-queue wait: q1 async MTL4 (open batch) -> q2 async MTL4 waits f1=1 -> zero deadlock.
+        let p_q1 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&a, a_base),
+            dst: (&b, b_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &p_q1,
+                signals: &[(&f1, 1)],
+            },
+        )
+        .expect("q1 async mtl4");
+
+        let p_q2 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&b, b_base),
+            dst: (&c, c_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q2,
+            &PassSubmission {
+                waits: &[(&f1, 1)],
+                passes: &p_q2,
+                signals: &[(&f2, 1)],
+            },
+        )
+        .expect("q2 async mtl4");
+
+        assert!(m.wait(&f2, 1, 5_000), "cross-queue async MTL4 wait timed out");
+        // SAFETY: GPU completed f2=1.
+        let out_c = unsafe { std::slice::from_raw_parts(c_base, 64) };
+        assert!(out_c.iter().all(|&x| x == 0xCC), "cross-queue copy mismatch: {:?}", &out_c[..8]);
+
+        // 2. Async MTL4 -> M3 fallback ordering -> async MTL4 re-entry on q1.
+        // SAFETY: GPU idle on q1 after wait above.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0x33, 64);
+            std::ptr::write_bytes(b_base, 0, 64);
+            std::ptr::write_bytes(c_base, 0, 64);
+            std::ptr::write_bytes(d_base, 0, 64);
+        }
+        let m3_before = q1.m3_submit_epoch();
+        let p_m4 = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&a, a_base),
+            dst: (&b, b_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &p_m4,
+                signals: &[],
+            },
+        )
+        .expect("q1 async mtl4 before fallback");
+
+        // Force M3 fallback via render pass with MTL4 render disabled: must drain + flush q1 first!
+        crate::mtl4::set_mtl4_render_for_test(Some(false));
+        let p_m3 = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt,
+                    clear: Some([1.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&b, b_base),
+                dst: (&c, c_base),
+                len: 64,
+            }]),
+        ];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &p_m3,
+                signals: &[],
+            },
+        )
+        .expect("q1 M3 fallback");
+        assert!(
+            q1.m3_submit_epoch() > m3_before,
+            "M3 fallback must bump m3_submit_epoch"
+        );
+
+        // Re-enter async MTL4 on q1: must wait for M3 work before copying c -> d.
+        crate::mtl4::set_mtl4_render_for_test(Some(true));
+        let p_reenter = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&c, c_base),
+            dst: (&d, d_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q1,
+            &PassSubmission {
+                waits: &[],
+                passes: &p_reenter,
+                signals: &[(&f3, 1)],
+            },
+        )
+        .expect("q1 async mtl4 re-entry");
+
+        assert!(m.wait(&f3, 1, 5_000), "async MTL4 -> M3 -> async MTL4 chain timed out");
+        // SAFETY: GPU completed f3=1.
+        let out_d = unsafe { std::slice::from_raw_parts(d_base, 64) };
+        assert!(out_d.iter().all(|&x| x == 0x33), "ordering mismatch across M3 fallback: {:?}", &out_d[..8]);
+    }
+
+    #[test]
+    fn mtl4_async_encode_preserves_writes_uav_and_clear_color_rects_round_trip() {
+        use crate::backend::HeapRange;
+        use crate::resources::{
+            ClearRect, ColorTarget, Draw, DrawCall, DrawState, Format, GraphicsBackend as _, Pass,
+            PassSubmission, RenderPass, TextureDesc, Topology,
+        };
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let Some(m) = Metal::new().ok() else { return };
+        let m = m.with_heap_sets();
+
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint i [[vertex_id]]) {
+                        return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }
+                    fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+                "#,
+                ),
+                None,
+            )
+            .expect("msl");
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(&library.newFunctionWithName(&NSString::from_str("v")).unwrap()));
+        desc.setFragmentFunction(Some(&library.newFunctionWithName(&NSString::from_str("f")).unwrap()));
+        // SAFETY: color attachment 0 always exists on a fresh descriptor.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let rp_pipe = RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&desc)
+                .expect("pso"),
+        );
+
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        rt_desc.render_target = true;
+        let tex = m.create_texture(&rt_desc).expect("tex");
+        assert_ne!(tex.root_ptr, 0, "real texture must carry non-zero root_ptr");
+
+        let mk_draw = |heap_access| Draw {
+            pipeline: &rp_pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps {
+                resource: None,
+                sampler: None,
+            },
+            heap_access,
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        };
+        let uav_range = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let clean_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            ..HeapAccess::default()
+        };
+        let uav_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &uav_range,
+            ranges_complete: true,
+            ..HeapAccess::default()
+        };
+        let incomplete_access = HeapAccess::default();
+        let rects = [ClearRect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        }];
+
+        let passes = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &tex,
+                    clear: None,
+                }],
+                depth: None,
+                draws: vec![mk_draw(clean_access)],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &tex,
+                    clear: None,
+                }],
+                depth: None,
+                draws: vec![mk_draw(uav_access)],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &tex,
+                    clear: None,
+                }],
+                depth: None,
+                draws: vec![mk_draw(incomplete_access)],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::ClearColorRects {
+                target: &tex,
+                color: [1.0, 0.0, 0.0, 1.0],
+                rects: &rects,
+            },
+        ];
+        let mut plans = [None, None, None, None];
+        let bundle = OwnedPassBundle::capture(&passes, &mut plans);
+        let mut scratch = RebuildScratch::new();
+        let compute_storage = bundle.build_compute_storage(&mut scratch);
+        let rebuilt = bundle.build_passes(&compute_storage, &mut scratch);
+
+        match &rebuilt[0] {
+            Pass::Render(rp) => {
+                assert!(
+                    !parallel_submit::render_pass_writes_uav(rp),
+                    "clean UAV-free draw must preserve writes_uav=false across OwnedPassBundle"
+                );
+                assert!(
+                    super::render_allows_rr_frag_wait(rp),
+                    "clean UAV-free draw must preserve Fragment->Fragment TBDR overlap"
+                );
+            }
+            _ => panic!("expected Pass::Render at 0"),
+        }
+        match &rebuilt[1] {
+            Pass::Render(rp) => {
+                assert!(
+                    parallel_submit::render_pass_writes_uav(rp),
+                    "UAV-writing draw must preserve writes_uav=true across OwnedPassBundle"
+                );
+                assert!(
+                    !super::render_allows_rr_frag_wait(rp),
+                    "UAV-writing draw must block Fragment->Fragment shortcut"
+                );
+            }
+            _ => panic!("expected Pass::Render at 1"),
+        }
+        match &rebuilt[2] {
+            Pass::Render(rp) => {
+                assert!(
+                    parallel_submit::render_pass_writes_uav(rp),
+                    "incomplete HeapAccess must fail closed with writes_uav=true"
+                );
+                assert!(
+                    !super::render_allows_rr_frag_wait(rp),
+                    "incomplete HeapAccess must block Fragment->Fragment shortcut"
+                );
+            }
+            _ => panic!("expected Pass::Render at 2"),
+        }
+        match &rebuilt[3] {
+            Pass::ClearColorRects { target, .. } => {
+                assert_eq!(
+                    Retained::as_ptr(&target.tex),
+                    Retained::as_ptr(&tex.tex),
+                    "ClearColorRects must preserve target texture across OwnedPassBundle"
+                );
+                assert_eq!(
+                    target.root_ptr, tex.root_ptr,
+                    "Texture::shallow_snapshot must preserve root_ptr for O(1) extra_ids dedup"
+                );
+            }
+            _ => panic!("expected Pass::ClearColorRects at 3"),
+        }
+        drop(rebuilt);
+        drop(compute_storage);
+        return_recycled_bundle(bundle);
+
+        // Live GPU execution of ClearColorRects through async MTL4 when available.
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let _guard = Mtl4AsyncTestGuard::new(true, true);
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("done");
+        let clear_bg = Pass::Render(RenderPass {
+            color: vec![ColorTarget {
+                texture: &tex,
+                clear: Some([0.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        });
+        let clear_rect = Pass::ClearColorRects {
+            target: &tex,
+            color: [1.0, 0.0, 0.0, 1.0],
+            rects: &rects,
+        };
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[clear_bg, clear_rect],
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("async mtl4 ClearColorRects");
+        assert!(m.wait(&done, 1, 5_000), "async mtl4 ClearColorRects timed out");
+        let mut out = vec![0u8; 8 * 8 * 4];
+        m.read_texture(&tex, 0, 0, &mut out, 8 * 4, 0);
+        assert_eq!(&out[0..4], &[255, 0, 0, 255], "top-left rect pixel must be red");
+        let far = (5 * 8 + 5) * 4;
+        assert_eq!(
+            &out[far..far + 4],
+            &[0, 0, 0, 255],
+            "pixel outside ClearColorRects must stay black"
+        );
+    }
+
+    #[test]
+    fn mtl4_async_encode_signal_event_gpu_ordering() {
+        use crate::metal::SignalEventOutcome;
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let Some(m) = Metal::new().ok() else { return };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets();
+        let _guard = Mtl4AsyncTestGuard::new(true, true);
+
+        let q = m.create_queue().expect("queue");
+        let gate = m.create_fence(0).expect("gate");
+        let done = m.create_fence(0).expect("done");
+        let ev = m.dev.newSharedEvent().expect("shared event");
+        let (src, src_base) = m.host_buffer(64).expect("src");
+        let (dst, dst_base) = m.host_buffer(64).expect("dst");
+
+        // SAFETY: freshly allocated 64-byte shared host buffers.
+        unsafe {
+            std::ptr::write_bytes(src_base, 0x7E, 64);
+            std::ptr::write_bytes(dst_base, 0, 64);
+        }
+
+        let m3_before = q.m3_submit_epoch();
+        let copy = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&dst, dst_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[(&gate, 1)],
+                passes: &copy,
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("gated async mtl4 submit");
+
+        // Non-blocking async MTL4 `signal_event_gpu`: must return immediately and stay ordered
+        // strictly behind the gated copy on MTL4 (zero M3 fallback).
+        let t0 = std::time::Instant::now();
+        let outcome = q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 1);
+        assert_eq!(outcome, SignalEventOutcome::Signaled);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "async MTL4 signal_event_gpu must not stall TITLE waiting on gated work"
+        );
+        assert_eq!(
+            ev.signaledValue(),
+            0,
+            "event must not fire before gated prior MTL4 work executes"
+        );
+
+        m.signal(&gate, 1);
+        assert!(
+            ev.waitUntilSignaledValue_timeoutMS(1, 5_000),
+            "async MTL4 signal_event_gpu did not raise event after gate opened"
+        );
+        assert!(m.wait(&done, 1, 5_000), "gated async MTL4 copy did not complete");
+        drain();
+        assert_eq!(q.m3_submit_epoch(), m3_before, "signal_event_gpu must stay on MTL4");
+
+        // SAFETY: GPU completed done=1.
+        let out = unsafe { std::slice::from_raw_parts(dst_base, 64) };
+        assert!(out.iter().all(|&b| b == 0x7E), "got {:?}", &out[..8]);
+
+        // Once all prior MTL4 work has landed, `signal_event_gpu` reports AlreadyIdle.
+        assert_eq!(
+            q.signal_event_gpu(ProtocolObject::from_ref(&*ev), 2),
+            SignalEventOutcome::AlreadyIdle
+        );
     }
 }

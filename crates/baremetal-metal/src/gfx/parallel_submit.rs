@@ -930,7 +930,7 @@ impl Metal {
         }
         if total_gates != 0 {
             self.gate_dispatches
-                .set(self.gate_dispatches.get() + total_gates);
+                .fetch_add(total_gates, std::sync::atomic::Ordering::Relaxed);
         }
         self.committed.set(self.committed.get() + num_chunks as u64);
 
@@ -3064,7 +3064,7 @@ fn tbdr_after_render_encoded(
 
 /// Pure fail-closed UAV-write predicate for a draw's descriptor-heap access.
 #[inline]
-fn heap_access_may_write_uav(access: &HeapAccess<'_>) -> bool {
+pub(super) fn heap_access_may_write_uav(access: &HeapAccess<'_>) -> bool {
     !access.ranges_complete
         || access.all_writes
         || access.ranges.iter().any(|r| r.writes)

@@ -149,7 +149,8 @@ pub struct Metal {
     /// The set of the title's pool buffers, made when the first one is.
     pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Allocation pointers currently resident in `pool_set` (O(1) dedup for Metal 4 `extra_set`).
-    pub(crate) pool_set_ids: std::cell::RefCell<baremetal_core::fast_hash::HashSet<usize>>,
+    pub(crate) pool_set_ids:
+        std::cell::RefCell<std::sync::Arc<baremetal_core::fast_hash::HashSet<usize>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -213,7 +214,7 @@ pub struct Metal {
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     pub(crate) guest: crate::gfx::guest::Translator,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
-    pub(crate) gate_dispatches: std::cell::Cell<u64>,
+    pub(crate) gate_dispatches: std::sync::Arc<AtomicU64>,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
     /// largest record each let run and each stopped (`gfx.rs`, `GATE`), logged once a second.
     #[allow(clippy::type_complexity)]
@@ -441,7 +442,7 @@ impl Metal {
     /// How many dispatches have gated `ExecuteIndirect` records so far: one for each record of a
     /// compute pass, one for all the records of a render pass.
     pub fn gate_dispatches(&self) -> u64 {
-        self.gate_dispatches.get()
+        self.gate_dispatches.load(Ordering::Relaxed)
     }
 
     pub fn residency_counts(&self) -> ResidencyCounts {
@@ -696,6 +697,13 @@ impl Queue {
         val: u64,
     ) -> SignalEventOutcome {
         if crate::mtl4::mtl4_enabled() && self.5.borrow().is_some() {
+            if crate::gfx::async_encode::mtl4_async_enabled()
+                && !self.fence_started()
+                && let Some(outcome) =
+                    crate::gfx::async_encode::try_enqueue_mtl4_signal_event(self, event, val)
+            {
+                return outcome;
+            }
             if let Some(outcome) = objc2::rc::autoreleasepool(|_| {
                 if crate::gfx::async_encode::enabled() {
                     crate::gfx::async_encode::drain();
@@ -2098,8 +2106,9 @@ impl ComputeBackend for Metal {
             }
             set.commit();
             let mut ids = self.pool_set_ids.borrow_mut();
+            let set_ids = std::sync::Arc::make_mut(&mut *ids);
             for alloc in &to_add {
-                ids.insert(alloc.as_ptr() as *const () as usize);
+                set_ids.insert(alloc.as_ptr() as *const () as usize);
             }
         }
         if !queue.1.replace(true) {
@@ -2193,6 +2202,9 @@ impl ComputeBackend for Metal {
         };
         if event.signaledValue() < raw {
             crate::gfx::async_encode::drain();
+            if crate::mtl4::mtl4_enabled() {
+                crate::gfx::flush_other_mtl4_open_batches_by_id(0);
+            }
         }
         event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
     }
@@ -2278,6 +2290,9 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
         Some(Box::new(move |ms| {
             if event.signaledValue() < raw {
                 crate::gfx::async_encode::drain();
+                if crate::mtl4::mtl4_enabled() {
+                    crate::gfx::flush_other_mtl4_open_batches_by_id(0);
+                }
             }
             event.waitUntilSignaledValue_timeoutMS(raw, ms)
         }))

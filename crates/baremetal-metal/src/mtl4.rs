@@ -417,6 +417,7 @@ pub(crate) struct StageArgCache {
 pub(crate) struct OpenBatch {
     pub(crate) mark: u64,
     pub(crate) serial: u64,
+    pub(crate) end_serial: u64,
     pub(crate) serial_guard: Option<OpenSerialGuard>,
     pub(crate) queue_id: usize,
     pub(crate) open_compute_enc: Option<*mut c_void>,
@@ -778,13 +779,20 @@ unsafe impl Send for Mtl4QueueInner {}
 /// Per-queue Metal 4 handle stored on `Queue.5`.
 pub(crate) struct Mtl4Queue {
     inner: Arc<Mutex<Mtl4QueueInner>>,
+    /// TITLE-only cache of the last `pool_set` pointer attached to `inner` (avoids locking on steady-state submits).
+    attached_pool_set: Cell<usize>,
+    /// TITLE-only last `queue.3` order sequence queued/committed to this Metal 4 queue.
+    queued_order_seq: Cell<u64>,
+    /// TITLE-only `Queue::m3_submit_epoch()` observed at `queued_order_seq`.
+    queued_m3_epoch: Cell<u64>,
 }
 
-// SAFETY: `Arc<Mutex<Mtl4QueueInner>>` is `Send` because `Mtl4QueueInner: Send`.
+// SAFETY: `Arc<Mutex<Mtl4QueueInner>>` is `Send` because `Mtl4QueueInner: Send`; `Cell` fields are `Send`.
 unsafe impl Send for Mtl4Queue {}
 
 impl Drop for Mtl4Queue {
     fn drop(&mut self) {
+        crate::gfx::async_encode::drain();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref batch) = inner.open_batch {
             let qid = batch.queue_id;
@@ -845,6 +853,9 @@ impl Mtl4Queue {
     pub(crate) fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
         Some(Self {
             inner: Arc::new(Mutex::new(Mtl4QueueInner::try_create(dev)?)),
+            attached_pool_set: Cell::new(0),
+            queued_order_seq: Cell::new(0),
+            queued_m3_epoch: Cell::new(0),
         })
     }
 
@@ -853,6 +864,38 @@ impl Mtl4Queue {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[inline]
+    pub(crate) fn clone_inner_arc(&self) -> Arc<Mutex<Mtl4QueueInner>> {
+        Arc::clone(&self.inner)
+    }
+
+    #[inline]
+    pub(crate) fn attached_pool_set(&self) -> usize {
+        self.attached_pool_set.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_attached_pool_set(&self, ptr: usize) {
+        self.attached_pool_set.set(ptr);
+    }
+
+    #[inline]
+    pub(crate) fn queued_order_seq(&self) -> u64 {
+        self.queued_order_seq.get()
+    }
+
+    #[inline]
+    pub(crate) fn queued_m3_epoch(&self) -> u64 {
+        self.queued_m3_epoch.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_queued_order(&self, seq: u64, m3_epoch: u64) {
+        self.queued_order_seq.set(seq);
+        self.queued_m3_epoch.set(m3_epoch);
+    }
+
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn arc(&self) -> &Arc<Mutex<Mtl4QueueInner>> {
         &self.inner
@@ -2271,7 +2314,11 @@ impl Queue {
         if let Some(q) = slot.as_mut()
             && let Some(set) = metal.pool_set.borrow().as_ref()
         {
-            q.ensure_queue_residency_set(set);
+            let ptr = Retained::as_ptr(set) as *const u8 as usize;
+            if q.attached_pool_set() != ptr {
+                q.ensure_queue_residency_set(set);
+                q.set_attached_pool_set(ptr);
+            }
         }
         Some(slot)
     }
@@ -3487,6 +3534,7 @@ mod tests {
         prev_mtl4: Option<bool>,
         prev_render: Option<bool>,
         prev_batch: Option<bool>,
+        prev_async: Option<bool>,
     }
 
     impl Mtl4TestFlagsGuard {
@@ -3494,16 +3542,19 @@ mod tests {
             let prev_mtl4 = FORCE_MTL4.with(|c| c.replace(mtl4));
             let prev_render = FORCE_MTL4_RENDER.with(|c| c.replace(render));
             let prev_batch = FORCE_MTL4_BATCH.with(|c| c.replace(batch));
+            let prev_async = crate::gfx::async_encode::set_async_encode_for_test(Some(false));
             Self {
                 prev_mtl4,
                 prev_render,
                 prev_batch,
+                prev_async,
             }
         }
     }
 
     impl Drop for Mtl4TestFlagsGuard {
         fn drop(&mut self) {
+            crate::gfx::async_encode::set_async_encode_for_test(self.prev_async);
             FORCE_MTL4.with(|c| c.set(self.prev_mtl4));
             FORCE_MTL4_RENDER.with(|c| c.set(self.prev_render));
             FORCE_MTL4_BATCH.with(|c| c.set(self.prev_batch));
