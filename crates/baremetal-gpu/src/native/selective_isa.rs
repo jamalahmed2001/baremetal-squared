@@ -91,11 +91,14 @@ const ALLOWLIST: [&str; 56] = [
     "ff48ee3a07a6a1c5",
 ];
 
-/// Safety denylist of 33 TAAU (incl. `193dfd6c2b0480dd`), motion-vector temporal reprojection,
-/// GI/contact-shadow, Wave64 lockstep lighting, HiZ/occlusion-cull, 80x45/160x90 shadow-tile,
-/// targetless light-cluster PS (`4273011b11446435`, `5ad3a82b1c3cc63a`, `c3f65a5eb6b8cbb3`),
-/// exposure, water-tile, exact-RCP, irradiance-cache, ambient, and sensitive shaders that must
-/// never receive selective `native_f16`/`native_wave32` (strictly sorted `u64` prefix).
+/// Safety denylist of 38 TAAU (incl. `193dfd6c2b0480dd`), motion-vector temporal reprojection
+/// (incl. indirect RT/temporal siblings `67662685792cf604`, `caa50df725bcb2cb`, and their Wave64
+/// record writer `eee76bf6265f33bb`), GI/contact-shadow, Wave64 lockstep lighting,
+/// HiZ/occlusion-cull, 80x45/160x90 shadow-tile (incl. pass-mates `480754097ff9218f`,
+/// `7cc5d7e661a1d86f`), targetless light-cluster PS (`4273011b11446435`, `5ad3a82b1c3cc63a`,
+/// `c3f65a5eb6b8cbb3`), exposure, water-tile, exact-RCP, irradiance-cache, ambient, and sensitive
+/// shaders that must never receive selective `native_f16`/`native_wave32` (strictly sorted `u64`
+/// prefix).
 const EXCLUDED_SHADERS: &[u64] = &[
     0x00fa_e014_69d3_945d,
     0x0af6_bb55_602a_bf70,
@@ -106,16 +109,19 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0x2dc6_0219_2abf_6288,
     0x34fb_51b8_a031_2e82,
     0x4273_011b_1144_6435,
+    0x4807_5409_7ff9_218f,
     0x52f0_1bcb_9deb_1536,
     0x5463_00fd_7f19_7dfe,
     0x5833_c0c2_0c5b_ec9b,
     0x5ad3_a82b_1c3c_c63a,
     0x6556_06bd_e02c_fb00,
+    0x6766_2685_792c_f604,
     0x6aa2_a48a_0edc_bc3a,
     0x6fad_2980_c277_4c90,
     0x708c_bba8_8ee4_354b,
     0x7099_a57f_ded1_4261,
     0x7642_806b_b14d_b28e,
+    0x7cc5_d7e6_61a1_d86f,
     0x7df5_467e_5cf1_a7d5,
     0x922e_1d0e_e1e1_9a85,
     0xb47f_609d_97a8_c806,
@@ -124,9 +130,11 @@ const EXCLUDED_SHADERS: &[u64] = &[
     0xbe6c_e5d8_49d5_1127,
     0xc3f6_5a5e_b6b8_cbb3,
     0xc778_56cb_c8c1_e306,
+    0xcaa5_0df7_25bc_b2cb,
     0xd3ff_7163_3430_b06d,
     0xe2a5_5bc9_fd02_a4ef,
     0xed24_3aef_3f38_2fa4,
+    0xeee7_6bf6_265f_33bb,
     0xf444_73eb_e75e_0047,
     0xf5d1_0cde_7433_3782,
     0xfa22_9615_e5c0_5580,
@@ -638,7 +646,7 @@ mod tests {
         assert!(ALLOWLIST.iter().all(|h| {
             h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         }));
-        assert_eq!(EXCLUDED_SHADERS.len(), 33);
+        assert_eq!(EXCLUDED_SHADERS.len(), 38);
         assert!(
             EXCLUDED_SHADERS.windows(2).all(|w| w[0] < w[1]),
             "EXCLUDED_SHADERS must be strictly sorted and unique for binary_search"
@@ -654,11 +662,16 @@ mod tests {
             "0af6bb55602abf70",
             "193dfd6c2b0480dd", // TAAU prepass
             "4273011b11446435", // targetless light-cluster PS
+            "480754097ff9218f", // shadow-tile/temporal pass-mate of 6aa2a48a + 708cbba8
             "52f01bcb9deb1536",
             "5ad3a82b1c3cc63a", // targetless light-cluster PS
+            "67662685792cf604", // indirect RT/temporal-reproj sibling of 0af6bb55 + 52f01bcb
             "6aa2a48a0edcbc3a",
+            "7cc5d7e661a1d86f", // shadow-tile/temporal pass-mate of 6aa2a48a + 708cbba8
             "c3f65a5eb6b8cbb3", // targetless light-cluster PS
+            "caa50df725bcb2cb", // indirect RT/temporal-reproj sibling of 0af6bb55 + 52f01bcb
             "e2a55bc9fd02a4ef",
+            "eee76bf6265f33bb", // Wave64 indirect-dispatch record writer
             "fa229615e5c05580",
         ] {
             assert!(

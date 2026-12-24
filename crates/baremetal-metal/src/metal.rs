@@ -40,22 +40,22 @@ enum ChildViews {
 }
 
 struct AliveState {
-    alive: std::cell::Cell<bool>,
+    alive: std::sync::Arc<AtomicBool>,
     /// Bounded set of every child `MTLTexture` view (`parentTexture().is_some()`) created on this
     /// root texture. Lets `resolve_tex_resource_barrier_plan` invalidate AGX view caches for every
     /// aliasing child view under `unbounded_textures`, failing closed on `Overflow`.
     child_views: std::cell::RefCell<ChildViews>,
 }
 
-/// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap sticky residency.
-/// Dropping the owning resource marks it dead and bumps `EVICTED_GEN` so heaps reclaim it.
+/// Liveness token shared between a root `Texture`/`Buffer` and descriptor-heap / Metal 4 sticky
+/// residency. Dropping the owning resource marks it dead and bumps `EVICTED_GEN` so sets reclaim it.
 #[derive(Clone)]
 pub(crate) struct Alive(std::rc::Rc<AliveState>);
 
 impl Alive {
     pub(crate) fn new() -> Self {
         Self(std::rc::Rc::new(AliveState {
-            alive: std::cell::Cell::new(true),
+            alive: std::sync::Arc::new(AtomicBool::new(true)),
             child_views: std::cell::RefCell::new(ChildViews::Tracked(Vec::new())),
         }))
     }
@@ -65,18 +65,25 @@ impl Alive {
     /// `child_views` (`Overflow`) so untracked objects never claim complete child-view tracking.
     pub(crate) fn inert() -> Self {
         Self(std::rc::Rc::new(AliveState {
-            alive: std::cell::Cell::new(false),
+            alive: std::sync::Arc::new(AtomicBool::new(false)),
             child_views: std::cell::RefCell::new(ChildViews::Overflow),
         }))
     }
 
     #[inline]
     pub(crate) fn is_alive(&self) -> bool {
-        self.0.alive.get()
+        self.0.alive.load(Ordering::Acquire)
+    }
+
+    /// Returns a `Send + Sync` liveness handle for cross-thread Metal 4 residency pruning, or
+    /// `None` if this token is inert or already dead.
+    #[inline]
+    pub(crate) fn live_flag(&self) -> Option<std::sync::Arc<AtomicBool>> {
+        self.is_alive().then(|| std::sync::Arc::clone(&self.0.alive))
     }
 
     pub(crate) fn mark_dead(&self) {
-        if self.0.alive.replace(false) {
+        if self.0.alive.swap(false, Ordering::AcqRel) {
             EVICTED_GEN.fetch_add(1, Ordering::Relaxed);
             // Release retained child views immediately when the owning root texture dies.
             *self.0.child_views.borrow_mut() = ChildViews::Overflow;

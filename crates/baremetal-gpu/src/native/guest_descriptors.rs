@@ -869,6 +869,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         self.cleanup_overwritten_views(heap, &need_cleanup);
+        if !need_cleanup.is_empty() {
+            self.bump_image_mirrored_ver();
+        }
         if !released.is_empty() {
             self.backend.release_entries(&heap.heap, &released);
         }
@@ -1549,6 +1552,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.mirror_quick(heap, index, record, quick, memory, epoch).is_some() {
             return;
         }
+        // Replacing or clearing a slot directly must release any prior image/aux metadata and
+        // bump `image_mirrored_ver` so `EnsureFastSlot::Texture` never trusts a overwritten slot.
+        self.forget_entry(heap, index);
         if let Ok(view) = self.resolve_view(addr, u64::from(size_u32)) {
             self.backend.write_buffer(&heap.heap, index, &view.buf, view.ptr, size_u32);
             heap.clear_cleared_zero(index);
@@ -1738,6 +1744,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if let Some(pages) = &*heap.strides.borrow() {
                 Self::write_stride_words(pages, index, stride, 0);
+            }
+            let had_image = heap.shows_at(index).is_some()
+                || heap
+                    .mirrored
+                    .borrow()
+                    .get(&index)
+                    .is_some_and(|s| s.resources().is_some() || !s.quick_buffer());
+            if had_image {
+                heap.shows(index, None);
+                self.bump_image_mirrored_ver();
             }
             heap.mark_mirrored(index, self.quick_stamp(slot_rec, memory, epoch, None));
             heap.guest

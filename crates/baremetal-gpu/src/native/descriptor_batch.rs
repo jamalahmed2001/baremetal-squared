@@ -1293,7 +1293,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         heap.pending_mirror.borrow_mut().insert(
                             index,
-                            (record, dependencies.memory, res_gen),
+                            super::pending_state_after_false(record, dependencies.memory, res_gen),
                         );
                     }
                 }
@@ -1355,7 +1355,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if super::should_skip_pending_mirror(heap, index, &record) {
                 heap.pending_mirror.borrow_mut().remove(&index);
             } else {
-                heap.pending_mirror.borrow_mut().insert(index, state);
+                let pending_val = match kind {
+                    Quick::Nothing { kind: reason, .. } => {
+                        super::pending_state_for_nothing(record, reason, deps.memory, deps.resources)
+                    }
+                    _ => state,
+                };
+                heap.pending_mirror.borrow_mut().insert(index, pending_val);
             }
         }
         #[cfg(target_os = "macos")]

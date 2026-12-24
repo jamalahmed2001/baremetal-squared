@@ -965,6 +965,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if any_view {
             heap.mark_slot_has_view(index);
         }
+        let image_changed = c.image.is_some()
+            || c.stamp.resources().is_some()
+            || heap.shows_at(index).is_some()
+            || heap
+                .mirrored
+                .borrow()
+                .get(&index)
+                .is_some_and(|s| s.resources().is_some());
         heap.shows(index, c.image);
         {
             let mut tp = heap.typed_pending.borrow_mut();
@@ -977,6 +985,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut st = (*c.stamp).clone();
         st.memory = memory;
         heap.mark_mirrored(index, st);
+        if image_changed {
+            self.bump_image_mirrored_ver();
+        }
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::MirrorCached, 1); }
         Ok(())

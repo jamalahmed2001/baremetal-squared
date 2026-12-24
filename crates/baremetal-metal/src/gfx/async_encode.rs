@@ -5722,12 +5722,18 @@ mod tests {
         let subs_before = crate::mtl4::submissions();
         let m3_before = q.m3_submit_epoch();
 
-        // Submit 1 (no signals): enqueues `Mtl4Job`, stays open in `OpenBatch`.
-        let p1 = [Pass::Blit(vec![BlitOp::Copy {
-            src: (&src, src_base),
-            dst: (&mid, mid_base),
-            len: 64,
-        }])];
+        // Submit 1 (render clear, no signals, no CPU-visible blit): stays open in `OpenBatch`.
+        let p1 = [Pass::Render(RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([0.0, 0.0, 1.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        })];
         m.submit_passes(
             &q,
             &PassSubmission {
@@ -5738,24 +5744,20 @@ mod tests {
         )
         .expect("async mtl4 submit 1");
 
-        // Submit 2 (render clear + dependent copy + signal): merges into the same `OpenBatch`.
+        // Submit 2 (dependent copies + signal): merges into the same `OpenBatch` and flushes on signal.
         let p2 = [
-            Pass::Render(RenderPass {
-                color: vec![ColorTarget {
-                    texture: &rt,
-                    clear: Some([0.0, 0.0, 1.0, 1.0]),
-                }],
-                depth: None,
-                draws: Vec::new(),
-                barrier_before: false,
-                discard_color_mask: 0,
-                discard_depth: false,
-            }),
-            Pass::Blit(vec![BlitOp::Copy {
-                src: (&mid, mid_base),
-                dst: (&dst, dst_base),
-                len: 64,
-            }]),
+            Pass::Blit(vec![
+                BlitOp::Copy {
+                    src: (&src, src_base),
+                    dst: (&mid, mid_base),
+                    len: 64,
+                },
+                BlitOp::Copy {
+                    src: (&mid, mid_base),
+                    dst: (&dst, dst_base),
+                    len: 64,
+                },
+            ]),
         ];
         m.submit_passes(
             &q,
@@ -5767,7 +5769,7 @@ mod tests {
         )
         .expect("async mtl4 submit 2");
 
-        // `Metal::wait` drains async encode + flushes open MTL4 batches immediately.
+        // `Metal::wait` drains async encode + waits for the single merged CB.
         assert!(m.wait(&fence, 1, 5_000), "async MTL4 merged batch did not complete");
         assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
         assert_eq!(

@@ -351,7 +351,7 @@ enum Quick {
 
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Nothing {
+pub(super) enum Nothing {
     /// Twelve zero bytes over an entry that was mirrored: the title cleared the record.
     Empty,
     /// Bytes that are not a view record.
@@ -1195,9 +1195,48 @@ fn cleared_zero_skip_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_CLEARED_ZERO_SKIP").as_deref() != Ok("0"))
 }
 
-/// Pending foreign/empty (or same failed `VIEW_TAG` bytes) with no stamp/aux: remirror cannot
-/// produce a descriptor. Direct guest records must never take this skip. Same-record matches
-/// include `VIEW_TAG` so undecoded foreign views are not re-probed every submit.
+/// Sentinel `(memory, epoch)` stored in `pending_mirror` for permanently undecodable `VIEW_TAG`
+/// records (`RecordError::Stale` / `RecordError::Foreign`) so dead view tickets skip without
+/// re-probing `VIEWS`, while live unrealized/evicted `VIEW_TAG` records keep real `(memory, epoch)`
+/// and retry as soon as `resources_epoch` or `memory` advances.
+pub(super) const PENDING_PERMANENT: u64 = u64::MAX;
+
+#[inline]
+pub(super) fn pending_state_for_nothing(
+    record: [u8; 12],
+    kind: Nothing,
+    memory: u64,
+    epoch: u64,
+) -> ([u8; 12], u64, u64) {
+    if record_tag(&record) == baremetal_backend::guest_descriptor::VIEW_TAG
+        && matches!(kind, Nothing::DeadView | Nothing::Foreign)
+    {
+        (record, PENDING_PERMANENT, PENDING_PERMANENT)
+    } else {
+        (record, memory, epoch)
+    }
+}
+
+#[inline]
+pub(super) fn pending_state_after_false(
+    record: [u8; 12],
+    memory: u64,
+    epoch: u64,
+) -> ([u8; 12], u64, u64) {
+    if record_tag(&record) == baremetal_backend::guest_descriptor::VIEW_TAG
+        && !guest_descriptors::direct_record(&record)
+        && crate::descriptor::view_records().get(record).is_err()
+    {
+        (record, PENDING_PERMANENT, PENDING_PERMANENT)
+    } else {
+        (record, memory, epoch)
+    }
+}
+
+/// Pending foreign/empty (or permanently undecodable dead `VIEW_TAG` marked with
+/// `PENDING_PERMANENT`) with no stamp/aux: remirror cannot produce a descriptor.
+/// Live `VIEW_TAG` records whose resource was unrealized or evicted keep real `(memory, epoch)`
+/// and MUST NOT take this skip so they retry once `resources_epoch` or `memory` advances.
 #[inline]
 fn skip_pending_non_view(
     record: &[u8; 12],
@@ -1209,9 +1248,11 @@ fn skip_pending_non_view(
     if has_stamp || slot_has_views || guest_descriptors::direct_record(record) {
         return false;
     }
-    pending
-        .get(&index)
-        .is_some_and(|(prev, _, _)| same_record(prev, record))
+    let non_view = record_tag(record) != baremetal_backend::guest_descriptor::VIEW_TAG;
+    pending.get(&index).is_some_and(|&(prev, pmem, pepoch)| {
+        same_record(&prev, record)
+            && (non_view || (pmem == PENDING_PERMANENT && pepoch == PENDING_PERMANENT))
+    })
 }
 
 /// Cleared-zero fast path for non-view foreign/empty (no stamp, no aux, not direct guest).
@@ -1299,7 +1340,6 @@ impl ForeignMissCache {
     fn is_cacheable(record: &[u8; 12]) -> bool {
         let tag = record_tag(record);
         tag != baremetal_backend::guest_descriptor::VIEW_TAG
-            && tag != u32::MAX
             && !guest_descriptors::direct_record(record)
     }
 
@@ -4432,7 +4472,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[inline]
-    fn bump_image_mirrored_ver(&self) {
+    pub(super) fn bump_image_mirrored_ver(&self) {
         self.image_mirrored_ver
             .set(self.image_mirrored_ver.get().wrapping_add(1));
     }
@@ -4657,7 +4697,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 }
                 for index in entries {
-                    heap.mirrored.borrow_mut().remove(&index);
+                    if heap
+                        .mirrored
+                        .borrow_mut()
+                        .remove(&index)
+                        .is_some_and(|st| st.resources().is_some())
+                    {
+                        self.bump_image_mirrored_ver();
+                    }
                     heap.pending_mirror.borrow_mut().remove(&index);
                     heap.title_views.borrow_mut().remove(&index);
                     heap.typed_pending.borrow_mut().set(index, false, false);
@@ -5465,12 +5512,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What the host noted of entry `index` beyond its backend entry, which a new record there
     /// replaces: the first step of every mirror, quick or general.
     fn forget_entry(&self, heap: &NativeHeap<B>, index: usize) {
-        if heap
+        let had_image = heap
             .mirrored
             .borrow_mut()
             .remove(&index)
             .is_some_and(|st| st.resources().is_some())
-        {
+            || heap.shows_at(index).is_some();
+        if had_image {
             self.bump_image_mirrored_ver();
         }
         Self::forget_views(heap, index);
@@ -6516,11 +6564,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             false
                         } else if has_stamp.is_none() {
                             if FAST != 2 {
-                                pending_ref.get(&index).is_some_and(|(prev, _, _)| {
-                                    same_record(prev, &record)
-                                        || (record_tag(prev) != ctx.view_tag
-                                            && record_tag(&record) != ctx.view_tag
-                                            && !slot_has_views)
+                                pending_ref.get(&index).is_some_and(|&(prev, pmem, pepoch)| {
+                                    if same_record(&prev, &record) {
+                                        non_view
+                                            || (pmem == PENDING_PERMANENT
+                                                && pepoch == PENDING_PERMANENT)
+                                            || (pmem == ctx.deps.memory
+                                                && pepoch == ctx.deps.resources)
+                                    } else {
+                                        record_tag(&prev) != ctx.view_tag
+                                            && non_view
+                                            && !slot_has_views
+                                    }
                                 })
                             } else {
                                 false
@@ -6834,13 +6889,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 true
             } else if has_stamp.is_none() {
-                pending.get(&index).is_some_and(|(prev, _, _)| {
-                    if same_record(prev, &record) {
-                        return true;
+                pending.get(&index).is_some_and(|&(prev, pmem, pepoch)| {
+                    if same_record(&prev, &record) {
+                        return non_view
+                            || (pmem == PENDING_PERMANENT && pepoch == PENDING_PERMANENT)
+                            || (pmem == dependencies.memory && pepoch == dependencies.resources);
                     }
-                    let reuse = record_tag(prev) != view_tag
-                        && record_tag(&record) != view_tag
-                        && !slot_has_views;
+                    let reuse = record_tag(&prev) != view_tag && non_view && !slot_has_views;
                     verify_foreign = reuse && FAST == 2;
                     reuse && FAST != 2
                 })
@@ -7182,8 +7237,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 heap.clear_cleared_zero(index);
                 if !skip_cleanup {
+                    let had_image = heap.shows_at(index).is_some()
+                        || heap
+                            .mirrored
+                            .borrow()
+                            .get(&index)
+                            .is_some_and(|st| st.resources().is_some());
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
+                    if had_image {
+                        self.bump_image_mirrored_ver();
+                    }
                 }
                 heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, key));
                 self.count_quick(record, None, constant);
@@ -8108,7 +8172,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         } else {
                             h.pending_mirror
                                 .borrow_mut()
-                                .insert(index, (record, pool_gen, res_gen));
+                                .insert(index, pending_state_after_false(record, pool_gen, res_gen));
                         }
                     }
                     Err(e) => {
@@ -17141,8 +17205,13 @@ mod tests {
         assert!(!skip_pending_non_view(&foreign_b, false, &pending, 1, true));
         pending.insert(2, (view, 1, 1));
         assert!(
+            !skip_pending_non_view(&view, false, &pending, 2, false),
+            "live unrealized VIEW_TAG with finite (memory, epoch) must NOT skip across epoch bumps"
+        );
+        pending.insert(2, (view, PENDING_PERMANENT, PENDING_PERMANENT));
+        assert!(
             skip_pending_non_view(&view, false, &pending, 2, false),
-            "same failed VIEW_TAG bytes must skip so miss_foreign is not re-probed every submit"
+            "permanently undecodable dead VIEW_TAG must skip without re-probing every submit"
         );
         view[4] = 1;
         assert!(
@@ -19412,6 +19481,148 @@ mod tests {
         h.register_texture(tex_key, &tex);
         let v4 = h.image_mirrored_version();
         assert!(v4 > v3, "register_texture clearing gone entries must bump image_mirrored_version");
+
+        crate::descriptor::forget(tex_key);
+        let _ = (slots, mem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pending_mirror_retries_unrealized_texture_on_register_and_skips_dead_view() {
+        use crate::descriptor::{View, record};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mut slots = [0u32; 8 * 4];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = Rc::new(903usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        let dead_key = 0xDEAD_C0DEusize;
+        // Slot 0: live VIEW_TAG naming a texture not registered yet.
+        record(start, View::Shader(tex_key, None));
+        // Slot 1: VIEW_TAG whose resource is forgotten -> DeadView (RecordError::Stale).
+        record(start + 32, View::Shader(dead_key, None));
+        crate::descriptor::forget(dead_key);
+
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        h.refresh_spans();
+        h.remirror_tables(&root, None);
+        assert_eq!(
+            h.entry_mirror_status(&heap, 0, Some(tex_key)).1,
+            "mir=pending",
+            "unrealized texture starts pending"
+        );
+        assert_eq!(
+            heap.pending_mirror.borrow().get(&1).map(|&(_, m, e)| (m, e)),
+            Some((PENDING_PERMANENT, PENDING_PERMANENT)),
+            "dead VIEW_TAG must store permanent pending sentinel"
+        );
+
+        // Registering tex_key bumps resources_epoch; next remirror must realize slot 0
+        // (previously broken by skip_pending_non_view ignoring epoch on VIEW_TAG) while
+        // keeping dead slot 1 skipped without overwriting its permanent sentinel.
+        h.register_texture(tex_key, &tex);
+        h.remirror_tables(&root, None);
+        assert_eq!(
+            h.entry_mirror_status(&heap, 0, Some(tex_key)).1,
+            "mir=ok",
+            "remirror must retry unrealized VIEW_TAG texture once registered"
+        );
+        assert_eq!(heap.shows_at(0), Some(tex_key));
+        assert_eq!(
+            heap.pending_mirror.borrow().get(&1).map(|&(_, m, e)| (m, e)),
+            Some((PENDING_PERMANENT, PENDING_PERMANENT))
+        );
+
+        crate::descriptor::forget(tex_key);
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quick_run_and_cached_mirror_clean_stale_images_of_and_bump_image_mirrored_version() {
+        use crate::descriptor::{View, record};
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mut mem = vec![0u32; 16384];
+        h.memory.mapped(
+            0x7b00_0000,
+            65536,
+            &PoolInfo { id: 1, base: mem.as_mut_ptr() as usize, len: 65536, memory_entry: None },
+            0,
+        );
+        h.refresh_spans();
+
+        let mut slots = [0u32; 8 * 4];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = Rc::new(904usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+
+        // Mirror texture into slot 0 (populates mirror_cache & images.of[0] == Some(tex_key)).
+        record(start, View::Shader(tex_key, None));
+        let tex_rec = unsafe { record_loaded(start) };
+        assert_eq!(h.mirror(start), Ok(true));
+        assert_eq!(heap.shows_at(0), Some(tex_key));
+
+        // Replaying the cached texture into slot 1 via cached_mirror must bump image_mirrored_ver.
+        let v_before_cached = h.image_mirrored_version();
+        assert!(h
+            .cached_mirror(&heap, 1, tex_rec, h.memory.generation(), h.resources_epoch.get(), false)
+            .is_ok());
+        assert!(
+            h.image_mirrored_version() > v_before_cached,
+            "cached_mirror of an image must bump image_mirrored_version"
+        );
+        assert_eq!(heap.shows_at(1), Some(tex_key));
+
+        // Warm `last_pool` via a separate buffer slot so `run_quick_batch` takes `Quick::Buffer`.
+        record(start + 64, View::Constant(0x7b00_0100, 256));
+        assert_eq!(h.mirror(start + 64), Ok(true));
+
+        // Drop mirrored[0] while leaving images.of[0] == Some(tex_key) (matches remirror_shown
+        // / mirror_index window), then overwrite slot 0 with a Quick::Buffer via run_quick_batch.
+        // Without the fix, old==None used STAMP_NO_IMAGE and leaked images.of[0] == Some(tex_key)
+        // without bumping image_mirrored_version!
+        heap.mirrored.borrow_mut().remove(&0);
+        record(start, View::Constant(0x7b00_0000, 256));
+        let buf_rec = unsafe { record_loaded(start) };
+        let v_before_quick = h.image_mirrored_version();
+        let entries = [(
+            0usize,
+            buf_rec,
+            Quick::Buffer {
+                addr: 0x7b00_0000,
+                size: 256,
+                key: None,
+                constant: true,
+                words: Some(([0; 8], 4)),
+            },
+        )];
+        let done = h.run_quick_batch(
+            &heap,
+            &entries,
+            &[],
+            &quick_run::Views::new(),
+            (h.memory.generation(), h.resources_epoch.get()),
+            mirror_cache::PrepMode::Off,
+        );
+        assert_eq!(done, 1);
+        assert_eq!(
+            heap.shows_at(0),
+            None,
+            "Quick::Buffer over unstamped slot with stale images.of must clear images.of"
+        );
+        assert!(
+            h.image_mirrored_version() > v_before_quick,
+            "Quick::Buffer clearing stale images.of must bump image_mirrored_version"
+        );
 
         crate::descriptor::forget(tex_key);
         let _ = (slots, mem);

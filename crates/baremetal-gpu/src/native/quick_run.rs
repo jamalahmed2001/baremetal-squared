@@ -587,6 +587,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let trace_mirrors = self.trace_mirrors;
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
+        let mut image_mirrored_changed = false;
         #[cfg(target_os = "macos")]
         let mut local_pool_last = 0u64;
         #[cfg(target_os = "macos")]
@@ -617,9 +618,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         flags: c.stamp.flags,
                     }
                     .with_extra_flags(extra);
-                    let prev_flags = mirrored.replace_with_prev_map(index, st, |old| {
-                        old.map_or(STAMP_NO_TITLE | STAMP_NO_IMAGE, MirrorStamp::flags_u8)
+                    let new_res = st.resources().is_some();
+                    // When `old` is `None`, do not assume `STAMP_NO_IMAGE`: an earlier
+                    // `remirror_shown` / `mirror_index` may have dropped the stamp while
+                    // `images.of` still held a slot entry. Keep `STAMP_NO_TITLE` to match
+                    // ordered `forget_entry` (which preserves unmapped `title_views`).
+                    let (prev_flags, prev_res) = mirrored.replace_with_prev_map(index, st, |old| {
+                        old.map_or((STAMP_NO_TITLE, false), |o| {
+                            (o.flags_u8(), o.resources().is_some())
+                        })
                     });
+                    image_mirrored_changed |= prev_res || new_res || c.image.is_some();
                     let clean = prev_flags & STAMP_QUICK_BUFFER == 0;
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
@@ -694,7 +703,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             images_nonempty = true;
                         }
                         None if clean && images_nonempty && !MirrorStamp::no_image(prev_flags) => {
-                            images.of.remove(&index);
+                            if images.of.remove(&index).is_some() {
+                                image_mirrored_changed = true;
+                            }
                             images_nonempty = !images.of.is_empty();
                         }
                         None => {}
@@ -750,12 +761,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     let extra = if buffer.sig.is_none() { STAMP_NO_TITLE } else { 0 } | STAMP_NO_IMAGE;
-                    let prev_flags = mirrored.replace_with_prev_map(
+                    let (prev_flags, prev_res) = mirrored.replace_with_prev_map(
                         index,
                         self.quick_stamp(record, memory, epoch, key)
                             .with_extra_flags(extra),
-                        |old| old.map_or(STAMP_NO_TITLE | STAMP_NO_IMAGE, MirrorStamp::flags_u8),
+                        |old| {
+                            old.map_or((STAMP_NO_TITLE, false), |o| {
+                                (o.flags_u8(), o.resources().is_some())
+                            })
+                        },
                     );
+                    image_mirrored_changed |= prev_res;
                     let clean = prev_flags & STAMP_QUICK_BUFFER == 0;
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
@@ -794,7 +810,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             typed_nonempty = typed.has_any_metadata();
                         }
                         if images_nonempty && !MirrorStamp::no_image(prev_flags) {
-                            images.of.remove(&index);
+                            if images.of.remove(&index).is_some() {
+                                image_mirrored_changed = true;
+                            }
                             images_nonempty = !images.of.is_empty();
                         }
                     }
@@ -832,13 +850,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     let prev_flags = previous
                         .as_ref()
-                        .map_or(STAMP_NO_TITLE | STAMP_NO_IMAGE, MirrorStamp::flags_u8);
+                        .map_or(STAMP_NO_TITLE, MirrorStamp::flags_u8);
+                    if previous.as_ref().is_some_and(|s| s.resources().is_some()) {
+                        image_mirrored_changed = true;
+                    }
                     if title_nonempty && !MirrorStamp::no_title(prev_flags) {
                         title.remove(&index);
                         title_nonempty = !title.is_empty();
                     }
                     if images_nonempty && !MirrorStamp::no_image(prev_flags) {
-                        images.of.remove(&index);
+                        if images.of.remove(&index).is_some() {
+                            image_mirrored_changed = true;
+                        }
                         images_nonempty = !images.of.is_empty();
                     }
                     let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer())
@@ -857,6 +880,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             && will_set_cz
                             && super::record_tag(&record) != view_tag
                             && !super::guest_descriptors::direct_record(&record));
+                    let pending_val =
+                        super::pending_state_for_nothing(record, reason, memory, epoch);
                     let prev_pending = if skip_pending {
                         if has_pending {
                             let old = pending.remove(&index);
@@ -867,7 +892,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     } else {
                         has_pending = true;
-                        pending.insert(index, (record, memory, epoch))
+                        pending.insert(index, pending_val)
                     };
                     // Prior non-view pending, or the cleared_zero bit, proves address/stride
                     // tables (and Metal arg words) are already zero — skip redundant stores.
@@ -914,7 +939,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     strides.as_deref(),
                                 )
                             || mirrored.contains_key(&index)
-                            || (!skip_pending && pending.get(&index) != Some(&(record, memory, epoch)))
+                            || (!skip_pending && pending.get(&index) != Some(&pending_val))
                             || (skip_pending && pending.contains_key(&index)))
                     {
                         self.remirror_foreign_difference(heap, index);
@@ -937,6 +962,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             QUICK_TABLE_WRITES.with(|cell| cell.set(deferred_tables));
         }
         drop(writer);
+        if image_mirrored_changed {
+            self.bump_image_mirrored_ver();
+        }
         if local_entry_hits != 0 {
             self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
         }

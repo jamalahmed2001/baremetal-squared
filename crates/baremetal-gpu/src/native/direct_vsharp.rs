@@ -267,9 +267,13 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
             guest_state.claim_non_guest(index, VIEW_TAG, PrepMode::On);
-            if let Some(prev) = prev_stamp && !prev.is_direct_pool() {
-                self.release.push(index);
-                if !prev.quick_buffer() { self.cleanup.push(index); }
+            if let Some(prev) = prev_stamp {
+                if !prev.is_direct_pool() {
+                    self.release.push(index);
+                    if !prev.quick_buffer() { self.cleanup.push(index); }
+                }
+            } else if heap.shows_at(index).is_some() {
+                self.cleanup.push(index);
             }
             if has_pending_at_index { self.pending_clear.push(index); }
             self.stamps.push((index, stamp));
@@ -410,6 +414,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn finish_direct_overwrites(&self, heap: &NativeHeap<B>, release: &[usize], cleanup: &[usize]) {
         self.cleanup_overwritten_views(heap, cleanup);
+        if !cleanup.is_empty() {
+            self.bump_image_mirrored_ver();
+        }
         if !release.is_empty() { self.backend.release_entries(&heap.heap, release); }
     }
 
@@ -460,9 +467,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     if guest.deactivate(index) { self.backend.clear_guest_active(&heap.heap, index); }
                     guest.claim_non_guest(index, VIEW_TAG, PrepMode::On);
-                    if let Some(prev) = mirrored.insert(index, stamp) && !prev.is_direct_pool() {
-                        release.push(index);
-                        if !prev.quick_buffer() { cleanup.push(index); }
+                    if let Some(prev) = mirrored.insert(index, stamp) {
+                        if !prev.is_direct_pool() {
+                            release.push(index);
+                            if !prev.quick_buffer() { cleanup.push(index); }
+                        }
+                    } else if heap.shows_at(index).is_some() {
+                        cleanup.push(index);
                     }
                     if has_pending { pending.remove(&index); }
                     return;

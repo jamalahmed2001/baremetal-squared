@@ -33,8 +33,9 @@ pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 96;
 pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 128 * 1024;
 /// Max wall-clock age before the background watchdog auto-flushes an open batched CB.
 const OPEN_BATCH_MAX_AGE_US: u64 = 8_000;
-/// Sweep sticky `extra_set` once retained entries reach this cap and all allocator slots are idle.
-const EXTRA_SET_SWEEP_THRESHOLD: usize = 4096;
+/// Prune dead (`retainCount == 1`) allocations from sticky `extra_set` when entries reach this cap
+/// even if `evicted_gen` did not bump (e.g. raw `MTLBuffer`/`MTLTexture` without `Alive`).
+const EXTRA_SET_PRUNE_THRESHOLD: usize = 256;
 /// Static 48-byte buffer holding `[0u16, 1u16, 2u16]` at 16-byte offsets for `UNIFORMS` index-type binding.
 const INDEX_TYPE_CONST_STRIDE: usize = 16;
 const INDEX_TYPE_CONST_BYTES: usize = 3 * INDEX_TYPE_CONST_STRIDE;
@@ -44,6 +45,7 @@ const STAGE_DISPATCH_BLIT: MTLStages = MTLStages(MTLStages::Dispatch.0 | MTLStag
 #[allow(dead_code)]
 pub(crate) const STAGE_VERTEX: u64 = MTLStages::Vertex.0 as u64;
 pub(crate) const STAGE_FRAGMENT: u64 = MTLStages::Fragment.0 as u64;
+pub(crate) const STAGE_TILE: u64 = MTLStages::Tile.0 as u64;
 #[allow(dead_code)]
 pub(crate) const STAGE_OBJECT: u64 = MTLStages::Object.0 as u64;
 #[allow(dead_code)]
@@ -52,7 +54,7 @@ pub(crate) const STAGE_DISPATCH: u64 = MTLStages::Dispatch.0 as u64;
 pub(crate) const STAGE_BLIT: u64 = MTLStages::Blit.0 as u64;
 #[allow(dead_code)]
 pub(crate) const STAGE_RENDER_PRODUCERS: u64 = STAGE_VERTEX | STAGE_OBJECT | STAGE_MESH;
-pub(crate) const STAGE_RENDER_ALL: u64 = STAGE_RENDER_PRODUCERS | STAGE_FRAGMENT;
+pub(crate) const STAGE_RENDER_ALL: u64 = STAGE_RENDER_PRODUCERS | STAGE_FRAGMENT | STAGE_TILE;
 pub(crate) const STAGE_ALL_UNIFIED: u64 = STAGE_DISPATCH | STAGE_BLIT;
 pub(crate) const STAGE_ALL_UNIFIED_RENDER: u64 = STAGE_ALL_UNIFIED | STAGE_RENDER_ALL;
 
@@ -368,11 +370,193 @@ fn log_unavailable_once(why: &str) {
     }
 }
 
-/// Device-level Metal 4 state (fail-closed flag).
+/// Device-level Metal 4 state (fail-closed flag + one shared sticky `extra_set` across all queues).
 #[derive(Default)]
 pub(crate) struct Mtl4State {
     /// After a failed create, stop retrying for this process/device handle.
     pub(crate) dead: Cell<bool>,
+    /// Single device-wide sticky residency set shared by every `Mtl4Queue` on this `Metal` device
+    /// (prevents N-queue duplication of pool buffers / RTs / textures and prunes dead entries).
+    shared_extra: std::cell::RefCell<Option<Arc<Mutex<Mtl4ExtraResidency>>>>,
+}
+
+impl Mtl4State {
+    pub(crate) fn shared_extra(
+        &self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+    ) -> Option<Arc<Mutex<Mtl4ExtraResidency>>> {
+        let mut slot = self.shared_extra.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let created = Arc::new(Mutex::new(Mtl4ExtraResidency::try_create(dev)?));
+        *slot = Some(Arc::clone(&created));
+        Some(created)
+    }
+}
+
+/// Device-wide sticky Metal 4 residency set for non-pool/non-heap allocations (RTs, textures,
+/// non-resident pool buffers on 32-36 GB Macs, guest buffers), shared across all `Mtl4Queue`s.
+///
+/// Strict leaf lock: NEVER acquire any `Mtl4QueueInner` or `MTL4_OPEN_QUEUES` lock while holding
+/// `Mtl4ExtraResidency`.
+///
+/// Eviction pruning is 2-step and non-retaining-safe:
+/// 1. When a tracked entry's `Alive` `Arc<AtomicBool>` flips to `false` (the owning `Buffer` or
+///    root `Texture` was dropped, bumping `EVICTED_GEN`, so no future submission can reference it),
+///    stage it in `retiring` with `work_mark()`. It stays resident in `extra_set` and retained
+///    until every in-flight CB below `mark` completes.
+/// 2. Once `work_done(mark)` is true, remove ready pointers from `extra_set`, commit `extra_set`,
+///    erase from `extra_ids`, and drop the `Retained<AnyObject>` handles so Metal frees the memory.
+pub(crate) struct Mtl4ExtraResidency {
+    extra_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    extra_ids: FastSet<usize>,
+    extra_entries: Vec<ExtraAlloc>,
+    retiring: Vec<(
+        u64,
+        std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
+        Retained<AnyObject>,
+    )>,
+    seen_evicted_gen: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    extra_commits: u64,
+}
+
+// SAFETY: Metal residency sets and allocations are safe across threads under external `Mutex`.
+unsafe impl Send for Mtl4ExtraResidency {}
+
+impl Drop for Mtl4ExtraResidency {
+    fn drop(&mut self) {
+        if !self.extra_ids.is_empty() {
+            self.extra_set.removeAllAllocations();
+            self.extra_set.commit();
+            self.extra_ids.clear();
+        }
+        self.retiring.clear();
+        self.extra_entries.clear();
+    }
+}
+
+impl Mtl4ExtraResidency {
+    pub(crate) fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        let extra_set = Mtl4QueueInner::new_residency_set(dev, "extra residency set failed")?;
+        extra_set.commit();
+        Some(Self {
+            extra_set,
+            extra_ids: FastSet::default(),
+            extra_entries: Vec::new(),
+            retiring: Vec::new(),
+            seen_evicted_gen: crate::metal::evicted_gen(),
+            extra_commits: 0,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn residency_set(&self) -> &ProtocolObject<dyn MTLResidencySet> {
+        &*self.extra_set
+    }
+
+    #[inline]
+    pub(crate) fn extra_ids(&self) -> &FastSet<usize> {
+        &self.extra_ids
+    }
+
+    pub(crate) fn ensure_allocations(&mut self, allocs: &[ExtraAlloc]) {
+        if allocs.is_empty() {
+            return;
+        }
+        let mut to_add: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+        for (ptr, obj, alive) in allocs {
+            let key = ptr.as_ptr() as *const () as usize;
+            if self.extra_ids.insert(key) {
+                to_add.push(*ptr);
+                self.extra_entries.push((*ptr, obj.clone(), alive.clone()));
+            }
+        }
+        if !to_add.is_empty() {
+            if let Some(ptr) = std::ptr::NonNull::new(to_add.as_mut_ptr()) {
+                // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers retained in `self.extra_entries`.
+                unsafe {
+                    self.extra_set.addAllocations_count(ptr, to_add.len());
+                }
+            }
+            self.extra_set.commit();
+            self.extra_commits = self.extra_commits.saturating_add(1);
+        }
+    }
+
+    /// Stage dead (`alive == false`) allocations at `work_mark()` and remove any staged entries
+    /// whose `work_done(retire_mark)` has landed. Returns how many allocations were removed.
+    pub(crate) fn prune_dead(&mut self, force_scan: bool) -> usize {
+        let cur_gen = crate::metal::evicted_gen();
+        let should_scan = force_scan
+            || cur_gen != self.seen_evicted_gen
+            || self.extra_entries.len() >= EXTRA_SET_PRUNE_THRESHOLD;
+        if should_scan && !self.extra_entries.is_empty() {
+            self.seen_evicted_gen = cur_gen;
+            let retire_mark = crate::gfx::work_mark();
+            let mut i = 0;
+            while i < self.extra_entries.len() {
+                let is_dead = self.extra_entries[i]
+                    .2
+                    .as_ref()
+                    .is_some_and(|flag| !flag.load(Ordering::Acquire));
+                if is_dead {
+                    let (ptr, obj, _) = self.extra_entries.swap_remove(i);
+                    self.retiring.push((retire_mark, ptr, obj));
+                } else {
+                    i += 1;
+                }
+            }
+        } else if cur_gen != self.seen_evicted_gen {
+            self.seen_evicted_gen = cur_gen;
+        }
+        if self.retiring.is_empty() {
+            return 0;
+        }
+        let mut to_remove: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+        let mut to_drop: Vec<Retained<AnyObject>> = Vec::new();
+        let mut i = 0;
+        while i < self.retiring.len() {
+            if crate::gfx::work_done(self.retiring[i].0) {
+                let (_, ptr, obj) = self.retiring.swap_remove(i);
+                to_remove.push(ptr);
+                to_drop.push(obj);
+            } else {
+                i += 1;
+            }
+        }
+        let removed = to_remove.len();
+        if removed > 0 {
+            if let Some(ptr) = std::ptr::NonNull::new(to_remove.as_mut_ptr()) {
+                // SAFETY: every pointer in `to_remove` is still alive in `to_drop` until after `commit()`.
+                unsafe {
+                    self.extra_set.removeAllocations_count(ptr, removed);
+                }
+            }
+            self.extra_set.commit();
+            for ptr in &to_remove {
+                self.extra_ids.remove(&(ptr.as_ptr() as *const () as usize));
+            }
+            drop(to_drop);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_set_commits(&self) -> u64 {
+        self.extra_commits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_size(&self) -> u64 {
+        self.extra_set.allocatedSize()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_len(&self) -> usize {
+        self.extra_entries.len()
+    }
 }
 
 /// RAII guard unregistering an open batched CB serial if aborted or dropped before commit.
@@ -384,10 +568,11 @@ impl Drop for OpenSerialGuard {
     }
 }
 
-/// `(MTLAllocation pointer, retained AnyObject)` pair for sticky queue-level `extra_set`.
+/// `(MTLAllocation pointer, retained AnyObject, optional Alive flag)` tuple for shared `extra_set`.
 pub(crate) type ExtraAlloc = (
     std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
     Retained<AnyObject>,
+    Option<Arc<AtomicBool>>,
 );
 
 /// `BAREMETAL_METAL4_BATCH_WAIT_US`: idle delay before the watchdog auto-flushes an open batched CB
@@ -487,10 +672,11 @@ impl OpenBatch {
         &mut self,
         ptr: std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>,
         obj: Retained<AnyObject>,
+        alive: Option<Arc<AtomicBool>>,
     ) {
         let key = ptr.as_ptr() as *const () as usize;
         if self.seen_extra.insert(key) {
-            self.extra_allocs.push((ptr, obj));
+            self.extra_allocs.push((ptr, obj, alive));
         }
     }
 
@@ -538,8 +724,8 @@ struct AllocSlot {
     overflow_buf: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, u64, *mut u8, usize)>,
     /// Allocation pointers of every overflow buffer created for this slot (merged into `transient_set`).
     overflow_ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>>,
-    /// Per-slot transient residency set for non-pool buffers/textures touched by one submission.
-    transient_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    /// Lazily allocated per-slot transient residency set for one-off scratch / overflow TLAB buffers.
+    transient_set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     /// True when `transient_set` has committed allocations that should be cleared on empty reuse.
     transient_populated: bool,
     /// Non-retaining Metal 4 residency sets + command buffers require keeping every transient
@@ -745,13 +931,10 @@ pub(crate) struct Mtl4QueueInner {
     /// Dedicated residency set containing `tlab` + `index_type_consts`, attached to the MTL4 queue.
     #[allow(dead_code)]
     tlab_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
-    /// Sticky queue-level residency set for non-pool/non-heap allocations (RTs, textures, guest bufs).
-    /// Attached ONCE to `self.queue`; committed ONLY when a brand-new allocation pointer is seen.
-    extra_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
-    extra_ids: FastSet<usize>,
-    extra_retained: Vec<Retained<AnyObject>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    extra_commits: u64,
+    /// Device-wide shared sticky residency set for non-pool/non-heap allocations (RTs, textures,
+    /// non-resident pool buffers, guest bufs). Attached ONCE to `self.queue`; committed ONLY when
+    /// a brand-new allocation pointer is seen, and pruned safely via 2-step `work_mark`/`work_done`.
+    extra: Arc<Mutex<Mtl4ExtraResidency>>,
     /// Long-lived heap/RT residency sets attached ONCE to `self.queue` (never per-CB!).
     queue_residency_sets: Vec<usize>,
     #[allow(dead_code)]
@@ -821,23 +1004,20 @@ impl Drop for Mtl4QueueInner {
             self.abort_cb(batch.mark);
             drop(batch);
         }
-        // Clear non-retaining residency sets BEFORE dropping `slot.retained` / `self.extra_retained`.
+        // Clear non-retaining per-slot transient_set BEFORE dropping `slot.retained`.
+        // Shared `self.extra` cleans up its own `extra_set` when the last `Arc` drops.
         for slot in &mut self.allocators {
             if slot.transient_populated {
-                slot.transient_set.removeAllAllocations();
-                slot.transient_set.commit();
+                if let Some(ref set) = slot.transient_set {
+                    set.removeAllAllocations();
+                    set.commit();
+                }
                 slot.transient_populated = false;
             }
             slot.overflow_ptrs.clear();
             slot.overflow_buf = None;
             slot.retained.clear();
         }
-        if !self.extra_ids.is_empty() {
-            self.extra_set.removeAllAllocations();
-            self.extra_set.commit();
-            self.extra_ids.clear();
-        }
-        self.extra_retained.clear();
         // Retained handles own the objects; raw copies are non-owning aliases for the shim.
         let _ = self.queue_raw;
         let _ = self.args_raw;
@@ -850,9 +1030,20 @@ impl Drop for Mtl4QueueInner {
 }
 
 impl Mtl4Queue {
+    #[allow(dead_code)]
     pub(crate) fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        let extra = Arc::new(Mutex::new(Mtl4ExtraResidency::try_create(dev)?));
+        Self::try_create_shared(dev, extra)
+    }
+
+    pub(crate) fn try_create_shared(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        extra: Arc<Mutex<Mtl4ExtraResidency>>,
+    ) -> Option<Self> {
         Some(Self {
-            inner: Arc::new(Mutex::new(Mtl4QueueInner::try_create(dev)?)),
+            inner: Arc::new(Mutex::new(Mtl4QueueInner::try_create_with_extra(
+                dev, extra,
+            )?)),
             attached_pool_set: Cell::new(0),
             queued_order_seq: Cell::new(0),
             queued_m3_epoch: Cell::new(0),
@@ -987,7 +1178,16 @@ impl Mtl4QueueInner {
         Self::new_arg_table_with_textures(dev, max_buffers, 0, why)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        let extra = Arc::new(Mutex::new(Mtl4ExtraResidency::try_create(dev)?));
+        Self::try_create_with_extra(dev, extra)
+    }
+
+    pub(crate) fn try_create_with_extra(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        extra: Arc<Mutex<Mtl4ExtraResidency>>,
+    ) -> Option<Self> {
         if !shim_available(dev) {
             log_unavailable_once("macOS 26 / newMTL4CommandQueue missing");
             return None;
@@ -1022,7 +1222,6 @@ impl Mtl4QueueInner {
                 return None;
             };
             let cb_raw = Retained::as_ptr(&cb) as *mut c_void;
-            let transient_set = Self::new_residency_set(dev, "transient residency set failed")?;
             allocators.push(AllocSlot {
                 alloc: a,
                 cb,
@@ -1031,7 +1230,7 @@ impl Mtl4QueueInner {
                 slot_tlab_off: 0,
                 overflow_buf: None,
                 overflow_ptrs: Vec::new(),
-                transient_set,
+                transient_set: None,
                 transient_populated: false,
                 retained: Vec::new(),
             });
@@ -1067,8 +1266,6 @@ impl Mtl4QueueInner {
         tlab_set.addAllocation(ProtocolObject::from_ref(&*tlab));
         tlab_set.addAllocation(ProtocolObject::from_ref(&*index_type_consts));
         tlab_set.commit();
-        let extra_set = Self::new_residency_set(dev, "extra residency set failed")?;
-        extra_set.commit();
         let completion_event = crate::gfx::track_event(dev.newSharedEvent().or_else(|| {
             log_unavailable_once("completion shared event failed");
             None
@@ -1077,10 +1274,13 @@ impl Mtl4QueueInner {
         let tlab_gpu_base = tlab.gpuAddress();
         let tlab_cpu_base = tlab.contents().as_ptr().cast::<u8>();
         let index_type_gpu_base = index_type_consts.gpuAddress();
-        // TLAB + index_type_consts + sticky extra_set are attached ONCE to the MTL4 queue.
-        unsafe {
-            bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*tlab_set));
-            bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*extra_set));
+        // TLAB + index_type_consts + device-wide sticky extra_set are attached ONCE to the MTL4 queue.
+        {
+            let ex = extra.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*tlab_set));
+                bm_mtl4_queue_add_residency_set(queue_raw, as_void(ex.residency_set()));
+            }
         }
         Some(Self {
             dev: dev.retain(),
@@ -1111,25 +1311,30 @@ impl Mtl4QueueInner {
             index_type_consts,
             index_type_gpu_base,
             tlab_set,
-            extra_set,
-            extra_ids: FastSet::default(),
-            extra_retained: Vec::new(),
-            extra_commits: 0,
+            extra,
             queue_residency_sets: Vec::new(),
             retained_queue_sets: Vec::new(),
             completion_event,
             completion_value: 0,
             last_order_seq: 0,
             last_m3_epoch: 0,
-            last_queue_stages: STAGE_ALL_UNIFIED,
+            last_queue_stages: STAGE_ALL_UNIFIED_RENDER,
             last_ended_render_only: false,
             unaccounted_commits: 0,
         })
     }
 
+    /// Run `f` against the device-wide sticky `extra_ids` set under its leaf lock.
     #[inline]
-    pub(crate) fn extra_ids(&self) -> &FastSet<usize> {
-        &self.extra_ids
+    pub(crate) fn with_extra_ids<R>(&self, f: impl FnOnce(&FastSet<usize>) -> R) -> R {
+        let ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        f(ex.extra_ids())
+    }
+
+    #[inline]
+    pub(crate) fn extra_contains(&self, key: usize) -> bool {
+        let ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        ex.extra_ids().contains(&key)
     }
 
     #[inline]
@@ -1264,35 +1469,54 @@ impl Mtl4QueueInner {
         }
     }
 
-    /// Ensure non-pool/non-heap allocations sit in the sticky queue-level `extra_set`.
+    /// Ensure non-pool/non-heap allocations sit in the shared device-wide sticky `extra_set`.
     /// Only commits when at least one allocation pointer is unseen (0 commits in steady state).
     pub(crate) fn ensure_extra_allocations(&mut self, allocs: &[ExtraAlloc]) {
         if allocs.is_empty() {
             return;
         }
-        let mut to_add: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
-        for (ptr, obj) in allocs {
-            let key = ptr.as_ptr() as *const () as usize;
-            if self.extra_ids.insert(key) {
-                to_add.push(*ptr);
-                self.extra_retained.push(obj.clone());
-            }
-        }
-        if !to_add.is_empty() {
-            if let Some(ptr) = std::ptr::NonNull::new(to_add.as_mut_ptr()) {
-                // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers retained in `self.extra_retained`.
-                unsafe {
-                    self.extra_set.addAllocations_count(ptr, to_add.len());
-                }
-            }
-            self.extra_set.commit();
-            self.extra_commits = self.extra_commits.saturating_add(1);
-        }
+        let mut ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        ex.ensure_allocations(allocs);
     }
 
     #[cfg(test)]
     pub(crate) fn extra_set_commits(&self) -> u64 {
-        self.extra_commits
+        self.extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extra_set_commits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_set_allocated_size(&self) -> u64 {
+        self.extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocated_size()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_set_live_len(&self) -> usize {
+        self.extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_extra_residency(&self, force_scan: bool) -> usize {
+        self.extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_dead(force_scan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_transient_sets(&self) -> usize {
+        self.allocators
+            .iter()
+            .filter(|s| s.transient_set.is_some())
+            .count()
     }
 
     #[allow(dead_code)]
@@ -1309,8 +1533,10 @@ impl Mtl4QueueInner {
             if slot.busy_until != 0 && landed >= slot.busy_until {
                 // Clear non-retaining transient_set FIRST, then drop retained objects, then reset allocator.
                 if slot.transient_populated {
-                    slot.transient_set.removeAllAllocations();
-                    slot.transient_set.commit();
+                    if let Some(ref set) = slot.transient_set {
+                        set.removeAllAllocations();
+                        set.commit();
+                    }
                     slot.transient_populated = false;
                 }
                 slot.overflow_ptrs.clear();
@@ -1323,16 +1549,11 @@ impl Mtl4QueueInner {
                 slot.busy_until = 0;
             }
         }
-        if self.extra_retained.len() >= EXTRA_SET_SWEEP_THRESHOLD
-            && self.active_slot.is_none()
-            && self.pending_slot.is_none()
-            && self.allocators.iter().all(|s| s.busy_until == 0)
-        {
-            self.extra_set.removeAllAllocations();
-            self.extra_set.commit();
-            self.extra_ids.clear();
-            self.extra_retained.clear();
-        }
+        // Safe 2-step eviction pruning on the shared `extra_set` (runs without requiring all slots idle).
+        self.extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_dead(false);
     }
 
     /// Drop an uncommitted recording left by an early-return path that skipped `abort_cb`/`abort_encode`.
@@ -1364,8 +1585,10 @@ impl Mtl4QueueInner {
         let slot = &mut self.allocators[idx];
         debug_assert_eq!(slot.busy_until, 0);
         if slot.transient_populated {
-            slot.transient_set.removeAllAllocations();
-            slot.transient_set.commit();
+            if let Some(ref set) = slot.transient_set {
+                set.removeAllAllocations();
+                set.commit();
+            }
             slot.transient_populated = false;
         }
         slot.overflow_ptrs.clear();
@@ -1489,9 +1712,9 @@ impl Mtl4QueueInner {
         Some(gpu)
     }
 
-    /// Reset + populate the active slot's transient residency set and attach it to the CB.
-    /// Returns immediately with zero Metal calls when neither `allocations` nor `overflow_ptrs`
-    /// is populated (steady state).
+    /// Reset + populate the active slot's lazily-allocated transient residency set and attach it
+    /// to the CB. Returns immediately with zero Metal calls when neither `allocations` nor
+    /// `overflow_ptrs` is populated (steady state).
     pub(crate) fn prepare_transient_residency(
         &mut self,
         allocations: &[std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>],
@@ -1502,14 +1725,26 @@ impl Mtl4QueueInner {
         let overflow_len = self.allocators[idx].overflow_ptrs.len();
         if allocations.is_empty() && overflow_len == 0 {
             if self.allocators[idx].transient_populated {
-                let set = self.allocators[idx].transient_set.clone();
-                set.removeAllAllocations();
-                set.commit();
+                if let Some(ref set) = self.allocators[idx].transient_set {
+                    set.removeAllAllocations();
+                    set.commit();
+                }
                 self.allocators[idx].transient_populated = false;
             }
             return true;
         }
-        let set = self.allocators[idx].transient_set.clone();
+        let set = match self.allocators[idx].transient_set.as_ref() {
+            Some(s) => s.clone(),
+            None => {
+                let Some(created) =
+                    Self::new_residency_set(&self.dev, "transient residency set failed")
+                else {
+                    return false;
+                };
+                self.allocators[idx].transient_set = Some(created.clone());
+                created
+            }
+        };
         set.removeAllAllocations();
         let mut ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> =
             Vec::with_capacity(allocations.len() + overflow_len);
@@ -1674,8 +1909,10 @@ impl Mtl4QueueInner {
         let slot = &mut self.allocators[idx];
         // Clear non-retaining transient_set FIRST, then drop retained objects, then reset allocator.
         if slot.transient_populated {
-            slot.transient_set.removeAllAllocations();
-            slot.transient_set.commit();
+            if let Some(ref set) = slot.transient_set {
+                set.removeAllAllocations();
+                set.commit();
+            }
             slot.transient_populated = false;
         }
         slot.overflow_ptrs.clear();
@@ -1975,18 +2212,15 @@ impl Mtl4Queue {
     }
 
     /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue`.
+    /// Uses `Device | ResourceAlias` to flush aliased `MTLHeap` VAs and GPU+CPU memory coherence.
     pub(crate) fn barrier_after_queue(
         enc: *mut c_void,
         after_queue_stages: u64,
         before_stages: u64,
     ) {
+        let vis = (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
         unsafe {
-            bm_mtl4_enc_queue_barrier(
-                enc,
-                after_queue_stages,
-                before_stages,
-                MTL4VisibilityOptions::Device.0 as u64,
-            );
+            bm_mtl4_enc_queue_barrier(enc, after_queue_stages, before_stages, vis);
         }
     }
 
@@ -2299,7 +2533,11 @@ impl Queue {
         }
         let mut slot = self.5.borrow_mut();
         if slot.is_none() {
-            match Mtl4Queue::try_create(&metal.dev) {
+            let Some(extra) = metal.mtl4.shared_extra(&metal.dev) else {
+                metal.mtl4.dead.set(true);
+                return None;
+            };
+            match Mtl4Queue::try_create_shared(&metal.dev, extra) {
                 Some(q) => {
                     *slot = Some(q);
                 }
@@ -3315,7 +3553,14 @@ mod tests {
         m4.reclaim_allocators();
         assert_eq!(m4.allocators[slot].busy_until, 0);
         assert!(!m4.allocators[slot].transient_populated);
-        assert_eq!(m4.allocators[slot].transient_set.allocationCount(), 0);
+        assert_eq!(
+            m4.allocators[slot]
+                .transient_set
+                .as_ref()
+                .expect("transient_set allocated")
+                .allocationCount(),
+            0
+        );
         assert!(m4.allocators[slot].retained.is_empty());
 
         // Abort path must likewise clear transient_set first and drop retained immediately.
@@ -3330,7 +3575,14 @@ mod tests {
         assert_eq!(m4.allocators[slot2].retained.len(), 1);
         m4.abort_cb(mark2);
         assert!(!m4.allocators[slot2].transient_populated);
-        assert_eq!(m4.allocators[slot2].transient_set.allocationCount(), 0);
+        assert_eq!(
+            m4.allocators[slot2]
+                .transient_set
+                .as_ref()
+                .expect("transient_set allocated")
+                .allocationCount(),
+            0
+        );
         assert!(m4.allocators[slot2].retained.is_empty());
     }
 
@@ -3688,27 +3940,38 @@ mod tests {
             std::ptr::write_bytes(dst_base, 0, 64);
         }
 
+        use crate::resources::ResourceBackend as _;
+        let mut rt_desc = crate::resources::TextureDesc::d2(crate::resources::Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+
         let subs_before = submissions();
         let m3_epoch_before = q.m3_submit_epoch();
 
-        // Submit 1 (no signals, no WriteValue Fill): stays open inside OpenBatch with zero CB commit yet.
-        let copy1 = [Pass::Blit(vec![BlitOp::Copy {
-            src: (&src, src_base),
-            dst: (&mid, mid_base),
-            len: 64,
-        }])];
+        // Submit 1 (render clear, no signals, no CPU-visible blit): stays open inside OpenBatch.
+        let clear = [Pass::Render(crate::resources::RenderPass {
+            color: vec![crate::resources::ColorTarget {
+                texture: &rt,
+                clear: Some([0.0, 1.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        })];
         m.submit_passes(
             &q,
             &PassSubmission {
                 waits: &[],
-                passes: &copy1,
+                passes: &clear,
                 signals: &[],
             },
         )
         .expect("batched submit 1");
         assert!(
             q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "submit without signals must keep OpenBatch open"
+            "submit without signals or CPU-visible blit must keep OpenBatch open"
         );
         assert_eq!(
             submissions(),
@@ -3716,12 +3979,19 @@ mod tests {
             "open batch must not commit CB until a flush trigger"
         );
 
-        // Submit 2 (with signal): appends into the SAME OpenBatch (accumulates signal without CB split).
-        let copy = [Pass::Blit(vec![BlitOp::Copy {
-            src: (&mid, mid_base),
-            dst: (&dst, dst_base),
-            len: 64,
-        }])];
+        // Submit 2 (with signal + copies): appends into the SAME OpenBatch and flushes immediately.
+        let copy = [Pass::Blit(vec![
+            BlitOp::Copy {
+                src: (&src, src_base),
+                dst: (&mid, mid_base),
+                len: 64,
+            },
+            BlitOp::Copy {
+                src: (&mid, mid_base),
+                dst: (&dst, dst_base),
+                len: 64,
+            },
+        ])];
         m.submit_passes(
             &q,
             &PassSubmission {
@@ -3732,25 +4002,20 @@ mod tests {
         )
         .expect("batched submit 2");
         assert!(
-            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "same-queue signal must accumulate inside OpenBatch instead of splitting the CB"
-        );
-        assert_eq!(
-            submissions(),
-            subs_before,
-            "two consecutive submits must stay merged inside 1 uncommitted CB"
-        );
-        assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "zero Metal 3 fallbacks");
-        // Watchdog flushes the single merged CB so CPU wait lands without stalling.
-        assert!(m.wait(&fence, 1, 5000), "batched CB signal did not land");
-        assert!(
             !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "OpenBatch must be flushed after wait"
+            "submit with title signal/Copy must flush the merged OpenBatch immediately"
         );
         assert_eq!(
             submissions(),
             subs_before + 1,
-            "two consecutive submits must commit as exactly 1 merged CB"
+            "two consecutive submits must commit as exactly 1 merged CB on signal flush"
+        );
+        assert_eq!(q.m3_submit_epoch(), m3_epoch_before, "zero Metal 3 fallbacks");
+        assert!(m.wait(&fence, 1, 5000), "batched CB signal did not land");
+        assert_eq!(
+            submissions(),
+            subs_before + 1,
+            "wait must not commit any extra CB"
         );
 
         // SAFETY: GPU finished; shared host buffer is readable.
@@ -4130,7 +4395,7 @@ mod tests {
         let q1_m3_before = q1.m3_submit_epoch();
         let q2_m3_before = q2.m3_submit_epoch();
 
-        // Submit 1 on q1: Copy a -> b, signals f1 = 1 (stays open in q1 OpenBatch).
+        // Submit 1 on q1: Copy a -> b, signals f1 = 1 -> MUST flush immediately (never strand signal/Copy).
         let copy1 = [Pass::Blit(vec![BlitOp::Copy {
             src: (&a, a_base),
             dst: (&b, b_base),
@@ -4146,12 +4411,12 @@ mod tests {
         )
         .expect("q1 submit 1");
         assert!(
-            q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
-            "q1 submit 1 must stay open with accumulated signal"
+            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "q1 submit 1 with signal/Copy must flush immediately"
         );
-        assert_eq!(submissions(), subs_before);
+        assert_eq!(submissions(), subs_before + 1);
 
-        // Submit 2 on q1: waits on f1 = 1 (self-signaled inside q1 OpenBatch!), Copy b -> c, signals f1 = 2.
+        // Submit 2 on q1: waits on f1 = 1, Copy b -> c, signals f1 = 2 -> flushes immediately.
         let copy2 = [Pass::Blit(vec![BlitOp::Copy {
             src: (&b, b_base),
             dst: (&c, c_base),
@@ -4167,16 +4432,12 @@ mod tests {
         )
         .expect("q1 submit 2");
         assert!(
-            q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
-            "same-queue self-signaled wait must stay in the same OpenBatch without splitting"
+            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
+            "q1 submit 2 with signal/Copy must flush immediately"
         );
-        assert_eq!(
-            submissions(),
-            subs_before,
-            "same-queue signal->wait must still hold 0 committed CBs before cross-queue flush"
-        );
+        assert_eq!(submissions(), subs_before + 2);
 
-        // Submit 3 on q2 (DIFFERENT queue): waits on f1 = 2 -> MUST flush q1's OpenBatch immediately!
+        // Submit 3 on q2 (DIFFERENT queue): waits on f1 = 2, Copy c -> d, signals f2 = 1.
         let copy3 = [Pass::Blit(vec![BlitOp::Copy {
             src: (&c, c_base),
             dst: (&d, d_base),
@@ -4192,24 +4453,15 @@ mod tests {
         )
         .expect("q2 submit 3");
         assert!(
-            !q1.5.borrow().as_ref().expect("mtl4 q1").has_open_batch(),
-            "cross-queue wait on q2 must flush q1's OpenBatch immediately"
+            !q2.5.borrow().as_ref().expect("mtl4 q2").has_open_batch(),
+            "q2 submit 3 with signal/Copy must flush immediately"
         );
-        assert_eq!(
-            submissions(),
-            subs_before + 1,
-            "q1's two same-queue submits must have flushed as 1 single CB"
-        );
+        assert_eq!(submissions(), subs_before + 3);
 
-        // Wait on q2's f2 = 1: watchdog flushes q2 and the full cross-queue chain completes cleanly.
+        // Wait on q2's f2 = 1: full cross-queue chain completes cleanly with zero stall.
         assert!(
             m.wait(&f2, 1, 5000),
             "cross-queue chain q1(signal->wait->signal) -> q2(wait->signal) stalled or deadlocked"
-        );
-        assert_eq!(
-            submissions(),
-            subs_before + 2,
-            "total CBs must be exactly 2 (1 merged on q1 + 1 on q2)"
         );
         assert_eq!(q1.m3_submit_epoch(), q1_m3_before, "zero M3 fallbacks on q1");
         assert_eq!(q2.m3_submit_epoch(), q2_m3_before, "zero M3 fallbacks on q2");
@@ -4249,7 +4501,7 @@ mod tests {
 
         // Cold pass: root texture is unseen -> 1 extra_alloc + 1 retained.
         let mut cold = crate::gfx::Mtl4TransientCollector::new();
-        cold.push_tex(&rt, &pool_ids, m4.extra_ids());
+        m4.with_extra_ids(|extra_ids| cold.push_tex(&rt, &pool_ids, extra_ids));
         assert_eq!(cold.extra_allocs_len(), 1);
         assert_eq!(cold.retained_len(), 1);
         m4.ensure_extra_allocations(cold.extra_allocs());
@@ -4257,8 +4509,10 @@ mod tests {
 
         // Warm pass (steady state): root texture is already in extra_ids -> 0 extra_allocs, 0 retained!
         let mut warm = crate::gfx::Mtl4TransientCollector::new();
-        warm.push_tex(&rt, &pool_ids, m4.extra_ids());
-        warm.push_tex(&rt, &pool_ids, m4.extra_ids());
+        m4.with_extra_ids(|extra_ids| {
+            warm.push_tex(&rt, &pool_ids, extra_ids);
+            warm.push_tex(&rt, &pool_ids, extra_ids);
+        });
         assert_eq!(
             warm.extra_allocs_len(),
             0,
@@ -4272,8 +4526,10 @@ mod tests {
 
         // Child view whose root is already in extra_ids -> 0 extra_allocs, view retained once.
         let mut child_warm = crate::gfx::Mtl4TransientCollector::new();
-        child_warm.push_tex(&rt_view, &pool_ids, m4.extra_ids());
-        child_warm.push_tex(&rt_view, &pool_ids, m4.extra_ids());
+        m4.with_extra_ids(|extra_ids| {
+            child_warm.push_tex(&rt_view, &pool_ids, extra_ids);
+            child_warm.push_tex(&rt_view, &pool_ids, extra_ids);
+        });
         assert_eq!(
             child_warm.extra_allocs_len(),
             0,
@@ -4283,6 +4539,414 @@ mod tests {
             child_warm.retained_len(),
             1,
             "distinct child view must be retained once per CB without duplicates"
+        );
+    }
+
+    #[test]
+    fn mtl4_stage_tile_in_render_all_and_zero_draw_passes_preserve_pending_stages() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        // Task 1(a): MTLStageTile = 1 << 2 must be included in STAGE_RENDER_ALL and STAGE_ALL_UNIFIED_RENDER.
+        assert_eq!(STAGE_TILE, 1 << 2, "MTLStageTile must be 1 << 2");
+        assert_ne!(STAGE_RENDER_ALL & STAGE_TILE, 0, "STAGE_RENDER_ALL must include STAGE_TILE");
+        assert_ne!(
+            STAGE_ALL_UNIFIED_RENDER & STAGE_TILE,
+            0,
+            "STAGE_ALL_UNIFIED_RENDER must include STAGE_TILE"
+        );
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let fence = m.create_fence(0).expect("fence");
+
+        let (a, a_base) = m.host_buffer(256).expect("a");
+        let (b, b_base) = m.host_buffer(256).expect("b");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+        // SAFETY: freshly allocated 256-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0x11, 256);
+            std::ptr::write_bytes(b_base, 0x00, 256);
+        }
+
+        let m3_before = q.m3_submit_epoch();
+        // Exercise Blit -> 0-draw Render (clear) -> ClearColorRects -> Blit copy in one CB.
+        // 0-draw Render & ClearColorRects must NEVER wipe prior pending_queue_stages and
+        // `cb_last_stages` must accumulate all stages.
+        let clear_rects = [crate::resources::ClearRect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        }];
+        let passes = [
+            Pass::Blit(vec![BlitOp::Fill {
+                dst: (&a, a_base),
+                len: 256,
+                value: 0x7E,
+            }]),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &rt,
+                    clear: Some([0.0, 0.0, 1.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::ClearColorRects {
+                target: &rt,
+                color: [1.0, 0.0, 0.0, 1.0],
+                rects: &clear_rects,
+            },
+            Pass::Blit(vec![BlitOp::Copy {
+                src: (&a, a_base),
+                dst: (&b, b_base),
+                len: 256,
+            }]),
+        ];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .expect("mixed blit + 0-draw render + clear_rects + blit");
+        assert!(m.wait(&fence, 1, 5000), "mixed CB did not complete");
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks expected");
+        let (last_stages, _) = q.5.borrow().as_ref().expect("mtl4").lock().last_queue_stages();
+        assert_ne!(
+            last_stages & STAGE_BLIT,
+            0,
+            "accumulated cb_last_stages must preserve STAGE_BLIT"
+        );
+        assert_ne!(
+            last_stages & STAGE_RENDER_ALL,
+            0,
+            "accumulated cb_last_stages must preserve STAGE_RENDER_ALL"
+        );
+        // SAFETY: GPU finished; shared buffer is readable.
+        let out = unsafe { std::slice::from_raw_parts(b_base, 256) };
+        assert!(out.iter().all(|&x| x == 0x7E), "Blit->0-draw Render->Blit lost fill: {:?}", &out[..8]);
+        let mut px = vec![0u8; 8 * 8 * 4];
+        m.read_texture(&rt, 0, 0, &mut px, 8 * 4, 0);
+        assert_eq!(&px[..4], &[255, 0, 0, 255], "ClearColorRects red rect must apply after blue clear");
+        assert_eq!(&px[4 * 4..5 * 4], &[0, 0, 255, 255], "outside rect must remain blue");
+    }
+
+    #[test]
+    fn mtl4_must_flush_prevents_in_flight_zero_deadlock_on_signals_copy_and_adjacent_write_value_fills() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let fence = m.create_fence(0).expect("fence");
+
+        let (src, src_base) = m.host_buffer(256).expect("src");
+        let (dst, dst_base) = m.host_buffer(256).expect("dst");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+
+        // SAFETY: freshly allocated 256-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(src_base, 0x33, 256);
+            std::ptr::write_bytes(dst_base, 0x00, 256);
+        }
+
+        // 1. Title signal on a render pass MUST flush immediately so a CPU poller calling
+        //    `completed(&fence)` (which never flushes `open_batch`) cannot stall with in_flight=0.
+        let subs0 = submissions();
+        let clear = [Pass::Render(RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([0.2, 0.4, 0.6, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        })];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &clear,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .expect("render + signal");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "title signal MUST flush open_batch immediately"
+        );
+        assert_eq!(submissions(), subs0 + 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while m.completed(&fence) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "CPU completed(&fence) poller deadlocked with in_flight=0"
+            );
+            std::thread::yield_now();
+        }
+
+        // 2. BlitOp::Copy (no signals) MUST flush immediately so CPU memory value waits never stall.
+        let subs1 = submissions();
+        let copy = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&dst, dst_base),
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &copy,
+                signals: &[],
+            },
+        )
+        .expect("copy without signal");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "BlitOp::Copy MUST flush open_batch immediately"
+        );
+        assert_eq!(submissions(), subs1 + 1);
+
+        // 3. BlitOp::CopyTextureToBuffer (no signals) MUST flush immediately.
+        let subs2 = submissions();
+        let readback = [Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+            src: &rt,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [4, 4, 1],
+            dst: (&dst, dst_base),
+            row_pitch: 16,
+            slice_pitch: 64,
+            len: 64,
+        }])];
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &readback,
+                signals: &[],
+            },
+        )
+        .expect("CopyTextureToBuffer without signal");
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "BlitOp::CopyTextureToBuffer MUST flush open_batch immediately"
+        );
+        assert_eq!(submissions(), subs2 + 1);
+
+        // 4. Adjacent sub-word `BlitOp::Fill` ops matching `write_value(0x70ddb7fa70, 14948, 8)`:
+        //    pre-fill with 14946 (0x3a62), then write 14948 (0x3a64) via 1B + 1B + 6B fills in ONE
+        //    Blit pass across 64 iterations. Cache-line-aligned blit hazard tracking must prevent
+        //    concurrent RMW clobber back to 14946.
+        for iter in 0u64..64 {
+            let target_val = 14948u64 + iter;
+            let prev_val = target_val - 2;
+            // SAFETY: 8-byte aligned write to 256-byte shared buffer.
+            unsafe {
+                std::ptr::write_volatile(dst_base.cast::<u64>(), prev_val);
+            }
+            let le = target_val.to_le_bytes();
+            let fills = [Pass::Blit(vec![
+                BlitOp::Fill {
+                    dst: (&dst, dst_base),
+                    len: 1,
+                    value: le[0],
+                },
+                BlitOp::Fill {
+                    dst: (&dst, unsafe { dst_base.add(1) }),
+                    len: 1,
+                    value: le[1],
+                },
+                BlitOp::Fill {
+                    dst: (&dst, unsafe { dst_base.add(2) }),
+                    len: 6,
+                    value: 0,
+                },
+            ])];
+            let f_val = 2 + iter;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &fills,
+                    signals: &[(&fence, f_val)],
+                },
+            )
+            .expect("adjacent sub-word write_value fills");
+            assert!(m.wait(&fence, f_val, 5000), "iter {iter} timed out");
+            // SAFETY: GPU completed; read 64-bit semaphore word.
+            let got = unsafe { std::ptr::read_volatile(dst_base.cast::<u64>()) };
+            assert_eq!(
+                got, target_val,
+                "adjacent sub-word BlitOp::Fill raced and clobbered semaphore on iter {iter}: got {got:#x}, want {target_val:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn mtl4_shared_extra_set_avoids_cross_queue_duplication_prunes_evicted_and_lazy_transient_sets() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        // `with_heap_sets()` sets `residency_sets = true, pool_sets = false` (matching 36 GB Mac).
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let queues: Vec<_> = (0..5).map(|_| m.create_queue().expect("queue")).collect();
+        let fence = m.create_fence(0).expect("fence");
+
+        // Allocate a 4 MiB render target + 4 MiB shared buffer inside an autorelease pool so
+        // Objective-C autoreleased refs drain before pruning.
+        let mut live_size_after_all_queues = 0u64;
+        objc2::rc::autoreleasepool(|_| {
+            let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 1024, 1024);
+            rt_desc.render_target = true;
+            let rt = m.create_texture(&rt_desc).expect("4 MiB rt");
+            let (buf, buf_base) = m.host_buffer(4 * 1024 * 1024).expect("4 MiB buf");
+
+            for (qi, q) in queues.iter().enumerate() {
+                let f_val = (qi as u64) + 1;
+                let passes = [
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget {
+                            texture: &rt,
+                            clear: Some([0.1, 0.2, 0.3, 1.0]),
+                        }],
+                        depth: None,
+                        draws: Vec::new(),
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::Blit(vec![BlitOp::Fill {
+                        dst: (&buf, buf_base),
+                        len: 64,
+                        value: 0xAA,
+                    }]),
+                ];
+                m.submit_passes(
+                    q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &passes,
+                        signals: &[(&fence, f_val)],
+                    },
+                )
+                .expect("submit across 5 queues");
+                assert!(m.wait(&fence, f_val, 5000), "queue {qi} timed out");
+            }
+
+            // All 5 queues must share ONE device-wide extra_set (1 commit total, NOT 5!) and
+            // must have 0 eagerly allocated transient_sets (0 instead of 5 * 64 = 320!).
+            let q0_mtl4 = queues[0].5.borrow();
+            let q0 = q0_mtl4.as_ref().expect("q0 mtl4");
+            assert_eq!(
+                q0.extra_set_commits(),
+                1,
+                "5 queues touching the same 2 resources must commit the shared extra_set ONCE (not 5x)"
+            );
+            live_size_after_all_queues = q0.lock().extra_set_allocated_size();
+            assert!(
+                live_size_after_all_queues >= 8 * 1024 * 1024,
+                "shared extra_set should cover the 4 MiB RT + 4 MiB buffer, got {live_size_after_all_queues}"
+            );
+            for (qi, q) in queues.iter().enumerate() {
+                let mtl4_ref = q.5.borrow();
+                let inner = mtl4_ref.as_ref().expect("mtl4").lock();
+                assert_eq!(
+                    inner.allocated_transient_sets(),
+                    0,
+                    "queue {qi} must lazily create 0 transient_sets on steady-state submits"
+                );
+                assert_eq!(
+                    inner.extra_set_commits(),
+                    1,
+                    "queue {qi} must observe the same shared extra_set commit count"
+                );
+            }
+            // Drop `rt` and `buf` here — bumps `evicted_gen` and leaves retainCount == 1 in `extra_entries`.
+        });
+
+        // After GPU work completed and resources were dropped, pruning must remove them from
+        // `extra_set` and release their memory (allocatedSize drops back to 0).
+        // Wait until all 5 Metal 4 commit-feedback callbacks have retired their flights (`work_done`),
+        // then prune the shared `extra_set` via the `EVICTED_GEN` bump from dropping `rt` and `buf`.
+        let mark = crate::gfx::work_mark();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while !crate::gfx::work_done(mark) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for MTL4 completion feedback"
+            );
+            std::thread::yield_now();
+        }
+        let removed = queues[0]
+            .5
+            .borrow()
+            .as_ref()
+            .expect("q0 mtl4")
+            .lock()
+            .prune_extra_residency(false);
+        assert_eq!(
+            removed, 2,
+            "both dropped resources (4 MiB RT + 4 MiB buf) must be pruned"
+        );
+        let after_size = queues[0]
+            .5
+            .borrow()
+            .as_ref()
+            .expect("q0 mtl4")
+            .lock()
+            .extra_set_allocated_size();
+        assert_eq!(
+            after_size, 0,
+            "shared extra_set allocatedSize must drop from {live_size_after_all_queues} to 0 after eviction prune"
+        );
+        assert_eq!(
+            queues[0]
+                .5
+                .borrow()
+                .as_ref()
+                .expect("q0 mtl4")
+                .lock()
+                .extra_set_live_len(),
+            0
         );
     }
 }

@@ -9621,6 +9621,27 @@ mod tests {
         assert_eq!(after_rm.textures, 1);
         assert_eq!(t.host.entry_mirror_status(&heap, tex_idx, Some(key)).1, "mir=ok");
 
+        // Overwriting the texture slot via Quick::Buffer (even after mirrored[tex_idx] was cleared)
+        // must clear images.of and invalidate the O(1) fast path when the texture record returns.
+        let tex_rec_saved = crate::native::host::record_at(tex_handle);
+        heap.mirrored.borrow_mut().remove(&tex_idx);
+        crate::descriptor::record(tex_handle, View::Constant(0x7a00_0200, 256));
+        assert!(t.host.mirror(tex_handle).is_ok_and(|done| done));
+        assert_eq!(heap.shows_at(tex_idx), None);
+        // Restore the original texture record bytes in title memory without re-mirroring:
+        // EnsureFastSlot::Texture must NOT take the O(1) hit over the buffer descriptor!
+        unsafe {
+            (tex_handle as *mut [u8; 12]).write_unaligned(tex_rec_saved);
+        }
+        let after_overwrite =
+            t.ensure_sources_with_fast(&heap, &[tex_idx], "img_ver", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(
+            after_overwrite.memo_hits, 0,
+            "buffer overwrite of a former texture slot must invalidate EnsureFastSlot::Texture"
+        );
+        assert_eq!(after_overwrite.textures, 1);
+        assert_eq!(t.host.entry_mirror_status(&heap, tex_idx, Some(key)).1, "mir=ok");
+
         crate::descriptor::forget(key);
         drop((pool_mem, tex_mem, slots));
     }

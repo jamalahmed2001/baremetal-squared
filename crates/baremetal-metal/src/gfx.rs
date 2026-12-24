@@ -4737,12 +4737,13 @@ impl Mtl4TransientCollector {
         &mut self,
         alloc: &ProtocolObject<dyn MTLAllocation>,
         obj: &Retained<T>,
+        alive: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) {
         let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
         if self.seen_extra.insert(key) {
             // SAFETY: every objc2 `Message` object is an `AnyObject`.
             let any: Retained<AnyObject> = unsafe { Retained::cast_unchecked(obj.clone()) };
-            self.extra_allocs.push((NonNull::from(alloc), any));
+            self.extra_allocs.push((NonNull::from(alloc), any, alive));
         }
         self.retain_obj(obj);
     }
@@ -4764,7 +4765,7 @@ impl Mtl4TransientCollector {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b.buf);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
             if !extra_ids.contains(&key) {
-                self.push_alloc(alloc, &b.buf);
+                self.push_alloc(alloc, &b.buf, b.alive.live_flag());
             }
         }
     }
@@ -4791,7 +4792,7 @@ impl Mtl4TransientCollector {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*h);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
             if !extra_ids.contains(&key) {
-                self.push_alloc(alloc, &h);
+                self.push_alloc(alloc, &h, None);
             }
             return;
         }
@@ -4800,7 +4801,7 @@ impl Mtl4TransientCollector {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*b);
                 let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
                 if !pool_set_ids.contains(&key) && !extra_ids.contains(&key) {
-                    self.push_alloc(alloc, &b);
+                    self.push_alloc(alloc, &b, None);
                 }
             }
             return;
@@ -4809,7 +4810,7 @@ impl Mtl4TransientCollector {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*t.tex);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
             if !extra_ids.contains(&key) {
-                self.push_alloc(alloc, &t.tex);
+                self.push_alloc(alloc, &t.tex, t.alive.live_flag());
             }
             return;
         }
@@ -4820,7 +4821,7 @@ impl Mtl4TransientCollector {
         let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*root);
         let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
         if !extra_ids.contains(&key) {
-            self.push_alloc(alloc, &root);
+            self.push_alloc(alloc, &root, t.alive.live_flag());
         }
     }
 
@@ -4833,7 +4834,7 @@ impl Mtl4TransientCollector {
                 let ptr = NonNull::from(&*a);
                 // SAFETY: `MTLAllocation` protocol object is an `AnyObject`.
                 let any: Retained<AnyObject> = unsafe { Retained::cast_unchecked(a) };
-                self.extra_allocs.push((ptr, any.clone()));
+                self.extra_allocs.push((ptr, any.clone(), None));
                 if self.seen_retained.insert(key) {
                     self.retained.push(any);
                 }
@@ -5324,7 +5325,7 @@ fn encode_render_draws_mtl4(
     targetless: bool,
     targetless_1x: bool,
     rt_ring_idx: Option<usize>,
-) -> Result<(), ()> {
+) -> Result<usize, ()> {
     use crate::mtl4::{Mtl4Queue, StageArgCache};
     let vs_ms_args = mtl4.vs_ms_args_raw();
     let os_args = mtl4.os_args_raw();
@@ -5599,7 +5600,7 @@ fn encode_render_draws_mtl4(
                     );
                     mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5649,7 +5650,7 @@ fn encode_render_draws_mtl4(
                     );
                     mesh_table_bound = 2;
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5737,7 +5738,7 @@ fn encode_render_draws_mtl4(
                 }
             };
             if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                Mtl4Queue::barrier_stages(
+                Mtl4Queue::barrier_stages_aliasing(
                     renc,
                     crate::mtl4::STAGE_FRAGMENT,
                     crate::mtl4::STAGE_FRAGMENT,
@@ -5814,7 +5815,7 @@ fn encode_render_draws_mtl4(
                         frame_time::count(Metric::Draws, 1);
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5860,7 +5861,7 @@ fn encode_render_draws_mtl4(
                         frame_time::count(Metric::Draws, 1);
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                        Mtl4Queue::barrier_stages(
+                        Mtl4Queue::barrier_stages_aliasing(
                             renc,
                             crate::mtl4::STAGE_FRAGMENT,
                             crate::mtl4::STAGE_FRAGMENT,
@@ -5937,7 +5938,7 @@ fn encode_render_draws_mtl4(
                     frame_time::count(Metric::Draws, 1);
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                    Mtl4Queue::barrier_stages(
+                    Mtl4Queue::barrier_stages_aliasing(
                         renc,
                         crate::mtl4::STAGE_FRAGMENT,
                         crate::mtl4::STAGE_FRAGMENT,
@@ -6037,7 +6038,7 @@ fn encode_render_draws_mtl4(
                     frame_time::count(Metric::Draws, 1);
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
-                    Mtl4Queue::barrier_stages(
+                    Mtl4Queue::barrier_stages_aliasing(
                         renc,
                         crate::mtl4::STAGE_FRAGMENT,
                         crate::mtl4::STAGE_FRAGMENT,
@@ -6051,7 +6052,7 @@ fn encode_render_draws_mtl4(
             }
         }
     }
-    Ok(())
+    Ok(emitted_draws)
 }
 
 /// Wrapper marking an `objc2::rc::Retained<T>` `Send` for cross-thread handoff to the
@@ -6380,7 +6381,9 @@ pub(crate) fn flush_mtl4_batch_commit(
     mtl4.signal_event(&order_event, new_order_seq);
     mtl4.set_last_order_seq(new_order_seq);
     mtl4.set_last_m3_epoch(m3_epoch);
-    mtl4.set_last_queue_stages(batch.cb_last_stages, batch.cb_ended_render_only);
+    if batch.cb_last_stages != 0 {
+        mtl4.set_last_queue_stages(batch.cb_last_stages, batch.cb_ended_render_only);
+    }
     for (ev, raw) in &signal_pairs {
         mtl4.signal_event(ev, *raw);
     }
@@ -6409,18 +6412,14 @@ fn ensure_compute_enc_mtl4(
     if let Some(enc) = batch.open_compute_enc {
         let mut emitted_aliasing = false;
         let want_alias = needs_aliasing || batch.pending_aliasing;
-        if batch.enc_last_stage != 0 {
-            if want_alias {
-                crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                    enc,
-                    batch.enc_last_stage,
-                    before_stage,
-                );
-                batch.pending_aliasing = false;
-                emitted_aliasing = true;
-            } else {
-                crate::mtl4::Mtl4Queue::barrier_stages(enc, batch.enc_last_stage, before_stage);
-            }
+        if batch.enc_all_stages != 0 {
+            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                enc,
+                batch.enc_all_stages,
+                before_stage,
+            );
+            batch.pending_aliasing = false;
+            emitted_aliasing = true;
         } else if want_alias {
             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                 enc,
@@ -6438,20 +6437,12 @@ fn ensure_compute_enc_mtl4(
     batch.pending_aliasing = false;
     let queue_before = before_stage | crate::mtl4::STAGE_ALL_UNIFIED;
     if batch.pending_queue_stages != 0 {
-        if want_alias {
-            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
-                enc,
-                batch.pending_queue_stages,
-                queue_before,
-            );
-            emitted_aliasing = true;
-        } else {
-            crate::mtl4::Mtl4Queue::barrier_after_queue(
-                enc,
-                batch.pending_queue_stages,
-                queue_before,
-            );
-        }
+        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+            enc,
+            batch.pending_queue_stages,
+            queue_before,
+        );
+        emitted_aliasing = true;
         batch.pending_queue_stages = 0;
         batch.pending_queue_render_only = false;
     } else if want_alias {
@@ -6634,16 +6625,11 @@ pub(super) fn execute_mtl4_submission(
             }
         };
         register_mtl4_open_serial(serial);
-        let (prev_q_stages, prev_q_render_only) = mtl4.last_queue_stages();
-        let pending_queue_stages = if same_mtl4_prev {
-            if prev_q_stages != 0 {
-                prev_q_stages
-            } else {
-                crate::mtl4::STAGE_ALL_UNIFIED_RENDER
-            }
-        } else {
-            0
-        };
+        let (_, prev_q_render_only) = mtl4.last_queue_stages();
+        // Always initialize `pending_queue_stages = STAGE_ALL_UNIFIED_RENDER` on new CB open even
+        // when `!same_mtl4_prev` (cross-queue `waitForEvent` / Metal 3 transition) so the first
+        // encoder flushes aliased heap VAs and GPU+CPU coherence across queue/CB boundaries.
+        let pending_queue_stages = crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
         incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
         let mut waited_events = FastMap::default();
         for (ev, raw) in &incoming_waits {
@@ -6666,7 +6652,7 @@ pub(super) fn execute_mtl4_submission(
             pending_queue_stages,
             pending_queue_render_only: same_mtl4_prev && prev_q_render_only,
             pending_aliasing: false,
-            cb_last_stages: prev_q_stages,
+            cb_last_stages: 0,
             cb_ended_render_only: prev_q_render_only,
             same_mtl4_prev,
             prior_order_seq,
@@ -6694,11 +6680,10 @@ pub(super) fn execute_mtl4_submission(
         });
     }
 
-    // Collect non-pool allocations against `mtl4.extra_ids()` under the single queue lock.
+    // Collect non-pool allocations against shared `extra_ids` under the leaf lock.
     let mut collector = Mtl4TransientCollector::new();
     let mut has_render = false;
-    {
-        let extra_ids = mtl4.extra_ids();
+    mtl4.with_extra_ids(|extra_ids| {
         if !input.guest.is_empty()
             && let Some([k0, k1, k2]) = ctx.guest_kernels
         {
@@ -6708,7 +6693,7 @@ pub(super) fn execute_mtl4_submission(
             for job in &input.guest {
                 for buf in job.buffers() {
                     let retained: Retained<ProtocolObject<dyn MTLBuffer>> = buf.retain();
-                    collector.push_alloc(ProtocolObject::from_ref(&*retained), &retained);
+                    collector.push_alloc(ProtocolObject::from_ref(&*retained), &retained, None);
                 }
             }
         }
@@ -6811,7 +6796,7 @@ pub(super) fn execute_mtl4_submission(
                             as *const ProtocolObject<dyn MTLAllocation>
                             as *const () as usize;
                         if !extra_ids.contains(&scratch_key) {
-                            collector.push_alloc(scratch_alloc, scratch_tex);
+                            collector.push_alloc(scratch_alloc, scratch_tex, None);
                         }
                     }
                 }
@@ -6832,7 +6817,7 @@ pub(super) fn execute_mtl4_submission(
         if has_render {
             collector.retain_obj(&ctx.default_depth.retain());
         }
-    }
+    });
 
     let mut batch = mtl4.open_batch.take().expect("open_batch initialized");
     // Commit newly-seen sticky allocations eagerly (0 commits in steady state) so `extra_ids`
@@ -6843,7 +6828,7 @@ pub(super) fn execute_mtl4_submission(
     batch.add_transient_ptrs(&collector.transient_ptrs);
     for obj in collector.retained {
         let key = Retained::as_ptr(&obj) as *const () as usize;
-        if !mtl4.extra_ids().contains(&key) && batch.seen_retained.insert(key) {
+        if !mtl4.extra_contains(key) && batch.seen_retained.insert(key) {
             mtl4.retain_for_active_slot(obj);
         }
     }
@@ -6917,7 +6902,7 @@ pub(super) fn execute_mtl4_submission(
             }
             batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
             batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
-            batch.cb_last_stages = batch.enc_all_stages;
+            batch.cb_last_stages |= batch.enc_all_stages;
             batch.cb_ended_render_only = false;
         }
 
@@ -6978,16 +6963,21 @@ pub(super) fn execute_mtl4_submission(
                                 }
                                 compute_barriers_full_count += 1;
                             } else if i > 0 {
-                                crate::mtl4::Mtl4Queue::barrier_stages(
-                                    enc,
-                                    crate::mtl4::STAGE_DISPATCH,
-                                    crate::mtl4::STAGE_DISPATCH,
-                                );
                                 if planned_scope == compute_hazards::PlannedScope::Full
                                     && planned.resource_barriers[i].is_none()
                                 {
+                                    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                        enc,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
                                     compute_barriers_full_count += 1;
                                 } else {
+                                    crate::mtl4::Mtl4Queue::barrier_stages(
+                                        enc,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
                                     compute_barriers_buffers_count += 1;
                                 }
                             }
@@ -7121,7 +7111,7 @@ pub(super) fn execute_mtl4_submission(
                     had_any_compute = true;
                     batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
                     batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
-                    batch.cb_last_stages = batch.enc_all_stages;
+                    batch.cb_last_stages |= batch.enc_all_stages;
                     batch.cb_ended_render_only = false;
                 }
                 Pass::Blit(ops) => {
@@ -7148,7 +7138,7 @@ pub(super) fn execute_mtl4_submission(
                     if had_any_op {
                         batch.enc_last_stage = crate::mtl4::STAGE_BLIT;
                         batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
-                        batch.cb_last_stages = batch.enc_all_stages;
+                        batch.cb_last_stages |= batch.enc_all_stages;
                         batch.cb_ended_render_only = false;
                     }
                 }
@@ -7188,6 +7178,7 @@ pub(super) fn execute_mtl4_submission(
                         )?;
                         batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
                         batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+                        batch.cb_last_stages |= crate::mtl4::STAGE_DISPATCH;
                         gate_records_count += records.len() as u64;
                         gate_dispatches_count += 1;
                         Some(out_gpu)
@@ -7203,31 +7194,12 @@ pub(super) fn execute_mtl4_submission(
                     }
                     let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
                     if batch.pending_queue_stages != 0 {
-                        if batch.pending_aliasing {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
-                                renc,
-                                batch.pending_queue_stages,
-                                crate::mtl4::STAGE_RENDER_ALL,
-                            );
-                            batch.pending_aliasing = false;
-                        } else if batch.pending_queue_render_only
-                            && rr_frag_wait_enabled()
-                            && render_allows_rr_frag_wait(rp)
-                        {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue(
-                                renc,
-                                crate::mtl4::STAGE_FRAGMENT,
-                                crate::mtl4::STAGE_FRAGMENT,
-                            );
-                        } else {
-                            crate::mtl4::Mtl4Queue::barrier_after_queue(
-                                renc,
-                                batch.pending_queue_stages,
-                                crate::mtl4::STAGE_RENDER_ALL,
-                            );
-                        }
-                        batch.pending_queue_stages = 0;
-                        batch.pending_queue_render_only = false;
+                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                            renc,
+                            batch.pending_queue_stages,
+                            crate::mtl4::STAGE_RENDER_ALL,
+                        );
+                        batch.pending_aliasing = false;
                     } else if batch.pending_aliasing {
                         crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
@@ -7236,7 +7208,7 @@ pub(super) fn execute_mtl4_submission(
                         );
                         batch.pending_aliasing = false;
                     }
-                    encode_render_draws_mtl4(
+                    let emitted_draws = encode_render_draws_mtl4(
                         &mut mtl4,
                         renc,
                         &rp.draws,
@@ -7250,14 +7222,20 @@ pub(super) fn execute_mtl4_submission(
                     )?;
                     mtl4.close_encoder(renc);
                     let writes_uav = parallel_submit::render_pass_writes_uav(rp);
-                    if writes_uav {
+                    if emitted_draws == 0 {
+                        // 0-draw render pass: never wipe prior `pending_queue_stages` so subsequent
+                        // encoders still wait on earlier compute/blit stages.
+                        batch.pending_queue_stages |= crate::mtl4::STAGE_RENDER_ALL;
+                        batch.pending_queue_render_only = false;
+                    } else if writes_uav {
                         batch.pending_queue_stages = crate::mtl4::STAGE_RENDER_ALL;
                         batch.pending_queue_render_only = false;
                     } else {
-                        batch.pending_queue_stages = crate::mtl4::STAGE_FRAGMENT;
+                        batch.pending_queue_stages =
+                            crate::mtl4::STAGE_FRAGMENT | crate::mtl4::STAGE_TILE;
                         batch.pending_queue_render_only = true;
                     }
-                    batch.cb_last_stages = batch.pending_queue_stages;
+                    batch.cb_last_stages |= batch.pending_queue_stages;
                     batch.cb_ended_render_only = batch.pending_queue_render_only;
                     render_passes_count += 1;
                 }
@@ -7278,17 +7256,17 @@ pub(super) fn execute_mtl4_submission(
                     // 0-draw render pass clears `prep.scratch` with exact Metal format conversion.
                     let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
                     if batch.pending_queue_stages != 0 {
-                        crate::mtl4::Mtl4Queue::barrier_after_queue(
+                        crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
                             renc,
                             batch.pending_queue_stages,
-                            crate::mtl4::STAGE_FRAGMENT,
+                            crate::mtl4::STAGE_RENDER_ALL,
                         );
-                        batch.pending_queue_stages = 0;
-                        batch.pending_queue_render_only = false;
                     }
                     mtl4.close_encoder(renc);
-                    batch.pending_queue_stages = crate::mtl4::STAGE_FRAGMENT;
+                    // 0-draw render pass: never wipe prior `pending_queue_stages`.
+                    batch.pending_queue_stages |= crate::mtl4::STAGE_RENDER_ALL;
                     batch.pending_queue_render_only = false;
+                    batch.cb_last_stages |= crate::mtl4::STAGE_RENDER_ALL;
 
                     // Copy each clipped rect & layer from `prep.scratch` to `target` on compute/blit.
                     let (cenc, _) = ensure_compute_enc_mtl4(
@@ -7321,7 +7299,7 @@ pub(super) fn execute_mtl4_submission(
                     }
                     batch.enc_last_stage = crate::mtl4::STAGE_BLIT;
                     batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
-                    batch.cb_last_stages = batch.enc_all_stages;
+                    batch.cb_last_stages |= batch.enc_all_stages;
                     batch.cb_ended_render_only = false;
                     clear_passes_count += 1;
                 }
@@ -7359,13 +7337,13 @@ pub(super) fn execute_mtl4_submission(
                             unsafe { Retained::cast_unchecked(depth_dst) };
                         let motion_any: Retained<AnyObject> =
                             unsafe { Retained::cast_unchecked(motion_dst) };
-                        batch.add_extra_alloc(depth_ptr, depth_any.clone());
-                        batch.add_extra_alloc(motion_ptr, motion_any.clone());
+                        batch.add_extra_alloc(depth_ptr, depth_any.clone(), None);
+                        batch.add_extra_alloc(motion_ptr, motion_any.clone(), None);
                         mtl4.retain_for_active_slot(depth_any);
                         mtl4.retain_for_active_slot(motion_any);
                         batch.enc_last_stage = crate::mtl4::STAGE_BLIT;
                         batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
-                        batch.cb_last_stages = batch.enc_all_stages;
+                        batch.cb_last_stages |= batch.enc_all_stages;
                         batch.cb_ended_render_only = false;
                     }
                 }
@@ -7409,18 +7387,24 @@ pub(super) fn execute_mtl4_submission(
     }
 
     // Accumulate CPU-recovery fills, take guest ownership, encode signals, and advance pass count.
-    let mut has_fill = false;
+    let mut has_flush_blit = false;
     for pass in input.passes {
         if let Pass::Blit(ops) = pass {
             for op in ops {
-                if let BlitOp::Fill { dst, len, value } = op {
-                    has_fill = true;
-                    batch.owed_fills.push((
-                        dst.0.buf.clone(),
-                        dst.1 as usize - dst.0.base as usize,
-                        *len,
-                        *value,
-                    ));
+                match op {
+                    BlitOp::Fill { dst, len, value } => {
+                        has_flush_blit = true;
+                        batch.owed_fills.push((
+                            dst.0.buf.clone(),
+                            dst.1 as usize - dst.0.base as usize,
+                            *len,
+                            *value,
+                        ));
+                    }
+                    BlitOp::Copy { .. } | BlitOp::CopyTextureToBuffer { .. } => {
+                        has_flush_blit = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -7497,11 +7481,16 @@ pub(super) fn execute_mtl4_submission(
             .fetch_add(gate_dispatches_count, std::sync::atomic::Ordering::Relaxed);
     }
 
-    // Flush immediately only when batching is disabled, a `BlitOp::Fill` (`WriteValueImmediate`)
-    // was encoded, leaving QFO (`queue.fence_started()`), or a signal error occurred.
-    // Otherwise accumulate signals inside `OpenBatch` and arm the idle watchdog.
+    // Flush immediately when batching is disabled, a CPU-visible blit (`Fill` / `Copy` /
+    // `CopyTextureToBuffer`) was encoded, any title fence signal is pending, leaving QFO
+    // (`queue.fence_started()`), or a signal error occurred.
     let fence_started = sync_owner.is_some_and(|(_, q)| q.fence_started());
-    let must_flush = !ctx.batch_enabled || has_fill || fence_started || batch.first_error.is_some();
+    let has_title_signals = input.title_signals_count > 0 || !batch.signal_pairs.is_empty();
+    let must_flush = !ctx.batch_enabled
+        || has_flush_blit
+        || has_title_signals
+        || fence_started
+        || batch.first_error.is_some();
     if must_flush {
         let qid = batch.queue_id;
         let b_serial = batch.serial;
@@ -8809,6 +8798,15 @@ fn encode_blit_mtl4(
 
         // SAFETY: `enc` is a live `MTL4ComputeCommandEncoder`.
         let e = unsafe { &*(enc as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>) };
+        // Track 128-byte cache-line-aligned spans so concurrent MTL4 sub-word/sub-line fills
+        // (e.g. `write_value` emitting adjacent 1-byte fills at `addr`, `addr+1`, `addr+2`) never
+        // race on a GPU RMW cache line and clobber semaphore bytes back to a stale value.
+        const BLIT_COHERENCE_ALIGN: u64 = 128;
+        let line_span = |start: u64, end: u64| -> (u64, u64) {
+            let s = start & !(BLIT_COHERENCE_ALIGN - 1);
+            let e = end.saturating_add(BLIT_COHERENCE_ALIGN - 1) & !(BLIT_COHERENCE_ALIGN - 1);
+            (s, e)
+        };
         let mut blit_writes: Vec<(u64, u64)> = Vec::new();
         let mut blit_reads: Vec<(u64, u64)> = Vec::new();
         let mut had_any_op = false;
@@ -8818,11 +8816,12 @@ fn encode_blit_mtl4(
                 BlitOp::Fill { dst, len, value } if *len > 0 => {
                     let dst_gpu = dst.0.gpu_address_at(dst.1);
                     let dst_end = dst_gpu.saturating_add(*len as u64);
+                    let (dst_line_s, dst_line_e) = line_span(dst_gpu, dst_end);
                     let hazard = had_tex_op
-                        || overlaps(&blit_writes, dst_gpu, dst_end)
-                        || overlaps(&blit_reads, dst_gpu, dst_end);
+                        || overlaps(&blit_writes, dst_line_s, dst_line_e)
+                        || overlaps(&blit_reads, dst_line_s, dst_line_e);
                     if hazard {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -8833,7 +8832,7 @@ fn encode_blit_mtl4(
                     }
                     let o = off(dst.0, dst.1);
                     crate::mtl4::Mtl4Queue::fill_buffer(enc, &dst.0.buf, o, *len, *value);
-                    blit_writes.push((dst_gpu, dst_end));
+                    blit_writes.push((dst_line_s, dst_line_e));
                     had_any_op = true;
                 }
                 BlitOp::Fill { .. } => {}
@@ -8842,12 +8841,14 @@ fn encode_blit_mtl4(
                     let src_end = src_gpu.saturating_add(*len as u64);
                     let dst_gpu = dst.0.gpu_address_at(dst.1);
                     let dst_end = dst_gpu.saturating_add(*len as u64);
+                    let (src_line_s, src_line_e) = line_span(src_gpu, src_end);
+                    let (dst_line_s, dst_line_e) = line_span(dst_gpu, dst_end);
                     let hazard = had_tex_op
-                        || overlaps(&blit_writes, src_gpu, src_end)
-                        || overlaps(&blit_writes, dst_gpu, dst_end)
-                        || overlaps(&blit_reads, dst_gpu, dst_end);
+                        || overlaps(&blit_writes, src_line_s, src_line_e)
+                        || overlaps(&blit_writes, dst_line_s, dst_line_e)
+                        || overlaps(&blit_reads, dst_line_s, dst_line_e);
                     if hazard {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -8864,8 +8865,8 @@ fn encode_blit_mtl4(
                         off(dst.0, dst.1),
                         *len,
                     );
-                    blit_reads.push((src_gpu, src_end));
-                    blit_writes.push((dst_gpu, dst_end));
+                    blit_reads.push((src_line_s, src_line_e));
+                    blit_writes.push((dst_line_s, dst_line_e));
                     had_any_op = true;
                 }
                 BlitOp::Copy { .. } => {}

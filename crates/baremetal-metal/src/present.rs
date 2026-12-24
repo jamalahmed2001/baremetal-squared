@@ -696,7 +696,7 @@ impl Metal {
                                       obj: Retained<objc2::runtime::AnyObject>| {
                     let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
                     if seen.insert(key) {
-                        extra_allocs.push((NonNull::from(alloc), obj));
+                        extra_allocs.push((NonNull::from(alloc), obj, None));
                     }
                 };
                 if let Some(h) = MTLResource::heap(&**tex) {
