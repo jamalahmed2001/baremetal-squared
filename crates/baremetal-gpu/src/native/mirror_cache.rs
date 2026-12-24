@@ -264,16 +264,18 @@ impl MirrorCacheIndex {
 
     pub(super) fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>, replacing: bool) {
         if !c.stamp.fixed_null() {
-            match c.stamp.resources() {
-                Some((r, _)) => {
-                    let list = self.by_res.entry(r).or_default();
-                    if !replacing || !list.contains(&record) {
-                        list.push(record);
+            if !c.stamp.resource_independent() {
+                match c.stamp.resources() {
+                    Some((r, _)) => {
+                        let list = self.by_res.entry(r).or_default();
+                        if !replacing || !list.contains(&record) {
+                            list.push(record);
+                        }
                     }
-                }
-                None => {
-                    if !replacing || !self.multi.contains(&record) {
-                        self.multi.push(record);
+                    None => {
+                        if !replacing || !self.multi.contains(&record) {
+                            self.multi.push(record);
+                        }
                     }
                 }
             }

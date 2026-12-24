@@ -88,10 +88,11 @@ pub(crate) enum EnsureFastSlot {
     Empty,
     /// Valid while `record` matches title memory, `images.of[index] == Some(key)`,
     /// `mirrored[index].carries(&record, key, version)`, and `(rv_epoch == rv_epoch_now ||
-    /// resource_versions[key] == version)`. When `images_ver == images.of.version()` and
-    /// `mirrored_ver == mirrored.version()` and `rv_epoch == rv_epoch_now`, neither paged map
-    /// nor `resource_versions` has mutated since this slot was verified, enabling a single O(1)
-    /// flat check with zero ABA risk.
+    /// resource_versions[key] == version)`. When `images_ver == images.of.version()`,
+    /// `mirrored_ver == host.image_mirrored_version()`, `rv_epoch == rv_epoch_now`, and
+    /// `mirrored.contains_key(&index)`, neither `images.of`, any image mirror stamp, nor
+    /// `resource_versions` has mutated since this slot was verified, enabling a single O(1)
+    /// flat check with zero ABA risk even across thousands of buffer-only mirrors.
     Texture { record: [u8; 12], key: usize, version: u64, rv_epoch: u64, images_ver: u64, mirrored_ver: u64 },
     /// Immutable non-texture record (`Constant`, `Unordered`, non-texture `Placed`, `Sampler`).
     NonTextureRecord { record: [u8; 12] },
@@ -1552,16 +1553,19 @@ fn held_seg_hash(serial: u64, fp: u64) -> u64 {
     fp ^ serial.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-fn held_found_heap_epoch<B: PresentBackend + DescriptorBackend>(found: &HeapFound<B>) -> u64 {
+fn held_found_heap_epoch<B: PresentBackend + DescriptorBackend>(
+    found: &HeapFound<B>,
+    image_mirrored_ver: u64,
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u64| {
         h ^= v;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
+    mix(image_mirrored_ver);
     for (heap, ..) in found {
         mix(heap.start);
         mix(heap.images.borrow().of.version());
-        mix(heap.mirrored.borrow().version());
     }
     h
 }
@@ -4744,6 +4748,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             && !scan.held_ensured_candidates.is_empty()
         {
             let textures_epoch = self.held_textures_epoch();
+            let image_mirrored_ver = self.host.image_mirrored_version();
             for key in scan.held_ensured_candidates.drain(..) {
                 if let Some(e) = self.held_scanned.get(&key)
                     && e.6.validated_frame.get() == cur_frame
@@ -4751,7 +4756,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     e.6.ensured.set(Some(HeldEnsuredStamp {
                         frame: cur_frame,
                         seg_hash: held_seg_hash(e.1, e.3),
-                        heap_epoch: held_found_heap_epoch(&e.2),
+                        heap_epoch: held_found_heap_epoch(&e.2, image_mirrored_ver),
                         textures_epoch,
                     }));
                 }
@@ -5054,6 +5059,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
             let dedup_ensured = !rs.warm_keys.is_empty() && !self.cold_heap_evict;
             let textures_epoch = dedup_ensured.then(|| self.held_textures_epoch());
+            let image_mirrored_ver = self.host.image_mirrored_version();
             for &key in &rs.warm_keys {
                 if let Some(e) = cache.get(&key) {
                     e.6.pool_gen.set(pool_gen);
@@ -5063,7 +5069,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             == Some(HeldEnsuredStamp {
                                 frame: cur_frame,
                                 seg_hash: held_seg_hash(e.1, e.3),
-                                heap_epoch: held_found_heap_epoch(&e.2),
+                                heap_epoch: held_found_heap_epoch(&e.2, image_mirrored_ver),
                                 textures_epoch: tex_ep,
                             })
                     {
@@ -6316,7 +6322,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 version,
                                 rv_epoch: self.host.resources_epoch(),
                                 images_ver: heap.images.borrow().of.version(),
-                                mirrored_ver: heap.mirrored.borrow().version(),
+                                mirrored_ver: self.host.image_mirrored_version(),
                             }
                         } else {
                             EnsureFastSlot::Empty
@@ -6402,7 +6408,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let images = heap.images.borrow();
             let mirrored = heap.mirrored.borrow();
             let images_ver_now = images.of.version();
-            let mirrored_ver_now = mirrored.version();
+            let mirrored_ver_now = self.host.image_mirrored_version();
             let mut images_cur = images.of.cursor();
             let mut mirrored_cur = mirrored.cursor();
             let dense = self.ensure_dense.entry(heap.start).or_default();
@@ -6451,12 +6457,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         mirrored_ver,
                     }) if crate::native::host::same_record(r, &record) => {
                         // Fast path (O(1) flat check, zero paged-cursor or HashMap probes):
-                        // if neither `heap.images.of`, `heap.mirrored`, nor any resource version
-                        // has mutated since this slot was verified, the mirror is guaranteed live
-                        // and ABA-safe.
+                        // if neither `heap.images.of`, any image mirror stamp, nor any resource
+                        // version has mutated since this slot was verified, and the slot's
+                        // `mirrored` presence bit is still set, the mirror is guaranteed live
+                        // and ABA-safe across unrelated buffer mirrors.
                         let still_valid = if *images_ver == images_ver_now
                             && *mirrored_ver == mirrored_ver_now
                             && *rv_epoch == rv_epoch_now
+                            && mirrored.contains_key(&index)
                         {
                             true
                         } else {
@@ -6680,7 +6688,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                 version,
                                 rv_epoch: self.host.resources_epoch(),
                                 images_ver: heap.images.borrow().of.version(),
-                                mirrored_ver: heap.mirrored.borrow().version(),
+                                mirrored_ver: self.host.image_mirrored_version(),
                             }
                         } else {
                             EnsureFastSlot::Empty
@@ -7334,7 +7342,7 @@ mod tests {
             *rv_epoch = 0;
             // Keep map versions current so only the stale rv_epoch forces a HashMap confirm.
             *images_ver = heap.images.borrow().of.version();
-            *mirrored_ver = heap.mirrored.borrow().version();
+            *mirrored_ver = t.host.image_mirrored_version();
         }
 
         let on = t.ensure_sources_with_fast(&heap, &[index], "rv_epoch", 1, Work::Draws, None, FastMode::On);
@@ -9546,5 +9554,74 @@ mod tests {
         assert!(scan.seen_sigs_mru.iter().all(Option::is_none));
 
         drop((pool_mem, records));
+    }
+
+    #[test]
+    fn ensure_sources_fast_on_keeps_o1_hit_across_unrelated_buffer_mirrors() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver as _};
+        use baremetal_formats::texture::Swizzle;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut t = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 16384];
+        mem.mapped(
+            0x7a00_0000,
+            65536,
+            &PoolInfo { id: 1, base: pool_mem.as_mut_ptr() as usize, len: 65536, memory_entry: None },
+            0,
+        );
+        let tex_mem = vec![0u32; 4096];
+        let texture = crate::resource::test_texture_at(
+            tex_mem.as_ptr() as u64,
+            (16, 16),
+            1,
+            28,
+            Swizzle::LINEAR.0,
+            0,
+        );
+        let key = texture as usize;
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let tex_idx = 1usize;
+        let tex_handle = start + tex_idx as u64 * 32;
+        crate::descriptor::record(tex_handle, View::Shader(key, None));
+        t.host.register_texture(key, &Rc::new(77));
+        assert!(t.host.mirror(tex_handle).is_ok_and(|done| done));
+
+        // Prime dense Texture slot.
+        let primed = t.ensure_sources_with_fast(&heap, &[tex_idx], "img_ver", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(primed.textures, 1);
+        let (stored_img_ver, stored_mir_ver) = match t.ensure_dense[&heap.start].get(tex_idx) {
+            EnsureFastSlot::Texture { images_ver, mirrored_ver, .. } => (images_ver, mirrored_ver),
+            _ => panic!("expected primed Texture slot"),
+        };
+        assert_eq!(stored_mir_ver, t.host.image_mirrored_version());
+
+        // Mirror unrelated buffers on the same heap: heap.mirrored.version() advances, while
+        // images.of.version() and image_mirrored_version() stay untouched.
+        let raw_ver_before = heap.mirrored.borrow().version();
+        crate::descriptor::record(start + 2 * 32, View::Constant(0x7a00_0000, 256));
+        crate::descriptor::record(start + 3 * 32, View::Constant(0x7a00_0100, 256));
+        assert!(t.host.mirror(start + 2 * 32).is_ok_and(|done| done));
+        assert!(t.host.mirror(start + 3 * 32).is_ok_and(|done| done));
+        assert!(heap.mirrored.borrow().version() > raw_ver_before);
+        assert_eq!(heap.images.borrow().of.version(), stored_img_ver);
+        assert_eq!(t.host.image_mirrored_version(), stored_mir_ver);
+
+        let hit = t.ensure_sources_with_fast(&heap, &[tex_idx], "img_ver", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(hit.textures, 1);
+        assert_eq!(hit.memo_hits, 1);
+
+        // Removing the texture's mirror stamp directly must still invalidate cleanly.
+        heap.mirrored.borrow_mut().remove(&tex_idx);
+        let after_rm = t.ensure_sources_with_fast(&heap, &[tex_idx], "img_ver", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(after_rm.memo_hits, 0, "direct mirrored removal must invalidate O(1) fast path");
+        assert_eq!(after_rm.textures, 1);
+        assert_eq!(t.host.entry_mirror_status(&heap, tex_idx, Some(key)).1, "mir=ok");
+
+        crate::descriptor::forget(key);
+        drop((pool_mem, tex_mem, slots));
     }
 }
