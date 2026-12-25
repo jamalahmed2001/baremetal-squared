@@ -6933,11 +6933,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                                         || c.stamp.epoch.get() == ctx.deps.resources
                                                         || c.stamp.resources().is_some_and(
                                                             |(key, version)| {
-                                                                versions
+                                                                let ok = versions
                                                                     .get(&key)
                                                                     .copied()
                                                                     .unwrap_or(0)
-                                                                    == version
+                                                                    == version;
+                                                                if ok {
+                                                                    // AtomicU64 store deduplicates repeated HashMap
+                                                                    // probes when many slots share one cached SRV.
+                                                                    c.stamp.epoch.set(ctx.deps.resources);
+                                                                }
+                                                                ok
                                                             },
                                                         ))))
                                             && c.span.is_none_or(|(key, ver)| {
@@ -7037,9 +7043,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .collect();
             }
         }
-        // Lazy `cleared_zero` borrow for serial non-guest slots; dropped before any `direct_batch`
-        // call (`try_write_direct_vsharp` mutates `cleared_zero`).
+        // Lazy `cleared_zero` borrow for serial non-guest slots; dropped before
+        // `direct_batch.finish()` (which mutates `cleared_zero` after the loop).
         let mut cleared_zero_ref: Option<std::cell::Ref<'_, Vec<u64>>> = None;
+        let serial_mem_floor = self.mem_dep_effective_floor(dependencies.memory);
+        let serial_span_gen = self.span_generation.get();
+        let serial_mem_ok = |validated: u64| {
+            validated == dependencies.memory
+                || (serial_span_gen != u64::MAX
+                    && dependencies.memory <= serial_span_gen
+                    && validated >= serial_mem_floor
+                    && validated <= dependencies.memory)
+        };
         #[derive(Clone, Copy)]
         enum SlotOrigin {
             Serial,
@@ -7093,8 +7108,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut cleared_guest = false;
             let mut guest_tail: Option<[u8; 16]> = None;
             let claim = if is_guest {
-                // `direct_batch` writes `cleared_zero` via `RefCell::borrow_mut()`.
-                cleared_zero_ref = None;
                 if FAST == 1 && !batch_ready {
                     batch_ready = true;
                     direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
@@ -7166,16 +7179,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let has_stamp = stamps.get(index);
             if !direct_guest {
                 match has_stamp {
-                    Some(stamp)
-                        if same_record(&stamp.record, &record)
-                            && self.stamp_current_with_versions(
+                    Some(stamp) if same_record(&stamp.record, &record) => {
+                        let mem_current =
+                            stamp.memory_independent() || serial_mem_ok(stamp.memory);
+                        if stamp.fixed_null()
+                            || (mem_current
+                                && (stamp.is_direct_pool()
+                                    || stamp.resource_independent()
+                                    || stamp.epoch.get() == dependencies.resources))
+                        {
+                            return;
+                        }
+                        if mem_current
+                            && !stamp.is_direct_pool()
+                            && self.stamp_resources_current_with_versions(
                                 stamp,
-                                dependencies.memory,
                                 dependencies.resources,
                                 &mut resource_versions,
-                            ) =>
-                    {
-                        return;
+                            )
+                        {
+                            return;
+                        }
                     }
                     None if record_is_zero(&record)
                         || is_freelist_slot(&record, heap.count) =>
@@ -8537,7 +8561,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
-            let mut complete = true;
+            let mut failed_slots: Vec<usize> = Vec::new();
             let mut whole_all = true;
             let mut reads_failed = 0;
             let guest_heap = self.guest_heap(h);
@@ -8611,7 +8635,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Err(e) => {
                         if trace { causes.failed += 1; }
-                        complete = false;
+                        failed_slots.push(index);
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
                         // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
                         if super::silent::on() {
@@ -8870,7 +8894,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 b.invalidate_range(h.start, *at, end);
             }
             if live
-                && complete
                 && whole_all
                 && self.memory.generation() == dependencies.memory
                 && self.resources_epoch.get() == dependencies.resources
@@ -8881,9 +8904,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     resources: dependencies.resources,
                     spans: start_spans_replaced,
                 };
-                self.clean_tables.mark(table, final_deps);
-                if let Some(b) = batch.as_mut() {
-                    b.note_clean(table, final_deps);
+                if failed_slots.is_empty() {
+                    self.clean_tables.mark(table, final_deps);
+                    if let Some(b) = batch.as_mut() {
+                        b.note_clean(table, final_deps);
+                    }
+                } else if self.table_ranges && failed_slots.len() <= 64 {
+                    failed_slots.sort_unstable();
+                    failed_slots.dedup();
+                    self.mark_clean_excluding(h.start, table.1, &[*at..end], &failed_slots, final_deps);
                 }
             }
             causes.reads_failed = reads_failed;

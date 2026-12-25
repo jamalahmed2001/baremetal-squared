@@ -224,9 +224,11 @@ impl Check {
         // Submission-wide clean: every CleanHeap has empty blocked/ordered — skip those searches.
         if self.all_clean_fast && inv_ok {
             let single_heap = self.clean_heaps.len() == 1;
-            let single_cov = single_heap && self.clean_heaps[0].merged.len() == 1;
-            // Production single-heap single-span: two compares, no MRU/note_clean overhead.
-            let skip_mru_note = !host.trace_mirrors && single_cov;
+            let two_heaps = self.clean_heaps.len() == 2;
+            let all_single_cov = (single_heap || two_heaps)
+                && self.clean_heaps.iter().all(|ch| ch.merged.len() == 1);
+            // Production 1- or 2-heap (Resource + Sampler) single-span: direct compares, no MRU churn.
+            let skip_mru_note = !host.trace_mirrors && all_single_cov;
             let mut last_ch_i: Option<usize> = None;
             let mut last_id: *const () = std::ptr::null();
             let mut skipped_tables = 0u64;
@@ -251,11 +253,8 @@ impl Check {
                     skipped_entries += (span.end - span.start) as u64;
                     continue;
                 }
-                let covered = if single_heap {
-                    let ch = &self.clean_heaps[0];
-                    if ch.identity != identity {
-                        false
-                    } else if single_cov {
+                let cover = |ch: &CleanHeap| {
+                    if ch.merged.len() == 1 {
                         let cov = &ch.merged[0];
                         cov.start <= span.start && cov.end >= span.end
                     } else {
@@ -263,6 +262,18 @@ impl Check {
                         ch.merged
                             .get(mi)
                             .is_some_and(|cov| cov.start <= span.start && cov.end >= span.end)
+                    }
+                };
+                let covered = if single_heap {
+                    let ch = &self.clean_heaps[0];
+                    ch.identity == identity && cover(ch)
+                } else if two_heaps {
+                    if self.clean_heaps[0].identity == identity {
+                        cover(&self.clean_heaps[0])
+                    } else if self.clean_heaps[1].identity == identity {
+                        cover(&self.clean_heaps[1])
+                    } else {
+                        false
                     }
                 } else {
                     let i = if last_id == identity {
@@ -275,16 +286,7 @@ impl Check {
                             .position(|ch| ch.identity == identity);
                         last_ch_i
                     };
-                    match i {
-                        Some(i) => {
-                            let ch = &self.clean_heaps[i];
-                            let mi = ch.merged.partition_point(|r| r.end <= span.start);
-                            ch.merged
-                                .get(mi)
-                                .is_some_and(|cov| cov.start <= span.start && cov.end >= span.end)
-                        }
-                        None => false,
-                    }
+                    i.is_some_and(|i| cover(&self.clean_heaps[i]))
                 };
                 if covered {
                     if !skip_mru_note {
@@ -842,7 +844,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let quick_ok = if ptr == last_heap_ptr {
                         last_quick_ok
                     } else {
-                        let ok = self.quick_mirrors(heap)
+                        let ok = (self.quick_mirrors(heap) || heap.kind == HeapKind::Sampler)
                             && !matches!(heap.records.get(), super::super::list::Records::Released);
                         last_heap_ptr = ptr;
                         last_quick_ok = ok;
@@ -899,8 +901,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if hb.spans.last() != Some(&span) {
                         hb.spans.push(span.clone());
                     }
-                    if promote_typed && !hb.promote_all {
-                        if heap_typed || (span.start == 0 && span.end >= heap.count) {
+                    if promote_typed && heap.kind == HeapKind::Resource && !hb.promote_all {
+                        if heap_typed {
                             hb.promote_all = true;
                         } else if let Some(m) = typed_masks {
                             let mut bits = m.get(slot).copied().unwrap_or(0);
@@ -912,6 +914,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                                 bits &= bits - 1;
                             }
+                        } else if span.start == 0 && span.end >= heap.count {
+                            hb.promote_all = true;
                         } else if hb.promote_all_spans.last() != Some(&span) {
                             hb.promote_all_spans.push(span);
                         }
@@ -926,6 +930,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let heaps_seen = heaps.len();
         for mut hb in heaps {
             let (identity, heap) = (hb.identity, hb.heap);
+            if heap.kind == HeapKind::Sampler {
+                self.batch_sampler_heap(
+                    heap,
+                    identity,
+                    &mut hb.spans,
+                    dependencies,
+                    &mut scratch,
+                    check,
+                    record_clean,
+                    &mut batch_all_covered,
+                );
+                return_heap_pools(
+                    &mut hb.spans,
+                    &mut hb.promote_all_spans,
+                    &mut hb.promote_slots,
+                    &mut scratch.span_pools,
+                    &mut scratch.promote_span_pools,
+                    &mut scratch.slot_pools,
+                );
+                continue;
+            }
             if !self.records_readable(heap) || !self.guest_heap(heap) {
                 batch_all_covered = false;
                 return_heap_pools(
@@ -1241,27 +1266,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             } else {
                 for pass in 0..2 {
+                    if pass == 1 && merge_blocked && scratch.ordered.len() <= 64 {
+                        // Mark every clean sub-interval around the few blocked/ordered slots so
+                        // overlapping draws only scan the exact blocked slot(s) via `gaps`.
+                        self.mark_clean_excluding(
+                            heap.start, identity, &scratch.merged, &scratch.ordered, mark_deps,
+                        );
+                        break;
+                    }
                     for span in &hb.spans {
                         if !merge_blocked {
-                            let first = scratch
-                                .blocked
-                                .partition_point(|bad| bad.end <= span.start);
-                            if scratch
-                                .blocked
-                                .get(first)
-                                .is_some_and(|bad| bad.start < span.end)
-                            {
+                            let first = scratch.blocked.partition_point(|bad| bad.end <= span.start);
+                            if scratch.blocked.get(first).is_some_and(|bad| bad.start < span.end) {
                                 continue;
                             }
                         }
                         let typed = scratch.ordered.partition_point(|&i| i < span.start)
                             ..scratch.ordered.partition_point(|&i| i < span.end);
                         if pass == 0 && !typed.is_empty() {
-                            let table = (heap.start, identity, span.start, span.end);
-                            self.clean_tables.mark_partial(table, mark_deps, typed);
+                            self.clean_tables
+                                .mark_partial((heap.start, identity, span.start, span.end), mark_deps, typed);
                         } else if pass == 1 && typed.is_empty() {
-                            let table = (heap.start, identity, span.start, span.end);
-                            self.clean_tables.mark(table, mark_deps);
+                            self.clean_tables
+                                .mark((heap.start, identity, span.start, span.end), mark_deps);
                         }
                     }
                 }
@@ -1299,6 +1326,144 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.batch_guest_scratch.replace(scratch);
     }
 
+    /// Marks every clean sub-interval of `spans` excluding sorted `excluded` indices so any
+    /// overlapping draw's `clean_tables.gaps` visits only the excluded slot(s).
+    pub(super) fn mark_clean_excluding(
+        &self,
+        heap_start: u64,
+        identity: *const (),
+        spans: &[Range<usize>],
+        excluded: &[usize],
+        deps: table_clean::Dependencies,
+    ) {
+        for span in spans {
+            let mut cur = span.start;
+            let first = excluded.partition_point(|&i| i < span.start);
+            for &bad in &excluded[first..] {
+                if bad >= span.end { break; }
+                if cur < bad { self.clean_tables.mark((heap_start, identity, cur, bad), deps); }
+                cur = bad + 1;
+            }
+            if cur < span.end { self.clean_tables.mark((heap_start, identity, cur, span.end), deps); }
+        }
+    }
+
+    /// Batches a `HeapKind::Sampler` heap once per submission inside `batch_tables_guest`:
+    /// unions all root-table spans, scans once with hoisted borrows, mirrors only changed slots
+    /// via `drain_batch_srv`, and certifies clean spans so graphics submissions stay `all_clean_fast`.
+    #[allow(clippy::too_many_arguments)]
+    fn batch_sampler_heap(
+        &self,
+        heap: &NativeHeap<B>,
+        identity: *const (),
+        spans: &mut Vec<Range<usize>>,
+        dependencies: table_clean::Dependencies,
+        scratch: &mut BatchGuestScratch,
+        check: &mut Check,
+        record_clean: bool,
+        batch_all_covered: &mut bool,
+    ) {
+        if !self.records_readable(heap) {
+            *batch_all_covered = false;
+            return;
+        }
+        scratch.blocked.clear();
+        scratch.ordered.clear();
+        scratch.drain.clear();
+        union_into(spans, &mut scratch.merged);
+        scratch.merged.retain_mut(|s| { s.end = s.end.min(heap.count); s.start < s.end });
+        if scratch.merged.is_empty() { return; }
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            let total_scanned: u64 = scratch.merged.iter().map(|s| (s.end - s.start) as u64).sum();
+            frame_time::count(Metric::TableScan, 1);
+            frame_time::count(Metric::RecordLoads, 1);
+            frame_time::count(Metric::TableEntriesScanned, total_scanned);
+        }
+        let step = Self::step(heap.kind);
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
+        let cz_skip = super::cleared_zero_skip_enabled();
+        {
+            let (mirrored, pending) = (heap.mirrored.borrow(), heap.pending_mirror.borrow());
+            let (slot_views, cleared_zero) = (heap.slot_has_views.borrow(), heap.cleared_zero.borrow());
+            let foreign_miss = self.foreign_miss.borrow();
+            let mut resource_versions = None;
+            let mut stamps = mirrored.cursor();
+            let has_pending = !pending.is_empty();
+            for span in &scratch.merged {
+                for index in span.start..span.end {
+                    // SAFETY: `records_readable` covers the live heap and `index < heap.count`.
+                    let record = unsafe { record_loaded(heap.start + index as u64 * step) };
+                    let has_stamp = stamps.get(index);
+                    match has_stamp {
+                        Some(stamp)
+                            if same_record(&stamp.record, &record)
+                                && self.stamp_current_with_versions(
+                                    stamp, dependencies.memory, dependencies.resources, &mut resource_versions,
+                                ) => continue,
+                        None if record_is_zero(&record)
+                            || super::is_freelist_slot(&record, heap.count) => continue,
+                        _ => {}
+                    }
+                    let non_view = super::record_tag(&record) != view_tag;
+                    let slot_has_views = slot_views.get(index >> 6)
+                        .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                    if has_stamp.is_none() && non_view && !slot_has_views {
+                        if cz_skip && cleared_zero.get(index >> 6)
+                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0)
+                        {
+                            continue;
+                        }
+                        if foreign_miss.contains(&record) { continue; }
+                    }
+                    if has_pending
+                        && (super::skip_pending_non_view(
+                            &record, has_stamp.is_some(), &pending, index, slot_has_views,
+                        ) || pending.get(&index)
+                            == Some(&(record, dependencies.memory, dependencies.resources)))
+                    {
+                        continue;
+                    }
+                    scratch.drain.push((index, record, false));
+                }
+            }
+        }
+        if !scratch.drain.is_empty()
+            && self.drain_batch_srv(heap, &scratch.drain, dependencies, &mut scratch.blocked).is_err()
+        {
+            *batch_all_covered = false;
+            return;
+        }
+        let Some(mark_deps) = clean_mark_deps(dependencies, self.batch_dependencies()) else {
+            *batch_all_covered = false;
+            return;
+        };
+        if !scratch.blocked.is_empty() { *batch_all_covered = false; }
+        if record_clean {
+            let mut ch = scratch.clean_heap_pool.pop().unwrap_or(CleanHeap {
+                identity: std::ptr::null(), merged: Vec::new(), blocked: Vec::new(), ordered: Vec::new(),
+            });
+            ch.identity = identity;
+            ch.merged.clear();
+            ch.merged.extend_from_slice(&scratch.merged);
+            ch.blocked.clear();
+            ch.blocked.extend_from_slice(&scratch.blocked);
+            ch.ordered.clear();
+            check.clean_heaps.push(ch);
+        }
+        if scratch.blocked.is_empty() {
+            for span in &scratch.merged {
+                self.clean_tables.mark((heap.start, identity, span.start, span.end), mark_deps);
+            }
+        } else {
+            for bad in &scratch.blocked { scratch.ordered.extend(bad.start..bad.end); }
+            scratch.ordered.sort_unstable();
+            scratch.ordered.dedup();
+            self.mark_clean_excluding(heap.start, identity, &scratch.merged, &scratch.ordered, mark_deps);
+            scratch.ordered.clear();
+        }
+    }
+
     /// Ordered `mirror_record_typed` drain; pushes individual slot errors into `blocked` and
     /// fails closed (`Err(())`) if `batch_dependencies()` changed (twin creation / pool remap).
     fn drain_batch_srv(
@@ -1310,6 +1475,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(), ()> {
         let res_gen = dependencies.resources;
         for &(index, record, promote) in slots {
+            if self.resources_epoch.get() != res_gen
+                || self.memory.generation() != dependencies.memory
+            {
+                return Err(());
+            }
             match self.mirror_record_typed(
                 heap,
                 index,
@@ -3777,5 +3947,215 @@ mod tests {
         );
 
         let _ = (slots, backing);
+    }
+
+    #[test]
+    fn batch_tables_guest_batches_sampler_heap_and_keeps_all_clean_fast() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        let mut res_slots = [0u32; 8 * 16];
+        let res_heap = host
+            .heap(HeapKind::Resource, res_slots.as_mut_ptr() as u64, 16)
+            .unwrap();
+        res_heap.records.set(crate::native::list::Records::Owned);
+        let mut samp_slots = [0u32; 4 * 16];
+        let samp_heap = host
+            .heap(HeapKind::Sampler, samp_slots.as_mut_ptr() as u64, 16)
+            .unwrap();
+        samp_heap.records.set(crate::native::list::Records::Owned);
+
+        record(res_heap.start, View::Constant(0x7000_0000, 256));
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+        let samp_desc = [0u32; 13];
+        for i in 0..8u64 {
+            record(samp_heap.start + i * 16, View::Sampler(samp_desc));
+        }
+
+        let binding = Binding {
+            table_entries: vec![(0, 8), (1, 8)],
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding.clone()),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&res_heap), Some(&samp_heap));
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &res_heap, 0);
+        list.set_compute_root_table(1, &samp_heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+        list.set_compute_root_table(1, &samp_heap, 4);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let mut check = host.batch_tables(&[&list]);
+        let deps = host.batch_dependencies();
+        assert!(
+            check.all_clean_fast,
+            "Resource + Sampler submission must stay all_clean_fast"
+        );
+        assert_eq!(check.clean_heaps.len(), 2);
+        let res_id = Rc::as_ptr(&res_heap).cast::<()>();
+        let samp_id = Rc::as_ptr(&samp_heap).cast::<()>();
+        assert!(host.clean_tables.is_clean((res_heap.start, res_id, 0, 8), deps));
+        assert!(host.clean_tables.is_clean((samp_heap.start, samp_id, 0, 12), deps));
+        assert!(samp_heap.mirrored.borrow().contains_key(&0));
+        assert!(samp_heap.mirrored.borrow().contains_key(&7));
+        assert!(!samp_heap.is_cleared_zero(0));
+
+        let root = [
+            Some(Root::Table(res_heap.clone(), 0)),
+            Some(Root::Table(samp_heap.clone(), 0)),
+        ];
+        assert!(
+            check.try_fast_skip_sync_tables(&host, &root, Some(&binding)),
+            "2-heap Resource+Sampler root must fast-skip without remirror_tables_with_batch"
+        );
+
+        // Fail closed on resources_epoch bump.
+        host.resources_epoch.set(host.resources_epoch.get() + 1);
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, Some(&binding)));
+
+        // Overwrite sampler slot 0 with foreign bytes on next submission: clears stamp & sets cleared_zero.
+        drop(_scope);
+        samp_slots[0] = 0xDEAD_BEEF;
+        let _scope2 = host.clean_tables.begin(true);
+        let check2 = host.batch_tables(&[&list]);
+        assert!(check2.all_clean_fast);
+        assert!(!samp_heap.mirrored.borrow().contains_key(&0));
+        assert!(samp_heap.is_cleared_zero(0));
+        let _ = (res_slots, samp_slots);
+    }
+
+    #[test]
+    fn batch_and_remirror_mark_clean_subintervals_around_blocked_slot() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7100_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3100_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.refresh_spans();
+        host.release_generation.set(host.memory.generation());
+
+        let mut slots = [0u32; 8 * 32];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 32)
+            .unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+        record(heap.start, View::Constant(0x7100_0000, 256));
+        assert!(host.resolve_pool_cached(0x7100_0000, 256).unwrap().is_some());
+        record(heap.start + 32, View::Constant(0x7100_0100, 256));
+        record(heap.start + 24 * 32, View::Constant(0x8000_0000, 256)); // unmapped -> blocked
+        record(heap.start + 28 * 32, View::Constant(0x7100_0200, 256));
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 32)],
+                ..Binding::default()
+            }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let _check = host.batch_tables(&[&list]);
+        let deps = host.batch_dependencies();
+        let id = Rc::as_ptr(&heap).cast::<()>();
+        assert!(host.clean_tables.is_clean((heap.start, id, 0, 24), deps));
+        assert!(host.clean_tables.is_clean((heap.start, id, 25, 32), deps));
+        assert!(!host.clean_tables.is_clean((heap.start, id, 0, 32), deps));
+        assert_eq!(
+            host.clean_tables.gaps((heap.start, id, 0, 32), deps),
+            vec![(24, 25)],
+            "partial table gaps must shrink to only the blocked slot"
+        );
+        assert_eq!(
+            host.clean_tables.gaps((heap.start, id, 8, 30), deps),
+            vec![(24, 25)],
+            "overlapping non-keyed span must also scan only the blocked slot"
+        );
+
+        // Also verify direct remirror_tables marks clean sub-intervals around failed slots.
+        drop(_scope);
+        let _scope2 = host.clean_tables.begin(true);
+        host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], pso.binding.as_ref());
+        let deps2 = host.batch_dependencies();
+        assert!(host.clean_tables.is_clean((heap.start, id, 0, 24), deps2));
+        assert!(host.clean_tables.is_clean((heap.start, id, 25, 32), deps2));
+        assert!(!host.clean_tables.is_clean((heap.start, id, 0, 32), deps2));
+        assert_eq!(
+            host.clean_tables.gaps((heap.start, id, 0, 32), deps2),
+            vec![(24, 25)]
+        );
+
+        // Mapping slot 24's VA advances pool_gen and invalidates earlier clean sub-intervals.
+        host.memory.mapped(
+            0x8000_0000,
+            65536,
+            &PoolInfo {
+                id: 2,
+                base: 0x3200_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let deps3 = host.batch_dependencies();
+        assert!(!host.clean_tables.is_clean((heap.start, id, 0, 24), deps3));
+        let _ = slots;
     }
 }

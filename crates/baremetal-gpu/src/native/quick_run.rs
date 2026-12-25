@@ -8,7 +8,7 @@ type TableWords = ([u32; 8], u32);
 
 /// Minimum table-write batch size before waking `textures::helpers::run` for parallel disjoint
 /// `addresses` + `strides` side-table writes.
-const PARALLEL_QUICK_TABLE_MIN: usize = 512;
+const PARALLEL_QUICK_TABLE_MIN: usize = 256;
 
 #[derive(Clone, Copy)]
 struct TableWrite {
@@ -499,7 +499,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[inline(always)]
         fn clear_bit(bits: &mut [u64], index: usize) {
             if let Some(word) = bits.get_mut(index >> 6) {
-                *word &= !(1u64 << (index & 63));
+                let mask = 1u64 << (index & 63);
+                if (*word & mask) != 0 {
+                    *word &= !mask;
+                }
             }
         }
         #[inline(always)]
@@ -520,7 +523,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if word_idx >= bits.len() {
                 bits.resize(word_idx + 1, 0);
             }
-            bits[word_idx] |= 1u64 << (index & 63);
+            let mask = 1u64 << (index & 63);
+            if (bits[word_idx] & mask) == 0 {
+                bits[word_idx] |= mask;
+            }
         }
         let has_tables = addresses.is_some() || strides.is_some();
         let addr_ptr: Option<*mut u32> = addresses.as_deref().map(|p| p.ptr().cast::<u32>());
@@ -587,6 +593,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
+        let cz_skip = super::cleared_zero_skip_enabled();
         let trace_mirrors = self.trace_mirrors;
         #[cfg(target_os = "macos")]
         let trace_frame = trace_mirrors.then(crate::frame::current);
@@ -903,12 +910,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let will_set_cz = zero_nothing && no_aux;
                     let skip_pending = super::record_is_zero(&record)
                         || super::is_freelist_slot(&record, heap.count)
-                        || (super::cleared_zero_skip_enabled()
+                        || (cz_skip
                             && will_set_cz
                             && super::record_tag(&record) != view_tag
                             && !super::guest_descriptors::direct_record(&record));
-                    let pending_val =
-                        super::pending_state_for_nothing(record, reason, memory, epoch);
+                    let mut inserted_pending = None;
                     let prev_pending = if skip_pending {
                         if has_pending {
                             let old = pending.remove(&index);
@@ -918,32 +924,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             None
                         }
                     } else {
+                        let pending_val =
+                            super::pending_state_for_nothing(record, reason, memory, epoch);
+                        inserted_pending = Some(pending_val);
                         has_pending = true;
                         pending.insert(index, pending_val)
                     };
-                    // Prior non-view pending, or the cleared_zero bit, proves address/stride
-                    // tables (and Metal arg words) are already zero — skip redundant stores.
-                    let already_zeroed = previous.is_none()
-                        && zero_nothing
-                        && (prev_pending.is_some_and(|(old_record, ..)| {
-                            super::record_tag(&old_record) != view_tag
-                        }) || cleared_zero
-                            .get(index >> 6)
-                            .is_some_and(|word| word & (1u64 << (index & 63)) != 0));
+                    // Prior non-view pending, or the cleared_zero bit (on an unstamped or
+                    // fixed-null slot such as NULL_VSHARP), proves address/stride tables are
+                    // already zero — skip redundant GPU-shared reads and stores.
+                    let cz_already_set = cleared_zero
+                        .get(index >> 6)
+                        .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
+                    let already_zeroed = zero_nothing
+                        && ((previous.is_none()
+                            && (prev_pending.is_some_and(|(old_record, ..)| {
+                                super::record_tag(&old_record) != view_tag
+                            }) || cz_already_set))
+                            || (cz_already_set
+                                && previous.as_ref().is_some_and(MirrorStamp::fixed_null)));
                     if already_zeroed {
                         // Aux may have been dropped above; keep the cleared_zero bit set.
                         set_slot_view_bit(&mut cleared_zero, index);
                     } else {
                         if has_tables {
                             if defer_tables {
-                                let (address, stride) = self.quick_table_words(index, kind, views);
+                                let (address, stride, blind) = if zero_nothing {
+                                    ([0; 8], 0, previous.is_some())
+                                } else {
+                                    let (a, s) = self.quick_table_words(index, kind, views);
+                                    (a, s, false)
+                                };
                                 deferred_tables.push(TableWrite {
                                     index,
                                     address,
                                     stride,
                                     image: 0,
-                                    blind: false,
+                                    blind,
                                 });
+                            } else if zero_nothing && previous.is_some() {
+                                // Overwriting a non-null mirrored stamp: blind volatile zero stores
+                                // skip 3 dependent GPU-shared coherent reads per slot (matching Cached).
+                                if let Some(pages) = addresses.as_deref() {
+                                    pages.write_at(8 * index, &[0; 8]);
+                                }
+                                if let Some(pages) = strides.as_deref() {
+                                    Self::write_stride_words(pages, index, 0, 0);
+                                }
                             } else {
                                 tables(index, kind);
                             }
@@ -966,14 +993,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     strides.as_deref(),
                                 )
                             || mirrored.contains_key(&index)
-                            || (!skip_pending && pending.get(&index) != Some(&pending_val))
+                            || (!skip_pending && pending.get(&index) != inserted_pending.as_ref())
                             || (skip_pending && pending.contains_key(&index)))
                     {
                         self.remirror_foreign_difference(heap, index);
                     }
                     match reason {
                         Nothing::Foreign => {
-                            if !(will_set_cz && super::cleared_zero_skip_enabled())
+                            if !(will_set_cz && cz_skip)
                                 && super::ForeignMissCache::is_cacheable(&record)
                             {
                                 foreign_miss
@@ -2395,6 +2422,108 @@ mod tests {
             0,
             "untouched Quick::Cached entry must still be touched"
         );
+        crate::descriptor::forget(tex_key);
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_run_nothing_fixed_null_reuses_already_zeroed_and_live_stamp_blind_zeroes() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.cache_mirrors = true;
+        let tex = Rc::new(91usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        host.register_texture(tex_key, &tex);
+
+        const N: usize = 8;
+        let mut slots = [0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = host.heap(HeapKind::Resource, start, N).unwrap();
+        let addr_pages = host.view_addresses(&heap).unwrap();
+        let stride_pages = host.view_strides(&heap).unwrap();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+
+        // Seed slot 0 with a live texture view (non-zero side tables, cleared_zero == false).
+        record(start, View::Shader(tex_key, None));
+        let tex_rec = unsafe { record_loaded(start) };
+        assert!(host.mirror_record(&heap, 0, tex_rec, deps.0, deps.1).unwrap());
+        let cached = Rc::clone(host.mirror_cache.borrow().get(&tex_rec).expect("cached SRV"));
+        addr_pages.write_at(0, &[0x1111_2222; 8]);
+        NativeHost::<Recording>::write_stride_words(&stride_pages, 0, 16, 7);
+        assert!(!heap.is_cleared_zero(0));
+
+        // Seed slot 1 with a fixed_null direct_pool stamp (cleared_zero == true, side tables zero).
+        let null_rec: [u8; 12] = [0x76, 0x56, 0x49, 0x45, 0xFE, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0];
+        let null_stamp = MirrorStamp::new_direct_pool(null_rec, [0; 16], deps.0, deps.1, true);
+        heap.mirrored.borrow_mut().insert(1, null_stamp);
+        heap.set_cleared_zero(1);
+        assert!(heap.is_cleared_zero(1));
+
+        // Overwrite slot 0 (live stamp -> Foreign, blind zero) and slot 1 (fixed_null -> Empty, already_zeroed).
+        let foreign_rec: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        let views = Views::new();
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &[
+                (0, foreign_rec, Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }),
+                (1, [0; 12], Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) }),
+            ],
+            &[],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done, 2);
+        assert!(!heap.mirrored.borrow().contains_key(&0));
+        assert!(!heap.mirrored.borrow().contains_key(&1));
+        assert!(heap.is_cleared_zero(0), "live stamp -> Foreign must set cleared_zero");
+        assert!(heap.is_cleared_zero(1), "fixed_null -> Empty must keep cleared_zero");
+        // SAFETY: `addr_pages` and `stride_pages` cover slots 0..N.
+        unsafe {
+            assert_eq!(addr_pages.ptr().cast::<[u32; 8]>().read(), [0; 8]);
+            assert_eq!(stride_pages.ptr().cast::<u32>().read(), 0);
+            assert_eq!(
+                stride_pages
+                    .ptr()
+                    .cast::<u32>()
+                    .add(baremetal_shader::emit::HEAP_VIEWS as usize)
+                    .read(),
+                0
+            );
+        }
+
+        // Transition Foreign -> valid view (Quick::Cached): clears cleared_zero and restores stamp.
+        let done2 = host.run_quick_batch_promoted(
+            &heap,
+            &[(0, tex_rec, Quick::Cached(0))],
+            &[cached],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done2, 1);
+        assert!(heap.mirrored.borrow().contains_key(&0));
+        assert!(!heap.is_cleared_zero(0), "Foreign -> valid view must clear cleared_zero");
+
+        // Transition valid view -> Empty: clears stamp and re-sets cleared_zero.
+        let done3 = host.run_quick_batch_promoted(
+            &heap,
+            &[(0, [0; 12], Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) })],
+            &[],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done3, 1);
+        assert!(!heap.mirrored.borrow().contains_key(&0));
+        assert!(heap.is_cleared_zero(0), "valid view -> Empty must re-set cleared_zero");
+
         crate::descriptor::forget(tex_key);
         let _ = slots;
     }
