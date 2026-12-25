@@ -134,31 +134,35 @@ fn apply_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Opt
 }
 
 fn flush_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Option<RawTable>) {
-    let Some(last) = writes.last() else { return; };
-    debug_assert!(writes.windows(2).all(|w| w[0].index < w[1].index));
+    if writes.is_empty() {
+        return;
+    }
+    let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+    let mut max_idx = 0usize;
+    let mut max_in_range: Option<usize> = None;
+    for w in writes {
+        if w.index > max_idx {
+            max_idx = w.index;
+        }
+        if w.index < nviews {
+            max_in_range = Some(max_in_range.map_or(w.index, |m| m.max(w.index)));
+        }
+    }
     if let Some(table) = addr {
         assert!(
-            8 * last.index + 8 <= table.dwords,
+            8 * max_idx + 8 <= table.dwords,
             "address table index {} out of bounds",
-            last.index
+            max_idx
         );
     }
-    if let Some(table) = stride {
-        let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
-        let first = writes[0].index;
-        if first < nviews {
-            let max_in_range = if last.index < nviews {
-                last.index
-            } else {
-                let hi = writes.partition_point(|w| w.index < nviews);
-                writes[hi - 1].index
-            };
-            assert!(
-                nviews + max_in_range < table.dwords,
-                "stride table index {} out of bounds",
-                max_in_range
-            );
-        }
+    if let Some(table) = stride
+        && let Some(max_v) = max_in_range
+    {
+        assert!(
+            nviews + max_v < table.dwords,
+            "stride table index {} out of bounds",
+            max_v
+        );
     }
     if writes.len() >= PARALLEL_QUICK_TABLE_MIN {
         let threads = crate::native::textures::helpers::HELPERS + 1;
