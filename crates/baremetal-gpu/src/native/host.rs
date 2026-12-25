@@ -2910,25 +2910,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let own_same = self.own_seen.replace(own) == own;
         // Empty change log: nothing remapped — skip covering() scans and unmapped retries.
         let no_remap = own_same && matches!(&pool_changed, Some(c) if c.is_empty());
-        let pool_touched = |&(addr, len): &(u64, u64)| {
-            if no_remap {
-                return false;
+        enum PoolChanged<'a> {
+            All,
+            Empty,
+            Ranges(&'a [(usize, usize)], u64, u64),
+        }
+        let pool_state = if no_remap {
+            PoolChanged::Empty
+        } else {
+            match pool_changed.as_deref() {
+                None => PoolChanged::All,
+                Some([]) => PoolChanged::Empty,
+                Some(c) => PoolChanged::Ranges(c, c[0].0 as u64, c[c.len() - 1].1 as u64),
             }
-            match &pool_changed {
-                None => true,
-                Some(c) => {
+        };
+        let pool_touched = |&(addr, len): &(u64, u64)| -> bool {
+            match pool_state {
+                PoolChanged::Empty => false,
+                PoolChanged::All => true,
+                PoolChanged::Ranges(c, c_min, c_max) => {
                     const PAGE: u64 = 1 << 16;
-                    let a = (addr & !(PAGE - 1)) as usize;
+                    let a = addr & !(PAGE - 1);
                     let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
-                    let i = c.partition_point(|&(_, end)| end <= a);
-                    c.get(i).is_some_and(|&(start, _)| start < b as usize)
+                    if b <= c_min || a >= c_max {
+                        return false;
+                    }
+                    if c.len() == 1 {
+                        return true;
+                    }
+                    let a_usize = a as usize;
+                    let i = c.partition_point(|&(_, end)| end <= a_usize);
+                    c.get(i).is_some_and(|&(start, _)| (start as u64) < b)
                 }
             }
         };
         let mut stale = std::mem::take(&mut *self.stale_spans_scratch.borrow_mut());
         stale.clear();
         // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)) and
-        // carry forward `entry_cache` so generation-only pool creates don't wipe cached buffers.
+        // carry forward `entry_cache` + `direct_pool_mru` so generation-only pool creates don't
+        // wipe cached buffers or VA->GPU deltas.
         if no_remap {
             let floor = self.mem_dep_floor.get();
             let freed_views = crate::descriptor::freed_views();
@@ -2936,6 +2956,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if ec.generation >= floor && ec.generation < generation && ec.freed_views == freed_views {
                 ec.generation = generation;
             }
+            self.direct_pool_mru.borrow_mut().carry_forward(since, generation);
         } else {
             // Selective `pool_changed` with `follow_pool_views`: evict only overlapping mem_dep
             // cache entries and mark only overlapping title_view stamps stale, leaving
@@ -2958,6 +2979,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // re-mirrors only `TitleViews` whose backing pages actually moved (avoiding a duplicate
             // `views.near_overlapping` scan and 64 KiB over-invalidation here).
             if selective {
+                self.direct_pool_mru
+                    .borrow_mut()
+                    .revalidate_selective(since, generation, pool_touched);
                 #[cfg(target_os = "macos")]
                 self.direct_typed_cache
                     .borrow_mut()
@@ -2973,6 +2997,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             } else {
                 self.mem_dep_floor.set(generation);
+                self.direct_pool_mru.borrow_mut().clear();
                 #[cfg(target_os = "macos")]
                 self.direct_typed_cache.borrow_mut().clear();
                 self.typed_content_cache.borrow_mut().clear();
@@ -2992,7 +3017,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.spans
                 .borrow()
                 .iter()
-                .filter(|(k, _)| !stale.contains(k))
+                .filter(|(_, s)| stale.is_empty() || s.generation == generation)
                 .map(|(&k, s)| (k, s.version))
                 .collect()
         } else {
@@ -3001,26 +3026,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         if look { SPANNED_LOOKS.with(|n| n.set(n.get() + 1)); }
         // Skip heap clone when neither spanned looks nor unmapped retries can fire.
-        let need_heaps = look || !no_remap;
+        let need_heaps = look
+            || (!no_remap
+                && self
+                    .heaps
+                    .borrow()
+                    .iter()
+                    .any(|h| h.kind == HeapKind::Resource && !h.unmapped.borrow().is_empty()));
         let mut again = 0usize;
         if need_heaps {
             let mut heaps = std::mem::take(&mut *self.refresh_heaps_scratch.borrow_mut());
             heaps.clear();
             heaps.extend(self.heaps.borrow().iter().cloned());
+            let mut entries: Vec<usize> = Vec::new();
             for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
-                let mut entries: Vec<usize> = Vec::new();
+                entries.clear();
                 if look {
                     heap.spanned.borrow_mut().collect_stale(&versions, &mut entries);
                 }
                 if !no_remap {
-                    entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+                    let unmapped = heap.unmapped.borrow();
+                    if !unmapped.is_empty() {
+                        entries.extend(unmapped.iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+                    }
                 }
                 #[cfg(test)]
                 SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
-                entries.sort_unstable();
-                entries.dedup();
+                if entries.is_empty() {
+                    continue;
+                }
+                if entries.len() > 1 {
+                    entries.sort_unstable();
+                    entries.dedup();
+                }
                 let step = Self::step(heap.kind);
-                for index in entries {
+                for &index in &entries {
                     again += 1;
                     if Self::invalidate_mem_stamp(&mut heap.mirrored.borrow_mut(), index) {
                         self.bump_image_mirrored_ver();
@@ -5349,23 +5389,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 guest_state.sync_promoted_memory(self.mem_dep_effective_floor(memory));
             }
-            let mut direct_batch = self
-                .direct_pool_slots(heap)
-                .map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(self, heap, p, c));
-            // `claim_loaded_slot` borrows `heap.mirrored` / `pending_mirror`, so only hoist when
-            // the direct-pool batch path is idle.
-            let hoist_stamps = direct_batch.is_none();
+            let mut direct_batch_init = false;
+            let mut direct_batch = None;
             let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
             stale.clear();
             let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
             to_clear.clear();
             quick.clear();
+            let mut local_mirror_same = 0u64;
             {
-                let mirrored = hoist_stamps.then(|| heap.mirrored.borrow());
-                let pending = (hoist_stamps && guest_heap).then(|| heap.pending_mirror.borrow());
-                let slot_views = hoist_stamps.then(|| heap.slot_has_views.borrow());
-                let cleared_zero = hoist_stamps.then(|| heap.cleared_zero.borrow());
+                let mirrored = heap.mirrored.borrow();
+                let pending = guest_heap.then(|| heap.pending_mirror.borrow());
+                let has_pending = pending.as_ref().is_some_and(|p| !p.is_empty());
+                let slot_views = heap.slot_has_views.borrow();
+                let cleared_zero = heap.cleared_zero.borrow();
                 let foreign_miss = self.foreign_miss.borrow();
+                let mut resource_versions = None;
                 let cz_skip = cleared_zero_skip_enabled();
                 for (_, index, handle, readable, want) in &ops[run_start..run_end] {
                     self.clean_tables.invalidate(heap.start, *index, *index + 1);
@@ -5413,44 +5452,61 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         (record, slot)
                     };
                     let mut cleared_guest = false;
+                    let prev_stamp = mirrored.get(index);
                     if let Some(guest_state) = guest_state.as_deref_mut() {
                         if guest_descriptors::unpublished_direct(record, guest.as_ref()) {
                             continue;
                         }
                         let claim = match guest {
-                            Some(slot) => match direct_batch.as_mut() {
-                                Some(b) => match b.claim_loaded_slot(
-                                    self, heap, *index, slot, guest_state, memory, epoch,
-                                ) {
-                                    Some(c) => c,
-                                    None => continue,
-                                },
-                                None => guest_state.claim_slot(*index, slot, self.guest_mode),
-                            },
+                            Some(slot) => {
+                                if !direct_batch_init {
+                                    direct_batch_init = true;
+                                    direct_batch = self.direct_pool_slots(heap).map(|(p, c)| {
+                                        direct_vsharp::DirectVsharpBatch::new(self, heap, p, c)
+                                    });
+                                }
+                                match direct_batch.as_mut() {
+                                    Some(b) => match b.claim_loaded_slot(
+                                        self,
+                                        heap,
+                                        *index,
+                                        slot,
+                                        prev_stamp,
+                                        has_pending
+                                            && pending
+                                                .as_ref()
+                                                .is_some_and(|p| p.contains_key(index)),
+                                        guest_state,
+                                        memory,
+                                        epoch,
+                                    ) {
+                                        Some(c) => c,
+                                        None => continue,
+                                    },
+                                    None => guest_state.claim_slot(*index, slot, self.guest_mode),
+                                }
+                            }
                             None => {
-                                let tag = u32::from_le_bytes([
-                                    record[0], record[1], record[2], record[3],
-                                ]);
-                                guest_state.claim_non_guest(*index, tag, self.guest_mode)
+                                if guest_state.has_active_or_fallback() || guest_state.has_promoted()
+                                {
+                                    let tag = u32::from_le_bytes([
+                                        record[0], record[1], record[2], record[3],
+                                    ]);
+                                    guest_state.claim_non_guest(*index, tag, self.guest_mode)
+                                } else {
+                                    GuestClaim::Cpu
+                                }
                             }
                         };
                         match claim {
                             GuestClaim::Guest => {
-                                let has_stamp = mirrored.as_ref().map_or_else(
-                                    || heap.mirrored.borrow().contains_key(index),
-                                    |m| m.contains_key(index),
-                                );
-                                if has_stamp {
+                                if prev_stamp.is_some() {
                                     guest_state.mark_dirty(*index);
                                     stale.push(*index);
-                                } else {
-                                    let has_pending = pending.as_ref().map_or_else(
-                                        || heap.pending_mirror.borrow().contains_key(index),
-                                        |p| p.contains_key(index),
-                                    );
-                                    if has_pending {
-                                        stale.push(*index);
-                                    }
+                                } else if has_pending
+                                    && pending.as_ref().is_some_and(|p| p.contains_key(index))
+                                {
+                                    stale.push(*index);
                                 }
                                 continue;
                             }
@@ -5463,20 +5519,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     let direct_guest = crate::descriptor::is_direct_guest_record(&record);
-                    let (current, has_stamp) = if let Some(mirrored) = mirrored.as_ref() {
-                        match mirrored.get(index) {
-                            Some(stamp) => (
-                                !direct_guest
-                                    && stamp.record == record
-                                    && self.stamp_current(stamp, memory, epoch),
-                                true,
-                            ),
-                            None => (false, false),
-                        }
-                    } else if self.mirror_current(heap, *index, record, memory, epoch) {
-                        (true, true)
-                    } else {
-                        (false, heap.mirrored.borrow().contains_key(index))
+                    let (current, has_stamp) = match prev_stamp {
+                        Some(stamp) => (
+                            !direct_guest
+                                && stamp.record == record
+                                && self.stamp_current_with_versions(
+                                    stamp,
+                                    memory,
+                                    epoch,
+                                    &mut resource_versions,
+                                ),
+                            true,
+                        ),
+                        None => (false, false),
                     };
                     let skip = if current {
                         true
@@ -5484,12 +5539,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if record == [0; 12] || is_freelist_slot(&record, heap.count) {
                             true
                         } else if record[..4] != view_tag {
-                            let slot_has_views = match slot_views.as_ref() {
-                                Some(sv) => sv
-                                    .get(*index >> 6)
-                                    .is_some_and(|w| w & (1u64 << (*index & 63)) != 0),
-                                None => heap.slot_has_views(*index),
-                            };
+                            let slot_has_views = slot_views
+                                .get(*index >> 6)
+                                .is_some_and(|w| w & (1u64 << (*index & 63)) != 0);
                             if slot_has_views {
                                 false
                             } else if cleared_guest {
@@ -5497,12 +5549,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 true
                             } else {
                                 let is_cz = cz_skip
-                                    && match cleared_zero.as_ref() {
-                                        Some(cz) => cz
-                                            .get(*index >> 6)
-                                            .is_some_and(|w| w & (1u64 << (*index & 63)) != 0),
-                                        None => heap.is_cleared_zero(*index),
-                                    };
+                                    && cleared_zero
+                                        .get(*index >> 6)
+                                        .is_some_and(|w| w & (1u64 << (*index & 63)) != 0);
                                 is_cz || foreign_miss.contains(&record)
                             }
                         } else {
@@ -5513,13 +5562,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     if skip {
                         if self.trace_mirrors {
-                            frame_time::count(Metric::MirrorSame, 1);
+                            local_mirror_same += 1;
                         }
                         continue;
                     }
                     // Placeholder kind; classified under one resources/cache borrow below.
                     quick.push((*index, record, Quick::General));
                 }
+            }
+            if local_mirror_same != 0 {
+                frame_time::count(Metric::MirrorSame, local_mirror_same);
             }
             drop(guest_state);
             if let Some(batch) = direct_batch {

@@ -456,10 +456,13 @@ impl<R, V> Dense<R, V> {
         let slot = direct_slot(key);
         // SAFETY: `slot < DIRECT_SLOTS` (2048, top 11 bits of u64).
         let (k, id) = unsafe { *self.direct.get_unchecked(slot) };
-        if id != 0
-            && k == key as u64
-            && self.allocations.get(id as usize).is_some_and(|a| a.as_ref().is_some_and(|a| a.key == key))
-        {
+        if id != 0 && k == key as u64 {
+            // `release` clears `direct[slot]` before freeing `id`, so a matching entry is live.
+            debug_assert!(
+                self.allocations
+                    .get(id as usize)
+                    .is_some_and(|a| a.as_ref().is_some_and(|a| a.key == key))
+            );
             return id;
         }
         self.id_slow(key, slot, make)
@@ -508,10 +511,13 @@ impl<R, V> Dense<R, V> {
         let slot = direct_slot(key);
         // SAFETY: `slot < DIRECT_SLOTS` (2048, top 11 bits of u64).
         let (k, id) = unsafe { *self.view_direct.get_unchecked(slot) };
-        if id != 0
-            && k == key as u64
-            && self.view_entries.get(id as usize).is_some_and(|v| v.as_ref().is_some_and(|v| v.key == key))
-        {
+        if id != 0 && k == key as u64 {
+            // `release_view` clears `view_direct[slot]` before freeing `id`, so a match is live.
+            debug_assert!(
+                self.view_entries
+                    .get(id as usize)
+                    .is_some_and(|v| v.as_ref().is_some_and(|v| v.key == key))
+            );
             return id;
         }
         self.view_id_slow(key, slot, make)
@@ -823,13 +829,9 @@ impl<R, V> Dense<R, V> {
         self.set_entry(index, key, make, view, false)
     }
 
-    /// Combined check + update for `Metal::heap_entry_ref`: inspects `pages[index / PAGE][index % PAGE]`
-    /// once instead of 2–3 times (`get` + `is_read_only` + `set_entry`). Returns `None` when the
-    /// slot already holds the exact `(key, view_key, words)` (no write performed); otherwise writes
-    /// `words` via `write_words` and returns `Some((change, ro_changed, view_retired))`.
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub fn write_entry_fused(
+    fn write_entry_core<const CHECK_WORDS: bool>(
         &mut self,
         index: usize,
         key: Option<usize>,
@@ -839,7 +841,7 @@ impl<R, V> Dense<R, V> {
         make: impl FnOnce() -> R,
         make_view: impl FnOnce() -> V,
         read_only: bool,
-    ) -> Option<(Change, bool, bool)>
+    ) -> Option<(Change, bool, bool, bool)>
     where
         R: StickyAlive,
     {
@@ -850,30 +852,43 @@ impl<R, V> Dense<R, V> {
             if let Some(page) = self.pages[page_idx].as_deref() {
                 let s = page[slot_idx];
                 let old_id = s.allocation;
-                let old_key = self.allocations[old_id as usize].as_ref().map(|a| a.key);
+                let old_key = if old_id != 0 {
+                    self.allocations[old_id as usize].as_ref().map(|a| a.key)
+                } else {
+                    None
+                };
                 let old_vid = s.view_id();
-                let old_vkey = self.view_entries[old_vid as usize].as_ref().map(|v| v.key);
+                let old_vkey = if old_vid != 0 {
+                    self.view_entries[old_vid as usize].as_ref().map(|v| v.key)
+                } else {
+                    None
+                };
                 (old_id, old_key, old_vid, old_vkey, s.read_only())
             } else {
                 (0, None, 0, None, false)
             };
+        let same_key = old_key == key;
         let same_view = old_view_key == view_key;
-        if old_key == key && same_view && words_equal() {
+        let new_ro = key.is_some() && read_only;
+        if CHECK_WORDS && same_key && same_view && was_ro == new_ro && words_equal() {
             return None;
         }
         write_words();
-        let new_ro = key.is_some() && read_only;
-        if old_key == key && same_view {
-            let ro_changed = if let Some(page) = self.pages[page_idx].as_deref_mut() {
-                page[slot_idx].set_read_only(new_ro)
+        if same_key && same_view {
+            let ro_changed = if was_ro != new_ro {
+                if let Some(page) = self.pages[page_idx].as_deref_mut() {
+                    page[slot_idx].set_read_only(new_ro)
+                } else {
+                    false
+                }
             } else {
                 false
             };
-            return Some((Change::default(), ro_changed, false));
+            return Some((Change::default(), ro_changed, false, true));
         }
         if self.pages[page_idx].is_none() {
             if key.is_none() && view_key.is_none() {
-                return Some((Change::default(), false, false));
+                return Some((Change::default(), false, false, false));
             }
             let first = index - slot_idx;
             let made: Box<[Slot]> = vec![Slot::EMPTY; PAGE.min(self.len - first)].into_boxed_slice();
@@ -881,7 +896,7 @@ impl<R, V> Dense<R, V> {
             PAGE_BYTES.fetch_add(std::mem::size_of_val(&*made), Relaxed);
             self.pages[page_idx] = Some(made);
         }
-        let new_id = if old_key == key {
+        let new_id = if same_key {
             old_id
         } else {
             key.map_or(0, |k| self.id(k, make))
@@ -903,7 +918,71 @@ impl<R, V> Dense<R, V> {
         if change.retired && !self.keep_retired {
             drop(self.release(old_id));
         }
-        Some((change, was_ro != (new_id != 0 && read_only), view_retired))
+        Some((change, was_ro != (new_id != 0 && read_only), view_retired, false))
+    }
+
+    /// Combined check + update for `Metal::heap_entry_ref`: inspects `pages[index / PAGE][index % PAGE]`
+    /// once instead of 2–3 times (`get` + `is_read_only` + `set_entry`). Returns `None` when the
+    /// slot already holds the exact `(key, view_key, read_only, words)` (no write performed);
+    /// otherwise writes `words` via `write_words` and returns `Some((change, ro_changed, view_retired))`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_entry_fused(
+        &mut self,
+        index: usize,
+        key: Option<usize>,
+        view_key: Option<usize>,
+        words_equal: impl FnOnce() -> bool,
+        write_words: impl FnOnce(),
+        make: impl FnOnce() -> R,
+        make_view: impl FnOnce() -> V,
+        read_only: bool,
+    ) -> Option<(Change, bool, bool)>
+    where
+        R: StickyAlive,
+    {
+        self.write_entry_core::<true>(
+            index,
+            key,
+            view_key,
+            words_equal,
+            write_words,
+            make,
+            make_view,
+            read_only,
+        )
+        .map(|(change, ro_changed, view_retired, _)| (change, ro_changed, view_retired))
+    }
+
+    /// Blind-write variant of [`Self::write_entry_fused`] for callers (`HeapWriteBatch`) that
+    /// already verified the guest descriptor changed: skips coherent GPU-shared `words_equal`
+    /// reads and returns `(change, ro_changed, view_retired, same_slot)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_entry_blind(
+        &mut self,
+        index: usize,
+        key: Option<usize>,
+        view_key: Option<usize>,
+        write_words: impl FnOnce(),
+        make: impl FnOnce() -> R,
+        make_view: impl FnOnce() -> V,
+        read_only: bool,
+    ) -> (Change, bool, bool, bool)
+    where
+        R: StickyAlive,
+    {
+        self.write_entry_core::<false>(
+            index,
+            key,
+            view_key,
+            || false,
+            write_words,
+            make,
+            make_view,
+            read_only,
+        )
+        .expect("blind write always writes")
     }
 
     /// Entry `index` now names allocation `key` (none: nothing) through `view`. `make` produces
@@ -1600,5 +1679,138 @@ mod tests {
         let snap = snapshot(&dense);
         assert_eq!(snap.len(), 2);
         assert!(snap.iter().all(|&(_, overflow, _)| overflow));
+    }
+
+    #[test]
+    fn write_entry_fused_skips_words_equal_when_id_view_or_ro_differs_and_short_circuits_when_identical() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(16, true);
+        let r1 = Rc::new(1);
+        let r2 = Rc::new(2);
+        let v1 = Rc::new(10);
+        let v2 = Rc::new(20);
+        let mut eq_calls = 0usize;
+        let mut writes = 0usize;
+
+        // Fresh empty slot -> Some(1): old_id != new_id must NOT invoke words_equal.
+        assert!(dense
+            .write_entry_fused(
+                0,
+                Some(1),
+                None,
+                || { eq_calls += 1; true },
+                || { writes += 1; },
+                || r1.clone(),
+                || unreachable!(),
+                false,
+            )
+            .is_some());
+        assert_eq!((eq_calls, writes), (0, 1));
+
+        // Identical (id, view, ro, words) -> invokes words_equal once and short-circuits without write.
+        assert!(dense
+            .write_entry_fused(
+                0,
+                Some(1),
+                None,
+                || { eq_calls += 1; true },
+                || { writes += 1; },
+                || unreachable!(),
+                || unreachable!(),
+                false,
+            )
+            .is_none());
+        assert_eq!((eq_calls, writes), (1, 1));
+
+        // Same (id, view) but read_only flipped -> must NOT invoke words_equal, updates ro flag.
+        let (_, ro_changed, _) = dense
+            .write_entry_fused(
+                0,
+                Some(1),
+                None,
+                || { eq_calls += 1; true },
+                || { writes += 1; },
+                || unreachable!(),
+                || unreachable!(),
+                true,
+            )
+            .expect("ro flip must write");
+        assert!(ro_changed);
+        assert!(dense.is_read_only(0));
+        assert_eq!((eq_calls, writes), (1, 2));
+
+        // Same id, different view -> must NOT invoke words_equal.
+        assert!(dense
+            .write_entry_fused(
+                0,
+                Some(1),
+                Some(v1.view_key()),
+                || { eq_calls += 1; true },
+                || { writes += 1; },
+                || unreachable!(),
+                || v1.clone(),
+                true,
+            )
+            .is_some());
+        assert_eq!((eq_calls, writes), (1, 3));
+
+        // Different view v1 -> v2 -> must NOT invoke words_equal.
+        assert!(dense
+            .write_entry_fused(
+                0,
+                Some(1),
+                Some(v2.view_key()),
+                || { eq_calls += 1; true },
+                || { writes += 1; },
+                || unreachable!(),
+                || v2.clone(),
+                true,
+            )
+            .is_some());
+        assert_eq!((eq_calls, writes), (1, 4));
+
+        // Different allocation id 1 -> 2 -> must NOT invoke words_equal.
+        assert!(dense
+            .write_entry_fused(
+                0,
+                Some(2),
+                None,
+                || { eq_calls += 1; true },
+                || { writes += 1; },
+                || r2.clone(),
+                || unreachable!(),
+                false,
+            )
+            .is_some());
+        assert_eq!((eq_calls, writes), (1, 5));
+    }
+
+    #[test]
+    fn write_entry_blind_preserves_residency_ro_and_same_slot_parity() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(8, true);
+        let r1 = Rc::new(1);
+        let r2 = Rc::new(2);
+        let v1 = Rc::new(100);
+        let mut writes = 0usize;
+
+        let (c0, ro0, vr0, same0) = dense.write_entry_blind(
+            0, Some(1), None, || { writes += 1; }, || r1.clone(), || unreachable!(), false,
+        );
+        assert!(c0.added && c0.needs_add && !ro0 && !vr0 && !same0);
+        // Same allocation & no view -> same_slot == true, zero residency change.
+        let (c1, ro1, vr1, same1) = dense.write_entry_blind(
+            0, Some(1), None, || { writes += 1; }, || panic!("already held"), || unreachable!(), false,
+        );
+        assert_eq!((c1, ro1, vr1, same1), (Change::default(), false, false, true));
+        // Attach a view on the same allocation -> same_slot == false, typed == 1.
+        let (c2, ro2, vr2, same2) = dense.write_entry_blind(
+            0, Some(1), Some(v1.view_key()), || { writes += 1; }, || unreachable!(), || v1.clone(), true,
+        );
+        assert_eq!((c2, ro2, vr2, same2, dense.typed()), (Change::default(), true, false, false, 1));
+        // Switch allocation to r2 (raw, writable) -> r1 retires, v1 retires, ro_changed == true.
+        let (c3, ro3, vr3, same3) = dense.write_entry_blind(
+            0, Some(2), None, || { writes += 1; }, || r2.clone(), || unreachable!(), false,
+        );
+        assert!(c3.added && c3.retired && ro3 && vr3 && !same3);
+        assert_eq!((writes, dense.live(), dense.retired(), dense.retired_views(), dense.typed()), (4, 1, 1, 1, 0));
     }
 }
