@@ -2032,6 +2032,7 @@ impl ComputeBackend for Metal {
             unsafe { crate::mem::Stitch::free(ptr, len) };
             return Err("newBufferWithBytesNoCopy refused a stitched range".into());
         };
+        let compute_pool_range = self.compute_pool_ranges.track_stitched(&buf, len, pieces);
         Ok((
             Buffer {
                 buf,
@@ -2040,7 +2041,7 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
-                _compute_pool_range: None,
+                _compute_pool_range: compute_pool_range,
                 gpu: Default::default(),
                 is_resident: Default::default(),
                 alive: Alive::new(),
