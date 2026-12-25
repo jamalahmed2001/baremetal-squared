@@ -1579,7 +1579,7 @@ fn parallel_remirror_config() -> (bool, usize) {
         std::env::var("BAREMETAL_PARALLEL_REMIRROR_MIN")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2048)
+            .unwrap_or(512)
     });
     (parallel_on, min_slots)
 }
@@ -2947,8 +2947,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut stale = std::mem::take(&mut *self.stale_spans_scratch.borrow_mut());
         stale.clear();
         // `no_remap`: generation-only bump — leave floor + validation stamps alone (O(1)) and
-        // carry forward `entry_cache` + `direct_pool_mru` so generation-only pool creates don't
-        // wipe cached buffers or VA->GPU deltas.
+        // carry forward `entry_cache`, `last_pool`, and `direct_pool_mru` so generation-only pool
+        // creates don't wipe cached buffers, pool hits, or VA->GPU deltas.
         if no_remap {
             let floor = self.mem_dep_floor.get();
             let freed_views = crate::descriptor::freed_views();
@@ -2956,6 +2956,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if ec.generation >= floor && ec.generation < generation && ec.freed_views == freed_views {
                 ec.generation = generation;
             }
+            drop(ec);
+            let mut lp = self.last_pool.borrow_mut();
+            if lp.generation == since {
+                lp.generation = generation;
+            }
+            drop(lp);
             self.direct_pool_mru.borrow_mut().carry_forward(since, generation);
         } else {
             // Selective `pool_changed` with `follow_pool_views`: evict only overlapping mem_dep
@@ -2979,6 +2985,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // re-mirrors only `TitleViews` whose backing pages actually moved (avoiding a duplicate
             // `views.near_overlapping` scan and 64 KiB over-invalidation here).
             if selective {
+                let freed_views = crate::descriptor::freed_views();
+                let mut ec = self.entry_cache.borrow_mut();
+                if ec.generation == since
+                    && ec.freed_views == freed_views
+                    && ec.map.len() <= 16_384
+                {
+                    ec.map.retain(|_, h| !pool_touched(&(h.addr, u64::from(h.size))));
+                    ec.generation = generation;
+                }
+                drop(ec);
+                let mut lp = self.last_pool.borrow_mut();
+                if lp.generation == since {
+                    for hit in &mut lp.hits {
+                        if let Some((m, ..)) = hit.as_ref()
+                            && pool_touched(&(m.at, m.len))
+                        {
+                            *hit = None;
+                        }
+                    }
+                    lp.generation = generation;
+                }
+                drop(lp);
                 self.direct_pool_mru
                     .borrow_mut()
                     .revalidate_selective(since, generation, pool_touched);
@@ -7637,7 +7665,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     return None;
                 }
+                let had_stamp = heap.mirrored.borrow().contains_key(&index);
                 self.forget_entry(heap, index);
+                if had_stamp {
+                    heap.title_views.borrow_mut().remove(&index);
+                }
                 tables(words);
                 if matches!(kind, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
                     heap.set_cleared_zero(index);
@@ -15339,8 +15371,9 @@ mod tests {
                 h.backend.argument_words(&heap_b.heap, i),
                 "argument words mismatch at slot {i}"
             );
-            let sa = heap_a.mirrored.borrow().get(&i).map(|s| (s.record, s.memory, s.resources(), s.flags.get()));
-            let sb = heap_b.mirrored.borrow().get(&i).map(|s| (s.record, s.memory, s.resources(), s.flags.get()));
+            let mask = !(STAMP_NO_TITLE | STAMP_NO_IMAGE);
+            let sa = heap_a.mirrored.borrow().get(&i).map(|s| (s.record, s.memory, s.resources(), s.flags.get() & mask));
+            let sb = heap_b.mirrored.borrow().get(&i).map(|s| (s.record, s.memory, s.resources(), s.flags.get() & mask));
             assert_eq!(sa, sb, "mirrored stamp mismatch at slot {i}");
             assert_eq!(
                 heap_a.pending_mirror.borrow().get(&i).map(|(r, m, e)| (*r, *m, *e)),

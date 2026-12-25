@@ -735,6 +735,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.release_generation.get() != self.memory.generation() {
             self.forget_released();
         }
+        // Run `refresh_spans()` BEFORE checking `entry_cache` so generation-only (`no_remap`) and
+        // `selective` pool bumps carry forward `entry_cache` + `last_pool` instead of wiping them.
+        if self.memory.generation() > self.span_generation.get() {
+            self.refresh_spans();
+            if self.followed.get() != self.memory.generation() {
+                self.follow_title_pages();
+            }
+        }
         if self.entry_mode.get() == EntryMode::On {
             let generation = self.memory.generation();
             let freed_views = crate::descriptor::freed_views();
@@ -746,12 +754,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cache.map.clear();
                 cache.generation = generation;
                 cache.freed_views = freed_views;
-            }
-        }
-        if self.memory.generation() > self.span_generation.get() {
-            self.refresh_spans();
-            if self.followed.get() != self.memory.generation() {
-                self.follow_title_pages();
             }
         }
         let dependencies = self.batch_dependencies();
@@ -1055,30 +1057,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     };
                     let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
+                    let run_batch_slice =
+                        |slice: &[(usize, [u8; 12], Quick)], blocked: &mut Vec<Range<usize>>| {
+                            let mut cursor = 0;
+                            while cursor < slice.len() {
+                                let done = self.run_quick_batch_promoted(
+                                    heap,
+                                    &slice[cursor..],
+                                    &cached_hits,
+                                    &views,
+                                    (dependencies.memory, dependencies.resources),
+                                    fast,
+                                    promote_typed,
+                                );
+                                cursor += done;
+                                if cursor < slice.len() {
+                                    let (index, record, kind) = slice[cursor];
+                                    // Cold/evicted `last_pool` stalls `quick_buffer`: resolve one
+                                    // mapped buffer via `mirror_quick` to warm `last_pool` +
+                                    // `entry_cache` so remaining buffers in the pool batch cleanly.
+                                    let warmed = drain_srv
+                                        && matches!(kind, Quick::Buffer { .. })
+                                        && self.memory.generation() == dependencies.memory
+                                        && self.resources_epoch.get() == dependencies.resources
+                                        && matches!(
+                                            self.mirror_quick(
+                                                heap,
+                                                index,
+                                                record,
+                                                kind,
+                                                dependencies.memory,
+                                                dependencies.resources,
+                                            ),
+                                            Some(Ok(true))
+                                        );
+                                    if warmed {
+                                        #[cfg(target_os = "macos")]
+                                        if self.trace_mirrors {
+                                            frame_time::count(Metric::Mirrors, 1);
+                                        }
+                                    } else {
+                                        blocked.push(index..index + 1);
+                                    }
+                                    cursor += 1;
+                                }
+                            }
+                        };
                     // Zero-copy when every quick slot is runnable: skip scratch.runnable copy.
                     if typed.is_empty()
                         && !quick
                             .iter()
                             .any(|(_, _, k)| matches!(k, Quick::General | Quick::VerifyForeign))
                     {
-                        let mut cursor = 0;
-                        while cursor < quick.len() {
-                            let done = self.run_quick_batch_promoted(
-                                heap,
-                                &quick[cursor..],
-                                &cached_hits,
-                                &views,
-                                (dependencies.memory, dependencies.resources),
-                                fast,
-                                promote_typed,
-                            );
-                            cursor += done;
-                            if cursor < quick.len() {
-                                let index = quick[cursor].0;
-                                scratch.blocked.push(index..index + 1);
-                                cursor += 1;
-                            }
-                        }
+                        run_batch_slice(&quick, &mut scratch.blocked);
                     } else {
                         // Sorted merge over typed slots (avoids per-entry binary_search).
                         let mut typed_i = 0usize;
@@ -1103,24 +1134,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         }
                         if !scratch.runnable.is_empty() {
-                            let mut cursor = 0;
-                            while cursor < scratch.runnable.len() {
-                                let done = self.run_quick_batch_promoted(
-                                    heap,
-                                    &scratch.runnable[cursor..],
-                                    &cached_hits,
-                                    &views,
-                                    (dependencies.memory, dependencies.resources),
-                                    fast,
-                                    promote_typed,
-                                );
-                                cursor += done;
-                                if cursor < scratch.runnable.len() {
-                                    let index = scratch.runnable[cursor].0;
-                                    scratch.blocked.push(index..index + 1);
-                                    cursor += 1;
-                                }
-                            }
+                            run_batch_slice(&scratch.runnable, &mut scratch.blocked);
                         }
                     }
                     if drain_srv && !scratch.drain.is_empty() {
@@ -1465,7 +1479,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Ordered `mirror_record_typed` drain; pushes individual slot errors into `blocked` and
-    /// fails closed (`Err(())`) if `batch_dependencies()` changed (twin creation / pool remap).
+    /// fails closed (`Err(())`) if `memory` or `resources` changed (twin creation / pool remap).
+    /// Continues mirroring remaining slots at the fresh `resources_epoch` after a twin creation so
+    /// subsequent draws do not cascade into repeated per-draw epoch bumps and rescans.
     fn drain_batch_srv(
         &self,
         heap: &NativeHeap<B>,
@@ -1473,13 +1489,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
         blocked: &mut Vec<Range<usize>>,
     ) -> Result<(), ()> {
-        let res_gen = dependencies.resources;
         for &(index, record, promote) in slots {
-            if self.resources_epoch.get() != res_gen
-                || self.memory.generation() != dependencies.memory
-            {
+            if self.memory.generation() != dependencies.memory {
                 return Err(());
             }
+            let res_gen = self.resources_epoch.get();
             match self.mirror_record_typed(
                 heap,
                 index,
@@ -1508,7 +1522,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 frame_time::count(Metric::Mirrors, 1);
             }
         }
-        if self.batch_dependencies() != dependencies {
+        if clean_mark_deps(dependencies, self.batch_dependencies()).is_none() {
             return Err(());
         }
         Ok(())
@@ -2761,6 +2775,7 @@ mod tests {
         assert!(check.try_fast_skip_sync_tables(&host, &root, None));
 
         // (a) span overlaps a blocked slot
+        check.clear_clean_mru();
         check.clean_heaps[0].blocked = vec![4..5];
         assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
         check.clean_heaps[0].blocked.clear();
@@ -4156,6 +4171,194 @@ mod tests {
         );
         let deps3 = host.batch_dependencies();
         assert!(!host.clean_tables.is_clean((heap.start, id, 0, 24), deps3));
+        let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_warms_cold_last_pool_and_preserves_caches_across_selective_remap() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.follow_pool_views = true;
+        host.memory.mapped(
+            0x7200_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3300_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.refresh_spans();
+        host.release_generation.set(host.memory.generation());
+
+        let mut slots = [0u32; 8 * 16];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 16)
+            .unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+        for i in 0..8u64 {
+            record(heap.start + i * 32, View::Constant(0x7200_0000 + i * 256, 256));
+        }
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 8)],
+                ..Binding::default()
+            }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        // `last_pool` is completely cold (never warmed): `batch_tables` must warm it on slot 0
+        // and mirror all 8 slots without marking anything blocked or losing `all_clean_fast`.
+        assert_eq!(host.last_pool.borrow().generation, u64::MAX);
+        {
+            let _scope = host.clean_tables.begin(true);
+            let check = host.batch_tables(&[&list]);
+            assert!(
+                check.all_clean_fast,
+                "cold last_pool mapped buffers must warm and keep all_clean_fast"
+            );
+            let deps = host.batch_dependencies();
+            let id = Rc::as_ptr(&heap).cast::<()>();
+            assert!(host.clean_tables.is_clean((heap.start, id, 0, 8), deps));
+        }
+        assert_eq!(host.last_pool.borrow().generation, host.memory.generation());
+        assert!(
+            !host.entry_cache.borrow().map.is_empty(),
+            "warming cold last_pool should populate entry_cache"
+        );
+
+        // Selective remap of an UNRELATED address range: `batch_tables` must run `refresh_spans()`
+        // BEFORE checking `entry_cache`, selectively keeping both `last_pool` and `entry_cache`.
+        let entries_before = host.entry_cache.borrow().map.len();
+        host.memory.mapped(
+            0x7900_0000,
+            65536,
+            &PoolInfo {
+                id: 2,
+                base: 0x3900_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let gen_after = host.memory.generation();
+        {
+            let _scope = host.clean_tables.begin(true);
+            let check = host.batch_tables(&[&list]);
+            assert!(check.all_clean_fast);
+        }
+        assert_eq!(
+            host.last_pool.borrow().generation,
+            gen_after,
+            "unrelated selective remap must carry forward last_pool"
+        );
+        assert_eq!(
+            host.entry_cache.borrow().generation,
+            gen_after,
+            "unrelated selective remap must carry forward entry_cache"
+        );
+        assert_eq!(
+            host.entry_cache.borrow().map.len(),
+            entries_before,
+            "unrelated entry_cache hits must not be wiped before refresh_spans"
+        );
+
+        // Selective remap overlapping 0x7200_0000 MUST evict those entries from both caches.
+        host.memory.unmapped(0x7200_0000, 65536);
+        let gen_evict = host.memory.generation();
+        host.refresh_spans();
+        assert_eq!(host.last_pool.borrow().generation, gen_evict);
+        assert!(
+            host.last_pool.borrow().hits.iter().all(Option::is_none),
+            "overlapping selective remap must evict stale last_pool way"
+        );
+        assert!(
+            host.entry_cache.borrow().map.is_empty(),
+            "overlapping selective remap must evict stale entry_cache hits"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn drain_batch_srv_mirrors_remaining_slots_after_resources_epoch_bump_and_fails_closed() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let mut host = NativeHost::new(Recording::default());
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7300_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3400_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.refresh_spans();
+        host.release_generation.set(host.memory.generation());
+
+        let mut slots = [0u32; 8 * 4];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 4)
+            .unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+        record(heap.start, View::Constant(0x7300_0000, 256));
+        record(heap.start + 32, View::Constant(0x7300_0100, 256));
+        let rec0: [u8; 12] = unsafe { std::ptr::read(heap.start as *const [u8; 12]) };
+        let rec1: [u8; 12] = unsafe { std::ptr::read((heap.start + 32) as *const [u8; 12]) };
+
+        // Simulate `resources_epoch` already bumped relative to `deps` (e.g. after a twin creation):
+        // `drain_batch_srv` must still mirror every slot at the fresh epoch AND return `Err(())`
+        // so the caller never marks the heap clean under stale dependencies.
+        let stale_deps = host.batch_dependencies();
+        host.resources_epoch.set(stale_deps.resources + 1);
+        let mut blocked = Vec::new();
+        let res = host.drain_batch_srv(
+            &heap,
+            &[(0, rec0, false), (1, rec1, false)],
+            stale_deps,
+            &mut blocked,
+        );
+        assert!(res.is_err(), "stale resources_epoch must still fail closed");
+        assert!(blocked.is_empty());
+        assert_eq!(
+            heap.mirrored.borrow().get(&0).map(|s| s.epoch.get()),
+            Some(stale_deps.resources + 1)
+        );
+        assert_eq!(
+            heap.mirrored.borrow().get(&1).map(|s| s.epoch.get()),
+            Some(stale_deps.resources + 1)
+        );
         let _ = slots;
     }
 }

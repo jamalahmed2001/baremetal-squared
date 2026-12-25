@@ -69,8 +69,11 @@ impl PumpHandoff {
     }
 }
 
-/// Max defer while `submit_worker` has queued work or title threads contend on `TITLE`.
-pub(super) const SUBMIT_DEFER_BUDGET: Duration = Duration::from_millis(8);
+/// Max defer while `submit_worker` has a light queue (`depth <= SUBMIT_DEFER_MAX_DEPTH`)
+/// or title threads contend on `TITLE`.
+pub(super) const SUBMIT_DEFER_BUDGET: Duration = Duration::from_micros(1500);
+/// Above this queue depth, `submit_worker` is backed up and `timer` helps run `pump()` immediately.
+pub(super) const SUBMIT_DEFER_MAX_DEPTH: usize = 4;
 static PUMP_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn note_pump_ran() { PUMP_EPOCH.fetch_add(1, Ordering::Release); }
@@ -93,19 +96,25 @@ impl SubmitDeferWindow {
         self.pump_epoch_seen = epoch;
     }
 
-    /// Defers timer `pump()` within `budget`; immediately returns `false` on fence wait or idle.
+    /// Defers timer `pump()` within `budget` when `submit_worker`'s queue is light
+    /// (`submit_depth <= SUBMIT_DEFER_MAX_DEPTH`); immediately returns `false` on fence wait,
+    /// backed-up submit queue, or idle.
     pub(super) fn should_defer_at(
         &mut self,
         now: Instant,
         epoch: u64,
         submit_active: bool,
+        submit_depth: usize,
         title_contended: bool,
         fence_waiter_active: bool,
     ) -> bool {
         if epoch != self.pump_epoch_seen {
             self.reset(epoch);
         }
-        if fence_waiter_active || (!submit_active && !title_contended) {
+        if fence_waiter_active
+            || submit_depth > SUBMIT_DEFER_MAX_DEPTH
+            || (!submit_active && !title_contended)
+        {
             self.first_deferred = None;
             return false;
         }
@@ -216,30 +225,46 @@ fn completion_wakes_fence_mode_but_does_not_interrupt_short_polls() {
 #[test]
 fn submit_defer_window_absorbs_rapid_wakes_and_never_starves_fence_waiters_or_stalled_submits() {
     let t0 = Instant::now();
-    let mut win = SubmitDeferWindow::new(Duration::from_millis(8));
+    let mut win = SubmitDeferWindow::new(SUBMIT_DEFER_BUDGET);
+    assert!(SUBMIT_DEFER_BUDGET <= Duration::from_micros(1500));
+    assert_eq!(SUBMIT_DEFER_MAX_DEPTH, 4);
 
-    // Rapid Metal completion wakes during off-lock submit prep all defer within the 8 ms budget.
-    for ms in [0, 1, 2, 4, 7] {
+    // Rapid Metal completion wakes during light submit prep all defer within the 1.5 ms budget.
+    for us in [0, 250, 500, 1000, 1499] {
         assert!(
-            win.should_defer_at(t0 + Duration::from_millis(ms), 1, true, false, false),
-            "should defer at +{ms}ms while submit_worker is active"
+            win.should_defer_at(t0 + Duration::from_micros(us), 1, true, 1, false, false),
+            "should defer at +{us}us while submit_worker queue is light"
         );
     }
 
-    // Once the 8 ms budget expires without an actual pump, timer MUST run FullRefresh (no deadlock).
+    // Once the 1.5 ms budget expires without an actual pump, timer MUST run FullRefresh (no deadlock).
     assert!(
-        !win.should_defer_at(t0 + Duration::from_millis(8), 1, true, false, false),
+        !win.should_defer_at(t0 + SUBMIT_DEFER_BUDGET, 1, true, 1, false, false),
         "expired defer budget must allow timer pump"
     );
 
-    // An actual pump (`epoch` advances) refreshes the window cleanly for the next submit.
-    assert!(win.should_defer_at(t0 + Duration::from_millis(9), 2, true, false, false));
+    // An actual pump (`epoch` advances) refreshes the window cleanly for the next light submit.
+    assert!(win.should_defer_at(t0 + Duration::from_millis(2), 2, true, SUBMIT_DEFER_MAX_DEPTH, false, false));
+
+    // Once submit_worker backs up past SUBMIT_DEFER_MAX_DEPTH (> 4), timer immediately helps pump
+    // even if TITLE is contended so submit_worker never stalls guest threads in submit_enqueue.
+    assert!(
+        !win.should_defer_at(
+            t0 + Duration::from_micros(2100),
+            2,
+            true,
+            SUBMIT_DEFER_MAX_DEPTH + 1,
+            true,
+            false,
+        ),
+        "heavy submit queue (>4) must immediately allow timer pump"
+    );
 
     // Any active guest `fence_wait` immediately cancels deferral (zero fence starvation).
-    assert!(!win.should_defer_at(t0 + Duration::from_millis(10), 2, true, false, true));
+    assert!(!win.should_defer_at(t0 + Duration::from_millis(3), 2, true, 1, false, true));
 
     // Idle or pacing submit worker with no TITLE contention immediately pumps.
-    assert!(!win.should_defer_at(t0 + Duration::from_millis(11), 2, false, false, false));
+    assert!(!win.should_defer_at(t0 + Duration::from_millis(4), 2, false, 0, false, false));
 }
 
 #[test]

@@ -99,12 +99,7 @@ fn apply_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Opt
     for w in writes {
         if let Some(table) = addr {
             let at = 8 * w.index;
-            assert!(
-                at + 8 <= table.dwords,
-                "address table index {} out of bounds",
-                w.index
-            );
-            // SAFETY: `at + 8 <= table.dwords` inside the 4-byte-aligned backing `Pages<B>` buffer;
+            // SAFETY: caller verified `writes` is strictly increasing and `8 * last.index + 8 <= table.dwords`;
             // every `w.index` in `writes` is unique so concurrent workers touch disjoint ranges.
             let dst = unsafe { table.base.add(at) };
             let same = !w.blind
@@ -125,13 +120,7 @@ fn apply_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Opt
         if let Some(table) = stride
             && w.index < nviews
         {
-            assert!(
-                nviews + w.index < table.dwords,
-                "stride table index {} out of bounds",
-                w.index
-            );
-            // SAFETY: `w.index` and `nviews + w.index` are in bounds of the 4-byte-aligned
-            // backing `Pages<B>` buffer and unique across concurrent workers.
+            // SAFETY: caller verified `nviews + max_stride_index < table.dwords` and unique indices.
             unsafe {
                 let p0 = table.base.add(w.index);
                 let p1 = table.base.add(nviews + w.index);
@@ -145,6 +134,32 @@ fn apply_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Opt
 }
 
 fn flush_table_writes(writes: &[TableWrite], addr: Option<RawTable>, stride: Option<RawTable>) {
+    let Some(last) = writes.last() else { return; };
+    debug_assert!(writes.windows(2).all(|w| w[0].index < w[1].index));
+    if let Some(table) = addr {
+        assert!(
+            8 * last.index + 8 <= table.dwords,
+            "address table index {} out of bounds",
+            last.index
+        );
+    }
+    if let Some(table) = stride {
+        let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+        let first = writes[0].index;
+        if first < nviews {
+            let max_in_range = if last.index < nviews {
+                last.index
+            } else {
+                let hi = writes.partition_point(|w| w.index < nviews);
+                writes[hi - 1].index
+            };
+            assert!(
+                nviews + max_in_range < table.dwords,
+                "stride table index {} out of bounds",
+                max_in_range
+            );
+        }
+    }
     if writes.len() >= PARALLEL_QUICK_TABLE_MIN {
         let threads = crate::native::textures::helpers::HELPERS + 1;
         let chunk = writes.len().div_ceil(threads).max(16);
@@ -811,17 +826,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     if has_tables {
+                        let (address, stride) = self.quick_table_words(index, kind, views);
                         if defer_tables {
-                            let (address, stride) = self.quick_table_words(index, kind, views);
                             deferred_tables.push(TableWrite {
                                 index,
                                 address,
                                 stride,
                                 image: 0,
-                                blind: false,
+                                blind: true,
                             });
                         } else {
-                            tables(index, kind);
+                            // Buffer slots already passed classify's change check; blind volatile
+                            // stores skip 3 dependent GPU-shared reads per slot (matching Cached).
+                            if let Some(pages) = addresses.as_deref() {
+                                pages.write_at(8 * index, &address);
+                            }
+                            if let Some(pages) = strides.as_deref() {
+                                Self::write_stride_words(pages, index, stride, 0);
+                            }
                         }
                     }
                     if let Some(sig) = buffer.sig {
@@ -2049,7 +2071,7 @@ mod tests {
                 .expect("typed CachedMirror"),
         );
 
-        const N: usize = 80;
+        const N: usize = PARALLEL_QUICK_TABLE_MIN;
         let mut slots = vec![0u32; 8 * N];
         let heap = host
             .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
@@ -2525,6 +2547,119 @@ mod tests {
         assert!(heap.is_cleared_zero(0), "valid view -> Empty must re-set cleared_zero");
 
         crate::descriptor::forget(tex_key);
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_buffer_blind_table_writes_match_expected_words_serial_and_deferred() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let mut host = NativeHost::new(Recording::default());
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7400_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3500_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.refresh_spans();
+        host.release_generation.set(host.memory.generation());
+        {
+            let mut ec = host.entry_cache.borrow_mut();
+            ec.generation = host.memory.generation();
+            ec.freed_views = crate::descriptor::freed_views();
+        }
+        assert!(host.resolve_pool_cached(0x7400_0000, 256).unwrap().is_some());
+
+        let count = PARALLEL_QUICK_TABLE_MIN + 4;
+        let mut slots = vec![0u32; 8 * count];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, count)
+            .unwrap();
+        let addr_pages = host.view_addresses(&heap).expect("addr table");
+        let stride_pages = host.view_strides(&heap).expect("stride table");
+        // Seed non-zero junk to verify blind writes overwrite every dword on both serial & deferred paths.
+        addr_pages.write_at(0, &[0xDEAD_BEEF; 8]);
+        NativeHost::<Recording>::write_stride_words(&stride_pages, 0, 0xCAFE_BABE, 7);
+
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let va = 0x7400_0000 + ((i % 16) as u64) * 256;
+            record(heap.start + (i as u64) * 32, View::Constant(va, 256));
+            let rec: [u8; 12] = unsafe { std::ptr::read((heap.start + (i as u64) * 32) as *const [u8; 12]) };
+            let words = ([va as u32, (va >> 32) as u32, 256, 1, 0, 0, 0, 0], 16u32);
+            entries.push((
+                i,
+                rec,
+                Quick::Buffer {
+                    addr: va,
+                    size: 256,
+                    key: None,
+                    constant: true,
+                    words: Some(words),
+                },
+            ));
+        }
+
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let views = Views::new();
+        // Serial path (< PARALLEL_QUICK_TABLE_MIN): overwrites slot 0 blindly.
+        let done_serial = host.run_quick_batch_promoted(
+            &heap,
+            &entries[..1],
+            &[],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done_serial, 1);
+        unsafe {
+            assert_eq!(
+                addr_pages.ptr().cast::<[u32; 8]>().read(),
+                [0x7400_0000, 0, 256, 1, 0, 0, 0, 0]
+            );
+            assert_eq!(stride_pages.ptr().cast::<u32>().read(), 16);
+            assert_eq!(
+                stride_pages
+                    .ptr()
+                    .cast::<u32>()
+                    .add(baremetal_shader::emit::HEAP_VIEWS as usize)
+                    .read(),
+                0
+            );
+        }
+
+        // Deferred parallel path (>= PARALLEL_QUICK_TABLE_MIN): overwrites all entries cleanly.
+        let done_deferred = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &[],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done_deferred, count);
+        let last = count - 1;
+        let last_va = 0x7400_0000 + ((last % 16) as u64) * 256;
+        unsafe {
+            assert_eq!(
+                addr_pages.ptr().cast::<u32>().add(8 * last).cast::<[u32; 8]>().read(),
+                [last_va as u32, (last_va >> 32) as u32, 256, 1, 0, 0, 0, 0]
+            );
+            assert_eq!(stride_pages.ptr().cast::<u32>().add(last).read(), 16);
+        }
         let _ = slots;
     }
 }

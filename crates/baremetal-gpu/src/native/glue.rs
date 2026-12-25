@@ -1428,8 +1428,12 @@ fn timer_tick_plan(
     }
 }
 
+fn submit_worker_depth() -> usize {
+    submit_worker().map_or(0, |w| w.depth.load(Ordering::Acquire))
+}
+
 fn submit_worker_has_queued() -> bool {
-    submit_worker().is_some_and(|w| w.depth.load(Ordering::Acquire) > 0)
+    submit_worker_depth() > 0
 }
 
 fn submit_worker_active() -> bool {
@@ -1506,6 +1510,7 @@ fn start_timer() {
                         std::time::Instant::now(),
                         pump_epoch,
                         super::timer_wake::coalesce_pump() && submit_worker_active(),
+                        submit_worker_depth(),
                         TITLE_WAITERS.load(Ordering::Acquire) > 0,
                         ACTIVE_FENCE_WAITERS.load(Ordering::Acquire) > 0,
                     );
@@ -1584,9 +1589,24 @@ fn start_timer() {
 fn refresh_should_pump<B: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
     t: &mut Title<B>,
 ) -> bool {
-    let submit_imminent = super::timer_wake::SubmitHandoff::imminent()
-        || (submit_worker_has_queued() && !SUBMIT_PACING.load(Ordering::Acquire));
+    let depth = submit_worker_depth();
+    let queue_light = depth <= super::timer_wake::SUBMIT_DEFER_MAX_DEPTH;
+    let submit_imminent = queue_light
+        && (super::timer_wake::SubmitHandoff::imminent()
+            || (depth > 0 && !SUBMIT_PACING.load(Ordering::Acquire)));
     !super::timer_wake::coalesce_pump() || t.timer_should_pump(submit_imminent)
+}
+
+/// Only force-flush open Metal 4 batches when a deferred/fence-only tick actually has a CPU
+/// waiter or an idle-submit fence/copy-back wait (avoids splitting active submit OpenBatches;
+/// the 500-800 us Metal 4 watchdog and bounded timer pump still guarantee zero deadlocks).
+fn should_flush_open_batches_without_pump(
+    timer_poll_needed: bool,
+    active_fence_waiters: usize,
+    timer_fence_wait_needed: bool,
+    submit_active: bool,
+) -> bool {
+    timer_poll_needed && (active_fence_waiters > 0 || (!submit_active && timer_fence_wait_needed))
 }
 
 /// Fence-only timer ticks may skip `TITLE` for a few ms when nothing is waiting on values.
@@ -1633,7 +1653,13 @@ fn refresh_with_mode(t: &mut MetalTitle, allow_pump: bool) {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
         note_pump_ran();
-    } else if t.timer_poll_needed() && baremetal_metal::has_any_mtl4_open_batch() {
+    } else if should_flush_open_batches_without_pump(
+        t.timer_poll_needed(),
+        ACTIVE_FENCE_WAITERS.load(Ordering::Acquire),
+        t.timer_fence_wait_needed(),
+        submit_worker_active(),
+    ) && baremetal_metal::has_any_mtl4_open_batch()
+    {
         baremetal_metal::flush_mtl4_open_batches_now();
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -1644,6 +1670,9 @@ fn refresh_with_mode(t: &mut MetalTitle, allow_pump: bool) {
         {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
+                if baremetal_metal::has_any_mtl4_open_batch() {
+                    baremetal_metal::flush_mtl4_open_batches_now();
+                }
                 *last = Some(std::time::Instant::now());
                 tracing::warn!("pending queue work or incomplete fence: {stuck:?}");
                 // What a held queue or a fence waits for may be owed by a command buffer the GPU
@@ -2169,10 +2198,9 @@ fn spawn_submit_fifo(name: &str, capacity: usize) -> Option<Fifo<Queued>> {
     Some(Fifo { tx, depth })
 }
 
-/// About one frame of jobs (a world frame is some 30 submissions with their signals) before a
-/// title thread has to wait for the submit thread. Two frames (96) cost the submit thread more
-/// sync work per submission than the lookahead saves: house 124.4 -> 120.0 ms (#167).
-const SUBMIT_QUEUE: usize = 48;
+/// Deep enough to absorb bursts of submissions + signals during a 15-30 ms `pump()` sweep without
+/// blocking guest CPU threads inside `submit_enqueue` (48 overflowed to depth 58 on heavy scenes).
+const SUBMIT_QUEUE: usize = 256;
 
 static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
 
@@ -2194,6 +2222,12 @@ fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
     let pushed = w.push(Queued(job));
     drop(timer);
+    if pushed.is_ok()
+        && w.depth.load(Ordering::Acquire) == super::timer_wake::SUBMIT_DEFER_MAX_DEPTH + 1
+        && TIMER_PUMP_NEEDED.load(Ordering::Acquire)
+    {
+        super::timer_wake::wake();
+    }
     // The thread is gone: run it here.
     if let Err(Queued(job)) = pushed {
         run_job(job);
@@ -11319,6 +11353,30 @@ fn pump_offlock_flush_defers_while_submit_active_and_wakes_for_fence_waiter() {
         crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence),
         0
     );
+}
+
+#[cfg(test)]
+#[test]
+fn submit_queue_capacity_and_open_batch_flush_gating() {
+    assert_eq!(SUBMIT_QUEUE, 256);
+
+    // No polling head -> never force-flush without pump.
+    assert!(!should_flush_open_batches_without_pump(false, 0, false, false));
+    assert!(!should_flush_open_batches_without_pump(false, 1, true, false));
+
+    // Active CPU fence waiter -> always flush immediately (0 us latency, zero starvation).
+    assert!(should_flush_open_batches_without_pump(true, 1, false, true));
+    assert!(should_flush_open_batches_without_pump(true, 2, true, true));
+    assert!(should_flush_open_batches_without_pump(true, 1, true, false));
+
+    // Active submit worker with no CPU fence waiter -> do NOT prematurely split OpenBatch.
+    assert!(!should_flush_open_batches_without_pump(true, 0, true, true));
+    assert!(!should_flush_open_batches_without_pump(true, 0, false, true));
+
+    // Idle submit worker with a pending fence/copy-back -> flush immediately.
+    assert!(should_flush_open_batches_without_pump(true, 0, true, false));
+    // Idle submit worker with no fence/copy-back and no CPU waiter -> let watchdog handle it.
+    assert!(!should_flush_open_batches_without_pump(true, 0, false, false));
 }
 
 #[cfg(test)]
