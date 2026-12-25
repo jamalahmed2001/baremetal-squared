@@ -53,6 +53,7 @@ const STAGE_DISPATCH_BLIT: MTLStages = MTLStages(MTLStages::Dispatch.0 | MTLStag
 #[allow(dead_code)]
 pub(crate) const STAGE_VERTEX: u64 = MTLStages::Vertex.0 as u64;
 pub(crate) const STAGE_FRAGMENT: u64 = MTLStages::Fragment.0 as u64;
+#[allow(dead_code)]
 pub(crate) const STAGE_TILE: u64 = MTLStages::Tile.0 as u64;
 #[allow(dead_code)]
 pub(crate) const STAGE_OBJECT: u64 = MTLStages::Object.0 as u64;
@@ -62,7 +63,9 @@ pub(crate) const STAGE_DISPATCH: u64 = MTLStages::Dispatch.0 as u64;
 pub(crate) const STAGE_BLIT: u64 = MTLStages::Blit.0 as u64;
 #[allow(dead_code)]
 pub(crate) const STAGE_RENDER_PRODUCERS: u64 = STAGE_VERTEX | STAGE_OBJECT | STAGE_MESH;
-pub(crate) const STAGE_RENDER_ALL: u64 = STAGE_RENDER_PRODUCERS | STAGE_FRAGMENT | STAGE_TILE;
+// Exclude `STAGE_TILE`: title uses no Metal tile shaders, and `STAGE_TILE` + `ResourceAlias`
+// across 150+ render passes/frame caused a 5x outdoor GPU regression (v764c vs v764f).
+pub(crate) const STAGE_RENDER_ALL: u64 = STAGE_RENDER_PRODUCERS | STAGE_FRAGMENT;
 pub(crate) const STAGE_ALL_UNIFIED: u64 = STAGE_DISPATCH | STAGE_BLIT;
 pub(crate) const STAGE_ALL_UNIFIED_RENDER: u64 = STAGE_ALL_UNIFIED | STAGE_RENDER_ALL;
 
@@ -2600,10 +2603,9 @@ impl Mtl4Queue {
         }
     }
 
-    /// Queue barrier visibility mask (`Device | ResourceAlias`) guaranteeing aliased `MTLHeap` VA
-    /// and GPU+CPU coherence across encoders and command buffers.
-    pub(crate) const QUEUE_BARRIER_VIS: u64 =
-        (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
+    /// Queue barrier visibility mask (`Device`-only, matching 0-fault `v21`/`89d83199e`).
+    /// Real heap/VA aliasing transitions use `ALIASING_BARRIER_VIS` (`barrier_after_queue_aliasing`).
+    pub(crate) const QUEUE_BARRIER_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
 
     /// Aliasing visibility mask (`Device | ResourceAlias`) for aliased heap VA transitions,
     /// Texture-L1 flushes, overlapping CPU-visible blits, and cross-encoder/CB barriers.
@@ -4977,13 +4979,15 @@ mod tests {
             ResourceBackend as _, TextureDesc,
         };
 
-        // Task 1(a): MTLStageTile = 1 << 2 must be included in STAGE_RENDER_ALL and STAGE_ALL_UNIFIED_RENDER.
+        // MTLStageTile = 1 << 2 is kept defined, while STAGE_RENDER_ALL excludes STAGE_TILE
+        // (title uses no Metal tile shaders; v764c vs v764f proved STAGE_TILE + ResourceAlias
+        // across 150+ render passes caused 5x outdoor GPU slowdown and AGX timeouts).
         assert_eq!(STAGE_TILE, 1 << 2, "MTLStageTile must be 1 << 2");
-        assert_ne!(STAGE_RENDER_ALL & STAGE_TILE, 0, "STAGE_RENDER_ALL must include STAGE_TILE");
-        assert_ne!(
+        assert_eq!(STAGE_RENDER_ALL & STAGE_TILE, 0, "STAGE_RENDER_ALL must exclude STAGE_TILE");
+        assert_eq!(
             STAGE_ALL_UNIFIED_RENDER & STAGE_TILE,
             0,
-            "STAGE_ALL_UNIFIED_RENDER must include STAGE_TILE"
+            "STAGE_ALL_UNIFIED_RENDER must exclude STAGE_TILE"
         );
 
         let dev = device();
@@ -5714,13 +5718,12 @@ mod tests {
             RenderPass, ResourceBackend as _, TextureDesc,
         };
 
-        // 1. Visibility masks: queue and aliasing barriers MUST include `Device | ResourceAlias`
-        //    to guarantee aliased heap VA and GPU+CPU coherence; only intra-encoder non-aliasing
-        //    `PlannedScope::Buffers` compute barriers (`barrier_stages`) use `Device` only.
+        // 1. Visibility masks: non-aliasing queue/intra barriers use `Device`-only (v764c 0-fault
+        //    baseline), while aliasing barriers (`ALIASING_BARRIER_VIS`) include `Device | ResourceAlias`.
         assert_eq!(
             Mtl4Queue::QUEUE_BARRIER_VIS,
-            (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64,
-            "barrier_after_queue must include Device | ResourceAlias"
+            MTL4VisibilityOptions::Device.0 as u64,
+            "barrier_after_queue must use Device-only visibility"
         );
         assert_eq!(
             Mtl4Queue::ALIASING_BARRIER_VIS,
@@ -5737,10 +5740,10 @@ mod tests {
             0,
             "intra-encoder non-aliasing buffer barriers must not include ResourceAlias"
         );
-        assert_ne!(
+        assert_eq!(
             STAGE_RENDER_ALL & STAGE_TILE,
             0,
-            "STAGE_TILE must stay inside STAGE_RENDER_ALL"
+            "STAGE_RENDER_ALL must exclude STAGE_TILE"
         );
 
         let dev = device();
