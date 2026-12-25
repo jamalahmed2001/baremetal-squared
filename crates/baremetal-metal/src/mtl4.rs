@@ -1517,6 +1517,9 @@ pub(crate) struct Mtl4QueueInner {
     /// Events already waited on or signaled by earlier committed CBs on THIS `MTL4CommandQueue`
     /// (pruned as soon as `ev.signaledValue() >= raw`; retained while in-flight to avoid ABA).
     committed_events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    /// Consecutive `failed && gpu_s <= 0.5 ms` CB completions; >= 2 triggers fresh `MTL4CommandQueue`
+    /// recreation in `begin_cb` so a poisoned AGX queue never wedges gameplay.
+    consecutive_zero_fails: Arc<std::sync::atomic::AtomicU32>,
 }
 
 // SAFETY: Metal objects are usable across threads when externally synchronized via `Mutex`.
@@ -1889,6 +1892,7 @@ impl Mtl4QueueInner {
             last_pending_aliasing: false,
             unaccounted_commits: 0,
             committed_events: Vec::new(),
+            consecutive_zero_fails: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         })
     }
 
@@ -2434,6 +2438,7 @@ impl Mtl4QueueInner {
         if self.pending_slot.is_some() || self.active_slot.is_some() {
             self.abort_orphan_recording();
         }
+        self.recover_poisoned_queue_if_needed();
         let idx = self.acquire_allocator_index()?;
         // Slot is idle (`completion_event >= busy_until`); exclusive TLAB partition is free.
         self.allocators[idx].slot_tlab_off = 0;
@@ -2619,28 +2624,95 @@ impl Mtl4QueueInner {
         }
     }
 
+    /// If AGX poisoned this `MTL4CommandQueue` after a timeout/fault (causing consecutive CBs to
+    /// immediately fail with ~0 ms GPU time), swap in a fresh `MTL4CommandQueue` and re-attach all
+    /// residency sets so subsequent frames recover instead of wedging forever.
+    pub(crate) fn recover_poisoned_queue_if_needed(&mut self) -> bool {
+        let streak = self.consecutive_zero_fails.load(Ordering::Acquire);
+        if streak < 2 {
+            return false;
+        }
+        let Some(new_q) = self.dev.newMTL4CommandQueue() else {
+            return false;
+        };
+        let new_raw = Retained::as_ptr(&new_q) as *mut c_void;
+        {
+            let ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `new_q` is a newly created valid `MTL4CommandQueue`; all sets are retained.
+            unsafe {
+                bm_mtl4_queue_add_residency_set(new_raw, as_void(&*self.tlab_set));
+                bm_mtl4_queue_add_residency_set(new_raw, as_void(ex.residency_set()));
+                for s in &self.retained_queue_sets {
+                    bm_mtl4_queue_add_residency_set(new_raw, as_void(&**s));
+                }
+            }
+        }
+        tracing::warn!(
+            streak,
+            sets = self.retained_queue_sets.len(),
+            "metal4: recreated poisoned MTL4CommandQueue after consecutive 0ms failures"
+        );
+        self.queue = new_q;
+        self.queue_raw = new_raw;
+        self.consecutive_zero_fails.store(0, Ordering::Release);
+        self.last_queue_stages = STAGE_ALL_UNIFIED_RENDER;
+        self.last_ended_render_only = false;
+        self.last_pending_aliasing = true;
+        self.committed_events.clear();
+        true
+    }
+
     /// Commit an already-ended recording with a Rust completion callback receiving
     /// `(failed, gpu_start, gpu_end)` from `MTL4CommitFeedback`.
     pub(crate) fn commit_with_feedback<F>(&mut self, on_complete: F)
     where
         F: FnOnce(bool, f64, f64) + Send + 'static,
     {
-        unsafe extern "C" fn trampoline<F: FnOnce(bool, f64, f64) + Send + 'static>(
-            ctx: *mut c_void,
-            failed: bool,
-            gpu_start: f64,
-            gpu_end: f64,
+        let zero_fails = Arc::clone(&self.consecutive_zero_fails);
+        let wrapped = move |failed: bool, gpu_start: f64, gpu_end: f64| {
+            if failed && (gpu_end - gpu_start).max(0.0) <= 0.0005 {
+                zero_fails.fetch_add(1, Ordering::AcqRel);
+            } else if !failed {
+                zero_fails.store(0, Ordering::Release);
+            }
+            on_complete(failed, gpu_start, gpu_end);
+        };
+        fn invoke_commit_feedback<W: FnOnce(bool, f64, f64) + Send + 'static>(
+            queue_raw: *mut c_void,
+            cb_raw: *mut c_void,
+            event_raw: *mut c_void,
+            mark: u64,
+            wrapped: W,
         ) {
-            if !ctx.is_null() {
-                // SAFETY: ctx came from Box::into_raw below and Metal invokes feedback once.
-                let cb = unsafe { Box::from_raw(ctx.cast::<F>()) };
-                cb(failed, gpu_start, gpu_end);
+            unsafe extern "C" fn trampoline<W: FnOnce(bool, f64, f64) + Send + 'static>(
+                ctx: *mut c_void,
+                failed: bool,
+                gpu_start: f64,
+                gpu_end: f64,
+            ) {
+                if !ctx.is_null() {
+                    // SAFETY: ctx came from Box::into_raw below and Metal invokes feedback once.
+                    let cb = unsafe { Box::from_raw(ctx.cast::<W>()) };
+                    cb(failed, gpu_start, gpu_end);
+                }
+            }
+            let ctx = Box::into_raw(Box::new(wrapped)).cast::<c_void>();
+            // SAFETY: CB ended; trampoline frees `ctx` on completion (success or GPU error).
+            unsafe {
+                bm_mtl4_commit_with_feedback(
+                    queue_raw,
+                    cb_raw,
+                    event_raw,
+                    mark,
+                    Some(trampoline::<W>),
+                    ctx,
+                );
             }
         }
         let mark = self.pending_completion.take();
         let slot_idx = self.pending_slot.take();
         let Some(idx) = slot_idx else {
-            on_complete(true, 0.0, 0.0);
+            wrapped(true, 0.0, 0.0);
             return;
         };
         let cb_raw = self.allocators[idx].cb_raw;
@@ -2648,18 +2720,13 @@ impl Mtl4QueueInner {
         if m != 0 {
             self.allocators[idx].busy_until = m;
         }
-        let ctx = Box::into_raw(Box::new(on_complete)).cast::<c_void>();
-        // SAFETY: CB ended; trampoline frees `ctx` on completion (success or GPU error).
-        unsafe {
-            bm_mtl4_commit_with_feedback(
-                self.queue_raw,
-                cb_raw,
-                as_void(&*self.completion_event),
-                m,
-                Some(trampoline::<F>),
-                ctx,
-            );
-        }
+        invoke_commit_feedback(
+            self.queue_raw,
+            cb_raw,
+            as_void(&*self.completion_event),
+            m,
+            wrapped,
+        );
     }
 
     /// Commit a batch of already-ended `MTL4CommandBuffer`s in a single `[q commit:bufs count:N options:opts]`
@@ -8602,5 +8669,44 @@ mod tests {
             );
             crate::gfx::async_encode::set_async_encode_for_test(prev_async);
         }
+    }
+
+    #[test]
+    fn mtl4_poisoned_queue_recreates_after_consecutive_zero_ms_failures_and_executes_cleanly() {
+        let Ok(m) = Metal::new() else {
+            return;
+        };
+        let Some(mut inner) = Mtl4QueueInner::try_create(&m.dev) else {
+            return;
+        };
+        let orig_raw = inner.queue_raw;
+        // 1 failure does not trigger recreation yet.
+        inner.consecutive_zero_fails.store(1, Ordering::Release);
+        assert!(!inner.recover_poisoned_queue_if_needed());
+        assert_eq!(inner.queue_raw, orig_raw);
+
+        // >= 2 consecutive 0ms failures triggers fresh MTL4CommandQueue recreation in begin_cb.
+        inner.consecutive_zero_fails.store(2, Ordering::Release);
+        let mark = inner.begin_cb().expect("begin_cb after poisoned recovery");
+        assert_ne!(
+            inner.queue_raw, orig_raw,
+            "poisoned queue must be replaced by a fresh MTL4CommandQueue"
+        );
+        assert_eq!(inner.consecutive_zero_fails.load(Ordering::Acquire), 0);
+        let enc = inner.open_compute_encoder().expect("compute enc on recovered queue");
+        inner.close_encoder(enc);
+        inner.end_cb();
+        let (tx, rx) = std::sync::mpsc::channel();
+        inner.commit_with_feedback(move |failed, _, _| {
+            let _ = tx.send(failed);
+        });
+        let failed = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("commit feedback on recovered queue");
+        assert!(!failed, "recovered MTL4CommandQueue must commit without error");
+        assert!(
+            inner.completion_event.signaledValue() >= mark,
+            "completion_event must advance on recovered queue"
+        );
     }
 }

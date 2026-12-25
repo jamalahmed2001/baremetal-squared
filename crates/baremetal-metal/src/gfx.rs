@@ -8450,32 +8450,40 @@ pub(super) fn execute_mtl4_submission(
     let keep_fills = ctx.batch_enabled && crate::mtl4::mtl4_batch_keep_fills_flag();
     let mut has_flush_blit = false;
     for pass in input.passes {
-        if let Pass::Blit(ops) = pass {
-            for op in ops {
-                match op {
-                    BlitOp::Fill { dst, len, value } => {
-                        if !keep_fills
-                            && *len > 0
-                            && dst.0.buf.storageMode() == MTLStorageMode::Shared
+        match pass {
+            Pass::Upscale(up) if ctx.interp_capture || up.capture_only => {
+                // Flush immediately after capturing depth/motion inputs for MetalFX frame
+                // interpolation so `present` never consumes uncommitted OpenBatch textures.
+                has_flush_blit = true;
+            }
+            Pass::Blit(ops) => {
+                for op in ops {
+                    match op {
+                        BlitOp::Fill { dst, len, value } => {
+                            if !keep_fills
+                                && *len > 0
+                                && dst.0.buf.storageMode() == MTLStorageMode::Shared
+                            {
+                                has_flush_blit = true;
+                            }
+                            batch.owed_fills.push((
+                                dst.0.buf.clone(),
+                                dst.1 as usize - dst.0.base as usize,
+                                *len,
+                                *value,
+                            ));
+                        }
+                        BlitOp::CopyTextureToBuffer { dst, .. }
+                            if copy_back::blit_op_encodes_work(op)
+                                && dst.0.buf.storageMode() == MTLStorageMode::Shared =>
                         {
                             has_flush_blit = true;
                         }
-                        batch.owed_fills.push((
-                            dst.0.buf.clone(),
-                            dst.1 as usize - dst.0.base as usize,
-                            *len,
-                            *value,
-                        ));
+                        _ => {}
                     }
-                    BlitOp::CopyTextureToBuffer { dst, .. }
-                        if copy_back::blit_op_encodes_work(op)
-                            && dst.0.buf.storageMode() == MTLStorageMode::Shared =>
-                    {
-                        has_flush_blit = true;
-                    }
-                    _ => {}
                 }
             }
+            _ => {}
         }
     }
     if !input.guest.is_empty() {
