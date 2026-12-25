@@ -1287,6 +1287,7 @@ pub(crate) struct PlanScratch {
     is_synthetic: Vec<bool>,
     dispatch_needs_tex: Vec<bool>,
     dispatch_writes_tex: Vec<bool>,
+    dispatch_non_shader_tex_write: Vec<bool>,
     dispatch_writes_buf: Vec<bool>,
     wave: IntervalSet,
     next: IntervalSet,
@@ -1308,6 +1309,7 @@ impl PlanScratch {
         self.is_synthetic.clear();
         self.dispatch_needs_tex.clear();
         self.dispatch_writes_tex.clear();
+        self.dispatch_non_shader_tex_write.clear();
         self.dispatch_writes_buf.clear();
         self.wave.clear();
         self.next.clear();
@@ -1503,6 +1505,44 @@ fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> b
         let texture = if texture != 0 {
             texture
         } else if d.heap_access.guest_descriptors {
+            heap.argument_words(index)[1]
+        } else {
+            texture
+        };
+        if texture != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `d` may write an untracked texture or unresolved guest write slot despite DXIL
+/// reporting `!writes_textures && !unbounded_texture_writes()` (`range_writes_tex` or a written
+/// `root_heap_views` texture/unresolved slot — excluding raw-buffer-only `pool_pairs` ranges).
+fn dispatch_has_non_shader_tex_write(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> bool {
+    let a = d.heap_access;
+    if a.writes_textures || a.unbounded_texture_writes() || a.buffer_only || trust_no_tex_writes_enabled() {
+        return false;
+    }
+    if range_writes_tex {
+        return true;
+    }
+    let (Some(heap), Some(roots)) = (d.heaps.resource, d.root_heap_views.as_deref()) else {
+        return false;
+    };
+    for &(index, writes) in roots {
+        if !writes {
+            continue;
+        }
+        if index >= heap.count {
+            return true;
+        }
+        let Some([_, texture, _]) = heap.effective_argument_words(index) else {
+            return true;
+        };
+        let texture = if texture != 0 {
+            texture
+        } else if a.guest_descriptors {
             heap.argument_words(index)[1]
         } else {
             texture
@@ -2123,6 +2163,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         is_synthetic,
         dispatch_needs_tex,
         dispatch_writes_tex,
+        dispatch_non_shader_tex_write,
         dispatch_writes_buf,
         wave,
         next,
@@ -2144,6 +2185,7 @@ fn plan_with_mode_scratch<'d, 'r>(
     is_synthetic.reserve(dispatches.len());
     dispatch_needs_tex.reserve(dispatches.len());
     dispatch_writes_tex.reserve(dispatches.len());
+    dispatch_non_shader_tex_write.reserve(dispatches.len());
     dispatch_writes_buf.reserve(dispatches.len());
     let mut carry = BarrierBefore::None;
     let mut carry_from_skipped = false;
@@ -2323,6 +2365,9 @@ fn plan_with_mode_scratch<'d, 'r>(
         } else {
             d.heap_access.writes_textures || d.heap_access.unbounded_texture_writes()
         });
+        dispatch_non_shader_tex_write.push(
+            buffer_barriers && dispatch_has_non_shader_tex_write(d, range_writes_tex),
+        );
         dispatch_writes_buf.push(if buffer_barriers {
             dispatch_has_buf_writes(d, unknown)
         } else {
@@ -2540,8 +2585,10 @@ fn plan_with_mode_scratch<'d, 'r>(
                         narrowed_via_raw_waw = wave_tex;
                     }
                 }
+                let next_non_shader_tex_write =
+                    dispatch_non_shader_tex_write[start..end].iter().any(|&wt| wt);
                 if !narrow && per_tex_track && owed_tex_write {
-                    if owed_tex_unknown {
+                    if owed_tex_unknown || next_non_shader_tex_write {
                         if why_trace {
                             BARRIER_WHY.pt_owed_unknown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -2609,6 +2656,16 @@ fn plan_with_mode_scratch<'d, 'r>(
             owed_tex_write |= wave_writes_tex;
             owed_tex_from_shader |= wave_shader_tex;
             if per_tex_track {
+                // Fail closed when any dispatch in the wave triggered `dispatch_writes_tex` via
+                // `range_writes_tex` (unresolved guest descriptor write or UAV range containing a
+                // texture) or a root texture view without DXIL `writes_textures`: `accumulate_owed_tex_roots`
+                // only inspects `writes_textures` dispatches and would otherwise leave `owed_tex_roots`
+                // empty, letting `per_tex_next_wave_disjoint` drop the barrier to `Buffers` (v760n).
+                let wave_non_shader_tex_write =
+                    dispatch_non_shader_tex_write[start..end].iter().any(|&wt| wt);
+                if wave_non_shader_tex_write {
+                    owed_tex_unknown = true;
+                }
                 accumulate_owed_tex_roots(
                     &active[start..end],
                     &mut owed_tex_roots,
@@ -2628,6 +2685,7 @@ fn plan_with_mode_scratch<'d, 'r>(
         buffer_barriers,
         why_trace,
         has_buf_2d_tex,
+        Some(dispatch_non_shader_tex_write.as_slice()),
         view_spans,
         prior_acc,
     );
@@ -2704,6 +2762,57 @@ enum SlotTexId {
     /// no aliasing barrier occurred in the pass, while still excluded from `memoryBarrierWithResources`.
     HeapPlaced(usize),
     UnknownFailClosed,
+}
+
+/// True when `res` is an `MTLHeap`-placed resource or a buffer-backed `MTLTexture`
+/// (`TypeTextureBuffer` / linear 2D texture over `MTLBuffer`) that can alias another `MTLResource`
+/// in physical GPU memory and therefore requires `MTL4VisibilityOptionsResourceAlias` on Metal 4.
+fn resource_needs_alias(res: &Res) -> bool {
+    use objc2_foundation::NSObjectProtocol;
+    if MTLResource::heap(&**res).is_some() {
+        return true;
+    }
+    if res.respondsToSelector(objc2::sel!(textureType)) {
+        // SAFETY: responds to `textureType`, so `res` is an `MTLTexture`.
+        let tex: Retained<ProtocolObject<dyn MTLTexture>> =
+            unsafe { Retained::cast_unchecked(res.clone()) };
+        if tex.buffer().is_some() {
+            return true;
+        }
+        let view_fmt = tex.pixelFormat();
+        let mut root = tex;
+        while let Some(p) = root.parentTexture() {
+            if p.pixelFormat() != view_fmt {
+                return true;
+            }
+            root = p;
+        }
+        if MTLResource::heap(&*root).is_some() || root.buffer().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a Metal 4 intra-encoder compute barrier needs `MTL4VisibilityOptionsResourceAlias`
+/// (aliased `MTLHeap` allocation, buffer-backed / `TypeTextureBuffer` view, `va_aliases`, or
+/// unresolved non-`Buffers` scope). Returns `false` strictly when every resolved resource is a
+/// standalone non-heap-placed, non-buffer-backed `MTLTexture` or `MTLBuffer` (where Metal 4
+/// `MTL4VisibilityOptionsDevice` flushes both Buffer L1 and Texture L1 without ResourceAlias).
+pub(super) fn mtl4_barrier_needs_resource_alias(
+    scope: PlannedScope,
+    resources: Option<&[Res]>,
+    va_aliases: bool,
+) -> bool {
+    if va_aliases {
+        return true;
+    }
+    match (scope, resources) {
+        (PlannedScope::None, _) => false,
+        (PlannedScope::Buffers, None) => false,
+        (_, None) => true,
+        (_, Some(list)) => list.iter().any(resource_needs_alias),
+    }
 }
 
 fn classify_texture_res(res: &Res) -> SlotTexId {
@@ -3205,58 +3314,12 @@ fn for_each_access_slot_inner(
     true
 }
 
-fn push_slot_interval(heap: &Heap, index: usize, writes: bool, out: &mut IntervalSet) -> bool {
-    if index >= heap.count {
-        return false;
-    }
-    let Some([gpu, _, metadata]) = heap.effective_argument_words(index) else {
-        return false;
-    };
-    let size = u64::from(metadata as u32);
-    if gpu != 0 && size != 0 {
-        out.push(gpu, gpu.saturating_add(size), writes);
-    }
-    true
-}
-
 /// GPU-VA write intervals for a dispatch. `false` = unresolved (fail closed).
+/// Delegates to `collect_write_intervals_exact` so `guest_descriptors`, `va_aliases`, `all_writes`,
+/// `size == 0`, out-of-bounds ranges, and buffer-backed 2D texture UAV writes all fail closed.
+#[inline]
 fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
-    let access = d.heap_access;
-    // Bindless buffer reads (`unbounded_buffers`) and read-only root `View::Srv`
-    // (`untracked_resources && !untracked_writes`) are not writes; writable root `View::Uav`
-    // buffers (`untracked_writes`) contribute their exact backing pool GPU-VA spans from
-    // `d.resources`, failing closed if `d.resources` has no non-empty backing buffer.
-    if access.unbounded_buffer_writes() || !access.ranges_complete {
-        return false;
-    }
-    if access.untracked_writes {
-        if d.resources.is_empty() {
-            return false;
-        }
-        let mut pushed_any = false;
-        for buf in &d.resources {
-            let cached_gpu = buf.gpu.load(std::sync::atomic::Ordering::Relaxed);
-            let start = if cached_gpu != 0 {
-                cached_gpu
-            } else {
-                buf.buf.gpuAddress()
-            };
-            let len = buf.buf.length() as u64;
-            if start != 0 && len != 0 {
-                out.push(start, start.saturating_add(len), true);
-                pushed_any = true;
-            }
-        }
-        if !pushed_any {
-            return false;
-        }
-    }
-    let Some(heap) = d.heaps.resource else {
-        return true;
-    };
-    for_each_access_slot(d, true, false, |index| {
-        push_slot_interval(heap, index, true, out)
-    })
+    collect_write_intervals_exact(d, out)
 }
 
 /// Cap on pass-start hoisted indirect gate records (8192 × 40 B = 320 KiB, well inside TLAB).
@@ -3416,7 +3479,10 @@ pub(super) fn collect_dispatch_write_spans(
     if !access.all_writes && !access.untracked_writes && !has_range_write && !has_root_write {
         return true;
     }
-    if access.va_aliases || access.unbounded_buffer_writes() {
+    if access.va_aliases
+        || access.unbounded_buffer_writes()
+        || (access.guest_descriptors && (has_range_write || has_root_write))
+    {
         return false;
     }
     if access.untracked_writes {
@@ -3524,6 +3590,7 @@ fn collect_typed_read_intervals(
     // or when bindless textures may sample buffer-backed 2D textures created on this device.
     let unbounded_typed = access.reads_typed_buffers && access.unbounded_typed_buffers;
     if access.unbounded_texture_writes()
+        || access.va_aliases
         || !access.ranges_complete
         || unbounded_typed
         || (has_buf_2d_tex && access.unbounded_textures)
@@ -3534,7 +3601,9 @@ fn collect_typed_read_intervals(
         return true;
     };
     let mut lookup = None;
-    for_each_access_slot(d, false, true, |index| {
+    // Visit both read and write slots (`reads_only = false`) because `dedup_stage_elems` folds
+    // read+write slots into `writes = true`.
+    for_each_access_slot(d, false, false, |index| {
         if index >= heap.count {
             return false;
         }
@@ -3555,9 +3624,10 @@ fn collect_typed_read_intervals(
         if gpu != 0 {
             if access.reads_typed_buffers {
                 let size = u64::from(metadata as u32);
-                if size != 0 {
-                    out.push(gpu, gpu.saturating_add(size), false);
+                if size == 0 {
+                    return false;
                 }
+                out.push(gpu, gpu.saturating_add(size), false);
             }
             return true;
         }
@@ -4425,7 +4495,9 @@ fn collect_dispatch_srv_child_tex_views(
     let Some(heap) = d.heaps.resource else {
         return true;
     };
-    for_each_tex_slot(d, false, true, |index| {
+    // Visit both read and write slots (`reads_only = false`) because `dedup_stage_elems` folds
+    // read+write slots into `writes = true`.
+    for_each_tex_slot(d, false, false, |index| {
         match root_texture_identity_retained(heap, index) {
             (SlotTexId::NotATexture, _) | (SlotTexId::TypedBuffer, _) => true,
             (SlotTexId::HeapPlaced(_), _) | (SlotTexId::UnknownFailClosed, _) => false,
@@ -4545,6 +4617,7 @@ fn resolve_tex_resource_barrier_plan(
         tex_only_scope,
         why_trace,
         has_buf_2d_tex,
+        None,
         &mut cache,
         &mut acc,
     )
@@ -4562,6 +4635,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     tex_only_scope: bool,
     why_trace: bool,
     has_buf_2d_tex: bool,
+    dispatch_writes_tex: Option<&[bool]>,
     view_spans: &mut ViewSpanCache,
     prior_acc: &mut SinceFullAcc,
 ) -> Option<TexResourcePlan> {
@@ -4573,6 +4647,16 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     let raw_buf_prior = &active[raw_buf_prior_start..ws];
     let full_tex_prior = &active[last_full_tex_scope_start.min(last_tex_barrier_start)..ws];
     let next = &active[ws..end];
+    if let Some(dwt) = dispatch_writes_tex {
+        let non_shader_prior = dwt[last_tex_barrier_start..ws].iter().any(|&wt| wt);
+        let non_shader_next = dwt[ws..end].iter().any(|&wt| wt);
+        if non_shader_prior || non_shader_next {
+            if why_trace {
+                BARRIER_WHY.trb_fail_prior_tex.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+    }
     let mut owed_tex_roots: Vec<usize> = Vec::new();
     let mut owed_tex_unknown = false;
     let mut owed_typed_write = false;
@@ -4715,20 +4799,20 @@ fn resolve_tex_resource_barrier_plan_with_cache(
                 .any(|&(d, _)| dispatch_has_buf_writes(d, false))
         };
     // Fail closed when THIS `next` wave has `unbounded_textures` after an unflushed prior
-    // raw-buffer write (`#211`): when `owed_tex_roots` is empty and `!owed_typed_write`,
-    // `all_owed_views_tracked` is vacuously true and cannot cover bindless buffer-backed 2D
-    // textures (`create_texture_over_memory`), leaving AGX Texture L1 stale (v709c diner 16x16 /
-    // lighting dropouts); also fail closed on unbounded typed-buffer reads whenever prior writes
+    // raw-buffer write (`#211`): `all_owed_views_tracked` only covers child views of
+    // `owed_tex_roots` and can never cover bindless buffer-backed 2D textures
+    // (`create_texture_over_memory`), leaving AGX Texture L1 stale regardless of `owed_tex_roots`
+    // or `raw_to_typed`; also fail closed on unbounded typed-buffer reads whenever prior writes
     // are not exact or `has_buf_2d_tex` is true (exact prior writes with `!has_buf_2d_tex` resolve
     // overlapping live `TypeTextureBuffer` views via `Dense::for_each_alloc_with_views` below).
     if prior_may_write_raw_buf
-        && !raw_to_typed
         && next.iter().any(|&(d, _)| {
             d.heap_access.unbounded_textures
-                && ((has_buf_2d_tex && owed_tex_roots.is_empty() && !owed_typed_write)
-                    || (d.heap_access.reads_typed_buffers
+                && (has_buf_2d_tex
+                    || (!raw_to_typed
+                        && d.heap_access.reads_typed_buffers
                         && d.heap_access.unbounded_typed_buffers
-                        && (!prior_writes_exact || has_buf_2d_tex)))
+                        && !prior_writes_exact))
         })
     {
         if why_trace {
@@ -5104,6 +5188,7 @@ fn resolve_resource_barriers(
         allow_buffers_only,
         why_trace,
         has_buf_2d_tex,
+        None,
         &mut cache,
         &mut acc,
     )
@@ -5117,6 +5202,7 @@ fn resolve_resource_barriers_with_cache(
     allow_buffers_only: bool,
     why_trace: bool,
     has_buf_2d_tex: bool,
+    dispatch_writes_tex: Option<&[bool]>,
     view_spans: &mut ViewSpanCache,
     prior_acc: &mut SinceFullAcc,
 ) -> Vec<Option<Vec<Res>>> {
@@ -5181,6 +5267,7 @@ fn resolve_resource_barriers_with_cache(
                     tex_only_scope,
                     why_trace,
                     has_buf_2d_tex,
+                    dispatch_writes_tex,
                     view_spans,
                     prior_acc,
                 );
@@ -5197,6 +5284,7 @@ fn resolve_resource_barriers_with_cache(
                         false,
                         why_trace,
                         has_buf_2d_tex,
+                        dispatch_writes_tex,
                         view_spans,
                         prior_acc,
                     );
@@ -5307,6 +5395,7 @@ fn resolve_resource_barriers_with_cache(
                         false,
                         why_trace,
                         has_buf_2d_tex,
+                        dispatch_writes_tex,
                         view_spans,
                         prior_acc,
                     ) {
@@ -20528,5 +20617,325 @@ mod tests {
         ]);
         assert_eq!(sk, 2, "kept Required barrier resets deferred target X so W3 elides on Z");
         assert_eq!(out, vec![NoBar, NoBar, Required, NoBar]);
+    }
+
+    #[test]
+    fn mtl4_barrier_needs_resource_alias_distinguishes_standalone_from_heap_and_buffer_backed() {
+        use objc2_metal::{
+            MTLDevice, MTLHeap, MTLHeapDescriptor, MTLPixelFormat, MTLResourceOptions,
+            MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+        };
+
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let to_res_tex = |t: &Retained<ProtocolObject<dyn MTLTexture>>| -> Res {
+            ProtocolObject::from_ref(&**t).retain()
+        };
+        let to_res_buf = |b: &Retained<ProtocolObject<dyn objc2_metal::MTLBuffer>>| -> Res {
+            ProtocolObject::from_ref(&**b).retain()
+        };
+
+        // 1. Standalone MTLTexture & child view -> NO ResourceAlias needed.
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        unsafe {
+            td.setWidth(16);
+            td.setHeight(16);
+        }
+        td.setStorageMode(MTLStorageMode::Private);
+        td.setUsage(
+            MTLTextureUsage::ShaderRead
+                | MTLTextureUsage::ShaderWrite
+                | MTLTextureUsage::PixelFormatView,
+        );
+        let standalone_tex = dev.newTextureWithDescriptor(&td).expect("standalone tex");
+        let same_fmt_view = standalone_tex
+            .newTextureViewWithPixelFormat(MTLPixelFormat::RGBA8Unorm)
+            .expect("same-format child view");
+        let reinterp_view = standalone_tex
+            .newTextureViewWithPixelFormat(MTLPixelFormat::RGBA8Unorm_sRGB)
+            .expect("reinterpreted child view");
+        assert!(
+            !mtl4_barrier_needs_resource_alias(
+                PlannedScope::Textures,
+                Some(&[to_res_tex(&standalone_tex), to_res_tex(&same_fmt_view)]),
+                false,
+            ),
+            "standalone MTLTexture and same-format child view must use Device-only without ResourceAlias"
+        );
+        assert!(
+            mtl4_barrier_needs_resource_alias(
+                PlannedScope::Textures,
+                Some(&[to_res_tex(&standalone_tex), to_res_tex(&reinterp_view)]),
+                false,
+            ),
+            "format-reinterpreted child view (newTextureViewWithPixelFormat) must require ResourceAlias"
+        );
+
+        // 2. Buffer-backed TypeTextureBuffer -> MUST require ResourceAlias!
+        let buf = dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .expect("standalone buf");
+        let tbd = MTLTextureDescriptor::new();
+        tbd.setTextureType(MTLTextureType::TypeTextureBuffer);
+        tbd.setPixelFormat(MTLPixelFormat::RGBA32Float);
+        unsafe {
+            tbd.setWidth(256);
+        }
+        tbd.setStorageMode(MTLStorageMode::Shared);
+        tbd.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        let tbuf = buf
+            .newTextureWithDescriptor_offset_bytesPerRow(&tbd, 0, 4096)
+            .expect("TypeTextureBuffer");
+        assert!(
+            mtl4_barrier_needs_resource_alias(
+                PlannedScope::Textures,
+                Some(&[to_res_tex(&standalone_tex), to_res_tex(&tbuf)]),
+                false,
+            ),
+            "TypeTextureBuffer (buffer-backed texture) must require ResourceAlias"
+        );
+
+        // 3. Standalone MTLBuffer -> NO ResourceAlias; MTLHeap-placed buffer/texture -> MUST require ResourceAlias!
+        assert!(
+            !mtl4_barrier_needs_resource_alias(
+                PlannedScope::Buffers,
+                Some(&[to_res_buf(&buf)]),
+                false,
+            ),
+            "standalone MTLBuffer must not require ResourceAlias"
+        );
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(1 << 20);
+        hd.setStorageMode(MTLStorageMode::Private);
+        let heap = dev.newHeapWithDescriptor(&hd).expect("heap");
+        let heap_tex = heap.newTextureWithDescriptor(&td).expect("heap tex");
+        let heap_buf = heap
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModePrivate)
+            .expect("heap buf");
+        assert!(
+            mtl4_barrier_needs_resource_alias(
+                PlannedScope::Textures,
+                Some(&[to_res_tex(&heap_tex)]),
+                false,
+            ),
+            "MTLHeap-placed texture must require ResourceAlias"
+        );
+        assert!(
+            mtl4_barrier_needs_resource_alias(
+                PlannedScope::Buffers,
+                Some(&[to_res_buf(&heap_buf)]),
+                false,
+            ),
+            "MTLHeap-placed buffer must require ResourceAlias"
+        );
+
+        // 4. va_aliases or unresolved Full/Textures scopes -> fail closed to ResourceAlias.
+        assert!(mtl4_barrier_needs_resource_alias(PlannedScope::Buffers, Option::None, true));
+        assert!(mtl4_barrier_needs_resource_alias(PlannedScope::Full, Option::None, false));
+        assert!(mtl4_barrier_needs_resource_alias(PlannedScope::Textures, Option::None, false));
+        assert!(!mtl4_barrier_needs_resource_alias(PlannedScope::Buffers, Option::None, false));
+        assert!(!mtl4_barrier_needs_resource_alias(PlannedScope::None, Option::None, false));
+    }
+
+    #[test]
+    fn per_tex_track_and_tex_res_keep_full_barrier_on_range_writes_tex() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let entries = [GuestCompactEntry {
+            index: 5,
+            v: buffer_words(0x1000_0000, 0, 64, buffer_dword3(true)),
+        }];
+        heap.guest
+            .stage_entries_compact(&entries, 2, &empty_table.buf, 8, 16);
+
+        let unresolved_write = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let image_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Option::None));
+                FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(false)));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(true)));
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+
+        let dispatches = [
+            mk(&p1, &unresolved_write, BarrierBefore::None),
+            mk(&p2, &image_read, BarrierBefore::Title),
+        ];
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &dispatches,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert!(
+            !planned.buffer_only_synthetic[1],
+            "range_writes_tex with PER_TEX_TRACK+TEX_RESOURCE_BARRIERS must not narrow to Buffers"
+        );
+        assert_eq!(
+            planned.planned_scope[1],
+            PlannedScope::Full,
+            "range_writes_tex must keep PlannedScope::Full"
+        );
+        assert!(
+            planned.resource_barriers[1].is_none(),
+            "unresolved range_writes_tex must keep resource_barriers=None so Metal 4 emits ResourceAlias"
+        );
+    }
+
+    #[test]
+    fn collect_write_intervals_fails_closed_on_guest_descriptors_and_va_aliases() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (p, _) = make_test_pipelines(&metal);
+        let w_range = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let base_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &w_range,
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+        let mk = |access| Dispatch {
+            pipeline: &p,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: access,
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: BarrierBefore::None,
+        };
+        // (a) guest_descriptors write must fail closed (GPU-translated slots can read [0,0,0] on CPU).
+        let d_guest = mk(HeapAccess {
+            guest_descriptors: true,
+            ..base_access
+        });
+        let mut iv = IntervalSet::default();
+        assert!(
+            !collect_write_intervals(&d_guest, &mut iv),
+            "guest_descriptors with write range must fail closed in collect_write_intervals"
+        );
+        let mut spans = Vec::new();
+        assert!(
+            !collect_dispatch_write_spans(&d_guest, &mut spans),
+            "guest_descriptors with write range must fail closed in collect_dispatch_write_spans"
+        );
+        // (b) va_aliases must fail closed.
+        let d_va = mk(HeapAccess {
+            va_aliases: true,
+            ..base_access
+        });
+        assert!(
+            !collect_write_intervals(&d_va, &mut iv),
+            "va_aliases must fail closed in collect_write_intervals"
+        );
+        // (c) gpu != 0 with size == 0 (whole-buffer write) must fail closed.
+        let d_zero_size = mk(base_access);
+        unsafe {
+            heap.contents_ptr().write([0x1_0000_0000, 0, 0]);
+        }
+        assert!(
+            !collect_write_intervals(&d_zero_size, &mut iv),
+            "gpu != 0 with size == 0 must fail closed in collect_write_intervals"
+        );
     }
 }

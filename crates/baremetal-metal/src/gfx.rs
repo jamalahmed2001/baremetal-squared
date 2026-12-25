@@ -7595,6 +7595,7 @@ pub(super) fn execute_mtl4_submission(
                     let mut wave_end = 0usize;
                     let mut wave_gate_out_gpu: u64 = 0;
                     let mut wave_gate_idx = 0usize;
+                    let mut prev_wave_va_aliases = false;
                     let mut last_pso: Option<usize> = None;
                     let mut compute_arg_cache = crate::mtl4::StageArgCache::default();
                     let mut compute_table_bound = false;
@@ -7620,20 +7621,35 @@ pub(super) fn execute_mtl4_submission(
                                     );
                                 }
                                 compute_barriers_full_count += 1;
+                                prev_wave_va_aliases = false;
                             } else if i > 0 {
-                                // On Apple Silicon Metal 4, always emit `Device | ResourceAlias`
-                                // (`barrier_stages_aliasing`) on any barrier touching textures,
-                                // placed MTLHeaps, or aliased VAs (`va_aliases`), reserving
-                                // `Device`-only (`barrier_stages`) strictly for non-aliasing
-                                // `PlannedScope::Buffers` transitions.
-                                let has_va_alias = d.heap_access.va_aliases
-                                    || active[i - 1].0.heap_access.va_aliases;
-                                if has_va_alias
-                                    || (planned_scope == compute_hazards::PlannedScope::Full
-                                        && planned.resource_barriers[i].is_none())
-                                    || (crate::mtl4::mtl4_intra_aliasing_enabled()
-                                        && planned_scope != compute_hazards::PlannedScope::Buffers)
-                                {
+                                // On Apple Silicon Metal 4, emit `Device | ResourceAlias`
+                                // (`barrier_stages_aliasing`) on any barrier touching aliased
+                                // `MTLHeap` allocations, `TypeTextureBuffer`/buffer-backed
+                                // textures, `va_aliases` in either adjacent wave, or unresolved
+                                // non-`Buffers` scopes. Standalone non-aliased
+                                // `MTLTexture`/`MTLBuffer` transitions use `Device`-only
+                                // (`barrier_stages`, which flushes both Buffer L1 and Texture L1
+                                // without the `ResourceAlias` stall).
+                                let mut next_wave_va_aliases = d.heap_access.va_aliases;
+                                if !next_wave_va_aliases {
+                                    let mut k = i + 1;
+                                    while k < active.len() && !active[k].1.is_set() {
+                                        if active[k].0.heap_access.va_aliases {
+                                            next_wave_va_aliases = true;
+                                            break;
+                                        }
+                                        k += 1;
+                                    }
+                                }
+                                let has_va_alias = prev_wave_va_aliases || next_wave_va_aliases;
+                                let needs_alias = compute_hazards::mtl4_barrier_needs_resource_alias(
+                                    planned_scope,
+                                    planned.resource_barriers[i].as_deref(),
+                                    has_va_alias,
+                                ) || (crate::mtl4::mtl4_intra_aliasing_enabled()
+                                    && planned_scope != compute_hazards::PlannedScope::Buffers);
+                                if needs_alias {
                                     crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                                         enc,
                                         crate::mtl4::STAGE_DISPATCH,
@@ -7648,8 +7664,10 @@ pub(super) fn execute_mtl4_submission(
                                     );
                                     compute_barriers_buffers_count += 1;
                                 }
+                                prev_wave_va_aliases = false;
                             }
                         }
+                        prev_wave_va_aliases |= d.heap_access.va_aliases;
                         if i >= wave_end {
                             let mut end = i + 1;
                             while end < active.len() && !active[end].1.is_set() {

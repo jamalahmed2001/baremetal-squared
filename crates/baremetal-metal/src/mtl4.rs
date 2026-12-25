@@ -386,10 +386,10 @@ pub(crate) fn mtl4_hoist_compute_gates_enabled() -> bool {
     ov.unwrap_or(true)
 }
 
-/// `BAREMETAL_MTL4_INTRA_ALIASING`: emit `Device | ResourceAlias` on all non-`Buffers`
-/// intra-encoder compute barriers (textures, placed `MTLHeap` memory, and aliased VAs).
-/// Default ON (`"1"`): Apple Silicon Metal 4 requires `ResourceAlias` whenever placed heap
-/// textures/buffers may alias; `"0"` opts out only for isolated A/B experiments.
+/// `BAREMETAL_MTL4_INTRA_ALIASING`: debug override forcing `Device | ResourceAlias` even on
+/// provably standalone non-aliased `MTLTexture` barriers (by default, `mtl4_barrier_needs_resource_alias`
+/// already emits `Device | ResourceAlias` on all `MTLHeap`-placed, `TypeTextureBuffer`/buffer-backed,
+/// `va_aliases`, and unresolved non-`Buffers` barriers while keeping standalone `MTLTexture`s `Device`-only).
 pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
@@ -402,7 +402,7 @@ pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
             _ => None,
         }
     });
-    ov.unwrap_or(true)
+    ov.unwrap_or(false)
 }
 
 /// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across
