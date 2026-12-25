@@ -1,6 +1,6 @@
 //! Let Metal completion drive fence progress, as Halfwave does with its completion worker (#627).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -69,6 +69,51 @@ impl PumpHandoff {
     }
 }
 
+/// Max defer while `submit_worker` has queued work or title threads contend on `TITLE`.
+pub(super) const SUBMIT_DEFER_BUDGET: Duration = Duration::from_millis(8);
+static PUMP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_pump_ran() { PUMP_EPOCH.fetch_add(1, Ordering::Release); }
+pub(super) fn pump_epoch() -> u64 { PUMP_EPOCH.load(Ordering::Acquire) }
+
+#[derive(Debug)]
+pub(super) struct SubmitDeferWindow {
+    budget: Duration,
+    first_deferred: Option<Instant>,
+    pump_epoch_seen: u64,
+}
+
+impl SubmitDeferWindow {
+    pub(super) fn new(budget: Duration) -> Self {
+        Self { budget, first_deferred: None, pump_epoch_seen: 0 }
+    }
+
+    pub(super) fn reset(&mut self, epoch: u64) {
+        self.first_deferred = None;
+        self.pump_epoch_seen = epoch;
+    }
+
+    /// Defers timer `pump()` within `budget`; immediately returns `false` on fence wait or idle.
+    pub(super) fn should_defer_at(
+        &mut self,
+        now: Instant,
+        epoch: u64,
+        submit_active: bool,
+        title_contended: bool,
+        fence_waiter_active: bool,
+    ) -> bool {
+        if epoch != self.pump_epoch_seen {
+            self.reset(epoch);
+        }
+        if fence_waiter_active || (!submit_active && !title_contended) {
+            self.first_deferred = None;
+            return false;
+        }
+        let start = *self.first_deferred.get_or_insert(now);
+        now.saturating_duration_since(start) < self.budget
+    }
+}
+
 pub(super) fn install() {
     let _ = THREAD.set(thread::current());
     baremetal_metal::gfx::set_completion_wake(|| {
@@ -113,19 +158,30 @@ pub(super) fn wait() {
     thread::park_timeout(delay(MODE.load(Ordering::Acquire)));
 }
 
+static LAST_STUCK_SCAN: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// Checking for a wedged queue can walk every fence and read title memory. Keep it off the
 /// regular progress path between checks. The stuck threshold remains two seconds.
 pub(super) fn stuck_scan_due() -> bool {
     if !enabled() && !coalesce_pump() {
         return true;
     }
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST_STUCK_SCAN.lock().unwrap_or_else(|e| e.into_inner());
     take_scan(&mut last, Instant::now())
 }
 
+/// Read-only peek of [`stuck_scan_due`] without consuming the 100 ms interval.
+pub(super) fn stuck_scan_ready() -> bool {
+    (!enabled() && !coalesce_pump())
+        || scan_ready(*LAST_STUCK_SCAN.lock().unwrap_or_else(|e| e.into_inner()), Instant::now())
+}
+
+fn scan_ready(last: Option<Instant>, now: Instant) -> bool {
+    !last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100))
+}
+
 fn take_scan(last: &mut Option<Instant>, now: Instant) -> bool {
-    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100)) {
+    if !scan_ready(*last, now) {
         return false;
     }
     *last = Some(now);
@@ -155,4 +211,44 @@ fn completion_wakes_fence_mode_but_does_not_interrupt_short_polls() {
     assert!(wake_on_completion(FENCE, true));
     assert!(!wake_on_completion(POLL, true));
     assert!(wake_on_completion(POLL, false));
+}
+
+#[test]
+fn submit_defer_window_absorbs_rapid_wakes_and_never_starves_fence_waiters_or_stalled_submits() {
+    let t0 = Instant::now();
+    let mut win = SubmitDeferWindow::new(Duration::from_millis(8));
+
+    // Rapid Metal completion wakes during off-lock submit prep all defer within the 8 ms budget.
+    for ms in [0, 1, 2, 4, 7] {
+        assert!(
+            win.should_defer_at(t0 + Duration::from_millis(ms), 1, true, false, false),
+            "should defer at +{ms}ms while submit_worker is active"
+        );
+    }
+
+    // Once the 8 ms budget expires without an actual pump, timer MUST run FullRefresh (no deadlock).
+    assert!(
+        !win.should_defer_at(t0 + Duration::from_millis(8), 1, true, false, false),
+        "expired defer budget must allow timer pump"
+    );
+
+    // An actual pump (`epoch` advances) refreshes the window cleanly for the next submit.
+    assert!(win.should_defer_at(t0 + Duration::from_millis(9), 2, true, false, false));
+
+    // Any active guest `fence_wait` immediately cancels deferral (zero fence starvation).
+    assert!(!win.should_defer_at(t0 + Duration::from_millis(10), 2, true, false, true));
+
+    // Idle or pacing submit worker with no TITLE contention immediately pumps.
+    assert!(!win.should_defer_at(t0 + Duration::from_millis(11), 2, false, false, false));
+}
+
+#[test]
+fn stuck_scan_ready_peeks_without_consuming_the_interval() {
+    let start = Instant::now();
+    let mut last = None;
+    assert!(scan_ready(last, start));
+    assert!(take_scan(&mut last, start));
+    assert!(!scan_ready(last, start + Duration::from_millis(99)));
+    assert!(scan_ready(last, start + Duration::from_millis(100)));
+    assert!(take_scan(&mut last, start + Duration::from_millis(100)));
 }

@@ -117,6 +117,11 @@ pub(super) fn take_deferred_for_flush() -> bool {
     DEFERRED.swap(false, Ordering::SeqCst)
 }
 
+/// True when `flush_deferred_pump` should hand off `pump()` to an active submit or timer.
+pub(super) fn should_defer_flush(title_waiters: usize, submit_active: bool, fence_waiters: usize) -> bool {
+    fence_waiters == 0 && (title_waiters > 0 || submit_active)
+}
+
 /// Pure model of locked vs offlock refresh timing for offline check + synthetic hold estimate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SeqState {
@@ -455,5 +460,16 @@ mod tests {
 
     fn set_test_mode_thread_only(mode: Option<Mode>) {
         TEST_MODE.with(|c| c.set(mode));
+    }
+
+    #[test]
+    fn should_defer_flush_yields_to_contended_or_active_submit_but_never_fence_waiters() {
+        assert!(!should_defer_flush(0, false, 0));
+        assert!(should_defer_flush(1, false, 0));
+        assert!(should_defer_flush(0, true, 0));
+        assert!(should_defer_flush(2, true, 0));
+        assert!(!should_defer_flush(1, false, 1));
+        assert!(!should_defer_flush(0, true, 1));
+        assert!(!should_defer_flush(2, true, 2));
     }
 }

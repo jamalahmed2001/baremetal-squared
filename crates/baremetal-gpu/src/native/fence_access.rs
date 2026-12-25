@@ -31,8 +31,9 @@ mod metal {
     use baremetal_core::fast_hash::{HashMap, HashSet};
     use baremetal_metal::frame_time::{self, Metric};
     use baremetal_metal::metal::{Fence, Queue, SyncDevice};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::time::{Duration, Instant};
 
     static ACCESS: OnceLock<Access> = OnceLock::new();
     // Written under the fence registry lock before anything under TITLE may change the summary.
@@ -120,6 +121,14 @@ mod metal {
         if let Some(access) = ACCESS.get() {
             lock(&access.fences).handles.remove(&key);
         }
+        if let Some(slot) = TIMER_PUMP_WAIT.get() {
+            let mut snap = lock(slot);
+            let before = snap.fences.len();
+            snap.fences.retain(|pf| pf.key != key);
+            if snap.fences.len() != before {
+                snap.fences_version = 0;
+            }
+        }
     }
 
     pub(in crate::native) fn forget_queue(key: usize) {
@@ -206,6 +215,7 @@ mod metal {
 
     pub(in crate::native) fn signal(key: This, value: u64) -> Option<()> {
         with_fence(key, true, |device, fence| {
+            let _pause = pause_offlock_publish();
             device.signal(fence, value);
             crate::fence::set(key, value);
         })
@@ -224,50 +234,140 @@ mod metal {
         !waits.is_empty() && waits.iter().all(|(f, target)| completed(f) < *target)
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::native) enum OfflockPublish {
+        Published,
+        NeedsStuckCheck,
+        FallbackLocked,
+    }
+
+    pub(in crate::native) struct PublishedFence<F = Fence> {
+        key: usize,
+        fence: F,
+        requested: Option<(u64, Instant)>,
+    }
+
+    pub(in crate::native) fn publish_fences_with<F>(
+        copy_back: bool,
+        cpu_signal: bool,
+        fences: &[PublishedFence<F>],
+        now: Instant,
+        stuck_limit: Duration,
+        mut completed: impl FnMut(&F) -> u64,
+        mut sync: impl FnMut(usize, u64),
+    ) -> OfflockPublish {
+        if copy_back || cpu_signal {
+            return OfflockPublish::FallbackLocked;
+        }
+        let mut stuck = false;
+        for pf in fences {
+            let done = completed(&pf.fence);
+            sync(pf.key, done);
+            if let Some((want, since)) = pf.requested
+                && done < want
+                && now.saturating_duration_since(since) >= stuck_limit
+            {
+                stuck = true;
+            }
+        }
+        if stuck { OfflockPublish::NeedsStuckCheck } else { OfflockPublish::Published }
+    }
+
     struct TimerPumpSnapshot {
         device: SyncDevice,
         heads: Option<Vec<(Fence, u64)>>,
+        fences_version: u64,
+        fences: Vec<PublishedFence>,
     }
 
     static TIMER_PUMP_WAIT: OnceLock<Mutex<TimerPumpSnapshot>> = OnceLock::new();
+    static COPY_BACK_PENDING: AtomicBool = AtomicBool::new(false);
+    static CPU_SIGNAL_IN_PROGRESS: AtomicU32 = AtomicU32::new(0);
+
+    pub(in crate::native) fn note_copy_back_pending() {
+        COPY_BACK_PENDING.store(true, Ordering::Release);
+    }
+
+    /// Serializes CPU `ID3D12Fence::Signal` (and rewinds) against off-TITLE fence publishing.
+    pub(in crate::native) struct OfflockPublishPause(bool);
+
+    pub(in crate::native) fn pause_offlock_publish() -> OfflockPublishPause {
+        let Some(slot) = TIMER_PUMP_WAIT.get() else { return OfflockPublishPause(false) };
+        let _snap = lock(slot);
+        CPU_SIGNAL_IN_PROGRESS.fetch_add(1, Ordering::AcqRel);
+        OfflockPublishPause(true)
+    }
+
+    impl Drop for OfflockPublishPause {
+        fn drop(&mut self) {
+            if self.0 && let Some(slot) = TIMER_PUMP_WAIT.get() {
+                let _snap = lock(slot);
+                CPU_SIGNAL_IN_PROGRESS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
 
     /// Installs the always-on Metal `SyncDevice` handle used by [`timer_pump_all_fences_pending`]
-    /// (independent of `BAREMETAL_FENCE_OFFLOCK`).
+    /// and [`publish_completed_fences_offlock`] (independent of `BAREMETAL_FENCE_OFFLOCK`).
     pub(in crate::native) fn install_timer_pump_probe(title: &MetalTitle) {
         TIMER_PUMP_WAIT.get_or_init(|| {
             Mutex::new(TimerPumpSnapshot {
                 device: title.host.backend.shared_sync_device(),
                 heads: None,
+                fences_version: 0,
+                fences: Vec::new(),
             })
         });
     }
 
-    /// Publishes the held queue-head fence snapshot right before releasing `TITLE`. Stores `None`
-    /// (fail-closed: always take `TITLE`) if any `ValueWait`, `Unmade`, `holds_fills`, `ghosts`,
-    /// `hold_limit`, or lowerable committed signal is present.
+    /// Publishes held queue-head waits and live title fences right before releasing `TITLE`.
     pub(in crate::native) fn publish_timer_pump_heads(title: Option<&MetalTitle>) {
-        let Some(slot) = TIMER_PUMP_WAIT.get() else {
-            return;
-        };
+        COPY_BACK_PENDING.store(title.is_some_and(|t| t.has_pending_copy_back()), Ordering::Release);
+        let Some(slot) = TIMER_PUMP_WAIT.get() else { return };
         let heads = title.and_then(|t| {
-            t.held_fence_wait_heads().map(|waits| {
-                waits
-                    .into_iter()
-                    .map(|(f, target)| ((*f).clone(), target))
-                    .collect()
-            })
+            t.held_fence_wait_heads()
+                .map(|w| w.into_iter().map(|(f, target)| ((*f).clone(), target)).collect())
         });
-        lock(slot).heads = heads;
+        let mut snap = lock(slot);
+        snap.heads = heads;
+        let ver = title.map_or(0, |t| t.fences_snapshot_version());
+        if snap.fences_version != ver {
+            snap.fences.clear();
+            if let Some(t) = title {
+                snap.fences.extend(t.live_fences().map(|(key, f, requested)| {
+                    PublishedFence { key, fence: f.clone(), requested }
+                }));
+            }
+            snap.fences_version = ver;
+        }
     }
 
     /// True ONLY when every non-empty held queue head is a pure `FenceWait` whose Metal fence has
     /// not yet reached its target value (and no fills/unmade/value-waits exist).
     pub(in crate::native) fn timer_pump_all_fences_pending() -> bool {
-        let Some(slot) = TIMER_PUMP_WAIT.get() else {
-            return false;
-        };
+        let Some(slot) = TIMER_PUMP_WAIT.get() else { return false };
         let snap = lock(slot);
         can_skip_timer_pump_with(snap.heads.as_deref(), |f| snap.device.completed(f))
+    }
+
+    /// Publishes live Metal fences to `crate::fence::sync_host` off `TITLE` (fail-closed on
+    /// pending copy-back or active CPU signal; `forget_fence` removes under `slot` before free).
+    pub(in crate::native) fn publish_completed_fences_offlock() -> OfflockPublish {
+        let blocked = || {
+            COPY_BACK_PENDING.load(Ordering::Acquire)
+                || CPU_SIGNAL_IN_PROGRESS.load(Ordering::Acquire) != 0
+        };
+        if blocked() { return OfflockPublish::FallbackLocked; }
+        let Some(slot) = TIMER_PUMP_WAIT.get() else { return OfflockPublish::FallbackLocked };
+        let _fences = frame_time::Timer::new(Metric::TimerFences);
+        let snap = lock(slot);
+        publish_fences_with(
+            COPY_BACK_PENDING.load(Ordering::Acquire),
+            CPU_SIGNAL_IN_PROGRESS.load(Ordering::Acquire) != 0,
+            &snap.fences, Instant::now(), Duration::from_secs(2),
+            |f| snap.device.completed(f),
+            |key, done| crate::fence::sync_host(key as This, done),
+        )
     }
 
     #[cfg(test)]
@@ -290,5 +390,48 @@ mod metal {
         state.pump_needed = false;
         state.unmade = true;
         assert!(!state.allows(2, false) && !state.allows(2, true));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn offlock_publish_fences_with_syncs_and_fails_closed_on_copy_back_or_cpu_signal() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(3);
+        let fresh = now - Duration::from_millis(50);
+        let limit = Duration::from_secs(2);
+
+        // Normal publish: syncs all completed values without taking TITLE.
+        let fences = [
+            PublishedFence { key: 0x10, fence: 10u64, requested: Some((10, old)) },
+            PublishedFence { key: 0x20, fence: 4u64, requested: Some((9, fresh)) },
+        ];
+        let mut synced = Vec::new();
+        assert_eq!(
+            publish_fences_with(false, false, &fences, now, limit, |v| *v, |k, v| synced.push((k, v))),
+            OfflockPublish::Published
+        );
+        assert_eq!(synced, vec![(0x10, 10), (0x20, 4)]);
+
+        // Pending copy-back or active CPU signal fails closed and writes nothing.
+        synced.clear();
+        assert_eq!(
+            publish_fences_with(true, false, &fences, now, limit, |v| *v, |k, v| synced.push((k, v))),
+            OfflockPublish::FallbackLocked
+        );
+        assert!(synced.is_empty());
+        assert_eq!(
+            publish_fences_with(false, true, &fences, now, limit, |v| *v, |k, v| synced.push((k, v))),
+            OfflockPublish::FallbackLocked
+        );
+        assert!(synced.is_empty());
+
+        // An incomplete fence requested >= 2 s ago still publishes completed values AND flags
+        // `NeedsStuckCheck` so `t.stuck()` + `recover_lost()` remain reachable.
+        let stuck_fences = [PublishedFence { key: 0x30, fence: 5u64, requested: Some((6, old)) }];
+        assert_eq!(
+            publish_fences_with(false, false, &stuck_fences, now, limit, |v| *v, |k, v| synced.push((k, v))),
+            OfflockPublish::NeedsStuckCheck
+        );
+        assert_eq!(synced, vec![(0x30, 5)]);
     }
 }

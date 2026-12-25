@@ -811,6 +811,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) handles: super::fence_access::Factories<B>,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
+    /// Monotonic version bumped whenever `fences` or `requested` changes so off-TITLE fence
+    /// snapshot publication skips cloning unchanged Metal fence handles on `TitleGuard::drop`.
+    #[cfg(target_os = "macos")]
+    fences_version: u64,
     /// Host-only fence used by `signal_internal` / `poll_internal`: not a title COM fence, so
     /// never inserted into `fences` or returned by [`Self::completed`].
     #[cfg(target_os = "macos")]
@@ -977,6 +981,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             queues: Default::default(),
             fences: Default::default(),
             #[cfg(target_os = "macos")]
+            fences_version: 1,
+            #[cfg(target_os = "macos")]
             internal_fence: None,
             requested: Default::default(),
             waiting: Default::default(),
@@ -1003,6 +1009,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         Ok(q)
     }
 
+    fn bump_fences_version(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.fences_version = self.fences_version.wrapping_add(1).max(1);
+        }
+    }
+
     /// The backend fence of title fence `key`, made with `initial` the first time.
     pub fn fence(&mut self, key: usize, initial: u64) -> Result<Rc<B::Fence>, String> {
         if let Some(f) = self.fences.get(&key) {
@@ -1013,6 +1026,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let f = Rc::new((self.handles.fence)(&self.host.backend, key, at)?);
         self.unmade.cpu.remove(&key);
         self.fences.insert(key, f.clone());
+        self.bump_fences_version();
         Ok(f)
     }
 
@@ -1025,10 +1039,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.make_unmade(false);
             self.ghost(key);
         }
+        let mut changed = false;
         if let Some(f) = self.fences.remove(&key) {
             self.lower.borrow_mut().committed_signals.remove(&(Rc::as_ptr(&f) as usize));
+            changed = true;
         }
-        self.requested.remove(&key);
+        changed |= self.requested.remove(&key).is_some();
+        if changed {
+            self.bump_fences_version();
+        }
         // A CPU Signal kept for it and not moved to a ghost: a new fence at the address has none.
         self.unmade.cpu.remove(&key);
     }
@@ -1104,6 +1123,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for &(key, done) in &values {
             if self.requested.get(&key).is_some_and(|&(want, _)| done >= want) {
                 self.requested.remove(&key);
+                self.bump_fences_version();
             }
         }
         // After the values are read: the work they cover is done, so what it wrote is in title
@@ -1286,6 +1306,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
         if value > r.0 {
             *r = (value, std::time::Instant::now());
+            self.bump_fences_version();
         }
         let n = self.next_action;
         self.next_action += 1;
@@ -1466,6 +1487,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn timer_fence_wait_needed(&self) -> bool {
         !self.requested.is_empty() || self.back.has_pending()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_pending_copy_back(&self) -> bool { self.back.has_pending() }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn fences_snapshot_version(&self) -> u64 { self.fences_version }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn live_fences(&self) -> impl Iterator<Item = (usize, &B::Fence, Option<(u64, std::time::Instant)>)> + '_ {
+        self.fences.iter().map(|(&k, f)| (k, &**f, self.requested.get(&k).copied()))
     }
 
     /// Work that can become ready without a Metal callback keeps the short retry.
@@ -2056,6 +2088,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             for (_, f, v) in &attached_owned {
                 signals.push((&**f, *v));
+            }
+            #[cfg(target_os = "macos")]
+            if ours.is_some() {
+                // Fail-closed before the CB is committed: off-TITLE fence publishing must not
+                // expose completed fences ahead of `back.submitted` + `copy_back`.
+                super::fence_access::note_copy_back_pending();
             }
             match host.execute(&q, &refs, &wait_refs, &signals) {
                 Ok(()) => {
