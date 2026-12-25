@@ -47,7 +47,7 @@ pub(crate) fn set_compute_wave_dag_for_test(on: Option<bool>) {
 /// `BAREMETAL_COMPUTE_WAVE_DAG=1` (default OFF): epoch-bounded topological wave levelization
 /// inside safe compute epochs so interleaved independent producer->consumer chains share waves.
 #[inline]
-fn compute_wave_dag_enabled() -> bool {
+pub(super) fn compute_wave_dag_enabled() -> bool {
     #[cfg(test)]
     {
         if let Some(v) = FORCE_COMPUTE_WAVE_DAG.with(|c| c.get()) {
@@ -78,6 +78,13 @@ enum HeapUnkReason {
     Indirect,
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct BufResolveDiag {
+    br_meta_hi: u64,
+    br_past_end: u64,
+    br_no_pool: u64,
+}
+
 struct WaveDagCounters {
     passes: std::sync::atomic::AtomicU64,
     epochs_scheduled: std::sync::atomic::AtomicU64,
@@ -102,6 +109,11 @@ struct WaveDagCounters {
     hu_tex_id: std::sync::atomic::AtomicU64,
     hu_typed_resolve: std::sync::atomic::AtomicU64,
     hu_indirect: std::sync::atomic::AtomicU64,
+    br_meta_hi: std::sync::atomic::AtomicU64,
+    br_past_end: std::sync::atomic::AtomicU64,
+    br_no_pool: std::sync::atomic::AtomicU64,
+    dag_prewave_preserved: std::sync::atomic::AtomicU64,
+    dag_tb_bypass: std::sync::atomic::AtomicU64,
     barriers_before: std::sync::atomic::AtomicU64,
     barriers_after: std::sync::atomic::AtomicU64,
     barriers_saved: std::sync::atomic::AtomicU64,
@@ -131,6 +143,11 @@ static WAVE_DAG_STATS: WaveDagCounters = WaveDagCounters {
     hu_tex_id: std::sync::atomic::AtomicU64::new(0),
     hu_typed_resolve: std::sync::atomic::AtomicU64::new(0),
     hu_indirect: std::sync::atomic::AtomicU64::new(0),
+    br_meta_hi: std::sync::atomic::AtomicU64::new(0),
+    br_past_end: std::sync::atomic::AtomicU64::new(0),
+    br_no_pool: std::sync::atomic::AtomicU64::new(0),
+    dag_prewave_preserved: std::sync::atomic::AtomicU64::new(0),
+    dag_tb_bypass: std::sync::atomic::AtomicU64::new(0),
     barriers_before: std::sync::atomic::AtomicU64::new(0),
     barriers_after: std::sync::atomic::AtomicU64::new(0),
     barriers_saved: std::sync::atomic::AtomicU64::new(0),
@@ -160,6 +177,11 @@ struct WaveDagPassStats {
     hu_tex_id: u64,
     hu_typed_resolve: u64,
     hu_indirect: u64,
+    br_meta_hi: u64,
+    br_past_end: u64,
+    br_no_pool: u64,
+    dag_prewave_preserved: u64,
+    dag_tb_bypass: u64,
     barriers_before: u64,
     barriers_after: u64,
     barriers_saved: u64,
@@ -189,6 +211,11 @@ fn record_wave_dag_stats(s: &WaveDagPassStats) {
     WAVE_DAG_STATS.hu_tex_id.fetch_add(s.hu_tex_id, Relaxed);
     WAVE_DAG_STATS.hu_typed_resolve.fetch_add(s.hu_typed_resolve, Relaxed);
     WAVE_DAG_STATS.hu_indirect.fetch_add(s.hu_indirect, Relaxed);
+    WAVE_DAG_STATS.br_meta_hi.fetch_add(s.br_meta_hi, Relaxed);
+    WAVE_DAG_STATS.br_past_end.fetch_add(s.br_past_end, Relaxed);
+    WAVE_DAG_STATS.br_no_pool.fetch_add(s.br_no_pool, Relaxed);
+    WAVE_DAG_STATS.dag_prewave_preserved.fetch_add(s.dag_prewave_preserved, Relaxed);
+    WAVE_DAG_STATS.dag_tb_bypass.fetch_add(s.dag_tb_bypass, Relaxed);
     WAVE_DAG_STATS.barriers_before.fetch_add(s.barriers_before, Relaxed);
     WAVE_DAG_STATS.barriers_after.fetch_add(s.barriers_after, Relaxed);
     WAVE_DAG_STATS.barriers_saved.fetch_add(s.barriers_saved, Relaxed);
@@ -218,6 +245,11 @@ fn record_wave_dag_stats(s: &WaveDagPassStats) {
             hu_tex_id = WAVE_DAG_STATS.hu_tex_id.load(Relaxed),
             hu_typed_resolve = WAVE_DAG_STATS.hu_typed_resolve.load(Relaxed),
             hu_indirect = WAVE_DAG_STATS.hu_indirect.load(Relaxed),
+            br_meta_hi = WAVE_DAG_STATS.br_meta_hi.load(Relaxed),
+            br_past_end = WAVE_DAG_STATS.br_past_end.load(Relaxed),
+            br_no_pool = WAVE_DAG_STATS.br_no_pool.load(Relaxed),
+            dag_prewave_preserved = WAVE_DAG_STATS.dag_prewave_preserved.load(Relaxed),
+            dag_tb_bypass = WAVE_DAG_STATS.dag_tb_bypass.load(Relaxed),
             barriers_before = WAVE_DAG_STATS.barriers_before.load(Relaxed),
             barriers_after = WAVE_DAG_STATS.barriers_after.load(Relaxed),
             barriers_saved = WAVE_DAG_STATS.barriers_saved.load(Relaxed),
@@ -1501,6 +1533,10 @@ struct WaveDagScratch {
     indirect_spans: Vec<[(u64, u64); 2]>,
     indirect_span_len: Vec<u8>,
     hard_fence: Vec<bool>,
+    pre_wave: Vec<u32>,
+    last_blocking_barrier: Vec<usize>,
+    tb_targets: Vec<(u64, u64)>,
+    tb_entries: Vec<(usize, usize, usize)>,
     levels: Vec<u32>,
     order: Vec<usize>,
     tmp_bool: Vec<bool>,
@@ -1517,6 +1553,10 @@ impl WaveDagScratch {
         self.indirect_spans.clear();
         self.indirect_span_len.clear();
         self.hard_fence.clear();
+        self.pre_wave.clear();
+        self.last_blocking_barrier.clear();
+        self.tb_targets.clear();
+        self.tb_entries.clear();
         self.levels.clear();
         self.order.clear();
         self.tmp_bool.clear();
@@ -2091,16 +2131,18 @@ impl Wave {
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) {
-        let _ = self.add_with_aliasing_reason(
+        let _ = self.add_with_aliasing_diag(
             metal,
             d,
             unbounded_buffers,
             keep_raw,
             allow_heap_placed,
             resolve,
+            None,
         );
     }
 
+    #[cfg(test)]
     fn add_with_aliasing_reason(
         &mut self,
         metal: &Metal,
@@ -2109,6 +2151,28 @@ impl Wave {
         keep_raw: bool,
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+    ) -> Option<HeapUnkReason> {
+        self.add_with_aliasing_diag(
+            metal,
+            d,
+            unbounded_buffers,
+            keep_raw,
+            allow_heap_placed,
+            resolve,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_with_aliasing_diag(
+        &mut self,
+        metal: &Metal,
+        d: &Dispatch<'_, Metal>,
+        unbounded_buffers: bool,
+        keep_raw: bool,
+        allow_heap_placed: bool,
+        resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+        diag: Option<&mut BufResolveDiag>,
     ) -> Option<HeapUnkReason> {
         let access = d.heap_access;
         // Resolve canonical-pool root `View::Srv` / `View::Uav` buffers in `d.resources` via
@@ -2144,7 +2208,7 @@ impl Wave {
         if unbounded_buffers {
             self.unknown |= RAW_BINDLESS;
         }
-        match self.add_bound_views(metal, d, keep_raw, allow_heap_placed, resolve) {
+        match self.add_bound_views(metal, d, keep_raw, allow_heap_placed, resolve, diag) {
             Ok(()) => None,
             Err(reason) => {
                 self.unknown |= HEAP_UNKNOWN;
@@ -2160,6 +2224,7 @@ impl Wave {
         keep_raw: bool,
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+        mut diag: Option<&mut BufResolveDiag>,
     ) -> Result<(), HeapUnkReason> {
         let access = d.heap_access;
         if !access.ranges_complete || access.ranges.iter().any(|r| r.start > r.end) {
@@ -2219,19 +2284,37 @@ impl Wave {
                         self.unknown |= WHOLE_BUFFER_READ;
                         continue;
                     }
+                    if let Some(diag) = diag.as_deref_mut() {
+                        diag.br_meta_hi += 1;
+                    }
                     return Err(HeapUnkReason::BufResolve);
                 }
                 // Null GPU / empty size: match decode skip — do not poison HEAP_UNKNOWN.
                 if gpu == 0 || metadata == 0 {
                     continue;
                 }
-                // Read-only non-pool / stitched / upload SRVs/CBVs degrade soundly to
-                // `WHOLE_BUFFER_READ` (conflicts with every buffer writer); writable misses stay
+                // Linear physical-page pools may carry unbounded (`0xFFFF_FFFF`) or page-rounded
+                // view sizes past the `MTLBuffer` end; clamping `[gpu, (gpu+len).min(end))` into a
+                // tracked linear pool is sound because Metal bounds the `MTLBuffer` at `end`, while
+                // stitched/aliased buffers (`gpu` outside tracked pools) stay fail-closed (`None`).
+                // Read-only misses degrade soundly to `WHOLE_BUFFER_READ`; writable misses stay
                 // fail-closed `HEAP_UNKNOWN`.
-                let Some(span) = resolve(gpu, metadata) else {
+                let span = if let Some(span) = resolve(gpu, metadata) {
+                    span
+                } else if let Some(span) = metal.compute_pool_ranges.resolve_clamped(gpu, metadata) {
+                    if writes
+                        && let Some(diag) = diag.as_deref_mut()
+                    {
+                        diag.br_past_end += 1;
+                    }
+                    span
+                } else {
                     if !writes {
                         self.unknown |= WHOLE_BUFFER_READ;
                         continue;
+                    }
+                    if let Some(diag) = diag.as_deref_mut() {
+                        diag.br_no_pool += 1;
                     }
                     return Err(HeapUnkReason::BufResolve);
                 };
@@ -2277,14 +2360,29 @@ impl Wave {
                 if !writes && !access.reads_typed_buffers {
                     continue;
                 }
-                // Typed buffer view `[gpu, tex_id, size | (skip << 32)]`: exact byte range is
-                // `[gpu, gpu + size)`. Read-only misses degrade soundly to `WHOLE_BUFFER_READ`.
+                // Typed buffer view `[gpu, tex_id, size | (skip << 32)]`: `write_typed_buffer`
+                // clamps `MTLTextureTypeTextureBuffer` width to `buffer.len` while storing the
+                // original `size`, so clamping inside a tracked linear pool via `resolve_clamped`
+                // is exact; untracked read-only misses degrade soundly to `WHOLE_BUFFER_READ`,
+                // writable misses stay fail-closed `HEAP_UNKNOWN`.
                 let byte_len = u64::from(metadata as u32);
                 if byte_len != 0 {
-                    let Some(span) = resolve(gpu, byte_len) else {
+                    let span = if let Some(span) = resolve(gpu, byte_len) {
+                        span
+                    } else if let Some(span) = metal.compute_pool_ranges.resolve_clamped(gpu, byte_len) {
+                        if writes
+                            && let Some(diag) = diag.as_deref_mut()
+                        {
+                            diag.br_past_end += 1;
+                        }
+                        span
+                    } else {
                         if !writes {
                             self.unknown |= WHOLE_BUFFER_READ;
                             continue;
+                        }
+                        if let Some(diag) = diag.as_deref_mut() {
+                            diag.br_no_pool += 1;
                         }
                         return Err(HeapUnkReason::TypedResolve);
                     };
@@ -2821,7 +2919,31 @@ fn plan_with_mode_scratch<'d, 'r>(
     } else {
         DependencyMode::Off
     };
+    type TargetCheck<'a> = &'a mut dyn FnMut(Option<&[(u64, u64)]>);
     let mut translated_targets: Vec<(u64, u64)> = Vec::new();
+    let mut with_targets = |d: &'d Dispatch<'r, Metal>, check: TargetCheck<'_>| {
+        let ptr = std::ptr::from_ref(d) as usize;
+        if d.heap_access.va_aliases || skipped_carry_ptrs.contains(&ptr) {
+            check(None);
+        } else {
+            baremetal_backend::backend::with_title_barrier_targets(ptr, |targets| {
+                // Translate Metal GPU VA targets into `resolve`'s backing space; fail closed on miss.
+                let Some(raw) = targets else {
+                    check(None);
+                    return;
+                };
+                translated_targets.clear();
+                let ok = raw.iter().all(|&(lo, hi)| {
+                    let Some(span) = hi.checked_sub(lo).filter(|&n| n > 0).and_then(|n| resolve(lo, n)) else {
+                        return false;
+                    };
+                    translated_targets.push((span.start, span.end));
+                    true
+                });
+                check(ok.then_some(translated_targets.as_slice()));
+            });
+        }
+    };
     let skippable = if dep_mode != DependencyMode::Off && active.iter().any(|(_, b)| b.is_title()) {
         plan_title_waves(
             dep_mode,
@@ -2830,29 +2952,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                 let ub = unbounded_buffers(d);
                 wave.add_with_aliasing(metal, d, ub, false, allow_heap_placed, &resolve);
             },
-            |d, check| {
-                let ptr = std::ptr::from_ref(d) as usize;
-                if d.heap_access.va_aliases || skipped_carry_ptrs.contains(&ptr) {
-                    check(None);
-                } else {
-                    baremetal_backend::backend::with_title_barrier_targets(ptr, |targets| {
-                        // Translate Metal GPU VA targets into `resolve`'s backing space; fail closed on miss.
-                        let Some(raw) = targets else {
-                            check(None);
-                            return;
-                        };
-                        translated_targets.clear();
-                        let ok = raw.iter().all(|&(lo, hi)| {
-                            let Some(span) = hi.checked_sub(lo).filter(|&n| n > 0).and_then(|n| resolve(lo, n)) else {
-                                return false;
-                            };
-                            translated_targets.push((span.start, span.end));
-                            true
-                        });
-                        check(ok.then_some(translated_targets.as_slice()));
-                    });
-                }
-            },
+            &mut with_targets,
         )
     } else {
         0
@@ -2877,6 +2977,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             has_buf_2d_tex,
             &mut unbounded_buffers,
             &resolve,
+            &mut with_targets,
             wave_dag,
         );
         if dag_saved != 0 {
@@ -6515,6 +6616,41 @@ fn count_effective_epoch_barriers(
     effective
 }
 
+/// Returns `true` when a `RAW_BINDLESS` / `WHOLE_BUFFER_READ`-only conflict between `u < v`
+/// (`pre_wave[u] < pre_wave[v]`) can be bypassed because every intervening barrier in `(u + 1)..=v`
+/// (both surviving `active` and originally `recorded`) is a targeted `TitleBuffers` barrier whose
+/// resolved VA targets are strictly disjoint from both `u`'s and `v`'s buffer writes.
+#[inline]
+fn can_bypass_title_buffers(dag: &WaveDagScratch, ep_start: usize, u: usize, v: usize) -> bool {
+    if dag.last_blocking_barrier[v] > u {
+        return false;
+    }
+    let wu = &dag.waves[ep_start + u];
+    let wv = &dag.waves[ep_start + v];
+    if ((wu.unknown | wv.unknown) & HARD_UNKNOWN) != 0
+        || wu.intervals.conflicts_with(&wv.intervals)
+        || wu.has_texture_conflict(wv)
+    {
+        return false;
+    }
+    let start_idx = dag.tb_entries.partition_point(|&(k, _, _)| k <= u);
+    let mut saw_tb = false;
+    for &(k, s, e) in &dag.tb_entries[start_idx..] {
+        if k > v {
+            break;
+        }
+        saw_tb = true;
+        if !targeted_buffers_disjoint(
+            &dag.tb_targets[s..e],
+            &wu.intervals.writes,
+            &wv.intervals.writes,
+        ) {
+            return false;
+        }
+    }
+    saw_tb
+}
+
 /// Epoch-bounded topological wave levelizer (`BAREMETAL_COMPUTE_WAVE_DAG=1`).
 ///
 /// Partitions `active` into safe epochs bounded by hard serial fences (`BarrierBefore::Aliasing`,
@@ -6523,8 +6659,10 @@ fn count_effective_epoch_barriers(
 /// argument buffers, and `WAVE_DAG_MAX_EPOCH`). Within each safe epoch, builds the exact hazard
 /// DAG using `Wave::can_join` (which includes exact resolved 12B `indirect` and 4B `count` read
 /// spans, buffer/typed RAW/WAR/WAW, texture RAW/WAR/WAW, and `RAW_BINDLESS`/`WHOLE_BUFFER_READ`
-/// vs buffer writer), stable-sorts by `(level[i], original_index)`, and applies the schedule only
-/// when effective total barriers strictly decrease (never injecting barriers on untouched fences).
+/// vs buffer writer), preserves pre-DAG barrier-free waves (`pre_wave[u] == pre_wave[v]`), bypasses
+/// cross-wave `RAW_BINDLESS` edges proven disjoint by targeted `TitleBuffers` barriers,
+/// stable-sorts by `(level[i], original_index)`, and applies the schedule only when effective total
+/// barriers strictly decrease (never injecting barriers on untouched fences).
 #[allow(clippy::too_many_arguments)]
 fn plan_wave_dag<'d, 'r>(
     metal: &Metal,
@@ -6538,6 +6676,7 @@ fn plan_wave_dag<'d, 'r>(
     has_buf_2d_tex: bool,
     unbounded_buffers: &mut impl FnMut(&Dispatch<'r, Metal>) -> bool,
     resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+    with_targets: &mut impl FnMut(&'d Dispatch<'r, Metal>, &mut dyn FnMut(Option<&[(u64, u64)]>)),
     dag: &mut WaveDagScratch,
 ) -> u64 {
     let n = active.len();
@@ -6557,6 +6696,7 @@ fn plan_wave_dag<'d, 'r>(
     }
     dag.hard_fence.resize(n, false);
     let mut stats = WaveDagPassStats::default();
+    let mut br_diag = BufResolveDiag::default();
 
     for (i, &(d, _)) in active.iter().enumerate() {
         let w = &mut dag.waves[i];
@@ -6568,7 +6708,15 @@ fn plan_wave_dag<'d, 'r>(
         // `MTLHeap`-placed textures within a single epoch cannot legally alias each other
         // (same-root conflicts still produce DAG edges, and Pass 2/3 still preserve
         // `MTLBarrierScope::Textures` + `Device | ResourceAlias`).
-        let heap_unk_reason = w.add_with_aliasing_reason(metal, d, ub, false, true, resolve);
+        let heap_unk_reason = w.add_with_aliasing_diag(
+            metal,
+            d,
+            ub,
+            false,
+            true,
+            resolve,
+            trace_dag.then_some(&mut br_diag),
+        );
         let _ = allow_heap_placed;
         w.finish();
         if trace_dag && !w.intervals.writes.is_empty() {
@@ -6644,6 +6792,11 @@ fn plan_wave_dag<'d, 'r>(
             }
         }
     }
+    if trace_dag {
+        stats.br_meta_hi = br_diag.br_meta_hi;
+        stats.br_past_end = br_diag.br_past_end;
+        stats.br_no_pool = br_diag.br_no_pool;
+    }
     if trace_dag && !dag.pass_writes.writes.is_empty() {
         dag.pass_writes.normalize();
         for i in 0..n {
@@ -6695,6 +6848,49 @@ fn plan_wave_dag<'d, 'r>(
             stats.ep_no_saving += 1;
             continue;
         }
+        // Precompute pre-DAG concurrent wave IDs and intervening `TitleBuffers` target ranges
+        // once per epoch so `plan_wave_dag` preserves every Pass-1 / `plan_title_waves` elision
+        // and bypasses cross-wave `RAW_BINDLESS` edges proven disjoint by targeted `TitleBuffers`.
+        dag.pre_wave.clear();
+        dag.last_blocking_barrier.clear();
+        dag.tb_targets.clear();
+        dag.tb_entries.clear();
+        dag.pre_wave.push(0);
+        dag.last_blocking_barrier.push(0);
+        let mut wave_id = 0u32;
+        let mut last_blocking = 0usize;
+        for k in 1..len {
+            let cur = active[ep_start + k].1;
+            let rec = dag.recorded[ep_start + k];
+            if cur.is_set() {
+                wave_id += 1;
+            }
+            dag.pre_wave.push(wave_id);
+            if cur.is_set() || rec.is_set() {
+                if rec == BarrierBefore::TitleBuffers
+                    && (cur == BarrierBefore::TitleBuffers || cur == BarrierBefore::None)
+                {
+                    let mut recorded_tb = false;
+                    with_targets(active[ep_start + k].0, &mut |targets| {
+                        if let Some(t) = targets
+                            && !t.is_empty()
+                        {
+                            let s = dag.tb_targets.len();
+                            dag.tb_targets.extend_from_slice(t);
+                            dag.tb_entries.push((k, s, dag.tb_targets.len()));
+                            recorded_tb = true;
+                        }
+                    });
+                    if !recorded_tb {
+                        last_blocking = k;
+                    }
+                } else {
+                    last_blocking = k;
+                }
+            }
+            dag.last_blocking_barrier.push(last_blocking);
+        }
+
         dag.levels.clear();
         dag.levels.resize(len, 0);
         let mut max_level = 0u32;
@@ -6708,7 +6904,19 @@ fn plan_wave_dag<'d, 'r>(
                 if cand <= lvl {
                     continue;
                 }
+                if dag.pre_wave[u] == dag.pre_wave[v] {
+                    if trace_dag && !dag.waves[ep_start + u].can_join(wv) {
+                        stats.dag_prewave_preserved += 1;
+                    }
+                    continue;
+                }
                 if !dag.waves[ep_start + u].can_join(wv) {
+                    if can_bypass_title_buffers(dag, ep_start, u, v) {
+                        if trace_dag {
+                            stats.dag_tb_bypass += 1;
+                        }
+                        continue;
+                    }
                     lvl = cand;
                     if lvl > max_level {
                         break;
@@ -23807,5 +24015,437 @@ mod tests {
             Some(HeapUnkReason::Bounds)
         );
         assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+    }
+
+    #[test]
+    fn compute_wave_dag_clamped_pool_resolve_and_diag_subreasons() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_compute_wave_dag_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        set_compute_wave_dag_for_test(Some(true));
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+
+        // Two disjoint tracked linear pools (`wrap_title_memory` -> registered in `compute_pool_ranges`).
+        let reg_a = crate::mem::Region::new(0x1_0000, Option::None).unwrap();
+        let reg_b = crate::mem::Region::new(0x1_0000, Option::None).unwrap();
+        let pool_a = metal.wrap_title_memory(reg_a.ptr, 0x1_0000).unwrap();
+        let pool_b = metal.wrap_title_memory(reg_b.ptr, 0x1_0000).unwrap();
+        // Untracked buffer (e.g. stitched / alias / host buffer, NOT in `compute_pool_ranges`).
+        let (untracked, untracked_base) = metal.host_buffer(4096).unwrap();
+
+        // SAFETY: `0xF000 < 0x1_0000` is inside `pool_a`.
+        let near_end_a = unsafe { pool_a.base.add(0xF000) };
+        // SAFETY: `0xF000 < 0x1_0000` is inside `pool_b`.
+        let near_end_b = unsafe { pool_b.base.add(0xF000) };
+
+        // Slot 0: raw UAV in `pool_a` with unbounded `u32::MAX` size (past pool end -> clamped).
+        metal.write_buffer(&heap, 0, &pool_a, near_end_a, u32::MAX);
+        // Slot 1: raw UAV in `pool_b` with page-oversized `0x2000` size (past pool end -> clamped).
+        metal.write_buffer(&heap, 1, &pool_b, near_end_b, 0x2000);
+        // Slot 2: typed buffer UAV in `pool_a` with oversized `0x2000` size (past pool end -> clamped).
+        assert!(metal.write_typed_buffer(&heap, 2, &pool_a, near_end_a, 0x2000, Format::R32Uint, true));
+        // Slot 3: raw UAV in untracked buffer -> must fail closed (`br_no_pool`).
+        metal.write_buffer(&heap, 3, &untracked, untracked_base, 64);
+        // Slot 4: typed buffer UAV in untracked buffer -> must fail closed (`br_no_pool`).
+        assert!(metal.write_typed_buffer(&heap, 4, &untracked, untracked_base, 64, Format::R32Uint, true));
+        // Slot 5: raw slot with high metadata bits (`> u32::MAX`) -> must fail closed (`br_meta_hi`).
+        metal.write_buffer(&heap, 5, &pool_a, pool_a.base, 64);
+        // SAFETY: slot 5 is live coherent shared heap memory owned by this test.
+        unsafe {
+            let p = heap.contents_ptr().add(5);
+            let mut words = p.read();
+            words[2] = u64::from(u32::MAX) + 1;
+            p.write(words);
+        }
+
+        let mk = |pipe, ranges: &'static [HeapRange], reads_typed: bool, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: !reads_typed,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        const W_RAW_A: [HeapRange; 1] = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        const R_RAW_A: [HeapRange; 1] = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        const W_RAW_B: [HeapRange; 1] = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        const R_RAW_B: [HeapRange; 1] = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        const W_TYPED_A: [HeapRange; 1] = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+        const W_UNTRACKED_RAW: [HeapRange; 1] = [HeapRange { start: 3, end: 4, writes: true, fragment: false, pool_pairs: false }];
+        const W_UNTRACKED_TYPED: [HeapRange; 1] = [HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false }];
+        const W_META_HI: [HeapRange; 1] = [HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false }];
+
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
+
+        // 1. Oversized raw UAV in tracked linear pool resolves via `resolve_clamped` and counts `br_past_end`.
+        let mut w = Wave::default();
+        let mut diag = BufResolveDiag::default();
+        let d_raw_a = mk(&p1, &W_RAW_A, false, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_raw_a, false, false, true, &resolve, Some(&mut diag)),
+            Option::None
+        );
+        assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 1, br_no_pool: 0 });
+        w.finish();
+        assert_eq!(
+            w.intervals.writes,
+            vec![(near_end_a as u64, (pool_a.base as u64) + 0x1_0000)]
+        );
+
+        // 2. Oversized typed buffer UAV in tracked linear pool resolves via `resolve_clamped` and counts `br_past_end`.
+        w.clear();
+        diag = BufResolveDiag::default();
+        let d_typed_a = mk(&p1, &W_TYPED_A, true, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_typed_a, false, false, true, &resolve, Some(&mut diag)),
+            Option::None
+        );
+        assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 1, br_no_pool: 0 });
+
+        // 3. Interleaved pairs across two disjoint linear pools with clamped UAVs collapse 3 -> 1 barrier!
+        let pairs = [
+            mk(&p1, &W_RAW_A, false, BarrierBefore::None),
+            mk(&p2, &R_RAW_A, false, BarrierBefore::Title),
+            mk(&p1, &W_RAW_B, false, BarrierBefore::Title),
+            mk(&p2, &R_RAW_B, false, BarrierBefore::Title),
+        ];
+        let orig: Vec<usize> = pairs.iter().map(|d| std::ptr::from_ref(d) as usize).collect();
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &pairs,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            resolve,
+        );
+        assert_eq!(
+            planned.active.iter().map(|(d, _)| std::ptr::from_ref(*d) as usize).collect::<Vec<_>>(),
+            vec![orig[0], orig[2], orig[1], orig[3]],
+            "clamped linear-pool UAVs must unblock Wave DAG levelization"
+        );
+        assert_eq!(
+            planned.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            vec![BarrierBefore::None, BarrierBefore::None, BarrierBefore::Title, BarrierBefore::None]
+        );
+
+        // 4. Negative controls: `br_no_pool` (untracked raw & typed) and `br_meta_hi` stay fail-closed!
+        w.clear();
+        diag = BufResolveDiag::default();
+        let d_untracked_raw = mk(&p1, &W_UNTRACKED_RAW, false, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_untracked_raw, false, false, true, &resolve, Some(&mut diag)),
+            Some(HeapUnkReason::BufResolve)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 0, br_no_pool: 1 });
+
+        w.clear();
+        diag = BufResolveDiag::default();
+        let d_untracked_typed = mk(&p1, &W_UNTRACKED_TYPED, true, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_untracked_typed, false, false, true, &resolve, Some(&mut diag)),
+            Some(HeapUnkReason::TypedResolve)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 0, br_no_pool: 1 });
+
+        w.clear();
+        diag = BufResolveDiag::default();
+        let d_meta_hi = mk(&p1, &W_META_HI, false, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_meta_hi, false, false, true, &resolve, Some(&mut diag)),
+            Some(HeapUnkReason::BufResolve)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 1, br_past_end: 0, br_no_pool: 0 });
+    }
+
+    #[test]
+    fn compute_wave_dag_preserves_prewave_and_bypasses_disjoint_title_buffers() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::backend::{TitleBarrierTargets, TitleBarrierTargetsGuard};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_compute_wave_dag_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        set_compute_wave_dag_for_test(Some(true));
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        // SAFETY: `base` backs `pool` for 65536 bytes.
+        let off = |n: usize| unsafe { base.add(n * 256) };
+        let gpu_range = |n: usize| {
+            let lo = metal.gpu_address(&pool, off(n));
+            (lo, lo + 64)
+        };
+        for slot in 0..6 {
+            metal.write_buffer(&heap, slot, &pool, off(slot), 64);
+        }
+        let resolve = pool_resolver(&[&pool]);
+
+        // Slots: 0 = A, 1 = B, 2 = C (unrelated target / disjoint RO buffer), 3 = D.
+        let w_a = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_a = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let w_b = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        let r_b = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        let r_c = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
+        let r_a_w_d = [
+            HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false },
+            HeapRange { start: 3, end: 4, writes: true, fragment: false, pool_pairs: false },
+        ];
+
+        let mk = |pipe, ranges, raw_bindless, va_aliases, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: u8::from(raw_bindless),
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: raw_bindless,
+                unbounded_textures: false,
+                va_aliases,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        let assert_ordered_with_barrier = |planned: &PlannedPass<'_, '_>, first: usize, second: usize, label: &str| {
+            let p_first = planned.active.iter().position(|(d, _)| std::ptr::from_ref(*d) as usize == first).expect(label);
+            let p_second = planned.active.iter().position(|(d, _)| std::ptr::from_ref(*d) as usize == second).expect(label);
+            assert!(p_first < p_second, "{label}: first must precede second");
+            assert!(
+                planned.active[p_first + 1..=p_second].iter().any(|(_, b)| b.is_set()),
+                "{label}: must keep a barrier between first and second"
+            );
+        };
+
+        // 1. Pre-wave preservation (`pre_wave[u] == pre_wave[v]`):
+        //    Wave 0 has [0: writes A, 1: RAW_BINDLESS] (already barrier-free in pre-DAG wave 0),
+        //    followed by [2: reads A] (Title), [3: writes B] (TitleBuffers([C])), [4: reads B] (Title).
+        //    Without `pre_wave` preservation, `0 -> 1` would invent a false barrier inside wave 0!
+        //    With `pre_wave` preservation, `0` and `1` stay at level 0 and `3` merges with them ->
+        //    barriers collapse from 2 (after plan_title_waves) down to 1!
+        let prewave_pass = [
+            mk(&p1, &w_a, false, false, BarrierBefore::None),
+            mk(&p2, &r_c, true, false, BarrierBefore::None),
+            mk(&p2, &r_a, false, false, BarrierBefore::TitleBuffers),
+            mk(&p1, &w_b, false, false, BarrierBefore::TitleBuffers),
+            mk(&p2, &r_b, false, false, BarrierBefore::TitleBuffers),
+        ];
+        let pw_ptrs: Vec<usize> = prewave_pass.iter().map(|d| std::ptr::from_ref(d) as usize).collect();
+        let mut pw_targets = TitleBarrierTargets::default();
+        pw_targets.push(pw_ptrs[2], &[gpu_range(0)]); // [A]
+        pw_targets.push(pw_ptrs[3], &[gpu_range(2)]); // [C] (disjoint from A & B!)
+        pw_targets.push(pw_ptrs[4], &[gpu_range(1)]); // [B]
+        let _pw_guard = TitleBarrierTargetsGuard::enter(pw_targets);
+        let (p_pw, _) = plan_with_mode(
+            &metal,
+            &prewave_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        drop(_pw_guard);
+        let pw_barriers = p_pw.active.iter().skip(1).filter(|(_, b)| b.is_set()).count();
+        assert_eq!(pw_barriers, 1, "pre_wave preservation + TitleBuffers bypass must collapse epoch to 1 barrier");
+        assert_ordered_with_barrier(&p_pw, pw_ptrs[0], pw_ptrs[2], "A RAW preserved");
+        assert_ordered_with_barrier(&p_pw, pw_ptrs[3], pw_ptrs[4], "B RAW preserved");
+
+        // 2. Cross-wave `TitleBuffers` targeted bypass (positive control):
+        //    0 (writes A) -> 1 (reads A, writes D, TitleBuffers([A])) -> 2 (writes B, TitleBuffers([C]))
+        //    -> 3 (reads B, RAW_BINDLESS, TitleBuffers([B])).
+        //    Between 1 (writes D) and 3 (RAW_BINDLESS), only TitleBuffers([C]) and TitleBuffers([B])
+        //    appear, both disjoint from D -> bypass 1 -> 3! Collapse 3 barriers -> 1 barrier:
+        //    Level 0 = [0, 2], Level 1 = [1, 3].
+        //    Note: `0 -> 3` STILL keeps an edge because TitleBuffers([A]) overlaps `0.writes = [A]`.
+        let tb_pos = [
+            mk(&p1, &w_a, false, false, BarrierBefore::None),
+            mk(&p2, &r_a_w_d, false, false, BarrierBefore::TitleBuffers),
+            mk(&p1, &w_b, false, false, BarrierBefore::TitleBuffers),
+            mk(&p2, &r_b, true, false, BarrierBefore::TitleBuffers),
+        ];
+        let pos_ptrs: Vec<usize> = tb_pos.iter().map(|d| std::ptr::from_ref(d) as usize).collect();
+        let mut pos_targets = TitleBarrierTargets::default();
+        pos_targets.push(pos_ptrs[1], &[gpu_range(0)]); // [A]
+        pos_targets.push(pos_ptrs[2], &[gpu_range(2)]); // [C]
+        pos_targets.push(pos_ptrs[3], &[gpu_range(1)]); // [B]
+        let _pos_guard = TitleBarrierTargetsGuard::enter(pos_targets);
+        let (p_pos, _) = plan_with_mode(
+            &metal,
+            &tb_pos,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        drop(_pos_guard);
+        assert_eq!(
+            p_pos.active.iter().map(|(d, _)| std::ptr::from_ref(*d) as usize).collect::<Vec<_>>(),
+            vec![pos_ptrs[0], pos_ptrs[2], pos_ptrs[1], pos_ptrs[3]],
+            "disjoint cross-wave TitleBuffers must bypass false 1 -> 3 RAW_BINDLESS edge"
+        );
+        assert_eq!(
+            p_pos.active.iter().skip(1).filter(|(_, b)| b.is_set()).count(),
+            1
+        );
+        assert_ordered_with_barrier(&p_pos, pos_ptrs[0], pos_ptrs[1], "0 -> 1 RAW on A");
+        assert_ordered_with_barrier(&p_pos, pos_ptrs[0], pos_ptrs[3], "0 -> 3 TitleBuffers([A]) RAW");
+        assert_ordered_with_barrier(&p_pos, pos_ptrs[2], pos_ptrs[3], "2 -> 3 RAW on B");
+
+        // 3. Negative control A (intervening TitleBuffers overlaps `1.writes = [D]`):
+        //    Change `2`'s target from `[C]` to `[D]` -> MUST keep `1 -> 3` ordered with a barrier!
+        let mut neg_d_targets = TitleBarrierTargets::default();
+        neg_d_targets.push(pos_ptrs[1], &[gpu_range(0)]); // [A]
+        neg_d_targets.push(pos_ptrs[2], &[gpu_range(3)]); // [D] overlaps 1.writes!
+        neg_d_targets.push(pos_ptrs[3], &[gpu_range(1)]); // [B]
+        let _neg_d_guard = TitleBarrierTargetsGuard::enter(neg_d_targets);
+        let (p_neg_d, _) = plan_with_mode(
+            &metal,
+            &tb_pos,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        drop(_neg_d_guard);
+        assert_ordered_with_barrier(&p_neg_d, pos_ptrs[1], pos_ptrs[3], "TitleBuffers([D]) must preserve 1 -> 3 RAW");
+
+        // 4. Negative control B (untargeted `Title` barrier at `2`): MUST fail closed and keep `1 -> 3`!
+        let tb_wild = [
+            mk(&p1, &w_a, false, false, BarrierBefore::None),
+            mk(&p2, &r_a_w_d, false, false, BarrierBefore::TitleBuffers),
+            mk(&p1, &w_b, false, false, BarrierBefore::Title),
+            mk(&p2, &r_b, true, false, BarrierBefore::TitleBuffers),
+        ];
+        let wild_ptrs: Vec<usize> = tb_wild.iter().map(|d| std::ptr::from_ref(d) as usize).collect();
+        let mut wild_targets = TitleBarrierTargets::default();
+        wild_targets.push(wild_ptrs[1], &[gpu_range(0)]);
+        wild_targets.push(wild_ptrs[3], &[gpu_range(1)]);
+        let _wild_guard = TitleBarrierTargetsGuard::enter(wild_targets);
+        let (p_wild, _) = plan_with_mode(
+            &metal,
+            &tb_wild,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        drop(_wild_guard);
+        assert_ordered_with_barrier(&p_wild, wild_ptrs[1], wild_ptrs[3], "untargeted Title barrier must preserve 1 -> 3");
+
+        // 5. Negative control C (`TitleBuffers` with missing/unregistered target or `va_aliases`):
+        //    MUST fail closed and keep `1 -> 3`!
+        let mut miss_targets = TitleBarrierTargets::default();
+        miss_targets.push(pos_ptrs[1], &[gpu_range(0)]);
+        // Omit `pos_ptrs[2]` -> unresolved TitleBuffers target!
+        miss_targets.push(pos_ptrs[3], &[gpu_range(1)]);
+        let _miss_guard = TitleBarrierTargetsGuard::enter(miss_targets);
+        let (p_miss, _) = plan_with_mode(
+            &metal,
+            &tb_pos,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        drop(_miss_guard);
+        assert_ordered_with_barrier(&p_miss, pos_ptrs[1], pos_ptrs[3], "unresolved TitleBuffers must fail closed");
+
+        // 6. Negative control D (WAR: `RAW_BINDLESS` -> `writes B` with `TitleBuffers([B])`):
+        //    Target `[B]` overlaps `next.writes = [B]`, so WAR barrier MUST stay!
+        let tb_war = [
+            mk(&p1, &w_a, false, false, BarrierBefore::None),
+            mk(&p2, &r_a, true, false, BarrierBefore::TitleBuffers),
+            mk(&p1, &w_b, false, false, BarrierBefore::TitleBuffers),
+        ];
+        let war_ptrs: Vec<usize> = tb_war.iter().map(|d| std::ptr::from_ref(d) as usize).collect();
+        let mut war_targets = TitleBarrierTargets::default();
+        war_targets.push(war_ptrs[1], &[gpu_range(0)]);
+        war_targets.push(war_ptrs[2], &[gpu_range(1)]); // [B] overlaps 2.writes!
+        let _war_guard = TitleBarrierTargetsGuard::enter(war_targets);
+        let (p_war, _) = plan_with_mode(
+            &metal,
+            &tb_war,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        drop(_war_guard);
+        assert_ordered_with_barrier(&p_war, war_ptrs[1], war_ptrs[2], "TitleBuffers([B]) must preserve RAW_BINDLESS -> B WAR");
     }
 }
