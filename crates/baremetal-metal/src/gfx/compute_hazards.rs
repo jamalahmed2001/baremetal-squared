@@ -65,6 +65,19 @@ fn trace_compute_wave_dag_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_COMPUTE_WAVE_DAG").as_deref() == Ok("1"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeapUnkReason {
+    Incomp,
+    Bounds,
+    PoolPairs,
+    SlotOob,
+    EffWords,
+    BufResolve,
+    TexId,
+    TypedResolve,
+    Indirect,
+}
+
 struct WaveDagCounters {
     passes: std::sync::atomic::AtomicU64,
     epochs_scheduled: std::sync::atomic::AtomicU64,
@@ -80,6 +93,15 @@ struct WaveDagCounters {
     hf_nonshader_unres: std::sync::atomic::AtomicU64,
     hf_ind_unres: std::sync::atomic::AtomicU64,
     hf_ind_written: std::sync::atomic::AtomicU64,
+    hu_incomp: std::sync::atomic::AtomicU64,
+    hu_bounds: std::sync::atomic::AtomicU64,
+    hu_pool_pairs: std::sync::atomic::AtomicU64,
+    hu_slot_oob: std::sync::atomic::AtomicU64,
+    hu_eff_words: std::sync::atomic::AtomicU64,
+    hu_buf_resolve: std::sync::atomic::AtomicU64,
+    hu_tex_id: std::sync::atomic::AtomicU64,
+    hu_typed_resolve: std::sync::atomic::AtomicU64,
+    hu_indirect: std::sync::atomic::AtomicU64,
     barriers_before: std::sync::atomic::AtomicU64,
     barriers_after: std::sync::atomic::AtomicU64,
     barriers_saved: std::sync::atomic::AtomicU64,
@@ -100,6 +122,15 @@ static WAVE_DAG_STATS: WaveDagCounters = WaveDagCounters {
     hf_nonshader_unres: std::sync::atomic::AtomicU64::new(0),
     hf_ind_unres: std::sync::atomic::AtomicU64::new(0),
     hf_ind_written: std::sync::atomic::AtomicU64::new(0),
+    hu_incomp: std::sync::atomic::AtomicU64::new(0),
+    hu_bounds: std::sync::atomic::AtomicU64::new(0),
+    hu_pool_pairs: std::sync::atomic::AtomicU64::new(0),
+    hu_slot_oob: std::sync::atomic::AtomicU64::new(0),
+    hu_eff_words: std::sync::atomic::AtomicU64::new(0),
+    hu_buf_resolve: std::sync::atomic::AtomicU64::new(0),
+    hu_tex_id: std::sync::atomic::AtomicU64::new(0),
+    hu_typed_resolve: std::sync::atomic::AtomicU64::new(0),
+    hu_indirect: std::sync::atomic::AtomicU64::new(0),
     barriers_before: std::sync::atomic::AtomicU64::new(0),
     barriers_after: std::sync::atomic::AtomicU64::new(0),
     barriers_saved: std::sync::atomic::AtomicU64::new(0),
@@ -120,6 +151,15 @@ struct WaveDagPassStats {
     hf_nonshader_unres: u64,
     hf_ind_unres: u64,
     hf_ind_written: u64,
+    hu_incomp: u64,
+    hu_bounds: u64,
+    hu_pool_pairs: u64,
+    hu_slot_oob: u64,
+    hu_eff_words: u64,
+    hu_buf_resolve: u64,
+    hu_tex_id: u64,
+    hu_typed_resolve: u64,
+    hu_indirect: u64,
     barriers_before: u64,
     barriers_after: u64,
     barriers_saved: u64,
@@ -140,6 +180,15 @@ fn record_wave_dag_stats(s: &WaveDagPassStats) {
     WAVE_DAG_STATS.hf_nonshader_unres.fetch_add(s.hf_nonshader_unres, Relaxed);
     WAVE_DAG_STATS.hf_ind_unres.fetch_add(s.hf_ind_unres, Relaxed);
     WAVE_DAG_STATS.hf_ind_written.fetch_add(s.hf_ind_written, Relaxed);
+    WAVE_DAG_STATS.hu_incomp.fetch_add(s.hu_incomp, Relaxed);
+    WAVE_DAG_STATS.hu_bounds.fetch_add(s.hu_bounds, Relaxed);
+    WAVE_DAG_STATS.hu_pool_pairs.fetch_add(s.hu_pool_pairs, Relaxed);
+    WAVE_DAG_STATS.hu_slot_oob.fetch_add(s.hu_slot_oob, Relaxed);
+    WAVE_DAG_STATS.hu_eff_words.fetch_add(s.hu_eff_words, Relaxed);
+    WAVE_DAG_STATS.hu_buf_resolve.fetch_add(s.hu_buf_resolve, Relaxed);
+    WAVE_DAG_STATS.hu_tex_id.fetch_add(s.hu_tex_id, Relaxed);
+    WAVE_DAG_STATS.hu_typed_resolve.fetch_add(s.hu_typed_resolve, Relaxed);
+    WAVE_DAG_STATS.hu_indirect.fetch_add(s.hu_indirect, Relaxed);
     WAVE_DAG_STATS.barriers_before.fetch_add(s.barriers_before, Relaxed);
     WAVE_DAG_STATS.barriers_after.fetch_add(s.barriers_after, Relaxed);
     WAVE_DAG_STATS.barriers_saved.fetch_add(s.barriers_saved, Relaxed);
@@ -160,6 +209,15 @@ fn record_wave_dag_stats(s: &WaveDagPassStats) {
             hf_nonshader_unres = WAVE_DAG_STATS.hf_nonshader_unres.load(Relaxed),
             hf_ind_unres = WAVE_DAG_STATS.hf_ind_unres.load(Relaxed),
             hf_ind_written = WAVE_DAG_STATS.hf_ind_written.load(Relaxed),
+            hu_incomp = WAVE_DAG_STATS.hu_incomp.load(Relaxed),
+            hu_bounds = WAVE_DAG_STATS.hu_bounds.load(Relaxed),
+            hu_pool_pairs = WAVE_DAG_STATS.hu_pool_pairs.load(Relaxed),
+            hu_slot_oob = WAVE_DAG_STATS.hu_slot_oob.load(Relaxed),
+            hu_eff_words = WAVE_DAG_STATS.hu_eff_words.load(Relaxed),
+            hu_buf_resolve = WAVE_DAG_STATS.hu_buf_resolve.load(Relaxed),
+            hu_tex_id = WAVE_DAG_STATS.hu_tex_id.load(Relaxed),
+            hu_typed_resolve = WAVE_DAG_STATS.hu_typed_resolve.load(Relaxed),
+            hu_indirect = WAVE_DAG_STATS.hu_indirect.load(Relaxed),
             barriers_before = WAVE_DAG_STATS.barriers_before.load(Relaxed),
             barriers_after = WAVE_DAG_STATS.barriers_after.load(Relaxed),
             barriers_saved = WAVE_DAG_STATS.barriers_saved.load(Relaxed),
@@ -213,6 +271,20 @@ fn allowlisted_nobounds_compute_active() -> bool {
             std::env::var("BAREMETAL_BOUNDS_SHADERS").ok().as_deref(),
         )
     })
+}
+
+/// True when `BAREMETAL_FAST_IR` is actively stripping MSC bounds checks without an allowlist
+/// protecting the known OOB sentinel shaders.
+#[inline]
+fn fast_ir_stripping_unprotected() -> bool {
+    static STRIPPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let stripping = *STRIPPING.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_FAST_IR").ok().as_deref().map(str::trim),
+            Some("nobounds_compute" | "1")
+        )
+    });
+    stripping && !allowlisted_nobounds_compute_active()
 }
 
 #[inline]
@@ -2019,6 +2091,25 @@ impl Wave {
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) {
+        let _ = self.add_with_aliasing_reason(
+            metal,
+            d,
+            unbounded_buffers,
+            keep_raw,
+            allow_heap_placed,
+            resolve,
+        );
+    }
+
+    fn add_with_aliasing_reason(
+        &mut self,
+        metal: &Metal,
+        d: &Dispatch<'_, Metal>,
+        unbounded_buffers: bool,
+        keep_raw: bool,
+        allow_heap_placed: bool,
+        resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+    ) -> Option<HeapUnkReason> {
         let access = d.heap_access;
         // Resolve canonical-pool root `View::Srv` / `View::Uav` buffers in `d.resources` via
         // `resolve`; fail closed to `WHOLE_BUFFER` / `WHOLE_BUFFER_READ` when empty or non-pool.
@@ -2053,11 +2144,12 @@ impl Wave {
         if unbounded_buffers {
             self.unknown |= RAW_BINDLESS;
         }
-        if self
-            .add_bound_views(metal, d, keep_raw, allow_heap_placed, resolve)
-            .is_none()
-        {
-            self.unknown |= HEAP_UNKNOWN;
+        match self.add_bound_views(metal, d, keep_raw, allow_heap_placed, resolve) {
+            Ok(()) => None,
+            Err(reason) => {
+                self.unknown |= HEAP_UNKNOWN;
+                Some(reason)
+            }
         }
     }
 
@@ -2068,21 +2160,36 @@ impl Wave {
         keep_raw: bool,
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
-    ) -> Option<()> {
+    ) -> Result<(), HeapUnkReason> {
         let access = d.heap_access;
-        let bounds_ok = d.pipeline.2 || allowlisted_nobounds_compute_active();
-        if !access.ranges_complete
-            || !bounds_ok
-            || access.ranges.iter().any(|r| r.start > r.end)
-        {
-            return None;
+        if !access.ranges_complete || access.ranges.iter().any(|r| r.start > r.end) {
+            return Err(HeapUnkReason::Incomp);
+        }
+        // `list.rs::needs_bounds_check()` intentionally clears `d.pipeline.2` on shaders with zero
+        // buffer UAVs (read-only and texture-only UAV compute shaders, which Metal's texture unit
+        // bounds-checks in hardware, while every buffer-UAV writer and OOB sentinel shader keeps
+        // `d.pipeline.2 == true`). Only fail closed when buffer writes may occur or unprotected
+        // `BAREMETAL_FAST_IR` stripped bounds checks.
+        let bounds_ok = d.pipeline.2
+            || allowlisted_nobounds_compute_active()
+            || (!fast_ir_stripping_unprotected() && !dispatch_has_buf_writes(d, false));
+        if !bounds_ok {
+            return Err(HeapUnkReason::Bounds);
         }
         // Only require `root_heap_views` when a legacy whole-pool `pool_pairs` range must be
-        // narrowed back to its exact `RootPair` slots; exact non-`pool_pairs` ranges (including
-        // W2-01's resolved 1-slot `RootPair` ranges) are already exact in `access.ranges`.
+        // narrowed back to its exact `RootPair` slots; read-only `pool_pairs` with `None` roots
+        // degrades soundly to `WHOLE_BUFFER_READ` instead of poisoning `HEAP_UNKNOWN`.
         let has_pool_pairs = access.ranges.iter().any(|r| r.pool_pairs);
+        let has_writable_pool_pairs = access.ranges.iter().any(|r| r.pool_pairs && r.writes);
         let roots = if has_pool_pairs {
-            d.root_heap_views.as_deref()?
+            match d.root_heap_views.as_deref() {
+                Some(r) => r,
+                None if has_writable_pool_pairs => return Err(HeapUnkReason::PoolPairs),
+                None => {
+                    self.unknown |= WHOLE_BUFFER_READ;
+                    &[]
+                }
+            }
         } else {
             d.root_heap_views.as_deref().unwrap_or(&[])
         };
@@ -2092,19 +2199,42 @@ impl Wave {
             .filter(|r| !r.pool_pairs)
             .flat_map(|r| (r.start..r.end).map(|index| (index, r.writes)));
         for (index, writes) in slots.chain(roots.iter().copied()) {
-            let heap = d.heaps.resource.filter(|h| index < h.count)?;
-            let [gpu, texture, metadata] = heap.effective_argument_words(index)?;
+            let Some(heap) = d.heaps.resource.filter(|h| index < h.count) else {
+                if !writes {
+                    self.unknown |= WHOLE_BUFFER_READ;
+                    continue;
+                }
+                return Err(HeapUnkReason::SlotOob);
+            };
+            let Some([gpu, texture, metadata]) = heap.effective_argument_words(index) else {
+                if !writes {
+                    self.unknown |= WHOLE_BUFFER_READ;
+                    continue;
+                }
+                return Err(HeapUnkReason::EffWords);
+            };
             if texture == 0 {
                 if metadata > u64::from(u32::MAX) {
-                    return None;
+                    if !writes {
+                        self.unknown |= WHOLE_BUFFER_READ;
+                        continue;
+                    }
+                    return Err(HeapUnkReason::BufResolve);
                 }
                 // Null GPU / empty size: match decode skip — do not poison HEAP_UNKNOWN.
                 if gpu == 0 || metadata == 0 {
                     continue;
                 }
-                // Fail closed on PoolRanges miss (stitched/transient aliases live in unrelated GPU
-                // VA space and must never be compared against CPU backing addresses).
-                let span = resolve(gpu, metadata)?;
+                // Read-only non-pool / stitched / upload SRVs/CBVs degrade soundly to
+                // `WHOLE_BUFFER_READ` (conflicts with every buffer writer); writable misses stay
+                // fail-closed `HEAP_UNKNOWN`.
+                let Some(span) = resolve(gpu, metadata) else {
+                    if !writes {
+                        self.unknown |= WHOLE_BUFFER_READ;
+                        continue;
+                    }
+                    return Err(HeapUnkReason::BufResolve);
+                };
                 self.push_span(
                     Access { start: span.start, end: span.end, writes, pool_pairs: false },
                     keep_raw,
@@ -2119,7 +2249,7 @@ impl Wave {
                 // Texture descriptor `[0, tex_gpu_id, min_lod_bits]`:
                 // Proven non-buffer MTLTextures (SRV or UAV) cannot alias compute pool buffers —
                 // track root ptrs for plan_waves texture RAW/WAW/WAR instead of HEAP_UNKNOWN.
-                // Buffer-backed / heap-placed / unknown stay fail-closed (`HEAP_UNKNOWN`).
+                // Buffer-backed / heap-placed (under aliasing) / unknown stay fail-closed (`HEAP_UNKNOWN`).
                 match root_texture_identity(heap, index) {
                     SlotTexId::KnownRoot(ptr) => {
                         if writes {
@@ -2139,7 +2269,7 @@ impl Wave {
                     SlotTexId::HeapPlaced(_)
                     | SlotTexId::TypedBuffer
                     | SlotTexId::UnknownFailClosed => {
-                        return None;
+                        return Err(HeapUnkReason::TexId);
                     }
                 }
             } else {
@@ -2148,10 +2278,16 @@ impl Wave {
                     continue;
                 }
                 // Typed buffer view `[gpu, tex_id, size | (skip << 32)]`: exact byte range is
-                // `[gpu, gpu + size)`.
+                // `[gpu, gpu + size)`. Read-only misses degrade soundly to `WHOLE_BUFFER_READ`.
                 let byte_len = u64::from(metadata as u32);
                 if byte_len != 0 {
-                    let span = resolve(gpu, byte_len)?;
+                    let Some(span) = resolve(gpu, byte_len) else {
+                        if !writes {
+                            self.unknown |= WHOLE_BUFFER_READ;
+                            continue;
+                        }
+                        return Err(HeapUnkReason::TypedResolve);
+                    };
                     self.push_span(
                         Access { start: span.start, end: span.end, writes, pool_pairs: false },
                         keep_raw,
@@ -2166,15 +2302,21 @@ impl Wave {
             .into_iter()
             .chain(d.count.map(|(b, at, _)| (b, at, 4)))
         {
-            let span = resolve(metal.gpu_address(buffer, at), len)?;
+            let Some(span) = resolve(metal.gpu_address(buffer, at), len) else {
+                return Err(HeapUnkReason::Indirect);
+            };
             self.push_span(
                 Access { start: span.start, end: span.end, writes: false, pool_pairs: false },
                 keep_raw,
             );
         }
-        // Root CBVs: read-only pool ranges; fail closed on non-pool / stitched buffers.
+        // Root CBVs are strictly read-only: non-pool / upload / stitched buffers degrade soundly
+        // to `WHOLE_BUFFER_READ` (conflicting with every buffer writer) instead of `HEAP_UNKNOWN`.
         for &(gpu, max_len) in access.root_cbv_reads {
-            let span = metal.compute_pool_ranges.resolve_clamped(gpu, max_len)?;
+            let Some(span) = metal.compute_pool_ranges.resolve_clamped(gpu, max_len) else {
+                self.unknown |= WHOLE_BUFFER_READ;
+                continue;
+            };
             self.push_span(
                 Access {
                     start: span.start,
@@ -2185,7 +2327,7 @@ impl Wave {
                 keep_raw,
             );
         }
-        Some(())
+        Ok(())
     }
 
     fn has_texture_conflict(&self, next: &Self) -> bool {
@@ -6422,7 +6564,12 @@ fn plan_wave_dag<'d, 'r>(
         let ub = unbounded_buffers(d)
             || (d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers)
             || (has_buf_2d_tex && d.heap_access.unbounded_textures);
-        w.add_with_aliasing(metal, d, ub, false, allow_heap_placed, resolve);
+        // Safe epochs never cross any `BarrierBefore::Aliasing` boundary, so distinct
+        // `MTLHeap`-placed textures within a single epoch cannot legally alias each other
+        // (same-root conflicts still produce DAG edges, and Pass 2/3 still preserve
+        // `MTLBarrierScope::Textures` + `Device | ResourceAlias`).
+        let heap_unk_reason = w.add_with_aliasing_reason(metal, d, ub, false, true, resolve);
+        let _ = allow_heap_placed;
         w.finish();
         if trace_dag && !w.intervals.writes.is_empty() {
             dag.pass_writes
@@ -6469,6 +6616,18 @@ fn plan_wave_dag<'d, 'r>(
                 }
                 if (w.unknown & HEAP_UNKNOWN) != 0 {
                     stats.hf_heap_unk += 1;
+                    match heap_unk_reason {
+                        Some(HeapUnkReason::Incomp) => stats.hu_incomp += 1,
+                        Some(HeapUnkReason::Bounds) => stats.hu_bounds += 1,
+                        Some(HeapUnkReason::PoolPairs) => stats.hu_pool_pairs += 1,
+                        Some(HeapUnkReason::SlotOob) => stats.hu_slot_oob += 1,
+                        Some(HeapUnkReason::EffWords) => stats.hu_eff_words += 1,
+                        Some(HeapUnkReason::BufResolve) => stats.hu_buf_resolve += 1,
+                        Some(HeapUnkReason::TexId) => stats.hu_tex_id += 1,
+                        Some(HeapUnkReason::TypedResolve) => stats.hu_typed_resolve += 1,
+                        Some(HeapUnkReason::Indirect) => stats.hu_indirect += 1,
+                        None => {}
+                    }
                 }
                 if (w.unknown & ALL_WRITES) != 0 {
                     stats.hf_all_writes += 1;
@@ -6542,13 +6701,18 @@ fn plan_wave_dag<'d, 'r>(
         for v in 1..len {
             let mut lvl = 0u32;
             let wv = &dag.waves[ep_start + v];
-            for u in 0..v {
+            // Reverse scan hits recent high-level producers first so `cand <= lvl` and
+            // `lvl > max_level` prune the vast majority of pairs on wide epochs.
+            for u in (0..v).rev() {
                 let cand = dag.levels[u] + 1;
                 if cand <= lvl {
                     continue;
                 }
                 if !dag.waves[ep_start + u].can_join(wv) {
                     lvl = cand;
+                    if lvl > max_level {
+                        break;
+                    }
                 }
             }
             dag.levels[v] = lvl;
@@ -23403,5 +23567,245 @@ mod tests {
             total_on < total_off,
             "randomized suite must exercise real DAG barrier reductions ({total_on} vs {total_off})"
         );
+    }
+
+    #[test]
+    fn heap_unknown_readonly_and_nobounds_tex_shaders_collapse_without_dropping_write_hazards() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_compute_wave_dag_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+                FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        FORCE_ALLOWLISTED_NOBOUNDS_COMPUTE.with(|c| c.set(Some(false)));
+
+        let (mut p_nobounds_1, mut p_nobounds_2) = make_test_pipelines(&metal);
+        // Simulate `list.rs::needs_bounds_check() == false` on texture-only / read-only shaders!
+        p_nobounds_1.2 = false;
+        p_nobounds_2.2 = false;
+        let (p_checked_1, p_checked_2) = make_test_pipelines(&metal);
+
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        let (non_pool_cbv, non_pool_base) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `base` backs `pool` for 65536 bytes.
+        let off = |n: usize| unsafe { base.add(n * 256) };
+        metal.write_buffer(&heap, 4, &pool, off(0), 64);
+        metal.write_buffer(&heap, 5, &pool, off(1), 64);
+        // Slot 6: non-pool / upload / stitched buffer (misses `resolve`).
+        metal.write_buffer(&heap, 6, &non_pool_cbv, non_pool_base, 256);
+
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex0 = metal.create_texture(&td).unwrap();
+        let tex1 = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex0, 0.0);
+        metal.write_texture(&heap, 1, &tex1, 0.0);
+        // Only `pool` is in `resolve`; `non_pool_cbv` intentionally misses `resolve`!
+        let resolve = pool_resolver(&[&pool]);
+        let non_pool_gpu = metal.gpu_address(&non_pool_cbv, non_pool_base);
+        let non_pool_cbv_reads = [(non_pool_gpu, 65536u64)];
+
+        let w_t0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_t0 = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let w_t1 = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        let r_t1 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        let w_t0_and_ro_np = [
+            HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 6, end: 7, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let w_t1_and_ro_np = [
+            HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false },
+            HeapRange { start: 6, end: 7, writes: false, fragment: false, pool_pairs: false },
+        ];
+        let w_buf_pool = [HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false }];
+        let w_buf_np = [HeapRange { start: 6, end: 7, writes: true, fragment: false, pool_pairs: false }];
+        let ro_pool_pairs = [HeapRange { start: 4, end: 6, writes: false, fragment: false, pool_pairs: true }];
+        let rw_pool_pairs = [HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true }];
+
+        let mk = |pipe, ranges, buf_only, writes_tex, cbvs: &'static [(u64, u64)], barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: buf_only,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: cbvs,
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Texture-only UAV shader with `d.pipeline.2 == false` (`needs_bounds_check() == false`)
+        //    MUST NOT poison `HEAP_UNKNOWN` — interleaved pairs collapse from 3 barriers to 1!
+        let tex_nobounds_pairs = [
+            mk(&p_nobounds_1, &w_t0, false, true, &[], BarrierBefore::None),
+            mk(&p_nobounds_2, &r_t0, false, false, &[], BarrierBefore::Title),
+            mk(&p_nobounds_1, &w_t1, false, true, &[], BarrierBefore::Title),
+            mk(&p_nobounds_2, &r_t1, false, false, &[], BarrierBefore::Title),
+        ];
+        let mut w_nb = Wave::default();
+        assert_eq!(
+            w_nb.add_with_aliasing_reason(&metal, &tex_nobounds_pairs[0], false, false, true, &resolve),
+            Option::None
+        );
+        assert_eq!(w_nb.unknown & HEAP_UNKNOWN, 0, "texture-only UAV shader with !pipeline.2 must not set HEAP_UNKNOWN");
+
+        // `plan_title_waves` also elides disjoint Title between two !pipeline.2 texture-only writers.
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        set_compute_wave_dag_for_test(Some(false));
+        let disjoint_nb_tex = [
+            mk(&p_nobounds_1, &w_t0, false, true, &[], BarrierBefore::None),
+            mk(&p_nobounds_2, &w_t1, false, true, &[], BarrierBefore::Title),
+        ];
+        let (p_title_nb, _) = plan_with_mode(
+            &metal,
+            &disjoint_nb_tex,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_title_nb.active[1].1,
+            BarrierBefore::None,
+            "plan_title_waves must elide disjoint Title on !pipeline.2 texture-only UAV shaders"
+        );
+
+        // `plan_wave_dag` collapses interleaved !pipeline.2 texture pairs to 2 waves / 1 barrier!
+        let nb_orig: Vec<usize> = tex_nobounds_pairs
+            .iter()
+            .map(|d| std::ptr::from_ref(d) as usize)
+            .collect();
+        set_compute_wave_dag_for_test(Some(true));
+        let (p_dag_nb, _) = plan_with_mode(
+            &metal,
+            &tex_nobounds_pairs,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_dag_nb.active.iter().map(|(d, _)| std::ptr::from_ref(*d) as usize).collect::<Vec<_>>(),
+            vec![nb_orig[0], nb_orig[2], nb_orig[1], nb_orig[3]]
+        );
+        assert_eq!(
+            p_dag_nb.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            vec![BarrierBefore::None, BarrierBefore::None, BarrierBefore::Title, BarrierBefore::None]
+        );
+
+        // 2. Non-pool read-only root CBV AND non-pool read-only heap SRV degrade to
+        //    `WHOLE_BUFFER_READ` (NOT `HEAP_UNKNOWN`): disjoint texture-only writers join, while
+        //    a buffer writer STILL keeps its RAW and WAR barriers!
+        let mut d_cbv_t0 = mk(&p_nobounds_1, &w_t0_and_ro_np, false, true, &[], BarrierBefore::None);
+        d_cbv_t0.heap_access.root_cbv_reads = &non_pool_cbv_reads;
+        let mut d_cbv_t1 = mk(&p_nobounds_2, &w_t1_and_ro_np, false, true, &[], BarrierBefore::Title);
+        d_cbv_t1.heap_access.root_cbv_reads = &non_pool_cbv_reads;
+        let mut w_cbv = Wave::default();
+        assert_eq!(
+            w_cbv.add_with_aliasing_reason(&metal, &d_cbv_t0, false, false, true, &resolve),
+            Option::None
+        );
+        assert_eq!(w_cbv.unknown & HEAP_UNKNOWN, 0, "non-pool RO CBV/SRV must not poison HEAP_UNKNOWN");
+        assert_ne!(w_cbv.unknown & WHOLE_BUFFER_READ, 0, "non-pool RO CBV/SRV must record WHOLE_BUFFER_READ");
+        let tex_with_np_cbv = [d_cbv_t0, d_cbv_t1];
+        let (p_np_tex, _) = plan_with_mode(
+            &metal,
+            &tex_with_np_cbv,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            p_np_tex.active[1].1,
+            BarrierBefore::None,
+            "pure texture writers sharing non-pool RO CBV/SRV must join without HEAP_UNKNOWN"
+        );
+
+        // Negative control: buffer writer -> non-pool RO CBV reader (RAW) and reverse (WAR) MUST keep barriers!
+        let mut d_ro_cbv = mk(&p_checked_2, &r_t0, false, false, &[], BarrierBefore::Title);
+        d_ro_cbv.heap_access.root_cbv_reads = &non_pool_cbv_reads;
+        let buf_vs_np_cbv = [
+            mk(&p_checked_1, &w_buf_pool, true, false, &[], BarrierBefore::None),
+            d_ro_cbv,
+            mk(&p_checked_1, &w_buf_pool, true, false, &[], BarrierBefore::Title),
+        ];
+        let (p_bnp, _) = plan_with_mode(
+            &metal,
+            &buf_vs_np_cbv,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(p_bnp.active[1].1, BarrierBefore::Title, "buffer writer -> non-pool RO CBV RAW must keep barrier");
+        assert_eq!(p_bnp.active[2].1, BarrierBefore::Title, "non-pool RO CBV -> buffer writer WAR must keep barrier");
+
+        // 3. Read-only `pool_pairs` with `root_heap_views == None` degrades to `WHOLE_BUFFER_READ`,
+        //    while writable `pool_pairs`, writable non-pool buffer, and unchecked `!pipeline.2`
+        //    buffer UAV write ALL still fail closed to `HEAP_UNKNOWN`!
+        let d_ro_pp = mk(&p_checked_1, &ro_pool_pairs, true, false, &[], BarrierBefore::None);
+        let d_rw_pp = mk(&p_checked_1, &rw_pool_pairs, true, false, &[], BarrierBefore::None);
+        let d_rw_np = mk(&p_checked_1, &w_buf_np, true, false, &[], BarrierBefore::None);
+        let d_nb_buf_w = mk(&p_nobounds_1, &w_buf_pool, true, false, &[], BarrierBefore::None);
+
+        let mut w = Wave::default();
+        assert_eq!(w.add_with_aliasing_reason(&metal, &d_ro_pp, false, false, true, &resolve), Option::None);
+        assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_ne!(w.unknown & WHOLE_BUFFER_READ, 0);
+
+        w.clear();
+        assert_eq!(
+            w.add_with_aliasing_reason(&metal, &d_rw_pp, false, false, true, &resolve),
+            Some(HeapUnkReason::PoolPairs)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+
+        w.clear();
+        assert_eq!(
+            w.add_with_aliasing_reason(&metal, &d_rw_np, false, false, true, &resolve),
+            Some(HeapUnkReason::BufResolve)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+
+        w.clear();
+        assert_eq!(
+            w.add_with_aliasing_reason(&metal, &d_nb_buf_w, false, false, true, &resolve),
+            Some(HeapUnkReason::Bounds)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
     }
 }
