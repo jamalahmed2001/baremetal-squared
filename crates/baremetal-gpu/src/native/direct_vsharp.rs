@@ -235,6 +235,15 @@ enum ClearedZeroSink<'a> {
 
 impl ClearedZeroSink<'_> {
     #[inline]
+    fn is_cleanly_set(&self, index: usize) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Direct(bits) => has_slot_view_bit(bits, index),
+            Self::Deferred { cur, ops } => ops.is_empty() && has_slot_view_bit(cur, index),
+        }
+    }
+
+    #[inline]
     fn set(&mut self, index: usize, val: bool) {
         match self {
             #[cfg(target_os = "macos")]
@@ -471,6 +480,7 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
                 index,
                 record,
                 tail,
+                prev_stamp,
                 self.addresses.as_deref(),
                 self.strides.as_deref(),
                 &self.slot_views,
@@ -576,6 +586,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         index: usize,
         record: [u8; 12],
         tail: [u8; 16],
+        prev_stamp: Option<&MirrorStamp>,
         addresses: Option<&addr::Pages<B>>,
         strides: Option<&addr::Pages<B>>,
         slot_views: &[u64],
@@ -599,9 +610,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if v == NULL_VSHARP {
             // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
             unsafe { slots_ptr.add(index).write([0, 0, 0]) };
-            if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
-            if let Some(pages) = strides { write_direct_stride_words(pages, index, 0); }
-            title_views.remove(&index);
+            let already_zero = prev_stamp.is_none_or(MirrorStamp::fixed_null)
+                && cleared_zero.is_cleanly_set(index);
+            if !already_zero {
+                if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
+                if let Some(pages) = strides { write_direct_stride_words(pages, index, 0); }
+            }
+            if !title_views.is_empty()
+                && !prev_stamp.is_some_and(|s| MirrorStamp::no_title(s.flags_u8()))
+            {
+                title_views.remove(&index);
+            }
             if !has_slot_view_bit(slot_views, index) {
                 cleared_zero.set(index, true);
             }
@@ -721,7 +740,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let has_pending = !pending.is_empty();
             let mut apply = |index: usize, head: [u8; 16], tail: [u8; 16], verify_check: bool| {
                 let record = record_of(head);
-                if mirrored.get(&index).is_some_and(|s| {
+                let prev_stamp = mirrored.get(&index);
+                if prev_stamp.is_some_and(|s| {
                     s.direct_pool_eq(tail)
                         && s.record == record
                         && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
@@ -742,6 +762,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         index,
                         record,
                         tail,
+                        prev_stamp,
                         addresses.as_deref(),
                         strides.as_deref(),
                         &slot_views,
@@ -1717,5 +1738,48 @@ mod tests {
             None,
             "overlapping selective remap evicts stale pool 1 DirectPoolMru entry"
         );
+    }
+
+    #[test]
+    fn direct_vsharp_null_already_zeroed_skips_side_tables_while_clearing_coherent_slot() {
+        let mut records = [[0u32; 8]; 16];
+        let (mut host, heap) = setup_direct_host(&mut records);
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+
+        // Slot 2 starts unstamped with `cleared_zero == true`. Seed sentinel bytes in both the
+        // coherent Metal slot (must STILL be zeroed!) and `addresses` (must be skipped because
+        // `cleared_zero == true` already guarantees side-table zeros in production).
+        assert!(heap.is_cleared_zero(2));
+        unsafe { (heap.heap.slots.as_ptr() as *mut [u64; 3]).add(2).write([0xCAFE, 0, 64]) };
+        let sentinel = [0x1122_3344u32; 8];
+        heap.addresses.borrow().as_ref().unwrap().write_at(16, &sentinel);
+
+        write_guest_slot(&mut records[2], u32::MAX, 1, NULL_VSHARP);
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+        host.remirror_tables(&roots, Some(&binding));
+
+        assert_eq!(heap.heap.slots[2], [0, 0, 0], "NULL_VSHARP must always clear coherent slot");
+        let addr_ptr = heap.addresses.borrow().as_ref().unwrap().ptr().cast::<u32>();
+        let got_after_skip: [u32; 8] =
+            unsafe { std::slice::from_raw_parts(addr_ptr.add(16), 8).try_into().unwrap() };
+        assert_eq!(got_after_skip, sentinel, "already_zeroed NULL_VSHARP must skip redundant side-table store");
+        assert!(heap.is_cleared_zero(2));
+
+        // Write a valid CBV (clears `cleared_zero`), then overwrite with a fresh NULL_VSHARP:
+        // now `cleared_zero == false`, so side tables MUST be zeroed back to `[0; 8]`.
+        write_guest_slot(&mut records[2], u32::MAX, 2, cbv_vsharp(0x7000_0400, 256));
+        host.remirror_tables(&roots, Some(&binding));
+        assert!(!heap.is_cleared_zero(2));
+        assert_eq!(heap.heap.slots[2], [0x3000_0400, 0, 256]);
+
+        write_guest_slot(&mut records[2], u32::MAX, 3, NULL_VSHARP);
+        host.remirror_tables(&roots, Some(&binding));
+        assert_eq!(heap.heap.slots[2], [0, 0, 0]);
+        let got_after_live: [u32; 8] =
+            unsafe { std::slice::from_raw_parts(addr_ptr.add(16), 8).try_into().unwrap() };
+        assert_eq!(got_after_live, [0u32; 8], "live CBV -> NULL_VSHARP must zero side tables");
+        assert!(heap.is_cleared_zero(2));
     }
 }

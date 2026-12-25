@@ -389,6 +389,8 @@ impl<E> MirrorCacheMap<E> {
                 _ if self.overflow.is_empty() => return None,
                 _ => {}
             }
+        } else if self.overflow.is_empty() {
+            return None;
         }
         self.overflow.get(&MirrorKey(*record))
     }
@@ -420,6 +422,8 @@ impl<E> MirrorCacheMap<E> {
                 _ if self.overflow.is_empty() => return None,
                 _ => {}
             }
+        } else if self.overflow.is_empty() {
+            return None;
         }
         self.overflow.get_mut(&MirrorKey(*record))
     }
@@ -502,6 +506,8 @@ impl<E> MirrorCacheMap<E> {
                 _ if self.overflow.is_empty() => return None,
                 _ => {}
             }
+        } else if self.overflow.is_empty() {
+            return None;
         }
         self.overflow.remove(&MirrorKey(*record))
     }
@@ -905,9 +911,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         promote_typed: bool,
     ) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
+        if record_tag(&record) != baremetal_backend::guest_descriptor::VIEW_TAG {
+            return Err(Miss::Cold);
+        }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else {
-            return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
+            }
+            return Err(Miss::Cold);
         };
         if c.kind != heap.kind || !self.cached_entry_current(c, memory, epoch)
             || c.span.is_some_and(|(key, version)| {
@@ -1043,7 +1056,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         c.observed_frame.set(cache.touch());
-        self.mirror_misses.borrow_mut().remove(&stamp.record);
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            self.mirror_misses.borrow_mut().remove(&stamp.record);
+        }
         idx.record_entry(stamp.record, &c, replacing);
         cache.insert(stamp.record, c);
         #[cfg(target_os = "macos")]

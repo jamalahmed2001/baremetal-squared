@@ -237,6 +237,7 @@ struct Buffer<Buf> {
     sig: Option<u64>,
     words: Option<[u64; 3]>,
     pool_way: Option<usize>,
+    from_search: bool,
 }
 
 /// Per-table filter telling `run_quick` which heap indices may promote cached `TypedBuffer` views.
@@ -624,6 +625,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let mut local_pool_last = 0u64;
         #[cfg(target_os = "macos")]
+        let mut local_pool_search = 0u64;
+        #[cfg(target_os = "macos")]
         let mut local_mirror_cached = 0u64;
         #[cfg(target_os = "macos")]
         let mut local_cache_working = 0u64;
@@ -784,20 +787,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     size,
                     key,
                     constant,
-                    ..
+                    words: table_words,
                 } => {
                     let pool = pool.get_or_insert_with(|| self.last_pool.borrow_mut());
-                    let cache_ref = if entry_on {
-                        Some(&**cache.get_or_insert_with(|| self.entry_cache.borrow()))
-                    } else {
-                        None
-                    };
-                    let pc = pool_chunks.get_or_insert_with(|| self.pool_chunks.borrow_buffers());
-                    let Some(buffer) =
+                    let quick_hit = {
+                        let cache_ref = if entry_on {
+                            Some(&**cache.get_or_insert_with(|| self.entry_cache.borrow()))
+                        } else {
+                            None
+                        };
+                        let pc = pool_chunks.get_or_insert_with(|| self.pool_chunks.borrow_buffers());
                         self.quick_buffer(record, addr, size, pool, pc.as_deref(), cache_ref, freed_views)
-                    else {
-                        // Let the ordered path drain releases or resolve a new pool or span
-                        // once these borrows have been dropped.
+                    };
+                    let Some(buffer) = quick_hit.or_else(|| {
+                        // Drop read-only borrows before resolving a missed single-mapping pool inline
+                        // so >4 pools in one submission never break `quick_run_prefix` or `HeapWriteBatch`.
+                        pool_chunks = None;
+                        cache = None;
+                        self.resolve_quick_buffer_inline(
+                            record,
+                            addr,
+                            size,
+                            key,
+                            constant,
+                            table_words,
+                            pool,
+                            entry_on,
+                            memory,
+                            epoch,
+                            freed_views,
+                        )
+                    }) else {
+                        // Let the ordered path drain releases or resolve a multi-mapping span /
+                        // own buffer / unmapped view once these borrows have been dropped.
                         break;
                     };
                     if let Some(way) = buffer.pool_way
@@ -807,6 +829,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if buffer.pool_way.is_none() {
                         local_entry_hits += 1;
+                    } else if buffer.from_search {
+                        #[cfg(target_os = "macos")]
+                        {
+                            local_pool_search += 1;
+                        }
                     } else {
                         #[cfg(target_os = "macos")]
                         {
@@ -929,17 +956,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if removed_views {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
+                    if typed_nonempty && typed.has_slot_metadata(index) {
+                        typed.set(index, false, false);
+                        typed_nonempty = typed.has_any_metadata();
+                    }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let no_aux = slot_views
                         .get(index >> 6)
                         .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
                     let will_set_cz = zero_nothing && no_aux;
-                    let skip_pending = super::record_is_zero(&record)
-                        || super::is_freelist_slot(&record, heap.count)
-                        || (cz_skip
-                            && will_set_cz
-                            && super::record_tag(&record) != view_tag
-                            && !super::guest_descriptors::direct_record(&record));
+                    let verify_foreign_active = FAST == 2 && verify_foreign;
+                    let skip_pending = !verify_foreign_active
+                        && (super::record_is_zero(&record)
+                            || super::is_freelist_slot(&record, heap.count)
+                            || (cz_skip
+                                && will_set_cz
+                                && super::record_tag(&record) != view_tag
+                                && !super::guest_descriptors::direct_record(&record)));
                     let mut inserted_pending = None;
                     let prev_pending = if skip_pending {
                         if has_pending {
@@ -963,6 +996,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .get(index >> 6)
                         .is_some_and(|word| word & (1u64 << (index & 63)) != 0);
                     let already_zeroed = zero_nothing
+                        && !verify_foreign_active
                         && ((previous.is_none()
                             && (prev_pending.is_some_and(|(old_record, ..)| {
                                 super::record_tag(&old_record) != view_tag
@@ -1091,6 +1125,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if local_pool_last != 0 {
                 frame_time::count(Metric::PoolLast, local_pool_last);
             }
+            if local_pool_search != 0 {
+                frame_time::count(Metric::PoolSearch, local_pool_search);
+            }
             if local_zero_nothing != 0 {
                 let reason = if !self.cache_mirrors {
                     mirror_cache::Miss::Disabled
@@ -1189,6 +1226,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     sig,
                     words,
                     pool_way: Some(way),
+                    from_search: false,
                 });
             }
         }
@@ -1204,6 +1242,110 @@ impl<B: DescriptorBackend> NativeHost<B> {
             sig: hit.sig,
             words: Some(hit.words),
             pool_way: None,
+            from_search: false,
+        })
+    }
+
+    /// Resolves a single-mapping pool buffer inline after `quick_buffer` missed the 4-way
+    /// `last_pool` (and `entry_cache`), updating `last_pool` and `entry_cache` so multi-pool
+    /// submissions complete in one `quick_run_prefix` / `HeapWriteBatch` pass without stalling.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    fn resolve_quick_buffer_inline(
+        &self,
+        record: [u8; 12],
+        addr: u64,
+        size: u32,
+        key: Option<usize>,
+        constant: bool,
+        table_words: Option<([u32; 8], u32)>,
+        pool: &mut PoolHits<B::Buffer>,
+        entry_on: bool,
+        memory: u64,
+        epoch: u64,
+        freed_views: u64,
+    ) -> Option<Buffer<B::Buffer>> {
+        if self.quick_run.mode(false) != PrepMode::On
+            || self.entry_mode.get() == EntryMode::Verify
+            || self.quick_buffer_cleanup == PrepMode::Verify
+        {
+            return None;
+        }
+        let generation = self.memory.generation();
+        if generation != memory || generation != self.release_generation.get() {
+            return None;
+        }
+        let end = addr.checked_add(u64::from(size.max(1)))?;
+        let m = self.memory.mapping_at(addr)?;
+        if !(m.at <= addr && end <= m.at.saturating_add(m.len)) {
+            return None;
+        }
+        let of_mapping = self.pool_mapping_signature(&m, generation);
+        let sig = if !self.follow_pool_views || size == 0 {
+            None
+        } else {
+            let (base, a_end) = Self::alias_range(addr, u64::from(size))?;
+            if base < m.at || a_end > m.at.saturating_add(m.len) {
+                return None;
+            }
+            of_mapping
+        };
+        let off = (m.offset + (addr - m.at)) as usize;
+        let (buf, buf_start, buf_end) = self
+            .pool_buffer_span(m.pool, m.base, m.pool_len as usize, off, size as usize)
+            .ok()?;
+        if pool.generation != generation {
+            *pool = PoolHits {
+                generation,
+                hits: Default::default(),
+            };
+        }
+        let ways = if self.dense_entries { POOL_WAYS } else { 1 };
+        crate::native::pool_chunks::PoolChunks::record_pool_hit(
+            &mut pool.hits,
+            ways,
+            (m, buf.clone(), buf_start, buf_end, of_mapping),
+        );
+        let ptr = (m.base + off) as *const u8;
+        let words = entry_on
+            .then(|| self.backend.buffer_words(&buf, ptr, size))
+            .flatten();
+        if entry_on
+            && let Some(w) = words
+        {
+            let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
+            let mut ec = self.entry_cache.borrow_mut();
+            if ec.generation != generation
+                || ec.freed_views != freed_views
+                || ec.map.len() >= ENTRY_CACHE_LIMIT
+            {
+                ec.map.clear();
+                ec.generation = generation;
+                ec.freed_views = freed_views;
+            }
+            ec.map.insert(
+                ticket,
+                EntryHit {
+                    addr,
+                    size,
+                    key,
+                    constant,
+                    table_words,
+                    resources_epoch: epoch,
+                    buf: Rc::downgrade(&buf),
+                    ptr,
+                    sig,
+                    words: w,
+                },
+            );
+        }
+        Some(Buffer {
+            buf,
+            ptr,
+            sig,
+            words,
+            pool_way: Some(0),
+            from_search: true,
         })
     }
 
@@ -2664,6 +2806,116 @@ mod tests {
             );
             assert_eq!(stride_pages.ptr().cast::<u32>().add(last).read(), 16);
         }
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_run_resolves_more_than_four_pools_inline_and_clears_nothing_typed_pending() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::On);
+        host.entry_mode.set(EntryMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.cache_mirrors = true;
+
+        // Map 8 distinct pools (2x POOL_WAYS = 4) and keep `last_pool` completely cold.
+        for p in 0..8usize {
+            host.memory.mapped(
+                0x7000_0000 + (p << 20),
+                65536,
+                &PoolInfo {
+                    id: 100 + p,
+                    base: 0x3000_0000 + (p << 20),
+                    len: 65536,
+                    memory_entry: None,
+                },
+                0,
+            );
+        }
+        host.release_generation.set(host.memory.generation());
+        assert_eq!(host.last_pool.borrow().generation, u64::MAX);
+
+        const N: usize = 18;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        let mut entries = Vec::with_capacity(N);
+        for i in 0..16usize {
+            let p = i % 8;
+            let addr = (0x7000_0000 + (p << 20) + i * 256) as u64;
+            record(heap.start + i as u64 * 32, View::Constant(addr, 256));
+            let rec = super::super::record_at(heap.start + i as u64 * 32);
+            entries.push((
+                i,
+                rec,
+                Quick::Buffer {
+                    addr,
+                    size: 256,
+                    key: None,
+                    constant: true,
+                    words: Some(([addr as u32, (addr >> 32) as u32, 256, 1, 0, 0, 0, 0], 4)),
+                },
+            ));
+        }
+        // Seed stale `typed_pending` on slots 16 and 17, then overwrite with Foreign & Empty.
+        heap.typed_pending.borrow_mut().set(16, true, true);
+        heap.typed_pending.borrow_mut().set(17, true, false);
+        assert!(heap.typed_pending.borrow().has_slot_metadata(16));
+        assert!(heap.typed_pending.borrow().has_slot_metadata(17));
+        let foreign_rec: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 9, 8, 7, 6, 5, 4, 3, 2];
+        entries.push((
+            16,
+            foreign_rec,
+            Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) },
+        ));
+        entries.push((
+            17,
+            [0u8; 12],
+            Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) },
+        ));
+
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &[],
+            &Views::new(),
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(
+            done, N,
+            "all 16 buffers across 8 pools + 2 Nothing slots must finish in ONE prefix pass"
+        );
+        let backend = heap.heap.borrow();
+        for i in 0..16usize {
+            let p = i % 8;
+            let want_gpu = 0x3000_0000 + (p << 20) + i * 256;
+            assert_eq!(backend.get(&i), Some(&(want_gpu, 256)), "pool {p} slot {i} GPU mismatch");
+            assert!(!heap.is_cleared_zero(i));
+        }
+        assert_eq!(
+            host.entry_cache.borrow().map.len(),
+            16,
+            "inline pool resolution must populate entry_cache for all 16 tickets"
+        );
+        assert!(
+            !heap.typed_pending.borrow().has_slot_metadata(16),
+            "Quick::Nothing Foreign must clear stale typed_pending metadata"
+        );
+        assert!(
+            !heap.typed_pending.borrow().has_slot_metadata(17),
+            "Quick::Nothing Empty must clear stale typed_pending metadata"
+        );
+        assert!(heap.typed_pending.borrow().is_empty());
         let _ = slots;
     }
 }

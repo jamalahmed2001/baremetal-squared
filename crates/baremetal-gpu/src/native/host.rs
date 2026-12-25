@@ -412,6 +412,8 @@ struct ParallelHit<E> {
     tail: [u8; 16],
     flags: u8,
     pre_cached: Option<*const Rc<mirror_cache::CachedMirror<E>>>,
+    /// Type-erased `*const EntryHit<B::Buffer>` resolved on workers from read-only `entry_cache`.
+    pre_entry: Option<*const ()>,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1134,22 +1136,54 @@ fn record_read(handle: u64) -> ([u8; 12], bool) {
 /// # Safety
 /// `handle..handle + 12` is mapped readable. The title may store to it meanwhile, as it may
 /// between any two reads of the kernel path.
+/// Loads a 16-byte descriptor slot header as two native-endian `u64` words (zero byte repacking).
+///
+/// # Safety
+/// `ptr..ptr + 16` must be mapped readable.
 #[inline(always)]
-pub(crate) unsafe fn read_volatile_16(ptr: *const u8) -> [u8; 16] {
+pub(crate) unsafe fn read_volatile_16_words(ptr: *const u8) -> (u64, u64) {
     if (ptr as usize) & 7 == 0 {
         let p = ptr.cast::<u64>();
         // SAFETY: caller guarantees `ptr..ptr+16` is valid; aligned to 8 bytes.
         let lo = unsafe { p.read_volatile() };
         // SAFETY: same 16-byte range, 8-byte aligned.
         let hi = unsafe { p.add(1).read_volatile() };
-        let mut out = [0u8; 16];
-        out[..8].copy_from_slice(&lo.to_ne_bytes());
-        out[8..].copy_from_slice(&hi.to_ne_bytes());
-        out
+        (lo, hi)
     } else {
         // SAFETY: caller guarantees `ptr..ptr+16` is valid.
-        unsafe { ptr.cast::<[u8; 16]>().read_volatile() }
+        let bytes = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
+        (
+            u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes")),
+            u64::from_ne_bytes(bytes[8..].try_into().expect("8 bytes")),
+        )
     }
+}
+
+#[inline(always)]
+fn head_from_words(lo: u64, hi: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&lo.to_ne_bytes());
+    out[8..].copy_from_slice(&hi.to_ne_bytes());
+    out
+}
+
+#[inline(always)]
+fn record_from_words(lo: u64, hi_lo32: u32) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&lo.to_ne_bytes());
+    out[8..].copy_from_slice(&hi_lo32.to_ne_bytes());
+    out
+}
+
+#[inline(always)]
+fn same_record_words(a: &[u8; 12], lo: u64, hi_lo32: u32) -> bool {
+    record_words(a) == (lo, hi_lo32)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn read_volatile_16(ptr: *const u8) -> [u8; 16] {
+    let (lo, hi) = unsafe { read_volatile_16_words(ptr) };
+    head_from_words(lo, hi)
 }
 
 #[inline(always)]
@@ -1260,13 +1294,6 @@ pub(super) fn record_is_zero(record: &[u8; 12]) -> bool {
 #[inline(always)]
 pub(super) fn record_tag(record: &[u8; 12]) -> u32 {
     u32::from_le_bytes(record[0..4].try_into().expect("4 bytes"))
-}
-
-/// Direct-guest header: `VIEW_TAG` + nonzero checksum dword.
-#[inline(always)]
-fn head_is_direct_guest(head: &[u8; 16], view_tag: u32) -> bool {
-    u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) == view_tag
-        && u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) != 0
 }
 
 /// Intrusive freelist slot in a descriptor heap: the title writes the next free index
@@ -5371,6 +5398,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     unreachable!()
+                } else if record_tag(&record) != baremetal_backend::guest_descriptor::VIEW_TAG {
+                    Quick::Nothing {
+                        kind: if record_is_zero(&record) { Nothing::Empty } else { Nothing::Foreign },
+                        words: Some(([0; 8], 0)),
+                    }
                 } else {
                     // The view table's lock is held for the decode alone, never across a write.
                     let views = crate::descriptor::view_records();
@@ -5793,6 +5825,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn mirror_nothing_drain_run(&self, heap: &NativeHeap<B>, entries: &[(usize, [u8; 12], Quick)]) {
         let mut mirrored = heap.mirrored.borrow_mut();
         let images = heap.images.borrow();
+        let mut title = heap.title_views.borrow_mut();
+        let mut title_nonempty = !title.is_empty();
+        let mut typed = heap.typed_pending.borrow_mut();
+        let mut typed_nonempty = typed.has_any_metadata();
         let mut slot_views = heap.slot_has_views.borrow_mut();
         let mut cleared_zero = heap.cleared_zero.borrow_mut();
         let addresses = heap.addresses.borrow();
@@ -5802,10 +5838,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut miss_foreign = 0u64;
         let mut miss_empty = 0u64;
         for &(index, record, kind) in entries {
-            let prev_res = mirrored
-                .remove(&index)
-                .is_some_and(|st| st.resources().is_some());
-            had_image |= prev_res || images.of.get(&index).is_some();
+            let prev = if !mirrored.is_empty() {
+                mirrored.remove(&index)
+            } else {
+                None
+            };
+            let prev_flags = prev.as_ref().map_or(STAMP_NO_TITLE, MirrorStamp::flags_u8);
+            let prev_res = prev.as_ref().is_some_and(|st| st.resources().is_some());
+            had_image |= prev_res || (!images.of.is_empty() && images.of.get(&index).is_some());
+            if title_nonempty && !MirrorStamp::no_title(prev_flags) {
+                title.remove(&index);
+                title_nonempty = !title.is_empty();
+            }
+            if typed_nonempty && typed.has_slot_metadata(index) {
+                typed.set(index, false, false);
+                typed_nonempty = typed.has_any_metadata();
+            }
             if let Some(word) = slot_views.get_mut(index >> 6) {
                 let mask = 1u64 << (index & 63);
                 if (*word & mask) != 0 {
@@ -5813,17 +5861,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Self::forget_views_aux(heap, index);
                 }
             }
-            if let Some(pages) = addresses.as_deref() {
-                pages.write_at(8 * index, &[0; 8]);
-            }
-            if let Some(pages) = strides.as_deref() {
-                Self::write_stride_words(pages, index, 0, 0);
-            }
             let word_idx = index >> 6;
+            let bit = 1u64 << (index & 63);
+            let cz_already_set = cleared_zero.get(word_idx).is_some_and(|w| (*w & bit) != 0);
+            let already_zeroed =
+                cz_already_set && prev.as_ref().is_none_or(MirrorStamp::fixed_null);
+            if !already_zeroed {
+                if let Some(pages) = addresses.as_deref() {
+                    pages.write_at(8 * index, &[0; 8]);
+                }
+                if let Some(pages) = strides.as_deref() {
+                    Self::write_stride_words(pages, index, 0, 0);
+                }
+            }
             if word_idx >= cleared_zero.len() {
                 cleared_zero.resize(word_idx + 1, 0);
             }
-            cleared_zero[word_idx] |= 1u64 << (index & 63);
+            cleared_zero[word_idx] |= bit;
             if matches!(kind, Quick::Nothing { kind: Nothing::Foreign, .. }) {
                 if ForeignMissCache::is_cacheable(&record) {
                     foreign_miss
@@ -5835,7 +5889,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 miss_empty += 1;
             }
         }
-        drop((mirrored, images, slot_views, cleared_zero, addresses, strides, foreign_miss));
+        drop((mirrored, images, title, typed, slot_views, cleared_zero, addresses, strides, foreign_miss));
         if had_image {
             self.bump_image_mirrored_ver();
         }
@@ -6706,11 +6760,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if TILE_SLOTS == 512 && parallel_on && total_slots >= min_slots {
                 const PARTS: usize = arena::PARALLEL_PREP_WORKERS;
                 let cleared_zero = heap.cleared_zero.borrow();
-                // Keep these borrows alive through process_slot so workers can return Rc pointers.
+                // Keep these borrows alive through process_slot so workers can return Rc/EntryHit pointers.
                 resource_versions = Some(self.resource_versions.borrow());
                 if self.cache_mirrors {
                     mirror_cache = Some(self.mirror_cache.borrow());
                     spans = Some(self.spans.borrow());
+                }
+                if self.entry_mode.get() == EntryMode::On {
+                    entry_cache = Some(self.entry_cache.borrow());
                 }
                 // Erase `B` so this nested struct does not capture the outer generic (E0401).
                 struct FilterCtx {
@@ -6721,6 +6778,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     foreign_miss: *const ForeignMissCache,
                     guest: *const guest_descriptors::GuestHeap,
                     mirror_cache: *const (),
+                    entry_cache: *const (),
                     spans: *const (),
                     resource_versions: *const CacheMap<usize, u64>,
                     images_of: *const super::entries::Entries<usize>,
@@ -6740,6 +6798,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // reads while joined inside `textures::helpers::run`. No `Rc::clone` on workers.
                 unsafe impl Sync for FilterCtx {}
 
+                let entry_cache_ptr = entry_cache
+                    .as_deref()
+                    .filter(|ec| {
+                        ec.generation == dependencies.memory
+                            && ec.freed_views == freed_views
+                            && !ec.map.is_empty()
+                    })
+                    .map(|ec| ec as *const _ as *const ())
+                    .unwrap_or(std::ptr::null());
                 let ctx = FilterCtx {
                     mirrored: &*mirrored,
                     pending: &*pending,
@@ -6751,6 +6818,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .as_deref()
                         .map(|m| m as *const _ as *const ())
                         .unwrap_or(std::ptr::null()),
+                    entry_cache: entry_cache_ptr,
                     spans: spans
                         .as_deref()
                         .map(|s| s as *const _ as *const ())
@@ -6829,6 +6897,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let mut local_any_guest = false;
                     let mut local_revalidated = 0u64;
                     let mut guest_fenced = false;
+                    let mut cached_word_idx = usize::MAX;
+                    let mut sv_word = 0u64;
+                    let mut cz_word = 0u64;
+                    let mem_ok = |validated: u64| {
+                        validated == ctx.deps.memory
+                            || (ctx.span_gen != u64::MAX
+                                && ctx.deps.memory <= ctx.span_gen
+                                && validated >= ctx.mem_dep_floor
+                                && validated <= ctx.deps.memory)
+                    };
                     for range in &part_ranges[p] {
                         let s = range.start;
                         let e = range.end;
@@ -6839,14 +6917,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         for index in s..e {
                         let ptr = (ctx.heap_start + index as u64 * 32) as *const u8;
                         // SAFETY: caller verified `records_readable(heap)` and `e <= heap.count`.
-                        let head = unsafe { read_volatile_16(ptr) };
-                        let is_guest = head_is_direct_guest(&head, ctx.view_tag);
-                        if is_guest {
+                        let (lo, hi) = unsafe { read_volatile_16_words(ptr) };
+                        let tag = lo as u32;
+                        let id = (lo >> 32) as u32;
+                        let ver = hi as u32;
+                        let check = (hi >> 32) as u32;
+                        let non_view = tag != ctx.view_tag;
+                        if !non_view && check != 0 {
                             // Acquire once/part before guest tails; skip unchanged direct_pool on workers.
                             if !guest_fenced {
                                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                                 guest_fenced = true;
                             }
+                            let head = head_from_words(lo, hi);
                             let prev = cur.get(index);
                             let tail_ptr = (ctx.heap_start + index as u64 * 32 + 16) as *const u8;
                             // SAFETY: `index < heap.count`; Acquire fence above ordered the tail.
@@ -6874,39 +6957,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 tail,
                                 flags,
                                 pre_cached: None,
+                                pre_entry: None,
                             });
                             continue;
                         }
-                        let record = record_from_head16(&head);
-                        if u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) == 0
-                            && crate::descriptor::is_direct_guest_record(&record)
+                        if !non_view
+                            && check == 0
+                            && (id == crate::descriptor::DIRECT_GUEST_INDEX
+                                || id == crate::descriptor::DIRECT_GUEST_UAV_INDEX)
                         {
                             continue;
                         }
                         if chunk_has_guest && guest_ref.has_any_at(index) {
                             dst.push(ParallelHit {
                                 index,
-                                head,
+                                head: head_from_words(lo, hi),
                                 tail: [0; 16],
                                 flags: PARALLEL_HIT_CHUNK_GUEST,
                                 pre_cached: None,
+                                pre_entry: None,
                             });
                             continue;
                         }
                         let has_stamp = cur.get(index);
-                        let mem_ok = |validated: u64| {
-                            validated == ctx.deps.memory
-                                || (ctx.span_gen != u64::MAX
-                                    && ctx.deps.memory <= ctx.span_gen
-                                    && validated >= ctx.mem_dep_floor
-                                    && validated <= ctx.deps.memory)
-                        };
-                        // Fast path (95%+ of 500k+ heap slots): skip unchanged stamped records and
-                        // unstamped zero/freelist slots BEFORE loading `slot_has_views`/`cleared_zero`
-                        // bitmaps or probing `foreign_miss`.
+                        // Fast path (95%+ of 500k+ heap slots): register-only `(lo, ver)` compare
+                        // skips unchanged stamped records and unstamped zero/freelist slots BEFORE
+                        // loading `slot_has_views`/`cleared_zero` bitmaps or packing `[u8; 12]`.
                         match has_stamp {
                             Some(stamp) => {
-                                if same_record(&stamp.record, &record) {
+                                if same_record_words(&stamp.record, lo, ver) {
                                     let mem_current =
                                         stamp.memory_independent() || mem_ok(stamp.memory);
                                     if stamp.fixed_null()
@@ -6935,37 +7014,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                             }
                             None => {
-                                if record_is_zero(&record)
-                                    || is_freelist_slot(&record, ctx.heap_count)
+                                if (lo | u64::from(ver)) == 0
+                                    || tag == u32::MAX
+                                    || (tag as usize) < ctx.heap_count
                                 {
                                     continue;
                                 }
                             }
                         }
-                        let non_view = record_tag(&record) != ctx.view_tag;
-                        let slot_has_views = sv_ref
-                            .get(index >> 6)
-                            .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
+                        let w_idx = index >> 6;
+                        if w_idx != cached_word_idx {
+                            cached_word_idx = w_idx;
+                            sv_word = sv_ref.get(w_idx).copied().unwrap_or(0);
+                            cz_word = cz_ref.get(w_idx).copied().unwrap_or(0);
+                        }
+                        let bit = 1u64 << (index & 63);
+                        let slot_has_views = (sv_word & bit) != 0;
                         if has_stamp.is_none() && non_view && !slot_has_views {
-                            if ctx.cz_skip {
-                                let is_cz = cz_ref
-                                    .get(index >> 6)
-                                    .is_some_and(|w| w & (1u64 << (index & 63)) != 0);
-                                if cleared_zero_non_view_skip(
-                                    &record,
-                                    false,
-                                    false,
-                                    false,
-                                    is_cz,
-                                    false,
-                                ) {
-                                    continue;
-                                }
+                            if ctx.cz_skip && (cz_word & bit) != 0 {
+                                continue;
                             }
+                            let record = record_from_words(lo, ver);
                             if unsafe { &*ctx.foreign_miss }.contains(&record) {
                                 continue;
                             }
                         }
+                        let record = record_from_words(lo, ver);
                         let already_pending = if !ctx.has_pending {
                             false
                         } else if has_stamp.is_none() {
@@ -7044,12 +7118,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             } else {
                                 None
                             };
+                            let pre_entry = if pre_cached.is_none()
+                                && !non_view
+                                && !ctx.entry_cache.is_null()
+                            {
+                                // SAFETY: `entry_cache` stays immutably borrowed until after post-join.
+                                let ec = unsafe {
+                                    &*ctx.entry_cache.cast::<EntryCache<B::Buffer>>()
+                                };
+                                let ticket = u64::from(id) | (u64::from(ver) << 32);
+                                ec.map.get(&ticket).and_then(|h| {
+                                    ((h.key.is_none() || h.resources_epoch == ctx.deps.resources)
+                                        && h.buf.strong_count() > 0)
+                                        .then_some(h as *const EntryHit<B::Buffer> as *const ())
+                                })
+                            } else {
+                                None
+                            };
                             dst.push(ParallelHit {
                                 index,
-                                head,
+                                head: head_from_words(lo, hi),
                                 tail: [0; 16],
                                 flags: 0,
                                 pre_cached,
+                                pre_entry,
                             });
                         }
                         }
@@ -7139,7 +7231,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         enum SlotOrigin {
             Serial,
             ParallelGuest { tail: [u8; 16], check_ok: bool },
-            ParallelFiltered,
         }
         let mut process_slot =
             |index: usize,
@@ -7151,31 +7242,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
              quick: &mut Vec<(usize, [u8; 12], Quick)>,
              cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>| {
             let record = record_from_head16(&head);
-            if matches!(origin, SlotOrigin::ParallelFiltered) {
-                // `FilterCtx` already proved `!is_guest`, `!chunk_has_guest`, `!direct_guest`,
-                // `!cleared_zero`, `!foreign_miss`, `!current`, `!already_pending`, and missed
-                // `mirror_cache` (`pre_cached == None`): skip straight to entry_cache / classify.
-                let kind = if self.entry_mode.get() == EntryMode::On
-                    && let Some(hit) = entry_cache
-                        .get_or_insert_with(|| self.entry_cache.borrow())
-                        .classify_quick(record, dependencies, freed_views)
-                {
-                    hit
-                } else {
-                    let views = views.get_or_insert_with(crate::descriptor::view_records);
-                    let view = views.get(record);
-                    let res = resources.get_or_insert_with(|| self.resources.borrow());
-                    let kind = Self::classify(view, res);
-                    if let Quick::Nothing { words: None, .. } = kind
-                        && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
-                    {
-                        saved.push((index, view.clone()));
-                    }
-                    kind
-                };
-                quick.push((index, record, kind));
-                return;
-            }
             let non_view = record_tag(&record) != view_tag;
             #[cfg(target_os = "macos")]
             let direct_guest = !non_view && crate::descriptor::is_direct_guest_record(&record);
@@ -7447,6 +7513,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
 
+        let mut deferred_views: Vec<(usize, usize, [u8; 12])> = Vec::new();
         if let Some(mut chunks) = parallel_hits {
             let total_hits: usize = chunks.iter().map(Vec::len).sum();
             quick.reserve(total_hits);
@@ -7458,6 +7525,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let is_guest = (hit.flags & PARALLEL_HIT_GUEST) != 0;
                     let chunk_has_guest = (hit.flags & PARALLEL_HIT_CHUNK_GUEST) != 0;
                     let pre_cached = hit.pre_cached;
+                    let pre_entry = hit.pre_entry;
                     // Worker already filtered these; bypass process_slot re-checks.
                     if !is_guest && !chunk_has_guest {
                         if let Some(rc_ptr) = pre_cached {
@@ -7475,6 +7543,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             let hit_idx = cached_hits.len() as u32;
                             cached_hits.push(Rc::clone(c));
                             quick.push((index, record_from_head16(&head), Quick::Cached(hit_idx)));
+                            continue;
+                        } else if let Some(eh_ptr) = pre_entry {
+                            // SAFETY: `eh_ptr` addresses an `EntryHit<B::Buffer>` inside `entry_cache`, still borrowed.
+                            let h = unsafe { &*eh_ptr.cast::<EntryHit<B::Buffer>>() };
+                            quick.push((
+                                index,
+                                record_from_head16(&head),
+                                Quick::Buffer {
+                                    addr: h.addr,
+                                    size: h.size,
+                                    key: h.key,
+                                    constant: h.constant,
+                                    words: h.table_words,
+                                },
+                            ));
                             continue;
                         } else if FAST != 2 {
                             let record = record_from_head16(&head);
@@ -7498,16 +7581,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 continue;
                             }
                             if !direct_guest {
-                                process_slot(
-                                    index,
-                                    head,
-                                    false,
-                                    false,
-                                    None,
-                                    SlotOrigin::ParallelFiltered,
-                                    quick,
-                                    cached_hits,
-                                );
+                                // Defer global `VIEWS.lock()` classification until after the
+                                // post-join loop finishes so `VIEWS` is never held across
+                                // `direct_vsharp` / `memory` / `contract` work.
+                                let q_idx = quick.len();
+                                quick.push((index, record, Quick::General));
+                                deferred_views.push((q_idx, index, record));
                                 continue;
                             }
                         }
@@ -7549,8 +7628,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 &span_guest_overflow
             };
-            let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
+            let mut heads = [const { std::mem::MaybeUninit::<(u64, u64)>::uninit() }; TILE_SLOTS];
             let mut guest_bits = [0u64; BIT_WORDS];
+            let mut fast_cur = mirrored.cursor();
+            let serial_cz = cz_skip.then(|| heap.cleared_zero.borrow());
+            let mut cached_word_idx = usize::MAX;
+            let mut sv_word = 0u64;
+            let mut cz_word = 0u64;
             for (si, span) in slot_spans.iter().enumerate() {
                 let (at, end) = (span.start, span.end);
                 if at >= end {
@@ -7568,10 +7652,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     for i in 0..tile_len {
                         let ptr = (tile_base + i as u64 * 32) as *const u8;
                         // SAFETY: caller verified `records_readable(heap)` and `cursor + tile_len <= heap.count`.
-                        let head = unsafe { read_volatile_16(ptr) };
+                        let (lo, hi) = unsafe { read_volatile_16_words(ptr) };
                         // SAFETY: `i < tile_len <= TILE_SLOTS`.
-                        unsafe { heads.get_unchecked_mut(i).write(head); }
-                        if head_is_direct_guest(&head, view_tag) {
+                        unsafe { heads.get_unchecked_mut(i).write((lo, hi)); }
+                        if (lo as u32) == view_tag && (hi >> 32) != 0 {
                             // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
                             unsafe { *guest_bits.get_unchecked_mut(i >> 6) |= 1u64 << (i & 63); }
                             any_guest = true;
@@ -7581,18 +7665,72 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if any_guest {
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     }
-                    // Pass 2: process each slot from L1D headers (and L1D payload tail only for guest slots).
+                    // Pass 2: register-only fast-skip for unchanged/empty/freelist/cleared-zero slots;
+                    // call `process_slot` only for genuinely changed or guest slots.
                     let tile_has_guest = span_has_guest;
                     for i in 0..tile_len {
                         let index = cursor + i;
                         // SAFETY: Pass 1 initialized `heads[0..tile_len]`.
-                        let head = unsafe { heads.get_unchecked(i).assume_init() };
+                        let (lo, hi) = unsafe { heads.get_unchecked(i).assume_init() };
                         let is_guest = any_guest
                             // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
                             && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
+                        #[cfg(target_endian = "little")]
+                        if !is_guest && !tile_has_guest {
+                            let tag = lo as u32;
+                            let id = (lo >> 32) as u32;
+                            let ver = hi as u32;
+                            let non_view = tag != view_tag;
+                            #[cfg(target_os = "macos")]
+                            if !non_view
+                                && (hi >> 32) == 0
+                                && (id == crate::descriptor::DIRECT_GUEST_INDEX
+                                    || id == crate::descriptor::DIRECT_GUEST_UAV_INDEX)
+                            {
+                                continue;
+                            }
+                            match fast_cur.get(index) {
+                                Some(stamp) if same_record_words(&stamp.record, lo, ver) => {
+                                    let mem_current =
+                                        stamp.memory_independent() || serial_mem_ok(stamp.memory);
+                                    if stamp.fixed_null()
+                                        || (mem_current
+                                            && (stamp.is_direct_pool()
+                                                || stamp.resource_independent()
+                                                || stamp.epoch.get() == dependencies.resources))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                None => {
+                                    if (lo | u64::from(ver)) == 0
+                                        || tag == u32::MAX
+                                        || (tag as usize) < heap.count
+                                    {
+                                        continue;
+                                    }
+                                    if non_view && cz_skip {
+                                        let w_idx = index >> 6;
+                                        if w_idx != cached_word_idx {
+                                            cached_word_idx = w_idx;
+                                            sv_word = slot_views.get(w_idx).copied().unwrap_or(0);
+                                            cz_word = serial_cz
+                                                .as_deref()
+                                                .and_then(|cz| cz.get(w_idx).copied())
+                                                .unwrap_or(0);
+                                        }
+                                        let bit = 1u64 << (index & 63);
+                                        if (sv_word & bit) == 0 && (cz_word & bit) != 0 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         process_slot(
                             index,
-                            head,
+                            head_from_words(lo, hi),
                             is_guest,
                             tile_has_guest,
                             None,
@@ -7604,9 +7742,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     cursor += tile_len;
                 }
             }
+            drop(serial_cz);
         }
         drop(process_slot);
-        drop((slot_views, cleared_zero_ref, foreign_miss, mirrored, pending, views, guest_state, resource_versions));
+        if !deferred_views.is_empty() {
+            let saved_before = saved.as_ref().map_or(0, |s| s.len());
+            let views_guard = views.get_or_insert_with(crate::descriptor::view_records);
+            let res = resources.get_or_insert_with(|| self.resources.borrow());
+            for (q_idx, index, record) in deferred_views {
+                let view = views_guard.get(record);
+                let kind = Self::classify(view, res);
+                if let Quick::Nothing { words: None, .. } = kind
+                    && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
+                {
+                    saved.push((index, view.clone()));
+                }
+                quick[q_idx].2 = kind;
+            }
+            if saved_before > 0
+                && let Some(s) = saved.as_deref_mut()
+                && s.len() > saved_before
+            {
+                s.sort_unstable_by_key(|(i, _)| *i);
+            }
+        }
+        drop((slot_views, cleared_zero_ref, foreign_miss, mirrored, pending, views, entry_cache, guest_state, resource_versions));
         if let Some(batch) = direct_batch { batch.finish(self, heap); }
         if let Some(mut to_clear) = to_clear {
             for &index in &to_clear { self.clear_guest_entry(heap, index); }
@@ -7873,11 +8033,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             else { return Ok(true); };
             Some(view)
         } else { None };
+        let prev_fixed_null_or_none = heap
+            .mirrored
+            .borrow()
+            .get(&index)
+            .is_none_or(MirrorStamp::fixed_null);
         self.forget_entry(heap, index);
         #[cfg(not(target_os = "macos"))]
         let direct_guest = false;
+        let non_view = record_tag(&record) != baremetal_backend::guest_descriptor::VIEW_TAG;
         let miss = if direct_guest {
             mirror_cache::Miss::Uncacheable
+        } else if non_view {
+            if self.cache_mirrors {
+                mirror_cache::Miss::Cold
+            } else {
+                mirror_cache::Miss::Disabled
+            }
         } else {
             match self.cached_mirror(heap, index, record, memory, epoch, promote_typed) {
                 Ok(()) => {
@@ -7892,30 +8064,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
             { (direct_view, Nothing::Unknown) }
             #[cfg(not(target_os = "macos"))]
             unreachable!()
+        } else if non_view {
+            (
+                None,
+                if record_is_zero(&record) { Nothing::Empty } else { Nothing::Foreign },
+            )
         } else {
             match crate::descriptor::view_records().get(record) {
                 Ok(view) => (Some(view.clone()), Nothing::Unknown),
                 Err(e) => (None, Nothing::of(e)),
             }
         };
-        if heap.kind == HeapKind::Resource
-            && let Some(addresses) = &*heap.addresses.borrow()
-        {
-            addresses.write_at(8 * index, &self.address_words(view.as_ref()));
-        }
-        if heap.kind == HeapKind::Resource
-            && let Some(strides) = &*heap.strides.borrow()
-        {
-            self.write_strides(strides, index, view.as_ref());
-        }
-        if heap.kind == HeapKind::Sampler
-            && let Some(sampler_words) = &*heap.sampler_words.borrow()
-        {
-            sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
+        let skip_zero_tables = view.is_none()
+            && matches!(nothing, Nothing::Empty | Nothing::Foreign)
+            && prev_fixed_null_or_none
+            && heap.is_cleared_zero(index);
+        if !skip_zero_tables {
+            if heap.kind == HeapKind::Resource
+                && let Some(addresses) = &*heap.addresses.borrow()
+            {
+                addresses.write_at(8 * index, &self.address_words(view.as_ref()));
+            }
+            if heap.kind == HeapKind::Resource
+                && let Some(strides) = &*heap.strides.borrow()
+            {
+                self.write_strides(strides, index, view.as_ref());
+            }
+            if heap.kind == HeapKind::Sampler
+                && let Some(sampler_words) = &*heap.sampler_words.borrow()
+            {
+                sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
+            }
         }
         let Some(view) = view else {
             if matches!(nothing, Nothing::Empty | Nothing::Foreign) {
-                self.note_foreign_miss(&record);
+                if nothing == Nothing::Foreign && ForeignMissCache::is_cacheable(&record) {
+                    self.note_foreign_miss(&record);
+                }
                 if !heap.slot_has_views(index) {
                     heap.set_cleared_zero(index);
                 } else {
@@ -8993,10 +9178,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Some(b) = batch.as_mut() {
                         b.note_clean(table, final_deps);
                     }
-                } else if self.table_ranges && failed_slots.len() <= 64 {
+                } else if self.table_ranges {
                     failed_slots.sort_unstable();
                     failed_slots.dedup();
-                    self.mark_clean_excluding(h.start, table.1, &[*at..end], &failed_slots, final_deps);
+                    if descriptor_batch::excluded_run_count(&failed_slots)
+                        <= descriptor_batch::MAX_EXCLUDED_RUNS
+                    {
+                        self.mark_clean_excluding(h.start, table.1, &[*at..end], &failed_slots, final_deps);
+                    }
                 }
             }
             causes.reads_failed = reads_failed;
@@ -20503,6 +20692,260 @@ mod tests {
         assert!(host.resolve_barrier_target_gpu_interval(guest_end, guest_start).is_none());
         assert!(host.resolve_barrier_target_gpu_interval(0x1000, 0x2000).is_none());
         host.memory.unmapped(guest_base as usize, backing.len());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_entry_cache_prelookup_and_deferred_views_match_serial_slot_by_slot() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_backend::resources::TextureDesc;
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.cache_mirrors = true;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.entry_mode.set(EntryMode::On);
+        h.quick_run = quick_run::Switch::new(PrepMode::On);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        h.memory.mapped(
+            0x7100_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3100_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        h.release_generation.set(h.memory.generation());
+
+        // Seed 1 texture SRV in `mirror_cache` + 1 CBV in `entry_cache`.
+        let tex = Rc::new(701usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        let tex2 = h.backend.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let tex2_key = 0xCACE_F702usize;
+        h.register_texture(tex2_key, &Rc::new(tex2));
+
+        let mut seed = [[0u32; 8]; 4];
+        let seed_heap = h.heap(HeapKind::Resource, seed.as_mut_ptr() as u64, 4).unwrap();
+        seed_heap.records.set(super::super::list::Records::Owned);
+        record(seed_heap.start, View::Shader(tex_key, None));
+        let cached_tex_rec = record_at(seed_heap.start);
+        assert!(h.mirror_record(&seed_heap, 0, cached_tex_rec, h.memory.generation(), h.resources_epoch.get()).unwrap());
+        assert!(h.mirror_cache.borrow().contains_key(&cached_tex_rec));
+
+        record(seed_heap.start + 32, View::Constant(0x7100_0000, 256));
+        let cached_cbv_rec = record_at(seed_heap.start + 32);
+        let quick_cbv = Quick::Buffer {
+            addr: 0x7100_0000,
+            size: 256,
+            key: None,
+            constant: true,
+            words: Some(([0x7100_0000, 0, 256, 1, 0, 0, 0, 0], 4)),
+        };
+        assert_eq!(
+            h.mirror_quick(&seed_heap, 1, cached_cbv_rec, quick_cbv, h.memory.generation(), h.resources_epoch.get()),
+            Some(Ok(true))
+        );
+        assert!(!h.entry_cache.borrow().map.is_empty());
+
+        // Fresh uncached CBV + uncached texture SRV (exercises `deferred_views` post-join path).
+        record(seed_heap.start + 64, View::Constant(0x7100_0800, 512));
+        let fresh_cbv_rec = record_at(seed_heap.start + 64);
+        record(seed_heap.start + 96, View::Shader(tex2_key, None));
+        let fresh_tex_rec = record_at(seed_heap.start + 96);
+
+        const N: usize = 640; // >= 512 -> triggers 6-thread parallel FilterCtx
+        let mut slots_par = vec![[0u32; 8]; N];
+        let mut slots_ser = vec![[0u32; 8]; N];
+        let heap_par = h.heap(HeapKind::Resource, slots_par.as_mut_ptr() as u64, N).unwrap();
+        let heap_ser = h.heap(HeapKind::Resource, slots_ser.as_mut_ptr() as u64, N).unwrap();
+        heap_par.records.set(super::super::list::Records::Owned);
+        heap_ser.records.set(super::super::list::Records::Owned);
+
+        let deps = h.batch_dependencies();
+        let foreign_bytes: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        let write12 = |dst: &mut [u32; 8], r: [u8; 12]| {
+            // SAFETY: 12 bytes within 32-byte slot.
+            unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), dst.as_mut_ptr().cast::<u8>(), 12); }
+        };
+        for i in 0..N {
+            match i % 8 {
+                0 => {
+                    // `entry_cache` hit -> worker `pre_entry` fast path!
+                    write12(&mut slots_par[i], cached_cbv_rec);
+                    write12(&mut slots_ser[i], cached_cbv_rec);
+                }
+                1 => {
+                    // `mirror_cache` hit -> worker `pre_cached` fast path!
+                    write12(&mut slots_par[i], cached_tex_rec);
+                    write12(&mut slots_ser[i], cached_tex_rec);
+                }
+                2 => {
+                    // Uncached CBV -> `deferred_views` tight VIEWS.lock() pass!
+                    write12(&mut slots_par[i], fresh_cbv_rec);
+                    write12(&mut slots_ser[i], fresh_cbv_rec);
+                }
+                3 => {
+                    // Uncached texture SRV -> `deferred_views` -> Quick::General!
+                    write12(&mut slots_par[i], fresh_tex_rec);
+                    write12(&mut slots_ser[i], fresh_tex_rec);
+                }
+                4 => {
+                    // Unstamped cleared-zero foreign -> skipped by hoisted bitmap!
+                    write12(&mut slots_par[i], foreign_bytes);
+                    write12(&mut slots_ser[i], foreign_bytes);
+                }
+                5 => {
+                    // Previously stamped slot overwritten with foreign bytes -> Nothing::Foreign!
+                    let st = MirrorStamp::new(cached_cbv_rec, deps.memory, deps.resources, false, false, true, None);
+                    heap_par.mirrored.borrow_mut().insert(i, st.clone());
+                    heap_ser.mirrored.borrow_mut().insert(i, st);
+                    heap_par.clear_cleared_zero(i);
+                    heap_ser.clear_cleared_zero(i);
+                    write12(&mut slots_par[i], foreign_bytes);
+                    write12(&mut slots_ser[i], foreign_bytes);
+                }
+                6 => {
+                    // Unchanged stamped slot -> register-only `(lo, ver)` fast-skip!
+                    let st = MirrorStamp::new(cached_cbv_rec, deps.memory, deps.resources, false, false, true, None);
+                    heap_par.mirrored.borrow_mut().insert(i, st.clone());
+                    heap_ser.mirrored.borrow_mut().insert(i, st);
+                    write12(&mut slots_par[i], cached_cbv_rec);
+                    write12(&mut slots_ser[i], cached_cbv_rec);
+                }
+                _ => {
+                    // Unstamped freelist slot -> register-only skip!
+                    slots_par[i][0] = (i as u32) % (N as u32);
+                    slots_ser[i][0] = (i as u32) % (N as u32);
+                }
+            }
+        }
+
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        h.classify_spans_guest(
+            &heap_par,
+            &[0..N],
+            deps,
+            &mut quick_par,
+            &mut hits_par,
+            None,
+            mirror_cache::PrepMode::On,
+        );
+
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        h.classify_changes(
+            &heap_ser,
+            0..N,
+            deps,
+            &mut quick_ser,
+            Some(&mut hits_ser),
+            None,
+            |idx| (unsafe { record_loaded(heap_ser.start + idx as u64 * 32) }, true, None),
+        );
+
+        let norm = |q: &[(usize, [u8; 12], Quick)]| -> Vec<(usize, [u8; 12], u8, u64, u32)> {
+            q.iter()
+                .map(|&(idx, rec, k)| match k {
+                    Quick::General => (idx, rec, 0, 0, 0),
+                    Quick::Cached(_) => (idx, rec, 1, 0, 0),
+                    Quick::Nothing { kind: Nothing::Empty, .. } => (idx, rec, 2, 0, 0),
+                    Quick::Nothing { kind: Nothing::Foreign, .. } => (idx, rec, 3, 0, 0),
+                    Quick::Nothing { .. } => (idx, rec, 4, 0, 0),
+                    Quick::VerifyForeign => (idx, rec, 5, 0, 0),
+                    Quick::Buffer { addr, size, .. } => (idx, rec, 6, addr, size),
+                })
+                .collect()
+        };
+        assert_eq!(
+            norm(&quick_par),
+            norm(&quick_ser),
+            "parallel pre_entry + deferred_views + word fast-skip must match serial slot-by-slot"
+        );
+        assert_eq!(hits_par.len(), hits_ser.len());
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { addr: 0x7100_0000, .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { addr: 0x7100_0800, .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { kind: Nothing::Foreign, .. })));
+
+        crate::descriptor::forget(tex_key);
+        crate::descriptor::forget(tex2_key);
+        let _ = (seed, slots_par, slots_ser);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mirror_nothing_drain_run_clears_title_typed_and_skips_already_zeroed_and_non_view_skips_view_lock() {
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.cache_mirrors = true;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+
+        const N: usize = 4;
+        let mut slots = [[0u32; 8]; N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        let addr_pages = h.view_addresses(&heap).unwrap();
+        let stride_pages = h.view_strides(&heap).unwrap();
+
+        let deps = (h.memory.generation(), h.resources_epoch.get());
+        // Slot 0: live stamp + title_views + typed_pending -> foreign overwrite must clean all three.
+        let live_stamp = MirrorStamp::new([0x11; 12], deps.0, deps.1, false, false, false, None);
+        heap.mirrored.borrow_mut().insert(0, live_stamp);
+        heap.title_views.borrow_mut().insert(0, (0x7000_0000, 256, Some(0xAA)));
+        heap.typed_pending.borrow_mut().set(0, true, false);
+        heap.clear_cleared_zero(0);
+        addr_pages.write_at(0, &[0x5555_5555; 8]);
+        NativeHost::<super::mirror_tests::Recording>::write_stride_words(&stride_pages, 0, 16, 3);
+
+        // Slot 1: fixed_null with cleared_zero == true -> sentinel in addresses proves skip!
+        let null_stamp = MirrorStamp::new_direct_pool([0x22; 12], [0; 16], deps.0, deps.1, true);
+        heap.mirrored.borrow_mut().insert(1, null_stamp);
+        heap.set_cleared_zero(1);
+        let sentinel = [0x9988_7766u32; 8];
+        addr_pages.write_at(8, &sentinel);
+
+        let foreign: [u8; 12] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8];
+        unsafe {
+            std::ptr::copy_nonoverlapping(foreign.as_ptr(), slots[0].as_mut_ptr().cast::<u8>(), 12);
+            std::ptr::copy_nonoverlapping(foreign.as_ptr(), slots[1].as_mut_ptr().cast::<u8>(), 12);
+        }
+        let ops = [
+            (heap.clone(), 0usize, start, true, foreign),
+            (heap.clone(), 1usize, start + 32, true, foreign),
+        ];
+        assert!(h.mirror_expected_batch(&ops).is_empty());
+
+        assert!(!heap.mirrored.borrow().contains_key(&0));
+        assert!(heap.title_views.borrow().get(&0).is_none(), "drain_run must remove stale title_views");
+        assert!(!heap.typed_pending.borrow().has_slot_metadata(0), "drain_run must clear stale typed_pending");
+        assert!(heap.is_cleared_zero(0));
+        unsafe {
+            assert_eq!(addr_pages.ptr().cast::<[u32; 8]>().read(), [0; 8]);
+            assert_eq!(stride_pages.ptr().cast::<u32>().read(), 0);
+            assert_eq!(addr_pages.ptr().cast::<[u32; 8]>().add(1).read(), sentinel, "already_zeroed slot 1 must skip redundant store");
+        }
+        assert!(!heap.mirrored.borrow().contains_key(&1));
+        assert!(heap.is_cleared_zero(1));
+
+        // `mirror_record_typed` on non-VIEW_TAG (Foreign + Empty) must NOT lock VIEWS and must NOT
+        // pollute `ForeignMissCache` with `[0; 12]`.
+        let foreign2: [u8; 12] = [0xFE, 0xED, 0xFA, 0xCE, 4, 3, 2, 1, 9, 8, 7, 6];
+        crate::descriptor::VIEW_LOCKS.with(|n| n.set(0));
+        assert_eq!(h.mirror_record_typed(&heap, 2, foreign2, deps.0, deps.1, false), Ok(false));
+        assert_eq!(h.mirror_record_typed(&heap, 3, [0u8; 12], deps.0, deps.1, false), Ok(false));
+        assert_eq!(
+            crate::descriptor::VIEW_LOCKS.with(|n| n.get()),
+            0,
+            "non-VIEW_TAG records in mirror_record_typed must never acquire VIEWS.lock()"
+        );
+        assert!(h.foreign_miss_hit(&foreign2));
+        assert!(!h.foreign_miss_hit(&[0u8; 12]), "Empty [0; 12] must never pollute ForeignMissCache");
+        let _ = slots;
     }
 }
 

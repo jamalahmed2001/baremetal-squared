@@ -525,6 +525,23 @@ thread_local! {
     static TEST_BUMP_RESOURCES_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Maximum disjoint excluded runs allowed before skipping sub-interval clean certification.
+pub(super) const MAX_EXCLUDED_RUNS: usize = 512;
+
+/// Counts disjoint contiguous runs in a sorted slice of slot indices.
+#[inline]
+pub(super) fn excluded_run_count(sorted: &[usize]) -> usize {
+    let mut runs = 0usize;
+    let mut prev_end = 0usize;
+    for &idx in sorted {
+        if runs == 0 || idx > prev_end {
+            runs += 1;
+        }
+        prev_end = idx.saturating_add(1);
+    }
+    runs
+}
+
 /// Merge adjacent spans into `merged` (reused); skip sort when fewer than two spans.
 fn union_into(spans: &mut Vec<Range<usize>>, merged: &mut Vec<Range<usize>>) {
     merged.clear();
@@ -1058,7 +1075,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
                     let run_batch_slice =
-                        |slice: &[(usize, [u8; 12], Quick)], blocked: &mut Vec<Range<usize>>| {
+                        |slice: &[(usize, [u8; 12], Quick)],
+                         blocked: &mut Vec<Range<usize>>,
+                         drain: &mut Vec<(usize, [u8; 12], bool)>| {
                             let mut cursor = 0;
                             while cursor < slice.len() {
                                 let done = self.run_quick_batch_promoted(
@@ -1075,9 +1094,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     let (index, record, kind) = slice[cursor];
                                     // Cold/evicted `last_pool` stalls `quick_buffer`: resolve one
                                     // mapped buffer via `mirror_quick` to warm `last_pool` +
-                                    // `entry_cache` so remaining buffers in the pool batch cleanly.
+                                    // `entry_cache`, and route multi-mapping `span` / `own_buffer` /
+                                    // `title_alias` buffers through `drain_batch_srv` so they stay
+                                    // clean (`all_clean_fast`) instead of blocking the submission.
+                                    let buf_addr = match kind {
+                                        Quick::Buffer { addr, .. } => Some(addr),
+                                        _ => None,
+                                    };
                                     let warmed = drain_srv
-                                        && matches!(kind, Quick::Buffer { .. })
+                                        && buf_addr.is_some()
                                         && self.memory.generation() == dependencies.memory
                                         && self.resources_epoch.get() == dependencies.resources
                                         && matches!(
@@ -1096,6 +1121,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         if self.trace_mirrors {
                                             frame_time::count(Metric::Mirrors, 1);
                                         }
+                                    } else if drain_srv
+                                        && let Some(addr) = buf_addr
+                                        && (self.memory.mapping_at(addr).is_some()
+                                            || self.has_own_buffer(addr))
+                                    {
+                                        drain.push((index, record, promote_filter.wants(index)));
                                     } else {
                                         blocked.push(index..index + 1);
                                     }
@@ -1109,7 +1140,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .iter()
                             .any(|(_, _, k)| matches!(k, Quick::General | Quick::VerifyForeign))
                     {
-                        run_batch_slice(&quick, &mut scratch.blocked);
+                        run_batch_slice(&quick, &mut scratch.blocked, &mut scratch.drain);
                     } else {
                         // Sorted merge over typed slots (avoids per-entry binary_search).
                         let mut typed_i = 0usize;
@@ -1134,10 +1165,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         }
                         if !scratch.runnable.is_empty() {
-                            run_batch_slice(&scratch.runnable, &mut scratch.blocked);
+                            run_batch_slice(&scratch.runnable, &mut scratch.blocked, &mut scratch.drain);
                         }
                     }
                     if drain_srv && !scratch.drain.is_empty() {
+                        if scratch.drain.windows(2).any(|w| w[0].0 > w[1].0) {
+                            scratch.drain.sort_unstable_by_key(|&(idx, _, _)| idx);
+                        }
                         if self
                             .drain_batch_srv(heap, &scratch.drain, dependencies, &mut scratch.blocked)
                             .is_err()
@@ -1280,8 +1314,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             } else {
                 for pass in 0..2 {
-                    if pass == 1 && merge_blocked && scratch.ordered.len() <= 64 {
-                        // Mark every clean sub-interval around the few blocked/ordered slots so
+                    if pass == 1
+                        && merge_blocked
+                        && excluded_run_count(&scratch.ordered) <= MAX_EXCLUDED_RUNS
+                    {
+                        // Mark every clean sub-interval around the blocked/ordered runs so
                         // overlapping draws only scan the exact blocked slot(s) via `gaps`.
                         self.mark_clean_excluding(
                             heap.start, identity, &scratch.merged, &scratch.ordered, mark_deps,
@@ -1340,8 +1377,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.batch_guest_scratch.replace(scratch);
     }
 
-    /// Marks every clean sub-interval of `spans` excluding sorted `excluded` indices so any
-    /// overlapping draw's `clean_tables.gaps` visits only the excluded slot(s).
+    /// Marks every clean sub-interval of `spans` excluding sorted `excluded` indices (coalescing
+    /// contiguous excluded slots into runs) so overlapping draws' `clean_tables.gaps` visits only
+    /// the excluded slot(s).
     pub(super) fn mark_clean_excluding(
         &self,
         heap_start: u64,
@@ -1353,12 +1391,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for span in spans {
             let mut cur = span.start;
             let first = excluded.partition_point(|&i| i < span.start);
-            for &bad in &excluded[first..] {
-                if bad >= span.end { break; }
-                if cur < bad { self.clean_tables.mark((heap_start, identity, cur, bad), deps); }
-                cur = bad + 1;
+            let slice = &excluded[first..];
+            let mut j = 0;
+            while j < slice.len() {
+                let bad_start = slice[j];
+                if bad_start >= span.end {
+                    break;
+                }
+                if cur < bad_start {
+                    self.clean_tables.mark((heap_start, identity, cur, bad_start), deps);
+                }
+                let mut bad_end = bad_start + 1;
+                j += 1;
+                while j < slice.len() && slice[j] <= bad_end {
+                    bad_end = slice[j] + 1;
+                    j += 1;
+                }
+                cur = bad_end.min(span.end);
             }
-            if cur < span.end { self.clean_tables.mark((heap_start, identity, cur, span.end), deps); }
+            if cur < span.end {
+                self.clean_tables.mark((heap_start, identity, cur, span.end), deps);
+            }
         }
     }
 
@@ -4358,6 +4411,162 @@ mod tests {
         assert_eq!(
             heap.mirrored.borrow().get(&1).map(|s| s.epoch.get()),
             Some(stale_deps.resources + 1)
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_drains_multi_pool_span_and_own_buffer_keeping_all_clean_fast() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+
+        // Two adjacent 64 KiB pools so a buffer at 0x7100_F000..0x7101_1000 requires a stitched span.
+        let p0 = vec![0u8; 65536].into_boxed_slice();
+        let p1 = vec![0u8; 65536].into_boxed_slice();
+        host.memory.mapped(
+            0x7100_0000,
+            65536,
+            &PoolInfo { id: 10, base: p0.as_ptr() as usize, len: 65536, memory_entry: None },
+            0,
+        );
+        host.memory.mapped(
+            0x7101_0000,
+            65536,
+            &PoolInfo { id: 11, base: p1.as_ptr() as usize, len: 65536, memory_entry: None },
+            0,
+        );
+        // Host-memory own_buffer outside the pool table.
+        let mut own_backing = vec![0u8; 4096].into_boxed_slice();
+        let own_va = own_backing.as_mut_ptr() as u64;
+        host.register_own_buffer(0x0000_0001_0000_0000usize, own_va, own_backing.len() as u64);
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 8;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+        record(heap.start, View::Constant(0x7100_0000, 256)); // single-pool
+        record(heap.start + 32, View::Constant(0x7100_F000, 0x2000)); // 2-pool span
+        record(heap.start + 64, View::Constant(own_va, 512)); // own_buffer
+        record(heap.start + 96, View::Constant(0x7101_0400, 256)); // second pool
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let check = host.batch_tables(&[&list]);
+        let deps = host.batch_dependencies();
+        let id = Rc::as_ptr(&heap).cast::<()>();
+        assert!(
+            check.all_clean_fast,
+            "multi-pool span + own_buffer must drain cleanly and keep all_clean_fast"
+        );
+        assert!(host.clean_tables.is_clean((heap.start, id, 0, N), deps));
+        assert!(heap.heap.borrow().contains_key(&0));
+        assert!(heap.heap.borrow().contains_key(&1), "2-pool span slot must be mirrored");
+        assert!(heap.heap.borrow().contains_key(&2), "own_buffer slot must be mirrored");
+        assert!(heap.heap.borrow().contains_key(&3));
+        assert!(heap.spanned.borrow().get(&1).is_some());
+        let _ = (slots, p0, p1, own_backing);
+    }
+
+    #[test]
+    fn mark_clean_excluding_coalesces_contiguous_runs_past_64_slots() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        // Unit check of `excluded_run_count`.
+        assert_eq!(excluded_run_count(&[]), 0);
+        assert_eq!(excluded_run_count(&[5]), 1);
+        assert_eq!(excluded_run_count(&[5, 6, 7, 8]), 1);
+        assert_eq!(excluded_run_count(&[5, 6, 10, 11, 12, 20]), 3);
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7100_0000,
+            65536,
+            &PoolInfo { id: 1, base: 0x3100_0000, len: 65536, memory_entry: None },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 256;
+        let mut slots = vec![0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+        // 80 contiguous unmapped slots (50..130, strictly > old 64-slot cap) surrounded by mapped CBVs.
+        for i in 0..N {
+            let addr = if (50..130).contains(&i) {
+                0x8000_0000 + (i as u64) * 256
+            } else {
+                0x7100_0000 + ((i % 64) as u64) * 256
+            };
+            record(heap.start + (i as u64) * 32, View::Constant(addr, 256));
+        }
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let _check = host.batch_tables(&[&list]);
+        let deps = host.batch_dependencies();
+        let id = Rc::as_ptr(&heap).cast::<()>();
+        assert!(host.clean_tables.is_clean((heap.start, id, 0, 50), deps));
+        assert!(host.clean_tables.is_clean((heap.start, id, 130, N), deps));
+        assert_eq!(
+            host.clean_tables.gaps((heap.start, id, 0, N), deps),
+            vec![(50, 130)],
+            "80 contiguous blocked slots (> 64) must coalesce into 1 run and keep sub-intervals clean"
         );
         let _ = slots;
     }
