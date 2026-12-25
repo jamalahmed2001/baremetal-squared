@@ -2184,11 +2184,23 @@ impl Wave {
                     let cached = buf.gpu.load(std::sync::atomic::Ordering::Relaxed);
                     let gpu = if cached != 0 { cached } else { buf.buf.gpuAddress() };
                     let len = buf.buf.length() as u64;
-                    let Some(span) = (gpu != 0 && len != 0).then(|| resolve(gpu, len)).flatten() else {
+                    if gpu == 0 || len == 0 {
                         return false;
-                    };
-                    self.push_span(Access { start: span.start, end: span.end, writes, pool_pairs: false }, keep_raw);
-                    true
+                    }
+                    if let Some(span) = resolve(gpu, len) {
+                        self.push_span(
+                            Access { start: span.start, end: span.end, writes, pool_pairs: false },
+                            keep_raw,
+                        );
+                        true
+                    } else {
+                        metal.compute_pool_ranges.for_each_resolved(gpu, len, |span| {
+                            self.push_span(
+                                Access { start: span.start, end: span.end, writes, pool_pairs: false },
+                                keep_raw,
+                            );
+                        })
+                    }
                 });
             if !resolved_all {
                 self.unknown |= if writes { WHOLE_BUFFER } else { WHOLE_BUFFER_READ };
@@ -2293,21 +2305,32 @@ impl Wave {
                 if gpu == 0 || metadata == 0 {
                     continue;
                 }
-                // Linear physical-page pools may carry unbounded (`0xFFFF_FFFF`) or page-rounded
-                // view sizes past the `MTLBuffer` end; clamping `[gpu, (gpu+len).min(end))` into a
-                // tracked linear pool is sound because Metal bounds the `MTLBuffer` at `end`, while
-                // stitched/aliased buffers (`gpu` outside tracked pools) stay fail-closed (`None`).
+                // Linear physical-page pools and stitched `wrap_title_span` buffers may carry
+                // unbounded (`0xFFFF_FFFF`) or page-rounded view sizes past the `MTLBuffer` end;
+                // clamping `[gpu, (gpu+len).min(end))` into tracked linear or fully-covered stitched
+                // pieces is sound because Metal bounds the `MTLBuffer` at `end`, while unmapped
+                // stitched holes and untracked alias/host buffers stay fail-closed (`None`).
                 // Read-only misses degrade soundly to `WHOLE_BUFFER_READ`; writable misses stay
                 // fail-closed `HEAP_UNKNOWN`.
-                let span = if let Some(span) = resolve(gpu, metadata) {
-                    span
-                } else if let Some(span) = metal.compute_pool_ranges.resolve_clamped(gpu, metadata) {
-                    if writes
+                if let Some(span) = resolve(gpu, metadata) {
+                    self.push_span(
+                        Access { start: span.start, end: span.end, writes, pool_pairs: false },
+                        keep_raw,
+                    );
+                } else if let Some(clamped) =
+                    metal.compute_pool_ranges.for_each_resolved_with_clamp(gpu, metadata, |span| {
+                        self.push_span(
+                            Access { start: span.start, end: span.end, writes, pool_pairs: false },
+                            keep_raw,
+                        );
+                    })
+                {
+                    if clamped
+                        && writes
                         && let Some(diag) = diag.as_deref_mut()
                     {
                         diag.br_past_end += 1;
                     }
-                    span
                 } else {
                     if !writes {
                         self.unknown |= WHOLE_BUFFER_READ;
@@ -2317,11 +2340,7 @@ impl Wave {
                         diag.br_no_pool += 1;
                     }
                     return Err(HeapUnkReason::BufResolve);
-                };
-                self.push_span(
-                    Access { start: span.start, end: span.end, writes, pool_pairs: false },
-                    keep_raw,
-                );
+                }
             } else if gpu == 0 {
                 // DXIL-proven buffer-only shaders (`shader_proven_no_texture_hazard`) contain zero
                 // texture/typed ops, so unused texture slots in a shared descriptor table cannot
@@ -2362,20 +2381,31 @@ impl Wave {
                 }
                 // Typed buffer view `[gpu, tex_id, size | (skip << 32)]`: `write_typed_buffer`
                 // clamps `MTLTextureTypeTextureBuffer` width to `buffer.len` while storing the
-                // original `size`, so clamping inside a tracked linear pool via `resolve_clamped`
-                // is exact; untracked read-only misses degrade soundly to `WHOLE_BUFFER_READ`,
-                // writable misses stay fail-closed `HEAP_UNKNOWN`.
+                // original `size`, so clamping inside tracked linear or stitched buffers via
+                // `for_each_resolved_with_clamp` is exact; untracked read-only misses degrade
+                // soundly to `WHOLE_BUFFER_READ`, writable misses stay fail-closed `HEAP_UNKNOWN`.
                 let byte_len = u64::from(metadata as u32);
                 if byte_len != 0 {
-                    let span = if let Some(span) = resolve(gpu, byte_len) {
-                        span
-                    } else if let Some(span) = metal.compute_pool_ranges.resolve_clamped(gpu, byte_len) {
-                        if writes
+                    if let Some(span) = resolve(gpu, byte_len) {
+                        self.push_span(
+                            Access { start: span.start, end: span.end, writes, pool_pairs: false },
+                            keep_raw,
+                        );
+                    } else if let Some(clamped) = metal
+                        .compute_pool_ranges
+                        .for_each_resolved_with_clamp(gpu, byte_len, |span| {
+                            self.push_span(
+                                Access { start: span.start, end: span.end, writes, pool_pairs: false },
+                                keep_raw,
+                            );
+                        })
+                    {
+                        if clamped
+                            && writes
                             && let Some(diag) = diag.as_deref_mut()
                         {
                             diag.br_past_end += 1;
                         }
-                        span
                     } else {
                         if !writes {
                             self.unknown |= WHOLE_BUFFER_READ;
@@ -2385,11 +2415,7 @@ impl Wave {
                             diag.br_no_pool += 1;
                         }
                         return Err(HeapUnkReason::TypedResolve);
-                    };
-                    self.push_span(
-                        Access { start: span.start, end: span.end, writes, pool_pairs: false },
-                        keep_raw,
-                    );
+                    }
                 }
             }
         }
@@ -2400,30 +2426,40 @@ impl Wave {
             .into_iter()
             .chain(d.count.map(|(b, at, _)| (b, at, 4)))
         {
-            let Some(span) = resolve(metal.gpu_address(buffer, at), len) else {
+            let gpu = metal.gpu_address(buffer, at);
+            if let Some(span) = resolve(gpu, len) {
+                self.push_span(
+                    Access { start: span.start, end: span.end, writes: false, pool_pairs: false },
+                    keep_raw,
+                );
+            } else if !metal.compute_pool_ranges.for_each_resolved(gpu, len, |span| {
+                self.push_span(
+                    Access { start: span.start, end: span.end, writes: false, pool_pairs: false },
+                    keep_raw,
+                );
+            }) {
                 return Err(HeapUnkReason::Indirect);
-            };
-            self.push_span(
-                Access { start: span.start, end: span.end, writes: false, pool_pairs: false },
-                keep_raw,
-            );
+            }
         }
-        // Root CBVs are strictly read-only: non-pool / upload / stitched buffers degrade soundly
+        // Root CBVs are strictly read-only: non-pool / upload / unmapped buffers degrade soundly
         // to `WHOLE_BUFFER_READ` (conflicting with every buffer writer) instead of `HEAP_UNKNOWN`.
         for &(gpu, max_len) in access.root_cbv_reads {
-            let Some(span) = metal.compute_pool_ranges.resolve_clamped(gpu, max_len) else {
+            if !metal
+                .compute_pool_ranges
+                .for_each_resolved_clamped(gpu, max_len, |span| {
+                    self.push_span(
+                        Access {
+                            start: span.start,
+                            end: span.end,
+                            writes: false,
+                            pool_pairs: false,
+                        },
+                        keep_raw,
+                    );
+                })
+            {
                 self.unknown |= WHOLE_BUFFER_READ;
-                continue;
-            };
-            self.push_span(
-                Access {
-                    start: span.start,
-                    end: span.end,
-                    writes: false,
-                    pool_pairs: false,
-                },
-                keep_raw,
-            );
+            }
         }
         Ok(())
     }
@@ -2934,11 +2970,17 @@ fn plan_with_mode_scratch<'d, 'r>(
                 };
                 translated_targets.clear();
                 let ok = raw.iter().all(|&(lo, hi)| {
-                    let Some(span) = hi.checked_sub(lo).filter(|&n| n > 0).and_then(|n| resolve(lo, n)) else {
+                    let Some(n) = hi.checked_sub(lo).filter(|&n| n > 0) else {
                         return false;
                     };
-                    translated_targets.push((span.start, span.end));
-                    true
+                    if let Some(span) = resolve(lo, n) {
+                        translated_targets.push((span.start, span.end));
+                        true
+                    } else {
+                        metal.compute_pool_ranges.for_each_resolved(lo, n, |span| {
+                            translated_targets.push((span.start, span.end));
+                        })
+                    }
                 });
                 check(ok.then_some(translated_targets.as_slice()));
             });
@@ -6732,12 +6774,18 @@ fn plan_wave_dag<'d, 'r>(
                 .into_iter()
                 .chain(d.count.map(|(b, a, _)| (b, a, 4u64)))
             {
-                if let Some(span) = resolve(metal.gpu_address(buf, at), len) {
-                    if trace_dag {
+                let gpu = metal.gpu_address(buf, at);
+                if let Some(span) = resolve(gpu, len) {
+                    if trace_dag && (ind_len as usize) < 2 {
                         dag.indirect_spans[i][ind_len as usize] = (span.start, span.end);
                         ind_len += 1;
                     }
-                } else {
+                } else if !metal.compute_pool_ranges.for_each_resolved(gpu, len, |span| {
+                    if trace_dag && (ind_len as usize) < 2 {
+                        dag.indirect_spans[i][ind_len as usize] = (span.start, span.end);
+                        ind_len += 1;
+                    }
+                }) {
                     ind_unresolved = true;
                 }
             }
@@ -24447,5 +24495,254 @@ mod tests {
         );
         drop(_war_guard);
         assert_ordered_with_barrier(&p_war, war_ptrs[1], war_ptrs[2], "TitleBuffers([B]) must preserve RAW_BINDLESS -> B WAR");
+    }
+
+    #[test]
+    fn compute_wave_dag_tracks_stitched_title_spans_cross_representation_and_holes() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_compute_wave_dag_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+        set_compute_wave_dag_for_test(Some(true));
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+
+        // Three physical 64 KiB pool regions (`pool_a`, `pool_b`, `pool_c`).
+        const PAGE_64K: usize = 0x1_0000;
+        let reg_a = crate::mem::Region::new(PAGE_64K, Option::None).unwrap();
+        let reg_b = crate::mem::Region::new(PAGE_64K, Option::None).unwrap();
+        let reg_c = crate::mem::Region::new(PAGE_64K, Option::None).unwrap();
+        let pool_a = metal.wrap_title_memory(reg_a.ptr, PAGE_64K).unwrap();
+        let pool_b = metal.wrap_title_memory(reg_b.ptr, PAGE_64K).unwrap();
+        let pool_c = metal.wrap_title_memory(reg_c.ptr, PAGE_64K).unwrap();
+
+        // Stitched buffer over `(pool_a[0..64K], pool_b[0..64K])` (2 pieces, 128 KiB total).
+        let (stitched, stitched_base) = metal
+            .wrap_title_span(
+                PAGE_64K * 2,
+                &[(0, reg_a.ptr, PAGE_64K), (PAGE_64K, reg_b.ptr, PAGE_64K)],
+            )
+            .unwrap();
+        // Stitched buffer with an unmapped 64 KiB hole in `[64K..128K)`.
+        let (holed, holed_base) = metal
+            .wrap_title_span(
+                PAGE_64K * 3,
+                &[(0, reg_a.ptr, PAGE_64K), (PAGE_64K * 2, reg_b.ptr, PAGE_64K)],
+            )
+            .unwrap();
+
+        // 1. Direct `PoolRanges` verification: full stitched span resolves to BOTH canonical backing spans.
+        let stitched_gpu = metal.gpu_address(&stitched, stitched_base);
+        let mut resolved = Vec::new();
+        assert!(metal.compute_pool_ranges.for_each_resolved_clamped(
+            stitched_gpu,
+            (PAGE_64K * 2) as u64,
+            |r| resolved.push(r),
+        ));
+        let span_a = (reg_a.ptr as u64)..((reg_a.ptr as u64) + PAGE_64K as u64);
+        let span_b = (reg_b.ptr as u64)..((reg_b.ptr as u64) + PAGE_64K as u64);
+        assert_eq!(resolved, vec![span_a.clone(), span_b.clone()]);
+        // Single-piece slice still hits fast `resolve`; multi-piece returns `None` from `resolve`.
+        assert_eq!(
+            metal.compute_pool_ranges.resolve(stitched_gpu, PAGE_64K as u64),
+            Some(span_a.clone())
+        );
+        assert_eq!(
+            metal.compute_pool_ranges.resolve(stitched_gpu, (PAGE_64K * 2) as u64),
+            Option::None
+        );
+
+        // Bind slots:
+        // 0: stitched raw (full 128 KiB across pool_a + pool_b)
+        // 1: pool_a linear raw (64 KiB)
+        // 2: pool_b linear raw (64 KiB)
+        // 3: pool_c linear raw (64 KiB, disjoint from stitched)
+        // 4: stitched typed UAV (oversized `u32::MAX` across pool_a + pool_b)
+        // 5: holed stitched raw (full 192 KiB across the unmapped [64K..128K) hole)
+        // 6: holed stitched raw (first 64 KiB strictly inside mapped piece 0)
+        metal.write_buffer(&heap, 0, &stitched, stitched_base, (PAGE_64K * 2) as u32);
+        metal.write_buffer(&heap, 1, &pool_a, pool_a.base, PAGE_64K as u32);
+        metal.write_buffer(&heap, 2, &pool_b, pool_b.base, PAGE_64K as u32);
+        metal.write_buffer(&heap, 3, &pool_c, pool_c.base, PAGE_64K as u32);
+        assert!(metal.write_typed_buffer(
+            &heap,
+            4,
+            &stitched,
+            stitched_base,
+            u32::MAX,
+            Format::R32Uint,
+            true,
+        ));
+        metal.write_buffer(&heap, 5, &holed, holed_base, (PAGE_64K * 3) as u32);
+        metal.write_buffer(&heap, 6, &holed, holed_base, PAGE_64K as u32);
+
+        const W_STITCH: [HeapRange; 1] = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        const R_A: [HeapRange; 1] = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        const W_A: [HeapRange; 1] = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        const R_B: [HeapRange; 1] = [HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false }];
+        const W_B: [HeapRange; 1] = [HeapRange { start: 2, end: 3, writes: true, fragment: false, pool_pairs: false }];
+        const W_C: [HeapRange; 1] = [HeapRange { start: 3, end: 4, writes: true, fragment: false, pool_pairs: false }];
+        const R_C: [HeapRange; 1] = [HeapRange { start: 3, end: 4, writes: false, fragment: false, pool_pairs: false }];
+        const W_STITCH_TYPED: [HeapRange; 1] = [HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false }];
+        const W_HOLED_ALL: [HeapRange; 1] = [HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false }];
+        const W_HOLED_P0: [HeapRange; 1] = [HeapRange { start: 6, end: 7, writes: true, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges: &'static [HeapRange], reads_typed: bool, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: !reads_typed,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
+
+        // Exact multi-piece stitched raw UAV resolves cleanly with zero `br_past_end` and zero `br_no_pool`.
+        let mut w = Wave::default();
+        let mut diag = BufResolveDiag::default();
+        let d_w_stitch = mk(&p1, &W_STITCH, false, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_w_stitch, false, false, true, &resolve, Some(&mut diag)),
+            Option::None
+        );
+        assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 0, br_no_pool: 0 });
+        w.finish();
+
+        // Oversized typed UAV on stitched buffer resolves via clamped path and counts `br_past_end: 1`.
+        let mut w_typed = Wave::default();
+        diag = BufResolveDiag::default();
+        let d_w_stitch_typed = mk(&p1, &W_STITCH_TYPED, true, BarrierBefore::None);
+        assert_eq!(
+            w_typed.add_with_aliasing_diag(&metal, &d_w_stitch_typed, false, false, true, &resolve, Some(&mut diag)),
+            Option::None
+        );
+        assert_eq!(w_typed.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 1, br_no_pool: 0 });
+
+        // 2. Cross-representation hazard detection: writing stitched `(pool_a, pool_b)` MUST
+        //    conflict (keep barrier) with linear reads/writes on BOTH `pool_a` AND `pool_b`!
+        for (label, second_range) in [
+            ("RAW pool_a", &R_A as &[HeapRange]),
+            ("WAW pool_a", &W_A as &[HeapRange]),
+            ("RAW pool_b", &R_B as &[HeapRange]),
+            ("WAW pool_b", &W_B as &[HeapRange]),
+        ] {
+            let pair = [
+                mk(&p1, &W_STITCH, false, BarrierBefore::None),
+                mk(&p2, second_range, false, BarrierBefore::Title),
+            ];
+            let (planned, _) = plan_with_mode(
+                &metal,
+                &pair,
+                true,
+                true,
+                DependencyMode::Elide,
+                dispatch_unbounded_buffers,
+                resolve,
+            );
+            assert!(
+                planned.active[1].1.is_set(),
+                "{label}: stitched write must conflict with linear pool access"
+            );
+        }
+
+        // 3. Disjoint wave collapse in `plan_wave_dag`:
+        //    `[W_stitched(A,B), R_pool_b (Title), W_pool_c (Title), R_pool_c (Title)]`
+        //    -> Level 0: `[W_stitched, W_pool_c]`, Level 1: `[R_pool_b, R_pool_c]` (3 -> 1 barrier!).
+        let interleaved = [
+            mk(&p1, &W_STITCH, false, BarrierBefore::None),
+            mk(&p2, &R_B, false, BarrierBefore::Title),
+            mk(&p1, &W_C, false, BarrierBefore::Title),
+            mk(&p2, &R_C, false, BarrierBefore::Title),
+        ];
+        let orig: Vec<usize> = interleaved.iter().map(|d| std::ptr::from_ref(d) as usize).collect();
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &interleaved,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            resolve,
+        );
+        assert_eq!(
+            planned.active.iter().map(|(d, _)| std::ptr::from_ref(*d) as usize).collect::<Vec<_>>(),
+            vec![orig[0], orig[2], orig[1], orig[3]],
+            "stitched UAV over (pool_a, pool_b) must levelize alongside disjoint pool_c"
+        );
+        assert_eq!(
+            planned.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            vec![BarrierBefore::None, BarrierBefore::None, BarrierBefore::Title, BarrierBefore::None]
+        );
+
+        // 4. Stitched buffer with an unmapped hole MUST fail closed (`HEAP_UNKNOWN`, `br_no_pool: 1`)
+        //    when accessed across the hole, while strictly mapped piece 0 resolves cleanly.
+        w.clear();
+        diag = BufResolveDiag::default();
+        let d_holed_all = mk(&p1, &W_HOLED_ALL, false, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_holed_all, false, false, true, &resolve, Some(&mut diag)),
+            Some(HeapUnkReason::BufResolve)
+        );
+        assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+        assert_eq!(diag, BufResolveDiag { br_meta_hi: 0, br_past_end: 0, br_no_pool: 1 });
+
+        w.clear();
+        diag = BufResolveDiag::default();
+        let d_holed_p0 = mk(&p1, &W_HOLED_P0, false, BarrierBefore::None);
+        assert_eq!(
+            w.add_with_aliasing_diag(&metal, &d_holed_p0, false, false, true, &resolve, Some(&mut diag)),
+            Option::None
+        );
+        assert_eq!(w.unknown & HEAP_UNKNOWN, 0);
+
+        // 5. Dropping the stitched `Buffer` removes its entry from `PoolRanges`.
+        drop(stitched);
+        resolved.clear();
+        assert!(!metal.compute_pool_ranges.for_each_resolved_clamped(
+            stitched_gpu,
+            (PAGE_64K * 2) as u64,
+            |r| resolved.push(r),
+        ));
+        assert!(resolved.is_empty());
+        assert_eq!(
+            metal.compute_pool_ranges.resolve(stitched_gpu, PAGE_64K as u64),
+            Option::None
+        );
     }
 }
