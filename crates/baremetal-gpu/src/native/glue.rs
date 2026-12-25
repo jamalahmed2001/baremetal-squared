@@ -2200,7 +2200,7 @@ fn spawn_submit_fifo(name: &str, capacity: usize) -> Option<Fifo<Queued>> {
 
 /// Deep enough to absorb bursts of submissions + signals during a 15-30 ms `pump()` sweep without
 /// blocking guest CPU threads inside `submit_enqueue` (48 overflowed to depth 58 on heavy scenes).
-const SUBMIT_QUEUE: usize = 256;
+const SUBMIT_QUEUE: usize = 64;
 
 static SUBMIT_WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
 
@@ -11358,7 +11358,7 @@ fn pump_offlock_flush_defers_while_submit_active_and_wakes_for_fence_waiter() {
 #[cfg(test)]
 #[test]
 fn submit_queue_capacity_and_open_batch_flush_gating() {
-    assert_eq!(SUBMIT_QUEUE, 256);
+    assert_eq!(SUBMIT_QUEUE, 64);
 
     // No polling head -> never force-flush without pump.
     assert!(!should_flush_open_batches_without_pump(false, 0, false, false));
