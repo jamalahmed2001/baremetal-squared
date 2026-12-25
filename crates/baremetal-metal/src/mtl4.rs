@@ -34,19 +34,18 @@ pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 160;
 /// Any single pass exceeding remaining headroom still succeeds via `tlab_alloc_or_overflow`.
 pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 64 * 1024;
 /// Default idle delay (µs) before the watchdog auto-flushes an open batched CB.
-const DEFAULT_BATCH_WAIT_US: u64 = 3_500;
+/// Tuned to 800 µs (v768a proved 3.5 ms added ~9 ms of GPU watchdog bubble on `wd_idle`).
+const DEFAULT_BATCH_WAIT_US: u64 = 800;
 /// Max wall-clock age before the background watchdog auto-flushes an open batched CB.
-const OPEN_BATCH_MAX_AGE_US: u64 = 12_000;
+const OPEN_BATCH_MAX_AGE_US: u64 = 4_000;
 /// Slightly tighter idle/age caps (µs) when an open batched CB carries `owed_fills` (`WriteValue`),
-/// so even a bare lifted x86-64 CPU spin-loop sees the fill promptly without splitting batches
-/// across 0.5–2 ms mid-frame CPU prep gaps (`WaitForMemory`/`ValueWait`/`wait`/`present`/`bvh`
-/// already call `flush_mtl4_open_batches_now()` at 0 µs).
-const OPEN_BATCH_OWED_FILL_WAIT_US: u64 = 2_500;
-const OPEN_BATCH_OWED_FILL_MAX_AGE_US: u64 = 10_000;
+/// avoiding multi-ms GPU idle bubbles while coalescing back-to-back submits (`WaitForMemory`/
+/// `ValueWait`/`wait`/`present`/`bvh` already call `flush_mtl4_open_batches_now()` at 0 µs).
+const OPEN_BATCH_OWED_FILL_WAIT_US: u64 = 500;
+const OPEN_BATCH_OWED_FILL_MAX_AGE_US: u64 = 2_500;
 /// Idle threshold (µs) before a CPU `completed(&fence)` poller auto-flushes an open batched CB
-/// carrying a pending signal for that fence (prevents `in_flight=0` stalls without splitting
-/// mid-frame `waits.retain` / timer-thread `GetCompletedValue()` queries).
-pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 3_000;
+/// carrying a pending signal for that fence.
+pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 500;
 /// Prune dead (`retainCount == 1`) allocations from sticky `extra_set` when entries reach this cap
 /// even if `evicted_gen` did not bump (e.g. raw `MTLBuffer`/`MTLTexture` without `Alive`).
 const EXTRA_SET_PRUNE_THRESHOLD: usize = 256;
@@ -6405,12 +6404,12 @@ mod tests {
             age_fill,
             Duration::from_micros(OPEN_BATCH_OWED_FILL_MAX_AGE_US)
         );
-        assert!(OPEN_BATCH_OWED_FILL_WAIT_US >= 2_000 && OPEN_BATCH_OWED_FILL_WAIT_US < DEFAULT_BATCH_WAIT_US);
-        assert!(OPEN_BATCH_OWED_FILL_MAX_AGE_US >= 8_000 && OPEN_BATCH_OWED_FILL_MAX_AGE_US < OPEN_BATCH_MAX_AGE_US);
+        assert!(OPEN_BATCH_OWED_FILL_WAIT_US >= 400 && OPEN_BATCH_OWED_FILL_WAIT_US < DEFAULT_BATCH_WAIT_US);
+        assert!(OPEN_BATCH_OWED_FILL_MAX_AGE_US >= 2_000 && OPEN_BATCH_OWED_FILL_MAX_AGE_US < OPEN_BATCH_MAX_AGE_US);
 
         // Smaller user override stays respected even with owed_fills.
-        let (w_small, _) = effective_batch_deadlines(true, 500, OPEN_BATCH_MAX_AGE_US);
-        assert_eq!(w_small, Duration::from_micros(500));
+        let (w_small, _) = effective_batch_deadlines(true, 250, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_small, Duration::from_micros(250));
 
         // Immediate flush (0 µs) stays 0 µs even with owed_fills.
         let (w_now, _) = effective_batch_deadlines(true, 0, OPEN_BATCH_MAX_AGE_US);
