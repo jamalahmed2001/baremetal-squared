@@ -466,6 +466,16 @@ impl<S> Held<S> {
         })
     }
 
+    /// True only when a queue head is actually blocked on a GPU memory `ValueWait`
+    /// (`Item::Segment(_, waits)` with `!waits.is_empty()`), which requires buffered
+    /// `OpenBatch` `BlitOp::Fill` (`WriteValue`) writes to be committed to become visible.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_value_wait_head(&self) -> bool {
+        self.queues.iter().any(|(_, items)| {
+            matches!(items.front(), Some((Item::Segment(_, waits), _, _)) if !waits.is_empty())
+        })
+    }
+
     /// Returns every non-empty queue head's `(token, target)` ONLY when every non-empty queue
     /// head is a pure [`Item::FenceWait`]. Returns `None` when empty or when any queue head is a
     /// `Segment` (`ValueWait`), `Signal`, or `Present` (fail-closed: caller must take `TITLE`).
@@ -575,6 +585,17 @@ mod tests {
         assert!(!held.has_polling_head(), "the segment waits behind the fence");
         held.push(2, Item::Signal(10, 0));
         assert!(held.has_polling_head(), "an ordered action can retry without GPU completion");
+        assert!(!held.has_value_wait_head(), "Signal/Action is not a GPU memory ValueWait");
+        held.push(3, Item::Segment((), Vec::new()));
+        assert!(!held.has_value_wait_head(), "ready Segment without waits is not a ValueWait");
+        held.push(4, Item::Segment((), vec![ValueWait {
+            address: 0x1000,
+            bytes: 4,
+            mask: u64::MAX,
+            reference: 1,
+            comparison: EQUAL,
+        }]));
+        assert!(held.has_value_wait_head(), "Segment with ValueWait must report true");
     }
 
     #[test]

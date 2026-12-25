@@ -1561,10 +1561,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.held.is_empty() || self.host.holds_fills() {
             (self.handles.pause)();
         }
-        #[cfg(target_os = "macos")]
-        if self.held.has_polling_head() && baremetal_metal::has_any_mtl4_open_batch() {
-            baremetal_metal::flush_mtl4_open_batches_now();
-        }
+        // Only flush open Metal 4 batches after `pump_coalesced` if a queue head is still
+        // genuinely blocked on a GPU memory `ValueWait` (never pre-flush on ready Segments/Signals,
+        // which shattered every `OpenBatch` into ~1.19 submits/CB across 41k flushes).
         self.host.pay_held_fills();
         if self.held.is_empty() {
             if !self.prepared_held.is_empty() {
@@ -2429,7 +2428,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         *actions = actions_cell.into_inner();
         *queues = queues_cell.into_inner();
         #[cfg(target_os = "macos")]
-        if held.has_polling_head() && baremetal_metal::has_any_mtl4_open_batch() {
+        if held.has_value_wait_head() && baremetal_metal::has_any_mtl4_open_batch() {
             baremetal_metal::flush_mtl4_open_batches_now();
         }
         stats.waited += done.waited.len() as u64;

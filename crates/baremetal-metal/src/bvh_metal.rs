@@ -3794,9 +3794,9 @@ impl crate::metal::Metal {
         if crate::gfx::async_encode::mtl4_async_enabled() {
             crate::gfx::async_encode::drain();
         }
-        if crate::mtl4::has_any_open_batch() {
-            crate::mtl4::flush_mtl4_open_batches_now();
-        }
+        // Only flush `queue`'s open batch before signaling `pre_build_event` on `queue`
+        // (unrelated Metal 4 queues do not need to split their open batches here).
+        crate::gfx::flush_mtl4_open_batch_on_queue(queue);
         match queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
             crate::metal::SignalEventOutcome::Signaled => {
                 cache.pre_build_serial = next;
