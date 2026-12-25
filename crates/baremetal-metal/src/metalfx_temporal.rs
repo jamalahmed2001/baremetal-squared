@@ -12,7 +12,7 @@
 //! is encoded. MetalFX does not need the same texture objects every frame, only ones that match.
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLFence, MTLPixelFormat, MTLResource,
     MTLStorageMode, MTLTexture, MTLTextureUsage,
@@ -68,53 +68,138 @@ pub struct TemporalScaler {
     desc: TemporalDesc,
 }
 
+/// Builds a validated `MTLFXTemporalScalerDescriptor` for `desc` on `dev`.
+fn build_descriptor(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    desc: &TemporalDesc,
+) -> Result<Retained<MTLFXTemporalScalerDescriptor>, String> {
+    // SAFETY: class methods taking the device (the scale range: macOS 14.4 and later).
+    let (supported, scales) = unsafe {
+        (
+            MTLFXTemporalScalerDescriptor::supportsDevice(dev),
+            [
+                MTLFXTemporalScalerDescriptor::supportedInputContentMinScaleForDevice(dev),
+                MTLFXTemporalScalerDescriptor::supportedInputContentMaxScaleForDevice(dev),
+            ],
+        )
+    };
+    if !supported {
+        return Err(format!(
+            "MetalFX temporal scaling does not support {}",
+            dev.name()
+        ));
+    }
+    // MetalFX makes textures of these sizes and aborts the process (no nil) on a size
+    // Metal refuses, so they are checked first.
+    sizes(desc, scales)?;
+    // SAFETY: the descriptor's own setters, on a fresh descriptor, with sizes Metal can make
+    // textures of; MetalFX returns nil for formats it rejects.
+    let d = unsafe {
+        let d = MTLFXTemporalScalerDescriptor::new();
+        d.setColorTextureFormat(desc.color);
+        d.setDepthTextureFormat(desc.depth);
+        d.setMotionTextureFormat(desc.motion);
+        d.setOutputTextureFormat(desc.output_format);
+        d.setInputWidth(desc.input[0]);
+        d.setInputHeight(desc.input[1]);
+        d.setOutputWidth(desc.output[0]);
+        d.setOutputHeight(desc.output[1]);
+        d.setAutoExposureEnabled(desc.auto_exposure);
+        // Compile the upscaler now rather than in the background. A world run aborted
+        // making a scaler on a title thread (MPSGraph: "device may not be nil") while
+        // MetalFX's background prewarm for an earlier scaler ran on a GCD thread: a race
+        // between the two is the lead (#745). Apple's header says the output is the same
+        // either way; the cost is a one-off wait here.
+        d.setRequiresSynchronousInitialization(true);
+        d
+    };
+    Ok(d)
+}
+
+/// Validates every texture of `frame` against `desc` and `usage`.
+fn check_frame(
+    d: &TemporalDesc,
+    usage: [MTLTextureUsage; 4],
+    frame: &TemporalFrame<'_>,
+) -> Result<(), String> {
+    let [color, depth, motion, output] = usage;
+    fits("colour", d.color, d.input, color, frame.color)?;
+    fits("depth", d.depth, d.input, depth, frame.depth)?;
+    fits("motion", d.motion, d.input, motion, frame.motion)?;
+    fits("output", d.output_format, d.output, output, frame.output)?;
+    if frame.output.storageMode() != MTLStorageMode::Private {
+        return Err(format!(
+            "the output is {:?} storage; MetalFX writes private only",
+            frame.output.storageMode()
+        ));
+    }
+    if !d.auto_exposure {
+        let exposure = frame
+            .exposure
+            .ok_or("no exposure texture and no auto exposure")?;
+        fits(
+            "exposure",
+            MTLPixelFormat::R16Float,
+            [1, 1],
+            MTLTextureUsage::ShaderRead,
+            exposure,
+        )?;
+    }
+    Ok(())
+}
+
+/// Configures `s` for `frame`, runs `encode_cb`, then releases texture/fence properties.
+///
+/// # Safety
+/// `frame` must already have passed [`check_frame`] and `encode_cb` must encode onto a valid
+/// open command buffer with no active encoder.
+unsafe fn apply_frame_and_encode(
+    s: &ProtocolObject<dyn MTLFXTemporalScalerBase>,
+    desc: &TemporalDesc,
+    frame: &TemporalFrame<'_>,
+    encode_cb: impl FnOnce(),
+) {
+    // SAFETY: caller validated `frame` and command buffer state.
+    unsafe {
+        s.setColorTexture(Some(frame.color));
+        s.setDepthTexture(Some(frame.depth));
+        s.setMotionTexture(Some(frame.motion));
+        s.setOutputTexture(Some(frame.output));
+        s.setExposureTexture(if desc.auto_exposure {
+            None
+        } else {
+            frame.exposure
+        });
+        s.setInputContentWidth(desc.input[0]);
+        s.setInputContentHeight(desc.input[1]);
+        s.setJitterOffsetX(frame.jitter[0]);
+        s.setJitterOffsetY(frame.jitter[1]);
+        s.setMotionVectorScaleX(frame.motion_scale[0]);
+        s.setMotionVectorScaleY(frame.motion_scale[1]);
+        s.setDepthReversed(frame.depth_reversed);
+        s.setReset(frame.reset);
+        s.setFence(frame.fence);
+        encode_cb();
+        // The texture properties retain what they are set to: let the title's textures go
+        // (the command buffer / Metal 4 slot retains what the encoded work uses).
+        s.setColorTexture(None);
+        s.setDepthTexture(None);
+        s.setMotionTexture(None);
+        s.setOutputTexture(None);
+        s.setExposureTexture(None);
+        s.setFence(None);
+    }
+}
+
 impl TemporalScaler {
     /// Makes a scaler for `desc` on `dev`. Fails with the reason when the GPU has no MetalFX
     /// temporal scaling, a size is 0 or over 16384, the output-to-input scale is outside what the
     /// GPU supports, or MetalFX would not make one for these formats.
     pub fn new(dev: &ProtocolObject<dyn MTLDevice>, desc: TemporalDesc) -> Result<Self, String> {
-        // SAFETY: class methods taking the device (the scale range: macOS 14.4 and later).
-        let (supported, scales) = unsafe {
-            (
-                MTLFXTemporalScalerDescriptor::supportsDevice(dev),
-                [
-                    MTLFXTemporalScalerDescriptor::supportedInputContentMinScaleForDevice(dev),
-                    MTLFXTemporalScalerDescriptor::supportedInputContentMaxScaleForDevice(dev),
-                ],
-            )
-        };
-        if !supported {
-            return Err(format!(
-                "MetalFX temporal scaling does not support {}",
-                dev.name()
-            ));
-        }
-        // MetalFX makes textures of these sizes and aborts the process (no nil) on a size
-        // Metal refuses, so they are checked first.
-        sizes(&desc, scales)?;
-        // SAFETY: the descriptor's own setters, on a fresh descriptor, with sizes Metal can make
-        // textures of; MetalFX returns nil for formats it rejects.
-        let scaler = unsafe {
-            let d = MTLFXTemporalScalerDescriptor::new();
-            d.setColorTextureFormat(desc.color);
-            d.setDepthTextureFormat(desc.depth);
-            d.setMotionTextureFormat(desc.motion);
-            d.setOutputTextureFormat(desc.output_format);
-            d.setInputWidth(desc.input[0]);
-            d.setInputHeight(desc.input[1]);
-            d.setOutputWidth(desc.output[0]);
-            d.setOutputHeight(desc.output[1]);
-            d.setAutoExposureEnabled(desc.auto_exposure);
-            // Compile the upscaler now rather than in the background. A world run aborted
-            // making a scaler on a title thread (MPSGraph: "device may not be nil") while
-            // MetalFX's background prewarm for an earlier scaler ran on a GCD thread: a race
-            // between the two is the lead (#745). Apple's header says the output is the same
-            // either way; the cost is a one-off wait here.
-            d.setRequiresSynchronousInitialization(true);
-            d.newTemporalScalerWithDevice(dev)
-        };
-        let scaler =
-            scaler.ok_or_else(|| format!("MetalFX made no temporal scaler for {desc:?}"))?;
+        let d = build_descriptor(dev, &desc)?;
+        // SAFETY: validated descriptor on live device; MetalFX returns nil for rejected formats.
+        let scaler = unsafe { d.newTemporalScalerWithDevice(dev) }
+            .ok_or_else(|| format!("MetalFX made no temporal scaler for {desc:?}"))?;
         Ok(Self { scaler, desc })
     }
 
@@ -152,69 +237,94 @@ impl TemporalScaler {
                 "the command buffer is already committed ({status:?})"
             ));
         }
-        self.check(frame)?;
+        check_frame(&self.desc, self.usage(), frame)?;
         let s = &self.scaler;
-        // SAFETY: `cb` is not committed (checked above) and has no open encoder (the caller's
-        // precondition). Every texture matches the format, size, usage and storage the scaler
-        // asks for (checked above), and all of them outlive the encode: `frame` borrows them,
-        // and the command buffer retains what the encoded work uses.
+        // SAFETY: `cb` is not committed (checked above), has no open encoder (caller precondition),
+        // and `frame` passed `check_frame`.
         unsafe {
-            s.setColorTexture(Some(frame.color));
-            s.setDepthTexture(Some(frame.depth));
-            s.setMotionTexture(Some(frame.motion));
-            s.setOutputTexture(Some(frame.output));
-            s.setExposureTexture(if self.desc.auto_exposure {
-                None
-            } else {
-                frame.exposure
+            apply_frame_and_encode(ProtocolObject::from_ref(&**s), &self.desc, frame, || {
+                s.encodeToCommandBuffer(cb);
             });
-            s.setInputContentWidth(self.desc.input[0]);
-            s.setInputContentHeight(self.desc.input[1]);
-            s.setJitterOffsetX(frame.jitter[0]);
-            s.setJitterOffsetY(frame.jitter[1]);
-            s.setMotionVectorScaleX(frame.motion_scale[0]);
-            s.setMotionVectorScaleY(frame.motion_scale[1]);
-            s.setDepthReversed(frame.depth_reversed);
-            s.setReset(frame.reset);
-            s.setFence(frame.fence);
-            s.encodeToCommandBuffer(cb);
-            // The texture properties retain what they are set to: let the title's textures go
-            // (the command buffer holds what the encoded work uses).
-            s.setColorTexture(None);
-            s.setDepthTexture(None);
-            s.setMotionTexture(None);
-            s.setOutputTexture(None);
-            s.setExposureTexture(None);
-            s.setFence(None);
         }
         Ok(())
     }
+}
 
-    /// Whether every texture of `frame` is one this scaler takes.
-    fn check(&self, frame: &TemporalFrame<'_>) -> Result<(), String> {
-        let d = &self.desc;
-        let [color, depth, motion, output] = self.usage();
-        fits("colour", d.color, d.input, color, frame.color)?;
-        fits("depth", d.depth, d.input, depth, frame.depth)?;
-        fits("motion", d.motion, d.input, motion, frame.motion)?;
-        fits("output", d.output_format, d.output, output, frame.output)?;
-        if frame.output.storageMode() != MTLStorageMode::Private {
+/// Native Metal 4 (`MTL4FXTemporalScaler`) temporal upscaler encoding directly into
+/// `id<MTL4CommandBuffer>` with zero Metal 3 fallbacks.
+pub struct Mtl4TemporalScaler {
+    scaler: Retained<ProtocolObject<dyn MTLFXTemporalScalerBase>>,
+    desc: TemporalDesc,
+}
+
+// SAFETY: `Mtl4TemporalScaler` is externally synchronized under `Mutex` before configuring/encoding.
+unsafe impl Send for Mtl4TemporalScaler {}
+
+impl Mtl4TemporalScaler {
+    /// Creates an `MTL4FXTemporalScaler` for `desc` using `compiler` (`MTL4Compiler`).
+    pub fn new(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        compiler: &crate::mtl4::Mtl4Compiler,
+        desc: TemporalDesc,
+    ) -> Result<Self, String> {
+        if !crate::mtl4::fx_temporal_supported(dev) {
             return Err(format!(
-                "the output is {:?} storage; MetalFX writes private only",
-                frame.output.storageMode()
+                "Metal 4 MetalFX temporal scaling not supported on {}",
+                dev.name()
             ));
         }
-        if !d.auto_exposure {
-            let exposure = frame
-                .exposure
-                .ok_or("no exposure texture and no auto exposure")?;
-            fits(
-                "exposure",
-                MTLPixelFormat::R16Float,
-                [1, 1],
-                MTLTextureUsage::ShaderRead,
-                exposure,
-            )?;
+        let d = build_descriptor(dev, &desc)?;
+        let raw = crate::mtl4::new_temporal_scaler_raw(dev, compiler, &d);
+        // SAFETY: non-null pointer came from `__bridge_retained` and conforms to `MTL4FXTemporalScaler : MTLFXTemporalScalerBase`.
+        let scaler = unsafe {
+            Retained::from_raw(raw.cast::<ProtocolObject<dyn MTLFXTemporalScalerBase>>())
+        }
+        .ok_or_else(|| format!("Metal 4 MetalFX made no temporal scaler for {desc:?}"))?;
+        Ok(Self { scaler, desc })
+    }
+
+    pub fn desc(&self) -> &TemporalDesc {
+        &self.desc
+    }
+
+    /// The least usage MetalFX needs of the colour, depth, motion and output textures.
+    pub fn usage(&self) -> [MTLTextureUsage; 4] {
+        let s = &self.scaler;
+        // SAFETY: plain properties of a live scaler.
+        unsafe {
+            [
+                s.colorTextureUsage(),
+                s.depthTextureUsage(),
+                s.motionTextureUsage(),
+                s.outputTextureUsage(),
+            ]
+        }
+    }
+
+    /// Retained `AnyObject` handle for Metal 4 allocator-slot lifetime retention.
+    pub fn as_any_object(&self) -> Retained<AnyObject> {
+        // SAFETY: every Objective-C protocol object is an `AnyObject`.
+        unsafe { Retained::cast_unchecked(self.scaler.clone()) }
+    }
+
+    /// Encodes one frame's upscale directly into an open `MTL4CommandBuffer` (`cb_raw`, with no
+    /// active encoder). Callers must emit Metal 4 queue/producer barriers around this encode and
+    /// keep all referenced textures + the scaler retained and resident until GPU completion.
+    pub fn encode_on_mtl4_cb(
+        &self,
+        cb_raw: *mut std::ffi::c_void,
+        frame: &TemporalFrame<'_>,
+    ) -> Result<(), String> {
+        if cb_raw.is_null() {
+            return Err("null MTL4CommandBuffer".into());
+        }
+        check_frame(&self.desc, self.usage(), frame)?;
+        let scaler_raw = Retained::as_ptr(&self.scaler) as *mut std::ffi::c_void;
+        // SAFETY: `frame` passed `check_frame`; `cb_raw` is an open `MTL4CommandBuffer` with no encoder.
+        unsafe {
+            apply_frame_and_encode(&self.scaler, &self.desc, frame, || {
+                crate::mtl4::encode_temporal_scaler_on_cb(scaler_raw, cb_raw);
+            });
         }
         Ok(())
     }

@@ -9,8 +9,7 @@
 
 use super::parallel_submit::{
     PendingChunkCommit, SideEncode, SideQueueWorker, WorkerShared,
-    adjacent_clear_color_kill_mask, adjacent_clear_dontcare_enabled,
-    adjacent_clear_kills_depth_stencil, encode_and_commit_chunk, encode_and_commit_chunk_ex,
+    encode_and_commit_chunk, encode_and_commit_chunk_ex,
     encode_chunk_into_open_cb,
 };
 use super::*;
@@ -525,12 +524,20 @@ struct OwnedRenderPass {
     barrier_before: bool,
     discard_color_mask: u8,
     discard_depth: bool,
-    #[allow(dead_code)] // encode reapplies via rebuilt Pass adjacency
-    kill_color_mask: u8,
-    #[allow(dead_code)]
-    kill_depth: bool,
-    #[allow(dead_code)]
-    kill_stencil: bool,
+}
+
+struct OwnedUpscalePass {
+    color: u32,
+    depth: u32,
+    motion: u32,
+    output: u32,
+    output2: Option<u32>,
+    jitter: [f32; 2],
+    exposure: f32,
+    reset: bool,
+    replace: bool,
+    left_out: bool,
+    capture_only: bool,
 }
 
 enum OwnedBlitOp {
@@ -594,6 +601,7 @@ enum OwnedPass {
     Render(OwnedRenderPass),
     Blit(SliceRange),
     ClearColorRects(u32),
+    Upscale(OwnedUpscalePass),
     Ambient,
 }
 
@@ -1297,10 +1305,31 @@ impl OwnedPassBundle {
                 _ => 0,
             })
             .sum();
+        Self::capture_inner(passes, plans, est_cmds, false)
+    }
+
+    /// Metal 4 async capture: skips interning already-resident `d.resources` buffers (Metal 4
+    /// only uses them in `Mtl4TransientCollector` when `!b.is_resident()`; draw `rr_frag_wait`
+    /// is preserved via `pre_frag_heap_read`), skips unused `buffer_only_synthetic`, and supports
+    /// `Pass::Upscale` without stalling `TITLE` in `drain()`.
+    fn capture_mtl4(
+        passes: &[Pass<'_, Metal>],
+        plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
+        est_cmds: usize,
+    ) -> Self {
+        Self::capture_inner(passes, plans, est_cmds, true)
+    }
+
+    fn capture_inner(
+        passes: &[Pass<'_, Metal>],
+        plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
+        est_cmds: usize,
+        mtl4_fast: bool,
+    ) -> Self {
         let (mut intern, mut owned_passes, mut owned_plans) =
             BundleIntern::from_recycled(take_recycled_bundle(), est_cmds);
         owned_passes.reserve(passes.len());
-        owned_plans.reserve(plans.len());
+        owned_plans.reserve(passes.len());
 
         for (pass_idx, pass) in passes.iter().enumerate() {
             match pass {
@@ -1309,10 +1338,20 @@ impl OwnedPassBundle {
                     let stride = std::mem::size_of::<Dispatch<'_, Metal>>();
                     let start = intern.dispatches.len() as u32;
                     for d in *dispatches {
+                        let resources = if mtl4_fast {
+                            for b in &d.resources {
+                                if !b.is_resident() {
+                                    intern.buf(b);
+                                }
+                            }
+                            SliceRange { start: 0, len: 0 }
+                        } else {
+                            intern.push_resources(&d.resources)
+                        };
                         let item = OwnedDispatch {
                             pipeline: intern.compute_pipe(d.pipeline),
                             root: intern.push_root(&d.root),
-                            resources: intern.push_resources(&d.resources),
+                            resources,
                             heaps: intern.heaps(&d.heaps),
                             all_writes: d.heap_access.all_writes,
                             heap_write_mask: d.heap_access.heap_write_mask,
@@ -1332,16 +1371,21 @@ impl OwnedPassBundle {
                         };
                         intern.dispatches.push(item);
                     }
-                    let plan = plans[pass_idx].as_mut().map(|p| {
+                    let plan = plans.get_mut(pass_idx).and_then(Option::as_mut).map(|p| {
                         let active_start = intern.plan_active_slab.len() as u32;
                         intern.plan_active_slab.extend(p.active.iter().map(|&(d, b)| {
                             let idx = (d as *const Dispatch<'_, Metal> as usize - base_ptr) / stride;
                             (idx as u32, b)
                         }));
-                        let buf_only_start = intern.plan_buf_only_slab.len() as u32;
-                        intern
-                            .plan_buf_only_slab
-                            .extend_from_slice(&p.buffer_only_synthetic);
+                        let (buf_only_start, buf_only_len) = if mtl4_fast {
+                            (0u32, 0u32)
+                        } else {
+                            let s = intern.plan_buf_only_slab.len() as u32;
+                            intern
+                                .plan_buf_only_slab
+                                .extend_from_slice(&p.buffer_only_synthetic);
+                            (s, p.buffer_only_synthetic.len() as u32)
+                        };
                         let scope_start = intern.plan_scope_slab.len() as u32;
                         intern.plan_scope_slab.extend_from_slice(&p.planned_scope);
                         let resource_barriers =
@@ -1353,7 +1397,7 @@ impl OwnedPassBundle {
                             },
                             buffer_only_synthetic: SliceRange {
                                 start: buf_only_start,
-                                len: p.buffer_only_synthetic.len() as u32,
+                                len: buf_only_len,
                             },
                             planned_scope: SliceRange {
                                 start: scope_start,
@@ -1384,6 +1428,17 @@ impl OwnedPassBundle {
                     });
                     let draws_start = intern.draws.len() as u32;
                     for d in &rp.draws {
+                        let has_resources = !d.resources.is_empty();
+                        let resources = if mtl4_fast {
+                            for b in &d.resources {
+                                if !b.is_resident() {
+                                    intern.buf(b);
+                                }
+                            }
+                            SliceRange { start: 0, len: 0 }
+                        } else {
+                            intern.push_resources(&d.resources)
+                        };
                         let item = OwnedDraw {
                             pipeline: intern.render_pipe(d.pipeline),
                             topology: d.topology,
@@ -1392,13 +1447,14 @@ impl OwnedPassBundle {
                             fragment_root: d.fragment_root.as_ref().map(|r| intern.push_root(r)),
                             object_root: d.object_root.as_ref().map(|r| intern.push_root(r)),
                             heaps: intern.heaps(&d.heaps),
-                            resources: intern.push_resources(&d.resources),
+                            resources,
                             vertex_buffers: intern.push_vbs(&d.vertex_buffers),
                             index_buffer: d.index_buffer.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
                             call: d.call,
                             indirect: d.indirect.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
                             count: d.count.map(|(b, ptr, idx)| (intern.buf(b), ptr as usize, idx)),
-                            pre_frag_heap_read: !d.heap_access.ranges_complete
+                            pre_frag_heap_read: (mtl4_fast && has_resources)
+                                || !d.heap_access.ranges_complete
                                 || (d.heap_access.all_stages & STAGE_FIRST != 0)
                                 || d.heap_access.ranges.iter().any(|r| !r.fragment && r.start < r.end),
                             writes_uav: parallel_submit::heap_access_may_write_uav(&d.heap_access),
@@ -1411,15 +1467,6 @@ impl OwnedPassBundle {
                         };
                         intern.draws.push(item);
                     }
-                    let pass_end = pass_idx + 1;
-                    let next = passes.get(pass_end);
-                    let (kill_color_mask, kill_depth, kill_stencil) =
-                        if adjacent_clear_dontcare_enabled() {
-                            let (kd, ks) = adjacent_clear_kills_depth_stencil(rp, next);
-                            (adjacent_clear_color_kill_mask(rp, next), kd, ks)
-                        } else {
-                            (0, false, false)
-                        };
                     owned_passes.push(OwnedPass::Render(OwnedRenderPass {
                         color: SliceRange {
                             start: color_start,
@@ -1433,9 +1480,6 @@ impl OwnedPassBundle {
                         barrier_before: rp.barrier_before,
                         discard_color_mask: rp.discard_color_mask,
                         discard_depth: rp.discard_depth,
-                        kill_color_mask,
-                        kill_depth,
-                        kill_stencil,
                     }));
                     owned_plans.push(None);
                 }
@@ -1548,11 +1592,26 @@ impl OwnedPassBundle {
                     owned_passes.push(OwnedPass::ClearColorRects(intern.tex(target)));
                     owned_plans.push(None);
                 }
+                Pass::Upscale(up) => {
+                    owned_passes.push(OwnedPass::Upscale(OwnedUpscalePass {
+                        color: intern.tex(&up.color),
+                        depth: intern.tex(&up.depth),
+                        motion: intern.tex(&up.motion),
+                        output: intern.tex(&up.output),
+                        output2: up.output2.as_ref().map(|t| intern.tex(t)),
+                        jitter: up.jitter,
+                        exposure: up.exposure,
+                        reset: up.reset,
+                        replace: up.replace,
+                        left_out: up.left_out,
+                        capture_only: up.capture_only,
+                    }));
+                    owned_plans.push(None);
+                }
                 Pass::Ambient(_) => {
                     owned_passes.push(OwnedPass::Ambient);
                     owned_plans.push(None);
                 }
-                _ => unreachable!("only Compute/Render/Blit/ClearColorRects/Ambient routed to async encode"),
             }
         }
 
@@ -1631,9 +1690,45 @@ impl OwnedPassBundle {
         out
     }
 
+    fn build_upscale_storage(&self) -> Vec<Option<UpscalePass<Rc<Texture>>>> {
+        if !self.passes.iter().any(|p| matches!(p, OwnedPass::Upscale(_))) {
+            return Vec::new();
+        }
+        self.passes
+            .iter()
+            .map(|p| match p {
+                OwnedPass::Upscale(u) => Some(UpscalePass {
+                    color: Rc::new(self.textures[u.color as usize].shallow_snapshot()),
+                    depth: Rc::new(self.textures[u.depth as usize].shallow_snapshot()),
+                    motion: Rc::new(self.textures[u.motion as usize].shallow_snapshot()),
+                    output: Rc::new(self.textures[u.output as usize].shallow_snapshot()),
+                    output2: u
+                        .output2
+                        .map(|i| Rc::new(self.textures[i as usize].shallow_snapshot())),
+                    jitter: u.jitter,
+                    exposure: u.exposure,
+                    reset: u.reset,
+                    replace: u.replace,
+                    left_out: u.left_out,
+                    capture_only: u.capture_only,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn build_passes<'a>(
         &'a self,
         compute_storage: &'a [Vec<Dispatch<'a, Metal>>],
+        scratch: &mut RebuildScratch,
+    ) -> Vec<Pass<'a, Metal>> {
+        self.build_passes_with_upscale(compute_storage, &[], scratch)
+    }
+
+    fn build_passes_with_upscale<'a>(
+        &'a self,
+        compute_storage: &'a [Vec<Dispatch<'a, Metal>>],
+        upscale_storage: &'a [Option<UpscalePass<Rc<Texture>>>],
         scratch: &mut RebuildScratch,
     ) -> Vec<Pass<'a, Metal>> {
         let mut out = Vec::with_capacity(self.passes.len());
@@ -1812,6 +1907,11 @@ impl OwnedPassBundle {
                     color: [0.0; 4],
                     rects: &[],
                 },
+                OwnedPass::Upscale(_) => Pass::Upscale(
+                    upscale_storage[idx]
+                        .as_ref()
+                        .expect("upscale storage built for OwnedPass::Upscale"),
+                ),
                 OwnedPass::Ambient => Pass::Blit(scratch.take_blit_vec()),
             });
         }
@@ -1863,6 +1963,62 @@ impl OwnedPassBundle {
                 })
             })
             .collect()
+    }
+
+    /// Metal 4 worker plan builder: evaluates `mtl4_barrier_needs_resource_alias` directly against
+    /// `self.resource_barrier_slab` slices with ZERO `Vec<Res>` clones and ZERO ObjC retain/release.
+    #[allow(clippy::type_complexity)]
+    fn build_plans_mtl4<'a>(
+        &'a self,
+        compute_storage: &'a [Vec<Dispatch<'a, Metal>>],
+    ) -> (
+        Vec<Option<compute_hazards::PlannedPass<'a, 'a>>>,
+        Vec<Option<Vec<bool>>>,
+    ) {
+        let mut plans = Vec::with_capacity(self.plans.len());
+        let mut needs_alias = Vec::with_capacity(self.plans.len());
+        for (idx, opt) in self.plans.iter().enumerate() {
+            match opt {
+                Some(p) => {
+                    let a0 = p.active.start as usize;
+                    let s0 = p.planned_scope.start as usize;
+                    let scopes = &self.plan_scope_slab[s0..s0 + p.planned_scope.len as usize];
+                    let rb_s = p.resource_barriers.start as usize;
+                    let spans = &self.resource_barrier_spans
+                        [rb_s..rb_s + p.resource_barriers.len as usize];
+                    let mut alias_flags = Vec::with_capacity(scopes.len());
+                    for (i, &scope) in scopes.iter().enumerate() {
+                        let res_slice = spans.get(i).and_then(|&(start, len)| {
+                            if start == u32::MAX {
+                                None
+                            } else {
+                                let lo = start as usize;
+                                Some(&self.resource_barrier_slab[lo..lo + len as usize])
+                            }
+                        });
+                        alias_flags.push(compute_hazards::mtl4_barrier_needs_resource_alias(
+                            scope, res_slice, false,
+                        ));
+                    }
+                    plans.push(Some(compute_hazards::PlannedPass {
+                        active: self.plan_active_slab[a0..a0 + p.active.len as usize]
+                            .iter()
+                            .map(|&(d_idx, b)| (&compute_storage[idx][d_idx as usize], b))
+                            .collect(),
+                        buffer_only_synthetic: Vec::new(),
+                        planned_scope: scopes.to_vec(),
+                        resource_barriers: Vec::new(),
+                        title_dep_planned: true,
+                    }));
+                    needs_alias.push(Some(alias_flags));
+                }
+                None => {
+                    plans.push(None);
+                    needs_alias.push(None);
+                }
+            }
+        }
+        (plans, needs_alias)
     }
 }
 
@@ -1975,6 +2131,8 @@ pub(super) struct Mtl4EnqueueParams {
     pub(super) has_render: bool,
     pub(super) prepared_clears: Vec<Option<super::PreparedClearRect>>,
     pub(super) guest: Vec<guest::Pending>,
+    pub(super) mtl4_upscale: Option<Arc<Mutex<super::metalfx_upscale::Mtl4Upscale>>>,
+    pub(super) est_cmds: usize,
 }
 
 pub(super) struct Mtl4ZeroPassParams {
@@ -2024,7 +2182,7 @@ pub(super) fn enqueue_mtl4_job(
     let bundle = if passes.is_empty() {
         OwnedPassBundle::empty()
     } else {
-        OwnedPassBundle::capture(passes, compute_plans)
+        OwnedPassBundle::capture_mtl4(passes, compute_plans, params.est_cmds)
     };
     let queue_id = params.queue_id;
     {
@@ -2778,6 +2936,8 @@ fn run_mtl4_job(
         has_render,
         mut prepared_clears,
         guest,
+        mtl4_upscale,
+        est_cmds: _,
     } = params;
 
     let heap_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> =
@@ -2798,8 +2958,10 @@ fn run_mtl4_job(
     WORKER_REBUILD.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let mut compute_storage = bundle.build_compute_storage(&mut scratch);
-        let mut passes = bundle.build_passes(&compute_storage, &mut scratch);
-        let plans = bundle.build_plans(&compute_storage);
+        let upscale_storage = bundle.build_upscale_storage();
+        let mut passes =
+            bundle.build_passes_with_upscale(&compute_storage, &upscale_storage, &mut scratch);
+        let (plans, barrier_needs_alias) = bundle.build_plans_mtl4(&compute_storage);
 
         // Offloaded off `TITLE`: build `MTL4RenderPassDescriptor`s + `store_elide` + clear-folding
         // + TBDR load-elide directly on the dedicated FIFO encode worker thread.
@@ -2811,6 +2973,12 @@ fn run_mtl4_job(
 
         let outcome = match prepared_renders_res {
             Ok(mut prepared_renders) => {
+                let dedup_tables = super::Mtl4DedupTables {
+                    buffers: &bundle.buffers,
+                    textures: &bundle.textures,
+                    compute_pipelines: &bundle.compute_pipelines,
+                    render_pipelines: &bundle.render_pipelines,
+                };
                 let ctx = super::Mtl4ExecContext {
                     dev: &dev.0,
                     default_depth: &default_depth.0,
@@ -2828,6 +2996,8 @@ fn run_mtl4_job(
                     render_on,
                     gate_dispatches: &gate_dispatches,
                     interp_inputs: None,
+                    interp_capture: false,
+                    mtl4_upscale: mtl4_upscale.as_deref(),
                 };
                 let input = super::Mtl4ExecInput {
                     queue_id,
@@ -2844,6 +3014,8 @@ fn run_mtl4_job(
                     signal_error,
                     passes: &passes,
                     compute_plans: &plans,
+                    barrier_needs_alias: Some(&barrier_needs_alias),
+                    dedup_tables: Some(dedup_tables),
                     prepared_renders: &mut prepared_renders,
                     prepared_clears: &mut prepared_clears,
                     guest,
@@ -6927,5 +7099,136 @@ mod tests {
         // SAFETY: GPU finished f_done=1.
         let out_b = unsafe { std::slice::from_raw_parts(b_base, 64) };
         assert!(out_b.iter().all(|&x| x == 0x5C), "b mismatch: {:?}", &out_b[..8]);
+    }
+
+    /// Real Apple Silicon GPU proof for Task 1:
+    /// Async Metal 4 offloads BOTH `Pass::Render` and `Pass::ClearColorRects` `MTL4RenderPassDescriptor`
+    /// construction onto the worker (plus `capture_mtl4` + `Mtl4DedupTables` + `build_plans_mtl4`),
+    /// producing byte-for-byte identical rendered output to sync Metal 4 with 0 Metal 3 fallbacks.
+    #[test]
+    fn mtl4_async_render_and_clear_rects_match_sync_pixel_exact() {
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let run_mode = |is_async: bool, fence_val: u64| -> Vec<u8> {
+            let prev_async = set_async_encode_for_test(Some(is_async));
+            crate::mtl4::set_mtl4_for_test(Some(true));
+            crate::mtl4::set_mtl4_render_for_test(Some(true));
+            crate::mtl4::set_mtl4_batch_for_test(Some(true));
+
+            const W: usize = 32;
+            const H: usize = 32;
+            let rt = m
+                .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, W, H))
+                .expect("rt");
+            let len = W * H * 4;
+            let (rb, rb_base) = m.host_buffer(len).expect("rb");
+            // SAFETY: fresh shared readback buffer.
+            unsafe {
+                std::ptr::write_bytes(rb_base, 0, len);
+            }
+
+            let fb_before = crate::mtl4::fallbacks();
+            let m3_before = q.m3_submit_epoch();
+            let rects = [
+                baremetal_backend::resources::ClearRect {
+                    left: 4,
+                    top: 6,
+                    right: 20,
+                    bottom: 24,
+                },
+                baremetal_backend::resources::ClearRect {
+                    left: 16,
+                    top: 2,
+                    right: 30,
+                    bottom: 12,
+                },
+            ];
+            let passes = [
+                Pass::Render(RenderPass {
+                    color: vec![ColorTarget {
+                        texture: &rt,
+                        clear: Some([0.25, 0.5, 0.75, 1.0]),
+                    }],
+                    depth: None,
+                    draws: Vec::new(),
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                }),
+                Pass::ClearColorRects {
+                    target: &rt,
+                    color: [1.0, 0.25, 0.0, 1.0],
+                    rects: &rects,
+                },
+                Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                    src: &rt,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size: [W, H, 1],
+                    dst: (&rb, rb_base),
+                    len,
+                    row_pitch: W * 4,
+                    slice_pitch: len,
+                }]),
+            ];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("submit");
+            if is_async {
+                drain();
+            }
+            crate::mtl4::flush_mtl4_open_batches_now();
+            assert!(m.wait(&done, fence_val, 5_000), "is_async={is_async} timed out");
+            assert_eq!(
+                crate::mtl4::fallbacks(),
+                fb_before,
+                "is_async={is_async}: must have 0 Metal 3 fallbacks"
+            );
+            assert_eq!(
+                q.m3_submit_epoch(),
+                m3_before,
+                "is_async={is_async}: must stay on Metal 4"
+            );
+
+            // SAFETY: GPU completed `fence_val`.
+            let out = unsafe { std::slice::from_raw_parts(rb_base, len) }.to_vec();
+
+            crate::mtl4::set_mtl4_batch_for_test(None);
+            crate::mtl4::set_mtl4_render_for_test(None);
+            crate::mtl4::set_mtl4_for_test(None);
+            set_async_encode_for_test(prev_async);
+            out
+        };
+
+        let sync_pixels = run_mode(false, 1);
+        let async_pixels = run_mode(true, 2);
+
+        // Positive control: background pixel (0,0) = [64, 128, 191, 255]; rect pixel (10,10) = [255, 64, 0, 255].
+        assert_eq!(&sync_pixels[0..4], &[64, 128, 191, 255], "bg clear mismatch");
+        let rect_off = (10 * 32 + 10) * 4;
+        assert_eq!(
+            &sync_pixels[rect_off..rect_off + 4],
+            &[255, 64, 0, 255],
+            "ClearColorRects region mismatch"
+        );
+        assert_eq!(
+            async_pixels, sync_pixels,
+            "async Metal 4 render + ClearColorRects output must match sync byte-for-byte"
+        );
     }
 }

@@ -58,7 +58,7 @@ pub fn out2_fallback_so_far() -> u64 {
 }
 
 use super::*;
-use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
+use crate::metalfx_temporal::{Mtl4TemporalScaler, TemporalDesc, TemporalFrame, TemporalScaler};
 
 type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -260,6 +260,13 @@ pub(super) fn unit_exposure(m: &Metal) -> Result<RawTexture, String> {
 
 /// Writes `value` (finite, > 0) into a new 1×1 R16Float exposure texture.
 pub(crate) fn exposure_texture(m: &Metal, value: f32) -> Result<RawTexture, String> {
+    exposure_texture_on_dev(&m.dev, value)
+}
+
+fn exposure_texture_on_dev(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    value: f32,
+) -> Result<RawTexture, String> {
     // SAFETY: a plain 1x1 descriptor; Metal validates it at creation.
     let td = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -271,8 +278,7 @@ pub(crate) fn exposure_texture(m: &Metal, value: f32) -> Result<RawTexture, Stri
     };
     td.setStorageMode(MTLStorageMode::Shared);
     td.setUsage(MTLTextureUsage::ShaderRead);
-    let t = m
-        .dev
+    let t = dev
         .newTextureWithDescriptor(&td)
         .ok_or("no exposure texture")?;
     write_exposure(&t, value)?;
@@ -473,6 +479,15 @@ fn compile_sanitize_pipeline(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Pipe
 
 fn alloc_sanitize_tex(
     m: &Metal,
+    dims: [usize; 2],
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Result<RawTexture, String> {
+    alloc_sanitize_tex_on_dev(&m.dev, dims, format, usage)
+}
+
+fn alloc_sanitize_tex_on_dev(
+    dev: &ProtocolObject<dyn MTLDevice>,
     [w, h]: [usize; 2],
     format: MTLPixelFormat,
     usage: MTLTextureUsage,
@@ -485,7 +500,8 @@ fn alloc_sanitize_tex(
     };
     td.setStorageMode(MTLStorageMode::Private);
     td.setUsage(usage);
-    m.dev.newTextureWithDescriptor(&td).ok_or("no sanitize texture".into())
+    dev.newTextureWithDescriptor(&td)
+        .ok_or_else(|| "no sanitize texture".into())
 }
 
 /// Sanitizes color before MetalFX and, when use_gate, replaces the empty gate blit encoder.
@@ -780,6 +796,15 @@ pub(crate) fn should_reset_history(pass_reset: bool, scaler_fresh: bool) -> bool
 /// MetalFX's output: private, `format`, `usage`.
 fn output(
     m: &Metal,
+    dims: [usize; 2],
+    usage: MTLTextureUsage,
+    format: MTLPixelFormat,
+) -> Result<RawTexture, String> {
+    output_on_dev(&m.dev, dims, usage, format)
+}
+
+fn output_on_dev(
+    dev: &ProtocolObject<dyn MTLDevice>,
     [w, h]: [usize; 2],
     usage: MTLTextureUsage,
     format: MTLPixelFormat,
@@ -792,9 +817,458 @@ fn output(
     };
     td.setStorageMode(MTLStorageMode::Private);
     td.setUsage(usage);
-    m.dev
-        .newTextureWithDescriptor(&td)
-        .ok_or("no MetalFX output texture".into())
+    dev.newTextureWithDescriptor(&td)
+        .ok_or_else(|| "no MetalFX output texture".into())
+}
+
+type SharedEvent = Retained<ProtocolObject<dyn MTLSharedEvent>>;
+
+const MTL4_SANITIZE_RING: usize = 8;
+
+/// Event-mark-owned ring of 1×1 exposure textures for native Metal 4 `MTL4FXTemporalScaler`.
+#[derive(Default)]
+struct Mtl4ExposureRing {
+    slots: Vec<(RawTexture, Option<(SharedEvent, u64)>)>,
+    next: usize,
+}
+
+impl Mtl4ExposureRing {
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy
+                .as_ref()
+                .is_some_and(|(ev, mark)| ev.signaledValue() >= *mark)
+            {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        value: f32,
+        event: &SharedEvent,
+        mark: u64,
+    ) -> Result<RawTexture, String> {
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                write_exposure(&self.slots[idx].0, value)?;
+                self.slots[idx].1 = Some((event.clone(), mark));
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < EXPOSURE_RING {
+            let tex = exposure_texture_on_dev(dev, value)?;
+            self.slots.push((tex.clone(), Some((event.clone(), mark))));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx-mtl4: exposure ring exhausted (in-flight submits)".into())
+    }
+}
+
+/// Event-mark-owned ring of private sanitize textures for native Metal 4 `MTL4FXTemporalScaler`.
+#[derive(Default)]
+struct Mtl4SanitizeRing {
+    desc: Option<TemporalDesc>,
+    slots: Vec<(RawTexture, Option<(SharedEvent, u64)>)>,
+    next: usize,
+}
+
+impl Mtl4SanitizeRing {
+    fn clear(&mut self) {
+        self.desc = None;
+        self.slots.clear();
+        self.next = 0;
+    }
+
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy
+                .as_ref()
+                .is_some_and(|(ev, mark)| ev.signaledValue() >= *mark)
+            {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        desc: &TemporalDesc,
+        usage: MTLTextureUsage,
+        event: &SharedEvent,
+        mark: u64,
+    ) -> Result<RawTexture, String> {
+        if self.desc.as_ref() != Some(desc) {
+            self.clear();
+            self.desc = Some(*desc);
+        }
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                self.slots[idx].1 = Some((event.clone(), mark));
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < MTL4_SANITIZE_RING {
+            let tex = alloc_sanitize_tex_on_dev(dev, desc.input, desc.color, usage)?;
+            self.slots.push((tex.clone(), Some((event.clone(), mark))));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx-mtl4: sanitize ring exhausted (in-flight submits)".into())
+    }
+}
+
+/// Computes the `TemporalDesc` for `pass` (shared by Metal 3 and Metal 4 paths).
+fn temporal_desc_for_pass(pass: &UpscalePass<Rc<Texture>>) -> TemporalDesc {
+    let [color, depth, motion, fsr] = [
+        &pass.color.tex,
+        &pass.depth.tex,
+        &pass.motion.tex,
+        &pass.output.tex,
+    ];
+    let output_format = match fsr.pixelFormat() {
+        MTLPixelFormat::R32Uint | MTLPixelFormat::RGB9E5Float => MTLPixelFormat::RGB9E5Float,
+        other => other,
+    };
+    TemporalDesc {
+        input: [color.width(), color.height()],
+        output: [fsr.width(), fsr.height()],
+        color: color.pixelFormat(),
+        depth: depth.pixelFormat(),
+        motion: motion.pixelFormat(),
+        output_format,
+        auto_exposure: false,
+    }
+}
+
+/// Device-level native Metal 4 `MTL4FXTemporalScaler` state (zero Metal 3 fallbacks for `6-mfx`).
+#[derive(Default)]
+pub(crate) struct Mtl4Upscale {
+    scaler: Option<(Mtl4TemporalScaler, RawTexture)>,
+    exposure_ring: Mtl4ExposureRing,
+    sanitize_ring: Mtl4SanitizeRing,
+    sanitize_pipeline: Option<Result<PipelineState, String>>,
+    view: Option<(usize, RawTexture)>,
+    out2_view: Option<(usize, RawTexture)>,
+    flight: Vec<(SharedEvent, u64)>,
+    refused_desc: Option<TemporalDesc>,
+    pending_fresh: bool,
+}
+
+// SAFETY: Metal textures, events, pipelines, and `Mtl4TemporalScaler` are accessed under `Mutex`.
+unsafe impl Send for Mtl4Upscale {}
+
+impl Mtl4Upscale {
+    /// Validates `pass` and ensures a matching `MTL4FXTemporalScaler` + private output texture
+    /// exist (O(1) steady-state check on `TITLE` before async or sync Metal 4 handoff).
+    /// Returns `Err` to fail closed to Metal 3 (only if creation fails, out2 is incompatible, or
+    /// an old scaler is still in flight during a resize).
+    pub(crate) fn prepare(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        compiler: &crate::mtl4::Mtl4Compiler,
+        pass: &UpscalePass<Rc<Texture>>,
+    ) -> Result<(), String> {
+        let desc = temporal_desc_for_pass(pass);
+        let out2_dims = pass
+            .output2
+            .as_ref()
+            .map(|t| (t.tex.width(), t.tex.height(), t.tex.pixelFormat()));
+        if gate_required_outputs(out2_dims, desc.output[0], desc.output[1], desc.output_format)
+            != RequiredOutputGate::Ready
+        {
+            return Err("out2_incompatible".into());
+        }
+        if let Some(out2) = &pass.output2 {
+            let key = Retained::as_ptr(&out2.tex) as usize;
+            if self.out2_view.as_ref().is_none_or(|v| v.0 != key) {
+                let dest = out2_copy_dest(out2, desc.output_format)
+                    .ok_or_else(|| "no out2 copy view".to_string())?;
+                self.out2_view = Some((key, dest));
+            }
+        }
+        let made = self.scaler.as_ref().map(|s| *s.0.desc());
+        if made != Some(desc) {
+            self.flight
+                .retain(|(ev, mark)| ev.signaledValue() < *mark);
+            if !self.flight.is_empty() || self.refused_desc == Some(desc) {
+                return Err("metalfx-mtl4: scaler resize in flight or refused".into());
+            }
+            self.scaler = None;
+            self.sanitize_ring.clear();
+            let created = Mtl4TemporalScaler::new(dev, compiler, desc).and_then(|scaler| {
+                let out_tex = output_on_dev(dev, desc.output, scaler.usage()[3], desc.output_format)?;
+                Ok((scaler, out_tex))
+            });
+            match created {
+                Ok(pair) => {
+                    self.scaler = Some(pair);
+                    self.pending_fresh = true;
+                    tracing::info!(
+                        ?desc,
+                        "metalfx-mtl4: native MTL4FXTemporalScaler active (zero Metal 3 fallbacks)"
+                    );
+                }
+                Err(e) => {
+                    self.refused_desc = Some(desc);
+                    return Err(e);
+                }
+            }
+        }
+        if sanitize_enabled() && self.sanitize_pipeline.is_none() {
+            let res = compile_sanitize_pipeline(dev);
+            if let Err(ref e) = res {
+                tracing::warn!(%e, "metalfx-mtl4: sanitize compile failed; raw color");
+            }
+            self.sanitize_pipeline = Some(res);
+        }
+        Ok(())
+    }
+
+    /// Encodes sanitize (if enabled) + producer barrier + native `MTL4FXTemporalScaler` +
+    /// consumer barrier + primary & companion `output2` blit copies inside the active Metal 4 CB.
+    pub(crate) fn encode_mtl4(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        mtl4: &mut crate::mtl4::Mtl4QueueInner,
+        batch: &mut crate::mtl4::OpenBatch,
+        pass: &UpscalePass<Rc<Texture>>,
+    ) -> Result<(), String> {
+        let [color, depth, motion, fsr] = [
+            &pass.color.tex,
+            &pass.depth.tex,
+            &pass.motion.tex,
+            &pass.output.tex,
+        ];
+        let desc = temporal_desc_for_pass(pass);
+        self.flight
+            .retain(|(ev, mark)| ev.signaledValue() < *mark);
+        self.exposure_ring.reclaim();
+        self.sanitize_ring.reclaim();
+
+        let (scaler, scaler_output) = self
+            .scaler
+            .as_ref()
+            .filter(|(s, _)| *s.desc() == desc)
+            .ok_or_else(|| "metalfx-mtl4: scaler not prepared for desc".to_string())?;
+        let scaler_usage = scaler.usage();
+        let scaler_any = scaler.as_any_object();
+        let scaler_output = scaler_output.clone();
+
+        // Cached RGB9E5 view for FidelityFX's R32Uint output (0 allocations in steady state).
+        let fsr_key = Retained::as_ptr(fsr) as usize;
+        if self.view.as_ref().is_none_or(|v| v.0 != fsr_key) {
+            let view = match fsr.pixelFormat() {
+                MTLPixelFormat::R32Uint => fsr
+                    .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
+                    .ok_or("no R9G9B9E5 view of FidelityFX's output")?,
+                _ => fsr.clone(),
+            };
+            self.view = Some((fsr_key, view));
+        }
+        let target = self.view.as_ref().expect("view cached").1.clone();
+
+        let out2_dest = match &pass.output2 {
+            Some(out2) => {
+                let key = Retained::as_ptr(&out2.tex) as usize;
+                if self.out2_view.as_ref().is_none_or(|v| v.0 != key) {
+                    let dest = out2_copy_dest(out2, desc.output_format)
+                        .ok_or_else(|| "no out2 copy view".to_string())?;
+                    self.out2_view = Some((key, dest));
+                }
+                Some(self.out2_view.as_ref().expect("out2_view cached").1.clone())
+            }
+            None => None,
+        };
+
+        let exposure = self.exposure_ring.acquire(
+            dev,
+            sanitize_exposure(pass.exposure),
+            &mtl4.completion_event,
+            batch.mark,
+        )?;
+
+        // Register scaler_output + exposure in sticky extra_set and retain all objects on the active
+        // Metal 4 allocator slot (Metal 4 CBs & residency sets are non-retaining).
+        {
+            let out_ptr = NonNull::from(ProtocolObject::from_ref(&*scaler_output));
+            // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
+            let out_any: Retained<AnyObject> =
+                unsafe { Retained::cast_unchecked(scaler_output.clone()) };
+            batch.add_extra_alloc(out_ptr, out_any.clone(), None);
+            mtl4.retain_for_active_slot(out_any);
+
+            let exp_ptr = NonNull::from(ProtocolObject::from_ref(&*exposure));
+            // SAFETY: `MTLTexture` protocol object is an `AnyObject`.
+            let exp_any: Retained<AnyObject> =
+                unsafe { Retained::cast_unchecked(exposure.clone()) };
+            batch.add_extra_alloc(exp_ptr, exp_any.clone(), None);
+            mtl4.retain_for_active_slot(exp_any);
+
+            mtl4.retain_for_active_slot(scaler_any);
+            // SAFETY: `MTLTexture` view/handle is an `AnyObject`.
+            mtl4.retain_for_active_slot(unsafe { Retained::cast_unchecked(target.clone()) });
+            if let Some(ref d2) = out2_dest {
+                // SAFETY: `MTLTexture` view/handle is an `AnyObject`.
+                mtl4.retain_for_active_slot(unsafe { Retained::cast_unchecked(d2.clone()) });
+            }
+        }
+
+        // Optional color sanitize pre-pass inside the open MTL4 compute encoder.
+        let sanitized: Option<RawTexture> = if sanitize_enabled()
+            && let Some(Ok(pso)) = self.sanitize_pipeline.as_ref()
+        {
+            let usage = MTLTextureUsage::ShaderWrite | scaler_usage[0];
+            match self.sanitize_ring.acquire(
+                dev,
+                &desc,
+                usage,
+                &mtl4.completion_event,
+                batch.mark,
+            ) {
+                Ok(sc) => {
+                    let sc_ptr = NonNull::from(ProtocolObject::from_ref(&*sc));
+                    // SAFETY: `MTLTexture` is an `AnyObject`.
+                    let sc_any: Retained<AnyObject> =
+                        unsafe { Retained::cast_unchecked(sc.clone()) };
+                    batch.add_extra_alloc(sc_ptr, sc_any.clone(), None);
+                    mtl4.retain_for_active_slot(sc_any);
+                    // SAFETY: `MTLComputePipelineState` is an `AnyObject`.
+                    let pso_any: Retained<AnyObject> =
+                        unsafe { Retained::cast_unchecked(pso.clone()) };
+                    mtl4.retain_for_active_slot(pso_any);
+
+                    let (cenc, _) = super::ensure_compute_enc_mtl4(
+                        mtl4,
+                        batch,
+                        crate::mtl4::STAGE_DISPATCH,
+                        true,
+                    )
+                    .map_err(|()| "metalfx-mtl4: compute encoder failed")?;
+                    let tbl = mtl4.present_fs_args_raw();
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, color, 0);
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, &sc, 1);
+                    crate::mtl4::Mtl4Queue::set_pipeline(cenc, pso);
+                    crate::mtl4::Mtl4Queue::set_argument_table(cenc, tbl);
+                    let (groups, gs) = sanitize_threadgroup_grid(desc.input[0], desc.input[1]);
+                    crate::mtl4::Mtl4Queue::dispatch_direct(cenc, groups, gs);
+                    batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+                    batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+                    Some(sc)
+                }
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(%e, "metalfx-mtl4: sanitize texture acquire failed");
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Ensure all prior compute/render/blit/sanitize writes to color/depth/motion finish and
+        // flush caches BEFORE `MTL4FXTemporalScaler` runs its internal Metal 4 encoders.
+        let cenc = if let Some(existing) = batch.open_compute_enc.take() {
+            existing
+        } else {
+            let (opened, _) =
+                super::ensure_compute_enc_mtl4(mtl4, batch, crate::mtl4::STAGE_DISPATCH, true)
+                    .map_err(|()| "metalfx-mtl4: pre-barrier compute encoder failed")?;
+            batch.open_compute_enc = None;
+            opened
+        };
+        crate::mtl4::Mtl4Queue::barrier_producer_aliasing(
+            cenc,
+            crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+            crate::mtl4::STAGE_ALL_WITH_ML,
+        );
+        mtl4.close_encoder(cenc);
+        batch.enc_last_stage = 0;
+        batch.enc_all_stages = 0;
+        batch.pending_queue_stages = 0;
+        batch.pending_queue_render_only = false;
+        batch.unbarriered_render_roots.clear();
+
+        let cb_raw = mtl4
+            .active_cb_raw()
+            .ok_or_else(|| "metalfx-mtl4: no active MTL4 command buffer".to_string())?;
+        let fresh = std::mem::replace(&mut self.pending_fresh, false);
+        let color_for_scaler: &ProtocolObject<dyn MTLTexture> =
+            sanitized.as_deref().unwrap_or(color);
+        let frame = TemporalFrame {
+            color: color_for_scaler,
+            depth,
+            motion,
+            output: &scaler_output,
+            exposure: Some(&exposure),
+            jitter: pass.jitter,
+            motion_scale: TITLE_MOTION_SCALE,
+            depth_reversed: TITLE_DEPTH_REVERSED,
+            reset: should_reset_history(pass.reset, fresh),
+            fence: None,
+        };
+        let (scaler, _) = self.scaler.as_ref().expect("scaler verified above");
+        scaler.encode_on_mtl4_cb(cb_raw, &frame)?;
+        self.flight
+            .push((mtl4.completion_event.clone(), batch.mark));
+
+        // Require the next encoder (the copy blit below AND any later pass) to wait on every stage
+        // `MTL4FXTemporalScaler` may have executed on (Dispatch | Blit | Render | MachineLearning).
+        batch.pending_queue_stages = crate::mtl4::STAGE_ALL_WITH_ML;
+        batch.pending_queue_render_only = false;
+        batch.pending_aliasing = true;
+        batch.unbarriered_render_roots.clear();
+
+        // Copy `scaler_output` -> `target` (and companion `output2` when present) inside the SAME CB.
+        let (copy_enc, _) =
+            super::ensure_compute_enc_mtl4(mtl4, batch, crate::mtl4::STAGE_BLIT, true)
+                .map_err(|()| "metalfx-mtl4: post-upscale blit encoder failed")?;
+        // SAFETY: `copy_enc` is a live `MTL4ComputeCommandEncoder`.
+        let e = unsafe {
+            &*(copy_enc as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>)
+        };
+        let copy_size = MTLSize {
+            width: desc.output[0],
+            height: desc.output[1],
+            depth: 1,
+        };
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        // SAFETY: both textures are `desc.output` in size, matching pixel format (via view if R32Uint).
+        unsafe {
+            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &scaler_output, 0, 0, origin, copy_size, &target, 0, 0, origin,
+            );
+        }
+        if let Some(ref dest) = out2_dest {
+            // SAFETY: size/format gated & viewed above; companion TAAU UAV 1.20.
+            unsafe {
+                e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &scaler_output, 0, 0, origin, copy_size, dest, 0, 0, origin,
+                );
+            }
+        }
+        batch.enc_last_stage = crate::mtl4::STAGE_BLIT;
+        batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
+        batch.cb_last_stages |= crate::mtl4::STAGE_ALL_WITH_ML;
+        batch.cb_ended_render_only = false;
+        batch.pending_aliasing = true;
+        RUNNING.store(true, Relaxed);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

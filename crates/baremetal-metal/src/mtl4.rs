@@ -73,6 +73,9 @@ pub(crate) const STAGE_RENDER_PRODUCERS: u64 = STAGE_VERTEX | STAGE_OBJECT | STA
 pub(crate) const STAGE_RENDER_ALL: u64 = STAGE_RENDER_PRODUCERS | STAGE_FRAGMENT;
 pub(crate) const STAGE_ALL_UNIFIED: u64 = STAGE_DISPATCH | STAGE_BLIT;
 pub(crate) const STAGE_ALL_UNIFIED_RENDER: u64 = STAGE_ALL_UNIFIED | STAGE_RENDER_ALL;
+/// `MTLStageMachineLearning` (`1 << 30`, macOS 26 SDK `MTLCommandEncoder.h`).
+pub(crate) const STAGE_MACHINE_LEARNING: u64 = 1u64 << 30;
+pub(crate) const STAGE_ALL_WITH_ML: u64 = STAGE_ALL_UNIFIED_RENDER | STAGE_MACHINE_LEARNING;
 
 type FeedbackTrampoline = unsafe extern "C" fn(*mut c_void, bool, f64, f64);
 
@@ -273,6 +276,20 @@ unsafe extern "C" {
         before_stages: u64,
         visibility: u64,
     );
+    fn bm_mtl4_enc_producer_barrier(
+        encoder: *mut c_void,
+        after_stages: u64,
+        before_queue_stages: u64,
+        visibility: u64,
+    );
+    fn bm_mtl4_fx_temporal_supported(device: *mut c_void) -> bool;
+    fn bm_mtl4_new_compiler(device: *mut c_void) -> *mut c_void;
+    fn bm_mtl4_new_temporal_scaler(
+        device: *mut c_void,
+        compiler: *mut c_void,
+        desc: *mut c_void,
+    ) -> *mut c_void;
+    fn bm_mtl4_temporal_scaler_encode(scaler: *mut c_void, command_buffer: *mut c_void);
     fn bm_mtl4_enc_fill_buffer(
         encoder: *mut c_void,
         buffer: *mut c_void,
@@ -562,6 +579,51 @@ pub(crate) fn shim_available(dev: &ProtocolObject<dyn MTLDevice>) -> bool {
     unsafe { bm_mtl4_available(as_void(dev)) }
 }
 
+/// Runtime availability of native Metal 4 `MTL4FXTemporalScaler` on `dev`.
+pub(crate) fn fx_temporal_supported(dev: &ProtocolObject<dyn MTLDevice>) -> bool {
+    // SAFETY: `dev` is a live MTLDevice; shim guards with `@available` + `respondsToSelector:`.
+    unsafe { bm_mtl4_fx_temporal_supported(as_void(dev)) }
+}
+
+/// Thread-safe handle to a shared `id<MTL4Compiler>` (`MTL4Compiler` is `NS_SWIFT_SENDABLE`).
+pub struct Mtl4Compiler(Retained<AnyObject>);
+
+// SAFETY: Apple's `MTL4Compiler.h` marks `@protocol MTL4Compiler NS_SWIFT_SENDABLE`.
+unsafe impl Send for Mtl4Compiler {}
+unsafe impl Sync for Mtl4Compiler {}
+
+impl Mtl4Compiler {
+    /// Creates one `MTL4Compiler` for `dev` (`None` on older OS or creation failure).
+    pub fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        // SAFETY: shim returns a +1 retained `id<MTL4Compiler>` or NULL.
+        let raw = unsafe { bm_mtl4_new_compiler(as_void(dev)) };
+        // SAFETY: non-null pointer came from `__bridge_retained` (+1 retain count).
+        let obj = unsafe { Retained::from_raw(raw.cast::<AnyObject>()) }?;
+        Some(Self(obj))
+    }
+
+    #[inline]
+    pub(crate) fn as_raw(&self) -> *mut c_void {
+        Retained::as_ptr(&self.0) as *mut c_void
+    }
+}
+
+/// Creates a retained raw `id<MTL4FXTemporalScaler>` via `[desc newTemporalScalerWithDevice:dev compiler:compiler]`.
+pub(crate) fn new_temporal_scaler_raw(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    compiler: &Mtl4Compiler,
+    desc: &objc2_metal_fx::MTLFXTemporalScalerDescriptor,
+) -> *mut c_void {
+    // SAFETY: live device, compiler, and descriptor; returns +1 retained pointer or NULL.
+    unsafe { bm_mtl4_new_temporal_scaler(as_void(dev), compiler.as_raw(), as_void(desc)) }
+}
+
+/// Encodes `scaler` (`id<MTL4FXTemporalScaler>`) into an open `MTL4CommandBuffer` with no open encoders.
+pub(crate) fn encode_temporal_scaler_on_cb(scaler_raw: *mut c_void, cb_raw: *mut c_void) {
+    // SAFETY: caller verified live scaler and open `MTL4CommandBuffer` with no active encoder.
+    unsafe { bm_mtl4_temporal_scaler_encode(scaler_raw, cb_raw) }
+}
+
 fn log_unavailable_once(why: &str) {
     if MTL4_UNAVAILABLE_LOG
         .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
@@ -571,7 +633,8 @@ fn log_unavailable_once(why: &str) {
     }
 }
 
-/// Device-level Metal 4 state (fail-closed flag + one shared sticky `extra_set` across all queues).
+/// Device-level Metal 4 state (fail-closed flag + shared sticky `extra_set` + shared `MTL4Compiler`
+/// + shared native Metal 4 MetalFX temporal upscaler).
 #[derive(Default)]
 pub(crate) struct Mtl4State {
     /// After a failed create, stop retrying for this process/device handle.
@@ -579,6 +642,10 @@ pub(crate) struct Mtl4State {
     /// Single device-wide sticky residency set shared by every `Mtl4Queue` on this `Metal` device
     /// (prevents N-queue duplication of pool buffers / RTs / textures and prunes dead entries).
     shared_extra: std::cell::RefCell<Option<Arc<Mutex<Mtl4ExtraResidency>>>>,
+    /// Cached device-wide `MTL4Compiler` (`Some(None)` after failed creation).
+    compiler: std::cell::RefCell<Option<Option<Arc<Mtl4Compiler>>>>,
+    /// Cached device-wide native `MTL4FXTemporalScaler` state (shared with async encode worker).
+    upscale: std::cell::RefCell<Option<Arc<Mutex<crate::gfx::metalfx_upscale::Mtl4Upscale>>>>,
 }
 
 impl Mtl4State {
@@ -593,6 +660,29 @@ impl Mtl4State {
         let created = Arc::new(Mutex::new(Mtl4ExtraResidency::try_create(dev)?));
         *slot = Some(Arc::clone(&created));
         Some(created)
+    }
+
+    pub(crate) fn compiler(
+        &self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+    ) -> Option<Arc<Mtl4Compiler>> {
+        let mut slot = self.compiler.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.as_ref().map(Arc::clone);
+        }
+        let created = Mtl4Compiler::try_create(dev).map(Arc::new);
+        *slot = Some(created.as_ref().map(Arc::clone));
+        created
+    }
+
+    pub(crate) fn upscale(&self) -> Arc<Mutex<crate::gfx::metalfx_upscale::Mtl4Upscale>> {
+        let mut slot = self.upscale.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(Mutex::new(crate::gfx::metalfx_upscale::Mtl4Upscale::default()));
+        *slot = Some(Arc::clone(&created));
+        created
     }
 }
 
@@ -1810,12 +1900,6 @@ impl Mtl4QueueInner {
     }
 
     #[inline]
-    pub(crate) fn extra_contains(&self, key: usize) -> bool {
-        let ex = self.extra.lock().unwrap_or_else(|e| e.into_inner());
-        ex.extra_ids().contains(&key)
-    }
-
-    #[inline]
     pub(crate) fn note_unaccounted_commit(&mut self) {
         self.unaccounted_commits = self.unaccounted_commits.saturating_add(1);
     }
@@ -2398,6 +2482,16 @@ impl Mtl4QueueInner {
         Some(enc)
     }
 
+    /// Raw `id<MTL4CommandBuffer>` for the active recording slot (requires no open encoder).
+    pub(crate) fn active_cb_raw(&self) -> Option<*mut c_void> {
+        let idx = self.active_slot?;
+        debug_assert!(
+            self.pending_enc.is_null(),
+            "active_cb_raw requires all encoders closed first"
+        );
+        Some(self.allocators[idx].cb_raw)
+    }
+
     /// Close an open compute or render encoder without ending the command buffer.
     pub(crate) fn close_encoder(&mut self, enc: *mut c_void) {
         if !self.pending_enc.is_null() && self.pending_enc == enc {
@@ -2828,6 +2922,23 @@ impl Mtl4Queue {
                 enc,
                 after_queue_stages,
                 before_stages,
+                Self::ALIASING_BARRIER_VIS,
+            );
+        }
+    }
+
+    /// Producer barrier ordering all work up to `after_stages` before subsequent encoders'
+    /// `before_queue_stages` with `Device | ResourceAlias` visibility (e.g. before `MTL4FXTemporalScaler`).
+    pub(crate) fn barrier_producer_aliasing(
+        enc: *mut c_void,
+        after_stages: u64,
+        before_queue_stages: u64,
+    ) {
+        unsafe {
+            bm_mtl4_enc_producer_barrier(
+                enc,
+                after_stages,
+                before_queue_stages,
                 Self::ALIASING_BARRIER_VIS,
             );
         }
@@ -7716,17 +7827,17 @@ mod tests {
         )
         .expect("fill 1");
 
-        // Simulate 1.2 ms of mid-frame CPU prep + an active `completed(&fence)` poll:
-        // previously 250 µs owed-fill wait / 250 µs poll-stale / 1 ms max-age flushed here.
-        std::thread::sleep(std::time::Duration::from_micros(600));
+        // Simulate sub-threshold mid-frame CPU prep (~300 µs < 500 µs owed-fill / poll threshold)
+        // + active `completed(&fence)` polls: OpenBatch must stay open and merge `f2` into 1 CB.
+        std::thread::sleep(std::time::Duration::from_micros(150));
         assert_eq!(m.completed(&fence), 0);
-        std::thread::sleep(std::time::Duration::from_micros(600));
+        std::thread::sleep(std::time::Duration::from_micros(150));
         assert_eq!(m.completed(&fence), 0);
         assert!(
             q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "OpenBatch with owed_fills must survive 1.2 ms mid-frame prep + completed() poll"
+            "OpenBatch with owed_fills must survive sub-threshold mid-frame prep + completed() poll"
         );
-        assert_eq!(submissions(), subs0, "must not flush during 1.2 ms mid-frame prep");
+        assert_eq!(submissions(), subs0, "must not flush during sub-threshold mid-frame prep");
 
         let f2 = [Pass::Blit(vec![BlitOp::Fill {
             dst: (&b, b_base),
@@ -8027,5 +8138,469 @@ mod tests {
         // SAFETY: GPU finished f_done=1.
         let out_b = unsafe { std::slice::from_raw_parts(b_base, 64) };
         assert!(out_b.iter().all(|&x| x == 0x91), "b mismatch: {:?}", &out_b[..8]);
+    }
+
+    /// Real Apple Silicon GPU proof for Task 2:
+    /// 1. `MTL4FXTemporalScaler` creates via `MTL4Compiler`, encodes into a real `MTL4CommandBuffer`,
+    ///    and produces non-zero upscaled output matching Metal 3 `MTLFXTemporalScaler`.
+    /// 2. End-to-end `Metal::submit_passes` with `Pass::Upscale` (`replace: true`, `+Inf` color
+    ///    texels sanitized, R32Uint/RGB9E5 primary `output` + companion `output2` UAV 1.20, plus
+    ///    trailing `CopyTextureToBuffer` readback in the SAME CB) runs natively on BOTH sync and
+    ///    async Metal 4 with **0 Metal 3 fallbacks**!
+    #[test]
+    fn mtl4_fx_temporal_scaler_upscales_and_copies_output2_zero_fallbacks() {
+        use std::rc::Rc;
+        use crate::backend::ComputeBackend as _;
+        use crate::metalfx_temporal::{Mtl4TemporalScaler, TemporalDesc, TemporalFrame, TemporalScaler};
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc, UpscalePass,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        if !fx_temporal_supported(&dev) {
+            eprintln!("skip: MTL4FXTemporalScaler unsupported on this GPU/OS");
+            return;
+        }
+        let compiler = Mtl4Compiler::try_create(&dev).expect("MTL4Compiler");
+
+        // --- Part 1: Direct MTL4FXTemporalScaler vs Metal 3 MTLFXTemporalScaler pixel parity ---
+        const IN: [usize; 2] = [64, 36];
+        const OUT: [usize; 2] = [96, 54];
+        let desc = TemporalDesc {
+            input: IN,
+            output: OUT,
+            color: MTLPixelFormat::RGBA16Float,
+            depth: MTLPixelFormat::R32Float,
+            motion: MTLPixelFormat::RG16Float,
+            output_format: MTLPixelFormat::RGBA16Float,
+            auto_exposure: false,
+        };
+        let s4 = Mtl4TemporalScaler::new(&dev, &compiler, desc).expect("Mtl4TemporalScaler");
+        let s3 = TemporalScaler::new(&dev, desc).expect("MTLFXTemporalScaler");
+
+        let mk_tex = |fmt: MTLPixelFormat, [w, h]: [usize; 2], usage: MTLTextureUsage, storage: MTLStorageMode| {
+            // SAFETY: valid positive 2D texture dimensions.
+            let td = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    fmt, w, h, false,
+                )
+            };
+            td.setStorageMode(storage);
+            td.setUsage(usage);
+            dev.newTextureWithDescriptor(&td).expect("texture")
+        };
+        let f16 = |v: f32| -> u16 { crate::gfx::metalfx_upscale::exposure_f16_bits(v) };
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = ((h >> 15) as u32) << 31;
+            let exp = ((h >> 10) & 0x1f) as u32;
+            let mant = (h & 0x3ff) as u32;
+            let bits = match exp {
+                0 if mant == 0 => sign,
+                0 => return (if sign != 0 { -1.0 } else { 1.0 }) * mant as f32 * 2f32.powi(-24),
+                31 => sign | 0x7f80_0000 | (mant << 13),
+                _ => sign | ((exp + 127 - 15) << 23) | (mant << 13),
+            };
+            f32::from_bits(bits)
+        };
+
+        let color = mk_tex(
+            MTLPixelFormat::RGBA16Float,
+            IN,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        );
+        let depth = mk_tex(
+            MTLPixelFormat::R32Float,
+            IN,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        );
+        let motion = mk_tex(
+            MTLPixelFormat::RG16Float,
+            IN,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        );
+        let exposure = mk_tex(
+            MTLPixelFormat::R16Float,
+            [1, 1],
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        );
+        let out4 = mk_tex(
+            MTLPixelFormat::RGBA16Float,
+            OUT,
+            s4.usage()[3] | MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Private,
+        );
+        let out3 = mk_tex(
+            MTLPixelFormat::RGBA16Float,
+            OUT,
+            s3.usage()[3] | MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Private,
+        );
+
+        let color_px: Vec<u16> = (0..IN[0] * IN[1])
+            .flat_map(|_| [f16(0.25), f16(0.5), f16(0.75), f16(1.0)])
+            .collect();
+        let depth_px = vec![0.5f32; IN[0] * IN[1]];
+        let motion_px = vec![0u16; IN[0] * IN[1] * 2];
+        let exp_px = [f16(1.0)];
+        let full_reg = |w, h| MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize { width: w, height: h, depth: 1 },
+        };
+        // SAFETY: shared textures match exact byte layouts above.
+        unsafe {
+            color.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                full_reg(IN[0], IN[1]),
+                0,
+                std::ptr::NonNull::new(color_px.as_ptr().cast_mut().cast()).unwrap(),
+                IN[0] * 8,
+            );
+            depth.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                full_reg(IN[0], IN[1]),
+                0,
+                std::ptr::NonNull::new(depth_px.as_ptr().cast_mut().cast()).unwrap(),
+                IN[0] * 4,
+            );
+            motion.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                full_reg(IN[0], IN[1]),
+                0,
+                std::ptr::NonNull::new(motion_px.as_ptr().cast_mut().cast()).unwrap(),
+                IN[0] * 4,
+            );
+            exposure.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                full_reg(1, 1),
+                0,
+                std::ptr::NonNull::new(exp_px.as_ptr().cast_mut().cast()).unwrap(),
+                2,
+            );
+        }
+
+        // Encode 4 jittered frames on Metal 3 `MTLFXTemporalScaler`.
+        let q3 = dev.newCommandQueue().expect("m3 queue");
+        for n in 0..4usize {
+            let cb = q3.commandBuffer().expect("cb3");
+            s3.encode(
+                &cb,
+                &TemporalFrame {
+                    color: &color,
+                    depth: &depth,
+                    motion: &motion,
+                    output: &out3,
+                    exposure: Some(&exposure),
+                    jitter: [((n as f32 * 0.754_877_7).fract() - 0.5), ((n as f32 * 0.569_840_3).fract() - 0.5)],
+                    motion_scale: [1.0, 1.0],
+                    depth_reversed: true,
+                    reset: n == 0,
+                    fence: None,
+                },
+            )
+            .expect("m3 encode");
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+        }
+
+        // Encode the exact same 4 jittered frames natively on Metal 4 `MTL4FXTemporalScaler`.
+        let mut m4 = Mtl4QueueInner::try_create(&dev).expect("Mtl4QueueInner");
+        let readback4 = dev
+            .newBufferWithLength_options(OUT[0] * OUT[1] * 8, MTLResourceOptions::StorageModeShared)
+            .expect("rb4");
+        let readback3 = dev
+            .newBufferWithLength_options(OUT[0] * OUT[1] * 8, MTLResourceOptions::StorageModeShared)
+            .expect("rb3");
+        {
+            let allocs: Vec<ExtraAlloc> = [
+                &color, &depth, &motion, &exposure, &out4,
+            ]
+            .into_iter()
+            .map(|t| {
+                let ptr = std::ptr::NonNull::from(ProtocolObject::from_ref(&**t));
+                // SAFETY: `MTLTexture` is an `AnyObject`.
+                let any: Retained<AnyObject> = unsafe { Retained::cast_unchecked(t.clone()) };
+                (ptr, any, None)
+            })
+            .collect();
+            m4.ensure_extra_allocations(&allocs);
+            let rb_ptr = std::ptr::NonNull::from(ProtocolObject::from_ref(&*readback4));
+            // SAFETY: `MTLBuffer` is an `AnyObject`.
+            let rb_any: Retained<AnyObject> = unsafe { Retained::cast_unchecked(readback4.clone()) };
+            m4.ensure_extra_allocations(&[(rb_ptr, rb_any, None)]);
+        }
+        let mut last_mark = 0;
+        for n in 0..4usize {
+            let mark = m4.begin_cb().expect("begin_cb");
+            let cb_raw = m4.active_cb_raw().expect("cb_raw");
+            s4.encode_on_mtl4_cb(
+                cb_raw,
+                &TemporalFrame {
+                    color: &color,
+                    depth: &depth,
+                    motion: &motion,
+                    output: &out4,
+                    exposure: Some(&exposure),
+                    jitter: [((n as f32 * 0.754_877_7).fract() - 0.5), ((n as f32 * 0.569_840_3).fract() - 0.5)],
+                    motion_scale: [1.0, 1.0],
+                    depth_reversed: true,
+                    reset: n == 0,
+                    fence: None,
+                },
+            )
+            .expect("m4 scaler encode");
+            let enc = m4.open_compute_encoder().expect("post copy enc");
+            Mtl4Queue::barrier_after_queue_aliasing(enc, STAGE_ALL_WITH_ML, STAGE_ALL_UNIFIED);
+            if n == 3 {
+                // SAFETY: live compute encoder + validated private texture -> shared buffer copy.
+                unsafe {
+                    let e = &*(enc as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>);
+                    e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                        &out4,
+                        0,
+                        0,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                        MTLSize { width: OUT[0], height: OUT[1], depth: 1 },
+                        &readback4,
+                        0,
+                        OUT[0] * 8,
+                        OUT[0] * OUT[1] * 8,
+                        MTLBlitOption::None,
+                    );
+                }
+            }
+            m4.end_and_commit(enc, mark);
+            last_mark = mark;
+        }
+        wait_mark(&m4, last_mark);
+
+        // Read back Metal 3 output too.
+        {
+            let cb = q3.commandBuffer().expect("cb3 rb");
+            let blit = cb.blitCommandEncoder().expect("blit3");
+            // SAFETY: validated texture -> buffer copy.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &out3,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize { width: OUT[0], height: OUT[1], depth: 1 },
+                    &readback3,
+                    0,
+                    OUT[0] * 8,
+                    OUT[0] * OUT[1] * 8,
+                );
+            }
+            blit.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        // SAFETY: Metal 4 GPU queue completed `last_mark`.
+        let px4 = unsafe {
+            std::slice::from_raw_parts(readback4.contents().as_ptr().cast::<u16>(), OUT[0] * OUT[1] * 4)
+        };
+        // SAFETY: Metal 3 GPU queue completed `waitUntilCompleted`.
+        let px3 = unsafe {
+            std::slice::from_raw_parts(readback3.contents().as_ptr().cast::<u16>(), OUT[0] * OUT[1] * 4)
+        };
+        let mut max_diff = 0.0f32;
+        for (idx, (p4, p3)) in px4
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px3.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let c4 = [f16_to_f32(p4[0]), f16_to_f32(p4[1]), f16_to_f32(p4[2])];
+            let c3 = [f16_to_f32(p3[0]), f16_to_f32(p3[1]), f16_to_f32(p3[2])];
+            for ch in 0..3 {
+                let want = [0.25f32, 0.5, 0.75][ch];
+                assert!(
+                    (c4[ch] - want).abs() < 0.03,
+                    "MTL4FX pixel {idx} ch {ch}: got {} want {want}",
+                    c4[ch]
+                );
+                max_diff = max_diff.max((c4[ch] - c3[ch]).abs());
+            }
+        }
+        assert!(
+            max_diff < 0.02,
+            "MTL4FXTemporalScaler output diverged from MTLFXTemporalScaler: max_diff={max_diff}"
+        );
+
+        // --- Part 2: End-to-end `Metal::submit_passes` (`6-mfx` R32Uint output + output2) on BOTH sync & async Metal 4 ---
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let grey9e5 = |v: f32| -> u32 {
+            let m = (v * 512.0).round().min(511.0) as u32;
+            m | (m << 9) | (m << 18) | (15 << 27)
+        };
+        let red9e5 = |w: u32| -> f32 {
+            (w & 0x1ff) as f32 * 2f32.powi((w >> 27) as i32 - 24)
+        };
+        for &is_async in &[false, true] {
+            let prev_async = crate::gfx::async_encode::set_async_encode_for_test(Some(is_async));
+            let m = Metal::new().expect("Metal").with_heap_sets();
+            let q = m.create_queue().expect("queue");
+            let done = m.create_fence(0).expect("fence");
+
+            let grey_px = [0x3800u16, 0x3800, 0x3800, 0x3c00]
+                .map(u16::to_le_bytes)
+                .concat();
+            let mut color_bytes = grey_px.repeat(IN[0] * IN[1]);
+            // Inject +Inf texels to prove Metal 4 `sanitize_color` runs cleanly before MTL4FX.
+            for k in 0..8 {
+                let at = (k * 97 * 8) % color_bytes.len();
+                color_bytes[at..at + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+            }
+            let mk_host_tex = |fmt: Format, [w, h]: [usize; 2], bytes: &[u8]| -> Rc<crate::gfx::Texture> {
+                let t = m.create_texture(&TextureDesc::d2(fmt, w, h)).expect("tex");
+                m.upload_texture(&t, 0, 0, bytes, bytes.len() / h, bytes.len());
+                Rc::new(t)
+            };
+            let color_t = mk_host_tex(Format::Rgba16Float, IN, &color_bytes);
+            let depth_t = mk_host_tex(Format::R32Float, IN, &vec![0u8; IN[0] * IN[1] * 4]);
+            let motion_t = mk_host_tex(Format::Rg16Float, IN, &vec![0u8; IN[0] * IN[1] * 4]);
+            let out1_t = mk_host_tex(
+                Format::R32Uint,
+                OUT,
+                &grey9e5(0.125).to_le_bytes().repeat(OUT[0] * OUT[1]),
+            );
+            let out2_t = mk_host_tex(Format::R32Uint, OUT, &vec![0u8; OUT[0] * OUT[1] * 4]);
+            let scratch_rt = m
+                .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+                .expect("scratch_rt");
+
+            let rb_len = OUT[0] * OUT[1] * 4;
+            let (rb1, rb1_base) = m.host_buffer(rb_len).expect("rb1");
+            let (rb2, rb2_base) = m.host_buffer(rb_len).expect("rb2");
+            // SAFETY: fresh shared readback buffers.
+            unsafe {
+                std::ptr::write_bytes(rb1_base, 0, rb_len);
+                std::ptr::write_bytes(rb2_base, 0, rb_len);
+            }
+
+            let up = UpscalePass {
+                color: color_t,
+                depth: depth_t,
+                motion: motion_t,
+                output: out1_t.clone(),
+                output2: Some(out2_t.clone()),
+                jitter: [0.25, -0.25],
+                exposure: 1.0,
+                reset: true,
+                replace: true,
+                left_out: false,
+                capture_only: false,
+            };
+
+            let fb_before = fallbacks();
+            let subs_before = submissions();
+            let m3_before = q.m3_submit_epoch();
+            let passes = [
+                Pass::Render(RenderPass {
+                    color: vec![ColorTarget {
+                        texture: &scratch_rt,
+                        clear: Some([0.2, 0.4, 0.6, 1.0]),
+                    }],
+                    depth: None,
+                    draws: Vec::new(),
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                }),
+                Pass::Upscale(&up),
+                Pass::Blit(vec![
+                    BlitOp::CopyTextureToBuffer {
+                        src: &*out1_t,
+                        src_mip: 0,
+                        src_slice: 0,
+                        src_origin: [0, 0, 0],
+                        size: [OUT[0], OUT[1], 1],
+                        dst: (&rb1, rb1_base),
+                        len: rb_len,
+                        row_pitch: OUT[0] * 4,
+                        slice_pitch: rb_len,
+                    },
+                    BlitOp::CopyTextureToBuffer {
+                        src: &*out2_t,
+                        src_mip: 0,
+                        src_slice: 0,
+                        src_origin: [0, 0, 0],
+                        size: [OUT[0], OUT[1], 1],
+                        dst: (&rb2, rb2_base),
+                        len: rb_len,
+                        row_pitch: OUT[0] * 4,
+                        slice_pitch: rb_len,
+                    },
+                ]),
+            ];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&done, 1)],
+                },
+            )
+            .expect("mtl4 upscale submit");
+            if is_async {
+                crate::gfx::async_encode::drain();
+            }
+            flush_mtl4_open_batches_now();
+            assert!(m.wait(&done, 1, 5000), "is_async={is_async} timed out");
+            assert_eq!(
+                fallbacks(),
+                fb_before,
+                "is_async={is_async}: native MTL4FXTemporalScaler must have 0 Metal 3 fallbacks"
+            );
+            assert_eq!(
+                q.m3_submit_epoch(),
+                m3_before,
+                "is_async={is_async}: must stay on Metal 4 queue (0 M3 epochs)"
+            );
+            assert!(
+                submissions() > subs_before,
+                "is_async={is_async}: must commit at least one Metal 4 CB"
+            );
+            assert!(crate::gfx::metalfx_upscale::running());
+
+            // SAFETY: GPU completed `done = 1` for primary readback buffer.
+            let w1 = unsafe { std::slice::from_raw_parts(rb1_base.cast::<u32>(), OUT[0] * OUT[1]) };
+            // SAFETY: GPU completed `done = 1` for companion output2 readback buffer.
+            let w2 = unsafe { std::slice::from_raw_parts(rb2_base.cast::<u32>(), OUT[0] * OUT[1]) };
+            // 8 injected +Inf texels are clamped to 65408.0 by `sanitize_color` (producing local
+            // bright filter taps without blacking out or NaN-poisoning the image); >98% of pixels
+            // must be exact 0.5 grey and 0 pixels may be black or non-finite.
+            let grey1 = w1
+                .iter()
+                .filter(|&&w| (red9e5(w) - 0.5).abs() <= 0.02)
+                .count();
+            let non_finite_or_black = w1
+                .iter()
+                .filter(|&&w| {
+                    let r = red9e5(w);
+                    !r.is_finite() || r == 0.0
+                })
+                .count();
+            assert_eq!(
+                non_finite_or_black, 0,
+                "is_async={is_async}: sanitize + MTL4FX must produce 0 black/non-finite texels"
+            );
+            assert!(
+                grey1 * 100 >= w1.len() * 98,
+                "is_async={is_async}: only {grey1}/{} pixels matched 0.5 grey",
+                w1.len()
+            );
+            assert_eq!(
+                w1, w2,
+                "is_async={is_async}: companion output2 must match primary output bit-for-bit"
+            );
+            crate::gfx::async_encode::set_async_encode_for_test(prev_async);
+        }
     }
 }

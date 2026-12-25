@@ -15,6 +15,7 @@
 #include <stdbool.h>
 
 #if defined(__MAC_26_0)
+#import <MetalFX/MetalFX.h>
 
 bool bm_mtl4_available(void *device) {
     if (device == NULL) {
@@ -478,6 +479,21 @@ void bm_mtl4_enc_queue_barrier(
              visibilityOptions:(MTL4VisibilityOptions)visibility];
 }
 
+void bm_mtl4_enc_producer_barrier(
+    void *encoder,
+    uint64_t after_stages,
+    uint64_t before_queue_stages,
+    uint64_t visibility
+) {
+    if (encoder == NULL) {
+        return;
+    }
+    id<MTL4CommandEncoder> e = (__bridge id<MTL4CommandEncoder>)encoder;
+    [e barrierAfterStages:(MTLStages)after_stages
+        beforeQueueStages:(MTLStages)before_queue_stages
+        visibilityOptions:(MTL4VisibilityOptions)visibility];
+}
+
 void bm_mtl4_enc_fill_buffer(void *encoder, void *buffer, uint64_t offset, uint64_t length, uint8_t value) {
     if (encoder == NULL || buffer == NULL || length == 0) {
         return;
@@ -745,6 +761,75 @@ void bm_mtl4_renc_draw_mesh_indirect(
 
 #pragma clang diagnostic pop
 
+bool bm_mtl4_fx_temporal_supported(void *device) {
+    if (device == NULL) {
+        return false;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        if (![dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) {
+            return false;
+        }
+        if (![MTLFXTemporalScalerDescriptor respondsToSelector:@selector(supportsMetal4FX:)]) {
+            return false;
+        }
+        return [MTLFXTemporalScalerDescriptor supportsMetal4FX:dev];
+    }
+    return false;
+}
+
+void *bm_mtl4_new_compiler(void *device) {
+    if (!bm_mtl4_available(device)) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+            if (![dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) {
+                return NULL;
+            }
+            MTL4CompilerDescriptor *desc = [MTL4CompilerDescriptor new];
+            NSError *err = nil;
+            id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:desc error:&err];
+            (void)err;
+            return (__bridge_retained void *)compiler;
+        }
+    }
+    return NULL;
+}
+
+void *bm_mtl4_new_temporal_scaler(void *device, void *compiler, void *desc) {
+    if (device == NULL || compiler == NULL || desc == NULL) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+            id<MTL4Compiler> comp = (__bridge id<MTL4Compiler>)compiler;
+            MTLFXTemporalScalerDescriptor *d = (__bridge MTLFXTemporalScalerDescriptor *)desc;
+            if (![d respondsToSelector:@selector(newTemporalScalerWithDevice:compiler:)]) {
+                return NULL;
+            }
+            id<MTL4FXTemporalScaler> scaler = [d newTemporalScalerWithDevice:dev compiler:comp];
+            return (__bridge_retained void *)scaler;
+        }
+    }
+    return NULL;
+}
+
+void bm_mtl4_temporal_scaler_encode(void *scaler, void *command_buffer) {
+    if (scaler == NULL || command_buffer == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4FXTemporalScaler> s = (__bridge id<MTL4FXTemporalScaler>)scaler;
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        if ([s respondsToSelector:@selector(encodeToCommandBuffer:)]) {
+            [s encodeToCommandBuffer:cb];
+        }
+    }
+}
+
 #else // !__MAC_26_0
 
 bool bm_mtl4_available(void *device) { (void)device; return false; }
@@ -869,5 +954,14 @@ void bm_mtl4_renc_draw_mesh_indirect(
 ) {
     (void)e; (void)ind; (void)ox; (void)oy; (void)oz; (void)mx; (void)my; (void)mz;
 }
+void bm_mtl4_enc_producer_barrier(void *e, uint64_t a, uint64_t b, uint64_t v) {
+    (void)e; (void)a; (void)b; (void)v;
+}
+bool bm_mtl4_fx_temporal_supported(void *device) { (void)device; return false; }
+void *bm_mtl4_new_compiler(void *device) { (void)device; return NULL; }
+void *bm_mtl4_new_temporal_scaler(void *device, void *compiler, void *desc) {
+    (void)device; (void)compiler; (void)desc; return NULL;
+}
+void bm_mtl4_temporal_scaler_encode(void *scaler, void *cb) { (void)scaler; (void)cb; }
 
 #endif // __MAC_26_0
