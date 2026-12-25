@@ -2307,7 +2307,7 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
             crate::mtl4::flush_mtl4_open_batches_for_event_if_stale(
                 ev_ptr,
                 any_event,
-                crate::mtl4::OPEN_BATCH_POLL_STALE_US,
+                crate::mtl4::mtl4_batch_poll_stale_us(),
             );
         }
         if fence.2.load(Ordering::Acquire) {

@@ -2427,13 +2427,17 @@ fn run_mtl4_signal_event_job(
     let mut inner = mtl4_inner.lock().unwrap_or_else(|e| e.into_inner());
     let qid_serial = if inner.has_open_batch() {
         let qs = inner.open_batch.as_ref().map(|b| (b.queue_id, b.serial));
-        let _ = super::flush_mtl4_batch_commit(&mut inner);
+        let _ = super::flush_mtl4_batch_commit_with_reason(
+            &mut inner,
+            crate::mtl4::FlushReason::SignalEvent,
+        );
         qs
     } else {
         None
     };
     if RESIDENCY.changes().is_some() {
         inner.signal_event(&event.0, val);
+        inner.record_committed_event(&event.0, val);
     } else {
         raise_at_least(&event.0, val);
     }
@@ -2507,30 +2511,31 @@ fn run_mtl4_zero_pass_job(
         return;
     };
 
-    let needs_other_queue_flush = if incoming_waits.is_empty() {
-        false
-    } else {
-        let inner = mtl4_inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.open_batch.as_ref() {
-            Some(b) => incoming_waits
-                .iter()
-                .any(|(ev, raw)| !b.wait_satisfied(ev, *raw)),
-            None => true,
+    if !incoming_waits.is_empty() {
+        {
+            let inner = mtl4_inner.lock().unwrap_or_else(|e| e.into_inner());
+            incoming_waits.retain(|(ev, raw)| !inner.wait_satisfied_on_queue(ev, *raw));
         }
-    };
-    if needs_other_queue_flush {
-        let _ = super::flush_other_mtl4_open_batches_by_id(queue_id);
+        if !incoming_waits.is_empty() {
+            let _ = super::flush_other_mtl4_open_batches_for_waits(queue_id, &incoming_waits);
+            incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
+        }
     }
 
     let mut inner = mtl4_inner.lock().unwrap_or_else(|e| e.into_inner());
+    if !incoming_waits.is_empty() {
+        incoming_waits.retain(|(ev, raw)| !inner.wait_satisfied_on_queue(ev, *raw));
+    }
     let can_attach = batch_enabled
         && inner.open_batch.as_ref().is_some_and(|b| {
-            incoming_waits
-                .iter()
-                .all(|(ev, raw)| b.wait_satisfied(ev, *raw))
+            incoming_waits.is_empty()
+                || (signal_pairs.is_empty() && signal_error.is_none() && b.is_wait_only())
         });
     if can_attach {
         let batch = inner.open_batch.as_mut().expect("open_batch checked");
+        for (ev, raw) in incoming_waits.drain(..) {
+            batch.record_wait(ev, raw);
+        }
         for (ev, raw) in signal_pairs {
             batch.record_signal_pair(ev, raw);
         }
@@ -2543,11 +2548,15 @@ fn run_mtl4_zero_pass_job(
         batch.title_signals_count = batch
             .title_signals_count
             .saturating_add(title_signals_count);
+        batch.submits_coalesced = batch.submits_coalesced.saturating_add(1);
         batch.last_append_at = std::time::Instant::now();
         let b_serial = batch.serial;
         let must_flush = batch.first_error.is_some();
         if must_flush {
-            let _ = super::flush_mtl4_batch_commit(&mut inner);
+            let _ = super::flush_mtl4_batch_commit_with_reason(
+                &mut inner,
+                crate::mtl4::FlushReason::ZeroPass,
+            );
             drop(inner);
             crate::mtl4::unregister_open_batch_queue(queue_id, b_serial);
         } else {
@@ -2559,14 +2568,49 @@ fn run_mtl4_zero_pass_job(
     }
 
     if let Some(b_serial) = inner.open_batch.as_ref().map(|b| b.serial) {
-        let _ = super::flush_mtl4_batch_commit(&mut inner);
+        let _ = super::flush_mtl4_batch_commit_with_reason(
+            &mut inner,
+            crate::mtl4::FlushReason::ZeroPass,
+        );
         crate::mtl4::unregister_open_batch_queue(queue_id, b_serial);
     }
 
-    incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
+    incoming_waits.retain(|(ev, raw)| !inner.committed_event_satisfied(ev, *raw));
     let same_mtl4_prev = prior_order_seq > 0
         && prior_order_seq == inner.last_order_seq()
         && inner.last_m3_epoch() == m3_epoch;
+
+    // Coalesce standalone Wait-only 0-pass submits into a fresh wait-only OpenBatch so the
+    // immediately following `ExecuteCommandLists` merges into ONE CB (if flushed empty later,
+    // `flush_mtl4_batch_commit_with_reason` still emits the 1-encoder AGX wedge guard).
+    if batch_enabled
+        && signal_pairs.is_empty()
+        && signal_error.is_none()
+        && !incoming_waits.is_empty()
+        && let Some(mark) = inner.begin_cb()
+    {
+        super::register_mtl4_open_serial(serial);
+        inner.open_batch = Some(crate::mtl4::OpenBatch::open(
+            &mut inner,
+            mark,
+            serial,
+            end_serial,
+            queue_id,
+            same_mtl4_prev,
+            prior_order_seq,
+            order_event,
+            order_seq,
+            m3_epoch,
+            incoming_waits,
+            1,
+            trace_fails,
+        ));
+        drop(inner);
+        crate::mtl4::register_open_batch_queue(queue_id, serial, &mtl4_inner);
+        sub_queued_for_queue(queue_id, 1);
+        return;
+    }
+
     if prior_order_seq > 0 && !same_mtl4_prev && order_event.signaledValue() < prior_order_seq {
         incoming_waits.push((order_event.clone(), prior_order_seq));
     }
@@ -2575,6 +2619,7 @@ fn run_mtl4_zero_pass_job(
         inner.signal_event(&order_event, order_seq);
         for (ev, raw) in &signal_pairs {
             inner.signal_event(ev, *raw);
+            inner.record_committed_event(ev, *raw);
         }
         inner.set_last_order_seq(order_seq);
         inner.set_last_m3_epoch(m3_epoch);
@@ -2622,6 +2667,7 @@ fn run_mtl4_zero_pass_job(
         let cur = ev.signaledValue();
         if *raw > 0 && cur < *raw {
             inner.wait_event(ev, *raw);
+            inner.record_committed_event(ev, *raw);
             if trace_fails {
                 emitted_waits.push((super::SendRetained(ev.clone()), cur, *raw));
             }
@@ -2672,6 +2718,7 @@ fn run_mtl4_zero_pass_job(
     inner.signal_event(&order_event, order_seq);
     for (ev, raw) in &signal_pairs {
         inner.signal_event(ev, *raw);
+        inner.record_committed_event(ev, *raw);
     }
     inner.signal_completion(mark);
     inner.set_last_order_seq(order_seq);
@@ -6784,5 +6831,101 @@ mod tests {
                 "mtl4_async_enabled must default to OFF unless BAREMETAL_METAL4_ASYNC=1"
             );
         }
+    }
+
+    #[test]
+    fn mtl4_async_standalone_zero_pass_wait_and_already_signaled_wait_coalesce_into_single_cb() {
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let Some(m) = Metal::new().ok() else { return };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets();
+        let _guard = Mtl4AsyncTestGuard::new(true, true);
+
+        let q_prod = m.create_queue().expect("q_prod");
+        let q_cons = m.create_queue().expect("q_cons");
+        let ext_gate = m.create_fence(0).expect("ext_gate");
+        let f_prod = m.create_fence(0).expect("f_prod");
+        let f_done = m.create_fence(0).expect("f_done");
+
+        let (a, a_base) = m.host_buffer(64).expect("a");
+        let (b, b_base) = m.host_buffer(64).expect("b");
+        // SAFETY: fresh 64-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(a_base, 0x00, 64);
+            std::ptr::write_bytes(b_base, 0x00, 64);
+        }
+
+        // Producer gated behind `ext_gate = 1`, signaling `f_prod = 1`.
+        m.submit_passes(
+            &q_prod,
+            &PassSubmission {
+                waits: &[(&ext_gate, 1)],
+                passes: &[Pass::Blit(vec![BlitOp::Fill {
+                    dst: (&a, a_base),
+                    len: 64,
+                    value: 0x5C,
+                }])],
+                signals: &[(&f_prod, 1)],
+            },
+        )
+        .expect("prod");
+        drain();
+        assert!(crate::mtl4::flush_mtl4_open_batches_now() >= 1);
+
+        let subs_before = crate::mtl4::submissions();
+        // Standalone async 0-pass Wait + following Copy + trailing 0-pass Signal on `q_cons`
+        // must all coalesce into ONE single CB!
+        m.submit_passes(
+            &q_cons,
+            &PassSubmission {
+                waits: &[(&f_prod, 1)],
+                passes: &[],
+                signals: &[],
+            },
+        )
+        .expect("async 0-pass wait");
+        m.submit_passes(
+            &q_cons,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Blit(vec![BlitOp::Copy {
+                    src: (&a, a_base),
+                    dst: (&b, b_base),
+                    len: 64,
+                }])],
+                signals: &[],
+            },
+        )
+        .expect("async copy");
+        m.submit_passes(
+            &q_cons,
+            &PassSubmission {
+                waits: &[],
+                passes: &[],
+                signals: &[(&f_done, 1)],
+            },
+        )
+        .expect("async 0-pass signal");
+        drain();
+        assert_eq!(
+            crate::mtl4::submissions(),
+            subs_before,
+            "async 0-pass Wait + Copy + 0-pass Signal must remain coalesced in one OpenBatch"
+        );
+        assert!(crate::mtl4::flush_mtl4_open_batches_now() >= 1);
+        assert_eq!(
+            crate::mtl4::submissions(),
+            subs_before + 1,
+            "all 3 async submits must commit as 1 single CB"
+        );
+
+        m.signal(&ext_gate, 1);
+        assert!(m.wait(&f_done, 1, 5_000));
+        // SAFETY: GPU finished f_done=1.
+        let out_b = unsafe { std::slice::from_raw_parts(b_base, 64) };
+        assert!(out_b.iter().all(|&x| x == 0x5C), "b mismatch: {:?}", &out_b[..8]);
     }
 }

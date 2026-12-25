@@ -6657,7 +6657,8 @@ pub(crate) fn flush_mtl4_open_batch_on_queue(queue: &Queue) -> bool {
         queue.clear_last_enc_render();
     }
     let qid_serial = inner.open_batch.as_ref().map(|b| (b.queue_id, b.serial));
-    let flushed = flush_mtl4_batch_commit(&mut inner).unwrap_or(false);
+    let flushed = flush_mtl4_batch_commit_with_reason(&mut inner, crate::mtl4::FlushReason::SignalEvent)
+        .unwrap_or(false);
     drop(inner);
     if let Some((qid, serial)) = qid_serial {
         crate::mtl4::unregister_open_batch_queue(qid, serial);
@@ -6668,12 +6669,24 @@ pub(crate) fn flush_mtl4_open_batch_on_queue(queue: &Queue) -> bool {
 /// Flushes any open batched Metal 4 command buffer on `queue`, committing it to `queue.5`
 /// and advancing `queue.2` / `queue.3`, and accounts every uncommitted CB into `metal.committed`.
 pub(crate) fn flush_mtl4_open_batch_on_queue_counted(metal: &Metal, queue: &Queue) -> bool {
+    flush_mtl4_open_batch_on_queue_counted_with_reason(
+        metal,
+        queue,
+        crate::mtl4::FlushReason::Present,
+    )
+}
+
+fn flush_mtl4_open_batch_on_queue_counted_with_reason(
+    metal: &Metal,
+    queue: &Queue,
+    reason: crate::mtl4::FlushReason,
+) -> bool {
     let mut slot = queue.5.borrow_mut();
     let Some(mtl4) = slot.as_mut() else {
         return false;
     };
     let mut inner = mtl4.lock();
-    let flushed = if inner.has_open_batch() {
+    if inner.has_open_batch() {
         if let Some(batch) = inner.open_batch.as_mut()
             && batch.reserved_order_seq == 0
         {
@@ -6682,7 +6695,7 @@ pub(crate) fn flush_mtl4_open_batch_on_queue_counted(metal: &Metal, queue: &Queu
             queue.clear_last_enc_render();
         }
         let qid_serial = inner.open_batch.as_ref().map(|b| (b.queue_id, b.serial));
-        let ok = flush_mtl4_batch_commit(&mut inner).unwrap_or(false);
+        let ok = flush_mtl4_batch_commit_with_reason(&mut inner, reason).unwrap_or(false);
         let n = inner.take_unaccounted_commits();
         drop(inner);
         if let Some((qid, serial)) = qid_serial {
@@ -6695,29 +6708,66 @@ pub(crate) fn flush_mtl4_open_batch_on_queue_counted(metal: &Metal, queue: &Queu
         drop(inner);
         metal.note_mtl4_committed_cbs(n);
         false
-    };
-    flushed
+    }
 }
 
 /// Flushes open batched Metal 4 command buffers on every OTHER queue (`qid != queue_id`),
 /// returning the number of committed CBs (already drained from `unaccounted_commits`).
 /// Never locks two queues simultaneously.
 pub(crate) fn flush_other_mtl4_open_batches_by_id(except_queue_id: usize) -> usize {
+    flush_other_mtl4_open_batches_by_id_with_reason(
+        except_queue_id,
+        crate::mtl4::FlushReason::CpuWait,
+    )
+}
+
+pub(crate) fn flush_other_mtl4_open_batches_by_id_with_reason(
+    except_queue_id: usize,
+    reason: crate::mtl4::FlushReason,
+) -> usize {
+    flush_other_mtl4_open_batches_inner(except_queue_id, None, reason)
+}
+
+/// Flushes ONLY other queues whose `OpenBatch` holds a pending signal for at least one event in
+/// `waits` (leaving unrelated queues' open batches coalesced). Never locks two queues at once.
+pub(crate) fn flush_other_mtl4_open_batches_for_waits(
+    except_queue_id: usize,
+    waits: &[(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)],
+) -> usize {
+    if waits.is_empty() || !crate::mtl4::has_any_open_batch() {
+        return 0;
+    }
+    flush_other_mtl4_open_batches_inner(
+        except_queue_id,
+        Some(waits),
+        crate::mtl4::FlushReason::CrossQueue,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn flush_other_mtl4_open_batches_inner(
+    except_queue_id: usize,
+    waits: Option<&[(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)]>,
+    reason: crate::mtl4::FlushReason,
+) -> usize {
     let others = crate::mtl4::snapshot_other_open_batch_queues(except_queue_id);
     let mut flushed = 0usize;
     for (qid, reg_serial, arc) in others {
         let mut inner = arc.lock().unwrap_or_else(|e| e.into_inner());
-        let batch_serial = inner.open_batch.as_ref().map(|b| b.serial);
-        if inner.has_open_batch() {
-            let _ = flush_mtl4_batch_commit(&mut inner);
-            flushed += inner.take_unaccounted_commits() as usize;
-            drop(inner);
-            crate::mtl4::unregister_open_batch_queue(qid, batch_serial.unwrap_or(reg_serial));
-        } else {
+        let Some(ref batch) = inner.open_batch else {
             flushed += inner.take_unaccounted_commits() as usize;
             drop(inner);
             crate::mtl4::unregister_open_batch_queue(qid, reg_serial);
+            continue;
+        };
+        if waits.is_some_and(|w| !batch.signals_any_event(w)) {
+            continue;
         }
+        let batch_serial = batch.serial;
+        let _ = flush_mtl4_batch_commit_with_reason(&mut inner, reason);
+        flushed += inner.take_unaccounted_commits() as usize;
+        drop(inner);
+        crate::mtl4::unregister_open_batch_queue(qid, batch_serial);
     }
     flushed
 }
@@ -6725,12 +6775,20 @@ pub(crate) fn flush_other_mtl4_open_batches_by_id(except_queue_id: usize) -> usi
 /// Flushes open batched Metal 4 command buffers on every queue other than `queue`.
 pub(crate) fn flush_other_mtl4_open_batches(queue: &Queue) -> usize {
     let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
-    flush_other_mtl4_open_batches_by_id(queue_id)
+    flush_other_mtl4_open_batches_by_id_with_reason(queue_id, crate::mtl4::FlushReason::Present)
 }
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn flush_mtl4_batch_commit(
     mtl4: &mut crate::mtl4::Mtl4QueueInner,
+) -> Result<bool, SubmitFailure> {
+    flush_mtl4_batch_commit_with_reason(mtl4, crate::mtl4::FlushReason::Present)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn flush_mtl4_batch_commit_with_reason(
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
+    reason: crate::mtl4::FlushReason,
 ) -> Result<bool, SubmitFailure> {
     let Some(mut batch) = mtl4.open_batch.take() else {
         return Ok(false);
@@ -6857,6 +6915,7 @@ pub(crate) fn flush_mtl4_batch_commit(
         let cur = ev.signaledValue();
         if *raw > 0 && cur < *raw {
             mtl4.wait_event(ev, *raw);
+            mtl4.record_committed_event(ev, *raw);
             any_wait_emitted = true;
             if trace_fails {
                 emitted_waits.push((SendRetained(ev.clone()), cur, *raw, "ext"));
@@ -6887,6 +6946,7 @@ pub(crate) fn flush_mtl4_batch_commit(
 
     let owed_done = owed.clone();
     let passes_encoded = batch.passes_encoded;
+    let submits_coalesced = batch.submits_coalesced.max(1);
     let submit_t = std::time::Instant::now();
     mtl4.end_cb();
     mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
@@ -6950,11 +7010,13 @@ pub(crate) fn flush_mtl4_batch_commit(
     mtl4.set_last_pending_aliasing(batch.pending_aliasing);
     for (ev, raw) in &signal_pairs {
         mtl4.signal_event(ev, *raw);
+        mtl4.record_committed_event(ev, *raw);
     }
     mtl4.signal_completion(batch.mark);
     mtl4.note_unaccounted_commit();
     drop(commit);
     crate::mtl4::note_mtl4_commit_count();
+    crate::mtl4::note_mtl4_flush(reason, passes_encoded, submits_coalesced, trace_fails);
     match first_error {
         Some(e) => Err(SubmitFailure {
             committed: true,
@@ -7103,27 +7165,27 @@ pub(super) fn execute_mtl4_submission(
     sync_owner: Option<(&Metal, &Queue)>,
 ) -> Mtl4ExecOutcome {
     let mut incoming_waits = input.incoming_waits;
-    // Deadlock prevention: if any incoming wait is NOT already waited on or self-signaled
-    // inside this queue's own open batch, flush every OTHER queue's open batch BEFORE locking
-    // `queue` so any cross-queue signal we depend on is committed first.
-    let needs_other_queue_flush = if incoming_waits.is_empty() {
-        false
-    } else {
-        let inner = input.mtl4_arc.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.open_batch.as_ref() {
-            Some(b) => incoming_waits
-                .iter()
-                .any(|(ev, raw)| !b.wait_satisfied(ev, *raw)),
-            None => true,
-        }
-    };
-    if needs_other_queue_flush {
-        let other_flushed = flush_other_mtl4_open_batches_by_id(input.queue_id);
-        if other_flushed > 0
-            && let Some((metal, _)) = sync_owner
+    // Drop already-landed waits FIRST (critical on the async worker path where earlier GPU work
+    // may have completed while the job sat in the channel).
+    incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
+    // Deadlock prevention: if any incoming wait is NOT already satisfied on THIS queue (landed,
+    // committed earlier on this queue, or waited/self-signaled inside this queue's OpenBatch),
+    // flush ONLY other queues whose OpenBatch carries a pending signal for those awaited events.
+    if !incoming_waits.is_empty() {
         {
-            metal.note_mtl4_committed_cbs(other_flushed as u64);
-            metal.retire_gate_rings(work_mark());
+            let inner = input.mtl4_arc.lock().unwrap_or_else(|e| e.into_inner());
+            incoming_waits.retain(|(ev, raw)| !inner.wait_satisfied_on_queue(ev, *raw));
+        }
+        if !incoming_waits.is_empty() {
+            let other_flushed =
+                flush_other_mtl4_open_batches_for_waits(input.queue_id, &incoming_waits);
+            if other_flushed > 0
+                && let Some((metal, _)) = sync_owner
+            {
+                metal.note_mtl4_committed_cbs(other_flushed as u64);
+                metal.retire_gate_rings(work_mark());
+            }
+            incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
         }
     }
 
@@ -7131,21 +7193,40 @@ pub(super) fn execute_mtl4_submission(
     if let Some((metal, _)) = sync_owner {
         metal.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
     }
+    if !incoming_waits.is_empty() {
+        incoming_waits.retain(|(ev, raw)| !mtl4.wait_satisfied_on_queue(ev, *raw));
+    }
+
+    // If an open batch currently holds only queued waits (0 passes, 0 signals, 0 fills), merge
+    // any additional incoming waits directly into it rather than committing an empty dummy CB.
+    if !incoming_waits.is_empty()
+        && let Some(b) = mtl4.open_batch.as_mut()
+        && b.is_wait_only()
+    {
+        for (ev, raw) in incoming_waits.drain(..) {
+            b.record_wait(ev, raw);
+        }
+    }
 
     // Pre-encode Open-CB Batching flush triggers: flush only on an unsatisfied external wait
-    // (same-queue self-signaled or already-waited events stay in the same CB), pass cap, or TLAB.
+    // (same-queue committed/self-signaled/already-waited events stay in the same CB), pass cap, or TLAB.
     let pre_flush_info = mtl4.open_batch.as_ref().and_then(|b| {
-        let has_unsatisfied_wait = incoming_waits
-            .iter()
-            .any(|(ev, raw)| !b.wait_satisfied(ev, *raw));
-        let need_flush = has_unsatisfied_wait
-            || b.passes_encoded.saturating_add(input.passes.len()) >= ctx.max_batch_passes
-            || mtl4.slot_remaining_tlab() < crate::mtl4::OPEN_BATCH_MIN_TLAB_BYTES;
-        need_flush.then_some((b.queue_id, b.serial))
+        let reason = if !incoming_waits.is_empty() {
+            Some(crate::mtl4::FlushReason::Wait)
+        } else if b.passes_encoded > 0
+            && b.passes_encoded.saturating_add(input.passes.len()) > ctx.max_batch_passes
+        {
+            Some(crate::mtl4::FlushReason::PassCap)
+        } else if mtl4.slot_remaining_tlab() < crate::mtl4::OPEN_BATCH_MIN_TLAB_BYTES {
+            Some(crate::mtl4::FlushReason::Tlab)
+        } else {
+            None
+        };
+        reason.map(|r| (b.queue_id, b.serial, r))
     });
-    if let Some((qid, b_serial)) = pre_flush_info {
+    if let Some((qid, b_serial, reason)) = pre_flush_info {
         if let Some((metal, queue)) = sync_owner {
-            if let Err(error) = metal.flush_mtl4_open_batch_locked(queue, &mut mtl4) {
+            if let Err(error) = metal.flush_mtl4_open_batch_locked(queue, &mut mtl4, reason) {
                 return Mtl4ExecOutcome::CommittedErr {
                     error,
                     order_seq: Some(mtl4.last_order_seq()),
@@ -7153,7 +7234,7 @@ pub(super) fn execute_mtl4_submission(
                 };
             }
         } else {
-            let _ = flush_mtl4_batch_commit(&mut mtl4);
+            let _ = flush_mtl4_batch_commit_with_reason(&mut mtl4, reason);
             crate::mtl4::unregister_open_batch_queue(qid, b_serial);
         }
     }
@@ -7204,69 +7285,22 @@ pub(super) fn execute_mtl4_submission(
             }
         };
         register_mtl4_open_serial(serial);
-        let (prev_q_stages, prev_q_render_only) = mtl4.last_queue_stages();
-        // Match 0-fault `v21`/`89d83199e`: only wait on prior stages when `same_mtl4_prev`
-        // (cross-queue `waitForEvent` already orders memory), and carry `pending_aliasing`
-        // only when an actual aliasing barrier was deferred (`take_last_pending_aliasing`).
-        let pending_queue_stages = if same_mtl4_prev {
-            if prev_q_stages != 0 {
-                prev_q_stages
-            } else {
-                crate::mtl4::STAGE_ALL_UNIFIED_RENDER
-            }
-        } else {
-            0
-        };
-        let pending_aliasing = mtl4.take_last_pending_aliasing();
-        incoming_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
-        let mut waited_events = FastMap::default();
-        for (ev, raw) in &incoming_waits {
-            let key = Retained::as_ptr(ev) as *const () as usize;
-            waited_events
-                .entry(key)
-                .and_modify(|w: &mut u64| *w = (*w).max(*raw))
-                .or_insert(*raw);
-        }
-        let now = std::time::Instant::now();
-        mtl4.open_batch = Some(crate::mtl4::OpenBatch {
+        incoming_waits.retain(|(ev, raw)| !mtl4.committed_event_satisfied(ev, *raw));
+        mtl4.open_batch = Some(crate::mtl4::OpenBatch::open(
+            &mut mtl4,
             mark,
             serial,
             end_serial,
-            serial_guard: Some(crate::mtl4::OpenSerialGuard(serial)),
-            queue_id: input.queue_id,
-            open_compute_enc: None,
-            enc_last_stage: 0,
-            enc_all_stages: 0,
-            pending_queue_stages,
-            pending_queue_render_only: same_mtl4_prev && prev_q_render_only,
-            pending_aliasing,
-            unbarriered_render_roots: Vec::new(),
-            cb_last_stages: 0,
-            cb_ended_render_only: prev_q_render_only,
+            input.queue_id,
             same_mtl4_prev,
             prior_order_seq,
-            order_event: order_event_opt.take().expect("order_event"),
+            order_event_opt.take().expect("order_event"),
             reserved_order_seq,
             m3_epoch,
-            waits: incoming_waits,
-            waited_events,
-            signal_pairs: Vec::new(),
-            title_signals_count: 0,
-            signaled_events: FastMap::default(),
-            first_error: None,
-            extra_allocs: Vec::new(),
-            seen_extra: Default::default(),
-            transient_ptrs: Vec::new(),
-            seen_transient: Default::default(),
-            seen_residency_sets: Default::default(),
-            seen_retained: Default::default(),
-            owed_fills: Vec::new(),
-            guest_pending: Vec::new(),
-            passes_encoded: 0,
-            trace_fails: ctx.trace_fails,
-            opened_at: now,
-            last_append_at: now,
-        });
+            incoming_waits,
+            0,
+            ctx.trace_fails,
+        ));
     }
 
     // Collect non-pool allocations against shared `extra_ids` under the leaf lock.
@@ -8207,9 +8241,16 @@ pub(super) fn execute_mtl4_submission(
         let b_serial = batch.serial;
         mtl4.open_batch = Some(batch);
         if let Some((metal, queue)) = sync_owner {
-            let _ = metal.flush_mtl4_open_batch_locked(queue, &mut mtl4);
+            let _ = metal.flush_mtl4_open_batch_locked(
+                queue,
+                &mut mtl4,
+                crate::mtl4::FlushReason::M3Fallback,
+            );
         } else {
-            let _ = flush_mtl4_batch_commit(&mut mtl4);
+            let _ = flush_mtl4_batch_commit_with_reason(
+                &mut mtl4,
+                crate::mtl4::FlushReason::M3Fallback,
+            );
             crate::mtl4::unregister_open_batch_queue(qid, b_serial);
         }
         crate::mtl4::note_mtl4_fallback("encode_error_append");
@@ -8227,7 +8268,7 @@ pub(super) fn execute_mtl4_submission(
     // `OpenBatch` alongside `BlitOp::Copy` and same-queue title signals (auto-flushed by
     // cross-queue waits, `wait`/`present`, `completed(&fence)` 250 µs stale polling, the
     // watchdog, and `flush_mtl4_open_batches_now()`).
-    let keep_fills = crate::mtl4::mtl4_batch_keep_fills_enabled();
+    let keep_fills = ctx.batch_enabled && crate::mtl4::mtl4_batch_keep_fills_flag();
     let mut has_flush_blit = false;
     for pass in input.passes {
         if let Pass::Blit(ops) = pass {
@@ -8293,6 +8334,7 @@ pub(super) fn execute_mtl4_submission(
         .title_signals_count
         .saturating_add(input.title_signals_count);
     batch.passes_encoded = batch.passes_encoded.saturating_add(input.passes.len());
+    batch.submits_coalesced = batch.submits_coalesced.saturating_add(1);
     batch.last_append_at = std::time::Instant::now();
 
     if frame_time::enabled() {
@@ -8336,16 +8378,19 @@ pub(super) fn execute_mtl4_submission(
     // (auto-flushed by cross-queue waits, `wait`/`present`, `completed(&fence)` stale poll, and
     // the background watchdog).
     let fence_started = sync_owner.is_some_and(|(_, q)| q.fence_started());
-    let must_flush = !ctx.batch_enabled
-        || has_flush_blit
-        || fence_started
-        || batch.first_error.is_some();
-    if must_flush {
+    let flush_reason = if has_flush_blit {
+        Some(crate::mtl4::FlushReason::FlushBlit)
+    } else if !ctx.batch_enabled || fence_started || batch.first_error.is_some() {
+        Some(crate::mtl4::FlushReason::M3Fallback)
+    } else {
+        None
+    };
+    if let Some(reason) = flush_reason {
         let qid = batch.queue_id;
         let b_serial = batch.serial;
         mtl4.open_batch = Some(batch);
         if let Some((metal, queue)) = sync_owner {
-            let res = metal.flush_mtl4_open_batch_locked(queue, &mut mtl4);
+            let res = metal.flush_mtl4_open_batch_locked(queue, &mut mtl4, reason);
             let seq = mtl4.last_order_seq();
             let ep = mtl4.last_m3_epoch();
             match res {
@@ -8360,7 +8405,7 @@ pub(super) fn execute_mtl4_submission(
                 },
             }
         } else {
-            let res = flush_mtl4_batch_commit(&mut mtl4);
+            let res = flush_mtl4_batch_commit_with_reason(&mut mtl4, reason);
             let seq = mtl4.last_order_seq();
             let ep = mtl4.last_m3_epoch();
             drop(mtl4);
@@ -8406,6 +8451,7 @@ impl Metal {
         &self,
         queue: &Queue,
         mtl4: &mut crate::mtl4::Mtl4QueueInner,
+        reason: crate::mtl4::FlushReason,
     ) -> Result<bool, SubmitFailure> {
         if !mtl4.has_open_batch() {
             return Ok(false);
@@ -8512,7 +8558,7 @@ impl Metal {
         } else {
             None
         };
-        let res = flush_mtl4_batch_commit(mtl4);
+        let res = flush_mtl4_batch_commit_with_reason(mtl4, reason);
         if let Some((qid, serial)) = qid_serial {
             crate::mtl4::unregister_open_batch_queue(qid, serial);
         }
@@ -8669,65 +8715,85 @@ impl Metal {
             let batch_enabled = crate::mtl4::mtl4_batch_enabled();
             let mut mtl4_slot = queue.ensure_mtl4(self)?;
             let mtl4_q = mtl4_slot.as_mut()?;
-            // If this queue holds an open batch that already satisfies every wait (e.g. standalone
-            // `Signal` or self-signaled wait), attach signals directly without flushing the CB.
-            if batch_enabled {
-                let mut mtl4 = mtl4_q.lock();
-                self.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
-                let can_attach = mtl4.open_batch.as_ref().is_some_and(|b| {
-                    zero_waits.iter().all(|(ev, raw)| b.wait_satisfied(ev, *raw))
-                });
-                if can_attach {
-                    let mut first_error: Option<String> = None;
-                    let batch = mtl4.open_batch.as_mut().expect("open_batch checked");
-                    for (f, v) in work.signals {
-                        match f.encode_signal(&self.dev, *v) {
-                            Ok(pairs) => {
-                                for (ev, raw) in pairs {
-                                    batch.record_signal_pair(ev, raw);
-                                }
-                            }
-                            Err(e) => {
-                                first_error.get_or_insert_with(|| e.to_string());
-                            }
-                        }
-                    }
-                    batch.title_signals_count = batch
-                        .title_signals_count
-                        .saturating_add(work.signals.len());
-                    batch.last_append_at = std::time::Instant::now();
-                    if let Some(ref e) = first_error {
-                        batch.first_error.get_or_insert_with(|| e.clone());
-                        let res = self.flush_mtl4_open_batch_locked(queue, &mut mtl4);
-                        let seq = mtl4.last_order_seq();
-                        let ep = mtl4.last_m3_epoch();
-                        drop(mtl4);
-                        mtl4_q.set_queued_order(seq, ep);
-                        return Some(res.map(|_| ()));
-                    }
-                    let seq = batch.reserved_order_seq;
-                    let ep = batch.m3_epoch;
-                    let b_serial = batch.serial;
-                    let inner_arc = mtl4_q.clone_inner_arc();
-                    drop(mtl4);
-                    if seq > 0 {
-                        mtl4_q.set_queued_order(seq, ep);
-                    }
-                    crate::mtl4::register_open_batch_queue(queue_id, b_serial, &inner_arc);
-                    return Some(Ok(()));
-                }
-            }
+            // Drop waits already satisfied on THIS queue before checking cross-queue open batches.
             if !zero_waits.is_empty() {
-                let other = flush_other_mtl4_open_batches(queue);
-                if other > 0 {
-                    self.note_mtl4_committed_cbs(other as u64);
-                    self.retire_gate_rings(work_mark());
+                {
+                    let mtl4 = mtl4_q.lock();
+                    zero_waits.retain(|(ev, raw)| !mtl4.wait_satisfied_on_queue(ev, *raw));
+                }
+                if !zero_waits.is_empty() {
+                    let other = flush_other_mtl4_open_batches_for_waits(queue_id, &zero_waits);
+                    if other > 0 {
+                        self.note_mtl4_committed_cbs(other as u64);
+                        self.retire_gate_rings(work_mark());
+                    }
+                    zero_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
                 }
             }
             let mut mtl4 = mtl4_q.lock();
             self.note_mtl4_committed_cbs(mtl4.take_unaccounted_commits());
+            if !zero_waits.is_empty() {
+                zero_waits.retain(|(ev, raw)| !mtl4.wait_satisfied_on_queue(ev, *raw));
+            }
+            // If this queue holds an open batch that already satisfies every wait (or is wait-only
+            // with no title signals), attach signals/waits directly without flushing the CB.
+            if batch_enabled
+                && mtl4.open_batch.as_ref().is_some_and(|b| {
+                    zero_waits.is_empty() || (work.signals.is_empty() && b.is_wait_only())
+                })
+            {
+                let mut first_error: Option<String> = None;
+                let batch = mtl4.open_batch.as_mut().expect("open_batch checked");
+                for (ev, raw) in zero_waits.drain(..) {
+                    batch.record_wait(ev, raw);
+                }
+                for (f, v) in work.signals {
+                    match f.encode_signal(&self.dev, *v) {
+                        Ok(pairs) => {
+                            for (ev, raw) in pairs {
+                                batch.record_signal_pair(ev, raw);
+                            }
+                        }
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                batch.title_signals_count = batch
+                    .title_signals_count
+                    .saturating_add(work.signals.len());
+                batch.submits_coalesced = batch.submits_coalesced.saturating_add(1);
+                batch.last_append_at = std::time::Instant::now();
+                if let Some(ref e) = first_error {
+                    batch.first_error.get_or_insert_with(|| e.clone());
+                    let res = self.flush_mtl4_open_batch_locked(
+                        queue,
+                        &mut mtl4,
+                        crate::mtl4::FlushReason::ZeroPass,
+                    );
+                    let seq = mtl4.last_order_seq();
+                    let ep = mtl4.last_m3_epoch();
+                    drop(mtl4);
+                    mtl4_q.set_queued_order(seq, ep);
+                    return Some(res.map(|_| ()));
+                }
+                let seq = batch.reserved_order_seq;
+                let ep = batch.m3_epoch;
+                let b_serial = batch.serial;
+                let inner_arc = mtl4_q.clone_inner_arc();
+                drop(mtl4);
+                if seq > 0 {
+                    mtl4_q.set_queued_order(seq, ep);
+                }
+                crate::mtl4::register_open_batch_queue(queue_id, b_serial, &inner_arc);
+                return Some(Ok(()));
+            }
             if mtl4.has_open_batch() {
-                match self.flush_mtl4_open_batch_locked(queue, &mut mtl4) {
+                match self.flush_mtl4_open_batch_locked(
+                    queue,
+                    &mut mtl4,
+                    crate::mtl4::FlushReason::ZeroPass,
+                ) {
                     Ok(_) => {}
                     Err(e) => return Some(Err(e)),
                 }
@@ -8763,7 +8829,41 @@ impl Metal {
                 crate::mtl4::note_mtl4_fallback("zero_pass_unordered_m3_prior");
                 return None;
             }
-            zero_waits.retain(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw);
+            zero_waits.retain(|(ev, raw)| !mtl4.committed_event_satisfied(ev, *raw));
+            // Coalesce standalone Wait-only 0-pass submits into a fresh wait-only OpenBatch so
+            // the immediately following `ExecuteCommandLists` merges into ONE CB (if flushed
+            // empty later, `flush_mtl4_batch_commit_with_reason` still emits the 1-encoder guard).
+            if batch_enabled
+                && work.signals.is_empty()
+                && !zero_waits.is_empty()
+                && let Some(mark) = mtl4.begin_cb()
+            {
+                let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let new_order_seq = queue.next_event_seq();
+                let m3_epoch = queue.m3_submit_epoch();
+                register_mtl4_open_serial(serial);
+                mtl4.open_batch = Some(crate::mtl4::OpenBatch::open(
+                    &mut mtl4,
+                    mark,
+                    serial,
+                    serial + 1,
+                    queue_id,
+                    same_mtl4_prev,
+                    prior_order_seq,
+                    queue.2.clone(),
+                    new_order_seq,
+                    m3_epoch,
+                    zero_waits,
+                    1,
+                    self.trace_fails,
+                ));
+                let inner_arc = mtl4_q.clone_inner_arc();
+                drop(mtl4);
+                mtl4_q.set_queued_order(new_order_seq, m3_epoch);
+                queue.clear_last_enc_render();
+                crate::mtl4::register_open_batch_queue(queue_id, serial, &inner_arc);
+                return Some(Ok(()));
+            }
             if prior_order_seq > 0 && !same_mtl4_prev && queue.2.signaledValue() < prior_order_seq {
                 zero_waits.push((queue.2.clone(), prior_order_seq));
             }
@@ -8819,6 +8919,7 @@ impl Metal {
                     let cur = ev.signaledValue();
                     if *raw > 0 && cur < *raw {
                         mtl4.wait_event(ev, *raw);
+                        mtl4.record_committed_event(ev, *raw);
                         if trace_fails {
                             emitted_waits.push((SendRetained(ev.clone()), cur, *raw));
                         }
@@ -8869,6 +8970,7 @@ impl Metal {
                 mtl4.signal_event(&queue.2, new_order_seq);
                 for (ev, raw) in &signal_pairs {
                     mtl4.signal_event(ev, *raw);
+                    mtl4.record_committed_event(ev, *raw);
                 }
                 mtl4.signal_completion(mark);
                 mtl4.set_last_order_seq(new_order_seq);
@@ -8903,6 +9005,7 @@ impl Metal {
             mtl4.signal_event(&queue.2, new_order_seq);
             for (ev, raw) in &signal_pairs {
                 mtl4.signal_event(ev, *raw);
+                mtl4.record_committed_event(ev, *raw);
             }
             mtl4.set_last_order_seq(new_order_seq);
             mtl4.set_last_m3_epoch(m3_epoch);
@@ -10161,11 +10264,19 @@ impl Metal {
         if crate::mtl4::mtl4_enabled() {
             async_encode::drain();
         }
-        if flush_mtl4_open_batch_on_queue_counted(self, queue) {
+        if flush_mtl4_open_batch_on_queue_counted_with_reason(
+            self,
+            queue,
+            crate::mtl4::FlushReason::M3Fallback,
+        ) {
             self.retire_gate_rings(work_mark());
         }
         if !work.waits.is_empty() {
-            let other = flush_other_mtl4_open_batches(queue);
+            let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+            let other = flush_other_mtl4_open_batches_by_id_with_reason(
+                queue_id,
+                crate::mtl4::FlushReason::M3Fallback,
+            );
             if other > 0 {
                 self.note_mtl4_committed_cbs(other as u64);
                 self.retire_gate_rings(work_mark());
