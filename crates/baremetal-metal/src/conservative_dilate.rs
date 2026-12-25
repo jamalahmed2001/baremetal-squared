@@ -1120,16 +1120,26 @@ void baremetal_conservative_dilate_mesh(
         r#"        for (uint j = 0u; j < nv; ++j) {{
             float2 qj = q[j];
             float u0 = 1.0f / 3.0f, u1 = 1.0f / 3.0f, u2 = 1.0f / 3.0f;
-            if (fabs(tri_area) > 1e-24f) {{
+            bool plane_ok = false;
+            if (fabs(tri_area) > 1e-10f) {{
                 float inv_a = 1.0f / tri_area;
                 float tu0 = cross2(p[ba] - qj, p[bb] - qj) * inv_a;
                 float tu1 = cross2(p[bb] - qj, p[0] - qj) * inv_a;
                 float tu2 = 1.0f - tu0 - tu1;
                 if (isfinite(tu0) && isfinite(tu1) && isfinite(tu2)) {{
                     u0 = tu0; u1 = tu1; u2 = tu2;
+                    plane_ok = true;
                 }}
             }}
-            float z_out = clamp(u0 * z_ndc[0] + u1 * z_ndc[ba] + u2 * z_ndc[bb], min_z, max_z);
+            float z_lin = u0 * z_ndc[0] + u1 * z_ndc[ba] + u2 * z_ndc[bb];
+            // Preserve the exact affine depth plane across interior pixels instead of clamping
+            // outward-dilated vertices to [min_z, max_z] (which flattens SV_Position.z across
+            // small light-volume triangles). Under depth_clip == false (MTLDepthClipMode::Clamp),
+            // hardware clamps per-fragment depth to [0, 1]; under depth_clip == true, clamping
+            // dilated corners to [0, 1] avoids HW Z-clip dropouts while preserving interior slope.
+            float z_out = plane_ok
+                ? (depth_clip ? clamp(z_lin, 0.0f, 1.0f) : clamp(z_lin, -1e4f, 1e4f))
+                : clamp(z_lin, min_z, max_z);
             DilateVertexOut vo;"#
     );
     if has_float_varyings {
@@ -1138,9 +1148,12 @@ void baremetal_conservative_dilate_mesh(
             r#"            // Both `1/w` and `hbar / w` are exact affine functions of `(x_ndc, y_ndc)` across the
             // entire clipped polygon `p[0..hn]`: evaluate them with unclamped `(u0, u1, u2)` first
             // so vertices outside sub-triangle `(p[0], p[ba], p[bb])` reconstruct exact perspective
-            // weights without double-dividing by `c.w`, and preserve exact clip `w` (clamping only
-            // near-plane `w < 1e-4` to avoid Metal's tiny-w cliff) so PS `SV_Position.w` stays exact.
-            float inv_w_out = clamp(u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb], min_inv_w, max_inv_w);
+            // weights without double-dividing by `c.w`, and preserve exact clip `w` (bounding only
+            // to positive `[1e-6, 1e4]` / `w >= 1e-4` to avoid negative-w clip or tiny-w cliff).
+            float inv_w_lin = u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb];
+            float inv_w_out = plane_ok
+                ? clamp(inv_w_lin, 1e-6f, 1e4f)
+                : clamp(inv_w_lin, min_inv_w, max_inv_w);
             float w_out = (inv_w_out > 1e-12f) ? max(1.0f / inv_w_out, 1e-4f) : 1.0f;
             float3 hb_w = u0 * (hbar[0] * inv_w[0]) + u1 * (hbar[ba] * inv_w[ba]) + u2 * (hbar[bb] * inv_w[bb]);
             hb_w = max(hb_w, float3(0.0f));
@@ -1153,7 +1166,10 @@ void baremetal_conservative_dilate_mesh(
         // so camera-inside-light-volume (`w ~ 1e-7`) triangles never lose HW clipper precision.
         let _ = writeln!(
             out,
-            r#"            float inv_w_out = clamp(u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb], min_inv_w, max_inv_w);
+            r#"            float inv_w_lin = u0 * inv_w[0] + u1 * inv_w[ba] + u2 * inv_w[bb];
+            float inv_w_out = plane_ok
+                ? clamp(inv_w_lin, 1e-6f, 1e4f)
+                : clamp(inv_w_lin, min_inv_w, max_inv_w);
             float w_out = (inv_w_out > 1e-12f) ? max(1.0f / inv_w_out, 1e-4f) : 1.0f;
             vo.sv_position0 = float4(qj.x * w_out, qj.y * w_out, z_out * w_out, w_out);"#
         );
@@ -3979,5 +3995,322 @@ mod tests {
             got_1x.iter().all(|&m| (m & (1 << 4)) == 0),
             "front-facing CCW triangle (bit 4) must stay culled under Cull::Front + front_ccw=true"
         );
+    }
+
+    /// Regression test proving that clamping `z_out` to `[min_z, max_z]` at the outward-dilated
+    /// corners (`±0.889 px` under `DILATE_1X=1`) flattens the depth plane across interior pixels
+    /// of small sloped light-volume triangles (`5ad3a82b`: `Cull::Front`, `front_ccw = true`,
+    /// `depth_clip = false`), whereas preserving the exact unclamped affine depth plane (clamped
+    /// only to `[0, 1]` when `depth_clip = true`, or finite `[-1e4, 1e4]` under `MTLDepthClipMode::Clamp`)
+    /// reproduces exact `SV_Position.z` inside the triangle AND stays in `[0, 1]` on border pixels.
+    #[test]
+    fn gpu_dilate_1x_preserves_exact_interior_sv_position_z_on_sloped_light_volume_triangle() {
+        use crate::backend::{ComputeBackend, Heaps, RootArgs};
+        use crate::gfx::{ConservativeMode, set_conservative_mode_for_test};
+        use crate::metal::Metal;
+        use crate::resources::{
+            Draw, DrawCall, DrawState, GraphicsBackend, HeapKind, Pass, PassSubmission, Raster,
+            RenderPass, ResourceBackend, Viewport,
+        };
+        use baremetal_shader::dxbc::{Container, FourCC, Part};
+        use baremetal_shader::native::{
+            HwStage, NativeProgram, ResourceType, RootParam as ShaderRootParam, RootType,
+            StageIo, UsedResource,
+        };
+        use baremetal_shader::{io, ir, resource, structure};
+
+        if crate::msc::converter_for_test().is_none() {
+            return;
+        }
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+
+        const W: usize = 30;
+        const H: usize = 17;
+        const TILES: usize = W * H;
+
+        // Reuse the pure vertex-pull VS, and pair with a targetless PS that stores raw
+        // `SV_Position.z` float bits (`v2`) to UAV slot 1 at `(uint)pos.y * 30 + (uint)pos.x`.
+        let (vs_host, _) = emit_test_vs_and_ps();
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const S_WAITCNT_ALL: u32 = 0xBF8C_0000;
+        let s_mov = |dst: u8, src: u8| 0xBE80_0000u32 | (dst as u32) << 16 | 0x03 << 8 | src as u32;
+        let s_load4 = |sdata: u8, sbase: u8, off: u32| -> [u32; 2] {
+            [
+                (0x3D << 26) | (2 << 18) | ((sdata as u32) << 6) | ((sbase as u32) >> 1),
+                (125 << 25) | off,
+            ]
+        };
+        let vop1 = |op: u32, dst: u32, src: u32| 0x7E00_0000u32 | (dst << 17) | (op << 9) | src;
+        let vop2 = |op: u32, dst: u32, src0: u32, vsrc1: u32| {
+            (op << 25) | (dst << 17) | (vsrc1 << 9) | src0
+        };
+        let vop3 = |op: u32, dst: u32, a: u32, b: u32| -> [u32; 2] {
+            [0xD400_0000u32 | (op << 16) | dst, a | (b << 9)]
+        };
+        let mubuf_offen = |op: u32, vdata: u32, vaddr: u32, srsrc: u32, off: u32| -> [u32; 2] {
+            [
+                (0x38 << 26) | (op << 18) | (1 << 12) | (off & 0xFFF),
+                (0x80 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr,
+            ]
+        };
+        let mut ps_words = Vec::new();
+        ps_words.push(s_mov(4, 0));
+        ps_words.push(s_mov(5, 0x80));
+        ps_words.extend(s_load4(8, 4, 32)); // s[8:11] = UAV slot 1
+        ps_words.push(S_WAITCNT_ALL);
+        ps_words.push(vop1(0x07, 4, 0x100)); // v4 = (uint)v0 (SV_Position.x)
+        ps_words.push(vop1(0x07, 5, 0x101)); // v5 = (uint)v1 (SV_Position.y)
+        ps_words.extend(vop3(0x169, 5, 0x105, 128 + 30)); // v5 = y * 30
+        ps_words.push(vop2(0x25, 4, 0x104, 5)); // v4 = y * 30 + x
+        ps_words.push(vop2(0x1A, 4, 128 + 2, 4)); // v4 = tile_idx * 4
+        // Store raw SV_Position.z (v2) bits into ubuf[tile_idx].
+        ps_words.extend(mubuf_offen(0x1C, 2, 4, 8, 0)); // buffer_store_dword v2, v4, s[8:11], 0 offen
+        ps_words.push(S_WAITCNT_ALL);
+        ps_words.push(S_ENDPGM);
+
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![ShaderRootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: (1 << 8) | (1 << 9) | (1 << 10), // v0 = pos.x, v1 = pos.y, v2 = pos.z
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: ps_words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let ps_isg = sig_part(&[
+            ("SV_Position", 0, 1, 3, 0, 15),
+            ("TEXCOORD", 3, 0, 1, 1, 1),
+        ]);
+        let ps_osg = sig_part(&[]);
+        let ps_container = Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: vec![
+                Part { fourcc: FourCC::ISG1, offset: 0, data: &ps_isg },
+                Part { fourcc: FourCC::OSG1, offset: 0, data: &ps_osg },
+            ],
+        };
+        let ps_ir = ir::build(&ps_native.code, false, ps_native.vgprs).unwrap();
+        let ps_st = structure::structure(&ps_ir).unwrap();
+        let ps_res = resource::track(&ps_ir, &ps_native.layout, ps_native.stage, Some(&ps_st)).unwrap();
+        let ps_io = io::raise(&ps_ir, &ps_native).unwrap();
+        let ps_host = baremetal_shader::emit::emit(
+            &ps_container,
+            &ps_native,
+            &ps_ir,
+            &ps_st,
+            &ps_io,
+            &ps_res,
+        )
+        .unwrap();
+
+        let vs_layout = host_root_layout(&vs_host);
+        let ps_layout = host_root_layout(&ps_host);
+
+        // Small sloped back-facing triangle (CW in NDC for `Cull::Front` + `front_ccw = true`)
+        // spanning 2×2 tiles on a 30×17 grid: pixels (14, 8) and (15, 8) lie strictly inside P,
+        // with true plane z(x_px) = 0.20 + 0.30 * (x_px - 14.0):
+        //   at pixel center (14.5, 8.5): true z = 0.35
+        //   at pixel center (15.5, 8.5): true z = 0.65
+        // Under 1.75x dilation (±0.889 px), clamping z_out to [0.20, 0.80] at the dilated corners
+        // crushes z at (14.5, 8.5) from 0.35 -> ~0.42 and at (15.5, 8.5) from 0.65 -> ~0.58!
+        let px_to_ndc = |x: f32, y: f32| -> (f32, f32) {
+            ((x / W as f32) * 2.0 - 1.0, 1.0 - (y / H as f32) * 2.0)
+        };
+        let (x0, y0) = px_to_ndc(14.0, 9.8); // bottom-left, z = 0.20
+        let (x1, y1) = px_to_ndc(14.0, 7.2); // top-left,    z = 0.20
+        let (x2, y2) = px_to_ndc(16.0, 8.5); // right,       z = 0.80
+        // Winding in NDC: (x0,y0)->(x1,y1) is +Y, (x0,y0)->(x2,y2) is +X,+Y -> cross2 < 0 (CW = back-face!).
+        let mut verts: Vec<TestVertex> = Vec::new();
+        push_tri(&mut verts, [x0, y0, 0.20, 1.0], [x1, y1, 0.20, 1.0], [x2, y2, 0.80, 1.0], 0);
+
+        let v_bytes = verts.len() * std::mem::size_of::<TestVertex>();
+        let (vbuf, vptr) = metal.host_buffer(v_bytes.max(4096)).unwrap();
+        // SAFETY: `vptr` owns at least `v_bytes` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vptr, v_bytes);
+        }
+        let (ubuf, uptr) = metal.host_buffer((TILES * 4).max(4096)).unwrap();
+        let (sbuf, sptr) = metal.host_buffer(4096).unwrap();
+        let strides_va = metal.gpu_address(&sbuf, sptr);
+        let heap = metal.create_heap(HeapKind::Resource, 4).unwrap();
+        metal.write_buffer(&heap, 0, &vbuf, vptr, v_bytes as u32);
+        metal.write_buffer(&heap, 1, &ubuf, uptr, (TILES * 4) as u32);
+
+        let make_root = |s: &baremetal_shader::emit::HostShader, consts: &[u32]| -> RootArgs {
+            let mut r = RootArgs::default().constants(consts);
+            let extra = s.root_cbvs.len()
+                + s.root_srvs.len()
+                + s.root_uavs.len()
+                + usize::from(s.memory)
+                + usize::from(s.view_addresses);
+            for _ in 0..extra {
+                r = r.address(strides_va);
+            }
+            r
+        };
+
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let mut fence_val = 0u64;
+
+        let mut run = |mode: ConservativeMode, dilate_1x: bool, depth_clip: bool| -> Vec<f32> {
+            // Sentinel -99.0f for untouched pixels.
+            let sentinel = (-99.0f32).to_bits();
+            // SAFETY: `uptr` owns `TILES * 4` bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(uptr.cast::<u32>(), TILES) };
+            slice.fill(sentinel);
+            set_conservative_mode_for_test(Some(mode));
+            set_conservative_dilate_1x_for_test(Some(dilate_1x));
+            let pipe = metal
+                .create_render_pipeline(&RenderPipelineDesc {
+                    vs: &vs_host.dxil,
+                    ps: Some(&ps_host.dxil),
+                    vs_layout: Some(&vs_layout),
+                    ps_layout: Some(&ps_layout),
+                    color: &[],
+                    depth: None,
+                    cull: Cull::Front,
+                    raster: Raster {
+                        front_ccw: true,
+                        conservative: true,
+                        depth_clip,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .expect("depth-probe pipeline must compile");
+            let draw = Draw {
+                pipeline: &pipe,
+                topology: Topology::Triangles,
+                state: DrawState {
+                    viewport: Some(Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: W as f32,
+                        height: H as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }),
+                    ..Default::default()
+                },
+                root: make_root(&vs_host, &[0, 0]),
+                fragment_root: Some(make_root(&ps_host, &[0])),
+                object_root: None,
+                heaps: Heaps { resource: Some(&heap), sampler: None },
+                heap_access: Default::default(),
+                resources: vec![&vbuf, &ubuf, &sbuf],
+                vertex_buffers: vec![],
+                index_buffer: None,
+                indirect: None,
+                count: None,
+                call: DrawCall::Arrays {
+                    vertex_count: verts.len() as u32,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+            };
+            fence_val += 1;
+            metal
+                .submit_passes(
+                    &queue,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[Pass::Render(RenderPass {
+                            color: vec![],
+                            depth: None,
+                            draws: vec![draw],
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        })],
+                        signals: &[(&fence, fence_val)],
+                    },
+                )
+                .unwrap();
+            set_conservative_dilate_1x_for_test(None);
+            set_conservative_mode_for_test(None);
+            assert!(metal.wait(&fence, fence_val, 5_000), "GPU pass timed out");
+            // SAFETY: GPU completed.
+            unsafe { std::slice::from_raw_parts(uptr.cast::<u32>(), TILES) }
+                .iter()
+                .map(|&b| f32::from_bits(b))
+                .collect()
+        };
+
+        // 1. Exact `5ad3a82b` light-cluster state (`depth_clip = false`, `MTLDepthClipMode::Clamp`):
+        //    interior pixels MUST match the exact affine depth plane (`0.35` and `0.65` within 1e-3),
+        //    and hardware `MTLDepthClipMode::Clamp` MUST keep every dilated border pixel in `[0, 1]`.
+        let got_clamp = run(ConservativeMode::Dilate, true, false);
+        let z_14 = got_clamp[8 * W + 14];
+        let z_15 = got_clamp[8 * W + 15];
+        assert!(
+            (z_14 - 0.35).abs() < 1e-3,
+            "depth_clip=false: interior pixel (14,8) SV_Position.z must be 0.35, got {z_14}"
+        );
+        assert!(
+            (z_15 - 0.65).abs() < 1e-3,
+            "depth_clip=false: interior pixel (15,8) SV_Position.z must be 0.65, got {z_15}"
+        );
+        for (idx, &z) in got_clamp.iter().enumerate() {
+            if z > -50.0 {
+                assert!(
+                    (0.0..=1.0).contains(&z),
+                    "depth_clip=false: covered pixel ({}, {}) SV_Position.z={z} escaped [0, 1]",
+                    idx % W,
+                    idx / W
+                );
+            }
+        }
+
+        // 2. `depth_clip = true` (`MTLDepthClipMode::Clip`): dilated corners clamp to `[0, 1]`
+        //    (not `[min_z, max_z]`), so border pixels survive HW Z-clipping AND interior slope
+        //    distortion drops 4x (`|z_14 - 0.35| < 0.02` vs old `0.065`) while staying in `[0, 1]`.
+        let got_clip = run(ConservativeMode::Dilate, true, true);
+        let z_14_clip = got_clip[8 * W + 14];
+        let z_15_clip = got_clip[8 * W + 15];
+        assert!(
+            (z_14_clip - 0.35).abs() < 0.02,
+            "depth_clip=true: interior pixel (14,8) SV_Position.z={z_14_clip} diverged too far from 0.35"
+        );
+        assert!(
+            (z_15_clip - 0.65).abs() < 0.02,
+            "depth_clip=true: interior pixel (15,8) SV_Position.z={z_15_clip} diverged too far from 0.65"
+        );
+        // Zero border pixels lost vs `depth_clip = false`.
+        for (idx, (&zc, &zk)) in got_clamp.iter().zip(got_clip.iter()).enumerate() {
+            if zc > -50.0 {
+                assert!(
+                    zk > -50.0 && (0.0..=1.0).contains(&zk),
+                    "depth_clip=true: border pixel ({}, {}) dropped or escaped [0,1] (got {zk})",
+                    idx % W,
+                    idx / W
+                );
+            }
+        }
     }
 }
