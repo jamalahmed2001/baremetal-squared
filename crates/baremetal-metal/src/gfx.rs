@@ -5291,6 +5291,61 @@ fn validate_mtl4_render_pass_attachments(rp: &RenderPass<'_, Metal>) -> Result<(
     Ok(())
 }
 
+/// True when at least one draw in `rp` will actually be encoded by [`encode_render_draws_mtl4`]
+/// (exact mirror of its static skip checks; fails closed on the `Rectangles` non-arrays error path).
+fn mtl4_render_pass_has_effective_draw(rp: &RenderPass<'_, Metal>) -> bool {
+    if rp.draws.is_empty() {
+        return false;
+    }
+    let targetless = rp.color.is_empty() && rp.depth.is_none();
+    let (tw, th) = if targetless {
+        const LARGEST: f32 = 16384.0;
+        let Some(extent) = rp
+            .draws
+            .iter()
+            .filter(|d| d.pipeline.targetless)
+            .filter_map(|d| d.state.viewport)
+            .filter(|v| v.width > 0.0 && v.height > 0.0 && v.x >= 0.0 && v.y >= 0.0)
+            .map(|v| ((v.x + v.width).min(LARGEST).ceil() as usize, (v.y + v.height).min(LARGEST).ceil() as usize))
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+        else {
+            return false;
+        };
+        extent
+    } else {
+        rp.color
+            .iter()
+            .map(|c| c.texture)
+            .chain(rp.depth.as_ref().map(|d| d.texture))
+            .fold((usize::MAX, usize::MAX), |sz, t| (sz.0.min(t.meta.width), sz.1.min(t.meta.height)))
+    };
+    rp.draws.iter().any(|d| {
+        let stage_ok = matches!(
+            (d.pipeline.mesh.is_some(), d.call),
+            (true, DrawCall::Mesh { .. })
+                | (false, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::InstancedRect)
+        );
+        if !stage_ok || (d.indirect.is_none() && empty_draw(&d.call)) || d.pipeline.targetless != targetless {
+            return false;
+        }
+        if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
+            return true;
+        }
+        if d.pipeline.cull.is_none()
+            || d.state.viewport.is_some_and(|v| v.width <= 0.0 || v.height <= 0.0)
+        {
+            return false;
+        }
+        match d.state.scissor {
+            Some(s) => {
+                let [l, t, r, b] = clamped_scissor(s, (tw, th));
+                r.saturating_sub(l) > 0 && b.saturating_sub(t) > 0
+            }
+            None => tw > 0 && th > 0,
+        }
+    })
+}
+
 /// Build all `PreparedRender` entries (`store_elide::plan`, `plan_dead_clear_only`, clear-folding,
 /// `Mtl4ClearedColorTracker`, and `MTL4RenderPassDescriptor` creation) for `passes`.
 /// Runs on the async `metal-async-encode` worker when `can_async` is true (keeping ~150 ObjC
@@ -5381,15 +5436,21 @@ pub(super) fn build_mtl4_prepared_renders(
                     prepared_renders.push(None);
                     continue;
                 }
-                let is_noop = parallel_submit::is_noop_empty_render_pass(
-                    rp.draws.len(),
-                    rp.color.iter().any(|c| c.clear.is_some()),
-                    rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-                    rp.depth
-                        .as_ref()
-                        .is_some_and(|d| d.clear_stencil.is_some()),
-                    false,
-                );
+                let folded_idxs = folded_into.get(pass_idx).map(Vec::as_slice).unwrap_or(&[]);
+                let any_color_clear = rp.color.iter().any(|c| c.clear.is_some());
+                let any_depth_clear = rp.depth.as_ref().is_some_and(|d| d.clear.is_some());
+                let any_stencil_clear = rp.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some());
+                let is_noop = folded_idxs.is_empty()
+                    && !any_color_clear
+                    && !any_depth_clear
+                    && !any_stencil_clear
+                    && parallel_submit::is_noop_empty_render_pass(
+                        usize::from(mtl4_render_pass_has_effective_draw(rp)),
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
                 if is_noop
                     || dead_clear_only.get(pass_idx).copied().unwrap_or(false)
                     || folded_away.get(pass_idx).copied().unwrap_or(false)
@@ -5397,10 +5458,6 @@ pub(super) fn build_mtl4_prepared_renders(
                     prepared_renders.push(None);
                     continue;
                 }
-                let folded_idxs = folded_into
-                    .get(pass_idx)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
                 // Coalesce consecutive orphan same-geometry clear-only (0-draw) render passes
                 // into ONE multi-attachment encoder (never merges passes with draws).
                 if fold_clears_on
@@ -7426,6 +7483,13 @@ pub(super) fn execute_mtl4_submission(
                         }
                     }
                     Pass::Render(rp) if ctx.render_on => {
+                        if input
+                            .prepared_renders
+                            .get(pass_idx)
+                            .is_none_or(Option::is_none)
+                        {
+                            continue;
+                        }
                         has_render = true;
                         for c in &rp.color {
                             collector.push_tex(c.texture, ctx.pool_set_ids, extra_ids);
@@ -20785,5 +20849,168 @@ mod unaligned_typed_view_tests {
         assert_eq!(read_out(3), [0, 0, 0], "over-limit indirect DispatchMesh still gated to zero");
         assert_eq!(read_out(4), [12, 0, 0], "compute Dispatch (n, 0, 0) must remain unchanged");
         assert_eq!(read_out(5), [12, 0, 2], "indirect DispatchMesh with nonzero z must not promote");
+    }
+
+    #[test]
+    fn mtl4_elides_zero_effective_draw_non_clear_render_passes_and_keeps_clears() {
+        use baremetal_backend::resources::{
+            ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, Pass, RenderPass,
+            ResourceBackend, TextureDesc, Topology, Viewport,
+        };
+
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                ),
+                None,
+            )
+            .expect("msl lib");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(
+            lib.newFunctionWithName(&objc2_foundation::NSString::from_str("v"))
+                .as_deref(),
+        );
+        pd.setFragmentFunction(
+            lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f"))
+                .as_deref(),
+        );
+        // SAFETY: attachment 0 is valid.
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pso_ok = RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("pso"),
+        );
+        let mut pso_no_cull = RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("pso2"),
+        );
+        pso_no_cull.cull = None;
+
+        let mut cdesc = TextureDesc::d2(Format::Rgba8Unorm, 64, 64);
+        cdesc.render_target = true;
+        let color_tex = m.create_texture(&cdesc).unwrap();
+        let mut ddesc = TextureDesc::d2(Format::D32Float, 64, 64);
+        ddesc.render_target = true;
+        let depth_tex = m.create_texture(&ddesc).unwrap();
+
+        let mk_draw = |pipeline, call: DrawCall, state: DrawState| Draw {
+            pipeline,
+            topology: Topology::Triangles,
+            state,
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            resources: Vec::new(),
+            heaps: Heaps::default(),
+            heap_access: crate::backend::HeapAccess::default(),
+            call,
+            indirect: None,
+            count: None,
+        };
+        let valid_call = DrawCall::Arrays {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        let empty_call = DrawCall::Arrays {
+            vertex_count: 0,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        let zero_vp = DrawState {
+            viewport: Some(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 64.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }),
+            ..DrawState::default()
+        };
+        let zero_scissor = DrawState {
+            scissor: Some([100, 100, 120, 120]),
+            ..DrawState::default()
+        };
+
+        let passes = [
+            // 0: empty 0-draw, no clear -> elided (`None`).
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &color_tex, clear: None }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            // 1: non-empty `draws`, every draw statically skipped, no clear -> elided (`None`).
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &color_tex, clear: None }],
+                depth: None,
+                draws: vec![
+                    mk_draw(&pso_ok, empty_call, DrawState::default()),
+                    mk_draw(&pso_ok, valid_call, zero_vp),
+                    mk_draw(&pso_ok, valid_call, zero_scissor),
+                    mk_draw(&pso_no_cull, valid_call, DrawState::default()),
+                ],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            // 2: 0-draw color Clear -> MUST KEEP (`Some`).
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &color_tex, clear: Some([1.0, 0.0, 0.0, 1.0]) }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            // 3: 0-draw depth Clear -> MUST KEEP (`Some`).
+            Pass::Render(RenderPass {
+                color: Vec::new(),
+                depth: Some(DepthTarget {
+                    texture: &depth_tex,
+                    clear: Some(1.0),
+                    clear_stencil: None,
+                }),
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            // 4: 1 effective draw, no clear -> MUST KEEP (`Some`).
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &color_tex, clear: None }],
+                depth: None,
+                draws: vec![mk_draw(&pso_ok, valid_call, DrawState::default())],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+
+        let prepared = build_mtl4_prepared_renders(&m.dev, &passes).expect("build prepared renders");
+        assert_eq!(prepared.len(), 5);
+        assert!(prepared[0].is_none(), "0-draw non-clear render pass must be elided");
+        assert!(prepared[1].is_none(), "render pass with only statically-skipped draws and no clear must be elided");
+        assert!(prepared[2].is_some(), "0-draw color clear render pass must NEVER be elided");
+        assert!(prepared[3].is_some(), "0-draw depth clear render pass must NEVER be elided");
+        assert!(prepared[4].is_some(), "render pass with an effective draw must NEVER be elided");
     }
 }
