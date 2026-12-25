@@ -663,6 +663,9 @@ impl RebuildScratch {
     }
 
     fn take_root(&mut self, bytes: &[u8]) -> RootArgs {
+        if bytes.is_empty() {
+            return RootArgs(Vec::new());
+        }
         let mut v = self.roots.pop().unwrap_or_default();
         v.clear();
         v.extend_from_slice(bytes);
@@ -671,6 +674,10 @@ impl RebuildScratch {
 
     fn give_root(&mut self, root: RootArgs) {
         let mut v = root.0;
+        let cap = v.capacity();
+        if cap == 0 || cap > 4096 || self.roots.len() >= 16_384 {
+            return;
+        }
         v.clear();
         self.roots.push(v);
     }
@@ -680,6 +687,9 @@ impl RebuildScratch {
         buffers: &'a [Buffer],
         indices: &[u32],
     ) -> Vec<&'a Buffer> {
+        if indices.is_empty() {
+            return Vec::new();
+        }
         let mut v: Vec<&'a Buffer> = match self.resources_raw.pop() {
             Some((0, _)) | None => Vec::new(),
             // SAFETY: ptr/cap from give_resources; empty `Vec<&Buffer>` layout is lifetime-invariant.
@@ -695,11 +705,12 @@ impl RebuildScratch {
     fn give_resources<'a>(&mut self, mut v: Vec<&'a Buffer>) {
         v.clear();
         let cap = v.capacity();
+        if cap == 0 || cap > 256 || self.resources_raw.len() >= 16_384 {
+            return;
+        }
         let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
-        if cap > 0 {
-            self.resources_raw.push((cap, ptr));
-        }
+        self.resources_raw.push((cap, ptr));
     }
 
     fn fill_vbs<'a>(
@@ -707,6 +718,9 @@ impl RebuildScratch {
         buffers: &'a [Buffer],
         entries: &[(usize, u32, usize)],
     ) -> Vec<(usize, &'a Buffer, *const u8)> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
         let mut v: Vec<(usize, &'a Buffer, *const u8)> = match self.vbs_raw.pop() {
             Some((0, _)) | None => Vec::new(),
             // SAFETY: ptr/cap from give_vbs; empty `Vec<(usize, &Buffer, *const u8)>` layout is lifetime-invariant.
@@ -724,11 +738,12 @@ impl RebuildScratch {
     fn give_vbs<'a>(&mut self, mut v: Vec<(usize, &'a Buffer, *const u8)>) {
         v.clear();
         let cap = v.capacity();
+        if cap == 0 || cap > 32 || self.vbs_raw.len() >= 16_384 {
+            return;
+        }
         let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
-        if cap > 0 {
-            self.vbs_raw.push((cap, ptr));
-        }
+        self.vbs_raw.push((cap, ptr));
     }
 
     fn take_color_vec<'a>(&mut self) -> Vec<ColorTarget<'a, Metal>> {
@@ -744,6 +759,9 @@ impl RebuildScratch {
     fn give_color_vec<'a>(&mut self, mut v: Vec<ColorTarget<'a, Metal>>) {
         v.clear();
         let cap = v.capacity();
+        if cap == 0 || cap > 64 || self.color_raw.len() >= 4096 {
+            return;
+        }
         let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
         self.color_raw.push((cap, ptr));
@@ -769,6 +787,9 @@ impl RebuildScratch {
             self.give_vbs(d.vertex_buffers);
         }
         let cap = v.capacity();
+        if cap == 0 || cap > CAP_DRAWS || self.draw_raw.len() >= 4096 {
+            return;
+        }
         let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
         self.draw_raw.push((cap, ptr));
@@ -786,6 +807,9 @@ impl RebuildScratch {
     fn give_blit_vec<'a>(&mut self, mut v: Vec<BlitOp<'a, Metal>>) {
         v.clear();
         let cap = v.capacity();
+        if cap == 0 || cap > CAP_BLIT_OPS || self.blit_raw.len() >= 4096 {
+            return;
+        }
         let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
         self.blit_raw.push((cap, ptr));
@@ -806,6 +830,9 @@ impl RebuildScratch {
             self.give_resources(d.resources);
         }
         let cap = v.capacity();
+        if cap == 0 || cap > CAP_DISPATCHES || self.dispatch_raw.len() >= 4096 {
+            return;
+        }
         let ptr = v.as_mut_ptr() as *mut u8;
         std::mem::forget(v);
         self.dispatch_raw.push((cap, ptr));
@@ -906,6 +933,8 @@ impl Drop for RebuildScratch {
 thread_local! {
     static WORKER_REBUILD: std::cell::RefCell<RebuildScratch> =
         std::cell::RefCell::new(RebuildScratch::new());
+    static WORKER_MTL4_HEAP_SETS: std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLResidencySet>>>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 // SAFETY: Every `Buffer`, `Texture`, `Heap`, `Pipeline`, and `RenderPipeline` stored inside
@@ -914,10 +943,45 @@ thread_local! {
 // coordinator thread and zero Drop side effects on coordinator residency/liveness state).
 unsafe impl Send for OwnedPassBundle {}
 
+const BUNDLE_POOL_CAP: usize = 16;
+const MTL4_JOB_POOL_CAP: usize = 16;
+const CAP_OBJ_TABLE: usize = 2048;
+const CAP_HEAPS: usize = 64;
+const CAP_ROOT_BYTES: usize = 4 * 1024 * 1024;
+const CAP_BUF_INDICES: usize = 65_536;
+const CAP_VB_SLAB: usize = 65_536;
+const CAP_DISPATCHES: usize = 16_384;
+const CAP_COLORS: usize = 2048;
+const CAP_DRAWS: usize = 32_768;
+const CAP_BLIT_OPS: usize = 16_384;
+const CAP_PASSES: usize = 2048;
+const CAP_PLAN_SLAB: usize = 16_384;
+const CAP_RES_BARRIER_SLAB: usize = 32_768;
+const CAP_JOB_SMALL_VEC: usize = 256;
+const CAP_INTERN_MAP: usize = 4096;
+
+#[inline]
+fn trim_vec_cap<T>(v: &mut Vec<T>, max_cap: usize) {
+    if v.capacity() > max_cap {
+        *v = Vec::new();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct BundleEstimates {
+    pub(super) passes: usize,
+    pub(super) dispatches: usize,
+    pub(super) draws: usize,
+    pub(super) colors: usize,
+    pub(super) blits: usize,
+    pub(super) vbs: usize,
+    pub(super) root_bytes: usize,
+}
+
 static RECYCLE_BUNDLES: OnceLock<Mutex<Vec<OwnedPassBundle>>> = OnceLock::new();
 
 fn take_recycled_bundle() -> OwnedPassBundle {
-    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
+    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(BUNDLE_POOL_CAP)));
     pool.lock()
         .ok()
         .and_then(|mut v| v.pop())
@@ -926,9 +990,10 @@ fn take_recycled_bundle() -> OwnedPassBundle {
 
 fn return_recycled_bundle(mut bundle: OwnedPassBundle) {
     bundle.clear();
-    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(16)));
+    bundle.trim_excess_capacity();
+    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(BUNDLE_POOL_CAP)));
     if let Ok(mut v) = pool.lock()
-        && v.len() < 16
+        && v.len() < BUNDLE_POOL_CAP
     {
         v.push(bundle);
     }
@@ -953,11 +1018,16 @@ struct BundleIntern {
     heap_map: FastMap<usize, u32>,
     cp_map: FastMap<usize, u32>,
     rp_map: FastMap<usize, u32>,
-    last_buf: (usize, u32),
-    last_tex: (usize, u32),
-    last_heap: (usize, u32),
-    last_cp: (usize, u32),
-    last_rp: (usize, u32),
+    recent_bufs: [(usize, u32); 4],
+    recent_buf_slot: usize,
+    recent_tex: [(usize, u32); 2],
+    recent_tex_slot: usize,
+    last_res_heap: (usize, u32),
+    last_smp_heap: (usize, u32),
+    recent_cp: [(usize, u32); 2],
+    recent_cp_slot: usize,
+    recent_rp: [(usize, u32); 2],
+    recent_rp_slot: usize,
     buffers: Vec<Buffer>,
     textures: Vec<Texture>,
     heaps: Vec<Heap>,
@@ -978,7 +1048,11 @@ struct BundleIntern {
 }
 
 impl BundleIntern {
-    fn from_recycled(bundle: OwnedPassBundle, est_cmds: usize) -> (Self, Vec<OwnedPass>, Vec<Option<OwnedPlan>>) {
+    fn from_recycled(
+        bundle: OwnedPassBundle,
+        est: BundleEstimates,
+        mtl4_fast: bool,
+    ) -> (Self, Vec<OwnedPass>, Vec<Option<OwnedPlan>>) {
         let mut maps = INTERN_MAPS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         maps.buf_map.clear();
         maps.tex_map.clear();
@@ -1002,25 +1076,58 @@ impl BundleIntern {
         let mut plan_scope_slab = bundle.plan_scope_slab;
         let resource_barrier_slab = bundle.resource_barrier_slab;
         let mut resource_barrier_spans = bundle.resource_barrier_spans;
-        if buffers.capacity() < 64 { buffers.reserve(64 - buffers.len()); }
-        if textures.capacity() < 64 { textures.reserve(64 - textures.len()); }
-        if heaps.capacity() < 4 { heaps.reserve(4 - heaps.len()); }
-        if compute_pipelines.capacity() < 64 { compute_pipelines.reserve(64 - compute_pipelines.len()); }
-        if render_pipelines.capacity() < 64 { render_pipelines.reserve(64 - render_pipelines.len()); }
-        let want_root = est_cmds.saturating_mul(96);
-        if root_bytes.capacity() < want_root { root_bytes.reserve(want_root - root_bytes.len()); }
-        let want_bufs = est_cmds.saturating_mul(3);
-        if buf_indices.capacity() < want_bufs { buf_indices.reserve(want_bufs - buf_indices.len()); }
-        if vb_slab.capacity() < est_cmds { vb_slab.reserve(est_cmds - vb_slab.len()); }
-        if dispatches.capacity() < est_cmds { dispatches.reserve(est_cmds - dispatches.len()); }
-        if draws.capacity() < est_cmds { draws.reserve(est_cmds - draws.len()); }
-        if colors.capacity() < 16 { colors.reserve(16 - colors.len()); }
-        if blit_ops.capacity() < est_cmds { blit_ops.reserve(est_cmds - blit_ops.len()); }
-        if plan_active_slab.capacity() < est_cmds { plan_active_slab.reserve(est_cmds - plan_active_slab.len()); }
-        if plan_buf_only_slab.capacity() < est_cmds { plan_buf_only_slab.reserve(est_cmds - plan_buf_only_slab.len()); }
-        if plan_scope_slab.capacity() < est_cmds { plan_scope_slab.reserve(est_cmds - plan_scope_slab.len()); }
-        if resource_barrier_spans.capacity() < est_cmds {
-            resource_barrier_spans.reserve(est_cmds - resource_barrier_spans.len());
+        if buffers.capacity() < 32 {
+            buffers.reserve(32 - buffers.len());
+        }
+        if textures.capacity() < 32 && (est.colors > 0 || est.blits > 0) {
+            textures.reserve(32 - textures.len());
+        }
+        if heaps.capacity() < 4 && (est.dispatches > 0 || est.draws > 0) {
+            heaps.reserve(4 - heaps.len());
+        }
+        if compute_pipelines.capacity() < 32 && est.dispatches > 0 {
+            compute_pipelines.reserve(32 - compute_pipelines.len());
+        }
+        if render_pipelines.capacity() < 32 && est.draws > 0 {
+            render_pipelines.reserve(32 - render_pipelines.len());
+        }
+        if root_bytes.capacity() < est.root_bytes {
+            root_bytes.reserve(est.root_bytes - root_bytes.len());
+        }
+        if !mtl4_fast {
+            let want_bufs = est.dispatches.saturating_add(est.draws).saturating_mul(3);
+            if buf_indices.capacity() < want_bufs {
+                buf_indices.reserve(want_bufs - buf_indices.len());
+            }
+            if est.dispatches > 0 && plan_buf_only_slab.capacity() < est.dispatches {
+                plan_buf_only_slab.reserve(est.dispatches - plan_buf_only_slab.len());
+            }
+        }
+        if est.vbs > 0 && vb_slab.capacity() < est.vbs {
+            vb_slab.reserve(est.vbs - vb_slab.len());
+        }
+        if est.dispatches > 0 {
+            if dispatches.capacity() < est.dispatches {
+                dispatches.reserve(est.dispatches - dispatches.len());
+            }
+            if plan_active_slab.capacity() < est.dispatches {
+                plan_active_slab.reserve(est.dispatches - plan_active_slab.len());
+            }
+            if plan_scope_slab.capacity() < est.dispatches {
+                plan_scope_slab.reserve(est.dispatches - plan_scope_slab.len());
+            }
+            if resource_barrier_spans.capacity() < est.dispatches {
+                resource_barrier_spans.reserve(est.dispatches - resource_barrier_spans.len());
+            }
+        }
+        if est.draws > 0 && draws.capacity() < est.draws {
+            draws.reserve(est.draws - draws.len());
+        }
+        if est.colors > 0 && colors.capacity() < est.colors {
+            colors.reserve(est.colors - colors.len());
+        }
+        if est.blits > 0 && blit_ops.capacity() < est.blits {
+            blit_ops.reserve(est.blits - blit_ops.len());
         }
         let intern = Self {
             buf_map: maps.buf_map,
@@ -1028,11 +1135,16 @@ impl BundleIntern {
             heap_map: maps.heap_map,
             cp_map: maps.cp_map,
             rp_map: maps.rp_map,
-            last_buf: (0, 0),
-            last_tex: (0, 0),
-            last_heap: (0, 0),
-            last_cp: (0, 0),
-            last_rp: (0, 0),
+            recent_bufs: [(0, 0); 4],
+            recent_buf_slot: 0,
+            recent_tex: [(0, 0); 2],
+            recent_tex_slot: 0,
+            last_res_heap: (0, 0),
+            last_smp_heap: (0, 0),
+            recent_cp: [(0, 0); 2],
+            recent_cp_slot: 0,
+            recent_rp: [(0, 0); 2],
+            recent_rp_slot: 0,
             buffers,
             textures,
             heaps,
@@ -1051,17 +1163,40 @@ impl BundleIntern {
             resource_barrier_slab,
             resource_barrier_spans,
         };
-        (intern, bundle.passes, bundle.plans)
+        let mut owned_passes = bundle.passes;
+        let mut owned_plans = bundle.plans;
+        if owned_passes.capacity() < est.passes {
+            owned_passes.reserve(est.passes - owned_passes.len());
+        }
+        if owned_plans.capacity() < est.passes {
+            owned_plans.reserve(est.passes - owned_plans.len());
+        }
+        (intern, owned_passes, owned_plans)
     }
 
     fn finish(self, passes: Vec<OwnedPass>, plans: Vec<Option<OwnedPlan>>) -> OwnedPassBundle {
-        let maps = InternMaps {
+        let mut maps = InternMaps {
             buf_map: self.buf_map,
             tex_map: self.tex_map,
             heap_map: self.heap_map,
             cp_map: self.cp_map,
             rp_map: self.rp_map,
         };
+        if maps.buf_map.capacity() > CAP_INTERN_MAP {
+            maps.buf_map = FastMap::default();
+        }
+        if maps.tex_map.capacity() > CAP_INTERN_MAP {
+            maps.tex_map = FastMap::default();
+        }
+        if maps.heap_map.capacity() > CAP_INTERN_MAP {
+            maps.heap_map = FastMap::default();
+        }
+        if maps.cp_map.capacity() > CAP_INTERN_MAP {
+            maps.cp_map = FastMap::default();
+        }
+        if maps.rp_map.capacity() > CAP_INTERN_MAP {
+            maps.rp_map = FastMap::default();
+        }
         INTERN_MAPS.with(|cell| *cell.borrow_mut() = maps);
         OwnedPassBundle {
             buffers: self.buffers,
@@ -1110,6 +1245,9 @@ impl BundleIntern {
 
     #[inline]
     fn push_root(&mut self, root: &RootArgs) -> ByteRange {
+        if root.0.is_empty() {
+            return ByteRange { start: 0, len: 0 };
+        }
         let start = self.root_bytes.len() as u32;
         self.root_bytes.extend_from_slice(&root.0);
         ByteRange {
@@ -1120,6 +1258,9 @@ impl BundleIntern {
 
     #[inline]
     fn push_resources(&mut self, res: &[&Buffer]) -> SliceRange {
+        if res.is_empty() {
+            return SliceRange { start: 0, len: 0 };
+        }
         let start = self.buf_indices.len() as u32;
         for b in res {
             let idx = self.buf(b);
@@ -1133,6 +1274,9 @@ impl BundleIntern {
 
     #[inline]
     fn push_vbs(&mut self, vbs: &[(usize, &Buffer, *const u8)]) -> SliceRange {
+        if vbs.is_empty() {
+            return SliceRange { start: 0, len: 0 };
+        }
         let start = self.vb_slab.len() as u32;
         for &(slot, b, ptr) in vbs {
             let idx = self.buf(b);
@@ -1147,9 +1291,24 @@ impl BundleIntern {
     #[inline]
     fn buf(&mut self, b: &Buffer) -> u32 {
         let k = b as *const Buffer as usize;
-        if k == self.last_buf.0 {
-            return self.last_buf.1;
+        if k == self.recent_bufs[0].0 {
+            return self.recent_bufs[0].1;
         }
+        if k == self.recent_bufs[1].0 {
+            return self.recent_bufs[1].1;
+        }
+        if k == self.recent_bufs[2].0 {
+            return self.recent_bufs[2].1;
+        }
+        if k == self.recent_bufs[3].0 {
+            return self.recent_bufs[3].1;
+        }
+        self.buf_slow(k, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn buf_slow(&mut self, k: usize, b: &Buffer) -> u32 {
         let i = if let Some(&i) = self.buf_map.get(&k) {
             i
         } else {
@@ -1158,16 +1317,27 @@ impl BundleIntern {
             self.buf_map.insert(k, i);
             i
         };
-        self.last_buf = (k, i);
+        let slot = self.recent_buf_slot & 3;
+        self.recent_bufs[slot] = (k, i);
+        self.recent_buf_slot = self.recent_buf_slot.wrapping_add(1);
         i
     }
 
     #[inline]
     fn tex(&mut self, t: &Texture) -> u32 {
         let k = t as *const Texture as usize;
-        if k == self.last_tex.0 {
-            return self.last_tex.1;
+        if k == self.recent_tex[0].0 {
+            return self.recent_tex[0].1;
         }
+        if k == self.recent_tex[1].0 {
+            return self.recent_tex[1].1;
+        }
+        self.tex_slow(k, t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tex_slow(&mut self, k: usize, t: &Texture) -> u32 {
         let i = if let Some(&i) = self.tex_map.get(&k) {
             i
         } else {
@@ -1176,42 +1346,65 @@ impl BundleIntern {
             self.tex_map.insert(k, i);
             i
         };
-        self.last_tex = (k, i);
+        let slot = self.recent_tex_slot & 1;
+        self.recent_tex[slot] = (k, i);
+        self.recent_tex_slot = self.recent_tex_slot.wrapping_add(1);
         i
     }
 
-    #[inline]
-    fn heap(&mut self, h: &Heap) -> u32 {
-        let k = h as *const Heap as usize;
-        if k == self.last_heap.0 {
-            return self.last_heap.1;
-        }
-        let i = if let Some(&i) = self.heap_map.get(&k) {
+    #[cold]
+    #[inline(never)]
+    fn heap_slow(&mut self, k: usize, h: &Heap) -> u32 {
+        if let Some(&i) = self.heap_map.get(&k) {
             i
         } else {
             let i = self.heaps.len() as u32;
             self.heaps.push(h.shallow_snapshot());
             self.heap_map.insert(k, i);
             i
-        };
-        self.last_heap = (k, i);
-        i
+        }
     }
 
     #[inline]
     fn heaps(&mut self, h: &Heaps<'_, Metal>) -> OwnedHeaps {
-        OwnedHeaps {
-            resource: h.resource.map(|r| self.heap(r)),
-            sampler: h.sampler.map(|s| self.heap(s)),
-        }
+        let resource = h.resource.map(|r| {
+            let k = r as *const Heap as usize;
+            if k == self.last_res_heap.0 {
+                self.last_res_heap.1
+            } else {
+                let i = self.heap_slow(k, r);
+                self.last_res_heap = (k, i);
+                i
+            }
+        });
+        let sampler = h.sampler.map(|s| {
+            let k = s as *const Heap as usize;
+            if k == self.last_smp_heap.0 {
+                self.last_smp_heap.1
+            } else {
+                let i = self.heap_slow(k, s);
+                self.last_smp_heap = (k, i);
+                i
+            }
+        });
+        OwnedHeaps { resource, sampler }
     }
 
     #[inline]
     fn compute_pipe(&mut self, p: &crate::metal::Pipeline) -> u32 {
         let k = p as *const crate::metal::Pipeline as usize;
-        if k == self.last_cp.0 {
-            return self.last_cp.1;
+        if k == self.recent_cp[0].0 {
+            return self.recent_cp[0].1;
         }
+        if k == self.recent_cp[1].0 {
+            return self.recent_cp[1].1;
+        }
+        self.compute_pipe_slow(k, p)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_pipe_slow(&mut self, k: usize, p: &crate::metal::Pipeline) -> u32 {
         let i = if let Some(&i) = self.cp_map.get(&k) {
             i
         } else {
@@ -1220,16 +1413,27 @@ impl BundleIntern {
             self.cp_map.insert(k, i);
             i
         };
-        self.last_cp = (k, i);
+        let slot = self.recent_cp_slot & 1;
+        self.recent_cp[slot] = (k, i);
+        self.recent_cp_slot = self.recent_cp_slot.wrapping_add(1);
         i
     }
 
     #[inline]
     fn render_pipe(&mut self, p: &RenderPipeline) -> u32 {
         let k = p as *const RenderPipeline as usize;
-        if k == self.last_rp.0 {
-            return self.last_rp.1;
+        if k == self.recent_rp[0].0 {
+            return self.recent_rp[0].1;
         }
+        if k == self.recent_rp[1].0 {
+            return self.recent_rp[1].1;
+        }
+        self.render_pipe_slow(k, p)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn render_pipe_slow(&mut self, k: usize, p: &RenderPipeline) -> u32 {
         let i = if let Some(&i) = self.rp_map.get(&k) {
             i
         } else {
@@ -1238,7 +1442,9 @@ impl BundleIntern {
             self.rp_map.insert(k, i);
             i
         };
-        self.last_rp = (k, i);
+        let slot = self.recent_rp_slot & 1;
+        self.recent_rp[slot] = (k, i);
+        self.recent_rp_slot = self.recent_rp_slot.wrapping_add(1);
         i
     }
 }
@@ -1292,44 +1498,108 @@ impl OwnedPassBundle {
         self.resource_barrier_spans.clear();
     }
 
-    fn capture(
-        passes: &[Pass<'_, Metal>],
-        plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
-    ) -> Self {
-        let est_cmds: usize = passes
-            .iter()
-            .map(|p| match p {
-                Pass::Compute(d) => d.len(),
-                Pass::Render(rp) => rp.draws.len(),
-                Pass::Blit(ops) => ops.len(),
-                _ => 0,
-            })
-            .sum();
-        Self::capture_inner(passes, plans, est_cmds, false)
+    fn trim_excess_capacity(&mut self) {
+        trim_vec_cap(&mut self.buffers, CAP_OBJ_TABLE);
+        trim_vec_cap(&mut self.textures, CAP_OBJ_TABLE);
+        trim_vec_cap(&mut self.heaps, CAP_HEAPS);
+        trim_vec_cap(&mut self.compute_pipelines, CAP_OBJ_TABLE);
+        trim_vec_cap(&mut self.render_pipelines, CAP_OBJ_TABLE);
+        trim_vec_cap(&mut self.root_bytes, CAP_ROOT_BYTES);
+        trim_vec_cap(&mut self.buf_indices, CAP_BUF_INDICES);
+        trim_vec_cap(&mut self.vb_slab, CAP_VB_SLAB);
+        trim_vec_cap(&mut self.dispatches, CAP_DISPATCHES);
+        trim_vec_cap(&mut self.colors, CAP_COLORS);
+        trim_vec_cap(&mut self.draws, CAP_DRAWS);
+        trim_vec_cap(&mut self.blit_ops, CAP_BLIT_OPS);
+        trim_vec_cap(&mut self.passes, CAP_PASSES);
+        trim_vec_cap(&mut self.plans, CAP_PASSES);
+        trim_vec_cap(&mut self.ambient_passes, CAP_PASSES);
+        trim_vec_cap(&mut self.plan_active_slab, CAP_PLAN_SLAB);
+        trim_vec_cap(&mut self.plan_buf_only_slab, CAP_PLAN_SLAB);
+        trim_vec_cap(&mut self.plan_scope_slab, CAP_PLAN_SLAB);
+        trim_vec_cap(&mut self.resource_barrier_slab, CAP_RES_BARRIER_SLAB);
+        trim_vec_cap(&mut self.resource_barrier_spans, CAP_PLAN_SLAB);
     }
 
-    /// Metal 4 async capture: skips interning already-resident `d.resources` buffers (Metal 4
-    /// only uses them in `Mtl4TransientCollector` when `!b.is_resident()`; draw `rr_frag_wait`
-    /// is preserved via `pre_frag_heap_read`), skips unused `buffer_only_synthetic`, and supports
+    fn estimate_passes(passes: &[Pass<'_, Metal>]) -> BundleEstimates {
+        let mut est = BundleEstimates {
+            passes: passes.len(),
+            ..BundleEstimates::default()
+        };
+        for p in passes {
+            match p {
+                Pass::Compute(d) => {
+                    est.dispatches = est.dispatches.saturating_add(d.len());
+                    for x in *d {
+                        est.root_bytes = est.root_bytes.saturating_add(x.root.0.len());
+                    }
+                }
+                Pass::Render(rp) => {
+                    est.colors = est.colors.saturating_add(rp.color.len());
+                    est.draws = est.draws.saturating_add(rp.draws.len());
+                    for d in &rp.draws {
+                        est.vbs = est.vbs.saturating_add(d.vertex_buffers.len());
+                        est.root_bytes = est.root_bytes.saturating_add(d.root.0.len());
+                        if let Some(r) = &d.fragment_root {
+                            est.root_bytes = est.root_bytes.saturating_add(r.0.len());
+                        }
+                        if let Some(r) = &d.object_root {
+                            est.root_bytes = est.root_bytes.saturating_add(r.0.len());
+                        }
+                    }
+                }
+                Pass::Blit(ops) => {
+                    est.blits = est.blits.saturating_add(ops.len());
+                }
+                _ => {}
+            }
+        }
+        est
+    }
+
+    fn capture<'d, 'r>(
+        passes: &[Pass<'r, Metal>],
+        plans: &mut [Option<compute_hazards::PlannedPass<'d, 'r>>],
+    ) -> Self {
+        let est = Self::estimate_passes(passes);
+        let bundle = take_recycled_bundle();
+        Self::capture_into_bundle(bundle, passes, est, false, |pass_idx, _, consume| {
+            if let Some(p) = plans.get_mut(pass_idx).and_then(Option::as_mut) {
+                consume(p);
+            }
+        })
+    }
+
+    /// Metal 4 async capture into an existing recycled `OwnedPassBundle`: plans each compute pass
+    /// on demand right before flattening into recycled slabs (eliminating the outer `Vec<Option<PlannedPass>>`
+    /// and keeping temporary `PlannedPass` buffers hot in L1), skips interning already-resident
+    /// `d.resources` buffers, skips unused `buf_indices` / `buffer_only_synthetic`, and supports
     /// `Pass::Upscale` without stalling `TITLE` in `drain()`.
-    fn capture_mtl4(
-        passes: &[Pass<'_, Metal>],
-        plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
-        est_cmds: usize,
+    fn capture_mtl4_into<'p, 'r>(
+        bundle: OwnedPassBundle,
+        passes: &'p [Pass<'r, Metal>],
+        est: BundleEstimates,
+        mut plan_compute: impl FnMut(&'p [Dispatch<'r, Metal>]) -> compute_hazards::PlannedPass<'p, 'r>,
     ) -> Self {
-        Self::capture_inner(passes, plans, est_cmds, true)
+        Self::capture_into_bundle(bundle, passes, est, true, |_, dispatches, consume| {
+            let mut p = plan_compute(dispatches);
+            consume(&mut p);
+        })
     }
 
-    fn capture_inner(
-        passes: &[Pass<'_, Metal>],
-        plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
-        est_cmds: usize,
+    fn capture_into_bundle<'p, 'd, 'r: 'd>(
+        bundle: OwnedPassBundle,
+        passes: &'p [Pass<'r, Metal>],
+        est: BundleEstimates,
         mtl4_fast: bool,
+        mut with_plan: impl FnMut(
+            usize,
+            &'p [Dispatch<'r, Metal>],
+            &mut dyn FnMut(&mut compute_hazards::PlannedPass<'d, 'r>),
+        ),
     ) -> Self {
         let (mut intern, mut owned_passes, mut owned_plans) =
-            BundleIntern::from_recycled(take_recycled_bundle(), est_cmds);
-        owned_passes.reserve(passes.len());
-        owned_plans.reserve(passes.len());
+            BundleIntern::from_recycled(bundle, est, mtl4_fast);
 
         for (pass_idx, pass) in passes.iter().enumerate() {
             match pass {
@@ -1371,7 +1641,8 @@ impl OwnedPassBundle {
                         };
                         intern.dispatches.push(item);
                     }
-                    let plan = plans.get_mut(pass_idx).and_then(Option::as_mut).map(|p| {
+                    let mut plan = None;
+                    with_plan(pass_idx, dispatches, &mut |p| {
                         let active_start = intern.plan_active_slab.len() as u32;
                         intern.plan_active_slab.extend(p.active.iter().map(|&(d, b)| {
                             let idx = (d as *const Dispatch<'_, Metal> as usize - base_ptr) / stride;
@@ -1390,7 +1661,7 @@ impl OwnedPassBundle {
                         intern.plan_scope_slab.extend_from_slice(&p.planned_scope);
                         let resource_barriers =
                             intern.push_resource_barriers(&mut p.resource_barriers);
-                        OwnedPlan {
+                        plan = Some(OwnedPlan {
                             active: SliceRange {
                                 start: active_start,
                                 len: p.active.len() as u32,
@@ -1404,7 +1675,7 @@ impl OwnedPassBundle {
                                 len: p.planned_scope.len() as u32,
                             },
                             resource_barriers,
-                        }
+                        });
                     });
                     owned_passes.push(OwnedPass::Compute(SliceRange {
                         start,
@@ -1684,7 +1955,7 @@ impl OwnedPassBundle {
                     }
                     out.push(list);
                 }
-                _ => out.push(scratch.take_dispatch_list()),
+                _ => out.push(Vec::new()),
             }
         }
         out
@@ -2099,14 +2370,13 @@ struct AsyncSignalEvent {
     wait_seq: u64,
 }
 
-pub(super) struct Mtl4EnqueueParams {
+pub(super) struct Mtl4JobMeta {
     pub(super) dev: SendObj<dyn MTLDevice>,
-    pub(super) default_depth: SendObj<dyn MTLDepthStencilState>,
+    pub(super) default_depth: Option<SendObj<dyn MTLDepthStencilState>>,
     pub(super) gates_pso: Option<SendObj<dyn MTLComputePipelineState>>,
     pub(super) guest_kernels: Option<[SendObj<dyn MTLComputePipelineState>; 3]>,
     pub(super) depth_scratch: Option<SendObj<dyn MTLBuffer>>,
     pub(super) pool_set_ids: Arc<FastSet<usize>>,
-    pub(super) heap_sets: Vec<SendObj<dyn MTLResidencySet>>,
     pub(super) rt_set: Option<SendObj<dyn MTLResidencySet>>,
     pub(super) rt_ring_idx: Option<usize>,
     pub(super) hazard_untracked: bool,
@@ -2124,18 +2394,92 @@ pub(super) struct Mtl4EnqueueParams {
     pub(super) prior_order_seq: u64,
     pub(super) order_seq: u64,
     pub(super) m3_epoch: u64,
-    pub(super) incoming_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
-    pub(super) signal_pairs: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
     pub(super) title_signals_count: usize,
     pub(super) signal_error: Option<String>,
     pub(super) has_render: bool,
-    pub(super) prepared_clears: Vec<Option<super::PreparedClearRect>>,
-    pub(super) guest: Vec<guest::Pending>,
     pub(super) mtl4_upscale: Option<Arc<Mutex<super::metalfx_upscale::Mtl4Upscale>>>,
-    pub(super) est_cmds: usize,
 }
 
-pub(super) struct Mtl4ZeroPassParams {
+/// Pooled Metal 4 async job buffer recycled from `metal-async-encode` back to `TITLE`.
+/// All `Vec` slabs keep their capacity across submissions while every retained ObjC handle is
+/// dropped on the worker thread in [`Self::clear_for_recycle`] before returning to the free-list.
+pub(super) struct AsyncMtl4Job {
+    pub(super) meta: Option<Mtl4JobMeta>,
+    pub(super) heap_sets: Vec<SendObj<dyn MTLResidencySet>>,
+    pub(super) incoming_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    pub(super) signal_pairs: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    pub(super) prepared_clears: Vec<Option<super::PreparedClearRect>>,
+    pub(super) guest: Vec<guest::Pending>,
+    bundle: OwnedPassBundle,
+}
+
+impl AsyncMtl4Job {
+    fn empty() -> Self {
+        Self {
+            meta: None,
+            heap_sets: Vec::new(),
+            incoming_waits: Vec::new(),
+            signal_pairs: Vec::new(),
+            prepared_clears: Vec::new(),
+            guest: Vec::new(),
+            bundle: OwnedPassBundle::empty(),
+        }
+    }
+
+    /// Drops every retained ObjC handle and resets every `Vec` to len 0 while preserving normal
+    /// capacities and trimming runaway spike capacities.
+    fn clear_for_recycle(&mut self) {
+        self.meta = None;
+        self.heap_sets.clear();
+        self.incoming_waits.clear();
+        self.signal_pairs.clear();
+        self.prepared_clears.clear();
+        self.guest.clear();
+        self.bundle.clear();
+        trim_vec_cap(&mut self.heap_sets, CAP_JOB_SMALL_VEC);
+        trim_vec_cap(&mut self.incoming_waits, CAP_JOB_SMALL_VEC);
+        trim_vec_cap(&mut self.signal_pairs, CAP_JOB_SMALL_VEC);
+        trim_vec_cap(&mut self.prepared_clears, CAP_JOB_SMALL_VEC);
+        trim_vec_cap(&mut self.guest, CAP_JOB_SMALL_VEC);
+        self.bundle.trim_excess_capacity();
+    }
+
+    pub(super) fn capture_mtl4_into<'p, 'r>(
+        &mut self,
+        passes: &'p [Pass<'r, Metal>],
+        est: BundleEstimates,
+        plan_compute: impl FnMut(&'p [Dispatch<'r, Metal>]) -> compute_hazards::PlannedPass<'p, 'r>,
+    ) {
+        if passes.is_empty() {
+            self.bundle.clear();
+            return;
+        }
+        let recycled = std::mem::replace(&mut self.bundle, OwnedPassBundle::empty());
+        self.bundle = OwnedPassBundle::capture_mtl4_into(recycled, passes, est, plan_compute);
+    }
+}
+
+static RECYCLE_MTL4_JOBS: OnceLock<Mutex<Vec<Box<AsyncMtl4Job>>>> = OnceLock::new();
+
+pub(super) fn take_recycled_mtl4_job() -> Box<AsyncMtl4Job> {
+    let pool = RECYCLE_MTL4_JOBS.get_or_init(|| Mutex::new(Vec::with_capacity(MTL4_JOB_POOL_CAP)));
+    pool.lock()
+        .ok()
+        .and_then(|mut v| v.pop())
+        .unwrap_or_else(|| Box::new(AsyncMtl4Job::empty()))
+}
+
+fn return_recycled_mtl4_job(mut job: Box<AsyncMtl4Job>) {
+    job.clear_for_recycle();
+    let pool = RECYCLE_MTL4_JOBS.get_or_init(|| Mutex::new(Vec::with_capacity(MTL4_JOB_POOL_CAP)));
+    if let Ok(mut v) = pool.lock()
+        && v.len() < MTL4_JOB_POOL_CAP
+    {
+        v.push(job);
+    }
+}
+
+pub(super) struct Mtl4ZeroPassMeta {
     pub(super) queue_id: usize,
     pub(super) mtl4_inner: Arc<Mutex<crate::mtl4::Mtl4QueueInner>>,
     pub(super) order_event: SendObj<dyn MTLSharedEvent>,
@@ -2144,17 +2488,56 @@ pub(super) struct Mtl4ZeroPassParams {
     pub(super) prior_order_seq: u64,
     pub(super) order_seq: u64,
     pub(super) m3_epoch: u64,
-    pub(super) incoming_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
-    pub(super) signal_pairs: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
     pub(super) title_signals_count: usize,
     pub(super) signal_error: Option<String>,
     pub(super) batch_enabled: bool,
     pub(super) trace_fails: bool,
 }
 
-struct AsyncMtl4Job {
-    params: Mtl4EnqueueParams,
-    bundle: OwnedPassBundle,
+pub(super) struct Mtl4ZeroPassJob {
+    pub(super) meta: Option<Mtl4ZeroPassMeta>,
+    pub(super) incoming_waits: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+    pub(super) signal_pairs: Vec<(SendObj<dyn MTLSharedEvent>, u64)>,
+}
+
+impl Mtl4ZeroPassJob {
+    fn empty() -> Self {
+        Self {
+            meta: None,
+            incoming_waits: Vec::new(),
+            signal_pairs: Vec::new(),
+        }
+    }
+
+    fn clear_for_recycle(&mut self) {
+        self.meta = None;
+        self.incoming_waits.clear();
+        self.signal_pairs.clear();
+        trim_vec_cap(&mut self.incoming_waits, CAP_JOB_SMALL_VEC);
+        trim_vec_cap(&mut self.signal_pairs, CAP_JOB_SMALL_VEC);
+    }
+}
+
+static RECYCLE_MTL4_ZERO_JOBS: OnceLock<Mutex<Vec<Box<Mtl4ZeroPassJob>>>> = OnceLock::new();
+
+pub(super) fn take_recycled_mtl4_zero_job() -> Box<Mtl4ZeroPassJob> {
+    let pool =
+        RECYCLE_MTL4_ZERO_JOBS.get_or_init(|| Mutex::new(Vec::with_capacity(MTL4_JOB_POOL_CAP)));
+    pool.lock()
+        .ok()
+        .and_then(|mut v| v.pop())
+        .unwrap_or_else(|| Box::new(Mtl4ZeroPassJob::empty()))
+}
+
+fn return_recycled_mtl4_zero_job(mut job: Box<Mtl4ZeroPassJob>) {
+    job.clear_for_recycle();
+    let pool =
+        RECYCLE_MTL4_ZERO_JOBS.get_or_init(|| Mutex::new(Vec::with_capacity(MTL4_JOB_POOL_CAP)));
+    if let Ok(mut v) = pool.lock()
+        && v.len() < MTL4_JOB_POOL_CAP
+    {
+        v.push(job);
+    }
 }
 
 struct AsyncMtl4SignalEvent {
@@ -2167,24 +2550,18 @@ enum WorkerMsg {
     Job(AsyncJob),
     SignalEvent(AsyncSignalEvent),
     Mtl4Job(Box<AsyncMtl4Job>),
-    Mtl4ZeroPass(Box<Mtl4ZeroPassParams>),
+    Mtl4ZeroPass(Box<Mtl4ZeroPassJob>),
     Mtl4SignalEvent(AsyncMtl4SignalEvent),
     Flush,
 }
 
-/// Enqueues a Metal 4 submission onto the dedicated FIFO `metal-async-encode` worker thread
-/// with ZERO `Mtl4QueueInner` mutex locks on `TITLE`.
+/// Enqueues a pre-populated recycled Metal 4 job onto the dedicated FIFO `metal-async-encode`
+/// worker thread with ZERO `Mtl4QueueInner` mutex locks and ZERO `Box::new` on `TITLE`.
 pub(super) fn enqueue_mtl4_job(
-    params: Mtl4EnqueueParams,
+    job: Box<AsyncMtl4Job>,
     passes: &[Pass<'_, Metal>],
-    compute_plans: &mut [Option<compute_hazards::PlannedPass<'_, '_>>],
 ) -> Result<(), SubmitFailure> {
-    let bundle = if passes.is_empty() {
-        OwnedPassBundle::empty()
-    } else {
-        OwnedPassBundle::capture_mtl4(passes, compute_plans, params.est_cmds)
-    };
-    let queue_id = params.queue_id;
+    let queue_id = job.meta.as_ref().expect("mtl4 job meta populated").queue_id;
     {
         let (lock, _) = idle_sync();
         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2193,8 +2570,8 @@ pub(super) fn enqueue_mtl4_job(
     }
     add_queued_for_queue(queue_id, 1);
     let tx = worker_tx();
-    let msg = WorkerMsg::Mtl4Job(Box::new(AsyncMtl4Job { params, bundle }));
-    if let Err(mpsc::SendError(WorkerMsg::Mtl4Job(job))) = tx.send(msg) {
+    let msg = WorkerMsg::Mtl4Job(job);
+    if let Err(mpsc::SendError(WorkerMsg::Mtl4Job(mut job))) = tx.send(msg) {
         sub_queued_for_queue(queue_id, 1);
         let (lock, cv) = idle_sync();
         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2203,6 +2580,7 @@ pub(super) fn enqueue_mtl4_job(
         if *pending == 0 {
             cv.notify_all();
         }
+        let meta = job.meta.take().expect("mtl4 job meta populated");
         let mut owed_fills = Vec::new();
         for pass in passes {
             if let Pass::Blit(ops) = pass {
@@ -2218,15 +2596,15 @@ pub(super) fn enqueue_mtl4_job(
                 }
             }
         }
-        let mut events = Vec::with_capacity(job.params.signal_pairs.len() + 1);
-        if job.params.order_seq > 0 {
-            events.push((job.params.order_event.0, job.params.order_seq));
+        let mut events = Vec::with_capacity(job.signal_pairs.len() + 1);
+        if meta.order_seq > 0 {
+            events.push((meta.order_event.0, meta.order_seq));
         }
-        events.extend(job.params.signal_pairs.into_iter().map(|(e, v)| (e.0, v)));
+        events.extend(job.signal_pairs.drain(..).map(|(e, v)| (e.0, v)));
         let owed = Arc::new(Owed::from_fills(
             events,
             owed_fills,
-            job.params.title_signals_count,
+            meta.title_signals_count,
         ));
         owed.recover();
         owed.completed
@@ -2234,17 +2612,21 @@ pub(super) fn enqueue_mtl4_job(
         if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
             owed.pay_refund();
         }
-        note_committed_serial(job.params.end_serial);
+        note_committed_serial(meta.end_serial);
         return Err(SubmitFailure::uncommitted("async encode worker stopped"));
     }
     Ok(())
 }
 
 /// Enqueues a 0-pass Metal 4 wait/signal onto the dedicated FIFO `metal-async-encode` worker
-/// with ZERO `drain()` and ZERO `Mtl4QueueInner` mutex locks on `TITLE`. Standalone signals
-/// attach directly to an open `OpenBatch` without splitting the command buffer.
-pub(super) fn enqueue_mtl4_zero_pass(params: Mtl4ZeroPassParams) -> Result<(), SubmitFailure> {
-    let queue_id = params.queue_id;
+/// with ZERO `drain()`, ZERO `Mtl4QueueInner` mutex locks, and ZERO `Box::new` on `TITLE`.
+/// Standalone signals attach directly to an open `OpenBatch` without splitting the command buffer.
+pub(super) fn enqueue_mtl4_zero_pass(job: Box<Mtl4ZeroPassJob>) -> Result<(), SubmitFailure> {
+    let queue_id = job
+        .meta
+        .as_ref()
+        .expect("mtl4 zero-pass meta populated")
+        .queue_id;
     {
         let (lock, _) = idle_sync();
         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2253,8 +2635,8 @@ pub(super) fn enqueue_mtl4_zero_pass(params: Mtl4ZeroPassParams) -> Result<(), S
     }
     add_queued_for_queue(queue_id, 1);
     let tx = worker_tx();
-    let msg = WorkerMsg::Mtl4ZeroPass(Box::new(params));
-    if let Err(mpsc::SendError(WorkerMsg::Mtl4ZeroPass(job))) = tx.send(msg) {
+    let msg = WorkerMsg::Mtl4ZeroPass(job);
+    if let Err(mpsc::SendError(WorkerMsg::Mtl4ZeroPass(mut job))) = tx.send(msg) {
         sub_queued_for_queue(queue_id, 1);
         let (lock, cv) = idle_sync();
         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2263,19 +2645,20 @@ pub(super) fn enqueue_mtl4_zero_pass(params: Mtl4ZeroPassParams) -> Result<(), S
         if *pending == 0 {
             cv.notify_all();
         }
+        let meta = job.meta.take().expect("mtl4 zero-pass meta populated");
         let mut events = Vec::with_capacity(job.signal_pairs.len() + 1);
-        if job.order_seq > 0 {
-            events.push((job.order_event.0, job.order_seq));
+        if meta.order_seq > 0 {
+            events.push((meta.order_event.0, meta.order_seq));
         }
-        events.extend(job.signal_pairs.into_iter().map(|(e, v)| (e.0, v)));
-        let owed = Arc::new(Owed::from_fills(events, Vec::new(), job.title_signals_count));
+        events.extend(job.signal_pairs.drain(..).map(|(e, v)| (e.0, v)));
+        let owed = Arc::new(Owed::from_fills(events, Vec::new(), meta.title_signals_count));
         owed.recover();
         owed.completed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
             owed.pay_refund();
         }
-        note_committed_serial(job.end_serial);
+        note_committed_serial(meta.end_serial);
         return Err(SubmitFailure::uncommitted("async encode worker stopped"));
     }
     Ok(())
@@ -2606,7 +2989,16 @@ fn run_mtl4_signal_event_job(
 }
 
 fn run_mtl4_zero_pass_job(
-    job: Box<Mtl4ZeroPassParams>,
+    mut job: Box<Mtl4ZeroPassJob>,
+    single_ctx: &mut EncodeContext,
+    open_cbs: &mut HashMap<usize, OpenBatchCb>,
+) {
+    run_mtl4_zero_pass_job_inner(&mut job, single_ctx, open_cbs);
+    return_recycled_mtl4_zero_job(job);
+}
+
+fn run_mtl4_zero_pass_job_inner(
+    job: &mut Mtl4ZeroPassJob,
     single_ctx: &mut EncodeContext,
     open_cbs: &mut HashMap<usize, OpenBatchCb>,
 ) {
@@ -2619,7 +3011,7 @@ fn run_mtl4_zero_pass_job(
             }
         }
     }
-    let Mtl4ZeroPassParams {
+    let Mtl4ZeroPassMeta {
         queue_id,
         mtl4_inner,
         order_event,
@@ -2628,23 +3020,31 @@ fn run_mtl4_zero_pass_job(
         prior_order_seq,
         order_seq,
         m3_epoch,
-        incoming_waits,
-        signal_pairs,
         title_signals_count,
         signal_error,
         batch_enabled,
         trace_fails,
-    } = *job;
+    } = job.meta.take().expect("mtl4 zero-pass meta populated");
     let order_event = order_event.into_inner();
-    let mut incoming_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> = incoming_waits
-        .into_iter()
-        .map(|(e, v)| (e.into_inner(), v))
-        .filter(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw)
-        .collect();
-    let signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> = signal_pairs
-        .into_iter()
-        .map(|(e, v)| (e.into_inner(), v))
-        .collect();
+    let mut incoming_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        if job.incoming_waits.is_empty() {
+            Vec::new()
+        } else {
+            job.incoming_waits
+                .drain(..)
+                .map(|(e, v)| (e.into_inner(), v))
+                .filter(|(ev, raw)| *raw > 0 && ev.signaledValue() < *raw)
+                .collect()
+        };
+    let signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        if job.signal_pairs.is_empty() {
+            Vec::new()
+        } else {
+            job.signal_pairs
+                .drain(..)
+                .map(|(e, v)| (e.into_inner(), v))
+                .collect()
+        };
 
     let recover_cpu = |order_ev: Retained<ProtocolObject<dyn MTLSharedEvent>>,
                        sigs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
@@ -2889,7 +3289,7 @@ fn run_mtl4_zero_pass_job(
 }
 
 fn run_mtl4_job(
-    job: Box<AsyncMtl4Job>,
+    mut job: Box<AsyncMtl4Job>,
     single_ctx: &mut EncodeContext,
     open_cbs: &mut HashMap<usize, OpenBatchCb>,
 ) {
@@ -2903,15 +3303,13 @@ fn run_mtl4_job(
             }
         }
     }
-    let AsyncMtl4Job { params, bundle } = *job;
-    let Mtl4EnqueueParams {
+    let Mtl4JobMeta {
         dev,
         default_depth,
         gates_pso,
         guest_kernels,
         depth_scratch,
         pool_set_ids,
-        heap_sets,
         rt_set,
         rt_ring_idx,
         hazard_untracked,
@@ -2929,151 +3327,186 @@ fn run_mtl4_job(
         prior_order_seq,
         order_seq,
         m3_epoch,
-        incoming_waits,
-        signal_pairs,
         title_signals_count,
         signal_error,
         has_render,
-        mut prepared_clears,
-        guest,
         mtl4_upscale,
-        est_cmds: _,
-    } = params;
+    } = job.meta.take().expect("mtl4 job meta populated");
 
-    let heap_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> =
-        heap_sets.into_iter().map(SendObj::into_inner).collect();
     let rt_set = rt_set.map(SendObj::into_inner);
-    let incoming_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> = incoming_waits
-        .into_iter()
-        .map(|(e, v)| (e.into_inner(), v))
-        .collect();
-    let signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> = signal_pairs
-        .into_iter()
-        .map(|(e, v)| (e.into_inner(), v))
-        .collect();
+    let incoming_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        if job.incoming_waits.is_empty() {
+            Vec::new()
+        } else {
+            job.incoming_waits
+                .drain(..)
+                .map(|(e, v)| (e.into_inner(), v))
+                .collect()
+        };
+    let signal_pairs: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
+        if job.signal_pairs.is_empty() {
+            Vec::new()
+        } else {
+            job.signal_pairs
+                .drain(..)
+                .map(|(e, v)| (e.into_inner(), v))
+                .collect()
+        };
+    let guest = if job.guest.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut job.guest)
+    };
     let guest_kernel_refs = guest_kernels
         .as_ref()
         .map(|[a, b, c]| [&*a.0, &*b.0, &*c.0]);
 
-    WORKER_REBUILD.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let mut compute_storage = bundle.build_compute_storage(&mut scratch);
-        let upscale_storage = bundle.build_upscale_storage();
-        let mut passes =
-            bundle.build_passes_with_upscale(&compute_storage, &upscale_storage, &mut scratch);
-        let (plans, barrier_needs_alias) = bundle.build_plans_mtl4(&compute_storage);
+    WORKER_MTL4_HEAP_SETS.with(|hs_cell| {
+        let mut heap_sets = hs_cell.borrow_mut();
+        heap_sets.clear();
+        heap_sets.extend(job.heap_sets.drain(..).map(SendObj::into_inner));
 
-        // Offloaded off `TITLE`: build `MTL4RenderPassDescriptor`s + `store_elide` + clear-folding
-        // + TBDR load-elide directly on the dedicated FIFO encode worker thread.
-        let prepared_renders_res = if has_render {
-            super::build_mtl4_prepared_renders(&dev.0, &passes)
-        } else {
-            Ok(Vec::new())
-        };
+        WORKER_REBUILD.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut compute_storage = job.bundle.build_compute_storage(&mut scratch);
+            let upscale_storage = job.bundle.build_upscale_storage();
+            let mut passes = job.bundle.build_passes_with_upscale(
+                &compute_storage,
+                &upscale_storage,
+                &mut scratch,
+            );
+            let (plans, barrier_needs_alias) = job.bundle.build_plans_mtl4(&compute_storage);
 
-        let outcome = match prepared_renders_res {
-            Ok(mut prepared_renders) => {
-                let dedup_tables = super::Mtl4DedupTables {
-                    buffers: &bundle.buffers,
-                    textures: &bundle.textures,
-                    compute_pipelines: &bundle.compute_pipelines,
-                    render_pipelines: &bundle.render_pipelines,
-                };
-                let ctx = super::Mtl4ExecContext {
-                    dev: &dev.0,
-                    default_depth: &default_depth.0,
-                    gates_pso: gates_pso.as_ref().map(|p| &*p.0),
-                    guest_kernels: guest_kernel_refs,
-                    depth_scratch: depth_scratch.as_ref().map(|b| &*b.0),
-                    pool_set_ids: &pool_set_ids,
-                    heap_sets: &heap_sets,
-                    rt_set: rt_set.as_ref(),
-                    rt_ring_idx,
-                    hazard_untracked,
-                    trace_fails,
-                    max_batch_passes,
-                    batch_enabled,
-                    render_on,
-                    gate_dispatches: &gate_dispatches,
-                    interp_inputs: None,
-                    interp_capture: false,
-                    mtl4_upscale: mtl4_upscale.as_deref(),
-                };
-                let input = super::Mtl4ExecInput {
-                    queue_id,
-                    queue_ordered,
-                    mtl4_arc: &mtl4_inner,
-                    order_event: order_event.into_inner(),
-                    reserved_serial: Some((serial, end_serial)),
-                    reserved_order: Some((prior_order_seq, order_seq)),
-                    m3_epoch,
-                    incoming_waits,
-                    signal_pairs,
-                    sync_signals: None,
-                    title_signals_count,
-                    signal_error,
-                    passes: &passes,
-                    compute_plans: &plans,
-                    barrier_needs_alias: Some(&barrier_needs_alias),
-                    dedup_tables: Some(dedup_tables),
-                    prepared_renders: &mut prepared_renders,
-                    prepared_clears: &mut prepared_clears,
+            // Offloaded off `TITLE`: build `MTL4RenderPassDescriptor`s + `store_elide` + clear-folding
+            // + TBDR load-elide directly on the dedicated FIFO encode worker thread.
+            let prepared_renders_res = if has_render {
+                super::build_mtl4_prepared_renders(&dev.0, &passes)
+            } else {
+                Ok(Vec::new())
+            };
+
+            let outcome = match prepared_renders_res {
+                Ok(mut prepared_renders) => {
+                    let dedup_tables = super::Mtl4DedupTables {
+                        buffers: &job.bundle.buffers,
+                        textures: &job.bundle.textures,
+                        compute_pipelines: &job.bundle.compute_pipelines,
+                        render_pipelines: &job.bundle.render_pipelines,
+                    };
+                    let ctx = super::Mtl4ExecContext {
+                        dev: &dev.0,
+                        default_depth: default_depth.as_ref().map(|d| &*d.0),
+                        gates_pso: gates_pso.as_ref().map(|p| &*p.0),
+                        guest_kernels: guest_kernel_refs,
+                        depth_scratch: depth_scratch.as_ref().map(|b| &*b.0),
+                        pool_set_ids: &pool_set_ids,
+                        heap_sets: &heap_sets,
+                        rt_set: rt_set.as_ref(),
+                        rt_ring_idx,
+                        hazard_untracked,
+                        trace_fails,
+                        max_batch_passes,
+                        batch_enabled,
+                        render_on,
+                        gate_dispatches: &gate_dispatches,
+                        interp_inputs: None,
+                        interp_capture: false,
+                        mtl4_upscale: mtl4_upscale.as_deref(),
+                    };
+                    let input = super::Mtl4ExecInput {
+                        queue_id,
+                        queue_ordered,
+                        mtl4_arc: &mtl4_inner,
+                        order_event: order_event.into_inner(),
+                        reserved_serial: Some((serial, end_serial)),
+                        reserved_order: Some((prior_order_seq, order_seq)),
+                        m3_epoch,
+                        incoming_waits,
+                        signal_pairs,
+                        sync_signals: None,
+                        title_signals_count,
+                        signal_error,
+                        passes: &passes,
+                        compute_plans: &plans,
+                        barrier_needs_alias: Some(&barrier_needs_alias),
+                        dedup_tables: Some(dedup_tables),
+                        prepared_renders: &mut prepared_renders,
+                        prepared_clears: &mut job.prepared_clears,
+                        guest,
+                    };
+                    super::execute_mtl4_submission(&ctx, input, None)
+                }
+                Err(()) => super::Mtl4ExecOutcome::Fallback {
                     guest,
-                };
-                super::execute_mtl4_submission(&ctx, input, None)
-            }
-            Err(()) => super::Mtl4ExecOutcome::Fallback {
-                guest,
-                order_event: order_event.into_inner(),
-                signal_pairs,
-            },
-        };
+                    order_event: order_event.into_inner(),
+                    signal_pairs,
+                },
+            };
 
-        if let super::Mtl4ExecOutcome::Fallback {
-            guest: failed_guest,
-            order_event: failed_order_event,
-            signal_pairs: failed_signals,
-        } = outcome
-        {
-            // Fail-closed worker recovery: CPU-recover owed fills, queue order event, and title
-            // signals, then advance `ASYNC_COMMITTED_SERIAL` so nothing can wedge.
-            let mut owed_fills = Vec::new();
-            for pass in &passes {
-                if let Pass::Blit(ops) = pass {
-                    for op in ops {
-                        if let BlitOp::Fill { dst, len, value } = op {
-                            owed_fills.push((
-                                dst.0.buf.clone(),
-                                dst.1 as usize - dst.0.base as usize,
-                                *len,
-                                *value,
-                            ));
+            if let super::Mtl4ExecOutcome::Fallback {
+                guest: failed_guest,
+                order_event: failed_order_event,
+                signal_pairs: failed_signals,
+            } = outcome
+            {
+                // Fail-closed worker recovery: CPU-recover owed fills, queue order event, and title
+                // signals, then advance `ASYNC_COMMITTED_SERIAL` so nothing can wedge.
+                let mut owed_fills = Vec::new();
+                for pass in &passes {
+                    if let Pass::Blit(ops) = pass {
+                        for op in ops {
+                            if let BlitOp::Fill { dst, len, value } = op {
+                                owed_fills.push((
+                                    dst.0.buf.clone(),
+                                    dst.1 as usize - dst.0.base as usize,
+                                    *len,
+                                    *value,
+                                ));
+                            }
                         }
                     }
                 }
+                let mut events = Vec::with_capacity(failed_signals.len() + 1);
+                if order_seq > 0 {
+                    events.push((failed_order_event, order_seq));
+                }
+                events.extend(failed_signals);
+                let owed = Arc::new(Owed::from_fills(events, owed_fills, title_signals_count));
+                owed.recover();
+                owed.completed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                    owed.pay_refund();
+                }
+                drop(failed_guest);
+                note_committed_serial(end_serial);
             }
-            let mut events = Vec::with_capacity(failed_signals.len() + 1);
-            if order_seq > 0 {
-                events.push((failed_order_event, order_seq));
-            }
-            events.extend(failed_signals);
-            let owed = Arc::new(Owed::from_fills(events, owed_fills, title_signals_count));
-            owed.recover();
-            owed.completed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
-                owed.pay_refund();
-            }
-            drop(failed_guest);
-            note_committed_serial(end_serial);
-        }
 
-        drop(plans);
-        scratch.reclaim_passes(&mut passes);
-        scratch.reclaim_compute(&mut compute_storage);
-        return_recycled_bundle(bundle);
-        sub_queued_for_queue(queue_id, 1);
+            drop(plans);
+            scratch.reclaim_passes(&mut passes);
+            scratch.reclaim_compute(&mut compute_storage);
+        });
+
+        // Release all retained MTLResidencySet handles on the worker thread before recycling.
+        heap_sets.clear();
+        trim_vec_cap(&mut heap_sets, CAP_JOB_SMALL_VEC);
     });
+
+    // Explicitly drop remaining worker-side retained handles before returning the cleared job box.
+    drop((
+        dev,
+        default_depth,
+        gates_pso,
+        guest_kernels,
+        depth_scratch,
+        pool_set_ids,
+        rt_set,
+        gate_dispatches,
+        mtl4_inner,
+        mtl4_upscale,
+    ));
+    return_recycled_mtl4_job(job);
+    sub_queued_for_queue(queue_id, 1);
 }
 
 fn run_signal_event_job(
@@ -7229,6 +7662,396 @@ mod tests {
         assert_eq!(
             async_pixels, sync_pixels,
             "async Metal 4 render + ClearColorRects output must match sync byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn mtl4_recycled_job_pool_preserves_capacities_drops_objc_handles_and_caps_pool() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let library = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str("kernel void no_work() {}"),
+                None,
+            )
+            .unwrap();
+        let function = library
+            .newFunctionWithName(&objc2_foundation::NSString::from_str("no_work"))
+            .unwrap();
+        let pipe = crate::metal::Pipeline(
+            metal
+                .dev
+                .newComputePipelineStateWithFunction_error(&function)
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+
+        // Drain any pre-existing pooled slots so this test observes exact box reuse & pool caps.
+        if let Some(pool) = RECYCLE_MTL4_JOBS.get() {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(pool) = RECYCLE_MTL4_ZERO_JOBS.get() {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
+        // Ephemeral ObjC handles owned ONLY by the job once local `Retained`s drop.
+        let ephemeral_event = metal.dev.newSharedEvent().expect("shared event");
+        let weak_event = objc2::rc::Weak::from_retained(&ephemeral_event);
+        let ephemeral_buf = metal
+            .dev
+            .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+            .expect("ephemeral buf");
+        let weak_buf = objc2::rc::Weak::from_retained(&ephemeral_buf);
+
+        let res_heap = metal.create_heap(HeapKind::Resource, 8).expect("res heap");
+        let smp_heap = metal.create_heap(HeapKind::Sampler, 8).expect("smp heap");
+        let (buf0, buf0_base) = metal.host_buffer(256).expect("buf0");
+
+        let mut job = take_recycled_mtl4_job();
+        let box_addr = &*job as *const AsyncMtl4Job as usize;
+        let root_payload = RootArgs(vec![0xAA; 64]);
+        let d0 = Dispatch {
+            pipeline: &pipe,
+            root: root_payload.clone(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&res_heap),
+                sampler: Some(&smp_heap),
+            },
+            heap_access: HeapAccess::default(),
+            root_heap_views: None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Some((&buf0, buf0_base)),
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+        let d1 = Dispatch {
+            pipeline: &pipe,
+            root: root_payload,
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&res_heap),
+                sampler: Some(&smp_heap),
+            },
+            heap_access: HeapAccess::default(),
+            root_heap_views: None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: Some((&buf0, buf0_base)),
+            count: None,
+            barrier_before: BarrierBefore::Required,
+        };
+        let dispatches = [d0, d1];
+        let passes = [Pass::Compute(&dispatches)];
+        let est = BundleEstimates {
+            passes: 1,
+            dispatches: 2,
+            draws: 0,
+            colors: 0,
+            blits: 0,
+            vbs: 0,
+            root_bytes: 128,
+        };
+        let res_handle: Res = ProtocolObject::from_ref(&*ephemeral_buf).retain();
+        job.capture_mtl4_into(&passes, est, |ds| compute_hazards::PlannedPass {
+            active: vec![
+                (&ds[0], BarrierBefore::None),
+                (&ds[1], BarrierBefore::Required),
+            ],
+            buffer_only_synthetic: vec![false, false],
+            planned_scope: vec![
+                compute_hazards::PlannedScope::None,
+                compute_hazards::PlannedScope::Buffers,
+            ],
+            resource_barriers: vec![None, Some(vec![res_handle.clone()])],
+            title_dep_planned: true,
+        });
+        drop(res_handle);
+
+        // Verify exact MTL4 estimates did not over-reserve unused slabs.
+        assert_eq!(job.bundle.buf_indices.capacity(), 0, "mtl4_fast must not reserve buf_indices");
+        assert_eq!(
+            job.bundle.plan_buf_only_slab.capacity(),
+            0,
+            "mtl4_fast must not reserve plan_buf_only_slab"
+        );
+        assert_eq!(job.bundle.draws.capacity(), 0, "compute-only submit must not reserve draws");
+        assert_eq!(job.bundle.blit_ops.capacity(), 0, "compute-only submit must not reserve blit_ops");
+        assert_eq!(job.bundle.heaps.len(), 2, "resource + sampler heaps deduplicated cleanly");
+        assert_eq!(job.bundle.buffers.len(), 1, "shared indirect buffer deduplicated cleanly");
+        assert_eq!(job.bundle.compute_pipelines.len(), 1);
+
+        // Attach ephemeral ObjC handles into job Vecs and drop local refs.
+        job.incoming_waits.push((SendObj(ephemeral_event.clone()), 1));
+        job.signal_pairs.push((SendObj(ephemeral_event), 2));
+        drop(ephemeral_buf);
+        assert!(weak_event.load().is_some(), "event must stay retained while job is live");
+        assert!(weak_buf.load().is_some(), "resource barrier buffer must stay retained while job is live");
+
+        let disp_cap = job.bundle.dispatches.capacity();
+        let root_cap = job.bundle.root_bytes.capacity();
+        let waits_cap = job.incoming_waits.capacity();
+        let sigs_cap = job.signal_pairs.capacity();
+        assert!(disp_cap >= 2 && root_cap >= 128 && waits_cap >= 1 && sigs_cap >= 1);
+
+        // Recycle on a separate thread (mirroring `metal-async-encode` worker thread).
+        std::thread::spawn(move || {
+            let _pool = SubmitPool::push();
+            return_recycled_mtl4_job(job);
+        })
+        .join()
+        .expect("worker recycle thread");
+
+        // All retained ObjC handles must be released BEFORE the box sits idle in the free-list.
+        assert!(
+            weak_event.load().is_none(),
+            "recycled Mtl4AsyncJob must drop MTLSharedEvent handles on worker before returning to pool"
+        );
+        assert!(
+            weak_buf.load().is_none(),
+            "recycled Mtl4AsyncJob must drop MTLBuffer handles on worker before returning to pool"
+        );
+
+        // Pop back from pool: exact same Box allocation, empty Vecs, preserved capacities.
+        let mut reused = take_recycled_mtl4_job();
+        assert_eq!(
+            &*reused as *const AsyncMtl4Job as usize, box_addr,
+            "take_recycled_mtl4_job must reuse the exact recycled Box<AsyncMtl4Job>"
+        );
+        assert!(reused.meta.is_none());
+        assert!(reused.incoming_waits.is_empty());
+        assert!(reused.signal_pairs.is_empty());
+        assert!(reused.bundle.dispatches.is_empty());
+        assert!(reused.bundle.root_bytes.is_empty());
+        assert!(reused.bundle.resource_barrier_slab.is_empty());
+        assert!(reused.bundle.dispatches.capacity() >= disp_cap);
+        assert!(reused.bundle.root_bytes.capacity() >= root_cap);
+        assert!(reused.incoming_waits.capacity() >= waits_cap);
+        assert!(reused.signal_pairs.capacity() >= sigs_cap);
+
+        // Giant spike capacity trimming prevents unbounded memory retention.
+        reused.bundle.draws.reserve(CAP_DRAWS + 512);
+        reused.bundle.root_bytes.reserve(CAP_ROOT_BYTES + 4096);
+        reused.incoming_waits.reserve(CAP_JOB_SMALL_VEC + 64);
+        assert!(reused.bundle.draws.capacity() > CAP_DRAWS);
+        assert!(reused.bundle.root_bytes.capacity() > CAP_ROOT_BYTES);
+        assert!(reused.incoming_waits.capacity() > CAP_JOB_SMALL_VEC);
+        reused.clear_for_recycle();
+        assert!(reused.bundle.draws.capacity() <= CAP_DRAWS, "oversized draws slab must be trimmed");
+        assert!(
+            reused.bundle.root_bytes.capacity() <= CAP_ROOT_BYTES,
+            "oversized root_bytes slab must be trimmed"
+        );
+        assert!(
+            reused.incoming_waits.capacity() <= CAP_JOB_SMALL_VEC,
+            "oversized incoming_waits must be trimmed"
+        );
+        return_recycled_mtl4_job(reused);
+
+        // Pool caps cleanly at MTL4_JOB_POOL_CAP (16) for both job pools.
+        for _ in 0..(MTL4_JOB_POOL_CAP + 8) {
+            return_recycled_mtl4_job(Box::new(AsyncMtl4Job::empty()));
+            return_recycled_mtl4_zero_job(Box::new(Mtl4ZeroPassJob::empty()));
+        }
+        let main_len = RECYCLE_MTL4_JOBS
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let zero_len = RECYCLE_MTL4_ZERO_JOBS
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(main_len, MTL4_JOB_POOL_CAP, "Mtl4AsyncJob pool must cap at 16 slots");
+        assert_eq!(zero_len, MTL4_JOB_POOL_CAP, "Mtl4ZeroPassJob pool must cap at 16 slots");
+    }
+
+    #[test]
+    fn mtl4_async_multi_submit_recycled_jobs_match_sync_bit_for_bit() {
+        use crate::backend::{ComputeBackend as _, RootArgs};
+        use crate::mem::{Region, page_size};
+        use crate::resources::{BlitOp, ColorTarget, GraphicsBackend as _, Pass, PassSubmission, RenderPass};
+
+        const AFFINE: &[u8] = include_bytes!("../../tests/affine.dxil");
+        const N: usize = 1024;
+
+        let Some(m) = Metal::for_shader_test() else {
+            return;
+        };
+        if !crate::mtl4::shim_available(&m.dev) {
+            return;
+        }
+        let m = m.with_heap_sets();
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let pipe = m.create_compute_pipeline(AFFINE).expect("compile affine");
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        let run_sequence = |is_async: bool, base_fence: u64| -> (Vec<u32>, Vec<u8>) {
+            let prev_async = set_async_encode_for_test(Some(is_async));
+            crate::mtl4::set_mtl4_for_test(Some(true));
+            crate::mtl4::set_mtl4_render_for_test(Some(true));
+            crate::mtl4::set_mtl4_batch_for_test(Some(true));
+
+            let part = (N * 4).next_multiple_of(page_size());
+            let region = Region::new(2 * part, None).expect("region");
+            let buf = m
+                .wrap_title_memory(region.ptr, region.len)
+                .expect("wrap title memory");
+            // SAFETY: fresh page-aligned region holding `2 * part` bytes.
+            let src_ptr = region.ptr;
+            // SAFETY: `part` is within `region.len == 2 * part`.
+            let dst_ptr = unsafe { region.ptr.add(part) };
+            // SAFETY: GPU idle before submit; initializing `N` u32s in both halves.
+            unsafe {
+                let sp = src_ptr as *mut u32;
+                let dp = dst_ptr as *mut u32;
+                for i in 0..N {
+                    sp.add(i).write(i as u32 + 1);
+                    dp.add(i).write(0);
+                }
+            }
+            let (copy_buf, copy_base) = m.host_buffer(N * 4).expect("copy buf");
+            // SAFETY: fresh shared copy buffer.
+            unsafe {
+                std::ptr::write_bytes(copy_base, 0, N * 4);
+            }
+            let rt = m
+                .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8))
+                .expect("rt");
+
+            let fb_before = crate::mtl4::fallbacks();
+            let m3_before = q.m3_submit_epoch();
+
+            let src_gpu = m.gpu_address(&buf, src_ptr);
+            let dst_gpu = m.gpu_address(&buf, dst_ptr);
+            let disp = [Dispatch {
+                pipeline: &pipe,
+                root: RootArgs::default()
+                    .constants(&[3u32, 7u32])
+                    .address(src_gpu)
+                    .address(dst_gpu),
+                resources: vec![&buf],
+                heaps: Default::default(),
+                heap_access: Default::default(),
+                root_heap_views: None,
+                groups: [N / 64, 1, 1],
+                threads_per_group: [64, 1, 1],
+                indirect: None,
+                count: None,
+                barrier_before: BarrierBefore::Required,
+            }];
+
+            // 6 consecutive submissions exercising recycled `AsyncMtl4Job` + `Mtl4ZeroPassJob`
+            // across Compute, Blit, Render, and 0-pass Signal/Wait.
+            for round in 0..3u64 {
+                let f_sig = base_fence + round * 2 + 1;
+                let f_zero = base_fence + round * 2 + 2;
+                let clear_g = (round as f64 + 1.0) * 0.25;
+                let passes = [
+                    Pass::Compute(&disp),
+                    Pass::Blit(vec![BlitOp::Copy {
+                        src: (&buf, dst_ptr),
+                        dst: (&copy_buf, copy_base),
+                        len: N * 4,
+                    }]),
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget {
+                            texture: &rt,
+                            clear: Some([0.5, clear_g, 0.25, 1.0]),
+                        }],
+                        depth: None,
+                        draws: Vec::new(),
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                ];
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &passes,
+                        signals: &[(&done, f_sig)],
+                    },
+                )
+                .expect("multi-pass submit");
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[(&done, f_sig)],
+                        passes: &[],
+                        signals: &[(&done, f_zero)],
+                    },
+                )
+                .expect("0-pass submit");
+                if is_async {
+                    drain();
+                }
+            }
+            crate::mtl4::flush_mtl4_open_batches_now();
+            let final_val = base_fence + 6;
+            assert!(m.wait(&done, final_val, 5_000), "is_async={is_async} timed out");
+            assert_eq!(
+                crate::mtl4::fallbacks(),
+                fb_before,
+                "is_async={is_async}: zero Metal 3 fallbacks expected"
+            );
+            assert_eq!(
+                q.m3_submit_epoch(),
+                m3_before,
+                "is_async={is_async}: must remain on Metal 4"
+            );
+            if is_async {
+                assert!(
+                    RECYCLE_MTL4_JOBS
+                        .get()
+                        .is_some_and(|p| !p.lock().unwrap_or_else(|e| e.into_inner()).is_empty()),
+                    "worker must recycle AsyncMtl4Job back to pool"
+                );
+                assert!(
+                    RECYCLE_MTL4_ZERO_JOBS
+                        .get()
+                        .is_some_and(|p| !p.lock().unwrap_or_else(|e| e.into_inner()).is_empty()),
+                    "worker must recycle Mtl4ZeroPassJob back to pool"
+                );
+            }
+
+            // SAFETY: GPU finished `final_val`.
+            let out_u32 =
+                unsafe { std::slice::from_raw_parts(copy_base as *const u32, N) }.to_vec();
+            let mut px = vec![0u8; 8 * 8 * 4];
+            m.read_texture(&rt, 0, 0, &mut px, 8 * 4, 0);
+
+            crate::mtl4::set_mtl4_batch_for_test(None);
+            crate::mtl4::set_mtl4_render_for_test(None);
+            crate::mtl4::set_mtl4_for_test(None);
+            set_async_encode_for_test(prev_async);
+            drop(region);
+            (out_u32, px)
+        };
+
+        let (sync_buf, sync_px) = run_sequence(false, 0);
+        let (async_buf, async_px) = run_sequence(true, 10);
+
+        assert_eq!(sync_buf[0], 10, "affine positive control: 3*1 + 7 = 10");
+        assert_eq!(sync_buf[N - 1], 3 * (N as u32) + 7);
+        assert_eq!(
+            async_buf, sync_buf,
+            "async Metal 4 recycled jobs compute+blit output must match sync bit-for-bit"
+        );
+        assert_eq!(
+            async_px, sync_px,
+            "async Metal 4 recycled jobs render output must match sync bit-for-bit"
         );
     }
 }

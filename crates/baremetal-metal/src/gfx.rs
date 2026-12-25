@@ -2356,6 +2356,17 @@ impl RenderPipeline {
     }
 }
 
+struct StaticSamplersInner {
+    table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The table holds only their resource IDs.
+    _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
+}
+
+// SAFETY: Metal buffers and sampler states are immutable once created and safe to share across threads.
+unsafe impl Send for StaticSamplersInner {}
+// SAFETY: Metal buffers and sampler states are immutable once created and safe to share across threads.
+unsafe impl Sync for StaticSamplersInner {}
+
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
 /// shader, but one table of `IRDescriptorTableEntry` (sampler, 0, LOD bias), `s0` first, whose
 /// address the stage's top-level argument buffer holds at `offset`, right after the root
@@ -2364,11 +2375,9 @@ impl RenderPipeline {
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
 #[derive(Clone)]
 pub(crate) struct StaticSamplers {
-    table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    inner: std::sync::Arc<StaticSamplersInner>,
     gpu_address: u64,
     offset: usize,
-    /// The table holds only their resource IDs.
-    _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
 /// Common root / static-sampler arg length: stay on a `[u8; 256]` stack when it fits.
@@ -2422,7 +2431,7 @@ impl StaticSamplers {
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
-        t.map(|t| ProtocolObject::from_ref(&*t.table))
+        t.map(|t| ProtocolObject::from_ref(&*t.inner.table))
     }
 }
 
@@ -2462,6 +2471,13 @@ mod static_samplers_with_args_tests {
     }
 }
 
+struct MeshMore(Vec<RenderState>);
+
+// SAFETY: `MTLRenderPipelineState` objects are immutable once compiled and safe to share across threads.
+unsafe impl Send for MeshMore {}
+// SAFETY: `MTLRenderPipelineState` objects are immutable once compiled and safe to share across threads.
+unsafe impl Sync for MeshMore {}
+
 #[derive(Clone)]
 pub(crate) struct MeshDispatch {
     threads: MTLSize,
@@ -2469,7 +2485,14 @@ pub(crate) struct MeshDispatch {
     object: bool,
     /// The further passes of a split mesh program (`MeshPipelineDesc::more`): a draw runs the
     /// pipeline's own state and then each of these, with the same arguments.
-    more: Vec<RenderState>,
+    more: Option<std::sync::Arc<MeshMore>>,
+}
+
+impl MeshDispatch {
+    #[inline]
+    fn more_slice(&self) -> &[RenderState] {
+        self.more.as_deref().map_or(&[], |m| m.0.as_slice())
+    }
 }
 
 fn pixel_format(f: Format) -> MTLPixelFormat {
@@ -3386,11 +3409,11 @@ impl Metal {
         }
     }
 
-    /// A set covers all passes in the command buffer. Later uses can still commit new entries.
-    fn use_heap_cb(
+    /// Commits a pre-deduplicated heap's residency set if dirty and invokes `attach` without
+    /// allocating a `seen_heaps` deduplication vector.
+    fn commit_unique_heap_cb(
         &self,
         heap: &Heap,
-        attached_heaps: &mut Vec<*const Heap>,
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         let _heap_sets = Timer::new(Metric::HeapSets);
@@ -3418,11 +3441,23 @@ impl Metal {
             } else if heap.views_dirty.get() {
                 heap.flush_retired_views(self);
             }
+            attach(set);
+        }
+    }
+
+    /// A set covers all passes in the command buffer. Later uses can still commit new entries.
+    fn use_heap_cb(
+        &self,
+        heap: &Heap,
+        attached_heaps: &mut Vec<*const Heap>,
+        attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
+    ) {
+        self.commit_unique_heap_cb(heap, |set| {
             if !attached_heaps.contains(&std::ptr::from_ref(heap)) {
                 attached_heaps.push(heap);
                 attach(set);
             }
-        }
+        });
     }
 
     /// Residency without sets: the heap buffer and the allocations the pass may reach, once per
@@ -3624,10 +3659,12 @@ impl Metal {
         }
         let gpu_address = table.gpuAddress();
         Ok(Some(StaticSamplers {
-            table,
+            inner: std::sync::Arc::new(StaticSamplersInner {
+                table,
+                _samplers: samplers,
+            }),
             gpu_address,
             offset,
-            _samplers: samplers,
         }))
     }
 
@@ -6338,7 +6375,7 @@ fn encode_render_draws_mtl4(
                     Mtl4Queue::renc_set_pipeline(renc, &d.pipeline.pso);
                     sent.pso = Some(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
                 }
-                for pass in std::iter::once(None).chain(m.more.iter().map(Some)) {
+                for pass in std::iter::once(None).chain(m.more_slice().iter().map(Some)) {
                     if let Some(state) = pass {
                         Mtl4Queue::renc_set_pipeline(renc, state);
                         sent.pso = None;
@@ -6366,7 +6403,7 @@ fn encode_render_draws_mtl4(
             }
             emitted_draws += 1;
             emit_mesh(renc, &mut sent, false);
-            let reset = !m.more.is_empty();
+            let reset = !m.more_slice().is_empty();
             conservative_repeat_mtl4(renc, &mut sent, viewport, d.pipeline, |renc, sent| {
                 emit_mesh(renc, sent, reset);
             });
@@ -7168,7 +7205,7 @@ fn ensure_compute_enc_mtl4(
 
 pub(super) struct Mtl4ExecContext<'a> {
     pub(super) dev: &'a ProtocolObject<dyn MTLDevice>,
-    pub(super) default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
+    pub(super) default_depth: Option<&'a ProtocolObject<dyn MTLDepthStencilState>>,
     pub(super) gates_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
     pub(super) guest_kernels: Option<[&'a ProtocolObject<dyn MTLComputePipelineState>; 3]>,
     pub(super) depth_scratch: Option<&'a ProtocolObject<dyn MTLBuffer>>,
@@ -7408,7 +7445,7 @@ pub(super) fn execute_mtl4_submission(
                 for p in tables.render_pipelines {
                     collector.retain_obj(&p.pso);
                     if let Some(ref m) = p.mesh {
-                        for extra in &m.more {
+                        for extra in m.more_slice() {
                             collector.retain_obj(extra);
                         }
                     }
@@ -7500,7 +7537,7 @@ pub(super) fn execute_mtl4_submission(
                         for d in &rp.draws {
                             collector.retain_obj(&d.pipeline.pso);
                             if let Some(ref m) = d.pipeline.mesh {
-                                for extra in &m.more {
+                                for extra in m.more_slice() {
                                     collector.retain_obj(extra);
                                 }
                             }
@@ -7574,8 +7611,10 @@ pub(super) fn execute_mtl4_submission(
         if let Some(pso) = ctx.gates_pso {
             collector.retain_obj(&pso.retain());
         }
-        if has_render {
-            collector.retain_obj(&ctx.default_depth.retain());
+        if has_render
+            && let Some(dd) = ctx.default_depth
+        {
+            collector.retain_obj(&dd.retain());
         }
     });
 
@@ -8206,7 +8245,7 @@ pub(super) fn execute_mtl4_submission(
                         &rp.draws,
                         &gates,
                         gated_gpu,
-                        ctx.default_depth,
+                        ctx.default_depth.ok_or(())?,
                         prep.rt_size,
                         prep.targetless,
                         prep.targetless_1x,
@@ -8809,28 +8848,22 @@ impl Metal {
                     crate::mtl4::note_mtl4_fallback("zero_pass_unordered_m3_prior");
                     return None;
                 }
+                let mut job = async_encode::take_recycled_mtl4_zero_job();
                 // Collect waits strictly BEFORE signals (preserves same-fence rewind ordering).
-                let mut incoming_waits: Vec<(
-                    crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
-                    u64,
-                )> = Vec::with_capacity(work.waits.len());
                 for (f, v) in work.waits {
                     if let Some((ev, raw)) = f.encode_wait(*v)
                         && raw > 0
                         && ev.signaledValue() < raw
                     {
-                        incoming_waits.push((crate::encode_parallel::SendObj(ev), raw));
+                        job.incoming_waits
+                            .push((crate::encode_parallel::SendObj(ev), raw));
                     }
                 }
-                let mut signal_pairs: Vec<(
-                    crate::encode_parallel::SendObj<dyn MTLSharedEvent>,
-                    u64,
-                )> = Vec::with_capacity(work.signals.len());
                 let mut signal_error: Option<String> = None;
                 for (f, v) in work.signals {
                     match f.encode_signal(&self.dev, *v) {
                         Ok(pairs) => {
-                            signal_pairs.extend(
+                            job.signal_pairs.extend(
                                 pairs
                                     .into_iter()
                                     .map(|(ev, raw)| (crate::encode_parallel::SendObj(ev), raw)),
@@ -8849,7 +8882,7 @@ impl Metal {
                 let mtl4_inner = mtl4_q.clone_inner_arc();
                 drop(mtl4_slot);
 
-                let params = async_encode::Mtl4ZeroPassParams {
+                job.meta = Some(async_encode::Mtl4ZeroPassMeta {
                     queue_id,
                     mtl4_inner,
                     order_event: crate::encode_parallel::SendObj(queue.2.clone()),
@@ -8858,14 +8891,12 @@ impl Metal {
                     prior_order_seq,
                     order_seq,
                     m3_epoch,
-                    incoming_waits,
-                    signal_pairs,
                     title_signals_count: work.signals.len(),
                     signal_error: signal_error.clone(),
                     batch_enabled: crate::mtl4::mtl4_batch_enabled(),
                     trace_fails: self.trace_fails,
-                };
-                if let Err(e) = async_encode::enqueue_mtl4_zero_pass(params) {
+                });
+                if let Err(e) = async_encode::enqueue_mtl4_zero_pass(job) {
                     return Some(Err(e));
                 }
                 return match signal_error {
@@ -9237,37 +9268,83 @@ impl Metal {
         // `commit_heaps_and_collect_sets` and `write_hw_rt_vrt1_heap_slots`), prepares any native
         // `MTL4FXTemporalScaler` upscale pass, and lazily populates `prepared_clears` (without
         // allocating `MTL4RenderPassDescriptor` ObjC objects on `TITLE`).
+        struct SmallHeapSet<'h> {
+            inline: [Option<&'h Heap>; 8],
+            len: usize,
+            overflow: Vec<&'h Heap>,
+        }
+        impl<'h> SmallHeapSet<'h> {
+            #[inline]
+            fn new() -> Self {
+                Self {
+                    inline: [None; 8],
+                    len: 0,
+                    overflow: Vec::new(),
+                }
+            }
+            #[inline]
+            fn insert(&mut self, h: &'h Heap) {
+                let p = h as *const Heap;
+                for i in 0..self.len {
+                    if let Some(x) = self.inline[i]
+                        && std::ptr::eq(x, p)
+                    {
+                        return;
+                    }
+                }
+                if self.len < self.inline.len() {
+                    self.inline[self.len] = Some(h);
+                    self.len += 1;
+                    return;
+                }
+                if !self.overflow.iter().any(|&x| std::ptr::eq(x, p)) {
+                    self.overflow.push(h);
+                }
+            }
+            #[inline]
+            fn total_len(&self) -> usize {
+                self.len + self.overflow.len()
+            }
+            #[inline]
+            fn for_each(&self, mut f: impl FnMut(&'h Heap)) {
+                for i in 0..self.len {
+                    if let Some(h) = self.inline[i] {
+                        f(h);
+                    }
+                }
+                for &h in &self.overflow {
+                    f(h);
+                }
+            }
+        }
+
         let mut has_compute = false;
         let mut has_indirect = false;
         let mut has_hw_rt = false;
         let mut has_render = false;
         let mut has_upscale_capture = false;
         let mut has_upscale_replace = false;
-        let mut est_cmds: usize = 0;
+        let mut est = async_encode::BundleEstimates {
+            passes: work.passes.len(),
+            ..async_encode::BundleEstimates::default()
+        };
         let mut max_depth_scratch: usize = 0;
         let mut prepared_clears: Vec<Option<PreparedClearRect>> = Vec::new();
-        let mut unique_heaps: Vec<&Heap> = Vec::with_capacity(4);
-        let mut hw_rt_heaps: Vec<&Heap> = Vec::new();
+        let mut unique_heaps = SmallHeapSet::new();
+        let mut hw_rt_heaps = SmallHeapSet::new();
         let mut last_res_heap: *const Heap = std::ptr::null();
         let mut last_smp_heap: *const Heap = std::ptr::null();
         let mut mtl4_upscale_arc: Option<
             std::sync::Arc<std::sync::Mutex<metalfx_upscale::Mtl4Upscale>>,
         > = None;
 
-        #[inline]
-        fn record_unique_heap<'h>(heaps: &mut Vec<&'h Heap>, h: &'h Heap) {
-            let p = h as *const Heap;
-            if !heaps.iter().any(|&x| std::ptr::eq(x, p)) {
-                heaps.push(h);
-            }
-        }
-
         for (pass_idx, pass) in work.passes.iter().enumerate() {
             match pass {
                 Pass::Compute(dispatches) => {
                     has_compute = true;
-                    est_cmds = est_cmds.saturating_add(dispatches.len());
+                    est.dispatches = est.dispatches.saturating_add(dispatches.len());
                     for d in *dispatches {
+                        est.root_bytes = est.root_bytes.saturating_add(d.root.0.len());
                         if d.indirect.is_some() || d.count.is_some() {
                             has_indirect = true;
                         }
@@ -9275,11 +9352,11 @@ impl Metal {
                             let p = h as *const Heap;
                             if p != last_res_heap {
                                 last_res_heap = p;
-                                record_unique_heap(&mut unique_heaps, h);
+                                unique_heaps.insert(h);
                             }
                             if d.pipeline.3 {
                                 has_hw_rt = true;
-                                record_unique_heap(&mut hw_rt_heaps, h);
+                                hw_rt_heaps.insert(h);
                             }
                         } else if d.pipeline.3 {
                             has_hw_rt = true;
@@ -9288,13 +9365,13 @@ impl Metal {
                             let p = h as *const Heap;
                             if p != last_smp_heap {
                                 last_smp_heap = p;
-                                record_unique_heap(&mut unique_heaps, h);
+                                unique_heaps.insert(h);
                             }
                         }
                     }
                 }
                 Pass::Blit(ops) => {
-                    est_cmds = est_cmds.saturating_add(ops.len());
+                    est.blits = est.blits.saturating_add(ops.len());
                     for op in ops {
                         if let BlitOp::CopyDepthPlane {
                             size, row_pitch, ..
@@ -9308,12 +9385,21 @@ impl Metal {
                 }
                 Pass::Render(rp) if render_on => {
                     has_render = true;
-                    est_cmds = est_cmds.saturating_add(rp.draws.len());
+                    est.colors = est.colors.saturating_add(rp.color.len());
+                    est.draws = est.draws.saturating_add(rp.draws.len());
                     if let Err(reason) = validate_mtl4_render_pass_attachments(rp) {
                         crate::mtl4::note_mtl4_fallback(reason);
                         return None;
                     }
                     for d in &rp.draws {
+                        est.vbs = est.vbs.saturating_add(d.vertex_buffers.len());
+                        est.root_bytes = est.root_bytes.saturating_add(d.root.0.len());
+                        if let Some(r) = &d.fragment_root {
+                            est.root_bytes = est.root_bytes.saturating_add(r.0.len());
+                        }
+                        if let Some(r) = &d.object_root {
+                            est.root_bytes = est.root_bytes.saturating_add(r.0.len());
+                        }
                         if d.topology == Topology::Rectangles
                             && !matches!(d.call, DrawCall::Arrays { .. })
                         {
@@ -9327,11 +9413,11 @@ impl Metal {
                             let p = h as *const Heap;
                             if p != last_res_heap {
                                 last_res_heap = p;
-                                record_unique_heap(&mut unique_heaps, h);
+                                unique_heaps.insert(h);
                             }
                             if d.pipeline.uses_hw_rt {
                                 has_hw_rt = true;
-                                record_unique_heap(&mut hw_rt_heaps, h);
+                                hw_rt_heaps.insert(h);
                             }
                         } else if d.pipeline.uses_hw_rt {
                             has_hw_rt = true;
@@ -9340,7 +9426,7 @@ impl Metal {
                             let p = h as *const Heap;
                             if p != last_smp_heap {
                                 last_smp_heap = p;
-                                record_unique_heap(&mut unique_heaps, h);
+                                unique_heaps.insert(h);
                             }
                         }
                         for &(slot, _, _) in &d.vertex_buffers {
@@ -9526,18 +9612,6 @@ impl Metal {
             None
         };
 
-        // Commit all dirty heap residency sets UP FRONT from the deduplicated `unique_heaps`
-        // collected during the single validation scan (no second 6,200-cmd scan of `work.passes`).
-        let mut heap_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> =
-            Vec::with_capacity(unique_heaps.len());
-        let mut seen_heaps: Vec<*const Heap> = Vec::with_capacity(unique_heaps.len());
-        for h in unique_heaps {
-            let ptr = h as *const Heap;
-            if !seen_heaps.contains(&ptr) {
-                self.use_heap_cb(h, &mut seen_heaps, |set| heap_sets.push(set.retain()));
-            }
-        }
-
         let interp_capture = self.interp_capture.get();
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let can_async = async_encode::mtl4_async_enabled()
@@ -9596,50 +9670,18 @@ impl Metal {
             None
         };
 
-        if let Some(((_, ring_idx, ref header_vas), _)) = rt_bind {
-            for h in hw_rt_heaps {
-                self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
-            }
-        }
-
-        let hw_rt_wait = if rt_bind.is_some() {
-            self.hw_rt_sync_event()
-                .filter(|(ev, val)| *val > 0 && ev.signaledValue() < *val)
-        } else {
-            None
-        };
-
-        // Pre-compute compute hazard plans on `TITLE` only when `has_compute` is true (zero alloc
-        // on render-only / blit-only submissions).
-        let mut compute_plans: Vec<Option<compute_hazards::PlannedPass<'_, '_>>> = if has_compute {
-            let mut plans = Vec::with_capacity(work.passes.len());
-            for pass in work.passes {
-                if let Pass::Compute(dispatches) = pass {
-                    plans.push(Some(compute_hazards::plan_pass(
-                        self, dispatches, true, true,
-                    )));
-                } else {
-                    plans.push(None);
-                }
-            }
-            plans
-        } else {
-            Vec::new()
-        };
-
         let batch_pass_cap = crate::mtl4::mtl4_batch_max_passes();
         let max_batch_passes = match self.passes_per_buffer {
             Some(p) if p > 0 => p.min(batch_pass_cap),
             _ => batch_pass_cap,
         };
         let batch_enabled = crate::mtl4::mtl4_batch_enabled();
-        let rt_ring_idx = rt_bind.as_ref().map(|((_, idx, _), _)| *idx);
-        let rt_set = rt_bind.map(|(_, set)| set);
 
         if can_async {
             let mut mtl4_slot = queue.ensure_mtl4(self)?;
             let mtl4_q = mtl4_slot.as_mut()?;
-            // Check unordered M3 prior via TITLE-only fields (ZERO `Mtl4QueueInner` mutex lock!).
+            // Check unordered M3 prior via TITLE-only fields (ZERO `Mtl4QueueInner` mutex lock!)
+            // BEFORE committing heap sets or running compute hazard planning.
             let prior_order_seq = queue.3.get();
             let m3_epoch = queue.m3_submit_epoch();
             let same_mtl4_prev = prior_order_seq > 0
@@ -9650,27 +9692,47 @@ impl Metal {
                 return None;
             }
 
+            if let Some(((_, ring_idx, ref header_vas), _)) = rt_bind {
+                hw_rt_heaps.for_each(|h| self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas));
+            }
+            let hw_rt_wait = if rt_bind.is_some() {
+                self.hw_rt_sync_event()
+                    .filter(|(ev, val)| *val > 0 && ev.signaledValue() < *val)
+            } else {
+                None
+            };
+            let rt_ring_idx = rt_bind.as_ref().map(|((_, idx, _), _)| *idx);
+            let rt_set = rt_bind.map(|(_, set)| set);
+
+            let mut job = async_encode::take_recycled_mtl4_job();
+            // Commit all dirty heap residency sets directly into the recycled `job.heap_sets`
+            // (zero `seen_heaps` alloc and zero `Vec<Retained>` -> `Vec<SendObj>` re-collect).
+            unique_heaps.for_each(|h| {
+                self.commit_unique_heap_cb(h, |set| {
+                    job.heap_sets
+                        .push(crate::encode_parallel::SendObj(set.retain()));
+                });
+            });
+
             // Encode waits strictly BEFORE signals on `TITLE` in submission order.
-            let mut incoming_waits: Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)> =
-                Vec::with_capacity(work.waits.len() + usize::from(hw_rt_wait.is_some()));
             if let Some((ev, val)) = hw_rt_wait {
-                incoming_waits.push((crate::encode_parallel::SendObj(ev), val));
+                job.incoming_waits
+                    .push((crate::encode_parallel::SendObj(ev), val));
             }
             for (f, v) in work.waits {
                 if let Some((ev, raw)) = f.encode_wait(*v)
                     && raw > 0
                     && ev.signaledValue() < raw
                 {
-                    incoming_waits.push((crate::encode_parallel::SendObj(ev), raw));
+                    job.incoming_waits
+                        .push((crate::encode_parallel::SendObj(ev), raw));
                 }
             }
-            let mut signal_pairs: Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)> =
-                Vec::with_capacity(work.signals.len());
             let mut signal_error: Option<String> = None;
             for (f, v) in work.signals {
                 match f.encode_signal(&self.dev, *v) {
                     Ok(pairs) => {
-                        signal_pairs.extend(
+                        job.signal_pairs.extend(
                             pairs
                                 .into_iter()
                                 .map(|(ev, raw)| (crate::encode_parallel::SendObj(ev), raw)),
@@ -9690,17 +9752,27 @@ impl Metal {
             let mtl4_inner = mtl4_q.clone_inner_arc();
             drop(mtl4_slot);
 
-            let params = async_encode::Mtl4EnqueueParams {
+            if !prepared_clears.is_empty() {
+                job.prepared_clears = prepared_clears;
+            }
+            if !guest.is_empty() {
+                std::mem::swap(&mut job.guest, guest);
+            }
+            // Capture passes + fuse compute hazard planning pass-by-pass directly into the recycled
+            // flat slabs (eliminates the outer `Vec<Option<PlannedPass>>` and keeps temporary
+            // `PlannedPass` Vecs hot in L1 cache across consecutive compute passes).
+            job.capture_mtl4_into(work.passes, est, |dispatches| {
+                compute_hazards::plan_pass(self, dispatches, true, true)
+            });
+
+            job.meta = Some(async_encode::Mtl4JobMeta {
                 dev: crate::encode_parallel::SendObj(self.dev.clone()),
-                default_depth: crate::encode_parallel::SendObj(self.default_depth.clone()),
+                default_depth: has_render
+                    .then(|| crate::encode_parallel::SendObj(self.default_depth.clone())),
                 gates_pso,
                 guest_kernels,
                 depth_scratch: depth_scratch.map(crate::encode_parallel::SendObj),
                 pool_set_ids: std::sync::Arc::clone(&*self.pool_set_ids.borrow()),
-                heap_sets: heap_sets
-                    .into_iter()
-                    .map(crate::encode_parallel::SendObj)
-                    .collect(),
                 rt_set: rt_set.map(crate::encode_parallel::SendObj),
                 rt_ring_idx,
                 hazard_untracked: self.hazard_untracked,
@@ -9718,19 +9790,12 @@ impl Metal {
                 prior_order_seq,
                 order_seq,
                 m3_epoch,
-                incoming_waits,
-                signal_pairs,
                 title_signals_count: work.signals.len(),
                 signal_error: signal_error.clone(),
                 has_render,
-                prepared_clears,
-                guest: std::mem::take(guest),
                 mtl4_upscale: mtl4_upscale_arc,
-                est_cmds,
-            };
-            if let Err(e) =
-                async_encode::enqueue_mtl4_job(params, work.passes, &mut compute_plans)
-            {
+            });
+            if let Err(e) = async_encode::enqueue_mtl4_job(job, work.passes) {
                 return Some(Err(e));
             }
             return match signal_error {
@@ -9745,6 +9810,37 @@ impl Metal {
 
         // Sync fallback path (`BAREMETAL_METAL_ENCODE_WORKER=0`, `Upscale(capture_only)`,
         // `interp_capture`, or QFO).
+        let mut heap_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> =
+            Vec::with_capacity(unique_heaps.total_len());
+        unique_heaps.for_each(|h| {
+            self.commit_unique_heap_cb(h, |set| heap_sets.push(set.retain()));
+        });
+        if let Some(((_, ring_idx, ref header_vas), _)) = rt_bind {
+            hw_rt_heaps.for_each(|h| self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas));
+        }
+        let hw_rt_wait = if rt_bind.is_some() {
+            self.hw_rt_sync_event()
+                .filter(|(ev, val)| *val > 0 && ev.signaledValue() < *val)
+        } else {
+            None
+        };
+        let rt_ring_idx = rt_bind.as_ref().map(|((_, idx, _), _)| *idx);
+        let rt_set = rt_bind.map(|(_, set)| set);
+        let compute_plans: Vec<Option<compute_hazards::PlannedPass<'_, '_>>> = if has_compute {
+            let mut plans = Vec::with_capacity(work.passes.len());
+            for pass in work.passes {
+                if let Pass::Compute(dispatches) = pass {
+                    plans.push(Some(compute_hazards::plan_pass(
+                        self, dispatches, true, true,
+                    )));
+                } else {
+                    plans.push(None);
+                }
+            }
+            plans
+        } else {
+            Vec::new()
+        };
         let mut prepared_renders = if has_render {
             match build_mtl4_prepared_renders(&self.dev, work.passes) {
                 Ok(v) => v,
@@ -9779,7 +9875,7 @@ impl Metal {
             .map(|[a, b, c]| [&*a.0, &*b.0, &*c.0]);
         let ctx = Mtl4ExecContext {
             dev: &self.dev,
-            default_depth: &self.default_depth,
+            default_depth: has_render.then_some(&*self.default_depth),
             gates_pso: gates_pso.as_ref().map(|p| &*p.0),
             guest_kernels: guest_kernel_refs,
             depth_scratch: depth_scratch.as_deref(),
@@ -11274,7 +11370,7 @@ impl RenderPipeline {
     /// The passes a mesh draw of this pipeline runs: more than one for a split mesh program
     /// (`MeshPipelineDesc::more`); 0 for a vertex pipeline.
     pub fn mesh_passes(&self) -> usize {
-        self.mesh.as_ref().map_or(0, |m| 1 + m.more.len())
+        self.mesh.as_ref().map_or(0, |m| 1 + m.more_slice().len())
     }
 }
 
@@ -11856,13 +11952,17 @@ impl crate::metal::Compiler {
                 // The further passes of a split mesh program: the same pipeline of another
                 // mesh function. Any of them failing fails the pipeline: a share of the
                 // primitives alone must never be drawn.
+                let mut extra_passes = Vec::with_capacity(ms.more.len());
                 for pass in ms.more {
                     let pass = MeshPipelineDesc { mesh: pass, more: &[], ..ms };
                     let (state, other) = self.mesh_pipeline(d, &pass)?;
                     if (other.threads, other.object_threads) != (dispatch.threads, dispatch.object_threads) {
                         return Err("the passes of a split mesh program differ in their thread groups".into());
                     }
-                    dispatch.more.push(state);
+                    extra_passes.push(state);
+                }
+                if !extra_passes.is_empty() {
+                    dispatch.more = Some(std::sync::Arc::new(MeshMore(extra_passes)));
                 }
                 (pso, Some(dispatch), None)
             }
@@ -15946,7 +16046,7 @@ pub(crate) fn encode_render_draws_slice(
                     e.setRenderPipelineState(&d.pipeline.pso);
                     sent.pso = Some(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
                 }
-                for pass in std::iter::once(None).chain(m.more.iter().map(Some)) {
+                for pass in std::iter::once(None).chain(m.more_slice().iter().map(Some)) {
                     if let Some(state) = pass {
                         e.setRenderPipelineState(state);
                         sent.pso = None;
@@ -15972,7 +16072,7 @@ pub(crate) fn encode_render_draws_slice(
             }
             emitted_draws += 1;
             emit_mesh(e, &mut sent, false);
-            let reset = !m.more.is_empty();
+            let reset = !m.more_slice().is_empty();
             conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
                 emit_mesh(e, sent, reset)
             });
@@ -16290,7 +16390,7 @@ impl crate::metal::Compiler {
             return Err("invalid reflected mesh output counts".into());
         }
         pd.setMaxTotalThreadsPerMeshThreadgroup(count(info.threads)?);
-        let mut dispatch = MeshDispatch { threads: size3(info.threads), object_threads: size3([1; 3]), object: false, more: Vec::new() };
+        let mut dispatch = MeshDispatch { threads: size3(info.threads), object_threads: size3([1; 3]), object: false, more: None };
         if let Some(dxil) = ms.amplification {
             let (af, ai) = self.mesh_function(dxil, ms.amplification_layout, true)?;
             // SAFETY: reflected amplification entry point (Metal object function).
