@@ -3315,10 +3315,12 @@ fn for_each_access_slot_inner(
 }
 
 /// GPU-VA write intervals for a dispatch. `false` = unresolved (fail closed).
-/// Shares the exact fail-closed collector (`guest_descriptors`, `all_writes`, `size == 0`,
-/// out-of-bounds ranges, buffer-backed 2D texture UAVs), without failing on global guest
-/// `va_aliases` because Metal descriptor words already hold resolved `MTLBuffer` GPU addresses
-/// (two guest VAs mapped to one pool page resolve to the identical Metal GPU address).
+/// Shares the exact fail-closed collector (`guest_descriptors` via `effective_argument_words`,
+/// `all_writes`, `size == 0`, out-of-bounds ranges, buffer-backed 2D texture UAVs), without
+/// failing on global guest `va_aliases` (`baremetal_gpu::native::memory::PoolTable::has_va_aliases`
+/// via `host.rs`): Metal heap words already hold `pool.buf.gpuAddress() + pool_offset`
+/// (`buffer_batch.rs`), so two guest VAs mapped to one physical pool page resolve to the
+/// identical Metal GPU address.
 #[inline]
 fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
     collect_write_intervals_inner(d, out, false)
@@ -4645,7 +4647,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     tex_only_scope: bool,
     why_trace: bool,
     has_buf_2d_tex: bool,
-    dispatch_writes_tex: Option<&[bool]>,
+    dispatch_non_shader_tex_write: Option<&[bool]>,
     view_spans: &mut ViewSpanCache,
     prior_acc: &mut SinceFullAcc,
 ) -> Option<TexResourcePlan> {
@@ -4657,7 +4659,7 @@ fn resolve_tex_resource_barrier_plan_with_cache(
     let raw_buf_prior = &active[raw_buf_prior_start..ws];
     let full_tex_prior = &active[last_full_tex_scope_start.min(last_tex_barrier_start)..ws];
     let next = &active[ws..end];
-    if let Some(dwt) = dispatch_writes_tex {
+    if let Some(dwt) = dispatch_non_shader_tex_write {
         let non_shader_prior = dwt[last_tex_barrier_start..ws].iter().any(|&wt| wt);
         let non_shader_next = dwt[ws..end].iter().any(|&wt| wt);
         if non_shader_prior || non_shader_next {
@@ -5212,7 +5214,7 @@ fn resolve_resource_barriers_with_cache(
     allow_buffers_only: bool,
     why_trace: bool,
     has_buf_2d_tex: bool,
-    dispatch_writes_tex: Option<&[bool]>,
+    dispatch_non_shader_tex_write: Option<&[bool]>,
     view_spans: &mut ViewSpanCache,
     prior_acc: &mut SinceFullAcc,
 ) -> Vec<Option<Vec<Res>>> {
@@ -5277,7 +5279,7 @@ fn resolve_resource_barriers_with_cache(
                     tex_only_scope,
                     why_trace,
                     has_buf_2d_tex,
-                    dispatch_writes_tex,
+                    dispatch_non_shader_tex_write,
                     view_spans,
                     prior_acc,
                 );
@@ -5294,7 +5296,7 @@ fn resolve_resource_barriers_with_cache(
                         false,
                         why_trace,
                         has_buf_2d_tex,
-                        dispatch_writes_tex,
+                        dispatch_non_shader_tex_write,
                         view_spans,
                         prior_acc,
                     );
@@ -5405,7 +5407,7 @@ fn resolve_resource_barriers_with_cache(
                         false,
                         why_trace,
                         has_buf_2d_tex,
-                        dispatch_writes_tex,
+                        dispatch_non_shader_tex_write,
                         view_spans,
                         prior_acc,
                     ) {

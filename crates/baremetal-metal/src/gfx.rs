@@ -7623,11 +7623,10 @@ pub(super) fn execute_mtl4_submission(
                             } else if i > 0 {
                                 // On Apple Silicon Metal 4, emit `Device | ResourceAlias`
                                 // (`barrier_stages_aliasing`) on any barrier touching aliased
-                                // `MTLHeap` allocations, `TypeTextureBuffer`/buffer-backed
-                                // textures, format-reinterpreted `newTextureViewWithPixelFormat`
-                                // child views, or unresolved non-`Buffers` scopes. Global guest
-                                // `va_aliases` is NOT passed here because aliased Xbox guest VAs
-                                // resolve to the identical `MTLBuffer` GPU address.
+                                // `MTLHeap` allocations or unresolved non-`Buffers` scopes. Global
+                                // guest `va_aliases` (`PoolTable::has_va_aliases` via `host.rs`) is
+                                // not a Metal resource alias because aliased Xbox guest VAs resolve
+                                // to the identical `pool.buf.gpuAddress() + offset`.
                                 let needs_alias = compute_hazards::mtl4_barrier_needs_resource_alias(
                                     planned_scope,
                                     planned.resource_barriers[i].as_deref(),
