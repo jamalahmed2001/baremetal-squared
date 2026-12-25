@@ -38,7 +38,10 @@ impl PoolRanges {
         base: *const u8,
         len: usize,
     ) -> Option<PoolRange> {
-        if dependency_mode() == DependencyMode::Off && !track_compute_hazards() {
+        if dependency_mode() == DependencyMode::Off
+            && !track_compute_hazards()
+            && !super::compute_hazards::compute_wave_dag_enabled()
+        {
             return None;
         }
         let gpu = buffer.gpuAddress();
@@ -292,5 +295,24 @@ mod tests {
         assert_eq!(pools.resolve(190, 11), None);
         assert_eq!(pools.resolve(210, 10), None);
         assert_eq!(pools.resolve(100, 0), None);
+    }
+
+    #[test]
+    fn compute_dependencies_resolve_clamped_bounds_linear_pool_and_rejects_untracked() {
+        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(BTreeMap::from([
+            (100, (200, 1000)),
+            (400, (500, 2000)),
+        ])))));
+        assert_eq!(pools.resolve_clamped(110, 10), Some(1010..1020));
+        assert_eq!(pools.resolve_clamped(190, 11), Some(1090..1100));
+        assert_eq!(pools.resolve_clamped(190, u64::from(u32::MAX)), Some(1090..1100));
+        assert_eq!(pools.resolve_clamped(190, u64::MAX), Some(1090..1100));
+        assert_eq!(pools.resolve_clamped(450, 200), Some(2050..2100));
+        // Untracked / outside tracked pools stays fail-closed (`None`).
+        assert_eq!(pools.resolve_clamped(50, 10), None);
+        assert_eq!(pools.resolve_clamped(200, 10), None);
+        assert_eq!(pools.resolve_clamped(210, 10), None);
+        assert_eq!(pools.resolve_clamped(500, 10), None);
+        assert_eq!(pools.resolve_clamped(100, 0), None);
     }
 }
