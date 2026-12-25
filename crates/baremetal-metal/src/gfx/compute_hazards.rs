@@ -2776,18 +2776,18 @@ fn resource_needs_alias(res: &Res) -> bool {
         // SAFETY: responds to `textureType`, so `res` is an `MTLTexture`.
         let tex: Retained<ProtocolObject<dyn MTLTexture>> =
             unsafe { Retained::cast_unchecked(res.clone()) };
-        if tex.buffer().is_some() {
+        if let Some(buf) = tex.buffer()
+            && MTLResource::heap(&*buf).is_some()
+        {
             return true;
         }
-        let view_fmt = tex.pixelFormat();
         let mut root = tex;
         while let Some(p) = root.parentTexture() {
-            if p.pixelFormat() != view_fmt {
-                return true;
-            }
             root = p;
         }
-        if MTLResource::heap(&*root).is_some() || root.buffer().is_some() {
+        if MTLResource::heap(&*root).is_some()
+            || root.buffer().is_some_and(|b| MTLResource::heap(&*b).is_some())
+        {
             return true;
         }
     }
@@ -3339,12 +3339,12 @@ fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet)
 fn collect_write_intervals_inner(
     d: &Dispatch<'_, Metal>,
     out: &mut IntervalSet,
-    fail_on_va_aliases: bool,
+    strict_hoist: bool,
 ) -> bool {
     let access = d.heap_access;
     if access.all_writes
         || access.unbounded_buffer_writes()
-        || (fail_on_va_aliases && access.va_aliases)
+        || (strict_hoist && access.va_aliases)
         || !access.ranges_complete
     {
         return false;
@@ -3376,9 +3376,10 @@ fn collect_write_intervals_inner(
         .root_heap_views
         .as_deref()
         .is_some_and(|v| v.iter().any(|&(_, w)| w));
-    // GPU-translated descriptors (`guest::Pending`) are written on the GPU at CB start, so CPU-side
-    // heap words can read `[0, 0, 0]` or stale prior-frame addresses: fail closed on any write.
-    if access.guest_descriptors && (has_range_write || has_root_write) {
+    // For pass-start indirect gate hoisting (`strict_hoist`), fail closed on any `guest_descriptors`
+    // write; for intra-pass hazard narrowing, `heap.effective_argument_words(index)` below resolves
+    // CPU-known guest slots and returns `None` (fail closed) on any unresolved guest slot.
+    if strict_hoist && access.guest_descriptors && (has_range_write || has_root_write) {
         return false;
     }
     let Some(heap) = d.heaps.resource else {
@@ -20675,15 +20676,15 @@ mod tests {
             "standalone MTLTexture and same-format child view must use Device-only without ResourceAlias"
         );
         assert!(
-            mtl4_barrier_needs_resource_alias(
+            !mtl4_barrier_needs_resource_alias(
                 PlannedScope::Textures,
                 Some(&[to_res_tex(&standalone_tex), to_res_tex(&reinterp_view)]),
                 false,
             ),
-            "format-reinterpreted child view (newTextureViewWithPixelFormat) must require ResourceAlias"
+            "standalone MTLTexture format view shares one allocation (Device-only suffices without MTLHeap ResourceAlias)"
         );
 
-        // 2. Buffer-backed TypeTextureBuffer -> MUST require ResourceAlias!
+        // 2. Standalone buffer-backed TypeTextureBuffer uses Device-only; MTLHeap-backed TypeTextureBuffer requires ResourceAlias!
         let buf = dev
             .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
             .expect("standalone buf");
@@ -20699,12 +20700,12 @@ mod tests {
             .newTextureWithDescriptor_offset_bytesPerRow(&tbd, 0, 4096)
             .expect("TypeTextureBuffer");
         assert!(
-            mtl4_barrier_needs_resource_alias(
+            !mtl4_barrier_needs_resource_alias(
                 PlannedScope::Textures,
                 Some(&[to_res_tex(&standalone_tex), to_res_tex(&tbuf)]),
                 false,
             ),
-            "TypeTextureBuffer (buffer-backed texture) must require ResourceAlias"
+            "standalone MTLBuffer TypeTextureBuffer uses Device-only without MTLHeap ResourceAlias"
         );
 
         // 3. Standalone MTLBuffer -> NO ResourceAlias; MTLHeap-placed buffer/texture -> MUST require ResourceAlias!
@@ -20913,15 +20914,15 @@ mod tests {
             count: Option::None,
             barrier_before: BarrierBefore::None,
         };
-        // (a) guest_descriptors write must fail closed (GPU-translated slots can read [0,0,0] on CPU).
+        // (a) guest_descriptors write fails closed in strict gate-hoist collector and dispatch write spans.
         let d_guest = mk(HeapAccess {
             guest_descriptors: true,
             ..base_access
         });
         let mut iv = IntervalSet::default();
         assert!(
-            !collect_write_intervals(&d_guest, &mut iv),
-            "guest_descriptors with write range must fail closed in collect_write_intervals"
+            !collect_write_intervals_exact(&d_guest, &mut iv),
+            "guest_descriptors with write range must fail closed in collect_write_intervals_exact"
         );
         let mut spans = Vec::new();
         assert!(
