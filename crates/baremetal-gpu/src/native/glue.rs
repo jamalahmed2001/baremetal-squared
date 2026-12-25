@@ -276,7 +276,11 @@ impl Drop for TitleGuard {
                         // values now and defer heavy `pump()` work for up to 4 contended or
                         // mid-submit lock drops so guest CPU threads are not hijacked for 15-20 ms.
                         publish_completed_fences(&mut t.0);
-                        wake_timer = true;
+                        if SUBMIT_PACING.load(Ordering::Acquire)
+                            || !super::timer_wake::submit_worker_making_progress()
+                        {
+                            wake_timer = true;
+                        }
                     } else if REFRESH_DUE.swap(false, Ordering::AcqRel) {
                         REFRESH_DEFERS.store(0, Ordering::Release);
                         frame_time::count(Metric::TimerTicks, 1);
@@ -1440,6 +1444,7 @@ fn submit_worker_active() -> bool {
     !SUBMIT_PACING.load(Ordering::Acquire)
         && (super::timer_wake::SubmitHandoff::imminent()
             || SUBMIT_IN_PROGRESS.load(Ordering::Acquire)
+            || super::timer_wake::submit_worker_in_execute()
             || submit_worker_has_queued())
 }
 
@@ -1505,13 +1510,19 @@ fn start_timer() {
                 let all_fences_pending =
                     pump_needed && super::fence_access::timer_pump_all_fences_pending();
                 let pump_epoch = super::timer_wake::pump_epoch();
+                let coalesce = super::timer_wake::coalesce_pump();
+                let pacing = SUBMIT_PACING.load(Ordering::Acquire);
+                let submit_active = coalesce && submit_worker_active();
+                let submit_progressing =
+                    coalesce && !pacing && super::timer_wake::submit_worker_making_progress();
                 let coalesce_yield = if pump_needed && !all_fences_pending {
-                    let deferred = defer_window.should_defer_at(
+                    let deferred = defer_window.should_defer_with_progress_at(
                         std::time::Instant::now(),
                         pump_epoch,
-                        super::timer_wake::coalesce_pump() && submit_worker_active(),
+                        submit_active,
+                        submit_progressing,
                         submit_worker_depth(),
-                        TITLE_WAITERS.load(Ordering::Acquire) > 0,
+                        !pacing && TITLE_WAITERS.load(Ordering::Acquire) > 0,
                         ACTIVE_FENCE_WAITERS.load(Ordering::Acquire) > 0,
                     );
                     if deferred { TIMER_PRELOCK_YIELDED.store(true, Ordering::Release); }
@@ -1553,8 +1564,13 @@ fn start_timer() {
                 }
                 if nonblock {
                     let Some(mut guard) = try_lock_kind(Metric::HoldTimer) else {
-                        let _ = publish_fences_offlock_and_note();
-                        if pending && !REFRESH_DUE.load(Ordering::Relaxed) {
+                        let published = publish_fences_offlock_and_note();
+                        // Only escalate to `REFRESH_DUE` (which can run `refresh()` on the next
+                        // lock drop) when `FullRefresh` was actually planned or off-lock fence
+                        // publishing fell back to locked mode.
+                        let need_refresh_due = plan == TimerTickPlan::FullRefresh
+                            || published == fence_access::OfflockPublish::FallbackLocked;
+                        if pending && need_refresh_due && !REFRESH_DUE.load(Ordering::Relaxed) {
                             REFRESH_DUE.store(true, Ordering::Release);
                         }
                         continue;
@@ -1589,11 +1605,14 @@ fn start_timer() {
 fn refresh_should_pump<B: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
     t: &mut Title<B>,
 ) -> bool {
-    let depth = submit_worker_depth();
-    let queue_light = depth <= super::timer_wake::SUBMIT_DEFER_MAX_DEPTH;
-    let submit_imminent = queue_light
-        && (super::timer_wake::SubmitHandoff::imminent()
-            || (depth > 0 && !SUBMIT_PACING.load(Ordering::Acquire)));
+    let submit_imminent = super::timer_wake::submit_imminent_for_pump(
+        submit_worker_depth(),
+        super::timer_wake::SubmitHandoff::imminent(),
+        SUBMIT_PACING.load(Ordering::Acquire),
+        super::timer_wake::submit_worker_making_progress(),
+        super::timer_wake::submit_worker_in_execute(),
+        ACTIVE_FENCE_WAITERS.load(Ordering::Acquire),
+    );
     !super::timer_wake::coalesce_pump() || t.timer_should_pump(submit_imminent)
 }
 
@@ -2175,6 +2194,7 @@ fn spawn_submit_fifo(name: &str, capacity: usize) -> Option<Fifo<Queued>> {
                         Err(_) => break,
                     },
                 };
+                let _in_execute = super::timer_wake::SubmitWorkerExecuteGuard::enter();
                 let _busy = Timer::new(Metric::SubmitBusy);
                 let kind = job.kind();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
@@ -2187,6 +2207,7 @@ fn spawn_submit_fifo(name: &str, capacity: usize) -> Option<Fifo<Queued>> {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
+                drop(_in_execute);
                 if queued.fetch_sub(1, Ordering::AcqRel) == 1
                     && TIMER_PUMP_NEEDED.load(Ordering::Acquire)
                 {
@@ -2225,6 +2246,8 @@ fn enqueue(w: &Fifo<Queued>, job: Job) {
     if pushed.is_ok()
         && w.depth.load(Ordering::Acquire) == super::timer_wake::SUBMIT_DEFER_MAX_DEPTH + 1
         && TIMER_PUMP_NEEDED.load(Ordering::Acquire)
+        && (SUBMIT_PACING.load(Ordering::Acquire)
+            || !super::timer_wake::submit_worker_making_progress())
     {
         super::timer_wake::wake();
     }
@@ -2268,6 +2291,7 @@ fn run_job(job: Job) {
             with_title_kind(Metric::HoldFence, |t| {
                 let _ = t.ensure_queue(queue);
                 t.signal_queue(queue, fence, initial, value);
+                note_pump_ran();
             });
         }
         Job::Wait { queue, fence, initial, value } => {
@@ -2621,6 +2645,7 @@ fn submit_now_with_signals(queue: This, lists: &Lists, signals: &[(usize, u64, u
         let _pacing = SubmitPacingGuard::enter();
         baremetal_metal::gfx::pace_submit_flights();
     }
+    super::timer_wake::note_submit_worker_progress();
     struct SubmitInProgressGuard;
     impl Drop for SubmitInProgressGuard {
         fn drop(&mut self) {
@@ -4634,7 +4659,9 @@ fn present_now(queue: usize, keys: &[usize]) {
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
         baremetal_metal::present::set_movie_plane_active(t.has_active_movie_plane());
-        t.present(queue, keys)
+        let res = t.present(queue, keys);
+        note_pump_ran();
+        res
     });
     recycle_prepared(prepared);
     let presented = matches!(&shown, Some(Ok(true)));
@@ -4656,23 +4683,38 @@ fn present_now(queue: usize, keys: &[usize]) {
     }
 }
 
+/// Default frame-boundary CB ceiling when `BAREMETAL_FRAME_OVERLAP=1` allows 1-frame CPU/GPU
+/// overlap (paired with the strict `<= 2` frames-in-flight gate inside `pace_frame_flights`).
+const FRAME_OVERLAP_PACE_TARGET: u64 = 32;
+
+fn frame_pace_target_for(overlap: bool, raw: Option<&str>) -> u64 {
+    let default = if overlap {
+        FRAME_OVERLAP_PACE_TARGET
+    } else {
+        baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS
+    };
+    let Some(raw) = raw else { return default };
+    // Above the pre-commit high water the boundary wait would never run.
+    match raw.trim().parse::<u64>() {
+        Ok(n) if n <= baremetal_metal::gfx::PRE_COMMIT_HIGH_WATER => n,
+        _ => default,
+    }
+}
+
 /// `BAREMETAL_FRAME_PACE_TARGET`, read once: the in-flight command buffers a present waits down to.
 fn frame_pace_target() -> u64 {
     static TARGET: OnceLock<u64> = OnceLock::new();
     *TARGET.get_or_init(|| {
-        let default = baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS;
+        let overlap = baremetal_core::switches::FRAME_OVERLAP.on();
+        let default = frame_pace_target_for(overlap, None);
         let Ok(raw) = baremetal_core::switches::FRAME_PACE_TARGET.var() else { return default };
-        // Above the pre-commit high water the boundary wait would never run.
-        match raw.trim().parse::<u64>() {
-            Ok(n) if n <= baremetal_metal::gfx::PRE_COMMIT_HIGH_WATER => {
-                tracing::info!(target_flights = n, "frame boundary pacing (BAREMETAL_FRAME_PACE_TARGET)");
-                n
-            }
-            _ => {
-                tracing::warn!(raw, default, "BAREMETAL_FRAME_PACE_TARGET is not 0..=42: keeping the default");
-                default
-            }
+        let parsed = frame_pace_target_for(overlap, Some(&raw));
+        if raw.trim().parse::<u64>().is_ok_and(|n| n <= baremetal_metal::gfx::PRE_COMMIT_HIGH_WATER) {
+            tracing::info!(target_flights = parsed, "frame boundary pacing (BAREMETAL_FRAME_PACE_TARGET)");
+        } else {
+            tracing::warn!(raw, default, "BAREMETAL_FRAME_PACE_TARGET is not 0..=42: keeping the default");
         }
+        parsed
     })
 }
 
@@ -11377,6 +11419,38 @@ fn submit_queue_capacity_and_open_batch_flush_gating() {
     assert!(should_flush_open_batches_without_pump(true, 0, true, false));
     // Idle submit worker with no fence/copy-back and no CPU waiter -> let watchdog handle it.
     assert!(!should_flush_open_batches_without_pump(true, 0, false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_should_pump_defers_for_progressing_worker_and_pumps_when_idle() {
+    use crate::native::host::mirror_tests::Recording;
+    use baremetal_backend::backend::ComputeBackend;
+
+    assert_eq!(frame_pace_target_for(false, None), baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS);
+    assert_eq!(frame_pace_target_for(true, None), FRAME_OVERLAP_PACE_TARGET);
+    assert_eq!(frame_pace_target_for(false, Some("24")), 24);
+    assert_eq!(frame_pace_target_for(true, Some("99")), FRAME_OVERLAP_PACE_TARGET);
+
+    let _guard = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = Title::new(Recording::default(), Arc::new(super::memory::PoolTable::default()));
+    let fence = t.fence(2, 0).unwrap();
+    t.wait_queue(1, 2, 0, 1);
+    t.host.backend.signal(&fence, 1);
+    {
+        let _exec = super::timer_wake::SubmitWorkerExecuteGuard::enter();
+        assert!(!refresh_should_pump(&mut t));
+        assert!(refresh_should_pump(&mut t));
+        t.pump();
+        t.wait_queue(1, 2, 0, 2);
+        t.host.backend.signal(&fence, 2);
+        assert!(!refresh_should_pump(&mut t));
+    }
+    t.pump();
+    t.wait_queue(1, 2, 0, 3);
+    t.host.backend.signal(&fence, 3);
+    assert!(refresh_should_pump(&mut t));
+    t.pump();
 }
 
 #[cfg(test)]

@@ -72,12 +72,90 @@ impl PumpHandoff {
 /// Max defer while `submit_worker` has a light queue (`depth <= SUBMIT_DEFER_MAX_DEPTH`)
 /// or title threads contend on `TITLE`.
 pub(super) const SUBMIT_DEFER_BUDGET: Duration = Duration::from_micros(1500);
-/// Above this queue depth, `submit_worker` is backed up and `timer` helps run `pump()` immediately.
+/// Above this queue depth, a stalled `submit_worker` gets immediate timer `pump()` help.
 pub(super) const SUBMIT_DEFER_MAX_DEPTH: usize = 4;
+/// Freshness window within which a popped/finished submit job proves `submit_worker` is actively
+/// draining the FIFO (prevents timer preemption storms on heavy frames when `depth > 4`).
+pub(super) const SUBMIT_PROGRESS_FRESH: Duration = Duration::from_millis(20);
+/// Hard anti-deadlock cap on deferring timer `pump()` while `submit_worker` is actively draining
+/// without advancing `PUMP_EPOCH`: once reached, timer pumps immediately.
+pub(super) const SUBMIT_ACTIVE_DEFER_BUDGET: Duration = Duration::from_millis(25);
 static PUMP_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Monotonic nanoseconds since `PROGRESS_EPOCH` (1-based; 0 = never progressed).
+static SUBMIT_WORKER_PROGRESS_NS: AtomicU64 = AtomicU64::new(0);
+/// True while `submit_worker` is actively executing a popped FIFO job.
+static SUBMIT_WORKER_IN_EXECUTE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn note_pump_ran() { PUMP_EPOCH.fetch_add(1, Ordering::Release); }
 pub(super) fn pump_epoch() -> u64 { PUMP_EPOCH.load(Ordering::Acquire) }
+
+fn monotonic_progress_ns() -> u64 {
+    let origin = PROGRESS_EPOCH.get_or_init(Instant::now);
+    (origin.elapsed().as_nanos() as u64).max(1)
+}
+
+/// Record forward progress on `submit_worker` (when popping or finishing a FIFO job).
+pub(super) fn note_submit_worker_progress() {
+    SUBMIT_WORKER_PROGRESS_NS.store(monotonic_progress_ns(), Ordering::Release);
+}
+
+/// Pure freshness check: true iff `submit_worker` recorded progress within `fresh`.
+pub(super) fn progress_is_fresh(last_ns: u64, now_ns: u64, fresh: Duration) -> bool {
+    last_ns != 0 && now_ns.saturating_sub(last_ns) <= fresh.as_nanos() as u64
+}
+
+/// True when `submit_worker` popped or finished a job within [`SUBMIT_PROGRESS_FRESH`].
+pub(super) fn submit_worker_making_progress() -> bool {
+    let last = SUBMIT_WORKER_PROGRESS_NS.load(Ordering::Acquire);
+    if last == 0 {
+        return false;
+    }
+    progress_is_fresh(last, monotonic_progress_ns(), SUBMIT_PROGRESS_FRESH)
+}
+
+pub(super) fn submit_worker_in_execute() -> bool {
+    SUBMIT_WORKER_IN_EXECUTE.load(Ordering::Acquire)
+}
+
+/// Marks `submit_worker` actively executing a popped job and stamps monotonic progress on entry
+/// and exit (drop-safe on unwind).
+pub(super) struct SubmitWorkerExecuteGuard;
+impl SubmitWorkerExecuteGuard {
+    pub(super) fn enter() -> Self {
+        SUBMIT_WORKER_IN_EXECUTE.store(true, Ordering::Release);
+        note_submit_worker_progress();
+        Self
+    }
+}
+impl Drop for SubmitWorkerExecuteGuard {
+    fn drop(&mut self) {
+        note_submit_worker_progress();
+        SUBMIT_WORKER_IN_EXECUTE.store(false, Ordering::Release);
+    }
+}
+
+/// Pure decision for whether `submit_worker` is imminently driving `t.pump()` on `TITLE`.
+/// - Active guest `fence_wait` or `SUBMIT_PACING` immediately returns `false` (zero deadlock).
+/// - While `submit_worker` is actively draining (`worker_progressing`), defers past
+///   [`SUBMIT_DEFER_MAX_DEPTH`] so timer does not steal `TITLE` mid-frame.
+/// - Otherwise falls back to the light-queue (`depth <= SUBMIT_DEFER_MAX_DEPTH`) guard.
+pub(super) fn submit_imminent_for_pump(
+    depth: usize,
+    handoff_imminent: bool,
+    pacing: bool,
+    worker_progressing: bool,
+    worker_in_execute: bool,
+    fence_waiters: usize,
+) -> bool {
+    if fence_waiters > 0 || pacing {
+        return false;
+    }
+    if worker_progressing && (worker_in_execute || handoff_imminent || depth > 0) {
+        return true;
+    }
+    depth <= SUBMIT_DEFER_MAX_DEPTH && (handoff_imminent || depth > 0)
+}
 
 #[derive(Debug)]
 pub(super) struct SubmitDeferWindow {
@@ -98,7 +176,8 @@ impl SubmitDeferWindow {
 
     /// Defers timer `pump()` within `budget` when `submit_worker`'s queue is light
     /// (`submit_depth <= SUBMIT_DEFER_MAX_DEPTH`); immediately returns `false` on fence wait,
-    /// backed-up submit queue, or idle.
+    /// backed-up submit queue without recent progress, or idle.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn should_defer_at(
         &mut self,
         now: Instant,
@@ -108,13 +187,48 @@ impl SubmitDeferWindow {
         title_contended: bool,
         fence_waiter_active: bool,
     ) -> bool {
+        self.should_defer_with_progress_at(
+            now,
+            epoch,
+            submit_active,
+            false,
+            submit_depth,
+            title_contended,
+            fence_waiter_active,
+        )
+    }
+
+    /// Progress-aware deferral:
+    /// - Active guest `fence_wait` cancels deferral immediately (zero fence starvation).
+    /// - While `submit_worker` is actively draining (`submit_active && submit_progressing`),
+    ///   defers even when `submit_depth > SUBMIT_DEFER_MAX_DEPTH` up to
+    ///   [`SUBMIT_ACTIVE_DEFER_BUDGET`] (25 ms) between `PUMP_EPOCH` advances so the timer thread
+    ///   never steals `TITLE` for an 11-25 ms `timer_pump` mid-frame.
+    /// - Once `submit_worker` stops progressing, enters `SUBMIT_PACING`, or becomes idle
+    ///   (`depth == 0`), immediately falls back to the tight light-queue / zero-delay guard.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn should_defer_with_progress_at(
+        &mut self,
+        now: Instant,
+        epoch: u64,
+        submit_active: bool,
+        submit_progressing: bool,
+        submit_depth: usize,
+        title_contended: bool,
+        fence_waiter_active: bool,
+    ) -> bool {
         if epoch != self.pump_epoch_seen {
             self.reset(epoch);
         }
-        if fence_waiter_active
-            || submit_depth > SUBMIT_DEFER_MAX_DEPTH
-            || (!submit_active && !title_contended)
-        {
+        if fence_waiter_active {
+            self.first_deferred = None;
+            return false;
+        }
+        if submit_active && submit_progressing {
+            let start = *self.first_deferred.get_or_insert(now);
+            return now.saturating_duration_since(start) < SUBMIT_ACTIVE_DEFER_BUDGET;
+        }
+        if submit_depth > SUBMIT_DEFER_MAX_DEPTH || (!submit_active && !title_contended) {
             self.first_deferred = None;
             return false;
         }
@@ -276,4 +390,121 @@ fn stuck_scan_ready_peeks_without_consuming_the_interval() {
     assert!(!scan_ready(last, start + Duration::from_millis(99)));
     assert!(scan_ready(last, start + Duration::from_millis(100)));
     assert!(take_scan(&mut last, start + Duration::from_millis(100)));
+}
+
+#[test]
+fn active_submit_worker_progress_defers_timer_pump_past_max_depth_and_stalled_or_idle_pumps_immediately() {
+    assert!(!progress_is_fresh(0, 1_000_000, SUBMIT_PROGRESS_FRESH));
+    let fresh_ns = SUBMIT_PROGRESS_FRESH.as_nanos() as u64;
+    assert!(progress_is_fresh(100, 100, SUBMIT_PROGRESS_FRESH));
+    assert!(progress_is_fresh(100, 100 + fresh_ns, SUBMIT_PROGRESS_FRESH));
+    assert!(!progress_is_fresh(100, 100 + fresh_ns + 1, SUBMIT_PROGRESS_FRESH));
+
+    let t0 = Instant::now();
+    let mut win = SubmitDeferWindow::new(SUBMIT_DEFER_BUDGET);
+
+    // 1. Busy frame: submit_worker actively draining a deep FIFO (`depth = 32 >> 4`) defers timer
+    //    pump cleanly within SUBMIT_ACTIVE_DEFER_BUDGET (25 ms) so timer never preempts TITLE.
+    for ms in [0, 2, 5, 12, 24] {
+        assert!(
+            win.should_defer_with_progress_at(
+                t0 + Duration::from_millis(ms),
+                1,
+                true,
+                true,
+                32,
+                false,
+                false,
+            ),
+            "active progressing submit_worker at +{ms}ms with depth=32 must defer timer_pump"
+        );
+    }
+
+    // 2. Anti-deadlock ceiling: 25 ms without an actual `pump_epoch` advance MUST allow timer pump
+    //    even if non-pumping jobs kept bumping progress.
+    assert!(
+        !win.should_defer_with_progress_at(
+            t0 + SUBMIT_ACTIVE_DEFER_BUDGET,
+            1,
+            true,
+            true,
+            32,
+            false,
+            false,
+        ),
+        "exceeding SUBMIT_ACTIVE_DEFER_BUDGET without pump_epoch advance must allow timer_pump"
+    );
+
+    // 3. Advancing `pump_epoch` (normal submit pump) resets the window for the next submit burst.
+    assert!(win.should_defer_with_progress_at(
+        t0 + Duration::from_millis(26),
+        2,
+        true,
+        true,
+        48,
+        true,
+        false,
+    ));
+
+    // 4. Stalled submit_worker (`submit_progressing = false`) with deep queue (>4) MUST immediately
+    //    allow timer pump (zero deadlock risk).
+    assert!(
+        !win.should_defer_with_progress_at(
+            t0 + Duration::from_millis(27),
+            2,
+            true,
+            false,
+            SUBMIT_DEFER_MAX_DEPTH + 1,
+            true,
+            false,
+        ),
+        "stalled submit_worker with depth > SUBMIT_DEFER_MAX_DEPTH must pump immediately"
+    );
+
+    // 5. Idle submit_worker (`depth = 0`, `submit_active = false`) with held work MUST immediately
+    //    allow timer pump even if a recent job just finished.
+    assert!(
+        !win.should_defer_with_progress_at(
+            t0 + Duration::from_millis(28),
+            2,
+            false,
+            true,
+            0,
+            false,
+            false,
+        ),
+        "idle submit_worker with depth == 0 must pump immediately"
+    );
+
+    // 6. Active guest fence waiter ALWAYS cancels deferral immediately (zero fence starvation).
+    assert!(
+        !win.should_defer_with_progress_at(
+            t0 + Duration::from_millis(29),
+            3,
+            true,
+            true,
+            16,
+            true,
+            true,
+        ),
+        "active fence waiter must cancel deferral immediately"
+    );
+
+    // 7. SubmitWorkerExecuteGuard marks active execution and fresh progress, and clears on drop.
+    assert!(!submit_worker_in_execute());
+    {
+        let _exec = SubmitWorkerExecuteGuard::enter();
+        assert!(submit_worker_in_execute());
+        assert!(submit_worker_making_progress());
+    }
+    assert!(!submit_worker_in_execute());
+
+    // 8. Pure `submit_imminent_for_pump` policy across busy, stalled, pacing, waiter, and idle states.
+    assert!(submit_imminent_for_pump(32, false, false, true, true, 0));
+    assert!(submit_imminent_for_pump(16, false, false, true, false, 0));
+    assert!(!submit_imminent_for_pump(32, false, false, false, false, 0));
+    assert!(!submit_imminent_for_pump(32, true, true, true, true, 0));
+    assert!(!submit_imminent_for_pump(32, true, false, true, true, 1));
+    assert!(!submit_imminent_for_pump(0, false, false, true, false, 0));
+    assert!(!submit_imminent_for_pump(0, false, false, false, false, 0));
 }

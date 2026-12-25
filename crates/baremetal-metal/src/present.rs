@@ -570,19 +570,25 @@ impl PresentBackend for Metal {
                 Some(at) => cb.presentDrawable_atTime(presentable, at),
                 None => cb.presentDrawable(presentable),
             }
-            if let Some(started) = crate::frame_time::start() {
-                let timing = crate::frame_time::GpuSubmission::begin_present(started);
+            let Some(commit_gate) = crate::gfx::RESIDENCY.changes() else {
+                return Ok(false);
+            };
+            let timing = crate::frame_time::start().map(crate::frame_time::GpuSubmission::begin_present);
+            let present_flight = crate::gfx::frame_pace::begin_present_flight();
+            if timing.is_some() || present_flight.is_some() {
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: Metal passes the command buffer that completed.
-                    let done = unsafe { done.as_ref() };
-                    timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                    if let Some(timing) = &timing {
+                        // SAFETY: Metal passes the command buffer that completed.
+                        let done = unsafe { done.as_ref() };
+                        timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                    }
+                    if let Some(flight) = &present_flight {
+                        flight.complete();
+                    }
                 });
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             }
-            let Some(commit_gate) = crate::gfx::RESIDENCY.changes() else {
-                return Ok(false);
-            };
             if !queue.fence_started() && queue.pending_event_seq() > 0 {
                 let seq = queue.next_event_seq();
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), seq);
@@ -599,6 +605,7 @@ impl PresentBackend for Metal {
             }
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);
+            prefetch_next_drawable(surface, hdr, crate::gfx::frame_pace::frame_overlap_enabled());
             Ok(true)
         })
     }
@@ -625,6 +632,23 @@ fn next_drawable(surface: &Surface, hdr: bool) -> Result<Option<MetalDrawable>, 
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
         Err(_) => Err("drawable worker stopped".into()),
+    }
+}
+
+/// Under opt-in `BAREMETAL_FRAME_OVERLAP=1` (with interpolation off and a visible window),
+/// pre-acquire the next frame's drawable on the background worker right after committing the
+/// current present so Frame N+1's `try_present` succeeds on the first try instead of deferring
+/// `QueuedAction::Present` onto `Title::held`. Complete no-op when `overlap == false`.
+fn prefetch_next_drawable(surface: &Surface, hdr: bool, overlap: bool) {
+    if !overlap
+        || HIDDEN.load(Ordering::Relaxed)
+        || surface.interp.borrow().mode() != crate::present_pair::Mode::Off
+        || surface.pending.get() != 0
+    {
+        return;
+    }
+    if surface.acquisition.send(Request::Acquire(hdr)).is_ok() {
+        surface.pending.set(1);
     }
 }
 
@@ -844,12 +868,16 @@ impl Metal {
         let new_order_seq = queue.next_event_seq();
         let m3_epoch = queue.m3_submit_epoch();
         let timing = crate::frame_time::start().map(crate::frame_time::GpuSubmission::begin_present);
+        let present_flight = crate::gfx::frame_pace::begin_present_flight();
         let order_ev = crate::encode_parallel::SendObj(queue.2.clone());
         let trace_fails = self.trace_fails;
         let submit_t = std::time::Instant::now();
         mtl4.end_cb();
         mtl4.wait_drawable(presentable);
         mtl4.commit_with_feedback(move |failed, gpu_start, gpu_end| {
+            if let Some(flight) = present_flight {
+                flight.complete();
+            }
             if let Some(timing) = timing {
                 timing.execution(gpu_start, gpu_end);
             }
@@ -890,6 +918,7 @@ impl Metal {
         crate::mtl4::note_mtl4_commit_count();
         *surface.last.borrow_mut() = Some(target.clone());
         surface.frames.set(surface.frames.get() + 1);
+        prefetch_next_drawable(surface, hdr, crate::gfx::frame_pace::frame_overlap_enabled());
         Ok(Some(true))
     }
 
@@ -1745,5 +1774,41 @@ mod tests {
         queue.2.setSignaledValue(seq);
         cb.commit();
         cb.waitUntilCompleted();
+    }
+
+    #[test]
+    fn frame_overlap_prefetch_is_noop_when_off_and_requests_one_drawable_when_on() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let (requests, requests_rx) = std::sync::mpsc::channel();
+        let (_results, drawables) = std::sync::mpsc::channel();
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+
+        set_window_hidden(false);
+        // Flag off: strict no-op (zero requests, pending remains 0).
+        prefetch_next_drawable(&surface, false, false);
+        assert_eq!(surface.pending.get(), 0);
+        assert!(requests_rx.try_recv().is_err());
+
+        // Hidden window: no-op even when overlap is on.
+        set_window_hidden(true);
+        prefetch_next_drawable(&surface, false, true);
+        set_window_hidden(false);
+        assert_eq!(surface.pending.get(), 0);
+        assert!(requests_rx.try_recv().is_err());
+
+        // Flag on + visible + interp Off: requests exactly one drawable ahead.
+        prefetch_next_drawable(&surface, true, true);
+        assert_eq!(surface.pending.get(), 1);
+        assert!(matches!(requests_rx.try_recv(), Ok(Request::Acquire(true))));
+
+        // Second call while pending == 1: bounded (never queues a second drawable ahead).
+        prefetch_next_drawable(&surface, true, true);
+        assert_eq!(surface.pending.get(), 1);
+        assert!(requests_rx.try_recv().is_err());
     }
 }
