@@ -1660,7 +1660,7 @@ fn refresh_with_mode(t: &mut MetalTitle, allow_pump: bool) {
         submit_worker_active(),
     ) && baremetal_metal::has_any_mtl4_open_batch()
     {
-        baremetal_metal::flush_mtl4_open_batches_now();
+        baremetal_metal::flush_mtl4_open_batches_with_signals_or_fills_now();
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {

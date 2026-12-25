@@ -7234,6 +7234,7 @@ pub(super) fn execute_mtl4_submission(
     input: Mtl4ExecInput<'_, '_>,
     sync_owner: Option<(&Metal, &Queue)>,
 ) -> Mtl4ExecOutcome {
+    let _activity = crate::mtl4::Mtl4SubmitActivityGuard::enter();
     let mut incoming_waits = input.incoming_waits;
     // Drop already-landed waits FIRST (critical on the async worker path where earlier GPU work
     // may have completed while the job sat in the channel).
@@ -10419,6 +10420,7 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        let _activity = crate::mtl4::mtl4_enabled().then(crate::mtl4::Mtl4SubmitActivityGuard::enter);
         let track_rt_writes = self.bvh_metal.borrow().should_track_gpu_writes();
         let res = self.submit_passes_inner(queue, work);
         if res.is_ok() || res.as_ref().is_err_and(|e| e.committed) {

@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use baremetal_core::fast_hash::{HashMap as FastMap, HashSet as FastSet};
 use objc2::Message;
@@ -33,16 +33,25 @@ pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 160;
 /// Minimum remaining primary TLAB headroom required to keep appending into an open batched CB.
 /// Any single pass exceeding remaining headroom still succeeds via `tlab_alloc_or_overflow`.
 pub(crate) const OPEN_BATCH_MIN_TLAB_BYTES: usize = 64 * 1024;
-/// Default idle delay (µs) before the watchdog auto-flushes an open batched CB.
-/// Tuned to 800 µs (v768a proved 3.5 ms added ~9 ms of GPU watchdog bubble on `wd_idle`).
+/// Default idle delay (µs) before the watchdog auto-flushes an open batched CB when CPU is idle.
+/// Tuned to 800 µs (v768a proved 3.5 ms unconditionally added ~9 ms of GPU watchdog bubble on `wd_idle`).
 const DEFAULT_BATCH_WAIT_US: u64 = 800;
+/// Idle delay (µs) while the CPU is actively submitting mid-frame (no `owed_fills`), letting
+/// 1–3.5 ms CPU prep gaps coalesce into the same Metal 4 CB instead of triggering `wd_idle`.
+const OPEN_BATCH_ACTIVE_WAIT_US: u64 = 4_000;
+/// Monotonic recency window (µs) used by `is_cpu_submitting_recently` to classify mid-frame
+/// CPU prep gaps as active submitting while keeping paused/idle frames on the 800 µs fast flush.
+const OPEN_BATCH_ACTIVITY_WINDOW_US: u64 = 3_500;
 /// Max wall-clock age before the background watchdog auto-flushes an open batched CB.
-const OPEN_BATCH_MAX_AGE_US: u64 = 4_000;
+const OPEN_BATCH_MAX_AGE_US: u64 = 12_000;
 /// Slightly tighter idle/age caps (µs) when an open batched CB carries `owed_fills` (`WriteValue`),
 /// avoiding multi-ms GPU idle bubbles while coalescing back-to-back submits (`WaitForMemory`/
-/// `ValueWait`/`wait`/`present`/`bvh` already call `flush_mtl4_open_batches_now()` at 0 µs).
+/// `ValueWait`/`wait`/`present`/`bvh` already call `flush_mtl4_open_batches_*_now()` at 0 µs).
 const OPEN_BATCH_OWED_FILL_WAIT_US: u64 = 500;
 const OPEN_BATCH_OWED_FILL_MAX_AGE_US: u64 = 2_500;
+/// Tight bounded caps (µs) for `owed_fills` batches when CPU is actively submitting mid-frame.
+const OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US: u64 = 1_500;
+const OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US: u64 = 3_000;
 /// Idle threshold (µs) before a CPU `completed(&fence)` poller auto-flushes an open batched CB
 /// carrying a pending signal for that fence.
 pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 500;
@@ -889,9 +898,10 @@ pub(crate) type ExtraAlloc = (
     Option<Arc<AtomicBool>>,
 );
 
-/// `BAREMETAL_METAL4_BATCH_WAIT_US`: idle delay before the watchdog auto-flushes an open batched CB
-/// (default 3500 µs; clamped 100..=20000 µs). Guarantees CPU `wait`/`completed`/`blocker` and
-/// shared-memory `BlitOp::Copy` pollers never stall while coalescing across 0.5–2 ms CPU prep gaps.
+/// `BAREMETAL_METAL4_BATCH_WAIT_US`: explicit idle delay override (µs) before the watchdog
+/// auto-flushes an open batched CB (default: 800 µs idle / 4000 µs mid-frame active; clamped
+/// 100..=20000 µs). Guarantees CPU `wait`/`completed`/`blocker` and shared-memory `BlitOp::Copy`
+/// pollers never stall while coalescing across 1–3.5 ms CPU prep gaps.
 fn mtl4_batch_wait_override_us() -> Option<u64> {
     static US: OnceLock<Option<u64>> = OnceLock::new();
     *US.get_or_init(|| {
@@ -1147,6 +1157,87 @@ static MTL4_OPEN_QUEUES: Mutex<Vec<(usize, u64, Weak<Mutex<Mtl4QueueInner>>)>> =
     Mutex::new(Vec::new());
 /// Lock-free count of entries in `MTL4_OPEN_QUEUES` for 0-lock fast-path checks in `completed()`.
 static MTL4_OPEN_BATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic µs timestamp (+1 so 0 means "no activity yet") of the latest Metal 4 submit activity.
+static MTL4_LAST_SUBMIT_ACTIVITY_US: AtomicU64 = AtomicU64::new(0);
+/// Count of threads currently inside `submit_passes` or `execute_mtl4_submission`.
+static MTL4_ACTIVE_SUBMITTERS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn monotonic_activity_us() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_micros().min((u64::MAX - 1) as u128) as u64
+}
+
+/// Records lock-free monotonic submit activity so the OpenBatch watchdog knows `TITLE` /
+/// `async_encode` is mid-frame and should coalesce across CPU prep gaps.
+#[inline]
+pub(crate) fn note_mtl4_submit_activity() {
+    let stamp = monotonic_activity_us().saturating_add(1);
+    MTL4_LAST_SUBMIT_ACTIVITY_US.fetch_max(stamp, Ordering::Release);
+}
+
+/// RAII guard tracking an active `submit_passes` / `execute_mtl4_submission` call.
+pub(crate) struct Mtl4SubmitActivityGuard;
+
+impl Mtl4SubmitActivityGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        MTL4_ACTIVE_SUBMITTERS.fetch_add(1, Ordering::AcqRel);
+        note_mtl4_submit_activity();
+        Self
+    }
+}
+
+impl Drop for Mtl4SubmitActivityGuard {
+    #[inline]
+    fn drop(&mut self) {
+        note_mtl4_submit_activity();
+        MTL4_ACTIVE_SUBMITTERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// True when any submitter guard is currently active OR monotonic submit activity occurred within
+/// `window_us` µs.
+#[inline]
+pub(crate) fn is_cpu_submitting_recently(window_us: u64) -> bool {
+    if MTL4_ACTIVE_SUBMITTERS.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    let last = MTL4_LAST_SUBMIT_ACTIVITY_US.load(Ordering::Acquire);
+    if last == 0 {
+        return false;
+    }
+    let now = monotonic_activity_us().saturating_add(1);
+    now.saturating_sub(last) <= window_us
+}
+
+/// Returns how long until `is_cpu_submitting_recently(window_us)` becomes `false` if no new
+/// activity arrives (`None` while a submitter guard is held or when no activity was recorded).
+#[inline]
+fn remaining_activity_window(window_us: u64) -> Option<std::time::Duration> {
+    if MTL4_ACTIVE_SUBMITTERS.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    let last = MTL4_LAST_SUBMIT_ACTIVITY_US.load(Ordering::Acquire);
+    if last == 0 {
+        return None;
+    }
+    let now = monotonic_activity_us().saturating_add(1);
+    let elapsed = now.saturating_sub(last);
+    if elapsed > window_us {
+        Some(std::time::Duration::ZERO)
+    } else {
+        Some(std::time::Duration::from_micros(
+            window_us.saturating_sub(elapsed).saturating_add(1),
+        ))
+    }
+}
+
+#[cfg(test)]
+fn clear_submit_activity_for_test() {
+    MTL4_LAST_SUBMIT_ACTIVITY_US.store(0, Ordering::Release);
+}
 
 #[inline]
 pub fn has_any_open_batch() -> bool {
@@ -1166,6 +1257,37 @@ fn effective_batch_deadlines(
         )
     } else {
         (base_wait_us, base_max_age_us)
+    };
+    (
+        std::time::Duration::from_micros(wait_us),
+        std::time::Duration::from_micros(max_age_us),
+    )
+}
+
+#[inline]
+fn effective_batch_deadlines_with_activity(
+    has_owed_fills: bool,
+    cpu_active: bool,
+    base_wait_us: u64,
+    base_max_age_us: u64,
+) -> (std::time::Duration, std::time::Duration) {
+    if !cpu_active {
+        return effective_batch_deadlines(has_owed_fills, base_wait_us, base_max_age_us);
+    }
+    if base_wait_us == 0 {
+        return (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    }
+    let (wait_us, max_age_us) = if has_owed_fills {
+        let max_age = base_max_age_us.min(OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US);
+        let wait = base_wait_us
+            .min(OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US)
+            .min(max_age);
+        (wait, max_age)
+    } else {
+        let wait = base_wait_us
+            .max(OPEN_BATCH_ACTIVE_WAIT_US)
+            .min(base_max_age_us);
+        (wait, base_max_age_us)
     };
     (
         std::time::Duration::from_micros(wait_us),
@@ -1301,10 +1423,13 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
     flushed
 }
 
-/// Flushes every open batched Metal 4 CB that has been idle for at least `stale_us` µs (or past
-/// `OPEN_BATCH_MAX_AGE_US`), regardless of event. Batches carrying `owed_fills` (`WriteValue`)
+/// Flushes open batched Metal 4 CBs matching `predicate` that have been idle for at least
+/// `stale_us` µs (or past `OPEN_BATCH_MAX_AGE_US`). Batches carrying `owed_fills` (`WriteValue`)
 /// cap their idle/max-age thresholds to `OPEN_BATCH_OWED_FILL_WAIT_US` / `OPEN_BATCH_OWED_FILL_MAX_AGE_US`.
-pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
+fn flush_mtl4_open_batches_matching_if_stale(
+    stale_us: u64,
+    mut predicate: impl FnMut(&OpenBatch) -> bool,
+) -> usize {
     if !has_any_open_batch() {
         return 0;
     }
@@ -1321,6 +1446,9 @@ pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
                 unregister_open_batch_queue(qid, reg_serial);
                 return;
             };
+            if !predicate(batch) {
+                return;
+            }
             let batch_serial = batch.serial;
             let (stale_dur, max_age) = effective_batch_deadlines(
                 !batch.owed_fills.is_empty(),
@@ -1344,10 +1472,31 @@ pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
     flushed
 }
 
+/// Flushes every open batched Metal 4 CB that has been idle for at least `stale_us` µs (or past
+/// `OPEN_BATCH_MAX_AGE_US`), regardless of event. Batches carrying `owed_fills` (`WriteValue`)
+/// cap their idle/max-age thresholds to `OPEN_BATCH_OWED_FILL_WAIT_US` / `OPEN_BATCH_OWED_FILL_MAX_AGE_US`.
+pub(crate) fn flush_all_mtl4_open_batches_if_stale(stale_us: u64) -> usize {
+    flush_mtl4_open_batches_matching_if_stale(stale_us, |_| true)
+}
+
 /// Immediately commits every open batched Metal 4 command buffer across all queues (0 µs delay).
-/// Used by CPU `WaitForMemory` / shutdown paths so buffered `BlitOp::Fill` writes become visible.
+/// Used by `stuck` recovery, BVH, present, and shutdown paths.
 pub fn flush_mtl4_open_batches_now() -> usize {
     flush_all_mtl4_open_batches_if_stale(0)
+}
+
+/// Immediately commits ONLY open batched Metal 4 command buffers carrying `owed_fills`
+/// (`WriteValue` breadcrumbs), leaving queues without fills open for coalescing.
+pub fn flush_mtl4_open_batches_with_fills_now() -> usize {
+    flush_mtl4_open_batches_matching_if_stale(0, |batch| !batch.owed_fills.is_empty())
+}
+
+/// Immediately commits ONLY open batched Metal 4 command buffers carrying pending fence signals
+/// or `owed_fills` (`WriteValue`), leaving pure-work queues open for coalescing.
+pub fn flush_mtl4_open_batches_with_signals_or_fills_now() -> usize {
+    flush_mtl4_open_batches_matching_if_stale(0, |batch| {
+        !batch.signal_pairs.is_empty() || !batch.owed_fills.is_empty()
+    })
 }
 
 fn wake_batch_watchdog() {
@@ -1371,7 +1520,15 @@ fn wake_batch_watchdog() {
                             break;
                         }
                         let base_wait_us = mtl4_batch_wait_us();
+                        let base_max_age_us = OPEN_BATCH_MAX_AGE_US.max(base_wait_us);
                         let fallback_wait = std::time::Duration::from_micros(base_wait_us);
+                        let cpu_active = mtl4_batch_wait_override_us().is_none()
+                            && is_cpu_submitting_recently(OPEN_BATCH_ACTIVITY_WINDOW_US);
+                        let activity_rem = if cpu_active {
+                            remaining_activity_window(OPEN_BATCH_ACTIVITY_WINDOW_US)
+                        } else {
+                            None
+                        };
                         let mut next_sleep: Option<std::time::Duration> = None;
                         let mut any_open = false;
                         for (qid, reg_serial, q) in queues {
@@ -1383,10 +1540,11 @@ fn wake_batch_watchdog() {
                                     return;
                                 };
                                 let batch_serial = batch.serial;
-                                let (wait_dur, max_age) = effective_batch_deadlines(
+                                let (wait_dur, max_age) = effective_batch_deadlines_with_activity(
                                     !batch.owed_fills.is_empty(),
+                                    cpu_active,
                                     base_wait_us,
-                                    OPEN_BATCH_MAX_AGE_US,
+                                    base_max_age_us,
                                 );
                                 let idle = batch.last_append_at.elapsed();
                                 let age = batch.opened_at.elapsed();
@@ -1404,9 +1562,12 @@ fn wake_batch_watchdog() {
                                     unregister_open_batch_queue(qid, batch_serial);
                                 } else {
                                     any_open = true;
-                                    let rem = wait_dur
+                                    let mut rem = wait_dur
                                         .saturating_sub(idle)
                                         .min(max_age.saturating_sub(age));
+                                    if let Some(act_rem) = activity_rem {
+                                        rem = rem.min(act_rem);
+                                    }
                                     next_sleep = Some(match next_sleep {
                                         Some(cur) => cur.min(rem),
                                         None => rem,
@@ -8708,5 +8869,326 @@ mod tests {
             inner.completion_event.signaledValue() >= mark,
             "completion_event must advance on recovered queue"
         );
+    }
+
+    #[test]
+    fn effective_batch_deadlines_with_activity_extends_mid_frame_and_stays_tight_on_idle_or_fills() {
+        use std::time::Duration;
+
+        // 1. Mid-frame active CPU without owed_fills: extends idle wait to 4 ms (up to max_age).
+        let (w_act, age_act) = effective_batch_deadlines_with_activity(
+            false,
+            true,
+            DEFAULT_BATCH_WAIT_US,
+            OPEN_BATCH_MAX_AGE_US,
+        );
+        assert_eq!(w_act, Duration::from_micros(OPEN_BATCH_ACTIVE_WAIT_US));
+        assert_eq!(age_act, Duration::from_micros(OPEN_BATCH_MAX_AGE_US));
+        assert!(w_act > Duration::from_micros(DEFAULT_BATCH_WAIT_US));
+
+        // Larger base_wait is preserved; base_max_age caps wait; 0 µs stays immediate.
+        let (w_big, age_big) =
+            effective_batch_deadlines_with_activity(false, true, 6_000, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_big, Duration::from_micros(6_000));
+        assert_eq!(age_big, Duration::from_micros(OPEN_BATCH_MAX_AGE_US));
+        let (w_cap, age_cap) =
+            effective_batch_deadlines_with_activity(false, true, DEFAULT_BATCH_WAIT_US, 2_000);
+        assert_eq!(w_cap, Duration::from_micros(2_000));
+        assert_eq!(age_cap, Duration::from_micros(2_000));
+        let (w_zero, _) =
+            effective_batch_deadlines_with_activity(false, true, 0, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_zero, Duration::ZERO);
+
+        // 2. Mid-frame active CPU WITH owed_fills: stays tightly bounded so value-waiters never stall.
+        let (w_fill_def, age_fill_def) = effective_batch_deadlines_with_activity(
+            true,
+            true,
+            DEFAULT_BATCH_WAIT_US,
+            OPEN_BATCH_MAX_AGE_US,
+        );
+        assert_eq!(w_fill_def, Duration::from_micros(DEFAULT_BATCH_WAIT_US));
+        assert_eq!(
+            age_fill_def,
+            Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US)
+        );
+        let (w_fill_hi, age_fill_hi) =
+            effective_batch_deadlines_with_activity(true, true, 2_500, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(
+            w_fill_hi,
+            Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US)
+        );
+        assert_eq!(
+            age_fill_hi,
+            Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US)
+        );
+
+        // 3. Idle CPU (!cpu_active): keeps fast 800 µs / 500 µs deadlines.
+        assert_eq!(
+            effective_batch_deadlines_with_activity(
+                false,
+                false,
+                DEFAULT_BATCH_WAIT_US,
+                OPEN_BATCH_MAX_AGE_US,
+            ),
+            effective_batch_deadlines(false, DEFAULT_BATCH_WAIT_US, OPEN_BATCH_MAX_AGE_US)
+        );
+        assert_eq!(
+            effective_batch_deadlines_with_activity(
+                true,
+                false,
+                DEFAULT_BATCH_WAIT_US,
+                OPEN_BATCH_MAX_AGE_US,
+            ),
+            effective_batch_deadlines(true, DEFAULT_BATCH_WAIT_US, OPEN_BATCH_MAX_AGE_US)
+        );
+
+        // 4. Lock-free activity tracking: RAII guard and monotonic timestamp.
+        clear_submit_activity_for_test();
+        assert!(!is_cpu_submitting_recently(OPEN_BATCH_ACTIVITY_WINDOW_US));
+        {
+            let _guard = Mtl4SubmitActivityGuard::enter();
+            assert!(is_cpu_submitting_recently(0));
+            assert!(remaining_activity_window(OPEN_BATCH_ACTIVITY_WINDOW_US).is_none());
+        }
+        assert!(is_cpu_submitting_recently(OPEN_BATCH_ACTIVITY_WINDOW_US));
+        assert!(remaining_activity_window(OPEN_BATCH_ACTIVITY_WINDOW_US).is_some());
+        clear_submit_activity_for_test();
+        assert!(!is_cpu_submitting_recently(OPEN_BATCH_ACTIVITY_WINDOW_US));
+        note_mtl4_submit_activity();
+        assert!(is_cpu_submitting_recently(OPEN_BATCH_ACTIVITY_WINDOW_US));
+    }
+
+    #[test]
+    fn flush_mtl4_open_batches_with_fills_now_only_flushes_queues_with_owed_fills() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct KeepFillsReset;
+        impl Drop for KeepFillsReset {
+            fn drop(&mut self) {
+                set_mtl4_batch_keep_fills_for_test(None);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let _kf_reset = KeepFillsReset;
+        set_mtl4_batch_keep_fills_for_test(Some(true));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q_fill = m.create_queue().expect("q_fill");
+        let q_work = m.create_queue().expect("q_work");
+        let done_work = m.create_fence(0).expect("done_work");
+        let (src, src_base) = m.host_buffer(64).expect("src");
+        let (dst, dst_base) = m.host_buffer(64).expect("dst");
+        let (fill_buf, fill_base) = m.host_buffer(64).expect("fill_buf");
+        // SAFETY: freshly allocated 64-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(src_base, 0x5A, 64);
+            std::ptr::write_bytes(dst_base, 0x00, 64);
+            std::ptr::write_bytes(fill_base, 0x00, 64);
+        }
+
+        // Flush any leftover batches from earlier tests.
+        flush_mtl4_open_batches_now();
+
+        let fill_pass = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&fill_buf, fill_base),
+            len: 64,
+            value: 0xA5,
+        }])];
+        let copy_pass = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&dst, dst_base),
+            len: 64,
+        }])];
+
+        m.submit_passes(
+            &q_fill,
+            &PassSubmission {
+                waits: &[],
+                passes: &fill_pass,
+                signals: &[],
+            },
+        )
+        .expect("submit fill");
+        m.submit_passes(
+            &q_work,
+            &PassSubmission {
+                waits: &[],
+                passes: &copy_pass,
+                signals: &[],
+            },
+        )
+        .expect("submit work");
+
+        assert!(q_fill.5.borrow().as_ref().expect("mtl4").has_open_batch());
+        assert!(q_work.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // Surgical fill flush commits ONLY q_fill and leaves q_work open.
+        let flushed = flush_mtl4_open_batches_with_fills_now();
+        assert_eq!(flushed, 1, "must flush only the queue carrying owed_fills");
+        assert!(
+            !q_fill.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "queue with owed_fills must be flushed"
+        );
+        assert!(
+            q_work.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "queue without owed_fills must remain open for coalescing"
+        );
+        assert_eq!(
+            flush_mtl4_open_batches_with_fills_now(),
+            0,
+            "second fill-only flush must be a no-op while only fill-free batches remain open"
+        );
+        assert!(q_work.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // Attach a signal to q_work and flush unconditionally to verify clean GPU completion.
+        m.submit_passes(
+            &q_work,
+            &PassSubmission {
+                waits: &[],
+                passes: &[],
+                signals: &[(&done_work, 1)],
+            },
+        )
+        .expect("signal work");
+        assert!(flush_mtl4_open_batches_now() >= 1);
+        assert!(m.wait(&done_work, 1, 5000), "work queue signal must land");
+        // SAFETY: GPU finished; shared destination buffer is readable.
+        let out = unsafe { std::slice::from_raw_parts(dst_base, 64) };
+        assert!(out.iter().all(|&x| x == 0x5A));
+    }
+
+    #[test]
+    fn flush_mtl4_open_batches_with_signals_or_fills_now_leaves_pure_work_queue_open() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{BlitOp, GraphicsBackend as _, Pass, PassSubmission};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct KeepFillsReset;
+        impl Drop for KeepFillsReset {
+            fn drop(&mut self) {
+                set_mtl4_batch_keep_fills_for_test(None);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let _kf_reset = KeepFillsReset;
+        set_mtl4_batch_keep_fills_for_test(Some(true));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q_sig = m.create_queue().expect("q_sig");
+        let q_fill = m.create_queue().expect("q_fill");
+        let q_pure = m.create_queue().expect("q_pure");
+        let done_sig = m.create_fence(0).expect("done_sig");
+        let done_pure = m.create_fence(0).expect("done_pure");
+
+        let (src, src_base) = m.host_buffer(64).expect("src");
+        let (dst1, dst1_base) = m.host_buffer(64).expect("dst1");
+        let (dst2, dst2_base) = m.host_buffer(64).expect("dst2");
+        let (fill_buf, fill_base) = m.host_buffer(64).expect("fill_buf");
+        // SAFETY: freshly allocated 64-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(src_base, 0x77, 64);
+            std::ptr::write_bytes(dst1_base, 0x00, 64);
+            std::ptr::write_bytes(dst2_base, 0x00, 64);
+            std::ptr::write_bytes(fill_base, 0x00, 64);
+        }
+
+        flush_mtl4_open_batches_now();
+
+        let sig_pass = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&dst1, dst1_base),
+            len: 64,
+        }])];
+        let fill_pass = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&fill_buf, fill_base),
+            len: 64,
+            value: 0xCC,
+        }])];
+        let pure_pass = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&src, src_base),
+            dst: (&dst2, dst2_base),
+            len: 64,
+        }])];
+
+        m.submit_passes(
+            &q_sig,
+            &PassSubmission {
+                waits: &[],
+                passes: &sig_pass,
+                signals: &[(&done_sig, 1)],
+            },
+        )
+        .expect("submit sig");
+        m.submit_passes(
+            &q_fill,
+            &PassSubmission {
+                waits: &[],
+                passes: &fill_pass,
+                signals: &[],
+            },
+        )
+        .expect("submit fill");
+        m.submit_passes(
+            &q_pure,
+            &PassSubmission {
+                waits: &[],
+                passes: &pure_pass,
+                signals: &[],
+            },
+        )
+        .expect("submit pure");
+
+        assert!(q_sig.5.borrow().as_ref().expect("mtl4").has_open_batch());
+        assert!(q_fill.5.borrow().as_ref().expect("mtl4").has_open_batch());
+        assert!(q_pure.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // Surgical signals-or-fills flush commits q_sig + q_fill and leaves pure-work q_pure open.
+        let flushed = flush_mtl4_open_batches_with_signals_or_fills_now();
+        assert_eq!(flushed, 2, "must flush only the signal and fill queues");
+        assert!(
+            !q_sig.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "queue with pending signal must be flushed"
+        );
+        assert!(
+            !q_fill.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "queue with owed_fills must be flushed"
+        );
+        assert!(
+            q_pure.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "pure-work queue (no signals, no fills) must remain open"
+        );
+        assert_eq!(
+            flush_mtl4_open_batches_with_signals_or_fills_now(),
+            0,
+            "second surgical flush must be a no-op when only pure-work batches remain open"
+        );
+        assert!(q_pure.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // Attach a signal to still-open q_pure BEFORE calling `m.wait(&done_sig, ...)` (since
+        // `wait()` flushes all open batches before blocking), then verify both queues land cleanly.
+        m.submit_passes(
+            &q_pure,
+            &PassSubmission {
+                waits: &[],
+                passes: &[],
+                signals: &[(&done_pure, 1)],
+            },
+        )
+        .expect("signal pure");
+        assert!(q_pure.5.borrow().as_ref().expect("mtl4").has_open_batch());
+        assert!(flush_mtl4_open_batches_now() >= 1);
+        assert!(m.wait(&done_sig, 1, 5000), "flushed signal queue must land");
+        assert!(m.wait(&done_pure, 1, 5000), "pure queue signal must land");
+        // SAFETY: GPU finished; shared destination buffers are readable.
+        let out2 = unsafe { std::slice::from_raw_parts(dst2_base, 64) };
+        assert!(out2.iter().all(|&x| x == 0x77));
     }
 }

@@ -60,9 +60,13 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
-/// Immediately commits every open batched Metal 4 command buffer across all queues.
+/// Immediately commits open batched Metal 4 command buffers across queues (unconditionally or
+/// filtered to queues carrying fills/signals).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::flush_mtl4_open_batches_now;
+pub use baremetal_metal::{
+    flush_mtl4_open_batches_now, flush_mtl4_open_batches_with_fills_now,
+    flush_mtl4_open_batches_with_signals_or_fills_now,
+};
 
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]
