@@ -3315,11 +3315,13 @@ fn for_each_access_slot_inner(
 }
 
 /// GPU-VA write intervals for a dispatch. `false` = unresolved (fail closed).
-/// Delegates to `collect_write_intervals_exact` so `guest_descriptors`, `va_aliases`, `all_writes`,
-/// `size == 0`, out-of-bounds ranges, and buffer-backed 2D texture UAV writes all fail closed.
+/// Shares the exact fail-closed collector (`guest_descriptors`, `all_writes`, `size == 0`,
+/// out-of-bounds ranges, buffer-backed 2D texture UAVs), without failing on global guest
+/// `va_aliases` because Metal descriptor words already hold resolved `MTLBuffer` GPU addresses
+/// (two guest VAs mapped to one pool page resolve to the identical Metal GPU address).
 #[inline]
 fn collect_write_intervals(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
-    collect_write_intervals_exact(d, out)
+    collect_write_intervals_inner(d, out, false)
 }
 
 /// Cap on pass-start hoisted indirect gate records (8192 × 40 B = 320 KiB, well inside TLAB).
@@ -3331,10 +3333,18 @@ pub(super) const GATE_HOIST_MAX_RECORDS: usize = 8192;
 /// `!ranges_complete`, whole-buffer (`pool_pairs` without exact roots or `size == 0`),
 /// out-of-bounds write ranges, or any unresolved descriptor slot.
 fn collect_write_intervals_exact(d: &Dispatch<'_, Metal>, out: &mut IntervalSet) -> bool {
+    collect_write_intervals_inner(d, out, true)
+}
+
+fn collect_write_intervals_inner(
+    d: &Dispatch<'_, Metal>,
+    out: &mut IntervalSet,
+    fail_on_va_aliases: bool,
+) -> bool {
     let access = d.heap_access;
     if access.all_writes
         || access.unbounded_buffer_writes()
-        || access.va_aliases
+        || (fail_on_va_aliases && access.va_aliases)
         || !access.ranges_complete
     {
         return false;
@@ -3590,7 +3600,6 @@ fn collect_typed_read_intervals(
     // or when bindless textures may sample buffer-backed 2D textures created on this device.
     let unbounded_typed = access.reads_typed_buffers && access.unbounded_typed_buffers;
     if access.unbounded_texture_writes()
-        || access.va_aliases
         || !access.ranges_complete
         || unbounded_typed
         || (has_buf_2d_tex && access.unbounded_textures)
@@ -20919,14 +20928,15 @@ mod tests {
             !collect_dispatch_write_spans(&d_guest, &mut spans),
             "guest_descriptors with write range must fail closed in collect_dispatch_write_spans"
         );
-        // (b) va_aliases must fail closed.
+        // (b) va_aliases fails closed in collect_write_intervals_exact (gate hoisting), while
+        // collect_write_intervals compares resolved Metal GPU addresses directly.
         let d_va = mk(HeapAccess {
             va_aliases: true,
             ..base_access
         });
         assert!(
-            !collect_write_intervals(&d_va, &mut iv),
-            "va_aliases must fail closed in collect_write_intervals"
+            !collect_write_intervals_exact(&d_va, &mut iv),
+            "va_aliases must fail closed in collect_write_intervals_exact"
         );
         // (c) gpu != 0 with size == 0 (whole-buffer write) must fail closed.
         let d_zero_size = mk(base_access);
