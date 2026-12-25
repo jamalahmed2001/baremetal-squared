@@ -6889,3 +6889,124 @@ fn bindless_rec_stale_remirrors_placed_and_non_placed_textures_to_shown_now_true
     assert_eq!(repeat_c.null, 0, "re-mirrored placed rec_stale slot must not re-warn on next draw");
     drop(slots);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bindless_placed_and_non_placed_none_and_rec_stale_mirror_cleanly_across_modes_and_works() {
+    use crate::descriptor::View;
+    use crate::native::textures::bake::{FastMode, Work};
+    let Some((mut t, pool)) = budget_title() else {
+        return;
+    };
+    let slots = vec![0u32; 8 * 48];
+    let at = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 48).unwrap();
+    let mut next_off = 0usize;
+    let mut alloc_va = || {
+        let va = pool.va(next_off);
+        next_off += 4096;
+        va
+    };
+
+    // 1. Full matrix: {placed=false, placed=true} x {mir=none, mir=rec_stale}
+    //    x {Work::Draws, Work::Dispatches} x {FastMode::On, FastMode::Off}.
+    let mut slot = 0usize;
+    for placed in [false, true] {
+        for rec_stale in [false, true] {
+            for work in [Work::Draws, Work::Dispatches] {
+                for mode in [FastMode::On, FastMode::Off] {
+                    let handle = at + (slot as u64) * 32;
+                    if rec_stale {
+                        // Seed the bindless slot with an earlier mirrored texture so overwriting
+                        // it leaves the slot in `mir=rec_stale`.
+                        let seed_res = crate::resource::test_texture_at(
+                            alloc_va(),
+                            (16, 16),
+                            1,
+                            28,
+                            Swizzle::LINEAR.0,
+                            0,
+                        );
+                        let seed_key = seed_res as usize;
+                        t.texture_created(seed_key, crate::resource::texture_info(seed_res).unwrap());
+                        assert!(t.realize(seed_key));
+                        crate::descriptor::record(handle, View::Shader(seed_key, None));
+                        assert!(t.host.mirror_index(&heap, slot) && heap.shows_at(slot) == Some(seed_key));
+                    }
+
+                    let va = alloc_va();
+                    let res = crate::resource::test_texture_at(va, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+                    let key = if placed {
+                        let words = crate::resource::texture_desc(res).unwrap();
+                        placed_srv(va, &words, handle)
+                    } else {
+                        let k = res as usize;
+                        crate::descriptor::record(handle, View::Shader(k, None));
+                        k
+                    };
+
+                    let want_mir = if rec_stale { "mir=rec_stale" } else { "mir=none" };
+                    assert_eq!(
+                        t.host.entry_mirror_status(&heap, slot, Some(key)).1,
+                        want_mir,
+                        "precondition mismatch (placed={placed}, rec_stale={rec_stale}, work={work:?}, mode={mode:?})"
+                    );
+
+                    let first = t.ensure_sources_with_fast(&heap, &[slot], "matrix", 1, work, None, mode);
+                    assert_eq!(
+                        (first.textures, first.made, first.still_null),
+                        (1, 1, 0),
+                        "ensure_sources must realize & mirror cleanly (placed={placed}, rec_stale={rec_stale}, work={work:?}, mode={mode:?})"
+                    );
+                    assert_eq!(heap.shows_at(slot), Some(key));
+                    assert_eq!(t.host.entry_mirror_status(&heap, slot, Some(key)).1, "mir=ok");
+
+                    // Immediate follow-up draw/dispatch must stay `mir=ok` with zero misses.
+                    let second = t.ensure_sources_with_fast(&heap, &[slot], "matrix", 1, work, None, mode);
+                    assert_eq!((second.textures, second.null, second.still_null), (1, 0, 0));
+                    assert_eq!(heap.shows_at(slot), Some(key));
+                    slot += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Streamed terrain-tile bindless slot reuse: repeatedly overwriting the same previously
+    //    mirrored slot across placed and non-placed textures updates the Metal descriptor
+    //    immediately in both FastMode::On and FastMode::Off without leaving the old texture bound.
+    for (i, mode) in [FastMode::On, FastMode::Off].into_iter().enumerate() {
+        let tile_slot = 40 + i;
+        let tile_handle = at + (tile_slot as u64) * 32;
+        let mut prev_key: Option<usize> = None;
+        for (step, is_placed) in [(0, true), (1, true), (2, false), (3, true)] {
+            let va = alloc_va();
+            let res = crate::resource::test_texture_at(va, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+            let key = if is_placed {
+                let words = crate::resource::texture_desc(res).unwrap();
+                placed_srv(va, &words, tile_handle)
+            } else {
+                let k = res as usize;
+                crate::descriptor::record(tile_handle, View::Shader(k, None));
+                k
+            };
+            if let Some(old) = prev_key {
+                assert_ne!(old, key);
+                assert_eq!(t.host.entry_mirror_status(&heap, tile_slot, Some(key)).1, "mir=rec_stale");
+                assert_eq!(heap.shows_at(tile_slot), Some(old));
+            }
+            let work = if step % 2 == 0 { Work::Draws } else { Work::Dispatches };
+            let got = t.ensure_sources_with_fast(&heap, &[tile_slot], "terrain_reuse", 1, work, None, mode);
+            assert_eq!((got.textures, got.made, got.still_null), (1, 1, 0));
+            assert_eq!(
+                heap.shows_at(tile_slot),
+                Some(key),
+                "overwritten bindless terrain slot must immediately show new texture (mode={mode:?}, step={step})"
+            );
+            assert_eq!(t.host.entry_mirror_status(&heap, tile_slot, Some(key)).1, "mir=ok");
+            let steady = t.ensure_sources_with_fast(&heap, &[tile_slot], "terrain_reuse", 1, work, None, mode);
+            assert_eq!((steady.textures, steady.null, steady.still_null), (1, 0, 0));
+            prev_key = Some(key);
+        }
+    }
+    drop(slots);
+}

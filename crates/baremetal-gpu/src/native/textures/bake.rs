@@ -319,6 +319,20 @@ pub(crate) static BAKE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// the same submission named first.
 pub(crate) static BAKE_DISPATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Rate-limit counters for genuine bake `WARN` logs (failures and budget/covered revivals),
+/// indexed by `usize::from(work == Work::Dispatches)`. Separated from `BAKE[2]` / `BAKE_DISPATCH[2]`
+/// so routine first-sight bindless mirrors (`mir=none` / `mir=rec_stale` with `shown_now=true`,
+/// `!covered && !evicted`) never flood warnings or starve real `still_null` warnings.
+static BAKE_WARN_FAIL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static BAKE_WARN_REVIVAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether an unshown bindless slot resolved by `ensure_sources` represents a genuine anomaly
+/// (`WARN`) rather than routine first-sight / slot-reuse bindless mirroring (`DEBUG`).
+#[inline]
+fn should_warn_bake_miss(now: bool, covered: bool, evicted: bool) -> bool {
+    !now || covered || evicted
+}
+
 /// The heap-indexing work a scan's indices came from, for its counters and logs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Work {
@@ -6258,8 +6272,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 continue;
             };
+            let Some((record, mir, key, placed)) =
+                self.resolve_live_texture_slot(heap, index, rec, key, placed)
+            else {
+                if verify_fast
+                    && let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len())
+                {
+                    dense.set(index, EnsureFastSlot::Empty);
+                }
+                memo_missed += u64::from(memoed);
+                if memo.is_some() {
+                    self.ensure_memo.remove(&(heap.start, index));
+                }
+                continue;
+            };
             found.textures += 1;
-            let (record, mir) = self.host.entry_mirror_status(heap, index, Some(key));
             if verify_fast
                 && let Some((p1_rec, None)) = fast_skips.get(&index)
                 && crate::native::host::same_record(p1_rec, &record)
@@ -6275,53 +6302,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 && mir == "mir=ok";
             if !shown {
                 would_change = true;
-                found.null += 1;
-                let covered = self.host.is_covered(key);
-                let evicted = self.host.is_evicted(key);
-                self.make_for_heap_read(key, placed);
-                // Bindless heap-indexed slots outside Root::Table spans are never visited by
-                // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
-                // so draws/dispatches do not sample a stale prior descriptor forever, while
-                // leaving an existing live slot intact if `key` itself could not be realized.
-                // Likewise never wipe an un-realizable `mir=ver_stale` slot into `mir=none`.
-                let skip_stale_mirror = self.host.texture_at(key).is_none()
-                    && (mir == "mir=ver_stale"
-                        || (mir == "mir=rec_stale" && !covered && !evicted && !shows_key));
-                let now = if skip_stale_mirror {
-                    false
-                } else {
-                    self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
-                };
-                found.made += usize::from(now);
-                found.still_null += usize::from(!now);
-                let n = bake[2].fetch_add(1, Relaxed);
-                if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
-                    tracing::warn!(
-                        pipeline,
-                        index,
-                        key = format!("{key:#x}"),
-                        placed = placed.is_some(),
-                        covered,
-                        evicted,
-                        mir,
-                        shown_now = now,
-                        null_sources = n + 1,
-                        "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
-                    );
-                } else if n < 64 || n.is_power_of_two() {
-                    tracing::warn!(
-                        pipeline,
-                        index,
-                        key = format!("{key:#x}"),
-                        placed = placed.is_some(),
-                        covered,
-                        evicted,
-                        mir,
-                        shown_now = now,
-                        null_sources = n + 1,
-                        "a heap-indexed draw names a texture its entry did not show: made again before the draw"
-                    );
-                }
+                let _ = self.ensure_unshown_source(
+                    heap, index, key, placed, mir, shows_key, pipeline, work, &mut found,
+                );
             }
             let owner = self.owner_of(key);
             let owner = self.sharing_object(owner).unwrap_or(owner);
@@ -6647,61 +6630,25 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                 }
             }
+            #[cfg(test)]
+            tests::AFTER_MISS_DECODE.with(|f| f.borrow_mut().as_mut().map(|f| f()));
             for (index, record, key, placed) in tex_slow.drain(..) {
+                let Some((record, mir, key, placed)) =
+                    self.resolve_live_texture_slot(heap, index, record, key, placed)
+                else {
+                    if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
+                        dense.set(index, EnsureFastSlot::Empty);
+                    }
+                    continue;
+                };
                 found.textures += 1;
-                let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
                 let shows_key = heap.shows_at(index) == Some(key);
                 let has_tex = self.host.texture_at(key).is_some();
                 let shown = shows_key && has_tex && mir == "mir=ok";
                 let shows_key = if !shown {
-                    found.null += 1;
-                    let covered = self.host.is_covered(key);
-                    let evicted = self.host.is_evicted(key);
-                    self.make_for_heap_read(key, placed);
-                    // Bindless heap-indexed slots outside Root::Table spans are never visited by
-                    // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
-                    // so draws/dispatches do not sample a stale prior descriptor forever, while
-                    // leaving an existing live slot intact if `key` itself could not be realized.
-                    // Likewise never wipe an un-realizable `mir=ver_stale` slot into `mir=none`.
-                    let skip_stale_mirror = self.host.texture_at(key).is_none()
-                        && (mir == "mir=ver_stale"
-                            || (mir == "mir=rec_stale" && !covered && !evicted && !shows_key));
-                    let now = if skip_stale_mirror {
-                        false
-                    } else {
-                        self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
-                    };
-                    found.made += usize::from(now);
-                    found.still_null += usize::from(!now);
-                    let n = bake[2].fetch_add(1, Relaxed);
-                    if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
-                        tracing::warn!(
-                            pipeline,
-                            index,
-                            key = format!("{key:#x}"),
-                            placed = placed.is_some(),
-                            covered,
-                            evicted,
-                            mir,
-                            shown_now = now,
-                            null_sources = n + 1,
-                            "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
-                        );
-                    } else if n < 64 || n.is_power_of_two() {
-                        tracing::warn!(
-                            pipeline,
-                            index,
-                            key = format!("{key:#x}"),
-                            placed = placed.is_some(),
-                            covered,
-                            evicted,
-                            mir,
-                            shown_now = now,
-                            null_sources = n + 1,
-                            "a heap-indexed draw names a texture its entry did not show: made again before the draw"
-                        );
-                    }
-                    now
+                    self.ensure_unshown_source(
+                        heap, index, key, placed, mir, shows_key, pipeline, work, &mut found,
+                    )
                 } else {
                     true
                 };
@@ -6805,6 +6752,170 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             );
         }
         found
+    }
+
+    /// Re-decodes `heap[index]` if title CPU concurrently rewrote the slot between the initial
+    /// record load and `entry_mirror_status`. Returns `None` when the rewritten slot no longer
+    /// names a non-null texture view; otherwise returns `(live_record, mir, key, placed)` for the
+    /// live descriptor so `make_for_heap_read` + `mirror_index` realize and mirror the current
+    /// texture rather than racing into a spurious `still_null`.
+    fn resolve_live_texture_slot(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        decoded_rec: [u8; 12],
+        key: usize,
+        placed: Option<(u64, [u32; 14])>,
+    ) -> Option<([u8; 12], &'static str, usize, Option<(u64, [u32; 14])>)> {
+        let (live_rec, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+        if crate::native::host::same_record(&live_rec, &decoded_rec) {
+            return Some((live_rec, mir, key, placed));
+        }
+        if &live_rec[..4] != b"vVIE" || is_direct_guest(&live_rec) {
+            return None;
+        }
+        let shown = crate::native::host::NativeHost::<B>::records_shown(&[live_rec])
+            .into_iter()
+            .next()
+            .flatten()?;
+        let (new_key, new_placed) = crate::native::host::NativeHost::<B>::shown_texture(shown)
+            .filter(|(_, p)| p.is_none_or(|(addr, _)| addr != 0))?;
+        let (_, mir2) = self.host.entry_mirror_status(heap, index, Some(new_key));
+        Some((live_rec, mir2, new_key, new_placed))
+    }
+
+    /// Realizes and mirrors an unshown bindless texture slot before a draw or dispatch runs,
+    /// shared by both `FastMode::On` and `FastMode::Off`/`Verify` paths.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_unshown_source(
+        &mut self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        key: usize,
+        placed: Option<(u64, [u32; 14])>,
+        mir: &'static str,
+        shows_key: bool,
+        pipeline: &str,
+        work: Work,
+        found: &mut Sources,
+    ) -> bool {
+        found.null += 1;
+        let covered = self.host.is_covered(key);
+        let evicted = self.host.is_evicted(key);
+        self.make_for_heap_read(key, placed);
+        // Bindless heap-indexed slots outside Root::Table spans are never visited by
+        // `batch_tables`; re-mirror `mir=rec_stale` once `key` is realized on the host
+        // so draws/dispatches do not sample a stale prior descriptor forever, while
+        // leaving an existing live slot intact if `key` itself could not be realized.
+        // Likewise never wipe an un-realizable `mir=ver_stale` slot into `mir=none`.
+        let skip_stale_mirror = self.host.texture_at(key).is_none()
+            && (mir == "mir=ver_stale"
+                || (mir == "mir=rec_stale" && !covered && !evicted && !shows_key));
+        let now = if skip_stale_mirror {
+            false
+        } else {
+            self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
+        };
+        found.made += usize::from(now);
+        found.still_null += usize::from(!now);
+        let n = work.counters()[2].fetch_add(1, Relaxed);
+        let wi = usize::from(work == Work::Dispatches);
+        if !now {
+            let w = BAKE_WARN_FAIL[wi].fetch_add(1, Relaxed);
+            if w < 64 || w.is_power_of_two() {
+                if work == Work::Dispatches {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = false,
+                        null_sources = n + 1,
+                        still_null_warn = w + 1,
+                        "a heap-indexed dispatch names a texture its entry did not show: still null before the dispatch"
+                    );
+                } else {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = false,
+                        null_sources = n + 1,
+                        still_null_warn = w + 1,
+                        "a heap-indexed draw names a texture its entry did not show: still null before the draw"
+                    );
+                }
+            }
+        } else if should_warn_bake_miss(now, covered, evicted) {
+            let w = BAKE_WARN_REVIVAL[wi].fetch_add(1, Relaxed);
+            if w < 64 || w.is_power_of_two() {
+                if work == Work::Dispatches {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = true,
+                        null_sources = n + 1,
+                        revivals = w + 1,
+                        "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
+                    );
+                } else {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = true,
+                        null_sources = n + 1,
+                        revivals = w + 1,
+                        "a heap-indexed draw names a texture its entry did not show: made again before the draw"
+                    );
+                }
+            }
+        } else if n < 64 || n.is_power_of_two() {
+            if work == Work::Dispatches {
+                tracing::debug!(
+                    pipeline,
+                    index,
+                    key = format!("{key:#x}"),
+                    placed = placed.is_some(),
+                    covered,
+                    evicted,
+                    mir,
+                    shown_now = true,
+                    null_sources = n + 1,
+                    "a heap-indexed dispatch mirrored a bindless texture before the dispatch"
+                );
+            } else {
+                tracing::debug!(
+                    pipeline,
+                    index,
+                    key = format!("{key:#x}"),
+                    placed = placed.is_some(),
+                    covered,
+                    evicted,
+                    mir,
+                    shown_now = true,
+                    null_sources = n + 1,
+                    "a heap-indexed draw mirrored a bindless texture before the draw"
+                );
+            }
+        }
+        now
     }
 
     /// Whether `[address, address + size)` overlaps any live GPU-written or render-target texture
@@ -9829,5 +9940,155 @@ mod tests {
         crate::descriptor::forget(stale_key);
         crate::descriptor::forget(un_key);
         drop((tex_mem, slots));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_sources_classifies_routine_bindless_mirrors_vs_warnings_and_handles_concurrent_rewrite() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::Swizzle;
+
+        // 1. Pure classification contract: only failures (`!now`) and budget/covered revivals warn.
+        assert!(!should_warn_bake_miss(true, false, false));
+        assert!(should_warn_bake_miss(false, false, false));
+        assert!(should_warn_bake_miss(true, true, false));
+        assert!(should_warn_bake_miss(true, false, true));
+        assert!(should_warn_bake_miss(false, true, true));
+
+        let mut t = Title::new(Recording::default(), Default::default());
+        let memory = vec![0u32; 8192];
+        let base = memory.as_ptr() as u64;
+        let tex_a = crate::resource::test_texture_at(base, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let tex_b =
+            crate::resource::test_texture_at(base + 2048, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let tex_c =
+            crate::resource::test_texture_at(base + 4096, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let (key_a, key_b, key_c) = (tex_a as usize, tex_b as usize, tex_c as usize);
+        t.host.register_texture(key_a, &Rc::new(101));
+        t.host.register_texture(key_b, &Rc::new(102));
+        t.host.register_texture(key_c, &Rc::new(103));
+
+        let slots = vec![0u32; 8 * 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+        let (idx, handle) = (4usize, start + 4 * 32);
+
+        // 2. Routine first-sight `mir=none` and slot-reuse `mir=rec_stale` across Draws/Dispatches
+        //    and FastMode::On/Off must mirror cleanly with zero failure or revival warnings.
+        let fail_before = [BAKE_WARN_FAIL[0].load(Relaxed), BAKE_WARN_FAIL[1].load(Relaxed)];
+        let rev_before = [BAKE_WARN_REVIVAL[0].load(Relaxed), BAKE_WARN_REVIVAL[1].load(Relaxed)];
+
+        crate::descriptor::record(handle, View::Shader(key_a, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, idx, Some(key_a)).1, "mir=none");
+        let r1 = t.ensure_sources_with_fast(&heap, &[idx], "routine_none", 1, Work::Draws, None, FastMode::On);
+        assert_eq!((r1.made, r1.still_null), (1, 0));
+        assert_eq!(heap.shows_at(idx), Some(key_a));
+
+        crate::descriptor::record(handle, View::Shader(key_b, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, idx, Some(key_b)).1, "mir=rec_stale");
+        let r2 = t.ensure_sources_with_fast(&heap, &[idx], "routine_rec", 1, Work::Dispatches, None, FastMode::On);
+        assert_eq!((r2.made, r2.still_null), (1, 0));
+        assert_eq!(heap.shows_at(idx), Some(key_b));
+
+        crate::descriptor::record(handle, View::Shader(key_c, None));
+        assert_eq!(t.host.entry_mirror_status(&heap, idx, Some(key_c)).1, "mir=rec_stale");
+        let r3 = t.ensure_sources_with_fast(&heap, &[idx], "routine_off", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!((r3.made, r3.still_null), (1, 0));
+        assert_eq!(heap.shows_at(idx), Some(key_c));
+
+        assert_eq!(
+            [BAKE_WARN_FAIL[0].load(Relaxed), BAKE_WARN_FAIL[1].load(Relaxed)],
+            fail_before,
+            "routine mir=none / mir=rec_stale mirrors must not increment failure warning counter"
+        );
+        assert_eq!(
+            [BAKE_WARN_REVIVAL[0].load(Relaxed), BAKE_WARN_REVIVAL[1].load(Relaxed)],
+            rev_before,
+            "routine mir=none / mir=rec_stale mirrors must not increment revival warning counter"
+        );
+
+        // 3. Real failure (`still_null`) increments `BAKE_WARN_FAIL`; evicted revival increments
+        //    `BAKE_WARN_REVIVAL`.
+        let fail_slot = 5usize;
+        let words_a = crate::resource::texture_desc(tex_a).unwrap();
+        let mut unmapped_srv = [0u32; 16];
+        // Unmapped non-zero VA: decodes as a placed texture but cannot be realized -> `still_null == 1`.
+        let unmapped_va = 0x1_0000u64;
+        unmapped_srv[10] = unmapped_va as u32;
+        unmapped_srv[11] = (unmapped_va >> 32) as u32;
+        crate::descriptor::record(
+            start + fail_slot as u64 * 32,
+            View::Placed(false, words_a, unmapped_srv),
+        );
+        let bad = t.ensure_sources_with_fast(&heap, &[fail_slot], "fail_warn", 1, Work::Draws, None, FastMode::On);
+        assert_eq!(bad.still_null, 1);
+        assert_eq!(
+            BAKE_WARN_FAIL[0].load(Relaxed),
+            fail_before[0] + 1,
+            "still_null must increment dedicated BAKE_WARN_FAIL counter"
+        );
+
+        let ev_slot = 6usize;
+        let ev_handle = start + ev_slot as u64 * 32;
+        let info_a = crate::resource::placed_info(base, &words_a).unwrap();
+        t.host.evict_texture(key_a);
+        t.pending.insert(key_a, info_a);
+        crate::descriptor::record(ev_handle, View::Shader(key_a, None));
+        assert!(t.host.is_evicted(key_a));
+        let revived = t.ensure_sources_with_fast(&heap, &[ev_slot], "revive_warn", 1, Work::Dispatches, None, FastMode::On);
+        assert_eq!((revived.made, revived.still_null), (1, 0));
+        assert_eq!(heap.shows_at(ev_slot), Some(key_a));
+        assert_eq!(
+            BAKE_WARN_REVIVAL[1].load(Relaxed),
+            rev_before[1] + 1,
+            "evicted revival must increment dedicated BAKE_WARN_REVIVAL counter"
+        );
+
+        // 4. Concurrent title rewrite between initial decode and `entry_mirror_status`:
+        //    both FastMode::On and FastMode::Off must realize/mirror the newly-written live
+        //    texture without emitting a spurious `still_null`.
+        let scratch = [0u32; 8];
+        crate::descriptor::record(scratch.as_ptr() as u64, View::Shader(key_b, None));
+        let rec_b = crate::native::host::record_at(scratch.as_ptr() as u64);
+        crate::descriptor::record(scratch.as_ptr() as u64, View::Constant(base + 0x200, 256));
+        let rec_cbv = crate::native::host::record_at(scratch.as_ptr() as u64);
+
+        for mode in [FastMode::On, FastMode::Off] {
+            let race_idx = 7usize;
+            let race_handle = start + race_idx as u64 * 32;
+            heap.mirrored.borrow_mut().remove(&race_idx);
+            heap.images.borrow_mut().of.remove(&race_idx);
+            crate::descriptor::record(race_handle, View::Shader(key_c, None));
+            AFTER_MISS_DECODE.with(|f| {
+                *f.borrow_mut() = Some(Box::new(move || {
+                    // SAFETY: `race_handle` is a live 32-byte slot of `slots`.
+                    unsafe { (race_handle as *mut [u8; 12]).write_volatile(rec_b) };
+                }));
+            });
+            let raced = t.ensure_sources_with_fast(&heap, &[race_idx], "race_tex", 1, Work::Draws, None, mode);
+            AFTER_MISS_DECODE.with(|f| *f.borrow_mut() = None);
+            assert_eq!(raced.still_null, 0, "concurrent rewrite to live texture must not emit still_null (mode={mode:?})");
+            assert_eq!(raced.made, 1, "concurrent rewrite must mirror the new live texture (mode={mode:?})");
+            assert_eq!(heap.shows_at(race_idx), Some(key_b), "slot must show newly written key_b (mode={mode:?})");
+
+            // Concurrent rewrite from texture to non-texture CBV must bail cleanly without still_null.
+            heap.mirrored.borrow_mut().remove(&race_idx);
+            heap.images.borrow_mut().of.remove(&race_idx);
+            crate::descriptor::record(race_handle, View::Shader(key_c, None));
+            AFTER_MISS_DECODE.with(|f| {
+                *f.borrow_mut() = Some(Box::new(move || {
+                    // SAFETY: `race_handle` is a live 32-byte slot of `slots`.
+                    unsafe { (race_handle as *mut [u8; 12]).write_volatile(rec_cbv) };
+                }));
+            });
+            let raced_cbv = t.ensure_sources_with_fast(&heap, &[race_idx], "race_cbv", 1, Work::Draws, None, mode);
+            AFTER_MISS_DECODE.with(|f| *f.borrow_mut() = None);
+            assert_eq!((raced_cbv.textures, raced_cbv.still_null), (0, 0), "concurrent rewrite to non-texture must skip cleanly (mode={mode:?})");
+        }
+
+        crate::descriptor::forget(key_a);
+        crate::descriptor::forget(key_b);
+        crate::descriptor::forget(key_c);
+        drop((memory, slots, scratch));
     }
 }
