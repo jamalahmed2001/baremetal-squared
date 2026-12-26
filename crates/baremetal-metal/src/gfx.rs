@@ -2278,6 +2278,11 @@ impl Texture {
     }
 
     #[cfg(test)]
+    pub(crate) fn gpu_id_for_test(&self) -> u64 {
+        self.gpu_id
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_raw_for_test(
         tex: Retained<ProtocolObject<dyn MTLTexture>>,
         format: Format,
@@ -7362,6 +7367,209 @@ fn ensure_compute_enc_mtl4(
     Ok((enc, emitted_aliasing))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineColorClearCheck {
+    FlagOff,
+    NotZeroDraw,
+    DepthOrStencil,
+    NoShaderWrite,
+    UnsupportedFmtOrType,
+    Eligible,
+}
+
+/// Classify a `Pass::Render` for opt-in Metal 4 inline compute color clearing
+/// (`BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`).
+pub(crate) fn classify_inline_color_clear_mtl4(
+    rp: &RenderPass<'_, Metal>,
+) -> InlineColorClearCheck {
+    if !crate::mtl4::mtl4_inline_color_clears_enabled() {
+        return InlineColorClearCheck::FlagOff;
+    }
+    if !rp.draws.is_empty() {
+        return InlineColorClearCheck::NotZeroDraw;
+    }
+    if rp.depth.is_some() {
+        return InlineColorClearCheck::DepthOrStencil;
+    }
+    if rp.color.is_empty() || rp.color.len() > 8 {
+        return InlineColorClearCheck::UnsupportedFmtOrType;
+    }
+    let mut any_no_write = false;
+    let mut any_unsupported = false;
+    for c in &rp.color {
+        if !c.texture.can_write {
+            any_no_write = true;
+            continue;
+        }
+        let m = &c.texture.meta;
+        let type_ok = match m.ty {
+            MTLTextureType::Type2D => c.texture.target_layers <= 1,
+            MTLTextureType::Type2DArray => {
+                m.array_length > 0 && c.texture.target_layers.max(1) <= m.array_length
+            }
+            _ => false,
+        };
+        if c.clear.is_none()
+            || c.texture.gpu_id == 0
+            || m.sample_count != 1
+            || !type_ok
+            || m.width == 0
+            || m.height == 0
+            || crate::mtl4::inline_clear_value_kind(m.mtl_format).is_none()
+        {
+            any_unsupported = true;
+        }
+    }
+    if any_no_write {
+        InlineColorClearCheck::NoShaderWrite
+    } else if any_unsupported {
+        InlineColorClearCheck::UnsupportedFmtOrType
+    } else {
+        InlineColorClearCheck::Eligible
+    }
+}
+
+/// True when `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1` and `rp` is a 0-draw `can_write == true`
+/// color-only clear pass eligible for inline Metal 4 compute clearing.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn can_inline_color_clear_mtl4(rp: &RenderPass<'_, Metal>) -> bool {
+    classify_inline_color_clear_mtl4(rp) == InlineColorClearCheck::Eligible
+}
+
+/// Encode an eligible 0-draw color-only clear pass on `MTL4ComputeCommandEncoder` without
+/// opening a render encoder. Returns `Ok(Some(dispatched))` when inlined, `Ok(None)` if
+/// pipeline compilation failed (caller falls back to the 0-draw render pass), or `Err(())`
+/// on encoder/TLAB failure.
+fn encode_inline_color_clears_mtl4(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
+    batch: &mut crate::mtl4::OpenBatch,
+    args: *mut std::ffi::c_void,
+    rp: &RenderPass<'_, Metal>,
+    prep: &PreparedRender,
+) -> Result<Option<u64>, ()> {
+    if prep.rt_size.0 == 0 || prep.rt_size.1 == 0 {
+        return Ok(None);
+    }
+    let psos_cell = mtl4.inline_clear_psos_cell();
+    let psos = match psos_cell.get_or_init(|| crate::mtl4::InlineClearPsos::compile(dev)) {
+        Ok(psos) => psos,
+        Err(err) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(%err, "metal4: inline color clear PSO compile failed; falling back to render pass");
+            });
+            return Ok(None);
+        }
+    };
+
+    let any_stored = rp.color.iter().enumerate().any(|(i, _)| {
+        prep.colors[i].as_ref().is_some_and(|a| {
+            a.load_action == MTLLoadAction::Clear && a.store_action == MTLStoreAction::Store
+        })
+    });
+    if !any_stored {
+        return Ok(Some(0));
+    }
+
+    let needs_pre_alias =
+        batch.enc_all_stages != 0 || batch.pending_queue_stages != 0 || rp.barrier_before;
+    let (enc, _) = ensure_compute_enc_mtl4(
+        mtl4,
+        batch,
+        crate::mtl4::STAGE_DISPATCH,
+        needs_pre_alias,
+    )?;
+
+    let mut dispatched: u64 = 0;
+    let mut last_kernel: Option<crate::mtl4::InlineClearKernel> = None;
+    let mut seen_roots = [0usize; 8];
+    let mut seen_root_len = 0usize;
+
+    for (i, c) in rp.color.iter().enumerate() {
+        let Some(att) = prep.colors[i].as_ref() else {
+            continue;
+        };
+        if att.load_action != MTLLoadAction::Clear || att.store_action != MTLStoreAction::Store {
+            continue;
+        }
+        let m = &c.texture.meta;
+        let kind = crate::mtl4::inline_clear_value_kind(m.mtl_format).ok_or(())?;
+        let kernel = crate::mtl4::InlineClearKernel::select(m.ty, kind).ok_or(())?;
+        let root = if c.texture.root_ptr != 0 {
+            c.texture.root_ptr
+        } else {
+            Retained::as_ptr(&c.texture.tex) as *const () as usize
+        };
+        if seen_roots[..seen_root_len].contains(&root) {
+            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                enc,
+                crate::mtl4::STAGE_DISPATCH,
+                crate::mtl4::STAGE_DISPATCH,
+            );
+        } else if seen_root_len < seen_roots.len() {
+            seen_roots[seen_root_len] = root;
+            seen_root_len += 1;
+        }
+
+        let pso = psos.get(kernel);
+        let pso_key = Retained::as_ptr(pso) as *const () as usize;
+        if batch.seen_retained.insert(pso_key) {
+            // SAFETY: `MTLComputePipelineState` protocol object is an `AnyObject`.
+            let any: Retained<objc2::runtime::AnyObject> =
+                unsafe { Retained::cast_unchecked(pso.clone()) };
+            mtl4.retain_for_active_slot(any);
+        }
+        if last_kernel != Some(kernel) {
+            crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
+            last_kernel = Some(kernel);
+        }
+
+        let width = prep.rt_size.0.min(m.width);
+        let height = prep.rt_size.1.min(m.height);
+        let layers = if m.ty == MTLTextureType::Type2DArray {
+            prep.layers.max(1).min(m.array_length)
+        } else {
+            1
+        };
+        let clear_args = crate::mtl4::InlineClearArgs::from_clear_color(
+            c.texture.gpu_id,
+            width as u32,
+            height as u32,
+            layers as u32,
+            kind,
+            att.clear_color,
+        );
+        let args_gpu = mtl4
+            .tlab_copy_or_overflow(pod_bytes(&clear_args))
+            .ok_or(())?;
+        crate::mtl4::Mtl4Queue::arg_set_address(args, args_gpu, 0);
+        crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+        crate::mtl4::Mtl4Queue::dispatch_direct(
+            enc,
+            [width.div_ceil(8), height.div_ceil(8), layers],
+            [8, 8, 1],
+        );
+        dispatched += 1;
+    }
+
+    // Flush AGX Texture L1 for both subsequent compute dispatches in this open encoder
+    // and any later render/compute encoder (`pending_aliasing = true`).
+    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+        enc,
+        crate::mtl4::STAGE_DISPATCH,
+        crate::mtl4::STAGE_DISPATCH,
+    );
+    batch.pending_aliasing = true;
+    batch.pending_queue_render_only = false;
+    batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+    batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+    batch.cb_last_stages |= batch.enc_all_stages;
+    batch.cb_ended_render_only = false;
+    batch.unbarriered_render_roots.clear();
+    Ok(Some(dispatched))
+}
+
 pub(super) struct Mtl4ExecContext<'a> {
     pub(super) dev: &'a ProtocolObject<dyn MTLDevice>,
     pub(super) default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
@@ -8241,6 +8449,42 @@ pub(super) fn execute_mtl4_submission(
                         continue;
                     };
                     if rp.draws.is_empty() {
+                        if crate::mtl4::mtl4_inline_color_clears_enabled() {
+                            match classify_inline_color_clear_mtl4(rp) {
+                                InlineColorClearCheck::Eligible => {
+                                    if let Some(dispatched) = encode_inline_color_clears_mtl4(
+                                        ctx.dev, &mut mtl4, &mut batch, args, rp, &prep,
+                                    )? {
+                                        crate::mtl4::note_mtl4_inline_clear_outcome(
+                                            crate::mtl4::InlineClearOutcome::Inlined,
+                                        );
+                                        compute_dispatches_count += dispatched;
+                                        clear_passes_count += 1;
+                                        continue;
+                                    }
+                                    crate::mtl4::note_mtl4_inline_clear_outcome(
+                                        crate::mtl4::InlineClearOutcome::UnsupportedFmtOrType,
+                                    );
+                                }
+                                InlineColorClearCheck::DepthOrStencil => {
+                                    crate::mtl4::note_mtl4_inline_clear_outcome(
+                                        crate::mtl4::InlineClearOutcome::DepthOrStencil,
+                                    );
+                                }
+                                InlineColorClearCheck::NoShaderWrite => {
+                                    crate::mtl4::note_mtl4_inline_clear_outcome(
+                                        crate::mtl4::InlineClearOutcome::NoShaderWrite,
+                                    );
+                                }
+                                InlineColorClearCheck::UnsupportedFmtOrType => {
+                                    crate::mtl4::note_mtl4_inline_clear_outcome(
+                                        crate::mtl4::InlineClearOutcome::UnsupportedFmtOrType,
+                                    );
+                                }
+                                InlineColorClearCheck::FlagOff
+                                | InlineColorClearCheck::NotZeroDraw => {}
+                            }
+                        }
                         // Fast path for 0-draw (clear-only) render passes: skip gate hoisting/collection,
                         // UAV/indirect scans, and draw encoder setup while preserving exact barrier semantics.
                         if let Some(cenc) = batch.open_compute_enc.take() {

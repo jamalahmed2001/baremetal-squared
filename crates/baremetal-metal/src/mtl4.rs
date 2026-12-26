@@ -156,6 +156,7 @@ thread_local! {
     static FORCE_MTL4_BATCH_KEEP_FILLS: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_HOIST_RENDER_GATES: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_RENDER_DISJOINT_DEFER: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_INLINE_COLOR_CLEARS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -191,6 +192,12 @@ pub(crate) fn set_mtl4_hoist_render_gates_for_test(on: Option<bool>) {
 #[allow(dead_code)]
 pub(crate) fn set_mtl4_render_disjoint_defer_for_test(on: Option<bool>) {
     FORCE_MTL4_RENDER_DISJOINT_DEFER.with(|c| c.set(on));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_mtl4_inline_color_clears_for_test(on: Option<bool>) {
+    FORCE_MTL4_INLINE_COLOR_CLEARS.with(|c| c.set(on));
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -532,6 +539,303 @@ pub(crate) fn mtl4_render_disjoint_defer_enabled() -> bool {
     ov.unwrap_or(false)
 }
 
+/// `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`: opt-in inline Metal 4 compute clears for 0-draw
+/// `can_write == true` color-only render passes (default OFF; flag-off is a complete no-op).
+pub(crate) fn mtl4_inline_color_clears_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_INLINE_COLOR_CLEARS.with(|c| c.get()) {
+        return on;
+    }
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("BAREMETAL_MTL4_INLINE_COLOR_CLEARS")
+            .ok()
+            .as_deref()
+        {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(false)
+}
+
+/// Diagnostic breakdown of 0-draw render passes when `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineClearOutcome {
+    Inlined = 0,
+    DepthOrStencil = 1,
+    NoShaderWrite = 2,
+    UnsupportedFmtOrType = 3,
+}
+
+static MTL4_INLINE_CLEAR_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MTL4_INLINE_CLEAR_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Record one 0-draw render pass outcome and log a breakdown once every 4,096 passes.
+pub(crate) fn note_mtl4_inline_clear_outcome(outcome: InlineClearOutcome) {
+    MTL4_INLINE_CLEAR_COUNTS[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    let total = MTL4_INLINE_CLEAR_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    if total & 4095 == 0 {
+        tracing::info!(
+            total,
+            inlined = MTL4_INLINE_CLEAR_COUNTS[InlineClearOutcome::Inlined as usize]
+                .load(Ordering::Relaxed),
+            depth_or_stencil =
+                MTL4_INLINE_CLEAR_COUNTS[InlineClearOutcome::DepthOrStencil as usize]
+                    .load(Ordering::Relaxed),
+            no_shader_write = MTL4_INLINE_CLEAR_COUNTS[InlineClearOutcome::NoShaderWrite as usize]
+                .load(Ordering::Relaxed),
+            unsupported_fmt_or_type = MTL4_INLINE_CLEAR_COUNTS
+                [InlineClearOutcome::UnsupportedFmtOrType as usize]
+                .load(Ordering::Relaxed),
+            "metal4: inline color clear 0-draw summary"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn inline_clear_counts_for_test() -> [u64; 4] {
+    std::array::from_fn(|i| MTL4_INLINE_CLEAR_COUNTS[i].load(Ordering::Relaxed))
+}
+
+/// Value domain for inline Metal 4 compute color clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineClearValueKind {
+    Float,
+    Uint,
+    Sint,
+}
+
+/// Kernel variant selector for inline Metal 4 compute color clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineClearKernel {
+    D2Float,
+    D2Uint,
+    D2Sint,
+    D2ArrayFloat,
+    D2ArrayUint,
+    D2ArraySint,
+}
+
+impl InlineClearKernel {
+    #[inline]
+    pub(crate) fn select(ty: MTLTextureType, kind: InlineClearValueKind) -> Option<Self> {
+        match (ty, kind) {
+            (MTLTextureType::Type2D, InlineClearValueKind::Float) => Some(Self::D2Float),
+            (MTLTextureType::Type2D, InlineClearValueKind::Uint) => Some(Self::D2Uint),
+            (MTLTextureType::Type2D, InlineClearValueKind::Sint) => Some(Self::D2Sint),
+            (MTLTextureType::Type2DArray, InlineClearValueKind::Float) => Some(Self::D2ArrayFloat),
+            (MTLTextureType::Type2DArray, InlineClearValueKind::Uint) => Some(Self::D2ArrayUint),
+            (MTLTextureType::Type2DArray, InlineClearValueKind::Sint) => Some(Self::D2ArraySint),
+            _ => None,
+        }
+    }
+}
+
+/// Classify a non-sRGB color `MTLPixelFormat` into its inline compute clear value domain.
+/// Returns `None` for sRGB, depth/stencil, compressed, or unsupported formats.
+pub(crate) fn inline_clear_value_kind(format: MTLPixelFormat) -> Option<InlineClearValueKind> {
+    match format {
+        MTLPixelFormat::R8Unorm
+        | MTLPixelFormat::RG8Unorm
+        | MTLPixelFormat::RGBA8Unorm
+        | MTLPixelFormat::BGRA8Unorm
+        | MTLPixelFormat::R16Float
+        | MTLPixelFormat::RG16Float
+        | MTLPixelFormat::RGBA16Float
+        | MTLPixelFormat::R16Unorm
+        | MTLPixelFormat::RG16Unorm
+        | MTLPixelFormat::RGBA16Unorm
+        | MTLPixelFormat::R32Float
+        | MTLPixelFormat::RG32Float
+        | MTLPixelFormat::RGBA32Float
+        | MTLPixelFormat::RG11B10Float
+        | MTLPixelFormat::RGB10A2Unorm
+        | MTLPixelFormat::R8Snorm
+        | MTLPixelFormat::RG8Snorm
+        | MTLPixelFormat::RGBA8Snorm
+        | MTLPixelFormat::R16Snorm
+        | MTLPixelFormat::RG16Snorm
+        | MTLPixelFormat::RGBA16Snorm => Some(InlineClearValueKind::Float),
+
+        MTLPixelFormat::R8Uint
+        | MTLPixelFormat::RG8Uint
+        | MTLPixelFormat::RGBA8Uint
+        | MTLPixelFormat::R16Uint
+        | MTLPixelFormat::RG16Uint
+        | MTLPixelFormat::RGBA16Uint
+        | MTLPixelFormat::R32Uint
+        | MTLPixelFormat::RG32Uint
+        | MTLPixelFormat::RGBA32Uint
+        | MTLPixelFormat::RGB10A2Uint => Some(InlineClearValueKind::Uint),
+
+        MTLPixelFormat::R8Sint
+        | MTLPixelFormat::RG8Sint
+        | MTLPixelFormat::RGBA8Sint
+        | MTLPixelFormat::R16Sint
+        | MTLPixelFormat::RG16Sint
+        | MTLPixelFormat::RGBA16Sint
+        | MTLPixelFormat::R32Sint
+        | MTLPixelFormat::RG32Sint
+        | MTLPixelFormat::RGBA32Sint => Some(InlineClearValueKind::Sint),
+
+        _ => None,
+    }
+}
+
+/// 48-byte TLAB argument payload matching MSL `ClearArgs*` (`texture2d*` = 8-byte `MTLResourceID`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub(crate) struct InlineClearArgs {
+    pub(crate) tex_gpu_id: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) val: [u32; 4],
+    pub(crate) layers: u32,
+    pub(crate) _pad: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<InlineClearArgs>() == 48);
+
+impl InlineClearArgs {
+    #[inline]
+    pub(crate) fn from_clear_color(
+        tex_gpu_id: u64,
+        width: u32,
+        height: u32,
+        layers: u32,
+        kind: InlineClearValueKind,
+        c: MTLClearColor,
+    ) -> Self {
+        let val = match kind {
+            InlineClearValueKind::Float => [
+                (c.red as f32).to_bits(),
+                (c.green as f32).to_bits(),
+                (c.blue as f32).to_bits(),
+                (c.alpha as f32).to_bits(),
+            ],
+            InlineClearValueKind::Uint => [
+                c.red as u32,
+                c.green as u32,
+                c.blue as u32,
+                c.alpha as u32,
+            ],
+            InlineClearValueKind::Sint => [
+                (c.red as i32) as u32,
+                (c.green as i32) as u32,
+                (c.blue as i32) as u32,
+                (c.alpha as i32) as u32,
+            ],
+        };
+        Self {
+            tex_gpu_id,
+            width,
+            height,
+            val,
+            layers,
+            _pad: [0; 3],
+        }
+    }
+}
+
+const INLINE_CLEAR_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+#define DEF_CLEAR_2D(NAME, T, VEC) \
+struct Args_##NAME { \
+    texture2d<T, access::write> tex; \
+    uint width; \
+    uint height; \
+    VEC val; \
+    uint layers; \
+    uint _pad[3]; \
+}; \
+static_assert(sizeof(Args_##NAME) == 48, #NAME " args size"); \
+kernel void NAME(constant Args_##NAME &args [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) { \
+    if (gid.x >= args.width || gid.y >= args.height) return; \
+    args.tex.write(args.val, gid.xy); \
+}
+
+#define DEF_CLEAR_2D_ARRAY(NAME, T, VEC) \
+struct Args_##NAME { \
+    texture2d_array<T, access::write> tex; \
+    uint width; \
+    uint height; \
+    VEC val; \
+    uint layers; \
+    uint _pad[3]; \
+}; \
+static_assert(sizeof(Args_##NAME) == 48, #NAME " args size"); \
+kernel void NAME(constant Args_##NAME &args [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) { \
+    if (gid.x >= args.width || gid.y >= args.height || gid.z >= args.layers) return; \
+    args.tex.write(args.val, gid.xy, gid.z); \
+}
+
+DEF_CLEAR_2D(clear_2d_f4, float, float4)
+DEF_CLEAR_2D(clear_2d_u4, uint, uint4)
+DEF_CLEAR_2D(clear_2d_i4, int, int4)
+DEF_CLEAR_2D_ARRAY(clear_2d_array_f4, float, float4)
+DEF_CLEAR_2D_ARRAY(clear_2d_array_u4, uint, uint4)
+DEF_CLEAR_2D_ARRAY(clear_2d_array_i4, int, int4)
+"#;
+
+/// Lazily compiled inline Metal 4 compute color clear pipelines (shared per `MTLDevice`).
+pub(crate) struct InlineClearPsos {
+    d2_f4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    d2_u4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    d2_i4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    d2_array_f4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    d2_array_u4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    d2_array_i4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+}
+
+// SAFETY: `MTLComputePipelineState` is immutable and thread-safe once created.
+unsafe impl Send for InlineClearPsos {}
+unsafe impl Sync for InlineClearPsos {}
+
+impl InlineClearPsos {
+    pub(crate) fn compile(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Self, String> {
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(INLINE_CLEAR_MSL),
+                Some(&opts),
+            )
+            .map_err(|e| e.localizedDescription().to_string())?;
+        let make = |name: &str| -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+            let f = lib
+                .newFunctionWithName(&objc2_foundation::NSString::from_str(name))
+                .ok_or_else(|| format!("missing inline clear function {name}"))?;
+            dev.newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| e.localizedDescription().to_string())
+        };
+        Ok(Self {
+            d2_f4: make("clear_2d_f4")?,
+            d2_u4: make("clear_2d_u4")?,
+            d2_i4: make("clear_2d_i4")?,
+            d2_array_f4: make("clear_2d_array_f4")?,
+            d2_array_u4: make("clear_2d_array_u4")?,
+            d2_array_i4: make("clear_2d_array_i4")?,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, kernel: InlineClearKernel) -> &Retained<ProtocolObject<dyn MTLComputePipelineState>> {
+        match kernel {
+            InlineClearKernel::D2Float => &self.d2_f4,
+            InlineClearKernel::D2Uint => &self.d2_u4,
+            InlineClearKernel::D2Sint => &self.d2_i4,
+            InlineClearKernel::D2ArrayFloat => &self.d2_array_f4,
+            InlineClearKernel::D2ArrayUint => &self.d2_array_u4,
+            InlineClearKernel::D2ArraySint => &self.d2_array_i4,
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn submissions() -> u64 {
     MTL4_SUBMISSIONS.load(Ordering::Relaxed)
@@ -718,6 +1022,8 @@ pub(crate) struct Mtl4ExtraResidency {
         Retained<AnyObject>,
     )>,
     seen_evicted_gen: u64,
+    /// Shared lazy compute clear PSOs for `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`.
+    inline_clear_psos: Arc<OnceLock<Result<InlineClearPsos, String>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     extra_commits: u64,
     #[cfg(test)]
@@ -749,6 +1055,7 @@ impl Mtl4ExtraResidency {
             extra_entries: Vec::new(),
             retiring: Vec::new(),
             seen_evicted_gen: crate::metal::evicted_gen(),
+            inline_clear_psos: Arc::new(OnceLock::new()),
             extra_commits: 0,
             #[cfg(test)]
             prune_scans: 0,
@@ -1741,6 +2048,8 @@ pub(crate) struct Mtl4QueueInner {
     pooled_rpd_has_stencil: bool,
     pooled_rpd_layers: usize,
     pooled_rpd_default_samples: usize,
+    /// Device-shared lazy inline compute clear PSOs (`BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`).
+    inline_clear_psos: Arc<OnceLock<Result<InlineClearPsos, String>>>,
 }
 
 // SAFETY: Metal objects are usable across threads when externally synchronized via `Mutex`.
@@ -2065,13 +2374,14 @@ impl Mtl4QueueInner {
         let tlab_cpu_base = tlab.contents().as_ptr().cast::<u8>();
         let index_type_gpu_base = index_type_consts.gpuAddress();
         // TLAB + index_type_consts + device-wide sticky extra_set are attached ONCE to the MTL4 queue.
-        {
+        let inline_clear_psos = {
             let ex = extra.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*tlab_set));
                 bm_mtl4_queue_add_residency_set(queue_raw, as_void(ex.residency_set()));
             }
-        }
+            Arc::clone(&ex.inline_clear_psos)
+        };
         Some(Self {
             dev: dev.retain(),
             queue,
@@ -2121,7 +2431,14 @@ impl Mtl4QueueInner {
             pooled_rpd_has_stencil: false,
             pooled_rpd_layers: 0,
             pooled_rpd_default_samples: 0,
+            inline_clear_psos,
         })
+    }
+
+    /// Device-shared lazy inline compute color clear pipeline cache (no hot-path lock).
+    #[inline]
+    pub(crate) fn inline_clear_psos_cell(&self) -> Arc<OnceLock<Result<InlineClearPsos, String>>> {
+        Arc::clone(&self.inline_clear_psos)
     }
 
     /// Run `f` against the device-wide sticky `extra_ids` set under its leaf lock.
@@ -9855,5 +10172,899 @@ mod tests {
             "flushed CopyBufferToTexture -> CopyTexture must preserve texels, got {:?}",
             &out[..8]
         );
+    }
+
+    struct InlineClearFlagGuard(Option<bool>);
+    impl InlineClearFlagGuard {
+        fn set(on: Option<bool>) -> Self {
+            let prev = FORCE_MTL4_INLINE_COLOR_CLEARS.with(|c| c.replace(on));
+            Self(prev)
+        }
+    }
+    impl Drop for InlineClearFlagGuard {
+        fn drop(&mut self) {
+            set_mtl4_inline_color_clears_for_test(self.0);
+        }
+    }
+
+    #[test]
+    fn mtl4_inline_color_clear_2d_float_uint_sint_matches_load_action_clear_bit_exact() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let _async_reset =
+            AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(false)));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        // Non-multiple-of-8 dimensions exercise the threadgroup boundary guard.
+        const W: usize = 19;
+        const H: usize = 13;
+
+        let cases: &[(Format, usize, [f64; 4], &str)] = &[
+            (Format::Rgba8Unorm, 4, [0.25, 0.5, 0.75, 1.0], "RGBA8Unorm"),
+            (Format::Rgba16Float, 8, [-1.5, 0.25, 3.75, 42.5], "RGBA16Float"),
+            (
+                Format::R32Uint,
+                4,
+                [f64::INFINITY, 0.0, 0.0, 0.0],
+                "R32Uint(+inf->u32::MAX)",
+            ),
+            (Format::R32Uint, 4, [123_456.0, 0.0, 0.0, 0.0], "R32Uint(exact)"),
+            (
+                Format::Rgba16Sint,
+                8,
+                [-1234.0, 5678.0, f64::NEG_INFINITY, f64::INFINITY],
+                "RGBA16Sint(clamp)",
+            ),
+        ];
+
+        for &(fmt, bpp, color, label) in cases {
+            let row_pitch = (W * bpp).next_multiple_of(256);
+            let total_bytes = row_pitch * H;
+            let mut desc = TextureDesc::d2(fmt, W, H);
+            desc.render_target = true;
+            desc.unordered_access = true;
+            let tex_ref = m.create_texture(&desc).expect("tex_ref");
+            let tex_inline = m.create_texture(&desc).expect("tex_inline");
+
+            let sentinel = vec![0xA5u8; total_bytes];
+            m.upload_texture(&tex_ref, 0, 0, &sentinel, row_pitch, total_bytes);
+            m.upload_texture(&tex_inline, 0, 0, &sentinel, row_pitch, total_bytes);
+
+            let (rb_ref, rb_ref_ptr) = m.host_buffer(total_bytes).expect("rb_ref");
+            let (rb_inl, rb_inl_ptr) = m.host_buffer(total_bytes).expect("rb_inl");
+            // SAFETY: freshly allocated shared readback buffers.
+            unsafe {
+                std::ptr::write_bytes(rb_ref_ptr, 0xCC, total_bytes);
+                std::ptr::write_bytes(rb_inl_ptr, 0xDD, total_bytes);
+            }
+
+            let m3_before = q.m3_submit_epoch();
+
+            // 1. Reference clear via MTLLoadAction::Clear (flag OFF).
+            {
+                let _off = InlineClearFlagGuard::set(Some(false));
+                let counts0 = inline_clear_counts_for_test();
+                fence_val += 1;
+                let rp_ref = RenderPass {
+                    color: vec![ColorTarget {
+                        texture: &tex_ref,
+                        clear: Some(color),
+                    }],
+                    depth: None,
+                    draws: Vec::new(),
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                };
+                assert!(
+                    !crate::gfx::can_inline_color_clear_mtl4(&rp_ref),
+                    "{label}: flag OFF must report can_inline == false"
+                );
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[
+                            Pass::Render(rp_ref),
+                            Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                                src: &tex_ref,
+                                src_mip: 0,
+                                src_slice: 0,
+                                src_origin: [0, 0, 0],
+                                size: [W, H, 1],
+                                dst: (&rb_ref, rb_ref_ptr),
+                                row_pitch,
+                                slice_pitch: total_bytes,
+                                len: total_bytes,
+                            }]),
+                        ],
+                        signals: &[(&done, fence_val)],
+                    },
+                )
+                .expect("ref submit");
+                assert!(m.wait(&done, fence_val, 5000), "{label}: ref wait");
+                assert_eq!(
+                    inline_clear_counts_for_test(),
+                    counts0,
+                    "{label}: flag OFF must be a 100% no-op on counters"
+                );
+            }
+
+            // 2. Inline compute clear (flag ON).
+            {
+                let _on = InlineClearFlagGuard::set(Some(true));
+                let counts0 = inline_clear_counts_for_test();
+                fence_val += 1;
+                let rp_inl = RenderPass {
+                    color: vec![ColorTarget {
+                        texture: &tex_inline,
+                        clear: Some(color),
+                    }],
+                    depth: None,
+                    draws: Vec::new(),
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                };
+                assert!(
+                    crate::gfx::can_inline_color_clear_mtl4(&rp_inl),
+                    "{label}: flag ON must report can_inline == true"
+                );
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[
+                            Pass::Render(rp_inl),
+                            Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                                src: &tex_inline,
+                                src_mip: 0,
+                                src_slice: 0,
+                                src_origin: [0, 0, 0],
+                                size: [W, H, 1],
+                                dst: (&rb_inl, rb_inl_ptr),
+                                row_pitch,
+                                slice_pitch: total_bytes,
+                                len: total_bytes,
+                            }]),
+                        ],
+                        signals: &[(&done, fence_val)],
+                    },
+                )
+                .expect("inline submit");
+                assert!(m.wait(&done, fence_val, 5000), "{label}: inline wait");
+                let counts1 = inline_clear_counts_for_test();
+                assert_eq!(
+                    counts1[InlineClearOutcome::Inlined as usize],
+                    counts0[InlineClearOutcome::Inlined as usize] + 1,
+                    "{label}: must record exactly 1 inlined clear"
+                );
+            }
+
+            assert_eq!(
+                q.m3_submit_epoch(),
+                m3_before,
+                "{label}: zero Metal 3 fallbacks"
+            );
+
+            // SAFETY: both GPU fences landed; readback buffers are stable.
+            let ref_bytes = unsafe { std::slice::from_raw_parts(rb_ref_ptr, total_bytes) };
+            let inl_bytes = unsafe { std::slice::from_raw_parts(rb_inl_ptr, total_bytes) };
+            for y in 0..H {
+                let row_start = y * row_pitch;
+                let row_end = row_start + W * bpp;
+                assert_eq!(
+                    &inl_bytes[row_start..row_end],
+                    &ref_bytes[row_start..row_end],
+                    "{label}: row {y} must match MTLLoadAction::Clear bit-for-bit"
+                );
+                assert_ne!(
+                    &inl_bytes[row_start..row_end],
+                    &sentinel[row_start..row_end],
+                    "{label}: row {y} must overwrite sentinel"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mtl4_inline_color_clear_2d_array_clears_exact_target_layers_bit_exact() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TexDim, TextureDesc, ViewDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let _async_reset =
+            AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(false)));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        const W: usize = 17;
+        const H: usize = 11;
+        const SLICES: usize = 3;
+
+        let cases: &[(Format, usize, [f64; 4], &str)] = &[
+            (Format::Rgba16Float, 8, [0.5, -2.0, 1.25, 1.0], "2DArray RGBA16Float"),
+            (Format::R32Uint, 4, [0x00DE_ADBEu32 as f64, 0.0, 0.0, 0.0], "2DArray R32Uint"),
+            (Format::Rgba16Sint, 8, [-7.0, 42.0, -32768.0, 32767.0], "2DArray RGBA16Sint"),
+        ];
+
+        for &(fmt, bpp, color, label) in cases {
+            let row_pitch = (W * bpp).next_multiple_of(256);
+            let slice_bytes = row_pitch * H;
+            let mut desc = TextureDesc::d2(fmt, W, H);
+            desc.dim = TexDim::D2Array;
+            desc.depth_or_layers = SLICES;
+            desc.render_target = true;
+            desc.unordered_access = true;
+
+            let tex_ref = m.create_texture(&desc).expect("tex_ref");
+            let tex_inl = m.create_texture(&desc).expect("tex_inl");
+            let view_desc = ViewDesc {
+                format: fmt,
+                dim: Some(crate::resources::ViewDim::D2Array),
+                mips: (0, 1),
+                slices: (0, SLICES),
+                swizzle: ViewDesc::IDENTITY,
+            };
+            let view_ref = m
+                .create_layered_target_view(&tex_ref, &view_desc)
+                .expect("view_ref");
+            let view_inl = m
+                .create_layered_target_view(&tex_inl, &view_desc)
+                .expect("view_inl");
+
+            for s in 0..SLICES {
+                let pat = vec![0x33u8.wrapping_add((s as u8) * 0x22); slice_bytes];
+                m.upload_texture(&tex_ref, 0, s, &pat, row_pitch, slice_bytes);
+                m.upload_texture(&tex_inl, 0, s, &pat, row_pitch, slice_bytes);
+            }
+
+            let (rb_ref, rb_ref_ptr) = m.host_buffer(slice_bytes * SLICES).expect("rb_ref");
+            let (rb_inl, rb_inl_ptr) = m.host_buffer(slice_bytes * SLICES).expect("rb_inl");
+
+            // Reference layered clear (flag OFF).
+            {
+                let _off = InlineClearFlagGuard::set(Some(false));
+                fence_val += 1;
+                let mut blits = Vec::new();
+                for s in 0..SLICES {
+                    // SAFETY: within allocated slice_bytes * SLICES buffer.
+                    let dst_ptr = unsafe { rb_ref_ptr.add(s * slice_bytes) };
+                    blits.push(BlitOp::CopyTextureToBuffer {
+                        src: &tex_ref,
+                        src_mip: 0,
+                        src_slice: s,
+                        src_origin: [0, 0, 0],
+                        size: [W, H, 1],
+                        dst: (&rb_ref, dst_ptr),
+                        row_pitch,
+                        slice_pitch: slice_bytes,
+                        len: slice_bytes,
+                    });
+                }
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[
+                            Pass::Render(RenderPass {
+                                color: vec![ColorTarget {
+                                    texture: &view_ref,
+                                    clear: Some(color),
+                                }],
+                                depth: None,
+                                draws: Vec::new(),
+                                barrier_before: false,
+                                discard_color_mask: 0,
+                                discard_depth: false,
+                            }),
+                            Pass::Blit(blits),
+                        ],
+                        signals: &[(&done, fence_val)],
+                    },
+                )
+                .expect("ref array submit");
+                assert!(m.wait(&done, fence_val, 5000));
+            }
+
+            // Inline layered clear (flag ON).
+            {
+                let _on = InlineClearFlagGuard::set(Some(true));
+                fence_val += 1;
+                let rp = RenderPass {
+                    color: vec![ColorTarget {
+                        texture: &view_inl,
+                        clear: Some(color),
+                    }],
+                    depth: None,
+                    draws: Vec::new(),
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                };
+                assert!(crate::gfx::can_inline_color_clear_mtl4(&rp), "{label}");
+                let mut blits = Vec::new();
+                for s in 0..SLICES {
+                    // SAFETY: within allocated slice_bytes * SLICES buffer.
+                    let dst_ptr = unsafe { rb_inl_ptr.add(s * slice_bytes) };
+                    blits.push(BlitOp::CopyTextureToBuffer {
+                        src: &tex_inl,
+                        src_mip: 0,
+                        src_slice: s,
+                        src_origin: [0, 0, 0],
+                        size: [W, H, 1],
+                        dst: (&rb_inl, dst_ptr),
+                        row_pitch,
+                        slice_pitch: slice_bytes,
+                        len: slice_bytes,
+                    });
+                }
+                m.submit_passes(
+                    &q,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[Pass::Render(rp), Pass::Blit(blits)],
+                        signals: &[(&done, fence_val)],
+                    },
+                )
+                .expect("inline array submit");
+                assert!(m.wait(&done, fence_val, 5000));
+            }
+
+            // SAFETY: GPU finished; compare every slice and every pixel bit-for-bit.
+            let ref_all = unsafe { std::slice::from_raw_parts(rb_ref_ptr, slice_bytes * SLICES) };
+            let inl_all = unsafe { std::slice::from_raw_parts(rb_inl_ptr, slice_bytes * SLICES) };
+            for s in 0..SLICES {
+                let s_off = s * slice_bytes;
+                for y in 0..H {
+                    let a = s_off + y * row_pitch;
+                    let b = a + W * bpp;
+                    assert_eq!(
+                        &inl_all[a..b],
+                        &ref_all[a..b],
+                        "{label}: slice {s} row {y} must match MTLLoadAction::Clear bit-for-bit"
+                    );
+                }
+            }
+        }
+
+        // Non-layered Type2DArray (target_layers == 1): MUST clear ONLY slice 0, preserving slices 1..SLICES!
+        {
+            let _on = InlineClearFlagGuard::set(Some(true));
+            let row_pitch = (W * 4).next_multiple_of(256);
+            let slice_bytes = row_pitch * H;
+            let mut desc = TextureDesc::d2(Format::R32Uint, W, H);
+            desc.dim = TexDim::D2Array;
+            desc.depth_or_layers = SLICES;
+            desc.render_target = true;
+            desc.unordered_access = true;
+            let tex = m.create_texture(&desc).expect("non-layered array tex");
+            for s in 0..SLICES {
+                let pat = vec![0x11u8.wrapping_add((s as u8) * 0x22); slice_bytes];
+                m.upload_texture(&tex, 0, s, &pat, row_pitch, slice_bytes);
+            }
+            let (rb, rb_ptr) = m.host_buffer(slice_bytes * SLICES).expect("rb");
+            let mut blits = Vec::new();
+            for s in 0..SLICES {
+                // SAFETY: within buffer.
+                let dst_ptr = unsafe { rb_ptr.add(s * slice_bytes) };
+                blits.push(BlitOp::CopyTextureToBuffer {
+                    src: &tex,
+                    src_mip: 0,
+                    src_slice: s,
+                    src_origin: [0, 0, 0],
+                    size: [W, H, 1],
+                    dst: (&rb, dst_ptr),
+                    row_pitch,
+                    slice_pitch: slice_bytes,
+                    len: slice_bytes,
+                });
+            }
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[
+                        Pass::Render(RenderPass {
+                            color: vec![ColorTarget {
+                                texture: &tex,
+                                clear: Some([777.0, 0.0, 0.0, 0.0]),
+                            }],
+                            depth: None,
+                            draws: Vec::new(),
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                        Pass::Blit(blits),
+                    ],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("non-layered clear");
+            assert!(m.wait(&done, fence_val, 5000));
+            let out = unsafe { std::slice::from_raw_parts(rb_ptr, slice_bytes * SLICES) };
+            let want0 = 777u32.to_le_bytes();
+            for y in 0..H {
+                for x in 0..W {
+                    let off = y * row_pitch + x * 4;
+                    assert_eq!(&out[off..off + 4], &want0, "slice 0 must be cleared");
+                }
+            }
+            for s in 1..SLICES {
+                let want_byte = 0x11u8.wrapping_add((s as u8) * 0x22);
+                for y in 0..H {
+                    let a = s * slice_bytes + y * row_pitch;
+                    let b = a + W * 4;
+                    assert!(
+                        out[a..b].iter().all(|&v| v == want_byte),
+                        "slice {s} must remain untouched when target_layers == 1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mtl4_inline_color_clear_rejects_non_uav_srgb_msaa_depth_and_falls_back_cleanly() {
+        use crate::backend::ComputeBackend as _;
+        use crate::gfx::{InlineColorClearCheck, can_inline_color_clear_mtl4, classify_inline_color_clear_mtl4};
+        use crate::resources::{
+            BlitOp, ColorTarget, DepthTarget, Format, GraphicsBackend as _, Pass, PassSubmission,
+            RenderPass, ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let _async_reset =
+            AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(false)));
+        let _on = InlineClearFlagGuard::set(Some(true));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        // 1. Non-ShaderWrite (can_write == false) RT -> rejected, falls back to render encoder!
+        let mut non_uav_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        non_uav_desc.render_target = true;
+        non_uav_desc.unordered_access = false;
+        let tex_non_uav = m.create_texture(&non_uav_desc).expect("tex_non_uav");
+
+        // 2. sRGB UAV RT -> rejected (sRGB format unsupported by raw compute write).
+        let mut srgb_desc = TextureDesc::d2(Format::Rgba8UnormSrgb, 8, 8);
+        srgb_desc.render_target = true;
+        srgb_desc.unordered_access = true;
+        let tex_srgb = m.create_texture(&srgb_desc).expect("tex_srgb");
+
+        // 3. MSAA 4x RT -> rejected.
+        let msaa_td = MTLTextureDescriptor::new();
+        msaa_td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        msaa_td.setTextureType(MTLTextureType::Type2DMultisample);
+        // SAFETY: valid 8x8 4x MSAA descriptor.
+        unsafe {
+            msaa_td.setWidth(8);
+            msaa_td.setHeight(8);
+            msaa_td.setSampleCount(4);
+        }
+        msaa_td.setStorageMode(MTLStorageMode::Private);
+        msaa_td.setUsage(MTLTextureUsage::RenderTarget);
+        let raw_msaa = dev.newTextureWithDescriptor(&msaa_td).expect("raw_msaa");
+        let tex_msaa = crate::gfx::Texture::from_raw_for_test(raw_msaa, Format::Rgba8Unorm);
+
+        // 4. UAV color + Depth -> rejected as DepthOrStencil.
+        let mut uav_desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        uav_desc.render_target = true;
+        uav_desc.unordered_access = true;
+        let tex_uav = m.create_texture(&uav_desc).expect("tex_uav");
+        let mut depth_desc = TextureDesc::d2(Format::D32Float, 8, 8);
+        depth_desc.render_target = true;
+        let tex_depth = m.create_texture(&depth_desc).expect("tex_depth");
+
+        let rp_non_uav = RenderPass {
+            color: vec![ColorTarget {
+                texture: &tex_non_uav,
+                clear: Some([1.0, 0.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(!can_inline_color_clear_mtl4(&rp_non_uav));
+        assert_eq!(
+            classify_inline_color_clear_mtl4(&rp_non_uav),
+            InlineColorClearCheck::NoShaderWrite
+        );
+
+        let rp_srgb = RenderPass {
+            color: vec![ColorTarget {
+                texture: &tex_srgb,
+                clear: Some([0.5, 0.5, 0.5, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(!can_inline_color_clear_mtl4(&rp_srgb));
+
+        let rp_msaa = RenderPass {
+            color: vec![ColorTarget {
+                texture: &tex_msaa,
+                clear: Some([0.0, 1.0, 0.0, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(!can_inline_color_clear_mtl4(&rp_msaa));
+
+        let rp_depth = RenderPass {
+            color: vec![ColorTarget {
+                texture: &tex_uav,
+                clear: Some([0.0, 0.0, 1.0, 1.0]),
+            }],
+            depth: Some(DepthTarget {
+                texture: &tex_depth,
+                clear: Some(1.0),
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(!can_inline_color_clear_mtl4(&rp_depth));
+        assert_eq!(
+            classify_inline_color_clear_mtl4(&rp_depth),
+            InlineColorClearCheck::DepthOrStencil
+        );
+
+        // Execute non-UAV and depth-bearing passes on GPU to prove clean fallback to render encoder!
+        let row_pitch = 256usize;
+        let total_bytes = row_pitch * 8;
+        let (rb_a, rb_a_ptr) = m.host_buffer(total_bytes).expect("rb_a");
+        let (rb_b, rb_b_ptr) = m.host_buffer(total_bytes).expect("rb_b");
+        let counts0 = inline_clear_counts_for_test();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Render(rp_non_uav),
+                    Pass::Render(rp_depth),
+                    Pass::Blit(vec![
+                        BlitOp::CopyTextureToBuffer {
+                            src: &tex_non_uav,
+                            src_mip: 0,
+                            src_slice: 0,
+                            src_origin: [0, 0, 0],
+                            size: [8, 8, 1],
+                            dst: (&rb_a, rb_a_ptr),
+                            row_pitch,
+                            slice_pitch: total_bytes,
+                            len: total_bytes,
+                        },
+                        BlitOp::CopyTextureToBuffer {
+                            src: &tex_uav,
+                            src_mip: 0,
+                            src_slice: 0,
+                            src_origin: [0, 0, 0],
+                            size: [8, 8, 1],
+                            dst: (&rb_b, rb_b_ptr),
+                            row_pitch,
+                            slice_pitch: total_bytes,
+                            len: total_bytes,
+                        },
+                    ]),
+                ],
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("fallback submit");
+        assert!(m.wait(&done, 1, 5000));
+        let counts1 = inline_clear_counts_for_test();
+        assert_eq!(
+            counts1[InlineClearOutcome::NoShaderWrite as usize],
+            counts0[InlineClearOutcome::NoShaderWrite as usize] + 1
+        );
+        assert_eq!(
+            counts1[InlineClearOutcome::DepthOrStencil as usize],
+            counts0[InlineClearOutcome::DepthOrStencil as usize] + 1
+        );
+        // SAFETY: GPU finished; check first pixel of each fallback-cleared RT.
+        let out_a = unsafe { std::slice::from_raw_parts(rb_a_ptr, 4) };
+        let out_b = unsafe { std::slice::from_raw_parts(rb_b_ptr, 4) };
+        assert_eq!(out_a, &[255, 0, 0, 255], "non-UAV fallback must clear red");
+        assert_eq!(out_b, &[0, 0, 255, 255], "depth fallback must clear blue");
+
+        // Direct pixel format classifier checks for sRGB / depth / compressed rejection.
+        assert!(inline_clear_value_kind(MTLPixelFormat::RGBA8Unorm_sRGB).is_none());
+        assert!(inline_clear_value_kind(MTLPixelFormat::BGRA8Unorm_sRGB).is_none());
+        assert!(inline_clear_value_kind(MTLPixelFormat::Depth32Float).is_none());
+        assert!(inline_clear_value_kind(MTLPixelFormat::BC7_RGBAUnorm).is_none());
+    }
+
+    #[test]
+    fn mtl4_inline_color_clear_barrier_coherence_between_compute_passes() {
+        use crate::backend::{
+            BarrierBefore, ComputeBackend as _, Dispatch, HeapAccess, Heaps, RootArgs,
+        };
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(false));
+        let _async_reset =
+            AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(false)));
+        let _on = InlineClearFlagGuard::set(Some(true));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+
+        // Real GPU write -> inline color clear -> GPU texture read inside ONE open compute encoder
+        // (proving both pre-clear and post-clear AGX Texture L1 barrier coherence, plus multi-RT).
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    struct WriteArgs {
+                        texture2d<uint, access::write> tex;
+                        uint w;
+                        uint h;
+                        uint val;
+                        uint _pad;
+                    };
+                    struct ReadArgs {
+                        texture2d<uint, access::read> tex;
+                        device uint *out;
+                        uint w;
+                        uint h;
+                    };
+                    kernel void write_tex(constant WriteArgs &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+                        if (gid.x >= a.w || gid.y >= a.h) return;
+                        a.tex.write(uint4(a.val, 0, 0, 0), gid);
+                    }
+                    kernel void read_tex(constant ReadArgs &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+                        if (gid.x >= a.w || gid.y >= a.h) return;
+                        a.out[gid.y * a.w + gid.x] = a.tex.read(gid).x;
+                    }
+                    "#,
+                ),
+                Some(&opts),
+            )
+            .expect("msl");
+        let fw = lib.newFunctionWithName(&NSString::from_str("write_tex")).expect("write_tex");
+        let fr = lib.newFunctionWithName(&NSString::from_str("read_tex")).expect("read_tex");
+        let pso_w = dev.newComputePipelineStateWithFunction_error(&fw).expect("pso_w");
+        let pso_r = dev.newComputePipelineStateWithFunction_error(&fr).expect("pso_r");
+        let pipe_w = crate::metal::Pipeline(pso_w, None, true, false, None);
+        let pipe_r = crate::metal::Pipeline(pso_r, None, true, false, None);
+
+        const W: usize = 19;
+        const H: usize = 13;
+        let mut desc_u32 = TextureDesc::d2(Format::R32Uint, W, H);
+        desc_u32.render_target = true;
+        desc_u32.unordered_access = true;
+        let tex_u32 = m.create_texture(&desc_u32).expect("tex_u32");
+
+        let mut desc_f16 = TextureDesc::d2(Format::Rgba16Float, W, H);
+        desc_f16.render_target = true;
+        desc_f16.unordered_access = true;
+        let tex_f16 = m.create_texture(&desc_f16).expect("tex_f16");
+
+        let row_pitch_f16 = (W * 8usize).next_multiple_of(256);
+        let total_f16 = row_pitch_f16 * H;
+        m.upload_texture(&tex_f16, 0, 0, &vec![0x5Au8; total_f16], row_pitch_f16, total_f16);
+
+        let (out_buf, out_ptr) = m.host_buffer(W * H * 4).expect("out_buf");
+        let (rb_f16, rb_f16_ptr) = m.host_buffer(total_f16).expect("rb_f16");
+        // SAFETY: freshly allocated shared buffer.
+        unsafe {
+            std::ptr::write_bytes(out_ptr, 0, W * H * 4);
+        }
+
+        let mut w_root = Vec::with_capacity(24);
+        w_root.extend_from_slice(&tex_u32.gpu_id_for_test().to_le_bytes());
+        w_root.extend_from_slice(&(W as u32).to_le_bytes());
+        w_root.extend_from_slice(&(H as u32).to_le_bytes());
+        w_root.extend_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        w_root.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut r_root = Vec::with_capacity(24);
+        r_root.extend_from_slice(&tex_u32.gpu_id_for_test().to_le_bytes());
+        r_root.extend_from_slice(&out_buf.buf.gpuAddress().to_le_bytes());
+        r_root.extend_from_slice(&(W as u32).to_le_bytes());
+        r_root.extend_from_slice(&(H as u32).to_le_bytes());
+
+        let mk_access = |writes_textures: bool| HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+            writes_textures,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        };
+
+        let disp_write = [Dispatch {
+            pipeline: &pipe_w,
+            root: RootArgs(w_root),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: None,
+                sampler: None,
+            },
+            heap_access: mk_access(true),
+            root_heap_views: None,
+            groups: [W.div_ceil(8), H.div_ceil(8), 1],
+            threads_per_group: [8, 8, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        }];
+        let disp_read = [Dispatch {
+            pipeline: &pipe_r,
+            root: RootArgs(r_root),
+            resources: vec![&out_buf],
+            heaps: Heaps {
+                resource: None,
+                sampler: None,
+            },
+            heap_access: mk_access(false),
+            root_heap_views: None,
+            groups: [W.div_ceil(8), H.div_ceil(8), 1],
+            threads_per_group: [8, 8, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        }];
+
+        let counts0 = inline_clear_counts_for_test();
+        let m3_before = q.m3_submit_epoch();
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Compute(&disp_write),
+                    // Multi-attachment (R32Uint + RGBA16Float) 0-draw inline clear in the SAME encoder!
+                    Pass::Render(RenderPass {
+                        color: vec![
+                            ColorTarget {
+                                texture: &tex_u32,
+                                clear: Some([999_999.0, 0.0, 0.0, 0.0]),
+                            },
+                            ColorTarget {
+                                texture: &tex_f16,
+                                clear: Some([1.0, 2.0, 3.0, 4.0]),
+                            },
+                        ],
+                        depth: None,
+                        draws: Vec::new(),
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::Compute(&disp_read),
+                    Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                        src: &tex_f16,
+                        src_mip: 0,
+                        src_slice: 0,
+                        src_origin: [0, 0, 0],
+                        size: [W, H, 1],
+                        dst: (&rb_f16, rb_f16_ptr),
+                        row_pitch: row_pitch_f16,
+                        slice_pitch: total_f16,
+                        len: total_f16,
+                    }]),
+                ],
+                signals: &[(&done, 1)],
+            },
+        )
+        .expect("compute-clear-compute submit");
+        assert!(m.wait(&done, 1, 5000));
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
+        let counts1 = inline_clear_counts_for_test();
+        assert_eq!(
+            counts1[InlineClearOutcome::Inlined as usize],
+            counts0[InlineClearOutcome::Inlined as usize] + 1
+        );
+        // SAFETY: GPU finished; verify compute read saw exact cleared value for all 19x13 texels.
+        let out_u32 = unsafe { std::slice::from_raw_parts(out_ptr.cast::<u32>(), W * H) };
+        assert!(
+            out_u32.iter().all(|&v| v == 999_999),
+            "subsequent compute shader must observe inline-cleared texels via AGX Texture L1 barrier; first 8 = {:?}",
+            &out_u32[..8]
+        );
+        // Verify second attachment (RGBA16Float: [1.0, 2.0, 3.0, 4.0]) was cleared too.
+        let want_f16: [u16; 4] = [0x3C00, 0x4000, 0x4200, 0x4400];
+        let out_f16 = unsafe { std::slice::from_raw_parts(rb_f16_ptr, total_f16) };
+        for y in 0..H {
+            for x in 0..W {
+                let off = y * row_pitch_f16 + x * 8;
+                let got = [
+                    u16::from_le_bytes([out_f16[off], out_f16[off + 1]]),
+                    u16::from_le_bytes([out_f16[off + 2], out_f16[off + 3]]),
+                    u16::from_le_bytes([out_f16[off + 4], out_f16[off + 5]]),
+                    u16::from_le_bytes([out_f16[off + 6], out_f16[off + 7]]),
+                ];
+                assert_eq!(got, want_f16, "f16 pixel ({x},{y}) must match");
+            }
+        }
     }
 }
