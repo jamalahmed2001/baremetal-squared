@@ -319,7 +319,29 @@ fn spread_round_with(
     worker_count: usize,
     dispatch: impl FnOnce(&(dyn Fn() + Sync)) -> bool,
 ) -> Option<Vec<ProbeSample>> {
+    use std::cell::UnsafeCell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    struct ProbeSlotBuf(Vec<UnsafeCell<Option<ProbeSample>>>);
+    // SAFETY: workers claim disjoint `start..end` chunks via `next.fetch_add(PROBE_CHUNK, Relaxed)`,
+    // so each slot `i < limit` is written by at most one thread; reads happen only after `dispatch`
+    // joins all workers.
+    unsafe impl Sync for ProbeSlotBuf {}
+    impl ProbeSlotBuf {
+        #[inline]
+        unsafe fn write(&self, i: usize, sample: ProbeSample) {
+            // SAFETY: caller guarantees `i < self.0.len()` and exclusive access to index `i`.
+            unsafe {
+                *self.0.get_unchecked(i).get() = Some(sample);
+            }
+        }
+    }
+
+    thread_local! {
+        static SLOT_SCRATCH: std::cell::RefCell<Vec<UnsafeCell<Option<ProbeSample>>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     let limit = if budget.is_zero() {
         entries.len().min(MIN_SYNC_HOT)
     } else {
@@ -328,7 +350,10 @@ fn spread_round_with(
     let until = std::time::Instant::now() + budget / (worker_count.max(1) as u32);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let slots: Vec<OnceLock<ProbeSample>> = (0..limit).map(|_| OnceLock::new()).collect();
+    let mut raw_slots = SLOT_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    raw_slots.clear();
+    raw_slots.resize_with(limit, || UnsafeCell::new(None));
+    let slots = ProbeSlotBuf(raw_slots);
     let work = || {
         thread_local! {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -340,33 +365,48 @@ fn spread_round_with(
                 if start >= limit {
                     break;
                 }
-                if start >= MIN_SYNC_HOT && stop.load(Relaxed) {
+                if start >= MIN_SYNC_HOT
+                    && (stop.load(Relaxed) || std::time::Instant::now() >= until)
+                {
+                    stop.store(true, Relaxed);
                     break;
                 }
                 let end = (start + PROBE_CHUNK).min(limit);
                 for (offset, job) in entries[start..end].iter().enumerate() {
                     let i = start + offset;
-                    if i >= MIN_SYNC_HOT
+                    // Guard a chunk straddling `MIN_SYNC_HOT` if the constants ever stop dividing evenly.
+                    if start < MIN_SYNC_HOT
+                        && i == MIN_SYNC_HOT
                         && (stop.load(Relaxed) || std::time::Instant::now() >= until)
                     {
                         stop.store(true, Relaxed);
                         return;
                     }
-                    let _ = slots[i].set(probe_one(memory, round, job, &mut scratch));
+                    let sample = probe_one(memory, round, job, &mut scratch);
+                    // SAFETY: `i` lies in this worker's exclusively claimed `start..end` range (< `limit`).
+                    unsafe {
+                        slots.write(i, sample);
+                    }
                 }
             }
         });
     };
-    if !dispatch(&work) {
+    let ran = dispatch(&work);
+    let mut raw_slots = slots.0;
+    if !ran {
+        raw_slots.clear();
+        SLOT_SCRATCH.with(|cell| *cell.borrow_mut() = raw_slots);
         return None;
     }
     let mut out = Vec::with_capacity(limit);
-    for slot in slots {
-        match slot.into_inner() {
+    for slot in &mut raw_slots {
+        match slot.get_mut().take() {
             Some(sample) => out.push(sample),
             None => break,
         }
     }
+    raw_slots.clear();
+    SLOT_SCRATCH.with(|cell| *cell.borrow_mut() = raw_slots);
     Some(out)
 }
 

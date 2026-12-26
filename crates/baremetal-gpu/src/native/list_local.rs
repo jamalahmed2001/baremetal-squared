@@ -2372,19 +2372,27 @@ pub(super) fn scan_heap_draw_sources(
             }
 
             t.host.begin_mirror_scope();
-            let mut readable = baremetal_core::fast_hash::HashMap::default();
+            // Reuse the main scan's readable map (capacity retained across submits, matching bake.rs).
+            if scan.readable_cache.capacity() < 8 {
+                scan.readable_cache = baremetal_core::fast_hash::HashMap::with_capacity_and_hasher(
+                    8,
+                    Default::default(),
+                );
+            } else {
+                scan.readable_cache.clear();
+            }
             let mut total_cmds = 0usize;
             match lists {
                 glue::Lists::Owned(owned) => {
                     for &l in *owned {
                         total_cmds += metal_list_cmd_count(l);
-                        warm_list_readable(t, l, &mut readable);
+                        warm_list_readable(t, l, &mut scan.readable_cache);
                     }
                 }
                 glue::Lists::Live(_) => {
                     for l in &live_guards {
                         total_cmds += metal_list_cmd_count(l);
-                        warm_list_readable(t, l, &mut readable);
+                        warm_list_readable(t, l, &mut scan.readable_cache);
                     }
                 }
             }
@@ -2394,11 +2402,19 @@ pub(super) fn scan_heap_draw_sources(
             if total_cmds >= PARALLEL_MIN_CMDS {
                 use std::cell::UnsafeCell;
                 use super::textures::bake::SharedTableScanDedup;
+                thread_local! {
+                    static WORK_ITEMS: std::cell::RefCell<Vec<ScanChunk>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
 
                 const SLOTS: usize = 6;
                 let chunk_size = total_cmds.div_ceil(SLOTS).clamp(8, 128);
-                let mut work_items: Vec<ScanChunk> =
-                    Vec::with_capacity(total_cmds.div_ceil(chunk_size).saturating_add(4));
+                let need_cap = total_cmds.div_ceil(chunk_size).saturating_add(4);
+                let mut work_items = WORK_ITEMS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                work_items.clear();
+                if work_items.capacity() < need_cap {
+                    work_items.reserve(need_cap - work_items.capacity());
+                }
                 match lists {
                     glue::Lists::Owned(owned) => {
                         for &l in *owned {
@@ -2418,7 +2434,7 @@ pub(super) fn scan_heap_draw_sources(
                 let fast = scan.fast;
                 let memory = t.host.memory();
                 let mut workers = t.take_bake_scan_workers(fast);
-                let readable_ptr = &readable as *const _;
+                let readable_ptr = &scan.readable_cache as *const _;
                 let lock_ptr = &resources_lock as *const StdMutex<()>;
                 let tables_ptr = &shared_tables as *const SharedTableScanDedup;
                 for w in workers.iter_mut() {
@@ -2506,8 +2522,10 @@ pub(super) fn scan_heap_draw_sources(
                 // Return after put_bake_scan_workers cleared worker raw pointers into these.
                 t.put_shared_table_dedup(shared_tables);
                 drop(resources_lock);
-                // Drop chunk table before Live guards; both outlive helpers::run + merge.
-                drop(work_items);
+                // Clear chunk pointers before returning scratch to TLS and dropping Live guards;
+                // both outlive helpers::run + merge.
+                work_items.clear();
+                WORK_ITEMS.with(|c| *c.borrow_mut() = work_items);
                 drop(live_guards);
                 return;
             }

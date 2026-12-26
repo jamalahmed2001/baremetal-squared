@@ -120,14 +120,15 @@ impl Default for EnsureMapEntry {
 }
 
 /// Compact L2-resident Fibonacci-hashed slot memo (`EMPTY_ENSURE_KEY` sentinel, Knuth Algorithm R
-/// backward-shift deletion, zero tombstones, zero extra occupancy byte) replacing an 800k-slot
-/// (~44 MiB) dense `Vec`.
+/// backward-shift deletion, zero tombstones, 1-bit presence bitset for O(1) miss fast-exit)
+/// replacing an 800k-slot (~44 MiB) dense `Vec`.
 #[derive(Default)]
 pub(crate) struct EnsureSlotMap {
     heap_count: usize,
     entries: Vec<EnsureMapEntry>,
     occupied: usize,
     shift: u32,
+    occupied_bits: Vec<u64>,
 }
 
 impl EnsureSlotMap {
@@ -136,13 +137,27 @@ impl EnsureSlotMap {
         ((key as u64).wrapping_mul(ENSURE_FIB_MULT) >> shift) as usize
     }
 
+    #[inline(always)]
+    fn bit_present(&self, index: usize) -> bool {
+        let word = index >> 6;
+        self.occupied_bits
+            .get(word)
+            .is_some_and(|&w| (w & (1u64 << (index & 63))) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if self.occupied != 0 {
+            self.entries.fill(EnsureMapEntry::default());
+            self.occupied_bits.fill(0);
+            self.occupied = 0;
+        }
+    }
+
     #[inline]
     pub(crate) fn ensure_count(&mut self, count: usize) {
         if self.heap_count != count {
-            if self.occupied != 0 {
-                self.entries.fill(EnsureMapEntry::default());
-                self.occupied = 0;
-            }
+            self.clear();
             self.heap_count = count;
         }
     }
@@ -175,7 +190,7 @@ impl EnsureSlotMap {
 
     #[inline]
     pub(crate) fn get(&self, index: usize) -> EnsureFastSlot {
-        if self.occupied == 0 {
+        if self.occupied == 0 || !self.bit_present(index) {
             return EnsureFastSlot::Empty;
         }
         let mask = self.entries.len() - 1;
@@ -195,7 +210,7 @@ impl EnsureSlotMap {
 
     #[inline]
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut EnsureFastSlot> {
-        if self.occupied == 0 {
+        if self.occupied == 0 || !self.bit_present(index) {
             return None;
         }
         let mask = self.entries.len() - 1;
@@ -216,7 +231,7 @@ impl EnsureSlotMap {
 
     #[inline]
     fn remove(&mut self, index: usize) {
-        if self.occupied == 0 {
+        if self.occupied == 0 || !self.bit_present(index) {
             return;
         }
         let mask = self.entries.len() - 1;
@@ -254,6 +269,11 @@ impl EnsureSlotMap {
         unsafe {
             *self.entries.get_unchecked_mut(hole) = EnsureMapEntry::default();
         }
+        let word = index >> 6;
+        // SAFETY: `bit_present(index)` returned `true` above so `word < self.occupied_bits.len()`.
+        unsafe {
+            *self.occupied_bits.get_unchecked_mut(word) &= !(1u64 << (index & 63));
+        }
         self.occupied -= 1;
     }
 
@@ -275,10 +295,19 @@ impl EnsureSlotMap {
             if e.key == EMPTY_ENSURE_KEY {
                 *e = EnsureMapEntry { key: index, slot };
                 self.occupied += 1;
+                let word = index >> 6;
+                if word >= self.occupied_bits.len() {
+                    self.occupied_bits.resize(word + 1, 0);
+                }
+                // SAFETY: `word < self.occupied_bits.len()` after the resize check above.
+                unsafe {
+                    *self.occupied_bits.get_unchecked_mut(word) |= 1u64 << (index & 63);
+                }
                 return;
             }
             if e.key == index {
                 e.slot = slot;
+                debug_assert!(self.bit_present(index));
                 return;
             }
             i = (i + 1) & mask;
@@ -2378,6 +2407,8 @@ struct ScannedTableSlots {
 struct TableScanDedup {
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
     seen_table_slots: HashMap<(u64, u64), ScannedTableSlots>,
+    overflow_cbv: HashMap<((u64, u64), usize), u64>,
+    overflow_sbuf: HashMap<((u64, u64), usize), u64>,
 }
 
 impl TableScanDedup {
@@ -2385,6 +2416,304 @@ impl TableScanDedup {
         self.seen_tables.clear();
         for slots in self.seen_table_slots.values_mut() {
             slots.clear_reuse();
+        }
+        self.overflow_cbv.clear();
+        self.overflow_sbuf.clear();
+    }
+}
+
+/// 256 `AtomicU64` words (16,384 descriptor slots = 2 KiB) per lock-free claim chunk.
+const ATOMIC_TABLE_CHUNK_SHIFT: usize = 8;
+const ATOMIC_TABLE_CHUNK_WORDS: usize = 1 << ATOMIC_TABLE_CHUNK_SHIFT;
+const ATOMIC_TABLE_CHUNK_MASK: usize = ATOMIC_TABLE_CHUNK_WORDS - 1;
+/// Up to 128 chunks = 2,097,152 slots per table lock-free (higher indices spill to `slow` overflow).
+const ATOMIC_TABLE_MAX_CHUNKS: usize = 128;
+const ATOMIC_TABLE_MAX_WORDS: usize = ATOMIC_TABLE_MAX_CHUNKS * ATOMIC_TABLE_CHUNK_WORDS;
+/// Lock-free append-only slots for the first 16 distinct `(heap_start, table_start)` pairs.
+const ATOMIC_FAST_TABLES: usize = 16;
+
+struct AtomicSlotChunk {
+    dirty: std::sync::atomic::AtomicBool,
+    words: [std::sync::atomic::AtomicU64; ATOMIC_TABLE_CHUNK_WORDS],
+}
+
+impl AtomicSlotChunk {
+    fn new() -> Self {
+        Self {
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            words: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn clear_if_dirty(&self) {
+        if self.dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            for w in &self.words {
+                w.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct AtomicTableSlots {
+    key: (u64, u64),
+    cbv: [std::sync::atomic::AtomicPtr<AtomicSlotChunk>; ATOMIC_TABLE_MAX_CHUNKS],
+    sbuf: [std::sync::atomic::AtomicPtr<AtomicSlotChunk>; ATOMIC_TABLE_MAX_CHUNKS],
+}
+
+impl AtomicTableSlots {
+    fn new(key: (u64, u64)) -> Self {
+        Self {
+            key,
+            cbv: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+            sbuf: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+        }
+    }
+
+    fn clear_reuse(&self) {
+        for chunks in [&self.cbv, &self.sbuf] {
+            for slot in chunks {
+                let ptr = slot.load(std::sync::atomic::Ordering::Acquire);
+                if !ptr.is_null() {
+                    // SAFETY: chunks are valid until `Drop`; `clear_reuse` runs between submits.
+                    unsafe { &*ptr }.clear_if_dirty();
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn alloc_chunk(
+        slot: &std::sync::atomic::AtomicPtr<AtomicSlotChunk>,
+        slow: &std::sync::Mutex<TableScanDedup>,
+    ) -> *mut AtomicSlotChunk {
+        let _guard = slow.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+        if !cur.is_null() {
+            return cur;
+        }
+        let raw = Box::into_raw(Box::new(AtomicSlotChunk::new()));
+        slot.store(raw, std::sync::atomic::Ordering::Release);
+        raw
+    }
+
+    #[cold]
+    fn claim_word_overflow(
+        &self,
+        is_sbuf: bool,
+        word_idx: usize,
+        bits: u64,
+        slow: &std::sync::Mutex<TableScanDedup>,
+    ) -> u64 {
+        let mut guard = slow.lock().unwrap_or_else(|e| e.into_inner());
+        let map = if is_sbuf {
+            &mut guard.overflow_sbuf
+        } else {
+            &mut guard.overflow_cbv
+        };
+        let entry = map.entry((self.key, word_idx)).or_insert(0);
+        let prev = *entry;
+        let new_bits = bits & !prev;
+        *entry = prev | new_bits;
+        new_bits
+    }
+
+    #[inline]
+    fn claim_word(
+        &self,
+        is_sbuf: bool,
+        word_idx: usize,
+        bits: u64,
+        slow: &std::sync::Mutex<TableScanDedup>,
+    ) -> u64 {
+        if bits == 0 {
+            return 0;
+        }
+        if word_idx >= ATOMIC_TABLE_MAX_WORDS {
+            return self.claim_word_overflow(is_sbuf, word_idx, bits, slow);
+        }
+        let chunks = if is_sbuf { &self.sbuf } else { &self.cbv };
+        let chunk_idx = word_idx >> ATOMIC_TABLE_CHUNK_SHIFT;
+        let off = word_idx & ATOMIC_TABLE_CHUNK_MASK;
+        let mut ptr = chunks[chunk_idx].load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            ptr = Self::alloc_chunk(&chunks[chunk_idx], slow);
+        }
+        // SAFETY: `ptr` was initialized before its Release store and stays alive until `Drop`.
+        let chunk = unsafe { &*ptr };
+        // SAFETY: `off = word_idx & ATOMIC_TABLE_CHUNK_MASK < ATOMIC_TABLE_CHUNK_WORDS`.
+        let word = unsafe { chunk.words.get_unchecked(off) };
+        // Shared L1D read fast-exit avoids contended `fetch_or` when bits are already claimed.
+        if (word.load(std::sync::atomic::Ordering::Relaxed) & bits) == bits {
+            return 0;
+        }
+        let prev = word.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+        let new_bits = bits & !prev;
+        if new_bits != 0 && !chunk.dirty.load(std::sync::atomic::Ordering::Relaxed) {
+            chunk.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        new_bits
+    }
+
+    #[inline]
+    fn claim_span(
+        &self,
+        at: usize,
+        end: usize,
+        cbv_mask: u64,
+        sbuf_mask: u64,
+        slow: &std::sync::Mutex<TableScanDedup>,
+    ) -> u64 {
+        let len = end.saturating_sub(at);
+        if len == 0 || len > 64 {
+            return u64::MAX;
+        }
+        let all_mask = (if len == 64 { u64::MAX } else { (1u64 << len) - 1 }) & cbv_mask;
+        if all_mask == 0 && sbuf_mask == 0 {
+            return 0;
+        }
+        let w0 = at >> 6;
+        let shift = at & 63;
+        let mut need = 0u64;
+        let lo_bits = all_mask << shift;
+        if lo_bits != 0 {
+            need |= self.claim_word(false, w0, lo_bits, slow) >> shift;
+        }
+        if sbuf_mask != 0 {
+            let sbuf_lo = sbuf_mask << shift;
+            if sbuf_lo != 0 {
+                need |= self.claim_word(true, w0, sbuf_lo, slow) >> shift;
+            }
+        }
+        if shift + len > 64 {
+            let w1 = w0 + 1;
+            let hi_shift = 64 - shift;
+            let hi_bits = all_mask >> hi_shift;
+            if hi_bits != 0 {
+                need |= self.claim_word(false, w1, hi_bits, slow) << hi_shift;
+            }
+            if sbuf_mask != 0 {
+                let sbuf_hi = sbuf_mask >> hi_shift;
+                if sbuf_hi != 0 {
+                    need |= self.claim_word(true, w1, sbuf_hi, slow) << hi_shift;
+                }
+            }
+        }
+        need
+    }
+}
+
+impl Drop for AtomicTableSlots {
+    fn drop(&mut self) {
+        for chunks in [&mut self.cbv, &mut self.sbuf] {
+            for slot in chunks {
+                let ptr = *slot.get_mut();
+                if !ptr.is_null() {
+                    // SAFETY: allocated by `Box::into_raw` in `alloc_chunk`.
+                    unsafe { drop(Box::from_raw(ptr)) };
+                }
+            }
+        }
+    }
+}
+
+struct SharedTablePart {
+    fast: [std::sync::atomic::AtomicPtr<AtomicTableSlots>; ATOMIC_FAST_TABLES],
+    fast_len: std::sync::atomic::AtomicUsize,
+    slow: std::sync::Mutex<TableScanDedup>,
+}
+
+impl Default for SharedTablePart {
+    fn default() -> Self {
+        Self {
+            fast: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+            fast_len: std::sync::atomic::AtomicUsize::new(0),
+            slow: std::sync::Mutex::new(TableScanDedup::default()),
+        }
+    }
+}
+
+impl SharedTablePart {
+    #[inline]
+    fn claim_span(
+        &self,
+        key: (u64, u64),
+        at: usize,
+        end: usize,
+        cbv_mask: u64,
+        sbuf_mask: u64,
+    ) -> u64 {
+        let len = self.fast_len.load(std::sync::atomic::Ordering::Acquire);
+        for i in 0..len {
+            let ptr = self.fast[i].load(std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: slots `0..len` are non-null, initialized before Release store to `fast_len`,
+            // and stay alive until `Drop`.
+            let table = unsafe { &*ptr };
+            if table.key == key {
+                return table.claim_span(at, end, cbv_mask, sbuf_mask, &self.slow);
+            }
+        }
+        self.claim_span_cold(key, at, end, cbv_mask, sbuf_mask)
+    }
+
+    #[cold]
+    fn claim_span_cold(
+        &self,
+        key: (u64, u64),
+        at: usize,
+        end: usize,
+        cbv_mask: u64,
+        sbuf_mask: u64,
+    ) -> u64 {
+        let mut guard = self.slow.lock().unwrap_or_else(|e| e.into_inner());
+        let len = self.fast_len.load(std::sync::atomic::Ordering::Relaxed);
+        for i in 0..len {
+            let ptr = self.fast[i].load(std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: slots `0..len` are non-null and live until `Drop`.
+            let table = unsafe { &*ptr };
+            if table.key == key {
+                drop(guard);
+                return table.claim_span(at, end, cbv_mask, sbuf_mask, &self.slow);
+            }
+        }
+        if len < ATOMIC_FAST_TABLES {
+            let raw = Box::into_raw(Box::new(AtomicTableSlots::new(key)));
+            self.fast[len].store(raw, std::sync::atomic::Ordering::Relaxed);
+            self.fast_len
+                .store(len + 1, std::sync::atomic::Ordering::Release);
+            drop(guard);
+            // SAFETY: `raw` is live until `Drop` and just published via `fast_len`.
+            return unsafe { &*raw }.claim_span(at, end, cbv_mask, sbuf_mask, &self.slow);
+        }
+        guard
+            .seen_table_slots
+            .entry(key)
+            .or_default()
+            .claim_span(at, end, cbv_mask, sbuf_mask)
+    }
+
+    fn clear_reuse(&self) {
+        let mut guard = self.slow.lock().unwrap_or_else(|e| e.into_inner());
+        let len = self.fast_len.load(std::sync::atomic::Ordering::Acquire);
+        for i in 0..len {
+            let ptr = self.fast[i].load(std::sync::atomic::Ordering::Relaxed);
+            if !ptr.is_null() {
+                // SAFETY: `0..len` pointers are valid until `Drop`; `clear_reuse` runs between submits.
+                unsafe { &*ptr }.clear_reuse();
+            }
+        }
+        guard.clear_reuse();
+    }
+}
+
+impl Drop for SharedTablePart {
+    fn drop(&mut self) {
+        let len = *self.fast_len.get_mut();
+        for i in 0..len {
+            let ptr = *self.fast[i].get_mut();
+            if !ptr.is_null() {
+                // SAFETY: allocated by `Box::into_raw` in `claim_span_cold`.
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
         }
     }
 }
@@ -2443,13 +2772,13 @@ impl SharedCbvScanDedup {
 /// (draws ≠ dispatches).
 #[derive(Default)]
 pub(crate) struct SharedTableScanDedup {
-    draws: std::sync::Mutex<TableScanDedup>,
-    dispatches: std::sync::Mutex<TableScanDedup>,
+    draws: SharedTablePart,
+    dispatches: SharedTablePart,
     cbvs: SharedCbvScanDedup,
 }
 
 impl SharedTableScanDedup {
-    fn part(&self, work: Work) -> &std::sync::Mutex<TableScanDedup> {
+    fn part(&self, work: Work) -> &SharedTablePart {
         match work {
             Work::Draws => &self.draws,
             Work::Dispatches => &self.dispatches,
@@ -2457,9 +2786,8 @@ impl SharedTableScanDedup {
     }
 
     pub(in crate::native) fn clear_reuse(&self) {
-        for part in [&self.draws, &self.dispatches] {
-            part.lock().unwrap_or_else(|e| e.into_inner()).clear_reuse();
-        }
+        self.draws.clear_reuse();
+        self.dispatches.clear_reuse();
         self.cbvs.clear_reuse();
     }
 }
@@ -2479,12 +2807,7 @@ fn claim_table_span(
     let key = (heap_start, table_start);
     if let Some(ptr) = shared {
         // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
-        let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
-        return guard
-            .seen_table_slots
-            .entry(key)
-            .or_default()
-            .claim_span(at, end, cbv_mask, sbuf_mask);
+        return unsafe { (*ptr).part(work).claim_span(key, at, end, cbv_mask, sbuf_mask) };
     }
     local
         .entry(key)
@@ -2512,7 +2835,7 @@ fn claim_table_span_exact(
         return 0;
     }
     let key = (heap_start, table_start);
-    // Local-first: bits this worker already claimed (and scanned) this submit need no Mutex.
+    // Local-first: bits this worker already claimed (and scanned) this submit need no shared write.
     let local_need = local_slots
         .entry(key)
         .or_default()
@@ -2524,12 +2847,11 @@ fn claim_table_span_exact(
         return local_need;
     };
     // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
-    let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
-    guard
-        .seen_table_slots
-        .entry(key)
-        .or_default()
-        .claim_span(at, end, local_need, sbuf_mask & local_need)
+    unsafe {
+        (*ptr)
+            .part(work)
+            .claim_span(key, at, end, local_need, sbuf_mask & local_need)
+    }
 }
 
 type SeenTableMruKey = (u64, u64, usize, usize, bool);
@@ -2585,7 +2907,7 @@ fn insert_seen_table(
     seen_tables_mru_note(mru, mru_sbuf, mru_cursor, key, is_dispatch);
     if let Some(ptr) = shared {
         // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
-        let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
+        let mut guard = unsafe { (*ptr).part(work).slow.lock().unwrap_or_else(|e| e.into_inner()) };
         return guard.seen_tables.insert(key);
     }
     true
@@ -2885,7 +3207,7 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// Parallel list-scan worker: no `Rc::clone`, no `Title`/`NativeHeap` `Cell` writes.
     worker: bool,
     /// Owned readable cache (serial / leftover); workers prefer [`Self::readable_cache_ptr`].
-    readable_cache: HashMap<u64, bool>,
+    pub(in crate::native) readable_cache: HashMap<u64, bool>,
     /// Worker borrow of the main-thread warm `readable` map (no per-submit `HashMap` clone).
     readable_cache_ptr: Option<*const HashMap<u64, bool>>,
     /// Serializes `host.resources_borrow()` among parallel workers (RefCell is !Sync).
@@ -8096,12 +8418,22 @@ mod tests {
         );
         assert_eq!(first, (1u64 << 16) - 1);
 
-        // Overlap already in local_a: must return 0 even while the shared Mutex is held.
-        let _hold = shared.draws.lock().unwrap_or_else(|e| e.into_inner());
+        // Overlap already in local_a: must return 0 even while the shared slow Mutex is held.
+        let _hold = shared.draws.slow.lock().unwrap_or_else(|e| e.into_inner());
         let again = claim_table_span_exact(
             ptr, Work::Draws, &mut local_a, &mut exact_a, 0x100, 0x200, 4, 12, u64::MAX, 0,
         );
         assert_eq!(again, 0, "local hit must not take the shared lock");
+        // Already-allocated table + chunk: even another worker claiming brand-new bits in the same
+        // chunk must complete lock-free while the slow Mutex is held!
+        let lock_free_high = claim_table_span_exact(
+            ptr, Work::Draws, &mut local_b, &mut exact_b, 0x100, 0x200, 32, 48, u64::MAX, 0,
+        );
+        assert_eq!(
+            lock_free_high,
+            (1u64 << 16) - 1,
+            "hot-path claim on already-allocated chunk must not take the slow Mutex"
+        );
         drop(_hold);
 
         // Fresh worker local: shared filters bits worker A already claimed.
@@ -8125,6 +8457,243 @@ mod tests {
             ptr, Work::Draws, &mut local_a, &mut exact_a, 0x100, 0x200, 0, 16, u64::MAX, 0,
         );
         assert_eq!(after, (1u64 << 16) - 1, "clear_reuse must rescan next submit");
+    }
+
+    #[test]
+    fn ensure_slot_map_occupied_bits_consistent_across_ops_and_high_indices() {
+        let mut map = EnsureSlotMap::default();
+        map.ensure_count(100_000);
+
+        // Absent lookups & removes on empty map (including high indices > 4096) fast-exit cleanly.
+        for &idx in &[0usize, 63, 64, 4096, 8193, 65_537] {
+            assert!(!map.bit_present(idx));
+            assert!(matches!(map.get(idx), EnsureFastSlot::Empty));
+            assert!(map.get_mut(idx).is_none());
+            map.set(idx, EnsureFastSlot::Empty);
+            assert_eq!(map.occupied, 0);
+        }
+
+        let keys: [usize; 10] = [0, 1, 63, 64, 4095, 4096, 4097, 8193, 32_768, 65_537];
+        for (i, &k) in keys.iter().enumerate() {
+            let rec = [i as u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            map.set(k, EnsureFastSlot::NonTextureRecord { record: rec });
+            assert!(map.bit_present(k), "bit must be set after insert at {k}");
+            assert!(
+                matches!(map.get(k), EnsureFastSlot::NonTextureRecord { record } if record == rec),
+                "get must return inserted record at {k}"
+            );
+            assert!(map.get_mut(k).is_some(), "get_mut must find inserted record at {k}");
+        }
+        assert_eq!(map.occupied, keys.len());
+
+        // Overwrite existing keys: occupied count and bitset stay consistent.
+        for (i, &k) in keys.iter().enumerate() {
+            let rec = [(i as u8).wrapping_add(0x80), 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xFF];
+            map.set(k, EnsureFastSlot::NonTextureRecord { record: rec });
+            assert!(map.bit_present(k));
+            assert!(
+                matches!(map.get(k), EnsureFastSlot::NonTextureRecord { record } if record == rec),
+                "overwrite must update payload at {k}"
+            );
+        }
+        assert_eq!(map.occupied, keys.len());
+
+        // Removing absent keys (both inside and beyond occupied_bits) must not perturb state.
+        for &absent in &[2usize, 65, 4098, 99_999] {
+            assert!(!map.bit_present(absent));
+            map.set(absent, EnsureFastSlot::Empty);
+            assert!(!map.bit_present(absent));
+            assert!(matches!(map.get(absent), EnsureFastSlot::Empty));
+        }
+        assert_eq!(map.occupied, keys.len());
+
+        // Remove every other present key (including high indices > 4096) and verify exact state.
+        for (i, &k) in keys.iter().enumerate() {
+            if i % 2 == 0 {
+                map.set(k, EnsureFastSlot::Empty);
+                assert!(!map.bit_present(k), "bit must be cleared after remove at {k}");
+                assert!(matches!(map.get(k), EnsureFastSlot::Empty));
+                assert!(map.get_mut(k).is_none());
+            }
+        }
+        assert_eq!(map.occupied, keys.len() / 2);
+        for (i, &k) in keys.iter().enumerate() {
+            if i % 2 == 1 {
+                assert!(map.bit_present(k), "surviving key {k} must keep bit set");
+                assert!(
+                    matches!(map.get(k), EnsureFastSlot::NonTextureRecord { .. }),
+                    "surviving key {k} must still be readable"
+                );
+            }
+        }
+
+        // `clear()` must zero every bit and drop every entry.
+        map.clear();
+        assert_eq!(map.occupied, 0);
+        assert!(map.occupied_bits.iter().all(|&w| w == 0));
+        for &k in &keys {
+            assert!(!map.bit_present(k));
+            assert!(matches!(map.get(k), EnsureFastSlot::Empty));
+        }
+
+        // Re-insert after clear + reset via `ensure_count(new_count)`.
+        map.set(70_001, EnsureFastSlot::NonTextureObj { record: [7; 12], object_epoch: 42 });
+        assert!(map.bit_present(70_001));
+        assert!(matches!(map.get(70_001), EnsureFastSlot::NonTextureObj { object_epoch: 42, .. }));
+        map.ensure_count(50_000);
+        assert_eq!(map.occupied, 0);
+        assert!(map.occupied_bits.iter().all(|&w| w == 0));
+        assert!(!map.bit_present(70_001));
+        assert!(matches!(map.get(70_001), EnsureFastSlot::Empty));
+    }
+
+    #[test]
+    fn shared_table_scan_dedup_lock_free_concurrent_claims_disjoint_and_complete() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        // Straddles 64-slot word boundaries AND the 16,384-slot AtomicSlotChunk boundary.
+        const TOTAL_SLOTS: usize = 17_024;
+        let shared = SharedTableScanDedup::default();
+
+        // Build overlapping spans covering every slot in 0..TOTAL_SLOTS across two tables.
+        let mut spans: Vec<(u64, u64, usize, usize)> = Vec::new();
+        for table in [0x200u64, 0x300u64] {
+            let mut at = 0usize;
+            while at < TOTAL_SLOTS {
+                let end = (at + 48).min(TOTAL_SLOTS);
+                spans.push((0x100, table, at, end));
+                at += 24; // 50% overlap between adjacent spans
+            }
+            // Extra spans explicitly straddling word (64) and chunk (16,384) boundaries.
+            spans.push((0x100, table, 56, 72));
+            spans.push((0x100, table, 16_360, 16_408));
+        }
+
+        for round in 0..2 {
+            let barrier = Barrier::new(THREADS);
+            let per_thread: Vec<Vec<(u64, usize)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|tid| {
+                        let shared_ref = &shared;
+                        let spans_ref = &spans;
+                        let barrier_ref = &barrier;
+                        s.spawn(move || {
+                            let mut local_slots: HashMap<(u64, u64), ScannedTableSlots> =
+                                HashMap::default();
+                            let mut local_exact: HashSet<ExactTableClaim> = HashSet::default();
+                            let mut claimed = Vec::new();
+                            barrier_ref.wait();
+                            // Each thread walks the full span list from a different starting offset
+                            // so all threads race heavily on the exact same words & chunk boundaries.
+                            let n = spans_ref.len();
+                            let start = (tid * (n / THREADS + 1)) % n;
+                            for step in 0..n {
+                                let (h, t, at, end) = spans_ref[(start + step) % n];
+                                let mut need = claim_table_span_exact(
+                                    Some(shared_ref as *const _),
+                                    Work::Draws,
+                                    &mut local_slots,
+                                    &mut local_exact,
+                                    h,
+                                    t,
+                                    at,
+                                    end,
+                                    u64::MAX,
+                                    0,
+                                );
+                                while need != 0 {
+                                    let bit = need.trailing_zeros() as usize;
+                                    need &= need - 1;
+                                    claimed.push((t, at + bit));
+                                }
+                            }
+                            claimed
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("worker")).collect()
+            });
+
+            // Verify zero double-claims and zero missed slots across both tables.
+            for table in [0x200u64, 0x300u64] {
+                let mut counts = vec![0u32; TOTAL_SLOTS];
+                for list in &per_thread {
+                    for &(t, slot) in list {
+                        if t == table {
+                            counts[slot] += 1;
+                        }
+                    }
+                }
+                for (slot, &c) in counts.iter().enumerate() {
+                    assert_eq!(
+                        c, 1,
+                        "round={round} table={table:#x} slot={slot} claimed {c} times (expected 1)"
+                    );
+                }
+            }
+
+            // SBUF upgrade pass after CBV claims: each requested sbuf bit must still be claimed
+            // by exactly one thread across all concurrent workers.
+            let barrier_sbuf = Barrier::new(THREADS);
+            let sbuf_claims: Vec<Vec<usize>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|tid| {
+                        let shared_ref = &shared;
+                        let barrier_ref = &barrier_sbuf;
+                        s.spawn(move || {
+                            let mut scratch: HashMap<(u64, u64), ScannedTableSlots> =
+                                HashMap::default();
+                            let mut claimed = Vec::new();
+                            barrier_ref.wait();
+                            let n = 64usize;
+                            for step in 0..n {
+                                let block = (tid * 7 + step) % n;
+                                let at = 16_352 + block * 16;
+                                let end = at + 32;
+                                let sbuf_mask = 0x5555_5555u64; // every even offset in 0..32
+                                let mut need = claim_table_span(
+                                    Some(shared_ref as *const _),
+                                    Work::Draws,
+                                    &mut scratch,
+                                    0x100,
+                                    0x200,
+                                    at,
+                                    end,
+                                    u64::MAX,
+                                    sbuf_mask,
+                                );
+                                while need != 0 {
+                                    let bit = need.trailing_zeros() as usize;
+                                    need &= need - 1;
+                                    claimed.push(at + bit);
+                                }
+                            }
+                            claimed
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("sbuf worker")).collect()
+            });
+            let mut sbuf_counts = std::collections::BTreeMap::<usize, u32>::new();
+            for list in &sbuf_claims {
+                for &slot in list {
+                    *sbuf_counts.entry(slot).or_insert(0) += 1;
+                }
+            }
+            // Note: slots >= TOTAL_SLOTS (17_024) also get their CBV bits claimed once, while
+            // every even slot in 16_352..17_024 (where CBV was already claimed) gets its SBUF bit
+            // claimed by exactly 1 thread.
+            for slot in (16_352..TOTAL_SLOTS).step_by(2) {
+                assert_eq!(
+                    sbuf_counts.get(&slot).copied().unwrap_or(0),
+                    1,
+                    "round={round} sbuf slot {slot} must be claimed exactly once"
+                );
+            }
+
+            shared.clear_reuse();
+        }
     }
 
     /// `merge_from` first-contributor take must match a push_bit_index merge (sorted finds equal).

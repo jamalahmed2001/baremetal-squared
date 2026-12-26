@@ -310,15 +310,68 @@ struct EntryHit<Buf> {
 
 /// Resolutions by view ticket (index, generation). All are valid for `generation` only: the
 /// signatures, mappings and buffers they came from change with the pool table's generation.
+/// `min_va`/`max_va` form a monotonic 64 KiB page-aligned bounding hull covering every live entry
+/// (expanded on insert, reset to `(u64::MAX, 0)` only when cleared/empty — never shrunk on partial
+/// retain) so `refresh_spans` skips linear `map.retain(...)` walks on disjoint selective remaps.
 struct EntryCache<Buf> {
     generation: u64,
     freed_views: u64,
     map: CacheMap<u64, EntryHit<Buf>>,
+    min_va: u64,
+    max_va: u64,
+    #[cfg(test)]
+    retain_walks: u64,
 }
 impl<Buf> Default for EntryCache<Buf> {
-    fn default() -> Self { Self { generation: u64::MAX, freed_views: 0, map: CacheMap::default() } }
+    fn default() -> Self {
+        Self {
+            generation: u64::MAX,
+            freed_views: 0,
+            map: CacheMap::default(),
+            min_va: u64::MAX,
+            max_va: 0,
+            #[cfg(test)]
+            retain_walks: 0,
+        }
+    }
 }
 impl<Buf> EntryCache<Buf> {
+    #[inline]
+    fn page_bounds(addr: u64, size: u32) -> (u64, u64) {
+        const PAGE: u64 = 1 << 16;
+        let a = addr & !(PAGE - 1);
+        let b = addr.saturating_add(u64::from(size)).saturating_add(PAGE - 1) & !(PAGE - 1);
+        (a, b)
+    }
+
+    #[inline]
+    fn reset_hull(&mut self) {
+        self.min_va = u64::MAX;
+        self.max_va = 0;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.map.clear();
+        self.reset_hull();
+    }
+
+    #[inline]
+    fn insert(&mut self, ticket: u64, hit: EntryHit<Buf>) {
+        if self.map.is_empty() {
+            self.reset_hull();
+        }
+        let (a, b) = Self::page_bounds(hit.addr, hit.size);
+        self.min_va = self.min_va.min(a);
+        self.max_va = self.max_va.max(b);
+        self.map.insert(ticket, hit);
+    }
+
+    #[inline]
+    fn is_disjoint(&self, c_min: u64, c_max: u64) -> bool {
+        self.min_va > self.max_va || c_max <= self.min_va || c_min >= self.max_va
+    }
+
     #[inline]
     fn classify_quick(&self, record: [u8; 12], deps: table_clean::Dependencies, freed_views: u64) -> Option<Quick> {
         if self.generation != deps.memory || self.freed_views != freed_views { return None; }
@@ -3033,7 +3086,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && ec.freed_views == freed_views
                     && ec.map.len() <= 16_384
                 {
-                    ec.map.retain(|_, h| !pool_touched(&(h.addr, u64::from(h.size))));
+                    if ec.map.is_empty() {
+                        ec.reset_hull();
+                    } else {
+                        let disjoint = match pool_state {
+                            PoolChanged::Empty => true,
+                            PoolChanged::Ranges(_, c_min, c_max) => ec.is_disjoint(c_min, c_max),
+                            PoolChanged::All => false,
+                        };
+                        if !disjoint {
+                            #[cfg(test)]
+                            {
+                                ec.retain_walks += 1;
+                            }
+                            ec.map.retain(|_, h| !pool_touched(&(h.addr, u64::from(h.size))));
+                            if ec.map.is_empty() {
+                                ec.reset_hull();
+                            }
+                        }
+                    }
                     ec.generation = generation;
                 }
                 drop(ec);
@@ -5476,51 +5547,82 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let foreign_miss = self.foreign_miss.borrow();
                 let mut resource_versions = None;
                 let cz_skip = cleared_zero_skip_enabled();
-                for (_, index, handle, readable, want) in &ops[run_start..run_end] {
-                    self.clean_tables.invalidate(heap.start, *index, *index + 1);
-                    let (record, guest) = if *readable {
-                        if guest_heap && *index < heap.count {
-                            // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
-                            let head = unsafe { read_volatile_16(*handle as *const u8) };
-                            let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                const HEAD_CHUNK: usize = 64;
+                let mut heads = [std::mem::MaybeUninit::<[u8; 16]>::uninit(); HEAD_CHUNK];
+                for chunk in ops[run_start..run_end].chunks(HEAD_CHUNK) {
+                    let mut any_guest = false;
+                    let mut match_mask = 0u64;
+                    let mut guest_mask = 0u64;
+                    if guest_heap {
+                        for (ci, (_, index, handle, readable, want)) in chunk.iter().enumerate() {
+                            if *readable && *index < heap.count {
+                                // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
+                                let head = unsafe { read_volatile_16(*handle as *const u8) };
+                                let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                                if same_record(&record, want) {
+                                    // SAFETY: `ci < chunk.len() <= HEAD_CHUNK`.
+                                    unsafe {
+                                        heads.get_unchecked_mut(ci).write(head);
+                                    }
+                                    match_mask |= 1u64 << ci;
+                                    if head[..4] == view_tag && head[12..16] != [0; 4] {
+                                        guest_mask |= 1u64 << ci;
+                                        any_guest = true;
+                                    }
+                                }
+                            }
+                        }
+                        if any_guest {
+                            // One Acquire fence per chunk orders all Pass-1 `head` loads before
+                            // all Pass-2 `tail` loads across direct-guest slots in `chunk`.
+                            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                        }
+                    }
+                    for (ci, (_, index, handle, readable, want)) in chunk.iter().enumerate() {
+                        self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                        let (record, guest) = if *readable {
+                            if guest_heap && *index < heap.count {
+                                if (match_mask & (1u64 << ci)) == 0 {
+                                    continue;
+                                }
+                                // SAFETY: `match_mask` bit `ci` was set right after writing `heads[ci]`.
+                                let head = unsafe { heads.get_unchecked(ci).assume_init() };
+                                let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                                let slot = ((guest_mask & (1u64 << ci)) != 0).then(|| {
+                                    // SAFETY: `*index < heap.count` guarantees bytes 16..32 are live,
+                                    // and the hoisted chunk-level Acquire fence ordered `head` before `tail`.
+                                    let tail = unsafe { read_volatile_16((*handle as *const u8).add(16)) };
+                                    let mut slot = [0u8; 32];
+                                    slot[..16].copy_from_slice(&head);
+                                    slot[16..].copy_from_slice(&tail);
+                                    slot
+                                });
+                                (record, slot)
+                            } else {
+                                // SAFETY: `*readable` covers the heap and `*handle` is inside it.
+                                let record = unsafe { record_loaded(*handle) };
+                                if !same_record(&record, want) {
+                                    continue;
+                                }
+                                (record, None)
+                            }
+                        } else {
+                            let record = {
+                                let _read = self
+                                    .trace_mirrors
+                                    .then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
+                                record_at(*handle)
+                            };
                             if !same_record(&record, want) {
                                 continue;
                             }
-                            let slot = (head[..4] == view_tag && head[12..16] != [0; 4]).then(|| {
-                                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                                // SAFETY: `*index < heap.count` guarantees bytes 16..32 are live.
-                                let tail = unsafe { read_volatile_16((*handle as *const u8).add(16)) };
-                                let mut slot = [0u8; 32];
-                                slot[..16].copy_from_slice(&head);
-                                slot[16..].copy_from_slice(&tail);
-                                slot
-                            });
+                            let slot = if guest_heap {
+                                self.guest_slot(heap, *index, false)
+                            } else {
+                                None
+                            };
                             (record, slot)
-                        } else {
-                            // SAFETY: `*readable` covers the heap and `*handle` is inside it.
-                            let record = unsafe { record_loaded(*handle) };
-                            if !same_record(&record, want) {
-                                continue;
-                            }
-                            (record, None)
-                        }
-                    } else {
-                        let record = {
-                            let _read = self
-                                .trace_mirrors
-                                .then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
-                            record_at(*handle)
                         };
-                        if !same_record(&record, want) {
-                            continue;
-                        }
-                        let slot = if guest_heap {
-                            self.guest_slot(heap, *index, false)
-                        } else {
-                            None
-                        };
-                        (record, slot)
-                    };
                     let mut cleared_guest = false;
                     let prev_stamp = mirrored.get(index);
                     if let Some(guest_state) = guest_state.as_deref_mut() {
@@ -5638,6 +5740,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     // Placeholder kind; classified under one resources/cache borrow below.
                     quick.push((*index, record, Quick::General));
+                    }
                 }
             }
             if local_mirror_same != 0 {
@@ -5844,28 +5947,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut miss_foreign = 0u64;
         let mut miss_empty = 0u64;
         for &(index, record, kind) in entries {
-            let prev_res = mirrored
-                .remove(&index)
+            let old_stamp = mirrored.remove(&index);
+            let prev_res = old_stamp
+                .as_ref()
                 .is_some_and(|st| st.resources().is_some());
             had_image |= prev_res || images.of.get(&index).is_some();
+            let mut slot_has_views = false;
             if let Some(word) = slot_views.get_mut(index >> 6) {
                 let mask = 1u64 << (index & 63);
                 if (*word & mask) != 0 {
                     *word &= !mask;
+                    slot_has_views = true;
                     Self::forget_views_aux(heap, index);
                 }
             }
-            if let Some(pages) = addresses.as_deref() {
-                pages.write_at(8 * index, &[0; 8]);
-            }
-            if let Some(pages) = strides.as_deref() {
-                Self::write_stride_words(pages, index, 0, 0);
-            }
             let word_idx = index >> 6;
-            if word_idx >= cleared_zero.len() {
-                cleared_zero.resize(word_idx + 1, 0);
+            let bit = 1u64 << (index & 63);
+            let already_zeroed = cleared_zero
+                .get(word_idx)
+                .is_some_and(|&word| (word & bit) != 0);
+            // Match `quick_run.rs`: skip redundant GPU-shared volatile zero writes only when
+            // the slot was cleanly unstamped, had no auxiliary views, and was already `cleared_zero`.
+            if !(old_stamp.is_none() && already_zeroed && !slot_has_views) {
+                if let Some(pages) = addresses.as_deref() {
+                    pages.write_at(8 * index, &[0; 8]);
+                }
+                if let Some(pages) = strides.as_deref() {
+                    Self::write_stride_words(pages, index, 0, 0);
+                }
             }
-            cleared_zero[word_idx] |= 1u64 << (index & 63);
+            if !already_zeroed {
+                if word_idx >= cleared_zero.len() {
+                    cleared_zero.resize(word_idx + 1, 0);
+                }
+                cleared_zero[word_idx] |= bit;
+            }
             if matches!(kind, Quick::Nothing { kind: Nothing::Foreign, .. }) {
                 if ForeignMissCache::is_cacheable(&record) {
                     foreign_miss
@@ -7787,7 +7903,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let kept = {
             let mut cache = self.entry_cache.borrow_mut();
             if cache.generation != generation || cache.freed_views != freed_views || cache.map.len() >= ENTRY_CACHE_LIMIT {
-                cache.map.clear();
+                cache.clear();
                 cache.generation = generation;
                 cache.freed_views = freed_views;
             }
@@ -7817,7 +7933,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (buf, ptr, sig) = self.resolve_pool_followed(addr, len).ok().flatten()?;
         let words = self.backend.buffer_words(&buf, ptr, size);
         if let Some(words) = words {
-            self.entry_cache.borrow_mut().map.insert(
+            self.entry_cache.borrow_mut().insert(
                 ticket,
                 EntryHit { addr, size, key, constant, table_words, resources_epoch, buf: Rc::downgrade(&buf), ptr, sig, words },
             );
@@ -19261,6 +19377,210 @@ mod tests {
             !h.foreign_miss_hit(&[0u8; 12]),
             "Nothing::Empty must not insert [0; 12] into ForeignMissCache"
         );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refresh_spans_entry_cache_va_hull_skips_disjoint_and_evicts_overlapping() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.entry_mode.set(EntryMode::On);
+        // Map two distant ranges (0x7000_0000 and 0x7200_0000) plus two disjoint scratch ranges
+        // below (0x6000_0000) and above (0x8000_0000).
+        let p1 = PoolInfo { id: 1, base: 0x3000_0000, len: 0x4_0000, memory_entry: None };
+        let p2 = PoolInfo { id: 2, base: 0x3100_0000, len: 0x4_0000, memory_entry: None };
+        h.memory.mapped(0x7000_0000, 0x2_0000, &p1, 0);
+        h.memory.mapped(0x7200_0000, 0x2_0000, &p1, 0x2_0000);
+        h.refresh_spans();
+
+        let mut slots = [0u32; 8 * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+
+        // Populate EntryCache with two entries:
+        // - slot 0: unaligned offset inside page [0x7000_0000, 0x7001_0000)
+        // - slot 1: inside page [0x7200_0000, 0x7201_0000)
+        record(start, View::Constant(0x7000_4000, 256));
+        record(start + 32, View::Constant(0x7200_0100, 256));
+        let rec0 = unsafe { record_loaded(start) };
+        let rec1 = unsafe { record_loaded(start + 32) };
+        let ep = h.resources_epoch.get();
+        assert!(h.resolve_entry(rec0, 0x7000_4000, 256, None, true, None, ep).is_some());
+        assert!(h.resolve_entry(rec1, 0x7200_0100, 256, None, true, None, ep).is_some());
+        {
+            let ec = h.entry_cache.borrow();
+            assert_eq!(ec.map.len(), 2);
+            assert_eq!(ec.min_va, 0x7000_0000);
+            assert_eq!(ec.max_va, 0x7201_0000);
+            assert_eq!(ec.retain_walks, 0);
+        }
+
+        // 1) Selective remap strictly BELOW min_va: hull short-circuits (`retain_walks` stays 0).
+        h.memory.mapped(0x6000_0000, 0x1_0000, &p2, 0);
+        h.refresh_spans();
+        {
+            let ec = h.entry_cache.borrow();
+            assert_eq!(ec.generation, h.memory.generation());
+            assert_eq!(ec.map.len(), 2);
+            assert_eq!(ec.retain_walks, 0, "disjoint remap below min_va must skip map.retain");
+        }
+
+        // 2) Selective remap strictly ABOVE max_va (exact boundary `c_min == max_va`): skips.
+        h.memory.mapped(0x7201_0000, 0x1_0000, &p2, 0x1_0000);
+        h.refresh_spans();
+        {
+            let ec = h.entry_cache.borrow();
+            assert_eq!(ec.generation, h.memory.generation());
+            assert_eq!(ec.map.len(), 2);
+            assert_eq!(ec.retain_walks, 0, "disjoint remap at c_min == max_va must skip map.retain");
+        }
+
+        // 3) Overlapping selective remap on page [0x7000_0000, 0x7001_0000) (even though rec0
+        //    starts at 0x7000_4000): page-aligned hull catches it, walks retain, evicts ONLY rec0.
+        h.memory.mapped(0x7000_0000, 0x1_0000, &p2, 0x2_0000);
+        h.refresh_spans();
+        {
+            let ec = h.entry_cache.borrow();
+            assert_eq!(ec.generation, h.memory.generation());
+            assert_eq!(ec.retain_walks, 1);
+            assert_eq!(ec.map.len(), 1, "only overlapping entry rec0 must be evicted");
+            let t0 = u64::from_ne_bytes(rec0[4..].try_into().unwrap());
+            let t1 = u64::from_ne_bytes(rec1[4..].try_into().unwrap());
+            assert!(!ec.map.contains_key(&t0));
+            assert!(ec.map.contains_key(&t1));
+            // Monotonic hull does not shrink on partial retain.
+            assert_eq!(ec.min_va, 0x7000_0000);
+            assert_eq!(ec.max_va, 0x7201_0000);
+        }
+
+        // 4) Insert a third entry at 0x7100_0000 and then evict both surviving entries.
+        record(start + 64, View::Constant(0x7100_0000, 256));
+        let rec2 = unsafe { record_loaded(start + 64) };
+        h.memory.mapped(0x7100_0000, 0x1_0000, &p2, 0x3_0000);
+        h.refresh_spans();
+        assert!(h.resolve_entry(rec2, 0x7100_0000, 256, None, true, None, ep).is_some());
+        assert_eq!(h.entry_cache.borrow().map.len(), 2);
+
+        h.memory.unmapped(0x7100_0000, 0x1_0000);
+        h.memory.unmapped(0x7200_0000, 0x1_0000);
+        h.refresh_spans();
+        {
+            let ec = h.entry_cache.borrow();
+            assert!(ec.map.is_empty(), "all overlapping entries must be evicted");
+            assert_eq!(ec.min_va, u64::MAX, "empty cache must reset hull min_va");
+            assert_eq!(ec.max_va, 0, "empty cache must reset hull max_va");
+        }
+        let _ = (heap, slots);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mirror_nothing_drain_run_skips_volatile_writes_only_when_cleanly_cleared_zero() {
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mut slots = [0u32; 8 * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        let addr_pages = h.view_addresses(&heap).expect("addr table");
+        let stride_pages = h.view_strides(&heap).expect("stride table");
+
+        // Seed distinct non-zero sentinels in addresses & strides for slots 0..4 so we can observe
+        // directly whether `mirror_nothing_drain_run` wrote zeros or skipped the volatile writes.
+        let sentinel_addr = [0xDEAD_BEEFu32; 8];
+        let sentinel_stride = 0xCAFE_BABEu32;
+        let sentinel_image = 0x1234_5678u32;
+        for slot in 0..4usize {
+            addr_pages.write_at(8 * slot, &sentinel_addr);
+            NativeHost::<super::mirror_tests::Recording>::write_stride_words(
+                &stride_pages,
+                slot,
+                sentinel_stride,
+                sentinel_image,
+            );
+        }
+
+        // Slot 0: unstamped + cleared_zero=true (default on fresh heap) + !slot_has_views -> SKIPS writes.
+        assert!(heap.is_cleared_zero(0));
+
+        // Slot 1: stamped (`old_stamp.is_some()`) + cleared_zero=true + !slot_has_views -> MUST zero.
+        heap.mirrored.borrow_mut().insert(
+            1,
+            MirrorStamp::new(
+                [1; 12],
+                h.memory.generation(),
+                h.resources_epoch.get(),
+                false,
+                false,
+                false,
+                None,
+            ),
+        );
+        assert!(heap.is_cleared_zero(1));
+
+        // Slot 2: unstamped + cleared_zero=false + !slot_has_views -> MUST zero and set cleared_zero.
+        heap.clear_cleared_zero(2);
+        assert!(!heap.is_cleared_zero(2));
+
+        // Slot 3: unstamped + cleared_zero=true + slot_has_views=true -> MUST zero and clear view bit.
+        heap.mark_slot_has_view(3);
+        assert!(heap.is_cleared_zero(3));
+
+        let nothing_empty = Quick::Nothing {
+            kind: Nothing::Empty,
+            words: Some(([0; 8], 0)),
+        };
+        let foreign_rec: [u8; 12] = [0xFA, 0xCE, 0xB0, 0x0C, 1, 2, 3, 4, 5, 6, 7, 8];
+        let nothing_foreign = Quick::Nothing {
+            kind: Nothing::Foreign,
+            words: Some(([0; 8], 0)),
+        };
+        let entries = [
+            (0usize, [0u8; 12], nothing_empty),
+            (1usize, foreign_rec, nothing_foreign),
+            (2usize, [0u8; 12], nothing_empty),
+            (3usize, [0u8; 12], nothing_empty),
+        ];
+        h.mirror_nothing_drain_run(&heap, &entries);
+
+        let read_addr = |slot: usize| -> [u32; 8] {
+            unsafe { addr_pages.ptr().cast::<u32>().add(8 * slot).cast::<[u32; 8]>().read() }
+        };
+        let read_stride = |slot: usize| -> (u32, u32) {
+            unsafe {
+                let base = stride_pages.ptr().cast::<u32>();
+                (
+                    base.add(slot).read(),
+                    base.add(baremetal_shader::emit::HEAP_VIEWS as usize + slot).read(),
+                )
+            }
+        };
+
+        // Slot 0: cleanly unstamped + cleared_zero + !slot_has_views -> redundant volatile writes skipped.
+        assert_eq!(read_addr(0), sentinel_addr, "slot 0 must skip redundant addresses zero write");
+        assert_eq!(
+            read_stride(0),
+            (sentinel_stride, sentinel_image),
+            "slot 0 must skip redundant strides zero write"
+        );
+        assert!(heap.is_cleared_zero(0));
+
+        // Slots 1, 2, 3: MUST all have been zeroed!
+        for slot in [1usize, 2, 3] {
+            assert_eq!(read_addr(slot), [0u32; 8], "slot {slot} addresses must be zeroed");
+            assert_eq!(read_stride(slot), (0, 0), "slot {slot} strides must be zeroed");
+            assert!(heap.is_cleared_zero(slot), "slot {slot} must be marked cleared_zero");
+        }
+        assert!(heap.mirrored.borrow().get(&1).is_none(), "slot 1 stamp must be removed");
+        assert!(
+            heap.slot_has_views
+                .borrow()
+                .get(0)
+                .is_none_or(|&w| (w & (1u64 << 3)) == 0),
+            "slot 3 slot_has_views bit must be cleared"
+        );
+        assert!(h.foreign_miss_hit(&foreign_rec), "slot 1 foreign record must be cached");
         let _ = slots;
     }
 
