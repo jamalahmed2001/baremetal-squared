@@ -8634,7 +8634,11 @@ pub(super) fn execute_mtl4_submission(
                                         )
                                     })
                                     || (crate::mtl4::mtl4_intra_aliasing_enabled()
-                                        && planned_scope != compute_hazards::PlannedScope::Buffers);
+                                        && !matches!(
+                                            planned_scope,
+                                            compute_hazards::PlannedScope::Buffers
+                                                | compute_hazards::PlannedScope::ExecOnly
+                                        ));
                                 if needs_alias {
                                     crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                                         enc,
@@ -8642,6 +8646,13 @@ pub(super) fn execute_mtl4_submission(
                                         crate::mtl4::STAGE_DISPATCH,
                                     );
                                     compute_barriers_full_count += 1;
+                                } else if planned_scope == compute_hazards::PlannedScope::ExecOnly {
+                                    crate::mtl4::Mtl4Queue::barrier_stages_exec(
+                                        enc,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                        crate::mtl4::STAGE_DISPATCH,
+                                    );
+                                    compute_barriers_buffers_count += 1;
                                 } else {
                                     crate::mtl4::Mtl4Queue::barrier_stages(
                                         enc,
