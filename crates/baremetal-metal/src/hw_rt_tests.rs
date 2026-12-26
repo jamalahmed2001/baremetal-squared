@@ -824,12 +824,17 @@ fn hw_rt_async_rt_queue_early_flush_cross_queue_parity_on_apple9() {
         .expect("TLAS on build_queue");
     if async_on {
         assert!(
+            metal.bvh_metal.borrow().has_pending_builds(),
+            "ASYNC_RT_QUEUE defers AS commit from ensure_tlas to drain-batch flush"
+        );
+        metal.hw_rt_flush_async_builds();
+        assert!(
             !metal.bvh_metal.borrow().has_pending_builds(),
-            "ASYNC_RT_QUEUE must commit the AS CB at ensure_tlas (raster overlap)"
+            "hw_rt_flush_async_builds must commit the AS CB once per drain"
         );
         assert!(
             metal.bvh_metal.borrow().build_serial() > serial_before,
-            "early flush must signal build_event"
+            "drain-batch flush must signal build_event"
         );
     } else {
         metal.bvh_metal.borrow_mut().flush_pending_builds();
