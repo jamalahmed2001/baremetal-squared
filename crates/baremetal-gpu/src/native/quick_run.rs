@@ -512,6 +512,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut images_nonempty = !images.of.is_empty();
         let mut slot_views = heap.slot_has_views.borrow_mut();
         let mut cleared_zero = heap.cleared_zero.borrow_mut();
+        let mut side_nonzero = heap.side_table_nonzero.borrow_mut();
         let mut aux: Option<AuxViews<'_>> = None;
         let mut has_pending = !pending.is_empty();
         let mirror_cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
@@ -592,15 +593,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             if !same {
                 Self::write_stride_words(pages, index, stride, image);
-            }
-        };
-        let tables = |index, kind| {
-            let (address, stride) = self.quick_table_words(index, kind, views);
-            if let (Some(pages), Some(base)) = (addresses.as_deref(), addr_ptr) {
-                write_addresses(pages, base, index, &address);
-            }
-            if let (Some(pages), Some(base)) = (strides.as_deref(), stride_ptr) {
-                write_strides(pages, base, index, stride, 0);
             }
         };
         let mut pool = None;
@@ -699,22 +691,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     clear_bit(&mut cleared_zero, index);
                     if has_tables {
-                        if defer_tables {
-                            deferred_tables.push(TableWrite {
-                                index,
-                                address: c.address,
-                                stride: c.stride,
-                                image: c.image_word,
-                                blind: true,
-                            });
-                        } else {
-                            // Cached slots already passed classify's change check; blind volatile
-                            // stores skip 3 dependent GPU-shared reads per slot on serial too.
-                            if let Some(pages) = addresses.as_deref() {
-                                pages.write_at(8 * index, &c.address);
+                        let nz = c.address != [0; 8] || c.stride != 0 || c.image_word != 0;
+                        if nz || take_slot_view_bit(&mut side_nonzero, index) {
+                            if nz {
+                                set_slot_view_bit(&mut side_nonzero, index);
                             }
-                            if let Some(pages) = strides.as_deref() {
-                                Self::write_stride_words(pages, index, c.stride, c.image_word);
+                            if defer_tables {
+                                deferred_tables.push(TableWrite {
+                                    index,
+                                    address: c.address,
+                                    stride: c.stride,
+                                    image: c.image_word,
+                                    blind: true,
+                                });
+                            } else {
+                                // Cached slots already passed classify's change check; blind volatile
+                                // stores skip 3 dependent GPU-shared reads per slot on serial too.
+                                if let Some(pages) = addresses.as_deref() {
+                                    pages.write_at(8 * index, &c.address);
+                                }
+                                if let Some(pages) = strides.as_deref() {
+                                    Self::write_stride_words(pages, index, c.stride, c.image_word);
+                                }
                             }
                         }
                     }
@@ -831,22 +829,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if has_tables {
                         let (address, stride) = self.quick_table_words(index, kind, views);
-                        if defer_tables {
-                            deferred_tables.push(TableWrite {
-                                index,
-                                address,
-                                stride,
-                                image: 0,
-                                blind: true,
-                            });
-                        } else {
-                            // Buffer slots already passed classify's change check; blind volatile
-                            // stores skip 3 dependent GPU-shared reads per slot (matching Cached).
-                            if let Some(pages) = addresses.as_deref() {
-                                pages.write_at(8 * index, &address);
+                        let nz = address != [0; 8] || stride != 0;
+                        if nz || take_slot_view_bit(&mut side_nonzero, index) {
+                            if nz {
+                                set_slot_view_bit(&mut side_nonzero, index);
                             }
-                            if let Some(pages) = strides.as_deref() {
-                                Self::write_stride_words(pages, index, stride, 0);
+                            if defer_tables {
+                                deferred_tables.push(TableWrite {
+                                    index,
+                                    address,
+                                    stride,
+                                    image: 0,
+                                    blind: true,
+                                });
+                            } else {
+                                // Buffer slots already passed classify's change check; blind volatile
+                                // stores skip 3 dependent GPU-shared reads per slot (matching Cached).
+                                if let Some(pages) = addresses.as_deref() {
+                                    pages.write_at(8 * index, &address);
+                                }
+                                if let Some(pages) = strides.as_deref() {
+                                    Self::write_stride_words(pages, index, stride, 0);
+                                }
                             }
                         }
                     }
@@ -880,7 +884,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         pending.remove(&index);
                         has_pending = !pending.is_empty();
                     }
-                    self.count_quick(record, None, constant);
+                    if buffer.pool_way.is_some() {
+                        self.count_quick(record, None, constant);
+                    } else {
+                        #[cfg(test)]
+                        self.quick_mirrored.set(self.quick_mirrored.get() + 1);
+                    }
                     // Cached/Nothing never bump resources_epoch — check only after Buffer.
                     processed += 1;
                     if self.resources_epoch.get() != epoch {
@@ -974,31 +983,55 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         set_slot_view_bit(&mut cleared_zero, index);
                     } else {
                         if has_tables {
-                            if defer_tables {
-                                let (address, stride, blind) = if zero_nothing {
-                                    ([0; 8], 0, previous.is_some())
-                                } else {
-                                    let (a, s) = self.quick_table_words(index, kind, views);
-                                    (a, s, false)
-                                };
-                                deferred_tables.push(TableWrite {
-                                    index,
-                                    address,
-                                    stride,
-                                    image: 0,
-                                    blind,
-                                });
-                            } else if zero_nothing && previous.is_some() {
-                                // Overwriting a non-null mirrored stamp: blind volatile zero stores
-                                // skip 3 dependent GPU-shared coherent reads per slot (matching Cached).
-                                if let Some(pages) = addresses.as_deref() {
-                                    pages.write_at(8 * index, &[0; 8]);
-                                }
-                                if let Some(pages) = strides.as_deref() {
-                                    Self::write_stride_words(pages, index, 0, 0);
+                            if zero_nothing {
+                                // Only execute uncached GPU-shared zero stores when side tables
+                                // actually hold non-zero words at `index` (always check in Verify).
+                                if FAST == 2 || take_slot_view_bit(&mut side_nonzero, index) {
+                                    if defer_tables {
+                                        deferred_tables.push(TableWrite {
+                                            index,
+                                            address: [0; 8],
+                                            stride: 0,
+                                            image: 0,
+                                            blind: true,
+                                        });
+                                    } else {
+                                        if let Some(pages) = addresses.as_deref() {
+                                            pages.write_at(8 * index, &[0; 8]);
+                                        }
+                                        if let Some(pages) = strides.as_deref() {
+                                            Self::write_stride_words(pages, index, 0, 0);
+                                        }
+                                    }
                                 }
                             } else {
-                                tables(index, kind);
+                                let (address, stride) = self.quick_table_words(index, kind, views);
+                                let nz = address != [0; 8] || stride != 0;
+                                if nz || take_slot_view_bit(&mut side_nonzero, index) {
+                                    if nz {
+                                        set_slot_view_bit(&mut side_nonzero, index);
+                                    }
+                                    if defer_tables {
+                                        deferred_tables.push(TableWrite {
+                                            index,
+                                            address,
+                                            stride,
+                                            image: 0,
+                                            blind: false,
+                                        });
+                                    } else {
+                                        if let (Some(pages), Some(base)) =
+                                            (addresses.as_deref(), addr_ptr)
+                                        {
+                                            write_addresses(pages, base, index, &address);
+                                        }
+                                        if let (Some(pages), Some(base)) =
+                                            (strides.as_deref(), stride_ptr)
+                                        {
+                                            write_strides(pages, base, index, stride, 0);
+                                        }
+                                    }
+                                }
                             }
                         }
                         if will_set_cz {
@@ -1087,6 +1120,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if local_entry_hits != 0 {
                 frame_time::count(Metric::EntryCacheHits, local_entry_hits);
+                frame_time::count(Metric::MirrorQuick, local_entry_hits);
             }
             if local_pool_last != 0 {
                 frame_time::count(Metric::PoolLast, local_pool_last);
@@ -1922,6 +1956,8 @@ mod tests {
                 addr_p.write_at(8 * i, &[0xA5A5_5A5A; 8]);
                 NativeHost::<Recording>::write_stride_words(&stride_s, i, 0x1357_2468, 0x2468_1357);
                 NativeHost::<Recording>::write_stride_words(&stride_p, i, 0x1357_2468, 0x2468_1357);
+                heap_s.set_side_table_nonzero(i);
+                heap_p.set_side_table_nonzero(i);
             }
         }
 
@@ -2479,6 +2515,7 @@ mod tests {
         let cached = Rc::clone(host.mirror_cache.borrow().get(&tex_rec).expect("cached SRV"));
         addr_pages.write_at(0, &[0x1111_2222; 8]);
         NativeHost::<Recording>::write_stride_words(&stride_pages, 0, 16, 7);
+        heap.set_side_table_nonzero(0);
         assert!(!heap.is_cleared_zero(0));
 
         // Seed slot 1 with a fixed_null direct_pool stamp (cleared_zero == true, side tables zero).
@@ -2665,5 +2702,104 @@ mod tests {
             assert_eq!(stride_pages.ptr().cast::<u32>().add(last).read(), 16);
         }
         let _ = slots;
+    }
+
+    /// Proves `EntryCache` hits in both `run_quick_batch_promoted` (`pool_way.is_none()`) and
+    /// `mirror_quick` (`resolve_entry` hit) increment `entry_hits` without calling `count_quick`
+    /// (which would falsely inflate `MissUncacheable` / `MissBuffer` / `MissConstant`).
+    #[test]
+    fn entry_cache_hit_does_not_call_count_quick_or_inflate_miss_uncacheable() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.cache_mirrors = true;
+        host.entry_mode.set(EntryMode::On);
+        #[cfg(target_os = "macos")]
+        {
+            host.trace_mirrors = true;
+        }
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::On);
+
+        let mut backing = vec![0u8; 65536];
+        let va = 0x7500_0000u64;
+        host.memory.mapped(
+            va as usize,
+            backing.len(),
+            &PoolInfo {
+                id: 77,
+                base: backing.as_mut_ptr() as usize,
+                len: backing.len(),
+                memory_entry: None,
+            },
+            0,
+        );
+        host.refresh_spans();
+        host.forget_released();
+
+        let mut slots = [[0u32; 8]; 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = host.heap(HeapKind::Resource, start, slots.len()).unwrap();
+        heap.records.set(crate::native::list::Records::Owned);
+
+        record(start, View::Constant(va + 0x100, 256));
+        let cbv_rec = unsafe { record_loaded(start) };
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+
+        // First mirror_quick misses EntryCache and populates it (calls count_quick once).
+        let q = Quick::Buffer {
+            addr: va + 0x100,
+            size: 256,
+            key: None,
+            constant: true,
+            words: None,
+        };
+        assert_eq!(host.entry_hits.get(), 0);
+        assert_eq!(host.count_quick_calls.get(), 0);
+        assert!(matches!(
+            host.mirror_quick(&heap, 0, cbv_rec, q, deps.0, deps.1),
+            Some(Ok(true))
+        ));
+        assert_eq!(host.entry_hits.get(), 0, "cold populate is not an EntryCache hit");
+        assert_eq!(host.count_quick_calls.get(), 1, "cold miss calls count_quick once");
+
+        // Second mirror_quick hits EntryCache: entry_hits increments, count_quick_calls stays 1!
+        assert!(matches!(
+            host.mirror_quick(&heap, 1, cbv_rec, q, deps.0, deps.1),
+            Some(Ok(true))
+        ));
+        assert_eq!(host.entry_hits.get(), 1, "mirror_quick must hit EntryCache");
+        assert_eq!(
+            host.count_quick_calls.get(),
+            1,
+            "mirror_quick EntryCache hit must NOT call count_quick"
+        );
+
+        // `run_quick_batch_promoted` with `trace_mirrors = true` checks EntryCache first
+        // (`buffer.pool_way.is_none()`): entry_hits increments, count_quick_calls stays 1!
+        let views = Views::new();
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &[(2, cbv_rec, q), (3, cbv_rec, q)],
+            &[],
+            &views,
+            deps,
+            PrepMode::On,
+            TypedPromote::None,
+        );
+        assert_eq!(done, 2);
+        assert_eq!(host.entry_hits.get(), 3, "both batch slots must hit EntryCache");
+        assert_eq!(
+            host.count_quick_calls.get(),
+            1,
+            "quick_run EntryCache hits must NOT call count_quick (no false MissUncacheable)"
+        );
+        let _ = (slots, backing);
     }
 }

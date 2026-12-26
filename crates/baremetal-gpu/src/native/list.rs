@@ -419,6 +419,12 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub slot_has_views: std::cell::RefCell<Vec<u64>>,
     /// 1-bit-per-slot: Metal entry known cleared/zero (fresh heaps start all-1).
     pub cleared_zero: std::cell::RefCell<Vec<u64>>,
+    /// 1-bit-per-slot conservative superset: any companion side table (`addresses`, `strides`,
+    /// `sampler_words`) may hold a non-zero dword at `index`. Fresh heaps start all-0 so clearing
+    /// slots with all-zero side tables skips redundant uncached GPU-shared volatile zero writes.
+    pub side_table_nonzero: std::cell::RefCell<Vec<u64>>,
+    /// Adaptive per-16 KiB-page write-watch skipping provably-unwritten cold pages across submits.
+    pub(super) page_watch: std::cell::RefCell<super::host::table_clean::HeapPageWatch>,
     /// With `BAREMETAL_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
@@ -823,6 +829,46 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         if let Some(word) = self.cleared_zero.borrow_mut().get_mut(index >> 6) {
             *word &= !(1u64 << (index & 63));
         }
+    }
+
+    #[inline]
+    pub fn is_side_table_nonzero(&self, index: usize) -> bool {
+        self.side_table_nonzero
+            .borrow()
+            .get(index >> 6)
+            .is_some_and(|word| word & (1u64 << (index & 63)) != 0)
+    }
+
+    #[inline]
+    pub fn set_side_table_nonzero(&self, index: usize) {
+        let mut bits = self.side_table_nonzero.borrow_mut();
+        let word = index >> 6;
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (index & 63);
+    }
+
+    #[inline]
+    pub fn take_side_table_nonzero(&self, index: usize) -> bool {
+        if let Some(word) = self.side_table_nonzero.borrow_mut().get_mut(index >> 6) {
+            let mask = 1u64 << (index & 63);
+            if (*word & mask) != 0 {
+                *word &= !mask;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn invalidate_page_watch_slot(&self, index: usize) {
+        self.page_watch.borrow_mut().invalidate_slot(index);
+    }
+
+    #[inline]
+    pub fn invalidate_page_watch_range(&self, first: usize, end: usize) {
+        self.page_watch.borrow_mut().invalidate_range(first, end);
     }
 
     #[inline]
