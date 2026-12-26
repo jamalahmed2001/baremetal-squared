@@ -44,7 +44,7 @@ fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
         .map(|c| c.texture)
         .chain(rp.depth.iter().map(|d| d.texture))
     {
-        area = (area.0.min(t.tex.width()), area.1.min(t.tex.height()));
+        area = (area.0.min(t.meta.width), area.1.min(t.meta.height));
     }
     area
 }
@@ -64,7 +64,7 @@ fn heap_access_may_read_or_touch_textures(access: &crate::backend::HeapAccess<'_
 /// True when `tex` may alias raw buffer or `MTLHeap` memory (cannot cross a `buffer_only` gap).
 #[inline]
 fn tex_may_alias_buffer_or_heap(tex: &Texture) -> bool {
-    tex.tex.buffer().is_some() || MTLResource::heap(&*tex.tex).is_some()
+    tex.meta.is_buffer || tex.meta.is_heap_placed
 }
 
 /// O(N) backward liveness scan over `passes[start..end]` returning per-pass `StoreElide`.
@@ -171,7 +171,7 @@ pub(super) fn plan_slice(
                     let layers = d.texture.target_layers;
                     entry.depth = contains_exact(&killed_depth, id, layers);
                     let has_stencil =
-                        d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                        d.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8;
                     entry.stencil = has_stencil && contains_exact(&killed_stencil, id, layers);
                 }
                 out[local] = entry;
@@ -200,7 +200,7 @@ pub(super) fn plan_slice(
                         }
                         if d.clear_stencil.is_none()
                             && !rp.discard_depth
-                            && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+                            && d.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8
                         {
                             drop_root(&mut killed_stencil, root);
                         }
@@ -211,7 +211,7 @@ pub(super) fn plan_slice(
                 // full-extent overwrites (`t.width == min_w && t.height == min_h` — a smaller
                 // co-bound attachment clips Metal's render area and leaves the outer region live).
                 let area = render_pass_min_area(rp);
-                let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
+                let fits = |t: &Texture| t.meta.width == area.0 && t.meta.height == area.1;
                 for (i, c) in rp.color.iter().enumerate() {
                     let discarded = i < 8 && (rp.discard_color_mask & (1u8 << i)) != 0;
                     if (c.clear.is_some() || discarded) && fits(c.texture) {
@@ -233,7 +233,7 @@ pub(super) fn plan_slice(
                         insert_exact(&mut killed_depth, id, layers, aliased);
                     }
                     if (d.clear_stencil.is_some() || rp.discard_depth)
-                        && d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+                        && d.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8
                     {
                         insert_exact(&mut killed_stencil, id, layers, aliased);
                     }

@@ -388,6 +388,13 @@ impl Metal {
             update_fences.push(uf);
         }
         let spawned_fences: Vec<MtlFence> = update_fences.iter().flatten().cloned().collect();
+        let empty_gates_fallback;
+        let parallel_gates = if gates.is_empty() {
+            empty_gates_fallback = vec![None; rp.draws.len()];
+            empty_gates_fallback.as_slice()
+        } else {
+            gates
+        };
         let (total_uses, first_err) = self.encode_workers.borrow_mut().with_threads(|pool| {
             crate::encode_parallel::run_parallel_render_slices(
                 pool,
@@ -395,7 +402,7 @@ impl Metal {
                 update_fences,
                 &slices,
                 &rp.draws,
-                gates,
+                parallel_gates,
                 gated,
                 &self.default_depth,
                 rt_size,
@@ -2596,10 +2603,10 @@ pub(super) fn render_pass_rt_size(rp: &RenderPass<'_, Metal>) -> Option<(usize, 
     for t in rp
         .color
         .iter()
-        .map(|c| &c.texture.tex)
-        .chain(rp.depth.as_ref().map(|d| &d.texture.tex))
+        .map(|c| c.texture)
+        .chain(rp.depth.as_ref().map(|d| d.texture))
     {
-        rt_size = (rt_size.0.min(t.width()), rt_size.1.min(t.height()));
+        rt_size = (rt_size.0.min(t.meta.width), rt_size.1.min(t.meta.height));
     }
     (rt_size.0 != usize::MAX && rt_size.1 != usize::MAX).then_some(rt_size)
 }
@@ -2608,6 +2615,13 @@ pub(super) fn collect_render_gate_records<'a>(
     rp: &'a RenderPass<'a, Metal>,
     rt_size: Option<(usize, usize)>,
 ) -> (Vec<Option<usize>>, Vec<GateRecord<'a>>) {
+    if !rp
+        .draws
+        .iter()
+        .any(|d| d.indirect.is_some() || d.count.is_some())
+    {
+        return (Vec::new(), Vec::new());
+    }
     let mut gates: Vec<Option<usize>> = Vec::with_capacity(rp.draws.len());
     let mut records = Vec::new();
     for d in &rp.draws {
@@ -2944,11 +2958,9 @@ impl ClearedColorTracker {
         tex_ptr(tex) as usize
     }
 
+    #[inline]
     fn root_key(tex: &Texture) -> usize {
-        tex.tex.parentTexture().map_or_else(
-            || Self::tex_key(tex),
-            |p| Retained::as_ptr(&p) as *const u8 as usize,
-        )
+        attachment_key(tex).0
     }
 
     fn record_clear(&mut self, tex: &Texture, color: [f64; 4]) {
@@ -3613,7 +3625,7 @@ fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
         .map(|c| c.texture)
         .chain(rp.depth.iter().map(|d| d.texture))
     {
-        area = (area.0.min(t.tex.width()), area.1.min(t.tex.height()));
+        area = (area.0.min(t.meta.width), area.1.min(t.meta.height));
     }
     area
 }
@@ -3621,7 +3633,7 @@ fn render_pass_min_area(rp: &RenderPass<'_, Metal>) -> (usize, usize) {
 /// True when `tex` may be aliased through raw buffer or `MTLHeap` memory.
 #[inline]
 fn tex_may_alias_buffer_or_heap(tex: &Texture) -> bool {
-    tex.tex.buffer().is_some() || MTLResource::heap(&*tex.tex).is_some()
+    tex.meta.is_buffer || tex.meta.is_heap_placed
 }
 
 pub(super) fn adjacent_clear_color_kill_mask(
@@ -3632,7 +3644,7 @@ pub(super) fn adjacent_clear_color_kill_mask(
         return 0;
     };
     let next_area = render_pass_min_area(nrp);
-    let fits_next = |t: &Texture| t.tex.width() == next_area.0 && t.tex.height() == next_area.1;
+    let fits_next = |t: &Texture| t.meta.width == next_area.0 && t.meta.height == next_area.1;
     for i in 0..rp.color.len() {
         let ki = attachment_key(rp.color[i].texture);
         for c in rp.color.iter().skip(i + 1) {
@@ -3668,8 +3680,8 @@ pub(super) fn adjacent_clear_kills_depth_stencil(
     };
     let next_area = render_pass_min_area(nrp);
     if !same_attachment_tex(d.texture, nd.texture)
-        || nd.texture.tex.width() != next_area.0
-        || nd.texture.tex.height() != next_area.1
+        || nd.texture.meta.width != next_area.0
+        || nd.texture.meta.height != next_area.1
     {
         return (false, false);
     }
@@ -3704,7 +3716,7 @@ pub(super) fn apply_adjacent_clear_dontcare_stores(
         && rp
             .depth
             .as_ref()
-            .is_some_and(|dp| dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8)
+            .is_some_and(|dp| dp.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8)
     {
         desc.stencilAttachment()
             .setStoreAction(MTLStoreAction::DontCare);
@@ -3729,10 +3741,10 @@ fn adjacent_clear_kills_color_store(
     {
         return false;
     }
-    let ct = &rp.color[0].texture.tex;
+    let meta = rp.color[0].texture.meta;
     same_attachment_tex(rp.color[0].texture, next.color[0].texture)
-        && ct.textureType() == objc2_metal::MTLTextureType::Type2D
-        && ct.sampleCount() == 1
+        && meta.ty == objc2_metal::MTLTextureType::Type2D
+        && meta.sample_count == 1
         && next.draws.iter().all(|d| d.count.is_none() && d.indirect.is_none())
 }
 
@@ -3860,7 +3872,7 @@ pub(super) fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end
             }
             Pass::Render(rp) => {
                 let area = render_pass_min_area(rp);
-                let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
+                let fits = |t: &Texture| t.meta.width == area.0 && t.meta.height == area.1;
                 for c in &rp.color {
                     let id = attachment_key(c.texture);
                     if c.clear.is_some() && fits(c.texture) {
@@ -3879,7 +3891,7 @@ pub(super) fn plan_dead_clear_only(passes: &[Pass<'_, Metal>], start: usize, end
                     }
                     if d.clear_stencil.is_some() && full {
                         prove(&mut pending, &mut got, id, d.texture.target_layers, 2);
-                    } else if d.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+                    } else if d.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
                         drop_root_kind(&mut pending, id.0, 2);
                     }
                 }
@@ -3941,10 +3953,10 @@ pub(super) fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &Render
     let clear_area = render_pass_min_area(clear);
     let area = render_pass_min_area(next);
     let fits = |t: &Texture| {
-        t.tex.width() == clear_area.0
-            && t.tex.height() == clear_area.1
-            && t.tex.width() == area.0
-            && t.tex.height() == area.1
+        t.meta.width == clear_area.0
+            && t.meta.height == clear_area.1
+            && t.meta.width == area.0
+            && t.meta.height == area.1
     };
     // Ignore untouched (`clear: None`) slots on the 0-draw clear pass. Every cleared color slot
     // must match the same attachment subresource in `next` at full extent; if `next` already clears
@@ -4015,11 +4027,9 @@ fn take_compatible_folded_clears<'a>(
     taken
 }
 
+#[inline]
 fn cleared_tex_root_key(tex: &Texture) -> usize {
-    tex.tex.parentTexture().map_or_else(
-        || tex_ptr(tex) as usize,
-        |p| Retained::as_ptr(&p) as *const u8 as usize,
-    )
+    attachment_key(tex).0
 }
 
 /// Cleared texture key: `(tex_ptr, root_ptr, aliased_buffer_or_heap)`.
@@ -9290,6 +9300,97 @@ mod cb_budget_tests {
         assert_eq!(cap_workers_by_weight(64, 2), 2);
         assert_eq!(cap_workers_by_weight(1000, 2), 2);
         assert_eq!(cap_workers_by_weight(1000, 1), 1);
+    }
+
+    #[test]
+    fn collect_render_gate_records_fast_exits_without_allocating_for_direct_only_draws() {
+        use baremetal_backend::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, Format, RenderPass, ResourceBackend as _,
+            TextureDesc, Topology,
+        };
+        use objc2_metal::{MTLDevice as _, MTLLibrary as _, MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let m = super::Metal::new().expect("Metal device");
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        td.render_target = true;
+        let rt = m.create_texture(&td).expect("rt");
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                ),
+                None,
+            )
+            .expect("msl lib");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(
+            lib.newFunctionWithName(&objc2_foundation::NSString::from_str("v"))
+                .as_deref(),
+        );
+        pd.setFragmentFunction(
+            lib.newFunctionWithName(&objc2_foundation::NSString::from_str("f"))
+                .as_deref(),
+        );
+        // SAFETY: attachment 0 is valid.
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pso = super::RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("pso"),
+        );
+
+        let rp_empty = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: Some([0.0; 4]) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let (gates_empty, recs_empty) = super::collect_render_gate_records(&rp_empty, Some((8, 8)));
+        assert!(gates_empty.is_empty() && gates_empty.capacity() == 0);
+        assert!(recs_empty.is_empty() && recs_empty.capacity() == 0);
+
+        let direct = Draw {
+            pipeline: &pso,
+            root: baremetal_backend::backend::RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Default::default(),
+            resources: vec![],
+            vertex_buffers: vec![],
+            index_buffer: None,
+            topology: Topology::Triangles,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+            state: DrawState::default(),
+            heap_access: Default::default(),
+        };
+        let rp_direct = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: None,
+            draws: vec![direct],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let (gates, recs) = super::collect_render_gate_records(&rp_direct, Some((8, 8)));
+        assert!(
+            gates.is_empty() && gates.capacity() == 0,
+            "direct-only pass must not allocate gates Vec"
+        );
+        assert!(recs.is_empty() && recs.capacity() == 0);
     }
 }
 

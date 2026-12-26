@@ -55,9 +55,9 @@ const OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US: u64 = 2_500;
 /// Idle threshold (µs) before a CPU `completed(&fence)` poller auto-flushes an open batched CB
 /// carrying a pending signal for that fence.
 pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 500;
-/// Prune dead (`retainCount == 1`) allocations from sticky `extra_set` when entries reach this cap
-/// even if `evicted_gen` did not bump (e.g. raw `MTLBuffer`/`MTLTexture` without `Alive`).
-const EXTRA_SET_PRUNE_THRESHOLD: usize = 256;
+/// Prune dead (`Alive == false`) allocations from sticky `extra_set` when entries reach this
+/// safety cap even if `evicted_gen` did not bump.
+const EXTRA_SET_PRUNE_THRESHOLD: usize = 1024;
 /// Static 48-byte buffer holding `[0u16, 1u16, 2u16]` at 16-byte offsets for `UNIFORMS` index-type binding.
 const INDEX_TYPE_CONST_STRIDE: usize = 16;
 const INDEX_TYPE_CONST_BYTES: usize = 3 * INDEX_TYPE_CONST_STRIDE;
@@ -720,6 +720,8 @@ pub(crate) struct Mtl4ExtraResidency {
     seen_evicted_gen: u64,
     #[cfg_attr(not(test), allow(dead_code))]
     extra_commits: u64,
+    #[cfg(test)]
+    prune_scans: u64,
 }
 
 // SAFETY: Metal residency sets and allocations are safe across threads under external `Mutex`.
@@ -748,6 +750,8 @@ impl Mtl4ExtraResidency {
             retiring: Vec::new(),
             seen_evicted_gen: crate::metal::evicted_gen(),
             extra_commits: 0,
+            #[cfg(test)]
+            prune_scans: 0,
         })
     }
 
@@ -814,6 +818,10 @@ impl Mtl4ExtraResidency {
             || self.extra_entries.len() >= EXTRA_SET_PRUNE_THRESHOLD;
         if should_scan && !self.extra_entries.is_empty() {
             self.seen_evicted_gen = cur_gen;
+            #[cfg(test)]
+            {
+                self.prune_scans = self.prune_scans.saturating_add(1);
+            }
             let retire_mark = crate::gfx::work_mark();
             let mut i = 0;
             while i < self.extra_entries.len() {
@@ -880,6 +888,11 @@ impl Mtl4ExtraResidency {
     pub(crate) fn live_len(&self) -> usize {
         self.extra_entries.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn prune_scans(&self) -> u64 {
+        self.prune_scans
+    }
 }
 
 /// RAII guard unregistering an open batched CB serial if aborted or dropped before commit.
@@ -933,14 +946,77 @@ pub(crate) fn mtl4_batch_max_passes() -> usize {
     })
 }
 
+/// Inline root-arg cache capacity before spilling to a heap `Vec<u8>`.
+const STAGE_ARG_INLINE: usize = 256;
+
 /// Per-encoder stage argument-table cache to avoid redundant heap/root writes and TLAB copies.
-#[derive(Default)]
+/// Stores root args `<= 256` bytes inline with zero heap allocation and zero 256-byte zero-init.
 pub(crate) struct StageArgCache {
     heaps_bound: bool,
     last_res_heap: u64,
     last_smp_heap: u64,
     root_bound: bool,
-    last_root: Vec<u8>,
+    last_root_len: u16,
+    last_root_inline: std::mem::MaybeUninit<[u8; STAGE_ARG_INLINE]>,
+    last_root_overflow: Option<Vec<u8>>,
+}
+
+impl Default for StageArgCache {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            heaps_bound: false,
+            last_res_heap: 0,
+            last_smp_heap: 0,
+            root_bound: false,
+            last_root_len: 0,
+            last_root_inline: std::mem::MaybeUninit::uninit(),
+            last_root_overflow: None,
+        }
+    }
+}
+
+impl StageArgCache {
+    #[inline]
+    pub(crate) fn last_root(&self) -> &[u8] {
+        if let Some(ref v) = self.last_root_overflow {
+            v.as_slice()
+        } else {
+            let len = self.last_root_len as usize;
+            // SAFETY: `set_last_root` always initializes `0..last_root_len` (<= STAGE_ARG_INLINE)
+            // whenever `last_root_overflow` is `None`.
+            unsafe {
+                std::slice::from_raw_parts(self.last_root_inline.as_ptr().cast::<u8>(), len)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_last_root(&mut self, root: &[u8]) {
+        if root.len() <= STAGE_ARG_INLINE {
+            if !root.is_empty() {
+                // SAFETY: `root.len() <= STAGE_ARG_INLINE`; `last_root_inline` holds `STAGE_ARG_INLINE` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        root.as_ptr(),
+                        self.last_root_inline.as_mut_ptr().cast::<u8>(),
+                        root.len(),
+                    );
+                }
+            }
+            self.last_root_len = root.len() as u16;
+            self.last_root_overflow = None;
+        } else {
+            self.last_root_len = 0;
+            match self.last_root_overflow.as_mut() {
+                Some(v) => {
+                    v.clear();
+                    v.extend_from_slice(root);
+                }
+                None => self.last_root_overflow = Some(root.to_vec()),
+            }
+        }
+    }
 }
 
 /// State accumulated while an `MTL4CommandBuffer` stays open across consecutive
@@ -1654,6 +1730,17 @@ pub(crate) struct Mtl4QueueInner {
     /// Consecutive `failed && gpu_s <= 0.5 ms` CB completions; >= 2 triggers fresh `MTL4CommandQueue`
     /// recreation in `begin_cb` so a poisoned AGX queue never wedges gameplay.
     consecutive_zero_fails: Arc<std::sync::atomic::AtomicU32>,
+    /// Reusable scratch containers for `Mtl4TransientCollector` (always empty of retained handles
+    /// between submits: `retained` is moved into `retain_drain_for_active_slot`).
+    pub(crate) collector_scratch: crate::gfx::Mtl4TransientCollector,
+    /// Single pooled `MTL4RenderPassDescriptor` populated right before `open_render_encoder`,
+    /// avoiding ~200 ObjC `+new`/dealloc cycles/frame across render and `ClearColorRects` passes.
+    pooled_rpd: Retained<MTL4RenderPassDescriptor>,
+    pooled_rpd_color_count: usize,
+    pooled_rpd_has_depth: bool,
+    pooled_rpd_has_stencil: bool,
+    pooled_rpd_layers: usize,
+    pooled_rpd_default_samples: usize,
 }
 
 // SAFETY: Metal objects are usable across threads when externally synchronized via `Mutex`.
@@ -2027,6 +2114,13 @@ impl Mtl4QueueInner {
             unaccounted_commits: 0,
             committed_events: Vec::new(),
             consecutive_zero_fails: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            collector_scratch: crate::gfx::Mtl4TransientCollector::new(),
+            pooled_rpd: MTL4RenderPassDescriptor::new(),
+            pooled_rpd_color_count: 0,
+            pooled_rpd_has_depth: false,
+            pooled_rpd_has_stencil: false,
+            pooled_rpd_layers: 0,
+            pooled_rpd_default_samples: 0,
         })
     }
 
@@ -2184,6 +2278,25 @@ impl Mtl4QueueInner {
         }
     }
 
+    /// Move all retained Objective-C objects out of `objs` onto the active/pending allocator slot
+    /// until GPU completion, preserving `objs`'s heap buffer for scratch reuse without ever
+    /// dropping or shortening any retained handle's lifetime.
+    pub(crate) fn retain_drain_for_active_slot(&mut self, objs: &mut Vec<Retained<AnyObject>>) {
+        if objs.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.active_slot.or(self.pending_slot) {
+            let slot = &mut self.allocators[idx];
+            if slot.retained.is_empty() && slot.retained.capacity() < objs.len() {
+                std::mem::swap(&mut slot.retained, objs);
+            } else {
+                slot.retained.append(objs);
+            }
+        } else {
+            objs.clear();
+        }
+    }
+
     pub(crate) fn add_residency_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
         // SAFETY: both pointers are live Metal objects; selector verified in MTL4CommandQueue.h.
         unsafe {
@@ -2259,6 +2372,14 @@ impl Mtl4QueueInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .prune_dead(force_scan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extra_prune_scans(&self) -> u64 {
+        self.extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_scans()
     }
 
     #[cfg(test)]
@@ -2621,6 +2742,215 @@ impl Mtl4QueueInner {
         Some(enc)
     }
 
+    /// Populate the pooled `MTL4RenderPassDescriptor` from plain-Rust `PreparedRender` state,
+    /// cleanly resetting any previously-bound color/depth/stencil/layer/sample slots.
+    pub(crate) fn populate_pooled_rpd(&mut self, prep: &crate::gfx::PreparedRender) {
+        let rpd = &self.pooled_rpd;
+        rpd.setRenderTargetWidth(prep.rt_size.0);
+        rpd.setRenderTargetHeight(prep.rt_size.1);
+        let want_layers = if prep.layers > 1 { prep.layers } else { 0 };
+        if want_layers != self.pooled_rpd_layers {
+            rpd.setRenderTargetArrayLength(want_layers);
+            self.pooled_rpd_layers = want_layers;
+        }
+        let want_samples = if prep.targetless {
+            prep.default_raster_sample_count
+        } else {
+            0
+        };
+        if want_samples != self.pooled_rpd_default_samples {
+            // SAFETY: `want_samples` is 0 (default) or device-validated by `targetless_pass_sample_count`.
+            unsafe {
+                rpd.setDefaultRasterSampleCount(want_samples);
+            }
+            self.pooled_rpd_default_samples = want_samples;
+        }
+        let color_attachments = rpd.colorAttachments();
+        let new_colors = prep.color_count as usize;
+        for i in 0..new_colors {
+            if let Some(ref c) = prep.colors[i] {
+                // SAFETY: color attachment index below 8.
+                let a = unsafe { color_attachments.objectAtIndexedSubscript(i) };
+                a.setTexture(Some(&c.texture.0));
+                a.setStoreAction(c.store_action);
+                a.setLoadAction(c.load_action);
+                if c.load_action == MTLLoadAction::Clear {
+                    a.setClearColor(c.clear_color);
+                }
+            }
+        }
+        for i in new_colors..self.pooled_rpd_color_count {
+            // SAFETY: color attachment index below 8.
+            let a = unsafe { color_attachments.objectAtIndexedSubscript(i) };
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+        }
+        self.pooled_rpd_color_count = new_colors;
+
+        if let Some(ref dp) = prep.depth {
+            let a = rpd.depthAttachment();
+            a.setTexture(Some(&dp.texture.0));
+            a.setStoreAction(dp.store_action);
+            a.setLoadAction(dp.load_action);
+            if dp.load_action == MTLLoadAction::Clear {
+                a.setClearDepth(dp.clear_depth);
+            }
+            self.pooled_rpd_has_depth = true;
+        } else if self.pooled_rpd_has_depth {
+            let a = rpd.depthAttachment();
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            self.pooled_rpd_has_depth = false;
+        }
+
+        if let Some(ref st) = prep.stencil {
+            let a = rpd.stencilAttachment();
+            a.setTexture(Some(&st.texture.0));
+            a.setStoreAction(st.store_action);
+            a.setLoadAction(st.load_action);
+            if st.load_action == MTLLoadAction::Clear {
+                a.setClearStencil(st.clear_stencil);
+            }
+            self.pooled_rpd_has_stencil = true;
+        } else if self.pooled_rpd_has_stencil {
+            let a = rpd.stencilAttachment();
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            self.pooled_rpd_has_stencil = false;
+        }
+    }
+
+    /// Populate the pooled `MTL4RenderPassDescriptor` and immediately open a render encoder.
+    pub(crate) fn open_pooled_render_encoder(
+        &mut self,
+        prep: &crate::gfx::PreparedRender,
+    ) -> Option<*mut c_void> {
+        self.populate_pooled_rpd(prep);
+        let idx = self.active_slot?;
+        debug_assert!(self.pending_enc.is_null());
+        let cb_raw = self.allocators[idx].cb_raw;
+        // SAFETY: `cb_raw` is the active recording CB and `self.pooled_rpd` is a live `MTL4RenderPassDescriptor`.
+        let enc = unsafe { bm_mtl4_cb_render_encoder(cb_raw, as_void(&*self.pooled_rpd)) };
+        if enc.is_null() {
+            return None;
+        }
+        self.pending_enc = enc;
+        Some(enc)
+    }
+
+    /// Populate the pooled `MTL4RenderPassDescriptor` for a 1-attachment `ClearColorRects` pass
+    /// and open a render encoder.
+    pub(crate) fn open_pooled_clear_rect_encoder(
+        &mut self,
+        scratch: &ProtocolObject<dyn MTLTexture>,
+        size: (usize, usize),
+        clear_color: MTLClearColor,
+    ) -> Option<*mut c_void> {
+        let rpd = &self.pooled_rpd;
+        rpd.setRenderTargetWidth(size.0);
+        rpd.setRenderTargetHeight(size.1);
+        if self.pooled_rpd_layers != 0 {
+            rpd.setRenderTargetArrayLength(0);
+            self.pooled_rpd_layers = 0;
+        }
+        if self.pooled_rpd_default_samples != 0 {
+            // SAFETY: 0 resets to default raster sample count.
+            unsafe {
+                rpd.setDefaultRasterSampleCount(0);
+            }
+            self.pooled_rpd_default_samples = 0;
+        }
+        let color_attachments = rpd.colorAttachments();
+        // SAFETY: color attachment 0 always exists.
+        let ca = unsafe { color_attachments.objectAtIndexedSubscript(0) };
+        ca.setTexture(Some(scratch));
+        ca.setLoadAction(MTLLoadAction::Clear);
+        ca.setClearColor(clear_color);
+        ca.setStoreAction(MTLStoreAction::Store);
+        for i in 1..self.pooled_rpd_color_count {
+            // SAFETY: color attachment index below 8.
+            let a = unsafe { color_attachments.objectAtIndexedSubscript(i) };
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+        }
+        self.pooled_rpd_color_count = 1;
+        if self.pooled_rpd_has_depth {
+            let a = rpd.depthAttachment();
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            self.pooled_rpd_has_depth = false;
+        }
+        if self.pooled_rpd_has_stencil {
+            let a = rpd.stencilAttachment();
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            self.pooled_rpd_has_stencil = false;
+        }
+        let idx = self.active_slot?;
+        debug_assert!(self.pending_enc.is_null());
+        let cb_raw = self.allocators[idx].cb_raw;
+        // SAFETY: `cb_raw` is the active recording CB and `self.pooled_rpd` is a live `MTL4RenderPassDescriptor`.
+        let enc = unsafe { bm_mtl4_cb_render_encoder(cb_raw, as_void(&*self.pooled_rpd)) };
+        if enc.is_null() {
+            return None;
+        }
+        self.pending_enc = enc;
+        Some(enc)
+    }
+
+    /// Detach all texture references from `pooled_rpd` at CB end so textures are never retained
+    /// past command buffer completion.
+    pub(crate) fn reset_pooled_rpd(&mut self) {
+        let rpd = &self.pooled_rpd;
+        if self.pooled_rpd_color_count > 0 {
+            let color_attachments = rpd.colorAttachments();
+            for i in 0..self.pooled_rpd_color_count {
+                // SAFETY: color attachment index below 8.
+                let a = unsafe { color_attachments.objectAtIndexedSubscript(i) };
+                a.setTexture(None);
+                a.setLoadAction(MTLLoadAction::DontCare);
+                a.setStoreAction(MTLStoreAction::DontCare);
+            }
+            self.pooled_rpd_color_count = 0;
+        }
+        if self.pooled_rpd_has_depth {
+            let a = rpd.depthAttachment();
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            self.pooled_rpd_has_depth = false;
+        }
+        if self.pooled_rpd_has_stencil {
+            let a = rpd.stencilAttachment();
+            a.setTexture(None);
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::DontCare);
+            self.pooled_rpd_has_stencil = false;
+        }
+        if self.pooled_rpd_layers != 0 {
+            rpd.setRenderTargetArrayLength(0);
+            self.pooled_rpd_layers = 0;
+        }
+        if self.pooled_rpd_default_samples != 0 {
+            // SAFETY: 0 resets to default raster sample count.
+            unsafe {
+                rpd.setDefaultRasterSampleCount(0);
+            }
+            self.pooled_rpd_default_samples = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_rpd(&self) -> &MTL4RenderPassDescriptor {
+        &self.pooled_rpd
+    }
+
     /// Raw `id<MTL4CommandBuffer>` for the active recording slot (requires no open encoder).
     pub(crate) fn active_cb_raw(&self) -> Option<*mut c_void> {
         let idx = self.active_slot?;
@@ -2662,6 +2992,7 @@ impl Mtl4QueueInner {
                 bm_mtl4_cb_end(cb_raw);
             }
         }
+        self.reset_pooled_rpd();
         // pending_slot / pending_completion survive until commit or abort_cb.
     }
 
@@ -2948,15 +3279,14 @@ impl Mtl4QueueInner {
         sampler_heap_gpu: u64,
     ) -> Option<bool> {
         let mut dirty = false;
-        if !cache.root_bound || cache.last_root.as_slice() != root {
+        if !cache.root_bound || cache.last_root() != root {
             if root.is_empty() {
                 Mtl4Queue::arg_set_address(table, 0, ARGUMENT_BUFFER);
             } else {
                 let gpu = self.tlab_copy_or_overflow(root)?;
                 Mtl4Queue::arg_set_address(table, gpu, ARGUMENT_BUFFER);
             }
-            cache.last_root.clear();
-            cache.last_root.extend_from_slice(root);
+            cache.set_last_root(root);
             cache.root_bound = true;
             dirty = true;
         }
@@ -8838,10 +9168,350 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("commit feedback on recovered queue");
         assert!(!failed, "recovered MTL4CommandQueue must commit without error");
-        assert!(
-            inner.completion_event.signaledValue() >= mark,
-            "completion_event must advance on recovered queue"
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while inner.completion_event.signaledValue() < mark {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "completion_event must advance on recovered queue"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn stage_arg_cache_inline_256_and_overflow_fallback_parity() {
+        let mut cache = StageArgCache::default();
+        assert_eq!(cache.last_root(), &[]);
+        assert!(cache.last_root_overflow.is_none());
+
+        // 1. Small inline root (<= 256): stays inline with zero heap spill.
+        let small: Vec<u8> = (0u8..48).map(|i| i.wrapping_mul(3).wrapping_add(1)).collect();
+        cache.set_last_root(&small);
+        assert_eq!(cache.last_root(), small.as_slice());
+        assert!(cache.last_root_overflow.is_none(), "48B must stay inline");
+
+        // 2. Exact 256-byte boundary: stays inline with zero heap spill.
+        let exact: Vec<u8> = (0..STAGE_ARG_INLINE).map(|i| (i as u8) ^ 0xA5).collect();
+        cache.set_last_root(&exact);
+        assert_eq!(cache.last_root(), exact.as_slice());
+        assert!(cache.last_root_overflow.is_none(), "256B must stay inline");
+
+        // 3. Overflow (> 256 bytes): spills to Option<Vec<u8>> and matches byte-for-byte.
+        let over1: Vec<u8> = (0..(STAGE_ARG_INLINE + 1)).map(|i| (i as u8).wrapping_mul(7)).collect();
+        cache.set_last_root(&over1);
+        assert_eq!(cache.last_root(), over1.as_slice());
+        assert!(cache.last_root_overflow.is_some(), "257B must spill to Vec");
+
+        let over2: Vec<u8> = (0..512).map(|i| (i as u8).wrapping_add(0x40)).collect();
+        cache.set_last_root(&over2);
+        assert_eq!(cache.last_root(), over2.as_slice());
+        assert!(cache.last_root_overflow.is_some());
+
+        // 4. Transition back to inline (<= 256) and empty (0): clears overflow and returns exact slice.
+        cache.set_last_root(&small);
+        assert_eq!(cache.last_root(), small.as_slice());
+        assert!(cache.last_root_overflow.is_none(), "return to <=256B must clear overflow");
+
+        cache.set_last_root(&[]);
+        assert_eq!(cache.last_root(), &[]);
+        assert!(cache.last_root_overflow.is_none());
+
+        // 5. Exercise `bind_root_cached` hit/miss dirty flag across inline & overflow roots.
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut inner = Mtl4QueueInner::try_create(&dev).expect("Mtl4QueueInner");
+        let mark = inner.begin_cb().expect("begin_cb");
+        let table = inner.args_raw();
+        let mut bind_cache = StageArgCache::default();
+        assert_eq!(
+            inner.bind_root_cached(table, &mut bind_cache, &small, 0x1000, 0x2000),
+            Some(true),
+            "first bind must be dirty"
         );
+        assert_eq!(
+            inner.bind_root_cached(table, &mut bind_cache, &small, 0x1000, 0x2000),
+            Some(false),
+            "identical inline root + heaps must be a clean hit"
+        );
+        assert_eq!(
+            inner.bind_root_cached(table, &mut bind_cache, &over1, 0x1000, 0x2000),
+            Some(true),
+            "switching to >256B overflow root must be dirty"
+        );
+        assert_eq!(
+            inner.bind_root_cached(table, &mut bind_cache, &over1, 0x1000, 0x2000),
+            Some(false),
+            "identical >256B overflow root must be a clean hit"
+        );
+        inner.abort_cb(mark);
+    }
+
+    #[test]
+    fn extra_residency_prune_dead_skips_scan_until_evicted_gen_or_force() {
+        use crate::resources::{Format, ResourceBackend as _, TextureDesc};
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let mut inner = Mtl4QueueInner::try_create(&dev).expect("Mtl4QueueInner");
+        let pool_ids = m.pool_set_ids.borrow();
+
+        // Populate >256 (300) live entries — exceeds old 256 cap, stays below 1024 safety cap.
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        td.render_target = true;
+        let mut kept: Vec<_> = (0..300)
+            .map(|_| m.create_texture(&td).expect("small rt"))
+            .collect();
+        let mut col = crate::gfx::Mtl4TransientCollector::new();
+        inner.with_extra_ids(|extra_ids| {
+            for t in &kept {
+                col.push_tex(t, &pool_ids, extra_ids);
+            }
+        });
+        inner.ensure_extra_allocations(col.extra_allocs());
+        assert_eq!(inner.extra_set_live_len(), 300);
+
+        // Sync `seen_evicted_gen` once, then verify repeated `prune_dead(false)` calls do 0 scans
+        // when `evicted_gen` is unchanged (even with 300 > 256 entries!).
+        let _ = inner.prune_extra_residency(false);
+        let scans_after_sync = inner.extra_prune_scans();
+        for _ in 0..5 {
+            assert_eq!(inner.prune_extra_residency(false), 0);
+        }
+        assert_eq!(
+            inner.extra_prune_scans(),
+            scans_after_sync,
+            "unchanged evicted_gen below 1024 cap must skip O(N) scan"
+        );
+
+        // `force_scan == true` must scan immediately even when `evicted_gen` is unchanged.
+        assert_eq!(inner.prune_extra_residency(true), 0);
+        assert_eq!(
+            inner.extra_prune_scans(),
+            scans_after_sync + 1,
+            "force=true must run a scan"
+        );
+
+        // Dropping 1 texture advances `evicted_gen` -> next `prune_dead(false)` must scan & prune it!
+        drop(kept.pop());
+        let mark = crate::gfx::work_mark();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !crate::gfx::work_done(mark) {
+            assert!(std::time::Instant::now() < deadline, "work_done timed out");
+            std::thread::yield_now();
+        }
+        let removed = inner.prune_extra_residency(false);
+        assert_eq!(
+            inner.extra_prune_scans(),
+            scans_after_sync + 2,
+            "advancing evicted_gen must trigger a prune scan"
+        );
+        assert_eq!(removed, 1, "dropped texture must be pruned once evicted_gen advances");
+        assert_eq!(inner.extra_set_live_len(), 299);
+        drop(kept);
+    }
+
+    #[test]
+    fn pooled_render_pass_descriptor_resets_unused_slots_between_passes() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut inner = Mtl4QueueInner::try_create(&dev).expect("Mtl4QueueInner");
+
+        let make_tex = |pf: MTLPixelFormat, w: usize, h: usize, layers: usize| {
+            let td = MTLTextureDescriptor::new();
+            td.setTextureType(if layers > 1 {
+                MTLTextureType::Type2DArray
+            } else {
+                MTLTextureType::Type2D
+            });
+            td.setPixelFormat(pf);
+            td.setStorageMode(MTLStorageMode::Private);
+            td.setUsage(MTLTextureUsage::RenderTarget);
+            // SAFETY: valid texture dimensions.
+            unsafe {
+                td.setWidth(w);
+                td.setHeight(h);
+                td.setArrayLength(layers);
+            }
+            dev.newTextureWithDescriptor(&td).expect("rt tex")
+        };
+
+        let c0 = make_tex(MTLPixelFormat::RGBA8Unorm, 16, 16, 2);
+        let c1 = make_tex(MTLPixelFormat::RGBA8Unorm, 16, 16, 2);
+        let c2 = make_tex(MTLPixelFormat::RGBA8Unorm, 16, 16, 2);
+        let c3 = make_tex(MTLPixelFormat::RGBA8Unorm, 16, 16, 2);
+        let ds = make_tex(MTLPixelFormat::Depth32Float_Stencil8, 16, 16, 2);
+        let single_c = make_tex(MTLPixelFormat::RGBA8Unorm, 32, 24, 1);
+        let scratch = make_tex(MTLPixelFormat::RGBA8Unorm, 8, 8, 1);
+
+        let clear0 = MTLClearColor {
+            red: 0.25,
+            green: 0.5,
+            blue: 0.75,
+            alpha: 1.0,
+        };
+        let mk_color = |tex: &Retained<ProtocolObject<dyn MTLTexture>>, load: MTLLoadAction| {
+            Some(crate::gfx::PreparedColorAttachment {
+                texture: crate::gfx::SendRetained(tex.clone()),
+                load_action: load,
+                clear_color: clear0,
+                store_action: MTLStoreAction::Store,
+            })
+        };
+
+        let mark = inner.begin_cb().expect("begin_cb");
+
+        // Pass 1: 4 colors + depth + stencil + 2 layers.
+        let prep1 = crate::gfx::PreparedRender {
+            colors: [
+                mk_color(&c0, MTLLoadAction::Clear),
+                mk_color(&c1, MTLLoadAction::Load),
+                mk_color(&c2, MTLLoadAction::Clear),
+                mk_color(&c3, MTLLoadAction::Load),
+                None,
+                None,
+                None,
+                None,
+            ],
+            color_count: 4,
+            depth: Some(crate::gfx::PreparedDepthAttachment {
+                texture: crate::gfx::SendRetained(ds.clone()),
+                load_action: MTLLoadAction::Clear,
+                clear_depth: 1.0,
+                store_action: MTLStoreAction::Store,
+            }),
+            stencil: Some(crate::gfx::PreparedStencilAttachment {
+                texture: crate::gfx::SendRetained(ds.clone()),
+                load_action: MTLLoadAction::Clear,
+                clear_stencil: 0,
+                store_action: MTLStoreAction::Store,
+            }),
+            layers: 2,
+            default_raster_sample_count: 1,
+            rt_size: (16, 16),
+            targetless: false,
+            targetless_1x: false,
+        };
+        let enc1 = inner
+            .open_pooled_render_encoder(&prep1)
+            .expect("open pass 1");
+        {
+            let rpd = inner.pooled_rpd();
+            assert_eq!(rpd.renderTargetWidth(), 16);
+            assert_eq!(rpd.renderTargetHeight(), 16);
+            assert_eq!(rpd.renderTargetArrayLength(), 2);
+            for i in 0..4 {
+                // SAFETY: color slot < 8.
+                let a = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(i) };
+                assert!(a.texture().is_some(), "pass 1 color[{i}] must be bound");
+            }
+            assert!(rpd.depthAttachment().texture().is_some(), "pass 1 depth must be bound");
+            assert!(rpd.stencilAttachment().texture().is_some(), "pass 1 stencil must be bound");
+        }
+        inner.close_encoder(enc1);
+
+        // Pass 2: 1 color, no depth, no stencil, 1 layer -> slots 1..4, depth, stencil, layers MUST reset!
+        let prep2 = crate::gfx::PreparedRender {
+            colors: [
+                mk_color(&single_c, MTLLoadAction::Load),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            color_count: 1,
+            depth: None,
+            stencil: None,
+            layers: 1,
+            default_raster_sample_count: 1,
+            rt_size: (32, 24),
+            targetless: false,
+            targetless_1x: false,
+        };
+        let enc2 = inner
+            .open_pooled_render_encoder(&prep2)
+            .expect("open pass 2");
+        {
+            let rpd = inner.pooled_rpd();
+            assert_eq!(rpd.renderTargetWidth(), 32);
+            assert_eq!(rpd.renderTargetHeight(), 24);
+            assert_eq!(rpd.renderTargetArrayLength(), 0, "non-layered pass must reset arrayLength to 0");
+            // SAFETY: color slots < 8.
+            let a0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            assert_eq!(
+                a0.texture().as_ref().map(|t| Retained::as_ptr(t)),
+                Some(Retained::as_ptr(&single_c))
+            );
+            for i in 1..4 {
+                // SAFETY: color slots < 8.
+                let a = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(i) };
+                assert!(a.texture().is_none(), "pass 2 must clear unused color[{i}] to None");
+            }
+            assert!(rpd.depthAttachment().texture().is_none(), "pass 2 must clear depth to None");
+            assert!(rpd.stencilAttachment().texture().is_none(), "pass 2 must clear stencil to None");
+        }
+        inner.close_encoder(enc2);
+
+        // Pass 3: targetless 4x MSAA (0 color, 0 depth) -> color[0] cleared to None, defaultRasterSampleCount == 4.
+        let prep3 = crate::gfx::PreparedRender {
+            colors: Default::default(),
+            color_count: 0,
+            depth: None,
+            stencil: None,
+            layers: 1,
+            default_raster_sample_count: 4,
+            rt_size: (16, 16),
+            targetless: true,
+            targetless_1x: false,
+        };
+        let enc3 = inner
+            .open_pooled_render_encoder(&prep3)
+            .expect("open pass 3 targetless");
+        {
+            let rpd = inner.pooled_rpd();
+            assert_eq!(rpd.defaultRasterSampleCount(), 4);
+            // SAFETY: color slot 0 exists.
+            let a0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            assert!(a0.texture().is_none(), "targetless pass must clear color[0] to None");
+        }
+        inner.close_encoder(enc3);
+
+        // Pass 4: pooled ClearColorRects -> resets defaultRasterSampleCount back to 0 and binds scratch.
+        let enc4 = inner
+            .open_pooled_clear_rect_encoder(&scratch, (8, 8), clear0)
+            .expect("open pass 4 clear rect");
+        {
+            let rpd = inner.pooled_rpd();
+            assert_eq!(rpd.renderTargetWidth(), 8);
+            assert_eq!(rpd.renderTargetHeight(), 8);
+            assert_eq!(rpd.defaultRasterSampleCount(), 0);
+            // SAFETY: color slot 0 exists.
+            let a0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            assert_eq!(
+                a0.texture().as_ref().map(|t| Retained::as_ptr(t)),
+                Some(Retained::as_ptr(&scratch))
+            );
+            assert_eq!(a0.loadAction(), MTLLoadAction::Clear);
+        }
+        inner.close_encoder(enc4);
+
+        // `end_cb` (via `abort_cb`) must detach all remaining textures from `pooled_rpd`.
+        inner.abort_cb(mark);
+        {
+            let rpd = inner.pooled_rpd();
+            // SAFETY: color slot 0 exists.
+            let a0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            assert!(a0.texture().is_none(), "end_cb/abort_cb must detach pooled_rpd textures");
+        }
     }
 
     #[test]

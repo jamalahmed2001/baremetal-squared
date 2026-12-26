@@ -466,23 +466,23 @@ fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool
 
 /// Identity of a render attachment subresource: root texture plus relative level/slice and view shape.
 /// A root target and a view of its first level/slice share a key so `BAREMETAL_MERGE_SAME_TARGETS` can merge them.
+#[inline]
 pub(super) fn attachment_key(t: &Texture) -> (usize, u64, u64, u64, u64, u64, u64) {
-    let (root, level, slice) = match t.tex.parentTexture() {
-        Some(p) => (
-            Retained::as_ptr(&p) as usize,
-            t.tex.parentRelativeLevel() as u64,
-            t.tex.parentRelativeSlice() as u64,
-        ),
-        None => (Retained::as_ptr(&t.tex) as usize, 0, 0),
+    let root = if t.meta.parent_ptr != 0 {
+        t.meta.parent_ptr
+    } else if t.root_ptr != 0 {
+        t.root_ptr
+    } else {
+        Retained::as_ptr(&t.tex) as usize
     };
     (
         root,
-        level,
-        slice,
-        t.tex.pixelFormat().0 as u64,
-        t.tex.textureType().0 as u64,
-        t.tex.mipmapLevelCount() as u64,
-        t.tex.arrayLength() as u64,
+        t.meta.parent_level as u64,
+        t.meta.parent_slice as u64,
+        t.meta.mtl_format.0 as u64,
+        t.meta.ty.0 as u64,
+        t.meta.mip_levels as u64,
+        t.meta.array_length as u64,
     )
 }
 
@@ -1607,25 +1607,54 @@ struct TextureMeta {
     width: usize,
     height: usize,
     slices: usize,
+    array_length: usize,
     mip_levels: usize,
     sample_count: usize,
     is_buffer: bool,
+    is_heap_placed: bool,
     has_parent: bool,
+    parent_ptr: usize,
+    parent_level: usize,
+    parent_slice: usize,
 }
 
 impl TextureMeta {
     fn of(t: &ProtocolObject<dyn MTLTexture>) -> Self {
         let is_buffer = t.buffer().is_some();
+        let is_heap_placed = MTLResource::heap(t).is_some();
+        let (parent_ptr, parent_level, parent_slice) = match t.parentTexture() {
+            Some(p) => (
+                Retained::as_ptr(&p) as *const u8 as usize,
+                t.parentRelativeLevel(),
+                t.parentRelativeSlice(),
+            ),
+            None => (0, 0, 0),
+        };
+        let ty = t.textureType();
+        let array_length = t.arrayLength();
+        let slices = match ty {
+            MTLTextureType::Type1DArray
+            | MTLTextureType::Type2DArray
+            | MTLTextureType::Type2DMultisampleArray => array_length,
+            MTLTextureType::TypeCube => 6,
+            MTLTextureType::TypeCubeArray => array_length * 6,
+            _ => 1,
+        };
         Self {
-            ty: t.textureType(),
+            ty,
             mtl_format: t.pixelFormat(),
             width: t.width(),
             height: t.height(),
-            slices: mtl_texture_slices(t),
+            slices,
+            array_length,
             mip_levels: t.mipmapLevelCount(),
             sample_count: t.sampleCount(),
             is_buffer,
-            has_parent: !is_buffer && t.parentTexture().is_some(),
+            is_heap_placed,
+            has_parent: !is_buffer && parent_ptr != 0,
+            parent_ptr,
+            parent_level,
+            parent_slice,
         }
     }
 }
@@ -2383,10 +2412,20 @@ fn with_patched_root_args<R>(
     let need = root.len().max(offset + 8);
     let addr = gpu_address.to_le_bytes();
     if need <= ROOT_ARGS_STACK {
-        let mut buf = [0u8; ROOT_ARGS_STACK];
-        buf[..root.len()].copy_from_slice(root);
-        buf[offset..offset + 8].copy_from_slice(&addr);
-        f(&buf[..need])
+        let mut buf = std::mem::MaybeUninit::<[u8; ROOT_ARGS_STACK]>::uninit();
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `need <= ROOT_ARGS_STACK`; we initialize `0..root.len()` from `root`,
+        // zero `root.len()..need` when `need > root.len()`, and write `addr` at `offset..offset+8`.
+        unsafe {
+            if !root.is_empty() {
+                std::ptr::copy_nonoverlapping(root.as_ptr(), ptr, root.len());
+            }
+            if need > root.len() {
+                std::ptr::write_bytes(ptr.add(root.len()), 0, need - root.len());
+            }
+            std::ptr::copy_nonoverlapping(addr.as_ptr(), ptr.add(offset), 8);
+            f(std::slice::from_raw_parts(ptr, need))
+        }
     } else {
         let mut v = root.to_vec();
         if v.len() < offset + 8 {
@@ -2400,9 +2439,19 @@ fn with_patched_root_args<R>(
 fn with_root_mut_scratch<R>(src: &[u8], min_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     let need = src.len().max(min_len);
     if need <= ROOT_ARGS_STACK {
-        let mut buf = [0u8; ROOT_ARGS_STACK];
-        buf[..src.len()].copy_from_slice(src);
-        f(&mut buf[..need])
+        let mut buf = std::mem::MaybeUninit::<[u8; ROOT_ARGS_STACK]>::uninit();
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `need <= ROOT_ARGS_STACK`; `0..src.len()` copied from `src` and
+        // `src.len()..need` zeroed so the whole slice `0..need` is initialized.
+        unsafe {
+            if !src.is_empty() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+            }
+            if need > src.len() {
+                std::ptr::write_bytes(ptr.add(src.len()), 0, need - src.len());
+            }
+            f(std::slice::from_raw_parts_mut(ptr, need))
+        }
     } else {
         let mut v = src.to_vec();
         if v.len() < need {
@@ -2428,7 +2477,18 @@ impl StaticSamplers {
 
 #[cfg(test)]
 mod static_samplers_with_args_tests {
-    use super::{with_patched_root_args, StaticSamplers, ROOT_ARGS_STACK};
+    use super::{
+        with_patched_root_args, with_root_mut_scratch, StaticSamplers, ROOT_ARGS_STACK,
+    };
+
+    fn ref_patched(root: &[u8], offset: usize, addr: u64) -> Vec<u8> {
+        let mut v = root.to_vec();
+        if v.len() < offset + 8 {
+            v.resize(offset + 8, 0);
+        }
+        v[offset..offset + 8].copy_from_slice(&addr.to_le_bytes());
+        v
+    }
 
     #[test]
     fn with_args_stack_and_vec_paths_write_cached_gpu_address_le() {
@@ -2458,6 +2518,54 @@ mod static_samplers_with_args_tests {
             assert_eq!(patched.len(), ROOT_ARGS_STACK);
             assert_eq!(&patched[ROOT_ARGS_STACK - 8..], &le);
             assert_eq!(patched[0], 0xCD);
+        });
+    }
+
+    #[test]
+    fn with_args_maybe_uninit_matches_reference_for_empty_sub256_exact256_and_overflow() {
+        let addr = 0xDEAD_BEEF_CAFE_BABEu64;
+        // 1. root.len() == 0 (offset == 0 and offset > 0)
+        for offset in [0usize, 8, 32, ROOT_ARGS_STACK - 8, ROOT_ARGS_STACK] {
+            let expected = ref_patched(&[], offset, addr);
+            with_patched_root_args(&[], offset, addr, |got| {
+                assert_eq!(got, expected.as_slice(), "empty root offset={offset}");
+            });
+        }
+        // 2. root.len() < 256 (both inside root and extending past root)
+        let small: Vec<u8> = (0u8..48).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+        for offset in [0usize, 16, 40, 44, 64, ROOT_ARGS_STACK - 8] {
+            let expected = ref_patched(&small, offset, addr);
+            with_patched_root_args(&small, offset, addr, |got| {
+                assert_eq!(got, expected.as_slice(), "small root offset={offset}");
+            });
+        }
+        // 3. root.len() == 256
+        let exact: Vec<u8> = (0..ROOT_ARGS_STACK).map(|i| (i as u8) ^ 0x5A).collect();
+        for offset in [0usize, 128, ROOT_ARGS_STACK - 8, ROOT_ARGS_STACK] {
+            let expected = ref_patched(&exact, offset, addr);
+            with_patched_root_args(&exact, offset, addr, |got| {
+                assert_eq!(got, expected.as_slice(), "exact 256 root offset={offset}");
+            });
+        }
+        // 4. root.len() > 256
+        let over: Vec<u8> = (0..(ROOT_ARGS_STACK + 37)).map(|i| (i as u8).wrapping_mul(13)).collect();
+        for offset in [0usize, 100, ROOT_ARGS_STACK, ROOT_ARGS_STACK + 40] {
+            let expected = ref_patched(&over, offset, addr);
+            with_patched_root_args(&over, offset, addr, |got| {
+                assert_eq!(got, expected.as_slice(), "overflow root offset={offset}");
+            });
+        }
+        // 5. with_root_mut_scratch parity across empty, sub-256, and overflow
+        with_root_mut_scratch(&[], 16, |buf| {
+            assert_eq!(buf, &[0u8; 16]);
+        });
+        with_root_mut_scratch(&small, 64, |buf| {
+            assert_eq!(&buf[..48], small.as_slice());
+            assert_eq!(&buf[48..64], &[0u8; 16]);
+        });
+        with_root_mut_scratch(&over, over.len() + 8, |buf| {
+            assert_eq!(&buf[..over.len()], over.as_slice());
+            assert_eq!(&buf[over.len()..], &[0u8; 8]);
         });
     }
 }
@@ -4424,16 +4532,22 @@ impl ResourceBackend for Metal {
         let gpu_id = resource_id(tex.gpuResourceID());
         let root_ptr = Retained::as_ptr(&tex) as *const u8 as usize;
         let can_write = usage.contains(MTLTextureUsage::ShaderWrite);
+        let array_length = if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 };
         let meta = TextureMeta {
             ty,
             mtl_format,
             width: d.width,
             height: d.height,
-            slices: if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 },
+            slices: array_length,
+            array_length,
             mip_levels: d.mips,
             sample_count: 1,
             is_buffer: false,
+            is_heap_placed: false,
             has_parent: false,
+            parent_ptr: 0,
+            parent_level: 0,
+            parent_slice: 0,
         };
         Ok(Texture {
             tex,
@@ -4673,20 +4787,42 @@ impl ResourceBackend for Metal {
         frame_time::count(Metric::ViewMade, 1);
         let gpu_id = resource_id(tex.gpuResourceID());
         let can_write = tex.usage().contains(MTLTextureUsage::ShaderWrite);
-        let has_parent = !t.meta.is_buffer && tex.parentTexture().is_some();
+        let (parent_ptr, parent_level, parent_slice) = match tex.parentTexture() {
+            Some(p) => (
+                Retained::as_ptr(&p) as *const u8 as usize,
+                tex.parentRelativeLevel(),
+                tex.parentRelativeSlice(),
+            ),
+            None => (0, 0, 0),
+        };
+        let has_parent = !t.meta.is_buffer && parent_ptr != 0;
         if has_parent {
             t.alive.register_child_view(&tex);
         }
+        let array_length = tex.arrayLength();
+        let slices = match ty {
+            MTLTextureType::Type1DArray
+            | MTLTextureType::Type2DArray
+            | MTLTextureType::Type2DMultisampleArray => array_length,
+            MTLTextureType::TypeCube => 6,
+            MTLTextureType::TypeCubeArray => array_length * 6,
+            _ => 1,
+        };
         let meta = TextureMeta {
             ty,
             mtl_format: format,
             width: tex.width(),
             height: tex.height(),
-            slices: mtl_texture_slices(&tex),
+            slices,
+            array_length,
             mip_levels: levels.length,
             sample_count: t.meta.sample_count,
             is_buffer: t.meta.is_buffer,
+            is_heap_placed: t.meta.is_heap_placed,
             has_parent,
+            parent_ptr,
+            parent_level,
+            parent_slice,
         };
         if views.0.len() >= TEXTURE_VIEWS {
             let (ref mut hot, ref mut cold) = *views;
@@ -4909,6 +5045,12 @@ pub(crate) struct Mtl4TransientCollector {
     seen_retained: FastSet<usize>,
 }
 
+impl Default for Mtl4TransientCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Mtl4TransientCollector {
     pub(crate) fn new() -> Self {
         Self {
@@ -4919,6 +5061,21 @@ impl Mtl4TransientCollector {
             seen_transient: FastSet::default(),
             seen_retained: FastSet::default(),
         }
+    }
+
+    /// Clear reusable scratch containers ONLY AFTER `extra_allocs` has been committed to
+    /// `Mtl4ExtraResidency`, `transient_ptrs` copied into `OpenBatch`, and `retained` moved out
+    /// into `retain_drain_for_active_slot` (never drops retained handles early!).
+    pub(crate) fn clear_scratch(&mut self) {
+        debug_assert!(
+            self.retained.is_empty(),
+            "retained handles must be moved into retain_drain_for_active_slot before clearing scratch"
+        );
+        self.extra_allocs.clear();
+        self.transient_ptrs.clear();
+        self.seen_extra.clear();
+        self.seen_transient.clear();
+        self.seen_retained.clear();
     }
 
     #[cfg(test)]
@@ -4999,7 +5156,9 @@ impl Mtl4TransientCollector {
         if !extra_ids.contains(&tex_ptr) {
             self.retain_obj(&t.tex);
         }
-        if let Some(h) = MTLResource::heap(&*t.tex) {
+        if t.meta.is_heap_placed
+            && let Some(h) = MTLResource::heap(&*t.tex)
+        {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*h);
             let key = alloc as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
             if !extra_ids.contains(&key) {
@@ -5357,7 +5516,13 @@ pub(super) fn build_mtl4_prepared_renders(
     if !passes.iter().any(|p| matches!(p, Pass::Render(_))) {
         return Ok(Vec::new());
     }
-    let elides = store_elide::plan(passes);
+    let allow_elide = parallel_submit::adjacent_clear_dontcare_enabled()
+        || parallel_submit::cross_gap_store_elide_enabled();
+    let elides = if allow_elide {
+        store_elide::plan(passes)
+    } else {
+        Vec::new()
+    };
     let dead_clear_only = parallel_submit::plan_dead_clear_only(passes, 0, passes.len());
     let fold_clears_on = parallel_submit::clear_fold_enabled();
     let mut folded_away: Vec<bool> = Vec::new();
@@ -5483,7 +5648,7 @@ pub(super) fn build_mtl4_prepared_renders(
                             store_elide::StoreElide::default(),
                             &[None; 8],
                         ) {
-                            Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
+                            Ok(Some(prep)) => {
                                 if tbdr_elide {
                                     for c in &packed.color {
                                         if let Some(val) = c.clear {
@@ -5494,12 +5659,7 @@ pub(super) fn build_mtl4_prepared_renders(
                                 for k in (pass_idx + 1)..run_end {
                                     coalesced_skip[k] = true;
                                 }
-                                prepared_renders.push(Some(PreparedRender {
-                                    rpd: SendRetained(desc),
-                                    rt_size,
-                                    targetless,
-                                    targetless_1x,
-                                }));
+                                prepared_renders.push(Some(prep));
                                 continue;
                             }
                             Ok(None) => {
@@ -5520,21 +5680,16 @@ pub(super) fn build_mtl4_prepared_renders(
                     [None; 8]
                 };
                 match prepare_mtl4_render_pass_desc(dev, rp, elide, &elide_clears) {
-                    Ok(Some((desc, rt_size, targetless, targetless_1x))) => {
+                    Ok(Some(mut prep)) => {
                         for &ci in folded_idxs {
                             if let Pass::Render(clear) = &passes[ci] {
-                                apply_folded_clear_mtl4(&desc, clear, rp);
+                                apply_folded_clear_mtl4(&mut prep, clear, rp);
                             }
                         }
                         if tbdr_elide {
                             cleared_colors.after_render(rp, passes, folded_idxs);
                         }
-                        prepared_renders.push(Some(PreparedRender {
-                            rpd: SendRetained(desc),
-                            rt_size,
-                            targetless,
-                            targetless_1x,
-                        }));
+                        prepared_renders.push(Some(prep));
                     }
                     Ok(None) => prepared_renders.push(None),
                     Err(_) => return Err(()),
@@ -5548,14 +5703,14 @@ pub(super) fn build_mtl4_prepared_renders(
     Ok(prepared_renders)
 }
 
-/// Build an `MTL4RenderPassDescriptor` matching `prepare_render_pass_desc` + `store_elide` + `tbdr_load_elide`.
-#[allow(clippy::type_complexity)]
+/// Build a plain-Rust `PreparedRender` matching `prepare_render_pass_desc` + `store_elide` + `tbdr_load_elide`,
+/// applied onto `Mtl4QueueInner`'s single pooled `MTL4RenderPassDescriptor` right before `open_render_encoder`.
 fn prepare_mtl4_render_pass_desc(
     dev: &ProtocolObject<dyn MTLDevice>,
     rp: &RenderPass<'_, Metal>,
     elide: store_elide::StoreElide,
     elide_clears: &[Option<[f64; 4]>; 8],
-) -> Result<Option<(Retained<MTL4RenderPassDescriptor>, (usize, usize), bool, bool)>, String> {
+) -> Result<Option<PreparedRender>, String> {
     let mut samples = None;
     let mut rt_size = (usize::MAX, usize::MAX);
     for t in rp
@@ -5598,7 +5753,6 @@ fn prepare_mtl4_render_pass_desc(
         rt_size = extent;
         targetless_sample_count = targetless_pass_sample_count(dev, rp, &[], rt_size);
     }
-    let desc = MTL4RenderPassDescriptor::new();
     let attachments = || {
         rp.color
             .iter()
@@ -5606,19 +5760,8 @@ fn prepare_mtl4_render_pass_desc(
             .chain(rp.depth.iter().map(|d| d.texture))
     };
     let layers = attachments().map(|t| t.target_layers).max().unwrap_or(1);
-    if layers > 1 {
-        if attachments().any(|t| t.target_layers != layers) {
-            return Err("layered render attachments have different slice counts".into());
-        }
-        desc.setRenderTargetArrayLength(layers);
-    }
-    desc.setRenderTargetWidth(rt_size.0);
-    desc.setRenderTargetHeight(rt_size.1);
-    if targetless {
-        // SAFETY: `targetless_sample_count` is device-validated by `targetless_pass_sample_count`.
-        unsafe {
-            desc.setDefaultRasterSampleCount(targetless_sample_count);
-        }
+    if layers > 1 && attachments().any(|t| t.target_layers != layers) {
+        return Err("layered render attachments have different slice counts".into());
     }
     static DISCARD_DONTCARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let discard_on = *DISCARD_DONTCARE
@@ -5626,91 +5769,113 @@ fn prepare_mtl4_render_pass_desc(
     let allow_elide = parallel_submit::adjacent_clear_dontcare_enabled()
         || parallel_submit::cross_gap_store_elide_enabled();
     let kill_color_mask = if allow_elide { elide.color_mask() } else { 0 };
-    for (i, c) in rp.color.iter().enumerate() {
-        // SAFETY: colour attachment index below 8.
-        let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-        a.setTexture(Some(&c.texture.tex));
-        let store = if i < 8 && (kill_color_mask & (1u8 << i)) != 0 {
+    let mut colors: [Option<PreparedColorAttachment>; 8] = Default::default();
+    let color_count = rp.color.len().min(8) as u8;
+    for (i, c) in rp.color.iter().enumerate().take(8) {
+        let store_action = if (kill_color_mask & (1u8 << i)) != 0 {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
         };
-        a.setStoreAction(store);
-        match c.clear.or_else(|| elide_clears.get(i).copied().flatten()) {
-            Some(v) => {
-                a.setLoadAction(MTLLoadAction::Clear);
-                a.setClearColor(parallel_submit::clamp_clear_color(
-                    c.texture.meta.mtl_format,
-                    v,
-                ));
-            }
-            None if discard_on && i < 8 && (rp.discard_color_mask & (1u8 << i)) != 0 => {
-                a.setLoadAction(MTLLoadAction::DontCare);
-            }
-            None => a.setLoadAction(MTLLoadAction::Load),
-        }
+        let (load_action, clear_color) =
+            match c.clear.or_else(|| elide_clears.get(i).copied().flatten()) {
+                Some(v) => (
+                    MTLLoadAction::Clear,
+                    parallel_submit::clamp_clear_color(c.texture.meta.mtl_format, v),
+                ),
+                None if discard_on && (rp.discard_color_mask & (1u8 << i)) != 0 => (
+                    MTLLoadAction::DontCare,
+                    MTLClearColor {
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: 0.0,
+                    },
+                ),
+                None => (
+                    MTLLoadAction::Load,
+                    MTLClearColor {
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: 0.0,
+                    },
+                ),
+            };
+        colors[i] = Some(PreparedColorAttachment {
+            texture: SendRetained(c.texture.tex.clone()),
+            load_action,
+            clear_color,
+            store_action,
+        });
     }
+    let mut depth = None;
+    let mut stencil = None;
     if let Some(dp) = &rp.depth {
-        let a = desc.depthAttachment();
-        a.setTexture(Some(&dp.texture.tex));
-        a.setStoreAction(if allow_elide && elide.depth {
+        let store_action = if allow_elide && elide.depth {
             MTLStoreAction::DontCare
         } else {
             MTLStoreAction::Store
+        };
+        let (load_action, clear_depth) = match dp.clear {
+            Some(v) => (MTLLoadAction::Clear, v as f64),
+            None if discard_on && rp.discard_depth => (MTLLoadAction::DontCare, 1.0),
+            None => (MTLLoadAction::Load, 1.0),
+        };
+        depth = Some(PreparedDepthAttachment {
+            texture: SendRetained(dp.texture.tex.clone()),
+            load_action,
+            clear_depth,
+            store_action,
         });
-        match dp.clear {
-            Some(v) => {
-                a.setLoadAction(MTLLoadAction::Clear);
-                a.setClearDepth(v as f64);
-            }
-            None if discard_on && rp.discard_depth => {
-                a.setLoadAction(MTLLoadAction::DontCare);
-            }
-            None => a.setLoadAction(MTLLoadAction::Load),
-        }
         if dp.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
-            let a = desc.stencilAttachment();
-            a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(if allow_elide && elide.stencil {
+            let store_action = if allow_elide && elide.stencil {
                 MTLStoreAction::DontCare
             } else {
                 MTLStoreAction::Store
+            };
+            let (load_action, clear_stencil) = match dp.clear_stencil {
+                Some(v) => (MTLLoadAction::Clear, u32::from(v)),
+                None if discard_on && rp.discard_depth => (MTLLoadAction::DontCare, 0),
+                None => (MTLLoadAction::Load, 0),
+            };
+            stencil = Some(PreparedStencilAttachment {
+                texture: SendRetained(dp.texture.tex.clone()),
+                load_action,
+                clear_stencil,
+                store_action,
             });
-            match dp.clear_stencil {
-                Some(v) => {
-                    a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearStencil(u32::from(v));
-                }
-                None if discard_on && rp.discard_depth => {
-                    a.setLoadAction(MTLLoadAction::DontCare);
-                }
-                None => a.setLoadAction(MTLLoadAction::Load),
-            }
         }
     }
     let targetless_1x = targetless && targetless_sample_count == 1;
-    Ok(Some((desc, rt_size, targetless, targetless_1x)))
+    Ok(Some(PreparedRender {
+        colors,
+        color_count,
+        depth,
+        stencil,
+        layers,
+        default_raster_sample_count: targetless_sample_count,
+        rt_size,
+        targetless,
+        targetless_1x,
+    }))
 }
 
 fn apply_folded_clear_mtl4(
-    desc: &MTL4RenderPassDescriptor,
+    prep: &mut PreparedRender,
     clear: &RenderPass<'_, Metal>,
     rp: &RenderPass<'_, Metal>,
 ) {
     for c in &clear.color {
         let Some(v) = c.clear else { continue };
-        for (i, n) in rp.color.iter().enumerate() {
+        for (i, n) in rp.color.iter().enumerate().take(8) {
             if n.clear.is_none()
                 && same_attachment_tex(n.texture, c.texture)
                 && n.texture.target_layers == c.texture.target_layers
+                && let Some(slot) = prep.colors[i].as_mut()
             {
-                // SAFETY: colour attachment index below 8.
-                let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-                a.setLoadAction(MTLLoadAction::Clear);
-                a.setClearColor(parallel_submit::clamp_clear_color(
-                    n.texture.meta.mtl_format,
-                    v,
-                ));
+                slot.load_action = MTLLoadAction::Clear;
+                slot.clear_color = parallel_submit::clamp_clear_color(n.texture.meta.mtl_format, v);
             }
         }
     }
@@ -5720,18 +5885,18 @@ fn apply_folded_clear_mtl4(
     {
         if let Some(v) = cd.clear
             && nd.clear.is_none()
+            && let Some(da) = prep.depth.as_mut()
         {
-            let da = desc.depthAttachment();
-            da.setLoadAction(MTLLoadAction::Clear);
-            da.setClearDepth(f64::from(v));
+            da.load_action = MTLLoadAction::Clear;
+            da.clear_depth = f64::from(v);
         }
         if let Some(v) = cd.clear_stencil
             && nd.clear_stencil.is_none()
             && nd.texture.meta.mtl_format == MTLPixelFormat::Depth32Float_Stencil8
+            && let Some(sa) = prep.stencil.as_mut()
         {
-            let sa = desc.stencilAttachment();
-            sa.setLoadAction(MTLLoadAction::Clear);
-            sa.setClearStencil(u32::from(v));
+            sa.load_action = MTLLoadAction::Clear;
+            sa.clear_stencil = u32::from(v);
         }
     }
 }
@@ -5835,7 +6000,7 @@ fn render_pass_has_attachments(rp: &RenderPass<'_, Metal>) -> bool {
 }
 
 fn render_pass_has_aliasable_attachment(rp: &RenderPass<'_, Metal>) -> bool {
-    let aliasable = |t: &Texture| t.meta.is_buffer || MTLResource::heap(&*t.tex).is_some();
+    let aliasable = |t: &Texture| t.meta.is_buffer || t.meta.is_heap_placed;
     rp.color.iter().any(|c| aliasable(c.texture))
         || rp.depth.as_ref().is_some_and(|d| aliasable(d.texture))
 }
@@ -5953,6 +6118,7 @@ fn encode_render_draws_mtl4(
     let mesh_dilate_args = mtl4.mesh_dilate_args_raw();
     let mut sent = SentRender::default();
     let mut emitted_draws = 0usize;
+    let mut counted_draws = 0u64;
     let mut fs_cache = StageArgCache::default();
     let mut vs_ms_cache = StageArgCache::default();
     let mut os_cache = StageArgCache::default();
@@ -6032,11 +6198,12 @@ fn encode_render_draws_mtl4(
         if scissor.width == 0 || scissor.height == 0 {
             continue;
         }
+        let gate_k = gates.get(k).copied().flatten();
         let dilate_res = plan_draw_dilate(d, viewport.width, viewport.height).and_then(|planned| {
             if matches!(
                 planned.1,
                 crate::conservative_dilate::DilateDrawDispatch::Indirect(_)
-            ) && (gated_gpu.is_none() || gates[k].is_none())
+            ) && (gated_gpu.is_none() || gate_k.is_none())
             {
                 Err(crate::conservative_dilate::DilateFallbackReason::Indirect)
             } else {
@@ -6235,7 +6402,7 @@ fn encode_render_draws_mtl4(
                     );
                 }
                 crate::conservative_dilate::DilateDrawDispatch::Indirect(plan) => {
-                    let ind_gpu = match (gated_gpu, gates[k]) {
+                    let ind_gpu = match (gated_gpu, gate_k) {
                         (Some(base), Some(off)) => base + off as u64,
                         _ => return Err(()),
                     };
@@ -6285,7 +6452,7 @@ fn encode_render_draws_mtl4(
                     );
                 }
             }
-            frame_time::count(Metric::Draws, 1);
+            counted_draws += 1;
             continue;
         }
 
@@ -6327,13 +6494,13 @@ fn encode_render_draws_mtl4(
                     os_table_bound = true;
                 }
             }
-            let indirect_addr = d.indirect.map(|(ab, title)| match (gated_gpu, gates[k]) {
+            let indirect_addr = d.indirect.map(|(ab, title)| match (gated_gpu, gate_k) {
                 (Some(base), Some(off)) => base + off as u64,
                 _ => ab.gpu_address_at(title),
             });
-            let emit_mesh = |renc: *mut std::ffi::c_void,
-                             sent: &mut SentRender,
-                             reset_primary: bool| {
+            let mut emit_mesh = |renc: *mut std::ffi::c_void,
+                                 sent: &mut SentRender,
+                                 reset_primary: bool| {
                 if reset_primary {
                     Mtl4Queue::renc_set_pipeline(renc, &d.pipeline.pso);
                     sent.pso = Some(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
@@ -6354,7 +6521,7 @@ fn encode_render_draws_mtl4(
                             m.threads,
                         ),
                     }
-                    frame_time::count(Metric::Draws, 1);
+                    counted_draws += 1;
                 }
             };
             if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
@@ -6405,7 +6572,7 @@ fn encode_render_draws_mtl4(
             Topology::Points => MTLPrimitiveType::Point,
         };
         if let Some((ab, title)) = d.indirect {
-            let ind_gpu = match (gated_gpu, gates[k]) {
+            let ind_gpu = match (gated_gpu, gate_k) {
                 (Some(base), Some(off)) => base + off as u64,
                 _ => ab.gpu_address_at(title),
             };
@@ -6430,9 +6597,9 @@ fn encode_render_draws_mtl4(
                         Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
                         vs_table_bound = true;
                     }
-                    let emit = |renc: *mut std::ffi::c_void| {
+                    let mut emit = |renc: *mut std::ffi::c_void| {
                         Mtl4Queue::renc_draw_primitives_indirect(renc, prim, ind_gpu);
-                        frame_time::count(Metric::Draws, 1);
+                        counted_draws += 1;
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
                         Mtl4Queue::barrier_stages(
@@ -6474,11 +6641,11 @@ fn encode_render_draws_mtl4(
                         Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
                         vs_table_bound = true;
                     }
-                    let emit = |renc: *mut std::ffi::c_void| {
+                    let mut emit = |renc: *mut std::ffi::c_void| {
                         Mtl4Queue::renc_draw_indexed_indirect(
                             renc, prim, index_type, ib_gpu, ib_len, ind_gpu,
                         );
-                        frame_time::count(Metric::Draws, 1);
+                        counted_draws += 1;
                     };
                     if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
                         Mtl4Queue::barrier_stages(
@@ -6546,7 +6713,7 @@ fn encode_render_draws_mtl4(
                     Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
                     vs_table_bound = true;
                 }
-                let emit = |renc: *mut std::ffi::c_void| {
+                let mut emit = |renc: *mut std::ffi::c_void| {
                     Mtl4Queue::renc_draw_primitives(
                         renc,
                         prim,
@@ -6555,7 +6722,7 @@ fn encode_render_draws_mtl4(
                         instance_count as usize,
                         first_instance as usize,
                     );
-                    frame_time::count(Metric::Draws, 1);
+                    counted_draws += 1;
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
                     Mtl4Queue::barrier_stages(
@@ -6643,7 +6810,7 @@ fn encode_render_draws_mtl4(
                     Mtl4Queue::renc_set_argument_table(renc, vs_ms_args, MTLRenderStages::Vertex);
                     vs_table_bound = true;
                 }
-                let emit = |renc: *mut std::ffi::c_void| {
+                let mut emit = |renc: *mut std::ffi::c_void| {
                     Mtl4Queue::renc_draw_indexed(
                         renc,
                         prim,
@@ -6655,7 +6822,7 @@ fn encode_render_draws_mtl4(
                         base_vertex as isize,
                         first_instance as usize,
                     );
-                    frame_time::count(Metric::Draws, 1);
+                    counted_draws += 1;
                 };
                 if targetless_inter_draw_uav_barrier(targetless, emitted_draws) {
                     Mtl4Queue::barrier_stages(
@@ -6672,12 +6839,15 @@ fn encode_render_draws_mtl4(
             }
         }
     }
+    if counted_draws > 0 {
+        frame_time::count(Metric::Draws, counted_draws);
+    }
     Ok(emitted_draws)
 }
 
 /// Wrapper marking an `objc2::rc::Retained<T>` `Send` for cross-thread handoff to the
 /// single FIFO Metal encode worker (`metal-async-encode`).
-pub(super) struct SendRetained<T: ?Sized>(pub(super) Retained<T>);
+pub(crate) struct SendRetained<T: ?Sized>(pub(crate) Retained<T>);
 
 // SAFETY: Metal objects handed off to the single FIFO encode worker are thread-safe or exclusively owned.
 unsafe impl<T: ?Sized> Send for SendRetained<T> {}
@@ -6697,11 +6867,37 @@ pub(super) struct Mtl4DedupTables<'a> {
     pub(super) render_pipelines: &'a [RenderPipeline],
 }
 
-pub(super) struct PreparedRender {
-    pub(super) rpd: SendRetained<MTL4RenderPassDescriptor>,
-    pub(super) rt_size: (usize, usize),
-    pub(super) targetless: bool,
-    pub(super) targetless_1x: bool,
+pub(crate) struct PreparedColorAttachment {
+    pub(crate) texture: SendRetained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) load_action: MTLLoadAction,
+    pub(crate) clear_color: MTLClearColor,
+    pub(crate) store_action: MTLStoreAction,
+}
+
+pub(crate) struct PreparedDepthAttachment {
+    pub(crate) texture: SendRetained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) load_action: MTLLoadAction,
+    pub(crate) clear_depth: f64,
+    pub(crate) store_action: MTLStoreAction,
+}
+
+pub(crate) struct PreparedStencilAttachment {
+    pub(crate) texture: SendRetained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) load_action: MTLLoadAction,
+    pub(crate) clear_stencil: u32,
+    pub(crate) store_action: MTLStoreAction,
+}
+
+pub(crate) struct PreparedRender {
+    pub(crate) colors: [Option<PreparedColorAttachment>; 8],
+    pub(crate) color_count: u8,
+    pub(crate) depth: Option<PreparedDepthAttachment>,
+    pub(crate) stencil: Option<PreparedStencilAttachment>,
+    pub(crate) layers: usize,
+    pub(crate) default_raster_sample_count: usize,
+    pub(crate) rt_size: (usize, usize),
+    pub(crate) targetless: bool,
+    pub(crate) targetless_1x: bool,
 }
 
 /// Flushes any open batched Metal 4 command buffer on `queue`, committing it to `queue.5`
@@ -7374,8 +7570,10 @@ pub(super) fn execute_mtl4_submission(
         ));
     }
 
-    // Collect non-pool allocations against shared `extra_ids` under the leaf lock.
-    let mut collector = Mtl4TransientCollector::new();
+    // Collect non-pool allocations against shared `extra_ids` under the leaf lock,
+    // reusing empty scratch containers from `mtl4.collector_scratch` (never drops retained handles early).
+    let mut collector = std::mem::take(&mut mtl4.collector_scratch);
+    collector.clear_scratch();
     let mut has_render = !input.prepared_renders.is_empty();
     mtl4.with_extra_ids(|extra_ids| {
         if !input.guest.is_empty()
@@ -7586,21 +7784,34 @@ pub(super) fn execute_mtl4_submission(
     }
     // Commit newly-seen sticky allocations eagerly (0 commits in steady state) so `extra_ids`
     // fast-path deduplicates subsequent submits inside the same OpenBatch.
-    if !collector.extra_allocs.is_empty() {
+    let had_new_extra = !collector.extra_allocs.is_empty();
+    if had_new_extra {
         mtl4.ensure_extra_allocations(&collector.extra_allocs);
     }
     batch.add_transient_ptrs(&collector.transient_ptrs);
     if !collector.retained.is_empty() {
-        mtl4.with_extra_ids(|extra_ids| {
+        if had_new_extra {
+            mtl4.with_extra_ids(|extra_ids| {
+                collector.retained.retain(|obj| {
+                    let key = Retained::as_ptr(obj) as *const () as usize;
+                    !extra_ids.contains(&key) && batch.seen_retained.insert(key)
+                });
+            });
+        } else {
+            // Steady state (`extra_allocs` empty): lock #1 already filtered `extra_ids`; skip lock #2.
             collector.retained.retain(|obj| {
                 let key = Retained::as_ptr(obj) as *const () as usize;
-                !extra_ids.contains(&key) && batch.seen_retained.insert(key)
+                batch.seen_retained.insert(key)
             });
-        });
+        }
         if !collector.retained.is_empty() {
-            mtl4.retain_batch_for_active_slot(collector.retained);
+            mtl4.retain_drain_for_active_slot(&mut collector.retained);
         }
     }
+    // Scratch containers are now empty of retained handles (`retained` moved into the active slot
+    // and `extra_allocs` copied into `Mtl4ExtraResidency`); recycle their heap capacity.
+    collector.clear_scratch();
+    mtl4.collector_scratch = collector;
     for set in ctx.heap_sets {
         mtl4.ensure_queue_residency_set(set);
     }
@@ -8029,6 +8240,58 @@ pub(super) fn execute_mtl4_submission(
                         }
                         continue;
                     };
+                    if rp.draws.is_empty() {
+                        // Fast path for 0-draw (clear-only) render passes: skip gate hoisting/collection,
+                        // UAV/indirect scans, and draw encoder setup while preserving exact barrier semantics.
+                        if let Some(cenc) = batch.open_compute_enc.take() {
+                            mtl4.close_encoder(cenc);
+                            if batch.enc_all_stages != 0 {
+                                batch.pending_queue_stages |= batch.enc_all_stages;
+                                batch.pending_queue_render_only = false;
+                            }
+                            batch.enc_last_stage = 0;
+                            batch.enc_all_stages = 0;
+                        }
+                        let renc = mtl4.open_pooled_render_encoder(&prep).ok_or(())?;
+                        if batch.pending_queue_stages != 0 {
+                            if batch.pending_aliasing {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                    renc,
+                                    batch.pending_queue_stages,
+                                    crate::mtl4::STAGE_RENDER_ALL,
+                                );
+                            } else if batch.pending_queue_render_only && rr_frag_wait_enabled() {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                    renc,
+                                    crate::mtl4::STAGE_FRAGMENT,
+                                    crate::mtl4::STAGE_FRAGMENT,
+                                );
+                            } else {
+                                crate::mtl4::Mtl4Queue::barrier_after_queue(
+                                    renc,
+                                    batch.pending_queue_stages,
+                                    crate::mtl4::STAGE_RENDER_ALL,
+                                );
+                            }
+                            batch.unbarriered_render_roots.clear();
+                        } else if batch.pending_aliasing {
+                            crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
+                                renc,
+                                crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                                crate::mtl4::STAGE_RENDER_ALL,
+                            );
+                            batch.unbarriered_render_roots.clear();
+                        }
+                        mtl4.close_encoder(renc);
+                        // 0-draw render pass: never wipe prior `pending_queue_stages` or
+                        // `pending_aliasing` so subsequent encoders still wait on earlier stages.
+                        batch.pending_queue_stages |= crate::mtl4::STAGE_RENDER_ALL;
+                        batch.pending_queue_render_only = false;
+                        batch.cb_last_stages |= batch.pending_queue_stages;
+                        batch.cb_ended_render_only = false;
+                        render_passes_count += 1;
+                        continue;
+                    }
                     let (gates, gated_gpu, allow_hoisted_indirect) = if hoist_render_gates_on {
                         if pass_idx >= hoisted_render_run_end {
                             let planned_end =
@@ -8156,7 +8419,7 @@ pub(super) fn execute_mtl4_submission(
                         && render_pass_has_attachments(rp)
                         && !batch.unbarriered_render_roots.is_empty()
                         && !render_pass_overlaps_roots(rp, &batch.unbarriered_render_roots);
-                    let renc = mtl4.open_render_encoder(&prep.rpd.0).ok_or(())?;
+                    let renc = mtl4.open_pooled_render_encoder(&prep).ok_or(())?;
                     if can_defer_disjoint {
                         #[cfg(test)]
                         MTL4_DISJOINT_RENDER_DEFERS
@@ -8255,19 +8518,15 @@ pub(super) fn execute_mtl4_submission(
                         batch.enc_last_stage = 0;
                         batch.enc_all_stages = 0;
                     }
-                    // 0-draw render pass clears `prep.scratch` with exact Metal format conversion.
-                    // Constructed here (off `TITLE` on the async worker) so `TITLE` never allocates
-                    // `MTL4RenderPassDescriptor` ObjC objects.
-                    let rpd = MTL4RenderPassDescriptor::new();
-                    rpd.setRenderTargetWidth(prep.scratch_size.0);
-                    rpd.setRenderTargetHeight(prep.scratch_size.1);
-                    // SAFETY: color attachment 0 always exists.
-                    let ca = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-                    ca.setTexture(Some(&prep.scratch.0));
-                    ca.setLoadAction(MTLLoadAction::Clear);
-                    ca.setClearColor(parallel_submit::clamp_clear_color(prep.pf, prep.color));
-                    ca.setStoreAction(MTLStoreAction::Store);
-                    let renc = mtl4.open_render_encoder(&rpd).ok_or(())?;
+                    // 0-draw render pass clears `prep.scratch` with exact Metal format conversion,
+                    // reusing `mtl4`'s single pooled `MTL4RenderPassDescriptor`.
+                    let renc = mtl4
+                        .open_pooled_clear_rect_encoder(
+                            &prep.scratch.0,
+                            prep.scratch_size,
+                            parallel_submit::clamp_clear_color(prep.pf, prep.color),
+                        )
+                        .ok_or(())?;
                     if batch.pending_queue_stages != 0 {
                         if batch.pending_aliasing {
                             crate::mtl4::Mtl4Queue::barrier_after_queue_aliasing(
@@ -15726,10 +15985,11 @@ pub(crate) fn encode_render_draws_slice(
         if scissor.width == 0 || scissor.height == 0 {
             continue;
         }
+        let gate_k = gates.get(k).copied().flatten();
         let dilate_res = plan_draw_dilate(d, viewport.width, viewport.height).and_then(|planned| {
             // Indirect dilate requires the pre-pass GATE record (`kind == GATE_KIND_DILATE_INDIRECT`).
             if matches!(planned.1, crate::conservative_dilate::DilateDrawDispatch::Indirect(_))
-                && (gated.is_none() || gates[k].is_none())
+                && (gated.is_none() || gate_k.is_none())
             {
                 Err(crate::conservative_dilate::DilateFallbackReason::Indirect)
             } else {
@@ -15885,7 +16145,7 @@ pub(crate) fn encode_render_draws_slice(
                     );
                 }
                 crate::conservative_dilate::DilateDrawDispatch::Indirect(plan) => {
-                    let (args, at) = match (gated, gates[k]) {
+                    let (args, at) = match (gated, gate_k) {
                         (Some((g, base_off)), Some(off)) => (g, base_off + off),
                         _ => unreachable!("indirect dilate gated check verified above"),
                     };
@@ -15944,7 +16204,7 @@ pub(crate) fn encode_render_draws_slice(
                         e.useResource_usage_stages(r, MTLResourceUsage::Read, producer);
                     }
                 }
-                match (gated, gates[k]) {
+                match (gated, gate_k) {
                     (Some((g, base_off)), Some(at)) => (g, base_off + at),
                     _ => (&*ab.buf, title as usize - ab.base as usize),
                 }
@@ -16024,7 +16284,7 @@ pub(crate) fn encode_render_draws_slice(
                     e.useResource_usage_stages(r, MTLResourceUsage::Read, first);
                 }
             }
-            let (args, at) = match (gated, gates[k]) {
+            let (args, at) = match (gated, gate_k) {
                 (Some((g, base_off)), Some(at)) => (g, base_off + at),
                 _ => (&*ab.buf, title as usize - ab.base as usize),
             };
@@ -21030,5 +21290,142 @@ mod unaligned_typed_view_tests {
         assert!(prepared[2].is_some(), "0-draw color clear render pass must NEVER be elided");
         assert!(prepared[3].is_some(), "0-draw depth clear render pass must NEVER be elided");
         assert!(prepared[4].is_some(), "render pass with an effective draw must NEVER be elided");
+    }
+
+    #[test]
+    fn texture_meta_and_attachment_key_match_direct_objc_properties() {
+        use baremetal_backend::resources::{
+            Format, ResourceBackend as _, TexDim, TextureDesc, ViewDesc,
+        };
+
+        let m = Metal::new().expect("Metal device");
+        let assert_matches_objc = |label: &str, t: &Texture| {
+            let (objc_root, objc_lvl, objc_slice) = match t.tex.parentTexture() {
+                Some(p) => (
+                    Retained::as_ptr(&p) as usize,
+                    t.tex.parentRelativeLevel() as u64,
+                    t.tex.parentRelativeSlice() as u64,
+                ),
+                None => (Retained::as_ptr(&t.tex) as usize, 0, 0),
+            };
+            let objc_key = (
+                objc_root,
+                objc_lvl,
+                objc_slice,
+                t.tex.pixelFormat().0 as u64,
+                t.tex.textureType().0 as u64,
+                t.tex.mipmapLevelCount() as u64,
+                t.tex.arrayLength() as u64,
+            );
+            assert_eq!(
+                attachment_key(t),
+                objc_key,
+                "{label}: 0-ObjC attachment_key must match direct ObjC query"
+            );
+            assert_eq!(t.meta.width, t.tex.width(), "{label}: width");
+            assert_eq!(t.meta.height, t.tex.height(), "{label}: height");
+            assert_eq!(t.meta.mtl_format, t.tex.pixelFormat(), "{label}: mtl_format");
+            assert_eq!(t.meta.is_buffer, t.tex.buffer().is_some(), "{label}: is_buffer");
+            assert_eq!(
+                t.meta.is_heap_placed,
+                MTLResource::heap(&*t.tex).is_some(),
+                "{label}: is_heap_placed"
+            );
+            assert_eq!(t.meta.parent_level as u64, objc_lvl, "{label}: parent_level");
+            assert_eq!(t.meta.parent_slice as u64, objc_slice, "{label}: parent_slice");
+        };
+
+        // 1. Standalone 2D texture + mip view.
+        let mut d2 = TextureDesc::d2(Format::Rgba8Unorm, 32, 16);
+        d2.mips = 3;
+        d2.render_target = true;
+        let t2 = m.create_texture(&d2).expect("2D tex");
+        assert_matches_objc("standalone_2d", &t2);
+        let t2_mip1 = m
+            .create_texture_view(
+                &t2,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: None,
+                    mips: (1, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .expect("2D mip1 view");
+        assert_matches_objc("standalone_2d_mip1_view", &t2_mip1);
+
+        // 2. 2DArray texture + non-zero mip/slice view.
+        let d2a = TextureDesc {
+            dim: TexDim::D2Array,
+            format: Format::Rgba8Unorm,
+            width: 16,
+            height: 16,
+            depth_or_layers: 4,
+            mips: 2,
+            render_target: true,
+            unordered_access: false,
+        };
+        let t2a = m.create_texture(&d2a).expect("2DArray tex");
+        assert_matches_objc("standalone_2d_array", &t2a);
+        let t2a_slice2 = m
+            .create_texture_view(
+                &t2a,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(baremetal_backend::resources::ViewDim::D2),
+                    mips: (1, 1),
+                    slices: (2, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .expect("2DArray mip1 slice2 view");
+        assert_matches_objc("standalone_2d_array_mip1_slice2", &t2a_slice2);
+
+        // 3. Buffer-backed textures (root_ptr == 0): must NOT collide with each other!
+        let (buf, base_ptr) = m.host_buffer(64 * 1024).expect("host_buffer");
+        let align = m.linear_alignment(Format::Rgba8Unorm).max(256);
+        let row_pitch = (16 * 4usize).next_multiple_of(align);
+        let mut bd = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        bd.render_target = true;
+        let bt0 = m
+            .create_texture_over_memory(&buf, base_ptr, &bd, row_pitch)
+            .expect("buffer tex 0");
+        let bt1 = m
+            .create_texture_over_memory(&buf, unsafe { base_ptr.add(row_pitch * 16) }, &bd, row_pitch)
+            .expect("buffer tex 1");
+        assert_matches_objc("buffer_tex_0", &bt0);
+        assert_matches_objc("buffer_tex_1", &bt1);
+        assert!(bt0.meta.is_buffer);
+        assert!(!bt0.meta.is_heap_placed);
+        assert_ne!(
+            attachment_key(&bt0).0,
+            attachment_key(&bt1).0,
+            "distinct buffer-backed textures must not collide on root_ptr == 0"
+        );
+
+        // 4. Heap-placed texture (`MTLHeap::newTextureWithDescriptor`).
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(4 * 1024 * 1024);
+        hd.setStorageMode(MTLStorageMode::Private);
+        hd.setType(MTLHeapType::Automatic);
+        if let Some(heap) = m.dev.newHeapWithDescriptor(&hd) {
+            let td = MTLTextureDescriptor::new();
+            td.setTextureType(MTLTextureType::Type2D);
+            td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            td.setStorageMode(MTLStorageMode::Private);
+            td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            // SAFETY: valid 16x16 texture dimensions.
+            unsafe {
+                td.setWidth(16);
+                td.setHeight(16);
+            }
+            if let Some(placed) = heap.newTextureWithDescriptor(&td) {
+                let ht = Texture::from_raw_for_test(placed, Format::Rgba8Unorm);
+                assert!(ht.meta.is_heap_placed, "heap-placed texture must cache is_heap_placed=true");
+                assert!(!ht.meta.is_buffer);
+                assert_matches_objc("heap_placed_2d", &ht);
+            }
+        }
     }
 }
