@@ -241,6 +241,7 @@ impl Drop for HeapWriteBatch<'_> {
                 drop(dense);
                 self.heap.finish_dense_change(self.metal, self.agg, self.any_ro, metrics);
             } else {
+                self.heap.typed_views.set(dense.typed());
                 drop(dense);
                 if self.any_ro {
                     self.heap.slices_dirty.set(true);

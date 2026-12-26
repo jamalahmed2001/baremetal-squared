@@ -194,40 +194,95 @@ pub(super) fn is_typed_candidate_v(tail: &[u8; 16]) -> bool {
 #[cfg(target_os = "macos")]
 pub(super) struct DirectTypedCache<D> {
     floor: u64,
-    entries: HashMap<([u32; 4], bool), (D, bool, u64, u64)>,
+    hot: CacheMap<([u32; 4], bool), (D, bool, u64, u64)>,
+    cold: CacheMap<([u32; 4], bool), (D, bool, u64, u64)>,
 }
 
 #[cfg(target_os = "macos")]
 impl<D> Default for DirectTypedCache<D> {
-    fn default() -> Self { Self { floor: 0, entries: HashMap::new() } }
+    fn default() -> Self {
+        Self {
+            floor: 0,
+            hot: CacheMap::default(),
+            cold: CacheMap::default(),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl<D> DirectTypedCache<D> {
     const LIMIT: usize = 4096;
+
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
+        self.hot.clear();
+        self.cold.clear();
     }
+
     pub(super) fn evict_overlapping(&mut self, touched: impl Fn(&(u64, u64)) -> bool) {
-        if self.entries.is_empty() {
-            return;
+        if !self.hot.is_empty() {
+            self.hot
+                .retain(|_, (_, _, addr, len)| *len != 0 && !touched(&(*addr, *len)));
         }
-        self.entries
-            .retain(|_, (_, _, addr, len)| *len != 0 && !touched(&(*addr, *len)));
+        if !self.cold.is_empty() {
+            self.cold
+                .retain(|_, (_, _, addr, len)| *len != 0 && !touched(&(*addr, *len)));
+        }
     }
+
+    #[inline]
+    fn rotate_if_full(&mut self) {
+        if self.hot.len() >= Self::LIMIT {
+            self.cold.clear();
+            std::mem::swap(&mut self.hot, &mut self.cold);
+        }
+    }
+
     fn get(&mut self, key: ([u32; 4], bool), floor: u64) -> Option<(&D, bool)> {
         if self.floor < floor {
-            self.entries.clear();
+            self.hot.clear();
+            self.cold.clear();
             self.floor = floor;
         }
-        self.entries.get(&key).map(|(d, t, _, _)| (d, *t))
+        if self.hot.len() < Self::LIMIT {
+            return match self.hot.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let (d, t, _, _) = e.into_mut();
+                    Some((&*d, *t))
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if self.cold.is_empty() {
+                        return None;
+                    }
+                    let val = self.cold.remove(&key)?;
+                    let (d, t, _, _) = e.insert(val);
+                    Some((&*d, *t))
+                }
+            };
+        }
+        if !self.hot.contains_key(&key) {
+            if self.cold.is_empty() {
+                return None;
+            }
+            let val = self.cold.remove(&key)?;
+            self.rotate_if_full();
+            self.hot.insert(key, val);
+        }
+        self.hot.get(&key).map(|(d, t, _, _)| (d, *t))
     }
+
     fn insert(&mut self, key: ([u32; 4], bool), floor: u64, addr: u64, len: u64, value: (D, bool)) {
-        if self.floor < floor || self.entries.len() >= Self::LIMIT {
-            self.entries.clear();
+        if self.floor < floor {
+            self.hot.clear();
+            self.cold.clear();
             self.floor = floor;
         }
-        self.entries.insert(key, (value.0, value.1, addr, len));
+        if !self.cold.is_empty() {
+            self.cold.remove(&key);
+        }
+        if !self.hot.contains_key(&key) {
+            self.rotate_if_full();
+        }
+        self.hot.insert(key, (value.0, value.1, addr, len));
     }
 }
 
@@ -1665,7 +1720,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if to_promote.is_empty() {
             return;
         }
+        // Batch-scoped heap borrows (dropped only around cold miss paths that may re-borrow).
+        let mut cleared_zero = heap.cleared_zero.borrow_mut();
+        let mut own_buffers = Some(heap.own_buffers.borrow_mut());
+        let addresses = heap.addresses.borrow();
+        let strides = heap.strides.borrow();
+        let mut images = heap.images.borrow_mut();
+        let mut mirrored = heap.mirrored.borrow_mut();
+        let mut pending_mirror = heap.pending_mirror.borrow_mut();
+        let mut guest = Some(heap.guest.borrow_mut());
+        let mut direct_cache = self.cache_mirrors.then(|| self.direct_typed_cache.borrow_mut());
         let mut writer: Option<B::HeapWriter<'_>> = None;
+        let mut typed_added = 0u64;
         for (index, slot) in to_promote {
             let slot_rec: [u8; 12] = slot[..12].try_into().expect("record");
             let v: [u32; 4] = std::array::from_fn(|i| {
@@ -1696,21 +1762,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let cache_key = (v, writable);
             let mut hit = false;
             if self.cache_mirrors {
-                let mut cache = self.direct_typed_cache.borrow_mut();
+                let cache = direct_cache
+                    .get_or_insert_with(|| self.direct_typed_cache.borrow_mut());
                 if let Some((entry, typed)) = cache.get(cache_key, floor) {
                     writer
                         .get_or_insert_with(|| self.backend.begin_heap_writes(&heap.heap))
                         .write_descriptor(index, entry);
-                    heap.clear_cleared_zero(index);
-                    heap.shows_own(index, None);
-                    self.typed_views.set(self.typed_views.get() + u64::from(typed));
+                    if let Some(word) = cleared_zero.get_mut(index >> 6) {
+                        *word &= !(1u64 << (index & 63));
+                    }
+                    let own = own_buffers.get_or_insert_with(|| heap.own_buffers.borrow_mut());
+                    if !own.of.is_empty() {
+                        own.of.remove(&index);
+                    }
+                    typed_added += u64::from(typed);
                     hit = true;
                 }
             }
             if !hit {
-                // Flush open dense borrow before `write_typed_buffer` / `capture_descriptor`
-                // borrow `heap.dense` directly.
+                // Flush open dense/cache/guest borrows before `resolve_view` (which may run
+                // `forget_released` -> `purge_memory_cache`), `write_typed_buffer`, or
+                // `capture_descriptor` borrow them directly.
                 writer = None;
+                direct_cache = None;
+                guest = None;
                 let size_u32 = size as u32;
                 let resolved = self
                     .resolve_view(addr, size)
@@ -1729,38 +1804,55 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
-                heap.clear_cleared_zero(index);
-                heap.shows_own(index, own_key);
-                self.typed_views.set(self.typed_views.get() + u64::from(typed));
+                if let Some(word) = cleared_zero.get_mut(index >> 6) {
+                    *word &= !(1u64 << (index & 63));
+                }
+                match own_key {
+                    Some(r) => {
+                        own_buffers = None;
+                        heap.shows_own(index, Some(r));
+                    }
+                    None => {
+                        let own = own_buffers.get_or_insert_with(|| heap.own_buffers.borrow_mut());
+                        if !own.of.is_empty() {
+                            own.of.remove(&index);
+                        }
+                    }
+                }
+                typed_added += u64::from(typed);
                 if self.cache_mirrors && own_key.is_none() {
                     let entry = self.backend.capture_descriptor(&heap.heap, index);
-                    self.direct_typed_cache
-                        .borrow_mut()
+                    direct_cache
+                        .get_or_insert_with(|| self.direct_typed_cache.borrow_mut())
                         .insert(cache_key, floor, addr, size, (entry, typed));
                 }
             }
-            if let Some(pages) = &*heap.addresses.borrow() {
+            if let Some(pages) = &*addresses {
                 pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
             }
-            if let Some(pages) = &*heap.strides.borrow() {
+            if let Some(pages) = &*strides {
                 Self::write_stride_words(pages, index, stride, 0);
             }
-            let had_image = heap.shows_at(index).is_some()
-                || heap
-                    .mirrored
-                    .borrow()
+            let had_image = images.of.contains_key(&index)
+                || mirrored
                     .get(&index)
                     .is_some_and(|s| s.resources().is_some() || !s.quick_buffer());
             if had_image {
-                heap.shows(index, None);
+                images.of.remove(&index);
                 self.bump_image_mirrored_ver();
             }
-            heap.mark_mirrored(index, self.quick_stamp(slot_rec, memory, epoch, None));
-            heap.guest
-                .borrow_mut()
+            if !pending_mirror.is_empty() {
+                pending_mirror.remove(&index);
+            }
+            mirrored.insert(index, self.quick_stamp(slot_rec, memory, epoch, None));
+            guest
+                .get_or_insert_with(|| heap.guest.borrow_mut())
                 .mark_typed_promoted(index, slot, memory, floor);
         }
         drop(writer);
+        if typed_added != 0 {
+            self.typed_views.set(self.typed_views.get() + typed_added);
+        }
     }
 }
 
@@ -1782,6 +1874,7 @@ mod tests {
         typed_writes: RefCell<Vec<(usize, Format, bool)>>,
         descriptor_writes: RefCell<Vec<usize>>,
         heap_write_batches: Cell<usize>,
+        capture_calls: Cell<usize>,
         reject_compact: Cell<bool>,
     }
 
@@ -1942,6 +2035,7 @@ mod tests {
             self.inner.argument_words(h, i)
         }
         fn capture_descriptor(&self, h: &Self::Heap, i: usize) -> Self::Descriptor {
+            self.capture_calls.set(self.capture_calls.get() + 1);
             self.inner.capture_descriptor(h, i)
         }
         fn write_descriptor(&self, h: &Self::Heap, i: usize, e: &Self::Descriptor) {
@@ -2568,5 +2662,172 @@ mod tests {
             "slots 1..=3 share batch 1, slot 4 miss flushes it, slots 5..=6 share batch 2"
         );
         crate::descriptor::drain_direct_guest_handles(|_| {});
+    }
+
+    #[test]
+    fn direct_typed_cache_2gen_rotation_preserves_hot_and_evicts_both_generations() {
+        let mut cache: DirectTypedCache<u32> = DirectTypedCache::default();
+        let key = |i: u32| ([i, 0, 0, 0], false);
+        let cap = DirectTypedCache::<u32>::LIMIT as u32;
+
+        // Fill `hot` to cap (4096 entries).
+        for i in 0..cap {
+            cache.insert(key(i), 1, 0x1000_0000 + u64::from(i) * 64, 64, (i, true));
+        }
+        assert_eq!(cache.hot.len(), cap as usize);
+        assert!(cache.cold.is_empty());
+
+        // One more insert rotates `hot` -> `cold` instead of cliff-clearing.
+        cache.insert(key(cap), 1, 0x2000_0000, 64, (cap, true));
+        assert_eq!(cache.hot.len(), 1);
+        assert_eq!(cache.cold.len(), cap as usize);
+
+        // Accessing key(0) in `cold` promotes it back into `hot`.
+        assert_eq!(cache.get(key(0), 1), Some((&0, true)));
+        assert!(cache.hot.contains_key(&key(0)));
+        assert!(!cache.cold.contains_key(&key(0)));
+
+        // Fill `hot` again and rotate a second time: promoted key(0) survives in `cold`,
+        // while untouched key(1) from generation 0 is evicted.
+        for i in (cap + 1)..(2 * cap) {
+            cache.insert(key(i), 1, 0x3000_0000 + u64::from(i) * 64, 64, (i, true));
+        }
+        assert_eq!(cache.get(key(0), 1), Some((&0, true)), "promoted entry survives rotation");
+        assert_eq!(cache.get(key(1), 1), None, "untouched cold entry is evicted on rotation");
+
+        // Evict overlapping spans from BOTH `hot` and `cold` while keeping non-overlapping entries.
+        cache.insert(key(90_000), 1, 0x5000_0000, 0x1000, (90_000, true)); // in hot
+        let cold_key = key(cap + 1); // currently in cold (addr 0x3000_0000 + (cap+1)*64)
+        let cold_addr = 0x3000_0000 + u64::from(cap + 1) * 64;
+        assert!(cache.cold.contains_key(&cold_key));
+        assert!(cache.hot.contains_key(&key(90_000)));
+        cache.evict_overlapping(|&(addr, _)| addr == 0x5000_0000 || addr == cold_addr);
+        assert_eq!(cache.get(key(90_000), 1), None, "overlapping hot entry must evict");
+        assert_eq!(cache.get(cold_key, 1), None, "overlapping cold entry must evict");
+        assert_eq!(cache.get(key(0), 1), Some((&0, true)), "unrelated hot entry must survive");
+        assert_eq!(cache.get(key(cap + 2), 1), Some((&(cap + 2), true)), "unrelated cold entry must survive");
+
+        // Floor bump and clear() must wipe BOTH `hot` and `cold`.
+        assert_eq!(cache.get(key(0), 2), None, "floor bump clears both generations");
+        assert!(cache.hot.is_empty() && cache.cold.is_empty());
+        cache.insert(key(10), 2, 0x1000, 64, (10, true));
+        cache.clear();
+        assert!(cache.hot.is_empty() && cache.cold.is_empty());
+    }
+
+    #[test]
+    fn typed_content_cache_2gen_rotation_preserves_hot_and_evicts_both_generations() {
+        let mut cache: crate::native::host::TypedContentCache<u32> =
+            crate::native::host::TypedContentCache::default();
+        let key = |i: u32| (0x1000_0000 + u64::from(i) * 64, 64u32, Format::R32Float, false);
+        let cap = crate::native::host::TypedContentCache::<u32>::LIMIT as u32;
+
+        // Fill `hot` to cap (4096 entries).
+        for i in 0..cap {
+            cache.insert(key(i), 1, 0, 0, (Rc::new(i), true));
+        }
+        // Trigger rotation (`hot` -> `cold`).
+        cache.insert(key(cap), 1, 0, 0, (Rc::new(cap), true));
+
+        // Promote key(0) from `cold` -> `hot`.
+        assert_eq!(cache.get(key(0), 1, 0, 0).map(|(d, t)| (**d, t)), Some((0, true)));
+
+        // Fill `hot` again and trigger a second rotation.
+        for i in (cap + 1)..(2 * cap) {
+            cache.insert(key(i), 1, 0, 0, (Rc::new(i), true));
+        }
+        assert_eq!(
+            cache.get(key(0), 1, 0, 0).map(|(d, t)| (**d, t)),
+            Some((0, true)),
+            "promoted entry survives cap rotation"
+        );
+        assert!(
+            cache.get(key(1), 1, 0, 0).is_none(),
+            "untouched cold entry is evicted after second rotation"
+        );
+
+        // `evict_overlapping` must evict matching ranges from BOTH `hot` and `cold`.
+        let hot_key = (0x6000_0000u64, 0x1000u32, Format::R32Float, false);
+        cache.insert(hot_key, 1, 0, 0, (Rc::new(777), true));
+        let cold_key = key(cap + 1);
+        cache.evict_overlapping(|&(addr, _)| addr == hot_key.0 || addr == cold_key.0);
+        assert!(cache.get(hot_key, 1, 0, 0).is_none(), "overlapping hot entry must evict");
+        assert!(cache.get(cold_key, 1, 0, 0).is_none(), "overlapping cold entry must evict");
+        assert_eq!(
+            cache.get(key(0), 1, 0, 0).map(|(d, t)| (**d, t)),
+            Some((0, true)),
+            "non-overlapping hot entry survives"
+        );
+        assert_eq!(
+            cache.get(key(cap + 2), 1, 0, 0).map(|(d, t)| (**d, t)),
+            Some((cap + 2, true)),
+            "non-overlapping cold entry survives"
+        );
+
+        // Generation / spans_replaced / own_made bump clears BOTH generations.
+        assert!(cache.get(key(0), 1, 1, 0).is_none(), "spans_replaced bump clears both generations");
+        cache.insert(key(5), 1, 1, 0, (Rc::new(5), true));
+        assert!(cache.get(key(5), 1, 1, 1).is_none(), "own_made bump clears both generations");
+        cache.insert(key(6), 1, 1, 1, (Rc::new(6), true));
+        cache.clear();
+        assert!(cache.get(key(6), 1, 1, 1).is_none(), "clear empties both generations");
+    }
+
+    #[test]
+    fn materialize_typed_drained_captures_descriptor_once_per_miss_and_zero_on_content_hit() {
+        use crate::descriptor::View;
+
+        let mut records = [[0u32; 8]; 8];
+        let (host, heap) = compact_test_host(&mut records);
+
+        // Placed typed buffer SRV (R32G32B32A32_FLOAT = 2, dimension Buffer = 1, 8 elements)
+        // recorded via standard VIEWS tickets (NOT direct guest) so it runs `materialize_typed_drained`.
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_1000, 0);
+        let view = View::Placed(false, res, desc);
+        crate::descriptor::record(heap.start, view.clone());
+        crate::descriptor::record(heap.start + 32, view);
+
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding_raw = Binding {
+            table_entries: vec![(0, 2)],
+            typed_buffers: false,
+            ..Binding::default()
+        };
+        let binding_typed = Binding {
+            table_entries: vec![(0, 2)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+
+        // Initial raw mirror populates `mirror_cache` (raw descriptor) and marks slots pending typed.
+        host.remirror_tables(&roots, Some(&binding_raw));
+        host.backend.capture_calls.set(0);
+        host.backend.typed_writes.borrow_mut().clear();
+
+        // Materialize slot 0 (miss: writes typed buffer, populates BOTH mirror_cache.typed and
+        // typed_content_cache with a SINGLE capture_descriptor call) and slot 1 (fresh VIEWS ticket
+        // with same (addr, size, format, writable): hits typed_content_cache and back-populates
+        // mirror_cache.typed with ZERO additional capture_descriptor calls!).
+        host.materialize_typed_buffers(&roots, Some(&binding_typed), None);
+        assert_eq!(
+            host.backend.typed_writes.borrow().len(),
+            1,
+            "slot 0 misses and writes typed buffer; slot 1 replays from TypedContentCache"
+        );
+        assert_eq!(
+            host.backend.capture_calls.get(),
+            1,
+            "materialize_typed_drained must capture_descriptor ONCE per miss and ZERO times on TypedContentCache hit"
+        );
+        // Both records in mirror_cache now have `c.typed` populated.
+        let rec0: [u8; 12] = unsafe { std::ptr::read_unaligned(heap.start as *const [u8; 12]) };
+        let rec1: [u8; 12] = unsafe { std::ptr::read_unaligned((heap.start + 32) as *const [u8; 12]) };
+        let cache = host.mirror_cache.borrow();
+        assert!(cache.get(&rec0).and_then(|c| c.typed.get()).is_some());
+        assert!(cache.get(&rec1).and_then(|c| c.typed.get()).is_some());
     }
 }

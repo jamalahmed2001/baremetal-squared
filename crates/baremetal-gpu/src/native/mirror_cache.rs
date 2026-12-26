@@ -597,7 +597,7 @@ pub(super) struct CachedMirror<E> {
     pub(super) kind: HeapKind,
     pub(super) entry: E,
     pub(super) entry_words: Option<[u64; 3]>,
-    pub(super) typed: std::cell::OnceCell<(E, bool)>,
+    pub(super) typed: std::cell::OnceCell<(Rc<E>, bool)>,
     /// True when `typed` holds a typed descriptor with `skip == 0` whose raw buffer words (`[0]`
     /// gpu addr, `[2]` byte size) match `entry` (`entry_words[1] == 0`), so it can be written
     /// directly even for non-typed draws without double-write ping-pong.
@@ -1127,25 +1127,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
         true
     }
 
-    pub(super) fn cache_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], typed: bool) {
-        if self.cache_mirrors
-            && let Some(c) = self.mirror_cache.borrow().get(&record)
-            && c.typed.get().is_none()
-        {
-            let raw_compat = if typed
-                && let Some(raw_w) = c.entry_words
-                && let Some(typed_w) = self.backend.argument_words(&heap.heap, index)
-            {
-                raw_w[1] == 0
-                    && (typed_w[2] >> 32) == 0
-                    && typed_w[0] == raw_w[0]
-                    && typed_w[2] == raw_w[2]
-            } else {
-                false
-            };
-            c.typed_raw_compat.set(raw_compat);
-            let _ = c.typed.set((self.backend.capture_descriptor(&heap.heap, index), typed));
+    pub(super) fn cache_typed(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        typed: bool,
+    ) -> Option<Rc<B::Descriptor>> {
+        self.cache_typed_with(heap, index, record, typed, None)
+    }
+
+    pub(super) fn cache_typed_with(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        typed: bool,
+        captured: Option<Rc<B::Descriptor>>,
+    ) -> Option<Rc<B::Descriptor>> {
+        if !self.cache_mirrors {
+            return None;
         }
+        let cache = self.mirror_cache.borrow();
+        let c = cache.get(&record)?;
+        if let Some((entry, _)) = c.typed.get() {
+            return Some(Rc::clone(entry));
+        }
+        let raw_compat = if typed
+            && let Some(raw_w) = c.entry_words
+            && let Some(typed_w) = self.backend.argument_words(&heap.heap, index)
+        {
+            raw_w[1] == 0
+                && (typed_w[2] >> 32) == 0
+                && typed_w[0] == raw_w[0]
+                && typed_w[2] == raw_w[2]
+        } else {
+            false
+        };
+        c.typed_raw_compat.set(raw_compat);
+        let entry = captured
+            .unwrap_or_else(|| Rc::new(self.backend.capture_descriptor(&heap.heap, index)));
+        let _ = c.typed.set((Rc::clone(&entry), typed));
+        Some(entry)
     }
 
     /// Four console GFX10 sampler words (`SQ_IMG_SAMP_WORD0..3`) for `view`, or zeros for any

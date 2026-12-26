@@ -105,7 +105,7 @@ impl crate::dense::ViewKey for TextureObject {
 type HeapRef = (Res, Option<TextureObject>, crate::metal::Alive);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-const BUFFER_VIEWS: usize = 1024;
+const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 128;
 const RETIRED_OBJECTS: usize = 4096;
 /// Upper bound for deferring dead sticky-residency reclamation mid-frame before forcing a sweep.
@@ -4321,24 +4321,44 @@ impl ResourceBackend for Metal {
             out
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
-            let td = MTLTextureDescriptor::new();
-            td.setTextureType(MTLTextureType::TypeTextureBuffer);
-            td.setPixelFormat(pf);
-            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf` from `start`.
-            unsafe {
-                td.setWidth(width);
+            thread_local! {
+                static TEXBUF_DESC: RefCell<Option<(Retained<MTLTextureDescriptor>, bool)>> =
+                    const { RefCell::new(None) };
             }
-            td.setStorageMode(MTLStorageMode::Shared);
-            self.apply_texture_hazard(&td);
-            let mut usage = MTLTextureUsage::ShaderRead;
-            if writable {
-                usage |= MTLTextureUsage::ShaderWrite;
-            }
-            td.setUsage(usage);
-            let Some(tex) = buffer
-                .buf
-                .newTextureWithDescriptor_offset_bytesPerRow(&td, start, width * elem_bytes)
-            else {
+            let hazard_untracked = self.hazard_untracked;
+            let Some(tex) = TEXBUF_DESC.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let (td, cached_untracked) = guard.get_or_insert_with(|| {
+                    let td = MTLTextureDescriptor::new();
+                    td.setTextureType(MTLTextureType::TypeTextureBuffer);
+                    td.setStorageMode(MTLStorageMode::Shared);
+                    if hazard_untracked {
+                        td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+                    }
+                    (td, hazard_untracked)
+                });
+                if *cached_untracked != hazard_untracked {
+                    td.setHazardTrackingMode(if hazard_untracked {
+                        MTLHazardTrackingMode::Untracked
+                    } else {
+                        MTLHazardTrackingMode::Default
+                    });
+                    *cached_untracked = hazard_untracked;
+                }
+                td.setPixelFormat(pf);
+                // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf` from `start`.
+                unsafe {
+                    td.setWidth(width);
+                }
+                let mut usage = MTLTextureUsage::ShaderRead;
+                if writable {
+                    usage |= MTLTextureUsage::ShaderWrite;
+                }
+                td.setUsage(usage);
+                buffer
+                    .buf
+                    .newTextureWithDescriptor_offset_bytesPerRow(td, start, width * elem_bytes)
+            }) else {
                 self.write_buffer(heap, index, buffer, title, size);
                 return false;
             };
@@ -4415,16 +4435,78 @@ impl ResourceBackend for Metal {
     fn write_texture(&self, heap: &Heap, index: usize, t: &Texture, min_lod: f32) {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let words = [0, t.gpu_id, min_lod.to_bits() as u64];
-        let has_view = t.meta.is_buffer || t.meta.has_parent;
-        if t.meta.has_parent {
-            t.alive.register_child_view(&t.tex);
-        }
+        // Child views are registered once on `t.alive` inside `create_texture_view`.
         if let Some(dense_cell) = &heap.dense {
             assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
             if heap.guest.has_active() {
                 heap.guest.clear_active(index);
             }
+            // SAFETY: index is inside the coherent shared heap.
+            let slot_ptr = unsafe { heap.contents_ptr().add(index) };
+            let read_only = !t.can_write;
             let mut dense = dense_cell.borrow_mut();
+            if !t.meta.is_buffer && t.root_ptr != 0 {
+                // Standalone textures and child views carry cached `t.root_ptr` so `write_entry_fused`
+                // avoids `root_parent_texture`, `retain`, and `t.tex.clone()` on Dense hits.
+                let view_key = t.meta.has_parent.then(|| crate::dense::ViewKey::view_key(&t.tex));
+                let Some((change, ro_changed, view_changed)) = dense.write_entry_fused(
+                    index,
+                    Some(t.root_ptr),
+                    view_key,
+                    // SAFETY: all three words belong to the checked slot inside coherent shared memory.
+                    || unsafe { slot_ptr.read() } == words,
+                    || {
+                        // SAFETY: same live slot in bounds.
+                        unsafe { slot_ptr.write(words); }
+                        self.count(|c| c.entry_writes += 1);
+                        if heap.trace_mirrors {
+                            frame_time::count(Metric::MirrorImage, 1);
+                        }
+                    },
+                    || {
+                        let res = if t.meta.has_parent {
+                            if let Some(parent) = root_parent_texture(&t.tex) {
+                                debug_assert_eq!(
+                                    Retained::as_ptr(&parent) as *const u8 as usize,
+                                    t.root_ptr
+                                );
+                                ProtocolObject::from_retained(parent)
+                            } else {
+                                ProtocolObject::from_ref(&*t.tex).retain()
+                            }
+                        } else {
+                            ProtocolObject::from_ref(&*t.tex).retain()
+                        };
+                        DenseAlloc::new(res, t.alive.clone(), true)
+                    },
+                    || t.tex.clone(),
+                    read_only,
+                ) else {
+                    if heap.trace_mirrors {
+                        frame_time::count(Metric::EntrySame, 1);
+                    }
+                    return;
+                };
+                if !view_changed
+                    && !change.added
+                    && !change.retired
+                    && !change.needs_add
+                    && !change.was_committed
+                    && !change.retired_dead
+                {
+                    heap.typed_views.set(dense.typed());
+                    drop(dense);
+                    if ro_changed {
+                        heap.slices_dirty.set(true);
+                    }
+                    return;
+                }
+                let metrics = heap.capture_dense_metrics(&dense);
+                drop(dense);
+                heap.finish_dense_change(self, change, ro_changed, metrics);
+                return;
+            }
+            let has_view = t.meta.is_buffer || t.meta.has_parent;
             let tex_raw = (ProtocolObject::from_ref(&*t.tex) as *const ProtocolObject<dyn MTLTexture>)
                 .cast::<()>() as usize;
             let same_ref = dense.get(index).is_some_and(|(old_id, _, old_view)| {
@@ -4434,8 +4516,6 @@ impl ResourceBackend for Metal {
                     old_view.is_none() && old_id == tex_raw
                 }
             });
-            // SAFETY: index is inside the coherent shared heap.
-            let slot_ptr = unsafe { heap.contents_ptr().add(index) };
             if same_ref && unsafe { slot_ptr.read() } == words {
                 if heap.trace_mirrors {
                     frame_time::count(Metric::EntrySame, 1);
@@ -4448,7 +4528,6 @@ impl ResourceBackend for Metal {
             if heap.trace_mirrors {
                 frame_time::count(Metric::MirrorImage, 1);
             }
-            let read_only = !t.can_write;
             if same_ref {
                 let changed = dense.set_read_only(index, read_only);
                 drop(dense);
@@ -21304,6 +21383,181 @@ mod unaligned_typed_view_tests {
         assert_eq!(m.counts.get().entry_writes, after_first.entry_writes + 1);
         assert_eq!(dense.borrow().retired(), 0);
         assert!(!heap.dirty.get());
+    }
+
+    #[test]
+    fn write_texture_fused_root_ptr_matches_dense_for_standalone_child_and_buffer_textures() {
+        let m = Metal::new().unwrap();
+        let dense_heap = m.create_heap_as(HeapKind::Resource, 8, true).unwrap();
+        let ref_heap = m.create_heap_as(HeapKind::Resource, 8, false).unwrap();
+
+        let root = m
+            .create_texture(&TextureDesc {
+                dim: TexDim::D2Array,
+                width: 16,
+                height: 16,
+                depth_or_layers: 2,
+                mips: 2,
+                format: Format::Rgba8Unorm,
+                unordered_access: true,
+                render_target: false,
+            })
+            .unwrap();
+        assert_ne!(root.root_ptr, 0);
+        let view = m
+            .create_texture_view(
+                &root,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2),
+                    mips: (1, 1),
+                    slices: (1, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        assert!(view.meta.has_parent);
+        assert_eq!(view.root_ptr, root.root_ptr);
+        // Child view must ALREADY be registered on `root.alive` at `create_texture_view` time
+        // (before `write_texture` is ever called).
+        let view_ptr = Retained::as_ptr(&view.tex) as *const u8 as usize;
+        let mut saw_view = false;
+        assert!(root.alive.for_each_tracked_child_view(|r| {
+            if Retained::as_ptr(&r) as *const u8 as usize == view_ptr {
+                saw_view = true;
+            }
+            true
+        }));
+        assert!(saw_view, "child view must be registered once at create_texture_view");
+
+        // Buffer-backed texture (`root_ptr == 0`, `meta.is_buffer == true`).
+        let (buf, ptr) = m.host_buffer(64 * 1024).unwrap();
+        let buf_tex = m
+            .create_texture_over_memory(
+                &buf,
+                ptr,
+                &TextureDesc::d2(Format::Rgba8Unorm, 16, 16),
+                256,
+            )
+            .unwrap();
+        assert!(buf_tex.meta.is_buffer);
+        assert_eq!(buf_tex.root_ptr, 0);
+
+        // Write standalone, child view, second slot with same child view (Dense hit), and buffer-backed.
+        for heap in [&dense_heap, &ref_heap] {
+            m.write_texture(heap, 0, &root, 0.0);
+            m.write_texture(heap, 1, &view, 0.0);
+            m.write_texture(heap, 2, &view, 0.5);
+            m.write_texture(heap, 3, &buf_tex, 0.0);
+        }
+
+        // Verify exact Dense allocation keys, `is_texture` flags, views, and parity with non-dense heap.
+        let dense = dense_heap.dense.as_ref().unwrap().borrow();
+        let buf_ptr = (ProtocolObject::from_ref(&*buf.buf) as *const ProtocolObject<dyn MTLResource>)
+            .cast::<()>() as usize;
+        // Slot 0: standalone root texture.
+        let (k0, a0, v0) = dense.get(0).expect("slot 0");
+        assert_eq!(k0, root.root_ptr);
+        assert!(a0.is_texture);
+        assert!(v0.is_none());
+        // Slots 1 & 2: child view shares root parent allocation and attaches child view.
+        for slot in [1, 2] {
+            let (ks, alloc, vs) = dense.get(slot).expect("child view slot");
+            assert_eq!(ks, root.root_ptr);
+            assert!(alloc.is_texture);
+            assert_eq!(
+                vs.map(|v| Retained::as_ptr(v) as *const u8 as usize),
+                Some(view_ptr)
+            );
+        }
+        // Slot 3: buffer-backed texture tracks backing MTLBuffer (`is_texture == false`) + view.
+        let (k3, a3, v3) = dense.get(3).expect("buffer-backed slot");
+        assert_eq!(k3, buf_ptr);
+        assert!(!a3.is_texture);
+        assert_eq!(
+            v3.map(|v| Retained::as_ptr(v) as *const u8 as usize),
+            Some(Retained::as_ptr(&buf_tex.tex) as *const u8 as usize)
+        );
+        // Only 2 distinct live root allocations (root texture + backing buffer).
+        assert_eq!(dense.live(), 2);
+        drop(dense);
+
+        // Exact slot-by-slot parity between dense and non-dense heaps.
+        for slot in 0..4 {
+            let (d_res, d_view) = dense_heap.entry(slot).expect("dense entry");
+            let (r_res, r_view) = ref_heap.entry(slot).expect("ref entry");
+            assert_eq!(d_res, r_res, "slot {slot} root resource must match");
+            assert_eq!(
+                d_view.as_ref().map(|v| Retained::as_ptr(v) as *const u8 as usize),
+                r_view.as_ref().map(|v| Retained::as_ptr(v) as *const u8 as usize),
+                "slot {slot} view must match"
+            );
+            assert_eq!(dense_heap.argument_words(slot), ref_heap.argument_words(slot));
+        }
+
+        // Idempotent child-view rewrite skips entry write cleanly.
+        let writes_before = m.counts.get().entry_writes;
+        m.write_texture(&dense_heap, 1, &view, 0.0);
+        assert_eq!(m.counts.get().entry_writes, writes_before);
+    }
+
+    #[test]
+    fn buffer_view_8192_cache_avoids_thrashing_past_1024_and_evicts_past_8192() {
+        assert_eq!(BUFFER_VIEWS, 8192);
+        let m = Metal::new().unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let (buf, ptr) = m.host_buffer((BUFFER_VIEWS + 16) * 16).unwrap();
+
+        // Populate 2048 (>1024) distinct views: all must stay cached in `hot` with zero thrashing.
+        assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
+        let first_ptr = Retained::as_ptr(&heap.entry(0).unwrap().1.unwrap()) as *const u8 as usize;
+        for k in 2..=2048usize {
+            assert!(m.write_typed_buffer(&heap, 1, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
+        }
+        assert_eq!(buf.views.borrow().0.len(), 2048);
+        assert!(buf.views.borrow().1.is_empty());
+        assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, 16, Format::Rgba32Uint, true));
+        let hit_ptr = Retained::as_ptr(&heap.entry(2).unwrap().1.unwrap()) as *const u8 as usize;
+        assert_eq!(hit_ptr, first_ptr, "view #1 must remain cached past 1024 entries");
+
+        // Cross hot generation cap (`BUFFER_VIEWS / 2 = 4096`) -> view #1 moves to `cold`, then promotes on hit.
+        for k in 2049..=(BUFFER_VIEWS / 2 + 2) {
+            assert!(m.write_typed_buffer(&heap, 1, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
+        }
+        assert_eq!(buf.views.borrow().1.len(), BUFFER_VIEWS / 2);
+        assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, 16, Format::Rgba32Uint, true));
+        let promoted_ptr = Retained::as_ptr(&heap.entry(2).unwrap().1.unwrap()) as *const u8 as usize;
+        assert_eq!(promoted_ptr, first_ptr, "cold hit must promote and reuse original MTLTexture");
+
+        // Push another `BUFFER_VIEWS` distinct views so untouched entry `k=2` evicts from BOTH generations.
+        let key_k2 = (0usize, 2usize, pixel_format(Format::Rgba32Uint).0, true);
+        assert!(buf.views.borrow().0.contains_key(&key_k2) || buf.views.borrow().1.contains_key(&key_k2));
+        for k in (BUFFER_VIEWS / 2 + 3)..=(BUFFER_VIEWS / 2 + 3 + BUFFER_VIEWS) {
+            assert!(m.write_typed_buffer(&heap, 1, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
+        }
+        let views = buf.views.borrow();
+        assert!(!views.0.contains_key(&key_k2) && !views.1.contains_key(&key_k2));
+        assert!(views.0.len() + views.1.len() <= BUFFER_VIEWS);
+        drop(views);
+
+        // Reusable thread-local `MTLTextureDescriptor` respects `hazard_untracked` toggling per Metal instance.
+        let m_tracked = Metal::new().unwrap().with_hazard_untracked(false);
+        let m_untracked = Metal::new().unwrap().with_hazard_untracked(true);
+        let h_tracked = m_tracked.create_heap(HeapKind::Resource, 2).unwrap();
+        let h_untracked = m_untracked.create_heap(HeapKind::Resource, 2).unwrap();
+        let (b_t, p_t) = m_tracked.host_buffer(4096).unwrap();
+        let (b_u, p_u) = m_untracked.host_buffer(4096).unwrap();
+        assert!(m_tracked.write_typed_buffer(&h_tracked, 0, &b_t, p_t, 64, Format::Rgba32Uint, false));
+        assert!(m_untracked.write_typed_buffer(&h_untracked, 0, &b_u, p_u, 64, Format::Rgba32Uint, true));
+        assert_eq!(
+            h_untracked.entry(0).unwrap().1.unwrap().hazardTrackingMode(),
+            MTLHazardTrackingMode::Untracked
+        );
+        assert!(m_tracked.write_typed_buffer(&h_tracked, 1, &b_t, p_t, 128, Format::Rgba32Uint, false));
+        assert_ne!(
+            h_tracked.entry(1).unwrap().1.unwrap().hazardTrackingMode(),
+            MTLHazardTrackingMode::Untracked
+        );
     }
 
     #[test]

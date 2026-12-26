@@ -1493,14 +1493,15 @@ impl ForeignMissCache {
     }
 }
 
-/// Content-addressed cache of materialized `texture_buffer` descriptors keyed by
-/// `(addr, size, format, writable)` so fresh dynamic `VIEWS` tickets over the same pool buffer
-/// replay via `HeapWriteBatch::write_descriptor` without re-calling `write_typed_buffer`.
-struct TypedContentCache<D> {
+/// Content-addressed 2-generation (hot/cold) cache of materialized `texture_buffer` descriptors
+/// keyed by `(addr, size, format, writable)` so fresh dynamic `VIEWS` tickets over the same pool
+/// buffer replay via `HeapWriteBatch::write_descriptor` without re-calling `write_typed_buffer`.
+pub(super) struct TypedContentCache<D> {
     floor: u64,
     spans_replaced: u64,
     own_made: u64,
-    entries: CacheMap<(u64, u32, Format, bool), (D, bool)>,
+    hot: CacheMap<(u64, u32, Format, bool), (Rc<D>, bool)>,
+    cold: CacheMap<(u64, u32, Format, bool), (Rc<D>, bool)>,
 }
 
 impl<D> Default for TypedContentCache<D> {
@@ -1509,24 +1510,29 @@ impl<D> Default for TypedContentCache<D> {
             floor: 0,
             spans_replaced: 0,
             own_made: 0,
-            entries: CacheMap::default(),
+            hot: CacheMap::default(),
+            cold: CacheMap::default(),
         }
     }
 }
 
 impl<D> TypedContentCache<D> {
-    const LIMIT: usize = 4096;
+    pub(super) const LIMIT: usize = 4096;
 
-    fn clear(&mut self) {
-        self.entries.clear();
+    pub(super) fn clear(&mut self) {
+        self.hot.clear();
+        self.cold.clear();
     }
 
-    fn evict_overlapping(&mut self, touched: impl Fn(&(u64, u64)) -> bool) {
-        if self.entries.is_empty() {
-            return;
+    pub(super) fn evict_overlapping(&mut self, touched: impl Fn(&(u64, u64)) -> bool) {
+        if !self.hot.is_empty() {
+            self.hot
+                .retain(|&(addr, size, _, _), _| size != 0 && !touched(&(addr, u64::from(size))));
         }
-        self.entries
-            .retain(|&(addr, size, _, _), _| size != 0 && !touched(&(addr, u64::from(size))));
+        if !self.cold.is_empty() {
+            self.cold
+                .retain(|&(addr, size, _, _), _| size != 0 && !touched(&(addr, u64::from(size))));
+        }
     }
 
     #[inline]
@@ -1535,7 +1541,8 @@ impl<D> TypedContentCache<D> {
             || self.spans_replaced != spans_replaced
             || self.own_made != own_made
         {
-            self.entries.clear();
+            self.hot.clear();
+            self.cold.clear();
             self.floor = floor;
             self.spans_replaced = spans_replaced;
             self.own_made = own_made;
@@ -1543,30 +1550,65 @@ impl<D> TypedContentCache<D> {
     }
 
     #[inline]
-    fn get(
-        &mut self,
-        key: (u64, u32, Format, bool),
-        floor: u64,
-        spans_replaced: u64,
-        own_made: u64,
-    ) -> Option<(&D, bool)> {
-        self.sync(floor, spans_replaced, own_made);
-        self.entries.get(&key).map(|(d, t)| (d, *t))
+    fn rotate_if_full(&mut self) {
+        if self.hot.len() >= Self::LIMIT {
+            self.cold.clear();
+            std::mem::swap(&mut self.hot, &mut self.cold);
+        }
     }
 
-    fn insert(
+    #[inline]
+    pub(super) fn get(
         &mut self,
         key: (u64, u32, Format, bool),
         floor: u64,
         spans_replaced: u64,
         own_made: u64,
-        value: (D, bool),
+    ) -> Option<(&Rc<D>, bool)> {
+        self.sync(floor, spans_replaced, own_made);
+        if self.hot.len() < Self::LIMIT {
+            return match self.hot.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let (d, t) = e.into_mut();
+                    Some((&*d, *t))
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if self.cold.is_empty() {
+                        return None;
+                    }
+                    let val = self.cold.remove(&key)?;
+                    let (d, t) = e.insert(val);
+                    Some((&*d, *t))
+                }
+            };
+        }
+        if !self.hot.contains_key(&key) {
+            if self.cold.is_empty() {
+                return None;
+            }
+            let val = self.cold.remove(&key)?;
+            self.rotate_if_full();
+            self.hot.insert(key, val);
+        }
+        self.hot.get(&key).map(|(d, t)| (d, *t))
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: (u64, u32, Format, bool),
+        floor: u64,
+        spans_replaced: u64,
+        own_made: u64,
+        value: (Rc<D>, bool),
     ) {
         self.sync(floor, spans_replaced, own_made);
-        if self.entries.len() >= Self::LIMIT {
-            self.entries.clear();
+        if !self.cold.is_empty() {
+            self.cold.remove(&key);
         }
-        self.entries.insert(key, value);
+        if !self.hot.contains_key(&key) {
+            self.rotate_if_full();
+        }
+        self.hot.insert(key, value);
     }
 }
 
@@ -9167,7 +9209,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cached_typed_added = 0u64;
         #[cfg(target_os = "macos")]
         let mut cached_count = 0u64;
-        let mut to_cache_typed: Vec<(usize, [u8; 12], bool)> = Vec::new();
+        let mut to_cache_typed: Vec<(usize, [u8; 12], bool, Rc<B::Descriptor>)> = Vec::new();
         let mut iter = decoded.drain(..);
         while let Some((index, record, typed)) = iter.next() {
             let Some((addr, size, format, writable)) = typed else { continue };
@@ -9204,6 +9246,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     writer
                         .get_or_insert_with(|| self.backend.begin_heap_writes(&h.heap))
                         .write_descriptor(index, entry);
+                    let entry_rc = Rc::clone(entry);
                     drop(content);
                     h.clear_cleared_zero(index);
                     h.shows_own(index, None);
@@ -9214,7 +9257,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .get(&record)
                         .is_some_and(|c| c.typed.get().is_none())
                     {
-                        to_cache_typed.push((index, record, is_typed));
+                        to_cache_typed.push((index, record, is_typed, entry_rc));
                     }
                     continue;
                 }
@@ -9241,9 +9284,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 h.shows_own(index, own_key);
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
                 if own_key.is_none() {
-                    self.cache_typed(h, index, record, typed);
+                    let cached_entry = self.cache_typed(h, index, record, typed);
                     if self.cache_mirrors && addr != 0 && size != 0 {
-                        let entry = self.backend.capture_descriptor(&h.heap, index);
+                        let entry = cached_entry.unwrap_or_else(|| {
+                            Rc::new(self.backend.capture_descriptor(&h.heap, index))
+                        });
                         self.typed_content_cache.borrow_mut().insert(
                             (addr, size, format, writable),
                             floor,
@@ -9265,8 +9310,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if cached_count != 0 && self.trace_mirrors {
             frame_time::count(Metric::MirrorCached, cached_count);
         }
-        for (index, record, typed) in to_cache_typed {
-            self.cache_typed(h, index, record, typed);
+        for (index, record, typed, entry) in to_cache_typed {
+            self.cache_typed_with(h, index, record, typed, Some(entry));
         }
         decoded.clear();
         *self.typed_decoded_scratch.borrow_mut() = decoded;
