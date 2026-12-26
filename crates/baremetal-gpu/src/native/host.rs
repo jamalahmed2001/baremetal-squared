@@ -2241,22 +2241,6 @@ impl Nothing {
     }
 }
 
-/// HW-RT AS release is Metal-only; other backends no-op without a `'static` Any downcast.
-#[cfg(target_os = "macos")]
-fn release_hw_rt_as_for_pools<B>(backend: &B, ranges: &[(u64, u64)]) {
-    if std::mem::size_of::<B>() != std::mem::size_of::<baremetal_metal::metal::Metal>()
-        || std::mem::align_of::<B>() != std::mem::align_of::<baremetal_metal::metal::Metal>()
-        || std::any::type_name::<B>()
-            != std::any::type_name::<baremetal_metal::metal::Metal>()
-    {
-        return;
-    }
-    // SAFETY: size, align, and type_name all match `Metal` in this binary.
-    let metal =
-        unsafe { &*(std::ptr::from_ref(backend) as *const baremetal_metal::metal::Metal) };
-    super::hw_rt_feed::invalidate_as_for_released_pool_ranges(metal, ranges);
-}
-
 impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn enable_descriptor_batch_for_test(&mut self) {
@@ -3791,26 +3775,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if gone.is_empty() {
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            // Fail closed when no VA range can be resolved: a wrongly-dropped BLAS is an RT artifact.
-            let ranges = cached_maps
-                .as_deref()
-                .and_then(|maps| {
-                    super::hw_rt_feed::released_pool_va_ranges_from_maps(&gone, maps)
+        // Fail closed when no VA range can be resolved: a wrongly-dropped BLAS is an RT artifact.
+        let ranges = cached_maps
+            .as_deref()
+            .and_then(|maps| {
+                super::hw_rt_feed::released_pool_va_ranges_from_maps(&gone, maps)
+            })
+            .or_else(|| {
+                // changed_since includes remaps; keep only ranges no longer mapped.
+                self.memory.changed_since(prev_gen).and_then(|chs| {
+                    let (_, maps) = self.memory.mappings();
+                    super::hw_rt_feed::unmapped_parts_of_changed(
+                        &chs,
+                        maps.iter().map(|&(at, len, _, _)| (at, len)),
+                    )
                 })
-                .or_else(|| {
-                    self.memory.changed_since(prev_gen).and_then(|chs| {
-                        (!chs.is_empty()).then(|| {
-                            chs.into_iter()
-                                .map(|(a, b)| (a as u64, b as u64))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                });
-            if let Some(ranges) = ranges.filter(|r| !r.is_empty()) {
-                release_hw_rt_as_for_pools(&self.backend, &ranges);
-            }
+            });
+        if let Some(ranges) = ranges.filter(|r| !r.is_empty()) {
+            self.backend.release_hw_rt_as_for_ranges(&ranges);
         }
         // Purge cached descriptor snapshots from earlier pool-table generations now so
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
