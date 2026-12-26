@@ -9396,6 +9396,14 @@ pub(super) fn execute_mtl4_submission(
                         {
                             has_flush_blit = true;
                         }
+                        BlitOp::Copy { len, .. }
+                            if *len >= 4096 && copy_back::blit_op_encodes_work(op) =>
+                        {
+                            // Page-sized GPU buffer copies include DirectStorage/placed-texture
+                            // pool uploads; commit immediately so write_watch and cross-queue
+                            // terrain-atlas bakes never observe stale memory behind OpenBatch.
+                            has_flush_blit = true;
+                        }
                         BlitOp::CopyTexture { .. } | BlitOp::CopyBufferToTexture { .. }
                             if copy_back::blit_op_encodes_work(op) =>
                         {
