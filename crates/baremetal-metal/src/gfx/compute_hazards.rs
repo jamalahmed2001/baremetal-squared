@@ -1074,6 +1074,15 @@ impl IntervalSet {
         if other.all.is_empty() {
             return;
         }
+        if self.all.is_empty() {
+            self.all.extend_from_slice(&other.all);
+            self.writes.extend_from_slice(&other.writes);
+            if self.track_waw_max > 0 {
+                self.reads.extend_from_slice(&other.reads);
+                self.small_writes.extend_from_slice(&other.small_writes);
+            }
+            return;
+        }
         if !is_subset_sorted(&self.all, &other.all) {
             merge_sorted_coalesced(scratch, &self.all, &other.all);
             std::mem::swap(&mut self.all, scratch);
@@ -1492,12 +1501,15 @@ enum NonShaderTexWrite {
     Unresolved,
 }
 
-/// Reusable per-pass scratch for `BAREMETAL_COMPUTE_WAVE_DAG=1` (untouched when flag is OFF).
+/// Reusable per-pass scratch for the single-build per-dispatch `Wave` cache and
+/// `BAREMETAL_COMPUTE_WAVE_DAG=1`.
 #[derive(Default)]
 struct WaveDagScratch {
     recorded: Vec<BarrierBefore>,
     pass1_unknown: Vec<bool>,
     waves: Vec<Wave>,
+    has_heap_placed_tex: Vec<bool>,
+    heap_unk_reason: Vec<Option<HeapUnkReason>>,
     indirect_spans: Vec<[(u64, u64); 2]>,
     indirect_span_len: Vec<u8>,
     hard_fence: Vec<bool>,
@@ -1514,6 +1526,8 @@ impl WaveDagScratch {
     fn clear_reuse(&mut self) {
         self.recorded.clear();
         self.pass1_unknown.clear();
+        self.has_heap_placed_tex.clear();
+        self.heap_unk_reason.clear();
         self.indirect_spans.clear();
         self.indirect_span_len.clear();
         self.hard_fence.clear();
@@ -1523,6 +1537,25 @@ impl WaveDagScratch {
         self.tmp_non_shader_tex_write.clear();
         self.tmp_recorded.clear();
         self.pass_writes.clear();
+    }
+}
+
+/// Reusable per-pass wave-merging scratch shared by `plan_waves` and `plan_title_waves`.
+#[derive(Default)]
+struct WavePlanScratch {
+    prior: Wave,
+    next: Wave,
+    merge_scratch: Vec<(u64, u64)>,
+    prior_elided_targets: Vec<(u64, u64)>,
+}
+
+impl WavePlanScratch {
+    #[inline]
+    fn clear_reuse(&mut self) {
+        self.prior.clear();
+        self.next.clear();
+        self.merge_scratch.clear();
+        self.prior_elided_targets.clear();
     }
 }
 
@@ -1543,6 +1576,9 @@ pub(crate) struct PlanScratch {
     next_raw: Vec<Access>,
     memo: RangeMemo,
     synthetic: Vec<(usize, u16)>,
+    skipped_carry_ptrs: Vec<usize>,
+    translated_targets: Vec<(u64, u64)>,
+    wave_plan: WavePlanScratch,
     /// Persistent across passes (not cleared by `clear_reuse`): immutable `view_token -> GPU span`.
     view_spans: ViewSpanCache,
     /// Incremental `[window_start..cursor]` accumulator reused across Pass 2 (`since_full_start`)
@@ -1550,7 +1586,7 @@ pub(crate) struct PlanScratch {
     prior_acc: SinceFullAcc,
     /// Lazy O(W) suffix + incremental prefix texture-read cache for Pass 3 (`resolve_tex_resource_barrier_plan_with_cache`).
     tex_read_cache: TexReadCache,
-    /// Reusable scratch for opt-in `BAREMETAL_COMPUTE_WAVE_DAG=1`.
+    /// Reusable scratch for per-dispatch `Wave` cache and opt-in `BAREMETAL_COMPUTE_WAVE_DAG=1`.
     wave_dag: WaveDagScratch,
 }
 
@@ -1572,6 +1608,9 @@ impl PlanScratch {
         self.next_raw.clear();
         self.memo.clear_reuse();
         self.synthetic.clear();
+        self.skipped_carry_ptrs.clear();
+        self.translated_targets.clear();
+        self.wave_plan.clear_reuse();
         self.prior_acc.reset(0);
         self.tex_read_cache.reset();
         self.wave_dag.clear_reuse();
@@ -2060,14 +2099,29 @@ impl Wave {
     }
 
     fn merge_tex_from(&mut self, other: &Self) {
-        for &p in &other.tex_writes {
-            push_unique_usize(&mut self.tex_writes, p);
+        if self.tex_writes.is_empty() {
+            self.tex_writes.extend_from_slice(&other.tex_writes);
+        } else {
+            for &p in &other.tex_writes {
+                push_unique_usize(&mut self.tex_writes, p);
+            }
         }
-        for &p in &other.tex_reads {
-            push_unique_usize(&mut self.tex_reads, p);
+        if self.tex_reads.is_empty() {
+            self.tex_reads.extend_from_slice(&other.tex_reads);
+        } else {
+            for &p in &other.tex_reads {
+                push_unique_usize(&mut self.tex_reads, p);
+            }
         }
         self.unbounded_tex_reads |= other.unbounded_tex_reads;
         self.unbounded_tex_writes |= other.unbounded_tex_writes;
+    }
+
+    #[inline]
+    fn merge_from(&mut self, other: &Self, scratch: &mut Vec<(u64, u64)>) {
+        self.intervals.extend_from_set(&other.intervals, scratch);
+        self.unknown |= other.unknown;
+        self.merge_tex_from(other);
     }
 
     #[cfg(test)]
@@ -2091,7 +2145,7 @@ impl Wave {
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) {
-        let _ = self.add_with_aliasing_reason(
+        let _ = self.add_with_aliasing_cached(
             metal,
             d,
             unbounded_buffers,
@@ -2101,6 +2155,7 @@ impl Wave {
         );
     }
 
+    #[cfg(test)]
     fn add_with_aliasing_reason(
         &mut self,
         metal: &Metal,
@@ -2110,6 +2165,30 @@ impl Wave {
         allow_heap_placed: bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) -> Option<HeapUnkReason> {
+        self.add_with_aliasing_cached(
+            metal,
+            d,
+            unbounded_buffers,
+            keep_raw,
+            allow_heap_placed,
+            resolve,
+        )
+        .0
+    }
+
+    /// Populate this `Wave` from dispatch `d`, returning `(heap_unk_reason, has_heap_placed_tex)`.
+    /// When called with `allow_heap_placed = true`, `has_heap_placed_tex` records whether any
+    /// `SlotTexId::HeapPlaced` texture was encountered so callers with `allow_heap_placed = false`
+    /// can apply `HEAP_UNKNOWN` without re-walking descriptor slots.
+    fn add_with_aliasing_cached(
+        &mut self,
+        metal: &Metal,
+        d: &Dispatch<'_, Metal>,
+        unbounded_buffers: bool,
+        keep_raw: bool,
+        allow_heap_placed: bool,
+        resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+    ) -> (Option<HeapUnkReason>, bool) {
         let access = d.heap_access;
         // Resolve canonical-pool root `View::Srv` / `View::Uav` buffers in `d.resources` via
         // `resolve`; fail closed to `WHOLE_BUFFER` / `WHOLE_BUFFER_READ` when empty or non-pool.
@@ -2144,13 +2223,22 @@ impl Wave {
         if unbounded_buffers {
             self.unknown |= RAW_BINDLESS;
         }
-        match self.add_bound_views(metal, d, keep_raw, allow_heap_placed, resolve) {
+        let mut has_heap_placed_tex = false;
+        let reason = match self.add_bound_views(
+            metal,
+            d,
+            keep_raw,
+            allow_heap_placed,
+            &mut has_heap_placed_tex,
+            resolve,
+        ) {
             Ok(()) => None,
             Err(reason) => {
                 self.unknown |= HEAP_UNKNOWN;
                 Some(reason)
             }
-        }
+        };
+        (reason, has_heap_placed_tex)
     }
 
     fn add_bound_views(
@@ -2159,6 +2247,7 @@ impl Wave {
         d: &Dispatch<'_, Metal>,
         keep_raw: bool,
         allow_heap_placed: bool,
+        has_heap_placed_tex: &mut bool,
         resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     ) -> Result<(), HeapUnkReason> {
         let access = d.heap_access;
@@ -2259,6 +2348,7 @@ impl Wave {
                         }
                     }
                     SlotTexId::HeapPlaced(ptr) if allow_heap_placed => {
+                        *has_heap_placed_tex = true;
                         if writes {
                             push_unique_usize(&mut self.tex_writes, ptr);
                         } else {
@@ -2545,6 +2635,9 @@ fn plan_with_mode_scratch<'d, 'r>(
         next_raw,
         memo,
         synthetic,
+        skipped_carry_ptrs,
+        translated_targets,
+        wave_plan,
         view_spans,
         prior_acc,
         tex_read_cache,
@@ -2569,7 +2662,6 @@ fn plan_with_mode_scratch<'d, 'r>(
     }
     let mut carry = BarrierBefore::None;
     let mut carry_from_skipped = false;
-    let mut skipped_carry_ptrs: Vec<usize> = Vec::new();
     let mut previous_unknown = false;
     // Use the zero-lookup raw-V# title-VA fast path only pass-wide when every active dispatch
     // accesses non-aliased raw guest slots, so title-VA and GPU-VA intervals are never mixed.
@@ -2793,6 +2885,9 @@ fn plan_with_mode_scratch<'d, 'r>(
         }
         active.push((d, before));
     }
+    // Single-build per-dispatch `Wave` cache populated at most once per pass and shared across
+    // `plan_waves`, `plan_title_waves`, and `plan_wave_dag` without re-walking descriptor slots.
+    let mut waves_built = false;
     // Pass 1 already tracks exact per-buffer intervals whenever no dispatch carries a whole-pool
     // `pool_pairs` range; in that case `Wave::add` can only add constraints (indirect/count/CBVs/
     // unknown flags) and can never join waves that already conflicted in Pass 1.
@@ -2803,10 +2898,37 @@ fn plan_with_mode_scratch<'d, 'r>(
                     .iter()
                     .any(|(d, _)| d.heap_access.ranges.iter().any(|r| r.pool_pairs))));
     let dropped = if need_plan_waves {
-        plan_waves(mode, &mut active, synthetic, trace, |wave, d| {
-            let ub = unbounded_buffers(d);
-            wave.add_with_aliasing(metal, d, ub, trace, allow_heap_placed, &resolve);
-        })
+        if trace {
+            // Preserve `keep_raw = true` and exact `allow_heap_placed` early-return behavior for
+            // `History::classify` trace metrics.
+            plan_waves_with_scratch(
+                mode,
+                &mut active,
+                synthetic,
+                true,
+                wave_plan,
+                |wave, _idx, d, _| {
+                    let ub = unbounded_buffers(d);
+                    wave.add_with_aliasing(metal, d, ub, true, allow_heap_placed, &resolve);
+                },
+            )
+        } else {
+            build_dispatch_waves(metal, &active, wave_dag, &mut unbounded_buffers, &resolve);
+            waves_built = true;
+            plan_waves_with_scratch(
+                mode,
+                &mut active,
+                synthetic,
+                false,
+                wave_plan,
+                |wave, idx, _, merge_scratch| {
+                    wave.merge_from(&wave_dag.waves[idx], merge_scratch);
+                    if !allow_heap_placed && wave_dag.has_heap_placed_tex[idx] {
+                        wave.unknown |= HEAP_UNKNOWN;
+                    }
+                },
+            )
+        }
     } else {
         0
     };
@@ -2821,14 +2943,23 @@ fn plan_with_mode_scratch<'d, 'r>(
     } else {
         DependencyMode::Off
     };
-    let mut translated_targets: Vec<(u64, u64)> = Vec::new();
-    let skippable = if dep_mode != DependencyMode::Off && active.iter().any(|(_, b)| b.is_title()) {
-        plan_title_waves(
+    let run_title_waves = dep_mode != DependencyMode::Off
+        && active.len() > 1
+        && active[1..].iter().any(|(_, b)| b.is_title());
+    let skippable = if run_title_waves {
+        if !waves_built {
+            build_dispatch_waves(metal, &active, wave_dag, &mut unbounded_buffers, &resolve);
+            waves_built = true;
+        }
+        plan_title_waves_with_scratch(
             dep_mode,
             &mut active,
-            |wave, d| {
-                let ub = unbounded_buffers(d);
-                wave.add_with_aliasing(metal, d, ub, false, allow_heap_placed, &resolve);
+            wave_plan,
+            |wave, idx, _, merge_scratch| {
+                wave.merge_from(&wave_dag.waves[idx], merge_scratch);
+                if !allow_heap_placed && wave_dag.has_heap_placed_tex[idx] {
+                    wave.unknown |= HEAP_UNKNOWN;
+                }
             },
             |d, check| {
                 let ptr = std::ptr::from_ref(d) as usize;
@@ -2864,7 +2995,11 @@ fn plan_with_mode_scratch<'d, 'r>(
     // Opt-in epoch-bounded Compute Wave DAG scheduler (`BAREMETAL_COMPUTE_WAVE_DAG=1`):
     // levelizes independent dispatches within safe epochs BEFORE Pass 2 scope narrowing and
     // Pass 3 resource barriers so all AGX Texture L1 / ResourceAlias invariants stay exact.
-    if wave_dag_on && active.len() > 1 {
+    // Fast-exit when zero barriers exist after index 0 (no epoch can save a barrier).
+    if wave_dag_on && active.len() > 1 && active[1..].iter().any(|(_, b)| b.is_set()) {
+        if !waves_built {
+            build_dispatch_waves(metal, &active, wave_dag, &mut unbounded_buffers, &resolve);
+        }
         let dag_saved = plan_wave_dag(
             metal,
             &mut active,
@@ -2873,9 +3008,7 @@ fn plan_with_mode_scratch<'d, 'r>(
             dispatch_writes_tex,
             dispatch_non_shader_tex_write,
             dispatch_writes_buf,
-            allow_heap_placed,
             has_buf_2d_tex,
-            &mut unbounded_buffers,
             &resolve,
             wave_dag,
         );
@@ -6340,25 +6473,78 @@ fn targeted_buffers_disjoint(
         })
 }
 
+/// Build the per-dispatch `Wave` cache once per pass (`allow_heap_placed = true`), tracking
+/// `has_heap_placed_tex` and `heap_unk_reason` so `plan_waves`, `plan_title_waves`, and
+/// `plan_wave_dag` all reuse the exact same descriptor scan without redundant re-walks.
+fn build_dispatch_waves<'d, 'r>(
+    metal: &Metal,
+    active: &[(&'d Dispatch<'r, Metal>, BarrierBefore)],
+    dag: &mut WaveDagScratch,
+    unbounded_buffers: &mut impl FnMut(&Dispatch<'r, Metal>) -> bool,
+    resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+) {
+    let n = active.len();
+    if dag.waves.len() < n {
+        dag.waves.resize_with(n, Wave::default);
+    }
+    dag.has_heap_placed_tex.clear();
+    dag.has_heap_placed_tex.reserve(n);
+    dag.heap_unk_reason.clear();
+    dag.heap_unk_reason.reserve(n);
+    for (i, &(d, _)) in active.iter().enumerate() {
+        let w = &mut dag.waves[i];
+        w.clear();
+        let ub = unbounded_buffers(d);
+        let (reason, has_hp) = w.add_with_aliasing_cached(metal, d, ub, false, true, resolve);
+        w.finish();
+        dag.has_heap_placed_tex.push(has_hp);
+        dag.heap_unk_reason.push(reason);
+    }
+}
+
 /// Elide `Title` / `TitleBuffers` barriers when adjacent waves have zero buffer or texture
 /// RAW/WAW/WAR conflicts, or when a targeted `TitleBuffers` (`BUFFER_GROUP`) barrier's exact VA
 /// ranges are disjoint from all unflushed buffer writes and the next wave's buffer writes (even
 /// under read-only `RAW_BINDLESS`, while failing closed on `HARD_UNKNOWN` or direct interval
 /// conflicts). Never elides `Aliasing` or `Required` list/synthetic boundaries.
+#[cfg(test)]
 fn plan_title_waves<T: Copy>(
     mode: DependencyMode,
     active: &mut [(T, BarrierBefore)],
     mut add: impl FnMut(&mut Wave, T),
+    with_targets: impl FnMut(T, &mut dyn FnMut(Option<&[(u64, u64)]>)),
+) -> u64 {
+    let mut scratch = WavePlanScratch::default();
+    plan_title_waves_with_scratch(
+        mode,
+        active,
+        &mut scratch,
+        |wave, _idx, d, _| add(wave, d),
+        with_targets,
+    )
+}
+
+fn plan_title_waves_with_scratch<T: Copy>(
+    mode: DependencyMode,
+    active: &mut [(T, BarrierBefore)],
+    scratch: &mut WavePlanScratch,
+    mut add: impl FnMut(&mut Wave, usize, T, &mut Vec<(u64, u64)>),
     mut with_targets: impl FnMut(T, &mut dyn FnMut(Option<&[(u64, u64)]>)),
 ) -> u64 {
-    if mode == DependencyMode::Off || !active.iter().any(|&(_, before)| before.is_title()) {
+    if mode == DependencyMode::Off
+        || active.len() <= 1
+        || !active[1..].iter().any(|&(_, before)| before.is_title())
+    {
         return 0;
     }
-    let mut prior = Wave::default();
-    let mut next = Wave::default();
-    let mut merge_scratch: Vec<(u64, u64)> = Vec::new();
+    scratch.clear_reuse();
+    let WavePlanScratch {
+        prior,
+        next,
+        merge_scratch,
+        prior_elided_targets,
+    } = scratch;
     let mut prior_elided_wildcard = false;
-    let mut prior_elided_targets: Vec<(u64, u64)> = Vec::new();
     let mut start = 0;
     let mut skippable = 0;
     while start < active.len() {
@@ -6366,22 +6552,22 @@ fn plan_title_waves<T: Copy>(
         while end < active.len() && !active[end].1.is_set() {
             end += 1;
         }
-        for &(d, _) in &active[start..end] {
-            add(&mut next, d);
+        for (offset, &(d, _)) in active[start..end].iter().enumerate() {
+            add(next, start + offset, d, merge_scratch);
         }
         next.finish();
         let boundary = active[start].1;
         let can_elide = if start > 0 && boundary.is_title() {
-            if prior.can_join(&next) {
+            if prior.can_join(next) {
                 true
             } else if boundary == BarrierBefore::TitleBuffers
                 && !prior_elided_wildcard
                 && ((prior.unknown | next.unknown) & HARD_UNKNOWN) == 0
                 && !prior.intervals.conflicts_with(&next.intervals)
-                && !prior.has_texture_conflict(&next)
+                && !prior.has_texture_conflict(next)
                 && (prior_elided_targets.is_empty()
                     || targeted_buffers_disjoint(
-                        &prior_elided_targets,
+                        prior_elided_targets,
                         &prior.intervals.writes,
                         &next.intervals.writes,
                     ))
@@ -6439,15 +6625,11 @@ fn plan_title_waves<T: Copy>(
                     prior_elided_wildcard = true;
                 }
             }
-            prior
-                .intervals
-                .extend_from_set(&next.intervals, &mut merge_scratch);
-            prior.unknown |= next.unknown;
-            prior.merge_tex_from(&next);
+            prior.merge_from(next, merge_scratch);
         } else {
             prior_elided_wildcard = false;
             prior_elided_targets.clear();
-            std::mem::swap(&mut prior, &mut next);
+            std::mem::swap(prior, next);
         }
         next.clear();
         start = end;
@@ -6534,22 +6716,19 @@ fn plan_wave_dag<'d, 'r>(
     dispatch_writes_tex: &mut [bool],
     dispatch_non_shader_tex_write: &mut [NonShaderTexWrite],
     dispatch_writes_buf: &mut [bool],
-    allow_heap_placed: bool,
     has_buf_2d_tex: bool,
-    unbounded_buffers: &mut impl FnMut(&Dispatch<'r, Metal>) -> bool,
     resolve: &impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     dag: &mut WaveDagScratch,
 ) -> u64 {
     let n = active.len();
-    if n <= 1 {
+    if n <= 1 || !active[1..].iter().any(|(_, b)| b.is_set()) {
         return 0;
     }
     debug_assert_eq!(dag.recorded.len(), n);
     debug_assert_eq!(dag.pass1_unknown.len(), n);
+    debug_assert!(dag.waves.len() >= n);
+    debug_assert_eq!(dag.heap_unk_reason.len(), n);
     let trace_dag = trace_compute_wave_dag_enabled();
-    if dag.waves.len() < n {
-        dag.waves.resize_with(n, Wave::default);
-    }
     if trace_dag {
         dag.indirect_spans.resize(n, [(0, 0); 2]);
         dag.indirect_span_len.resize(n, 0);
@@ -6560,44 +6739,43 @@ fn plan_wave_dag<'d, 'r>(
 
     for (i, &(d, _)) in active.iter().enumerate() {
         let w = &mut dag.waves[i];
-        w.clear();
-        let ub = unbounded_buffers(d)
-            || (d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers)
-            || (has_buf_2d_tex && d.heap_access.unbounded_textures);
-        // Safe epochs never cross any `BarrierBefore::Aliasing` boundary, so distinct
-        // `MTLHeap`-placed textures within a single epoch cannot legally alias each other
-        // (same-root conflicts still produce DAG edges, and Pass 2/3 still preserve
-        // `MTLBarrierScope::Textures` + `Device | ResourceAlias`).
-        let heap_unk_reason = w.add_with_aliasing_reason(metal, d, ub, false, true, resolve);
-        let _ = allow_heap_placed;
-        w.finish();
+        // Safe epochs never cross any `BarrierBefore::Aliasing` boundary, so `dag.waves[i]`
+        // (built once with `allow_heap_placed = true`) is reused directly; widen `RAW_BINDLESS`
+        // in-place for DAG-only typed-buffer / buffer-backed-2D-texture bindless reads.
+        if (d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers)
+            || (has_buf_2d_tex && d.heap_access.unbounded_textures)
+        {
+            w.unknown |= RAW_BINDLESS;
+        }
+        let heap_unk_reason = dag.heap_unk_reason[i];
         if trace_dag && !w.intervals.writes.is_empty() {
             dag.pass_writes
                 .push_slice(&w.intervals.writes, true, false);
         }
-        let mut ind_unresolved = false;
-        if d.indirect.is_some() || d.count.is_some() {
-            let mut ind_len = 0u8;
-            for (buf, at, len) in d
-                .indirect
-                .map(|(b, a)| (b, a, 12u64))
-                .into_iter()
-                .chain(d.count.map(|(b, a, _)| (b, a, 4u64)))
-            {
-                if let Some(span) = resolve(metal.gpu_address(buf, at), len) {
-                    if trace_dag {
+        // `add_bound_views` already resolved every `indirect` (12B) and `count` (4B) buffer and
+        // returned `HeapUnkReason::Indirect` on any miss (if an earlier error returned first,
+        // `HEAP_UNKNOWN` -> `hard_unk` is already true so `is_fence` is identical).
+        let mut ind_unresolved = heap_unk_reason == Some(HeapUnkReason::Indirect);
+        if trace_dag {
+            if d.indirect.is_some() || d.count.is_some() {
+                let mut ind_len = 0u8;
+                for (buf, at, len) in d
+                    .indirect
+                    .map(|(b, a)| (b, a, 12u64))
+                    .into_iter()
+                    .chain(d.count.map(|(b, a, _)| (b, a, 4u64)))
+                {
+                    if let Some(span) = resolve(metal.gpu_address(buf, at), len) {
                         dag.indirect_spans[i][ind_len as usize] = (span.start, span.end);
                         ind_len += 1;
+                    } else {
+                        ind_unresolved = true;
                     }
-                } else {
-                    ind_unresolved = true;
                 }
-            }
-            if trace_dag {
                 dag.indirect_span_len[i] = ind_len;
+            } else {
+                dag.indirect_span_len[i] = 0;
             }
-        } else if trace_dag {
-            dag.indirect_span_len[i] = 0;
         }
         let p1_unk = dag.pass1_unknown[i];
         let hard_unk = (w.unknown & HARD_UNKNOWN) != 0;
@@ -6691,10 +6869,14 @@ fn plan_wave_dag<'d, 'r>(
             ep_start,
             ep_end,
         );
-        if before_barriers == 0 {
+        let need_start_barrier = ep_start > 0 && !active[ep_start].1.is_set();
+        let need_end_barrier = ep_end < n && !active[ep_end].1.is_set();
+        let extra_boundary = usize::from(need_start_barrier) + usize::from(need_end_barrier);
+        if extra_boundary >= before_barriers {
             stats.ep_no_saving += 1;
             continue;
         }
+        let max_allowed_level = (before_barriers - extra_boundary - 1) as u32;
         dag.levels.clear();
         dag.levels.resize(len, 0);
         let mut max_level = 0u32;
@@ -6718,12 +6900,12 @@ fn plan_wave_dag<'d, 'r>(
             dag.levels[v] = lvl;
             if lvl > max_level {
                 max_level = lvl;
+                if max_level > max_allowed_level {
+                    break;
+                }
             }
         }
         let after_barriers = max_level as usize;
-        let need_start_barrier = ep_start > 0 && !active[ep_start].1.is_set();
-        let need_end_barrier = ep_end < n && !active[ep_end].1.is_set();
-        let extra_boundary = usize::from(need_start_barrier) + usize::from(need_end_barrier);
         if after_barriers + extra_boundary >= before_barriers {
             stats.ep_no_saving += 1;
             continue;
@@ -6808,6 +6990,7 @@ fn plan_wave_dag<'d, 'r>(
     stats.barriers_saved
 }
 
+#[cfg(test)]
 fn plan_waves<T: Copy>(
     mode: DependencyMode,
     active: &mut [(T, BarrierBefore)],
@@ -6815,13 +6998,31 @@ fn plan_waves<T: Copy>(
     trace: bool,
     mut add: impl FnMut(&mut Wave, T),
 ) -> u64 {
+    let mut scratch = WavePlanScratch::default();
+    plan_waves_with_scratch(mode, active, synthetic, trace, &mut scratch, |wave, _idx, d, _| {
+        add(wave, d);
+    })
+}
+
+fn plan_waves_with_scratch<T: Copy>(
+    mode: DependencyMode,
+    active: &mut [(T, BarrierBefore)],
+    synthetic: &[(usize, u16)],
+    trace: bool,
+    scratch: &mut WavePlanScratch,
+    mut add: impl FnMut(&mut Wave, usize, T, &mut Vec<(u64, u64)>),
+) -> u64 {
     if synthetic.is_empty() {
         return 0;
     }
-    let mut prior = Wave::default();
-    let mut next = Wave::default();
+    scratch.clear_reuse();
+    let WavePlanScratch {
+        prior,
+        next,
+        merge_scratch,
+        ..
+    } = scratch;
     let mut history = History::default();
-    let mut merge_scratch: Vec<(u64, u64)> = Vec::new();
     let mut candidates = synthetic.iter().peekable();
     let mut start = 0;
     let mut dropped = 0;
@@ -6831,30 +7032,26 @@ fn plan_waves<T: Copy>(
             end += 1;
         }
         let candidate = candidates.next_if(|&&(at, _)| at == start);
-        add(&mut next, active[start].0);
+        add(next, start, active[start].0, merge_scratch);
         if trace && let Some(&(_, legacy)) = candidate {
             next.finish();
             record(history.classify(&next.intervals, next.unknown, legacy));
         }
-        for &(d, _) in &active[start + 1..end] {
-            add(&mut next, d);
+        for (offset, &(d, _)) in active[start + 1..end].iter().enumerate() {
+            add(next, start + 1 + offset, d, merge_scratch);
         }
         next.finish();
         if trace {
-            history.advance(&next, active[start].1, candidate.is_some());
+            history.advance(next, active[start].1, candidate.is_some());
         }
-        if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(&next) {
+        if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(next) {
             dropped += 1;
             if mode == DependencyMode::Elide {
                 active[start].1 = BarrierBefore::None;
             }
-            prior
-                .intervals
-                .extend_from_set(&next.intervals, &mut merge_scratch);
-            prior.unknown |= next.unknown;
-            prior.merge_tex_from(&next);
+            prior.merge_from(next, merge_scratch);
         } else {
-            std::mem::swap(&mut prior, &mut next);
+            std::mem::swap(prior, next);
         }
         next.clear();
         start = end;
@@ -23807,5 +24004,537 @@ mod tests {
             Some(HeapUnkReason::Bounds)
         );
         assert_ne!(w.unknown & HEAP_UNKNOWN, 0);
+    }
+
+    #[test]
+    fn single_build_wave_cache_and_zero_barrier_fast_exit_bit_exact_parity() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+        use objc2_metal::{
+            MTLDevice, MTLHeap, MTLHeapDescriptor, MTLPixelFormat, MTLStorageMode,
+            MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+        };
+        use std::cell::Cell;
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_compute_wave_dag_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let (pool, base) = metal.host_buffer(65536).unwrap();
+        let (non_pool_buf, non_pool_base) = metal.host_buffer(4096).unwrap();
+        // SAFETY: `base` backs `pool` for 65536 bytes.
+        let off = |n: usize| unsafe { base.add(n * 256) };
+        metal.write_buffer(&heap, 4, &pool, off(0), 64);
+        metal.write_buffer(&heap, 5, &pool, off(1), 64);
+        metal.write_buffer(&heap, 6, &pool, off(2), 64);
+        metal.write_buffer(&heap, 7, &pool, off(3), 64);
+
+        let resolve_base = pool_resolver(&[&pool]);
+        let non_pool_gpu = metal.gpu_address(&non_pool_buf, non_pool_base);
+
+        // Bind two real `MTLHeap`-placed textures at slots 0 and 1.
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(1 << 20);
+        hd.setStorageMode(MTLStorageMode::Private);
+        let Some(mtl_heap) = metal.dev.newHeapWithDescriptor(&hd) else {
+            return;
+        };
+        let td_mtl = MTLTextureDescriptor::new();
+        td_mtl.setTextureType(MTLTextureType::Type2D);
+        td_mtl.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        // SAFETY: plain size properties of a fresh descriptor.
+        unsafe {
+            td_mtl.setWidth(16);
+            td_mtl.setHeight(16);
+            td_mtl.setMipmapLevelCount(1);
+        }
+        td_mtl.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        td_mtl.setStorageMode(MTLStorageMode::Private);
+        let (Some(hp0), Some(hp1)) = (
+            mtl_heap.newTextureWithDescriptor(&td_mtl),
+            mtl_heap.newTextureWithDescriptor(&td_mtl),
+        ) else {
+            return;
+        };
+        let bind_placed = |index: usize, tex: &Retained<ProtocolObject<dyn MTLTexture>>| {
+            let gpu_id = (index as u64) + 200;
+            // SAFETY: `index` is within live coherent heap.
+            unsafe {
+                heap.contents_ptr().add(index).write([0, gpu_id, 0]);
+            }
+            let res: Res = ProtocolObject::from_ref(&**tex).retain();
+            let id = Retained::as_ptr(tex) as usize;
+            if let Some(dense_cell) = &heap.dense {
+                let mut dense = dense_cell.borrow_mut();
+                dense.set_entry(
+                    index,
+                    Some(id),
+                    move || crate::gfx::DenseAlloc {
+                        res,
+                        alive: crate::metal::Alive::new(),
+                        is_texture: true,
+                    },
+                    Option::None,
+                    false,
+                );
+            } else {
+                heap.refs.borrow_mut().insert(
+                    index,
+                    std::rc::Rc::new((res, Option::None, crate::metal::Alive::new())),
+                );
+            }
+        };
+        bind_placed(0, &hp0);
+        bind_placed(1, &hp1);
+        assert!(matches!(root_texture_identity(&heap, 0), SlotTexId::HeapPlaced(_)));
+        assert!(matches!(root_texture_identity(&heap, 1), SlotTexId::HeapPlaced(_)));
+
+        let w_hp0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+        let r_hp0 = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
+        let w_hp1 = [HeapRange { start: 1, end: 2, writes: true, fragment: false, pool_pairs: false }];
+        let r_hp1 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
+        let w_b0 = [HeapRange { start: 4, end: 5, writes: true, fragment: false, pool_pairs: false }];
+        let r_b0 = [HeapRange { start: 4, end: 5, writes: false, fragment: false, pool_pairs: false }];
+        let w_b1 = [HeapRange { start: 5, end: 6, writes: true, fragment: false, pool_pairs: false }];
+        let r_b1 = [HeapRange { start: 5, end: 6, writes: false, fragment: false, pool_pairs: false }];
+        let w_b2 = [HeapRange { start: 6, end: 7, writes: true, fragment: false, pool_pairs: false }];
+        let r_b2 = [HeapRange { start: 6, end: 7, writes: false, fragment: false, pool_pairs: false }];
+
+        let mk = |pipe, ranges, buf_only, writes_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: Some(&heap), sampler: Option::None },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: buf_only,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        let snapshot = |p: &PlannedPass<'_, '_>| {
+            (
+                p.active
+                    .iter()
+                    .map(|(d, b)| (std::ptr::from_ref(*d) as usize, *b))
+                    .collect::<Vec<_>>(),
+                p.planned_scope.clone(),
+                p.buffer_only_synthetic.clone(),
+            )
+        };
+
+        let mut shared_scratch = PlanScratch::default();
+
+        // 1. `pass_has_aliasing = true` + `MTLHeap`-placed textures:
+        //    - `plan_title_waves` MUST see `HEAP_UNKNOWN` (`allow_heap_placed = false`) and keep
+        //      the `Title` barrier on `d5` (`skippable == 0`)!
+        //    - `plan_wave_dag` MUST STILL use `allow_heap_placed = true` inside aliasing-free
+        //      epochs: epoch [0..4) collapses [d0, d2 | d1, d3] (saves 2), epoch [4..6) collapses
+        //      [d4, d5] (saves 1, keeping `Aliasing` on d4), total `dag_saved == 3`!
+        //    - `unbounded_buffers` is called ONCE per active dispatch across `plan_title_waves`
+        //      AND `plan_wave_dag` combined (`ub_calls == 6`, NOT 12).
+        let aliasing_hp = [
+            mk(&p1, &w_hp0, false, true, BarrierBefore::None),
+            mk(&p2, &r_hp0, false, false, BarrierBefore::Title),
+            mk(&p1, &w_hp1, false, true, BarrierBefore::Title),
+            mk(&p2, &r_hp1, false, false, BarrierBefore::Title),
+            mk(&p1, &w_hp0, false, true, BarrierBefore::Aliasing),
+            mk(&p2, &w_hp1, false, true, BarrierBefore::Title),
+        ];
+        let hp_orig: Vec<usize> = aliasing_hp
+            .iter()
+            .map(|d| std::ptr::from_ref(d) as usize)
+            .collect();
+        // Reference `plan_title_waves` using `allow_heap_placed = false` directly:
+        let mut ref_title_active: Vec<_> = aliasing_hp.iter().map(|d| (d, d.barrier_before)).collect();
+        let ref_skippable = plan_title_waves(
+            DependencyMode::Elide,
+            &mut ref_title_active,
+            |wave, d| wave.add_with_aliasing(&metal, d, dispatch_unbounded_buffers(d), false, false, &resolve_base),
+            |_, check| check(Option::None),
+        );
+        assert_eq!(ref_skippable, 0, "pass_has_aliasing must poison HeapPlaced in plan_title_waves");
+
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        set_compute_wave_dag_for_test(Some(false));
+        let ub_calls_no_dag = Cell::new(0usize);
+        let p_hp_no_dag = plan_with_mode_scratch(
+            &metal,
+            &aliasing_hp,
+            true,
+            true,
+            DependencyMode::Elide,
+            |d| {
+                ub_calls_no_dag.set(ub_calls_no_dag.get() + 1);
+                dispatch_unbounded_buffers(d)
+            },
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(ub_calls_no_dag.get(), aliasing_hp.len());
+        assert_eq!(
+            p_hp_no_dag.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            ref_title_active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            "cached plan_title_waves must match reference bit-for-bit under pass_has_aliasing"
+        );
+        assert_eq!(p_hp_no_dag.active[5].1, BarrierBefore::Title);
+
+        set_compute_wave_dag_for_test(Some(true));
+        let ub_calls_dag = Cell::new(0usize);
+        let p_hp_dag = plan_with_mode_scratch(
+            &metal,
+            &aliasing_hp,
+            true,
+            true,
+            DependencyMode::Elide,
+            |d| {
+                ub_calls_dag.set(ub_calls_dag.get() + 1);
+                dispatch_unbounded_buffers(d)
+            },
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(
+            ub_calls_dag.get(),
+            aliasing_hp.len(),
+            "single-build Wave cache must scan each dispatch once across plan_title_waves + plan_wave_dag"
+        );
+        assert_eq!(
+            p_hp_dag.active.iter().map(|(d, _)| std::ptr::from_ref(*d) as usize).collect::<Vec<_>>(),
+            vec![hp_orig[0], hp_orig[2], hp_orig[1], hp_orig[3], hp_orig[4], hp_orig[5]],
+            "plan_wave_dag must still use allow_heap_placed=true within aliasing-free epochs"
+        );
+        assert_eq!(
+            p_hp_dag.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            vec![
+                BarrierBefore::None,
+                BarrierBefore::None,
+                BarrierBefore::Title,
+                BarrierBefore::None,
+                BarrierBefore::Aliasing,
+                BarrierBefore::None,
+            ]
+        );
+        let bars_before = p_hp_no_dag.active[1..].iter().filter(|(_, b)| b.is_set()).count();
+        let bars_after = p_hp_dag.active[1..].iter().filter(|(_, b)| b.is_set()).count();
+        assert_eq!(bars_before - bars_after, 3, "dag_saved must be exact (3 barriers saved)");
+        let fresh_hp_dag = plan_with_mode(
+            &metal,
+            &aliasing_hp,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+        )
+        .0;
+        assert_eq!(snapshot(&p_hp_dag), snapshot(&fresh_hp_dag));
+
+        // 2. `reads_typed_buffers && unbounded_typed_buffers` (with `unbounded_buffers == false`):
+        //    - `plan_title_waves` does NOT widen `RAW_BINDLESS`, so disjoint `Title` elides (`skippable == 1`).
+        //    - `plan_wave_dag` DOES widen `RAW_BINDLESS` in-place on `dag.waves[i]`, so with
+        //      `dep_mode == Off`, `w(B0) -> Title r(B1, unbounded_typed_buffers)` keeps its barrier
+        //      (`dag_saved == 0`) instead of reordering into level 0!
+        let mut d_ub_typed = mk(&p2, &r_b1, false, false, BarrierBefore::Title);
+        d_ub_typed.heap_access.reads_typed_buffers = true;
+        d_ub_typed.heap_access.unbounded_typed_buffers = true;
+        let ub_typed_pass = [
+            mk(&p1, &w_b0, true, false, BarrierBefore::None),
+            d_ub_typed,
+        ];
+        // Verify `plan_title_waves` elides without `RAW_BINDLESS` widening:
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        set_compute_wave_dag_for_test(Some(false));
+        let p_ubt_title = plan_with_mode_scratch(
+            &metal,
+            &ub_typed_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(
+            p_ubt_title.active[1].1,
+            BarrierBefore::None,
+            "plan_title_waves must not widen RAW_BINDLESS for reads_typed_buffers && unbounded_typed_buffers"
+        );
+        // Verify `plan_wave_dag` DOES widen `RAW_BINDLESS` and keeps the RAW barrier:
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Off)));
+        set_compute_wave_dag_for_test(Some(true));
+        let ub_calls_ubt = Cell::new(0usize);
+        let p_ubt_dag = plan_with_mode_scratch(
+            &metal,
+            &ub_typed_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            |d| {
+                ub_calls_ubt.set(ub_calls_ubt.get() + 1);
+                dispatch_unbounded_buffers(d)
+            },
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(ub_calls_ubt.get(), ub_typed_pass.len());
+        assert_eq!(
+            p_ubt_dag.active[1].1,
+            BarrierBefore::Title,
+            "plan_wave_dag must widen RAW_BINDLESS for reads_typed_buffers && unbounded_typed_buffers"
+        );
+        assert_ne!(
+            shared_scratch.wave_dag.waves[1].unknown & RAW_BINDLESS,
+            0,
+            "DAG wave must have RAW_BINDLESS widened in-place"
+        );
+        let fresh_ubt_dag = plan_with_mode(
+            &metal,
+            &ub_typed_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+        )
+        .0;
+        assert_eq!(snapshot(&p_ubt_dag), snapshot(&fresh_ubt_dag));
+
+        // 3. Unresolved `indirect` AND unresolved `count` buffers (`HeapUnkReason::Indirect`):
+        //    - Both become hard fences (`is_fence == true`), pinning their exact positions without
+        //      reordering across them, while the safe epoch [0..4) before them still collapses!
+        //    - `resolve` is called ONLY ONCE for each non-pool indirect/count GPU VA (no duplicate
+        //      resolve loop in `plan_wave_dag` when `!trace_dag`).
+        let mut d_unres_ind = mk(&p1, &w_b2, true, false, BarrierBefore::Title);
+        d_unres_ind.indirect = Some((&non_pool_buf, non_pool_base));
+        let mut d_unres_cnt = mk(&p2, &r_b2, true, false, BarrierBefore::Title);
+        d_unres_cnt.count = Some((&non_pool_buf, non_pool_base, 1));
+        let ind_pass = [
+            mk(&p1, &w_b0, true, false, BarrierBefore::None),
+            mk(&p2, &r_b0, true, false, BarrierBefore::Title),
+            mk(&p1, &w_b1, true, false, BarrierBefore::Title),
+            mk(&p2, &r_b1, true, false, BarrierBefore::Title),
+            d_unres_ind,
+            d_unres_cnt,
+        ];
+        let ind_orig: Vec<usize> = ind_pass
+            .iter()
+            .map(|d| std::ptr::from_ref(d) as usize)
+            .collect();
+        let non_pool_resolve_calls = Cell::new(0usize);
+        let counting_resolve = |gpu: u64, len: u64| {
+            if gpu == non_pool_gpu {
+                non_pool_resolve_calls.set(non_pool_resolve_calls.get() + 1);
+            }
+            resolve_base(gpu, len)
+        };
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        set_compute_wave_dag_for_test(Some(true));
+        let p_ind = plan_with_mode_scratch(
+            &metal,
+            &ind_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            counting_resolve,
+            &mut shared_scratch,
+        );
+        assert_eq!(
+            p_ind.active.iter().map(|(d, _)| std::ptr::from_ref(*d) as usize).collect::<Vec<_>>(),
+            vec![ind_orig[0], ind_orig[2], ind_orig[1], ind_orig[3], ind_orig[4], ind_orig[5]],
+            "unresolved indirect/count fences must stay pinned while prior epoch collapses"
+        );
+        assert_eq!(
+            p_ind.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            vec![
+                BarrierBefore::None,
+                BarrierBefore::None,
+                BarrierBefore::Title,
+                BarrierBefore::None,
+                BarrierBefore::Title,
+                BarrierBefore::Title,
+            ]
+        );
+        assert_eq!(shared_scratch.wave_dag.heap_unk_reason[4], Some(HeapUnkReason::Indirect));
+        assert_eq!(shared_scratch.wave_dag.heap_unk_reason[5], Some(HeapUnkReason::Indirect));
+        assert!(shared_scratch.wave_dag.hard_fence[4]);
+        assert!(shared_scratch.wave_dag.hard_fence[5]);
+        if !trace_compute_wave_dag_enabled() {
+            assert_eq!(
+                non_pool_resolve_calls.get(),
+                2,
+                "each unresolved indirect/count buffer must call resolve once (zero duplicate DAG loop)"
+            );
+        }
+        let fresh_ind = plan_with_mode(
+            &metal,
+            &ind_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+        )
+        .0;
+        assert_eq!(snapshot(&p_ind), snapshot(&fresh_ind));
+
+        // 4. Zero-barrier pass (including a leading `Title` on index 0 only):
+        //    MUST fast-exit cleanly without calling `build_dispatch_waves` (`ub_calls == 0`),
+        //    matching `wave_dag = false` bit-for-bit!
+        let zero_bar_pass = [
+            mk(&p1, &w_b0, true, false, BarrierBefore::Title),
+            mk(&p2, &w_b1, true, false, BarrierBefore::None),
+            mk(&p1, &w_b2, true, false, BarrierBefore::None),
+        ];
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        set_compute_wave_dag_for_test(Some(true));
+        let ub_calls_zero = Cell::new(0usize);
+        let p_zero_on = plan_with_mode_scratch(
+            &metal,
+            &zero_bar_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            |d| {
+                ub_calls_zero.set(ub_calls_zero.get() + 1);
+                dispatch_unbounded_buffers(d)
+            },
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(
+            ub_calls_zero.get(),
+            0,
+            "0-barrier pass must fast-exit without building per-dispatch Wave cache"
+        );
+        set_compute_wave_dag_for_test(Some(false));
+        let p_zero_off = plan_with_mode_scratch(
+            &metal,
+            &zero_bar_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(snapshot(&p_zero_on), snapshot(&p_zero_off));
+
+        // 5. Epoch with `before_barriers == 1` and `extra_boundary == 1` (`extra_boundary >= before_barriers`):
+        //    Hard fence at index 0 followed by `BarrierBefore::None` at epoch start (`need_start_barrier = true`)
+        //    and a 1-barrier epoch [1..3) -> skips levelizer cleanly and matches `wave_dag = false` bit-for-bit.
+        let mut d_fence = mk(&p1, &w_b2, true, false, BarrierBefore::None);
+        d_fence.heap_access.all_writes = true;
+        d_fence.heap_access.heap_write_mask = baremetal_backend::backend::HEAP_WRITE_BUFFERS;
+        let extra_bound_pass = [
+            d_fence,
+            mk(&p2, &w_b0, true, false, BarrierBefore::None),
+            mk(&p1, &w_b1, true, false, BarrierBefore::Title),
+        ];
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Off)));
+        set_compute_wave_dag_for_test(Some(true));
+        let p_eb_on = plan_with_mode_scratch(
+            &metal,
+            &extra_bound_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        set_compute_wave_dag_for_test(Some(false));
+        let p_eb_off = plan_with_mode_scratch(
+            &metal,
+            &extra_bound_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        assert_eq!(snapshot(&p_eb_on), snapshot(&p_eb_off));
+
+        // 6. All three consumers (`plan_waves` via `pool_pairs`, `plan_title_waves`, AND
+        //    `plan_wave_dag`) active in the same pass: `build_dispatch_waves` still runs ONCE
+        //    (`ub_calls == active.len()`, NOT 3x!), and output matches fresh scratch bit-for-bit.
+        let pp_b0_b1 = [HeapRange { start: 4, end: 6, writes: true, fragment: false, pool_pairs: true }];
+        let mut d_pp0 = mk(&p1, &pp_b0_b1, true, false, BarrierBefore::None);
+        d_pp0.root_heap_views = Some(vec![(4, true)]);
+        let mut d_pp1 = mk(&p2, &pp_b0_b1, true, false, BarrierBefore::None);
+        d_pp1.root_heap_views = Some(vec![(5, true)]);
+        let all_three_pass = [
+            d_pp0,
+            d_pp1,
+            mk(&p1, &w_b0, true, false, BarrierBefore::Title),
+            mk(&p2, &r_b0, true, false, BarrierBefore::Title),
+            mk(&p1, &w_b2, true, false, BarrierBefore::Title),
+            mk(&p2, &r_b2, true, false, BarrierBefore::Title),
+        ];
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Elide)));
+        set_compute_wave_dag_for_test(Some(true));
+        let ub_calls_all3 = Cell::new(0usize);
+        let p_all3 = plan_with_mode_scratch(
+            &metal,
+            &all_three_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            |d| {
+                ub_calls_all3.set(ub_calls_all3.get() + 1);
+                dispatch_unbounded_buffers(d)
+            },
+            &resolve_base,
+            &mut shared_scratch,
+        );
+        if !frame_time::enabled() {
+            assert_eq!(
+                ub_calls_all3.get(),
+                all_three_pass.len(),
+                "plan_waves + plan_title_waves + plan_wave_dag must share one Wave cache build"
+            );
+        }
+        let fresh_all3 = plan_with_mode(
+            &metal,
+            &all_three_pass,
+            true,
+            true,
+            DependencyMode::Elide,
+            dispatch_unbounded_buffers,
+            &resolve_base,
+        )
+        .0;
+        assert_eq!(snapshot(&p_all3), snapshot(&fresh_all3));
     }
 }
