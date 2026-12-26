@@ -9213,6 +9213,7 @@ mod tests {
             motion: MTLPixelFormat::RG16Float,
             output_format: MTLPixelFormat::RGBA16Float,
             auto_exposure: false,
+            reactive_mask_format: None,
         };
         let s4 = Mtl4TemporalScaler::new(&dev, &compiler, desc).expect("Mtl4TemporalScaler");
         let s3 = TemporalScaler::new(&dev, desc).expect("MTLFXTemporalScaler");
@@ -9329,6 +9330,7 @@ mod tests {
                     motion: &motion,
                     output: &out3,
                     exposure: Some(&exposure),
+                    reactive: None,
                     jitter: [((n as f32 * 0.754_877_7).fract() - 0.5), ((n as f32 * 0.569_840_3).fract() - 0.5)],
                     motion_scale: [1.0, 1.0],
                     depth_reversed: true,
@@ -9380,6 +9382,7 @@ mod tests {
                     motion: &motion,
                     output: &out4,
                     exposure: Some(&exposure),
+                    reactive: None,
                     jitter: [((n as f32 * 0.754_877_7).fract() - 0.5), ((n as f32 * 0.569_840_3).fract() - 0.5)],
                     motion_scale: [1.0, 1.0],
                     depth_reversed: true,

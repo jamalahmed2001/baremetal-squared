@@ -1,7 +1,8 @@
 //! MetalFX temporal upscaling (E1.2, #745): Apple's `MTLFXTemporalScaler` made once for one
 //! render size, output size and set of pixel formats, then encoded every frame with that
 //! frame's colour, depth, motion and output textures, its jitter, motion-vector scale and reset
-//! flag, and an exposure (a 1x1 texture, or MetalFX's own auto exposure).
+//! flag, an exposure (a 1x1 texture, or MetalFX's own auto exposure), and optionally a reactive
+//! mask (`MTLFXTemporalScalerDescriptor` / `setReactiveMaskTexture:`).
 //!
 //! Nothing in the frame calls this yet, so the title's picture does not change. The next step
 //! of #745 feeds it from the title's FidelityFX dispatch, behind `BAREMETAL_UPSCALER`.
@@ -10,6 +11,9 @@
 //! and size the scaler was made for and at least the usage the scaler asks for, and the output
 //! must be private storage. A frame that breaks one is refused with the reason before anything
 //! is encoded. MetalFX does not need the same texture objects every frame, only ones that match.
+//!
+//! Sharpness / camera: `objc2-metal-fx` 0.3.2's `MTLFXTemporalScaler` / `MTLFXTemporalScalerBase`
+//! expose no `setSharpness:` or camera setters (those live on the frame interpolator). Omitted.
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -32,6 +36,8 @@ pub struct TemporalDesc {
     pub output_format: MTLPixelFormat,
     /// MetalFX measures the exposure itself and ignores [`TemporalFrame::exposure`].
     pub auto_exposure: bool,
+    /// When `Some`, MetalFX applies a reactive mask of this format; `None` is today's path.
+    pub reactive_mask_format: Option<MTLPixelFormat>,
 }
 
 /// One frame's inputs to [`TemporalScaler::encode`].
@@ -44,6 +50,8 @@ pub struct TemporalFrame<'a> {
     /// A 1x1 R16Float texture whose red channel is the exposure MetalFX multiplies the colour by.
     /// Needed unless the scaler was made with auto exposure, which ignores it.
     pub exposure: Option<&'a ProtocolObject<dyn MTLTexture>>,
+    /// Reactive mask; required when the scaler was made with [`TemporalDesc::reactive_mask_format`].
+    pub reactive: Option<&'a ProtocolObject<dyn MTLTexture>>,
     /// MetalFX's jitter, in render pixels: minus the sample offset from the pixel centre, y down
     /// (`the_jitter_is_minus_the_sample_offset`). Title FidelityFX / TAAU CBVs already store that
     /// sign: callers pass them through (no second negation).
@@ -60,6 +68,25 @@ pub struct TemporalFrame<'a> {
     /// it before its work and updates it after is inferred from the other MetalFX scalers'
     /// headers, to be confirmed (#745).
     pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
+}
+
+/// How many times `apply_frame_and_encode` calls `setReactiveMaskTexture:` before encode.
+/// Zero when the scaler was made without a mask format (byte-for-byte today's path).
+#[cfg(test)]
+pub(crate) fn reactive_bind_count(desc: &TemporalDesc) -> usize {
+    usize::from(desc.reactive_mask_format.is_some())
+}
+
+/// Descriptor reactive-mask flags `build_descriptor` applies: `(enabled, format)`.
+/// `(false, None)` means no reactive setters are called (today's defaults).
+#[cfg(test)]
+pub(crate) fn reactive_descriptor_plan(
+    desc: &TemporalDesc,
+) -> (bool, Option<MTLPixelFormat>) {
+    match desc.reactive_mask_format {
+        Some(format) => (true, Some(format)),
+        None => (false, None),
+    }
 }
 
 /// A MetalFX temporal scaler and what it was made for.
@@ -105,6 +132,12 @@ fn build_descriptor(
         d.setOutputWidth(desc.output[0]);
         d.setOutputHeight(desc.output[1]);
         d.setAutoExposureEnabled(desc.auto_exposure);
+        // Only touch reactive setters when a mask format is given; otherwise leave MetalFX's
+        // defaults so a `None` scaler matches today's descriptor byte-for-byte.
+        if let Some(format) = desc.reactive_mask_format {
+            d.setReactiveMaskTextureEnabled(true);
+            d.setReactiveMaskTextureFormat(format);
+        }
         // Compile the upscaler now rather than in the background. A world run aborted
         // making a scaler on a title thread (MPSGraph: "device may not be nil") while
         // MetalFX's background prewarm for an earlier scaler ran on a GCD thread: a race
@@ -117,9 +150,11 @@ fn build_descriptor(
 }
 
 /// Validates every texture of `frame` against `desc` and `usage`.
+/// `reactive_usage` is MetalFX's `reactiveTextureUsage` when a mask format is set.
 fn check_frame(
     d: &TemporalDesc,
     usage: [MTLTextureUsage; 4],
+    reactive_usage: MTLTextureUsage,
     frame: &TemporalFrame<'_>,
 ) -> Result<(), String> {
     let [color, depth, motion, output] = usage;
@@ -144,6 +179,12 @@ fn check_frame(
             MTLTextureUsage::ShaderRead,
             exposure,
         )?;
+    }
+    if let Some(format) = d.reactive_mask_format {
+        let reactive = frame
+            .reactive
+            .ok_or("no reactive mask texture and reactive mask enabled")?;
+        fits("reactive", format, d.input, reactive_usage, reactive)?;
     }
     Ok(())
 }
@@ -170,6 +211,10 @@ unsafe fn apply_frame_and_encode(
         } else {
             frame.exposure
         });
+        // Bind next to exposure; skip entirely when the scaler has no mask format.
+        if desc.reactive_mask_format.is_some() {
+            s.setReactiveMaskTexture(frame.reactive);
+        }
         s.setInputContentWidth(desc.input[0]);
         s.setInputContentHeight(desc.input[1]);
         s.setJitterOffsetX(frame.jitter[0]);
@@ -187,6 +232,9 @@ unsafe fn apply_frame_and_encode(
         s.setMotionTexture(None);
         s.setOutputTexture(None);
         s.setExposureTexture(None);
+        if desc.reactive_mask_format.is_some() {
+            s.setReactiveMaskTexture(None);
+        }
         s.setFence(None);
     }
 }
@@ -237,8 +285,10 @@ impl TemporalScaler {
                 "the command buffer is already committed ({status:?})"
             ));
         }
-        check_frame(&self.desc, self.usage(), frame)?;
         let s = &self.scaler;
+        // SAFETY: plain property of a live scaler (used only when a mask format is set).
+        let reactive_usage = unsafe { s.reactiveTextureUsage() };
+        check_frame(&self.desc, self.usage(), reactive_usage, frame)?;
         // SAFETY: `cb` is not committed (checked above), has no open encoder (caller precondition),
         // and `frame` passed `check_frame`.
         unsafe {
@@ -318,7 +368,9 @@ impl Mtl4TemporalScaler {
         if cb_raw.is_null() {
             return Err("null MTL4CommandBuffer".into());
         }
-        check_frame(&self.desc, self.usage(), frame)?;
+        // SAFETY: plain property of a live scaler (used only when a mask format is set).
+        let reactive_usage = unsafe { self.scaler.reactiveTextureUsage() };
+        check_frame(&self.desc, self.usage(), reactive_usage, frame)?;
         let scaler_raw = Retained::as_ptr(&self.scaler) as *mut std::ffi::c_void;
         // SAFETY: `frame` passed `check_frame`; `cb_raw` is an open `MTL4CommandBuffer` with no encoder.
         unsafe {
