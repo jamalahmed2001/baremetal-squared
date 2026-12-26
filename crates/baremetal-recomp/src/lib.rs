@@ -1,6 +1,7 @@
 //! Static x86-64 -> ARM64 recompiler foundation. See `docs/recompiler.md`.
 
 pub mod analyze;
+pub mod descriptor_sites;
 pub mod discover;
 pub mod image;
 pub mod lift;
