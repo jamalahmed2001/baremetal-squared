@@ -1933,42 +1933,6 @@ pub fn flush_mtl4_open_batches_now() -> usize {
     flush_all_mtl4_open_batches_if_stale(0)
 }
 
-/// Immediately commits only open batched Metal 4 command buffers that actually carry `owed_fills`
-/// (`WriteValue` / `BlitOp::Fill`), leaving pure graphics/compute batches without memory fills
-/// coalesced while an existing `ValueWait` head waits for already-committed GPU work.
-pub fn flush_mtl4_open_batches_with_owed_fills() -> usize {
-    if !has_any_open_batch() {
-        return 0;
-    }
-    let queues = snapshot_all_open_batch_queues();
-    if queues.is_empty() {
-        return 0;
-    }
-    let mut flushed = 0usize;
-    for (qid, reg_serial, q) in queues {
-        objc2::rc::autoreleasepool(|_| {
-            let mut inner = q.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref batch) = inner.open_batch else {
-                drop(inner);
-                unregister_open_batch_queue(qid, reg_serial);
-                return;
-            };
-            if batch.owed_fills.is_empty() {
-                return;
-            }
-            let batch_serial = batch.serial;
-            if crate::gfx::flush_mtl4_batch_commit_with_reason(&mut inner, FlushReason::FlushNow)
-                .unwrap_or(false)
-            {
-                flushed += 1;
-            }
-            drop(inner);
-            unregister_open_batch_queue(qid, batch_serial);
-        });
-    }
-    flushed
-}
-
 fn wake_batch_watchdog() {
     static THREAD: OnceLock<()> = OnceLock::new();
     THREAD.get_or_init(|| {

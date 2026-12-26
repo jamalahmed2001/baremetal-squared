@@ -209,10 +209,13 @@ impl Check {
         let Some(batch_deps) = self.batch_deps else {
             return false;
         };
+        if host.memory.generation() > host.span_generation.get() {
+            host.refresh_spans();
+        }
         let cur_deps = host.batch_dependencies();
-        // Hard fail-closed for Check / memory+resources / spans regress / traces.
+        // Hard fail-closed for Check / memory-floor+resources / spans regress / traces.
         if self.dependencies.is_some()
-            || clean_mark_deps(batch_deps, cur_deps).is_none()
+            || host.clean_mark_deps_floor(batch_deps, cur_deps).is_none()
             || cur_deps.spans < batch_deps.spans
             || super::super::descriptor_trace::on()
             || super::heap_set_trace().is_some()
@@ -579,9 +582,36 @@ impl PromoteTyped<'_> {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// Floor-aware `clean_mark_deps`: allows `no_remap` pool-generation bumps when
+    /// `mem_dep_effective_floor` and `spans` did not advance (after `refresh_spans()`).
+    #[inline]
+    pub(super) fn clean_mark_deps_floor(
+        &self,
+        started: table_clean::Dependencies,
+        now: table_clean::Dependencies,
+    ) -> Option<table_clean::Dependencies> {
+        if now.resources != started.resources {
+            return None;
+        }
+        if now.memory != started.memory {
+            if now.spans != started.spans
+                || self.mem_dep_effective_floor(started.memory)
+                    != self.mem_dep_effective_floor(now.memory)
+            {
+                return None;
+            }
+        }
+        Some(now)
+    }
+
     #[cfg(target_os = "macos")]
     #[inline]
-    fn heap_watch_eligible(&self, heap: &NativeHeap<B>, checking: bool) -> bool {
+    fn heap_watch_eligible(
+        &self,
+        heap: &NativeHeap<B>,
+        pw: &mut table_clean::HeapPageWatch,
+        checking: bool,
+    ) -> bool {
         if !self.heap_write_watch
             || checking
             || super::super::descriptor_trace::on()
@@ -590,8 +620,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         if heap.records.get() != super::super::list::Records::Owned
-            && self.memory.has_va_aliases()
-            && self.memory.may_intersect_mapping(
+            && pw.range_aliased(
+                &self.memory,
                 heap.start as usize,
                 heap.count.saturating_mul(Self::step(heap.kind) as usize),
             )
@@ -640,21 +670,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 return (true, true);
             }
-            if has_pending && pending.get(&idx).is_some() {
+            if has_pending
+                && pending
+                    .get(&idx)
+                    .is_some_and(|&(_, pm, pe)| pm != super::PENDING_PERMANENT || pe != super::PENDING_PERMANENT)
+            {
                 return (true, true);
             }
+            let tracked_image = has_images && images.of.contains_key(&idx);
             if let Some(st) = stamps.get(idx)
                 && !st.fixed_null()
             {
                 if !st.memory_independent() {
                     has_mem = true;
                 }
-                if !st.resource_independent() && !st.is_direct_pool() {
+                // Image slots tracked in `heap.images.of` are invalidated per-slot in
+                // `resources_changed`/`register_texture`/`evict_texture`/`release_resource_inner`,
+                // so unrelated global `resources_epoch` bumps do not need to wipe them.
+                if !tracked_image && !st.resource_independent() && !st.is_direct_pool() {
                     has_res = true;
                 }
-            }
-            if !has_res && has_images && images.of.contains_key(&idx) {
-                has_res = true;
             }
             if !has_mem && has_title && title_views.get(&idx).is_some() {
                 has_mem = true;
@@ -1088,8 +1123,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             let watch_active = if self.heap_write_watch {
-                let eligible = self.heap_watch_eligible(heap, check.dependencies.is_some());
                 let mut pw = heap.page_watch.borrow_mut();
+                let eligible = self.heap_watch_eligible(heap, &mut pw, check.dependencies.is_some());
                 if eligible && pw.ensure_registered(heap.start, heap.count, Self::step(heap.kind)) {
                     let cur_deps = self.page_clean_deps(dependencies);
                     let skipped =
@@ -1332,7 +1367,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .set(self.resources_epoch.get().wrapping_add(1));
                 }
             }
-            let Some(mark_deps) = clean_mark_deps(dependencies, self.batch_dependencies()) else {
+            if self.memory.generation() > self.span_generation.get() {
+                self.refresh_spans();
+            }
+            let Some(mark_deps) = self.clean_mark_deps_floor(dependencies, self.batch_dependencies()) else {
                 batch_all_covered = false;
                 return_heap_pools(
                     &mut hb.spans,
@@ -1519,8 +1557,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if scratch.merged.is_empty() { return; }
         #[cfg(target_os = "macos")]
         let watch_active = if self.heap_write_watch {
-            let eligible = self.heap_watch_eligible(heap, check.dependencies.is_some());
             let mut pw = heap.page_watch.borrow_mut();
+            let eligible = self.heap_watch_eligible(heap, &mut pw, check.dependencies.is_some());
             if eligible && pw.ensure_registered(heap.start, heap.count, Self::step(heap.kind)) {
                 let cur_deps = self.page_clean_deps(dependencies);
                 pw.filter_and_arm(&scratch.merged, cur_deps, &mut scratch.dirty_spans);

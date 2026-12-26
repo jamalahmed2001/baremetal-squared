@@ -4565,6 +4565,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for index in gone {
                 heap.mirrored.borrow_mut().remove(&index);
                 heap.pending_mirror.borrow_mut().remove(&index);
+                heap.invalidate_page_watch_slot(index);
             }
         }
     }
@@ -4756,6 +4757,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             versions.insert(key, epoch);
         } else {
             versions.remove(&key);
+        }
+        drop(resources);
+        drop(versions);
+        // Exact per-slot `HeapPageWatch` invalidation for every descriptor heap slot referencing
+        // this texture so unrelated `resources_epoch` bumps need not wipe all image pages.
+        for heap in self.heaps.borrow().iter() {
+            for index in heap.entries_of(key) {
+                heap.invalidate_page_watch_slot(index);
+            }
         }
     }
 
@@ -5405,7 +5415,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
-        heap.invalidate_page_watch_slot(index);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
         let record = if readable {
@@ -5419,6 +5428,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if expected.is_some_and(|want| !same_record(&record, &want)) {
             return Ok(false);
         }
+        heap.invalidate_page_watch_slot(index);
         let guest_slot = if self.guest_heap(&heap) && index < heap.count {
             let ptr = (heap.start + index as u64 * 32) as *const u8;
             if readable {
@@ -5588,7 +5598,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     for (ci, (_, index, handle, readable, want)) in chunk.iter().enumerate() {
                         self.clean_tables.invalidate(heap.start, *index, *index + 1);
-                        heap.invalidate_page_watch_slot(*index);
                         let (record, guest) = if *readable {
                             if guest_heap && *index < heap.count {
                                 if (match_mask & (1u64 << ci)) == 0 {
@@ -5632,6 +5641,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             };
                             (record, slot)
                         };
+                    heap.invalidate_page_watch_slot(*index);
                     let mut cleared_guest = false;
                     let prev_stamp = mirrored.get(index);
                     if let Some(guest_state) = guest_state.as_deref_mut() {

@@ -1388,12 +1388,18 @@ fn with_title_untraced<R>(
         // `f` (e.g. `segments`/`submit_synced`/`present`) does not hold the drain-order lock.
         drop(prepared.order.take());
     }
-    CURRENT_TITLE_GUARD.with(|cell| {
+    let (r, completed_presents) = CURRENT_TITLE_GUARD.with(|cell| {
         cell.set(std::ptr::from_mut(&mut guard));
         let r = guard.as_mut().map(|t| f(&mut t.0));
+        let n = guard.as_mut().map_or(0, |t| t.0.take_completed_presents());
         cell.set(std::ptr::null_mut());
-        r
-    })
+        (r, n)
+    });
+    drop(guard);
+    for _ in 0..completed_presents {
+        super::ab::present(true, &SUBMIT_ORDER);
+    }
+    r
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1561,11 +1567,16 @@ fn start_timer() {
                     };
                     let got = std::time::Instant::now();
                     REFRESH_DUE.store(false, Ordering::Release);
-                    with_guard_current(&mut guard, |t| {
+                    let completed = with_guard_current(&mut guard, |t| {
                         frame_time::count(Metric::TimerTicks, 1);
                         refresh_with_mode(t, plan == TimerTickPlan::FullRefresh);
-                    });
+                        t.take_completed_presents()
+                    })
+                    .unwrap_or(0);
                     drop(guard);
+                    for _ in 0..completed {
+                        super::ab::present(true, &SUBMIT_ORDER);
+                    }
                     if lock_traced() {
                         note_lock(("timer refresh", 0), std::time::Duration::ZERO, got.elapsed());
                     }
@@ -1573,11 +1584,16 @@ fn start_timer() {
                     let asked = std::time::Instant::now();
                     let mut guard = lock(Metric::HoldTimer);
                     let got = std::time::Instant::now();
-                    with_guard_current(&mut guard, |t| {
+                    let completed = with_guard_current(&mut guard, |t| {
                         frame_time::count(Metric::TimerTicks, 1);
                         refresh_with_mode(t, plan == TimerTickPlan::FullRefresh);
-                    });
+                        t.take_completed_presents()
+                    })
+                    .unwrap_or(0);
                     drop(guard);
+                    for _ in 0..completed {
+                        super::ab::present(true, &SUBMIT_ORDER);
+                    }
                     if lock_traced() {
                         note_lock(("timer refresh", 0), got - asked, got.elapsed());
                     }
@@ -4626,7 +4642,6 @@ pub(crate) fn present(queue: This, planes: &[This]) {
 
 fn present_now(queue: usize, keys: &[usize]) {
     baremetal_metal::gfx::async_encode::drain();
-    baremetal_metal::metal::note_frame_boundary();
     fence_access::prepare_queue(queue);
     let mut prepared = prepare_deferred_offlock();
     let shown = with_title_draining_kind(Metric::HoldOther, &mut prepared, |t| {
@@ -4645,7 +4660,12 @@ fn present_now(queue: usize, keys: &[usize]) {
         }
         _ => {}
     }
-    super::ab::present(presented, &SUBMIT_ORDER);
+    // Completed `QueuedAction::Present`s already reported via `take_completed_presents` on TITLE
+    // release; only unpresented frames (no surface / no texture) report here.
+    if !presented {
+        baremetal_metal::metal::note_frame_boundary();
+        super::ab::present(false, &SUBMIT_ORDER);
+    }
     super::present_dump::presented(queue, keys);
     {
         let _pacing = SubmitPacingGuard::enter();

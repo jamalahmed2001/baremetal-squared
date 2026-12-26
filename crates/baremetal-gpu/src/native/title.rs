@@ -842,6 +842,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
     /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
+    /// Presents actually executed (`try_present` completed) since the last `TITLE`-unlock drain.
+    #[cfg(target_os = "macos")]
+    completed_presents: u32,
     pub stats: Stats,
 }
 
@@ -990,6 +993,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             unmade: Unmade::default(),
             ghosts: Default::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
+            #[cfg(target_os = "macos")]
+            completed_presents: 0,
             held: Held::new(),
             prepared_held: Default::default(),
             #[cfg(target_os = "macos")]
@@ -1602,6 +1607,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            #[cfg(target_os = "macos")]
+            completed_presents,
             ..
         } = self;
         let memory = host.memory();
@@ -2398,12 +2405,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
                                     items.retain(|it| *it != QueueItem::Action(n));
                                 }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    baremetal_metal::metal::note_frame_boundary();
+                                    *completed_presents += 1;
+                                }
                                 true
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "a held present was not queued");
                                 if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
                                     items.retain(|it| *it != QueueItem::Action(n));
+                                }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    baremetal_metal::metal::note_frame_boundary();
+                                    *completed_presents += 1;
                                 }
                                 true
                             }
@@ -2429,11 +2446,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         *queues = queues_cell.into_inner();
         #[cfg(target_os = "macos")]
         if held.has_value_wait_head() && baremetal_metal::has_any_mtl4_open_batch() {
-            if done.held.iter().any(|(_, k)| matches!(k, HoldKind::Value(_))) {
-                baremetal_metal::flush_mtl4_open_batches_now();
-            } else {
-                baremetal_metal::flush_mtl4_open_batches_with_owed_fills();
-            }
+            baremetal_metal::flush_mtl4_open_batches_now();
         }
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
@@ -2700,6 +2713,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Whether any queue holds work (a timer should test it again soon).
     pub fn holds(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    /// Drains the count of `QueuedAction::Present` completions executed since the last drain.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn take_completed_presents(&mut self) -> u32 {
+        std::mem::replace(&mut self.completed_presents, 0)
     }
 
     /// Lets the next pump ask the backend again for what it could not make, without waiting for

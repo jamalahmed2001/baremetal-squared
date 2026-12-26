@@ -4492,7 +4492,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn has_active_movie_plane(&self) -> bool {
         const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
-        const MOVIE_RECENT_SUBMITS: u64 = 64;
+        const MOVIE_RECENT_SUBMITS: u64 = 16;
         let recent_floor = self
             .sync_serial
             .saturating_add(u64::from(HOT).saturating_sub(MOVIE_RECENT_SUBMITS));
@@ -6294,7 +6294,7 @@ pub(super) fn start_sync_uploads(pending: &mut PendingSyncApply) -> bool {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     join_uploads();
     let bytes: usize = pending.uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
-    if !uploads_async() || pending.uploads.len() < 2 || bytes < 256 * 1024 {
+    if !uploads_async() || pending.uploads.is_empty() || bytes < 64 * 1024 {
         return false;
     }
     let jobs: Vec<_> = pending.uploads.iter_mut().map(|u| (u.target.clone(), std::mem::take(&mut u.levels))).collect();

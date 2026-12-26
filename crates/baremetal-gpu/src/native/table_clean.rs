@@ -376,6 +376,10 @@ pub(in crate::native) struct HeapPageWatch {
     newly_armed: Vec<(usize, usize, usize)>,
     #[cfg(target_os = "macos")]
     arm_candidates: Vec<(usize, usize, usize)>,
+    #[cfg(target_os = "macos")]
+    alias_cache_gen: u64,
+    #[cfg(target_os = "macos")]
+    alias_cache_hit: bool,
 }
 
 impl HeapPageWatch {
@@ -383,6 +387,25 @@ impl HeapPageWatch {
     const HOT_COOLDOWN: u8 = 4;
     #[cfg(target_os = "macos")]
     const MAX_COOLDOWN_EXP: u8 = 5; // 4 << 5 = 128 submissions between probes on hot pages
+
+    /// Exact per-heap VA-alias check cached by `memory.generation()` (O(1) steady state).
+    #[cfg(target_os = "macos")]
+    pub(super) fn range_aliased(
+        &mut self,
+        memory: &crate::native::memory::PoolTable,
+        start: usize,
+        len: usize,
+    ) -> bool {
+        if !memory.has_va_aliases() {
+            return false;
+        }
+        let mem_gen = memory.generation();
+        if self.alias_cache_gen != mem_gen {
+            self.alias_cache_hit = memory.range_has_va_alias(start, len);
+            self.alias_cache_gen = mem_gen;
+        }
+        self.alias_cache_hit
+    }
 
     /// Ensures the underlying `HeapPages` watch is registered for `[start, start + count * step)`.
     /// Returns `false` if the heap has no strictly interior full page or is misaligned to `step`.
@@ -540,6 +563,8 @@ impl HeapPageWatch {
             }
         };
 
+        let mut last_transitioned_page: Option<usize> = None;
+
         for span in merged {
             if span.start >= span.end {
                 continue;
@@ -558,6 +583,7 @@ impl HeapPageWatch {
                     let p_hi = p_lo + spp;
                     let sub_lo = in_lo.max(p_lo);
                     let sub_hi = in_hi.min(p_hi);
+                    let already_transitioned = last_transitioned_page == Some(p);
                     let armed = watch.is_armed(p);
                     let dirty = watch.is_dirty(p);
                     let st = &mut self.pages[p];
@@ -608,26 +634,34 @@ impl HeapPageWatch {
                         st.clean_hi = 0;
                         record_candidate(&mut self.newly_armed, p, sub_lo, sub_hi);
                     } else if armed && dirty {
-                        // Page faulted since last arm: enter exponential hot-page cooldown (zero mprotect).
+                        // Page faulted since last arm: enter exponential hot-page cooldown once per submit.
                         st.clean = None;
                         st.clean_lo = 0;
                         st.clean_hi = 0;
-                        st.cooldown_exp = if st.hit_streak > 0 {
-                            0
-                        } else {
-                            st.cooldown_exp.saturating_add(1).min(Self::MAX_COOLDOWN_EXP)
-                        };
-                        st.cooldown = Self::HOT_COOLDOWN << st.cooldown_exp;
-                        st.hit_streak = 0;
-                        let _ = watch.reclaim_faulted(p);
+                        if !already_transitioned {
+                            st.cooldown_exp = if st.hit_streak > 0 {
+                                0
+                            } else {
+                                st.cooldown_exp.saturating_add(1).min(Self::MAX_COOLDOWN_EXP)
+                            };
+                            st.cooldown = Self::HOT_COOLDOWN << st.cooldown_exp;
+                            st.hit_streak = 0;
+                            let _ = watch.reclaim_faulted(p);
+                            last_transitioned_page = Some(p);
+                        }
                     } else {
-                        // Unarmed RW page.
+                        // Unarmed RW page: decrement cooldown at most once per submission per page.
                         st.clean = None;
                         st.clean_lo = 0;
                         st.clean_hi = 0;
-                        if st.cooldown > 0 {
-                            st.cooldown -= 1;
-                        } else {
+                        if !already_transitioned {
+                            last_transitioned_page = Some(p);
+                            if st.cooldown > 0 {
+                                st.cooldown -= 1;
+                            } else {
+                                record_candidate(&mut self.arm_candidates, p, sub_lo, sub_hi);
+                            }
+                        } else if st.cooldown == 0 {
                             record_candidate(&mut self.arm_candidates, p, sub_lo, sub_hi);
                         }
                     }

@@ -143,6 +143,27 @@ impl PhysCoverage {
         self.coalesce_at(start);
         self.aliased_spans as isize - before as isize
     }
+
+    /// True if any physical byte in `[start, end)` is mapped by two or more virtual ranges.
+    fn has_alias_in(&self, start: usize, end: usize) -> bool {
+        if self.aliased_spans == 0 || start >= end {
+            return false;
+        }
+        if self
+            .points
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &c)| c >= 2)
+        {
+            return true;
+        }
+        self.points
+            .range((
+                std::ops::Bound::Excluded(start),
+                std::ops::Bound::Excluded(end),
+            ))
+            .any(|(_, &c)| c >= 2)
+    }
 }
 
 /// Sorts and merges overlapping or adjacent `[start, end)` title ranges in place.
@@ -434,6 +455,47 @@ impl PoolTable {
     #[inline]
     pub fn has_va_aliases(&self) -> bool {
         self.has_va_aliases.load(Ordering::Acquire)
+    }
+
+    /// Exact per-range check: true only if some mapped physical page backing `[at, at + len)` is
+    /// simultaneously mapped at another title virtual address. Returns `false` immediately when
+    /// no aliases exist anywhere (`!has_va_aliases()`).
+    pub fn range_has_va_alias(&self, at: usize, len: usize) -> bool {
+        if len == 0 || !self.has_va_aliases() {
+            return false;
+        }
+        let end = at.saturating_add(len);
+        let g = self.read();
+        if g.total_aliased_spans == 0 {
+            return false;
+        }
+        if let Some((&m_at, m)) = g.maps.range(..=at).next_back() {
+            let m_end = m_at.saturating_add(m.len);
+            if m_end > at {
+                let ov_lo = at - m_at;
+                let ov_hi = end.min(m_end) - m_at;
+                if g.phys_cov
+                    .get(&m.pool)
+                    .is_some_and(|cov| cov.has_alias_in(m.offset + ov_lo, m.offset + ov_hi))
+                {
+                    return true;
+                }
+            }
+        }
+        for (&m_at, m) in g.maps.range((
+            std::ops::Bound::Excluded(at),
+            std::ops::Bound::Excluded(end),
+        )) {
+            let m_end = m_at.saturating_add(m.len);
+            let ov_hi = end.min(m_end) - m_at;
+            if g.phys_cov
+                .get(&m.pool)
+                .is_some_and(|cov| cov.has_alias_in(m.offset, m.offset + ov_hi))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Sorted L1/L2 block indices (`0..4096`, each a 256 MiB title VA window / 32 KiB L2 block)
