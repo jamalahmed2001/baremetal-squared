@@ -386,9 +386,11 @@ impl<E> MirrorCacheMap<E> {
                 // A `direct_key` only enters `overflow` on a generation collision of an already
                 // populated slot; `None` / `Vacant` proves it was never inserted since clear.
                 None | Some(DirectSlot::Vacant) => return None,
-                _ if self.overflow.is_empty() => return None,
                 _ => {}
             }
+        }
+        if self.overflow.is_empty() {
+            return None;
         }
         self.overflow.get(&MirrorKey(*record))
     }
@@ -417,9 +419,11 @@ impl<E> MirrorCacheMap<E> {
                     };
                 }
                 None | Some(DirectSlot::Vacant) => return None,
-                _ if self.overflow.is_empty() => return None,
                 _ => {}
             }
+        }
+        if self.overflow.is_empty() {
+            return None;
         }
         self.overflow.get_mut(&MirrorKey(*record))
     }
@@ -476,12 +480,18 @@ impl<E> MirrorCacheMap<E> {
                 slot @ DirectSlot::Removed => {
                     *slot = DirectSlot::Live(ver, value);
                     self.direct_len += 1;
+                    if self.overflow.is_empty() {
+                        return None;
+                    }
                     return self.overflow.remove(&MirrorKey(record));
                 }
                 slot @ DirectSlot::Vacant => {
                     *slot = DirectSlot::Live(ver, value);
                     self.live_direct.push(idx as u32);
                     self.direct_len += 1;
+                    if self.overflow.is_empty() {
+                        return None;
+                    }
                     return self.overflow.remove(&MirrorKey(record));
                 }
             }
@@ -499,9 +509,11 @@ impl<E> MirrorCacheMap<E> {
                     return Some(v);
                 }
                 None | Some(DirectSlot::Vacant) => return None,
-                _ if self.overflow.is_empty() => return None,
                 _ => {}
             }
+        }
+        if self.overflow.is_empty() {
+            return None;
         }
         self.overflow.remove(&MirrorKey(*record))
     }
@@ -905,9 +917,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         promote_typed: bool,
     ) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
+        if record[..4] != MirrorCacheMap::<B::Descriptor>::TAG_BYTES {
+            return Err(Miss::Cold);
+        }
         let mut cache = self.mirror_cache.borrow_mut();
         let Some(c) = cache.get_mut(&record) else {
-            return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                return Err(self.mirror_misses.borrow().get(&record).copied().unwrap_or(Miss::Cold));
+            }
+            return Err(Miss::Cold);
         };
         if c.kind != heap.kind || !self.cached_entry_current(c, memory, epoch)
             || c.span.is_some_and(|(key, version)| {
@@ -1043,7 +1062,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         c.observed_frame.set(cache.touch());
-        self.mirror_misses.borrow_mut().remove(&stamp.record);
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            self.mirror_misses.borrow_mut().remove(&stamp.record);
+        }
         idx.record_entry(stamp.record, &c, replacing);
         cache.insert(stamp.record, c);
         #[cfg(target_os = "macos")]
@@ -1625,5 +1647,58 @@ mod mirror_cache_map_tests {
         assert_eq!(map.get_mut(&r_old).unwrap().entry, 1);
         assert_eq!(map.remove(&r_old).unwrap().entry, 1);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn non_direct_empty_overflow_and_non_view_tag_fast_exits() {
+        let mut map = MirrorCacheMap::<u32>::default();
+        let foreign = [0xDEu8; 12];
+        let sentinel = MirrorCacheMap::<u32>::make_record(0xFFFF_FFFD, 1);
+        let direct = MirrorCacheMap::<u32>::make_record(7, 1);
+
+        // Empty overflow fast-exit for non-direct keys.
+        map.insert(direct, dummy_entry(direct, 1));
+        assert!(map.overflow.is_empty());
+        assert!(map.get(&foreign).is_none());
+        assert!(map.get_mut(&foreign).is_none());
+        assert!(map.remove(&foreign).is_none());
+        assert!(map.get(&sentinel).is_none());
+        assert!(map.get_mut(&sentinel).is_none());
+        assert!(map.remove(&sentinel).is_none());
+
+        // Once overflow is populated, non-direct keys are still found and removable.
+        map.insert(sentinel, dummy_entry(sentinel, 2));
+        assert_eq!(map.get(&sentinel).unwrap().entry, 2);
+        assert_eq!(map.get_mut(&sentinel).unwrap().entry, 2);
+        assert_eq!(map.remove(&sentinel).unwrap().entry, 2);
+        assert!(map.overflow.is_empty());
+        assert!(map.get(&sentinel).is_none());
+
+        // cached_mirror fast-exits non-VIEW_TAG records and skips mirror_misses when !trace_mirrors.
+        #[cfg(target_os = "macos")]
+        {
+            let mut h = NativeHost::new(super::super::mirror_tests::Recording::default());
+            h.cache_mirrors = true;
+            h.trace_mirrors = false;
+            let records = [0u32; 8];
+            let start = records.as_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+            let view_rec = MirrorCacheMap::<u32>::make_record(123, 9);
+            h.mirror_misses.borrow_mut().insert(foreign, Miss::Stale);
+            h.mirror_misses.borrow_mut().insert(view_rec, Miss::Evicted);
+            assert_eq!(h.cached_mirror(&heap, 0, foreign, 1, 1, false), Err(Miss::Cold));
+            assert_eq!(
+                h.cached_mirror(&heap, 0, view_rec, 1, 1, false),
+                Err(Miss::Cold),
+                "!trace_mirrors must skip mirror_misses lookup"
+            );
+            h.trace_mirrors = true;
+            assert_eq!(h.cached_mirror(&heap, 0, foreign, 1, 1, false), Err(Miss::Cold));
+            assert_eq!(
+                h.cached_mirror(&heap, 0, view_rec, 1, 1, false),
+                Err(Miss::Evicted),
+                "trace_mirrors=true still reports mirror_misses reason for VIEW_TAG records"
+            );
+        }
     }
 }

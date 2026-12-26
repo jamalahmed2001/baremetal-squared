@@ -29,11 +29,13 @@ impl MruEntry {
 }
 
 /// Generation-scoped VA->GPU-delta cache for single-pool, single-chunk direct V# slots:
-/// 1-entry MRU `last` fast-hit plus sorted non-overlapping range table (`O(log N)` in L1D),
-/// selectively revalidated by `refresh_spans` so hot mappings survive streaming remaps.
+/// 2-entry MRU (`last`/`prev` in one 64B cache line with `generation`) plus SoA `va_ends`
+/// binary-search table (`O(log N)` in L1D), selectively revalidated by `refresh_spans`.
 pub(super) struct DirectPoolMru {
     generation: u64,
     last: MruEntry,
+    prev: MruEntry,
+    va_ends: Vec<u64>,
     entries: Vec<MruEntry>,
 }
 
@@ -42,13 +44,15 @@ impl Default for DirectPoolMru {
         Self {
             generation: u64::MAX,
             last: MruEntry::EMPTY,
+            prev: MruEntry::EMPTY,
+            va_ends: Vec::new(),
             entries: Vec::new(),
         }
     }
 }
 
 impl DirectPoolMru {
-    #[inline]
+    #[inline(always)]
     fn lookup(&mut self, addr: u64, end: u64, generation: u64) -> Option<u64> {
         if self.generation != generation {
             return None;
@@ -56,11 +60,18 @@ impl DirectPoolMru {
         if addr >= self.last.va_start && end <= self.last.va_end {
             return Some(addr.wrapping_add(self.last.gpu_delta));
         }
-        let idx = self.entries.partition_point(|e| e.va_end <= addr);
+        if addr >= self.prev.va_start && end <= self.prev.va_end {
+            let hit = self.prev;
+            self.prev = self.last;
+            self.last = hit;
+            return Some(addr.wrapping_add(hit.gpu_delta));
+        }
+        let idx = self.va_ends.partition_point(|&ve| ve <= addr);
         if let Some(&e) = self.entries.get(idx)
             && addr >= e.va_start
             && end <= e.va_end
         {
+            self.prev = self.last;
             self.last = e;
             return Some(addr.wrapping_add(e.gpu_delta));
         }
@@ -72,29 +83,45 @@ impl DirectPoolMru {
         debug_assert!(va_start < va_end);
         if self.generation != generation {
             self.entries.clear();
+            self.va_ends.clear();
             self.last = MruEntry::EMPTY;
+            self.prev = MruEntry::EMPTY;
             self.generation = generation;
         }
         let entry = MruEntry { va_start, va_end, gpu_delta };
-        let idx = self.entries.partition_point(|e| e.va_end <= va_start);
+        let idx = self.va_ends.partition_point(|&ve| ve <= va_start);
         if let Some(existing) = self.entries.get_mut(idx) {
             if existing.va_start == va_start && existing.va_end == va_end {
                 existing.gpu_delta = gpu_delta;
+                if self.prev.va_start == va_start && self.prev.va_end == va_end {
+                    self.prev.gpu_delta = gpu_delta;
+                }
+                if self.last.va_start != va_start || self.last.va_end != va_end {
+                    self.prev = self.last;
+                }
                 self.last = entry;
                 return;
             }
             if existing.va_start < va_end {
                 self.entries.clear();
+                self.va_ends.clear();
                 self.entries.push(entry);
+                self.va_ends.push(va_end);
+                self.prev = MruEntry::EMPTY;
                 self.last = entry;
                 return;
             }
         }
         if self.entries.len() >= DIRECT_POOL_MRU_CAP {
             self.entries.clear();
+            self.va_ends.clear();
             self.entries.push(entry);
+            self.va_ends.push(va_end);
+            self.prev = MruEntry::EMPTY;
         } else {
             self.entries.insert(idx, entry);
+            self.va_ends.insert(idx, va_end);
+            self.prev = self.last;
         }
         self.last = entry;
     }
@@ -102,7 +129,9 @@ impl DirectPoolMru {
     #[inline]
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.va_ends.clear();
         self.last = MruEntry::EMPTY;
+        self.prev = MruEntry::EMPTY;
         self.generation = u64::MAX;
     }
 
@@ -127,13 +156,29 @@ impl DirectPoolMru {
             return;
         }
         if !self.entries.is_empty() {
-            self.entries
-                .retain(|e| !touched(&(e.va_start, e.va_end - e.va_start)));
+            let mut write = 0;
+            for read in 0..self.entries.len() {
+                let e = self.entries[read];
+                if !touched(&(e.va_start, e.va_end - e.va_start)) {
+                    if write != read {
+                        self.entries[write] = e;
+                        self.va_ends[write] = e.va_end;
+                    }
+                    write += 1;
+                }
+            }
+            self.entries.truncate(write);
+            self.va_ends.truncate(write);
         }
         if self.last.va_start < self.last.va_end
             && touched(&(self.last.va_start, self.last.va_end - self.last.va_start))
         {
             self.last = MruEntry::EMPTY;
+        }
+        if self.prev.va_start < self.prev.va_end
+            && touched(&(self.prev.va_start, self.prev.va_end - self.prev.va_start))
+        {
+            self.prev = MruEntry::EMPTY;
         }
         self.generation = generation;
     }
@@ -159,7 +204,7 @@ pub(super) fn direct_guest_tile_classify(
     let is_direct = guest_descriptors::direct_record(&record);
     let unchanged = prev_stamp.is_some_and(|s| {
         s.direct_pool_eq(tail)
-            && s.record == record
+            && same_record(&s.record, &record)
             && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
     });
     // For `direct_record` (`id == u32::MAX`), both invalid checksum and unchanged stamp return
@@ -230,17 +275,29 @@ enum ClearedZeroSink<'a> {
     Deferred {
         cur: &'a [u64],
         ops: &'a mut Vec<(usize, bool)>,
+        unique: bool,
     },
 }
 
 impl ClearedZeroSink<'_> {
     #[inline]
+    fn is_cleanly_set(&self, index: usize) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Direct(bits) => has_slot_view_bit(bits, index),
+            Self::Deferred { cur, ops, unique } => {
+                (*unique || ops.is_empty()) && has_slot_view_bit(cur, index)
+            }
+        }
+    }
+
+    #[inline]
     fn set(&mut self, index: usize, val: bool) {
         match self {
             #[cfg(target_os = "macos")]
             Self::Direct(bits) => set_cleared_zero_bit(bits, index, val),
-            Self::Deferred { cur, ops } => {
-                if !ops.is_empty() || has_slot_view_bit(cur, index) != val {
+            Self::Deferred { cur, ops, unique } => {
+                if (!*unique && !ops.is_empty()) || has_slot_view_bit(cur, index) != val {
                     ops.push((index, val));
                 }
             }
@@ -275,6 +332,9 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
     slots_ptr: *mut [u64; 3],
     slot_count: usize,
     pairs_ready: bool,
+    ascending: bool,
+    has_last: bool,
+    last_index: usize,
     addresses: std::cell::Ref<'a, Option<Rc<addr::Pages<B>>>>,
     strides: std::cell::Ref<'a, Option<Rc<addr::Pages<B>>>>,
     slot_views: std::cell::Ref<'a, Vec<u64>>,
@@ -303,6 +363,9 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             slots_ptr,
             slot_count,
             pairs_ready: false,
+            ascending: true,
+            has_last: false,
+            last_index: 0,
             addresses: heap.addresses.borrow(),
             strides: heap.strides.borrow(),
             slot_views: heap.slot_has_views.borrow(),
@@ -463,6 +526,11 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             }
             return Some(GuestClaim::Cpu);
         }
+        if self.has_last && index <= self.last_index {
+            self.ascending = false;
+        }
+        self.last_index = index;
+        self.has_last = true;
         if index < self.slot_count
             && let Some(stamp) = host.try_write_direct_vsharp(
                 heap,
@@ -479,7 +547,9 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
                 ClearedZeroSink::Deferred {
                     cur: &self.cleared_zero,
                     ops: &mut self.scratch.cz_ops,
+                    unique: self.ascending,
                 },
+                prev_stamp.is_none_or(MirrorStamp::fixed_null),
                 memory,
                 resources,
             )
@@ -582,6 +652,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         mru: &mut DirectPoolMru,
         title_views: &mut crate::native::list::TitleViews,
         mut cleared_zero: ClearedZeroSink<'_>,
+        prev_null_or_empty: bool,
         memory: u64,
         epoch: u64,
     ) -> Option<MirrorStamp> {
@@ -599,11 +670,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if v == NULL_VSHARP {
             // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
             unsafe { slots_ptr.add(index).write([0, 0, 0]) };
-            if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
-            if let Some(pages) = strides { write_direct_stride_words(pages, index, 0); }
-            title_views.remove(&index);
-            if !has_slot_view_bit(slot_views, index) {
-                cleared_zero.set(index, true);
+            if !(prev_null_or_empty && cleared_zero.is_cleanly_set(index)) {
+                if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
+                if let Some(pages) = strides { write_direct_stride_words(pages, index, 0); }
+                if !title_views.is_empty() {
+                    title_views.remove(&index);
+                }
+                if !has_slot_view_bit(slot_views, index) {
+                    cleared_zero.set(index, true);
+                }
             }
             return Some(Self::direct_pool_stamp(record, tail, memory, epoch, true));
         }
@@ -721,13 +796,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let has_pending = !pending.is_empty();
             let mut apply = |index: usize, head: [u8; 16], tail: [u8; 16], verify_check: bool| {
                 let record = record_of(head);
-                if mirrored.get(&index).is_some_and(|s| {
-                    s.direct_pool_eq(tail)
-                        && s.record == record
-                        && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
-                }) {
-                    return;
-                }
+                let prev_null_or_empty = match mirrored.get(&index) {
+                    Some(s) => {
+                        if s.direct_pool_eq(tail)
+                            && same_record(&s.record, &record)
+                            && (s.fixed_null() || (s.memory >= mem_dep_floor && s.memory <= memory))
+                        {
+                            return;
+                        }
+                        s.fixed_null()
+                    }
+                    None => true,
+                };
                 if verify_check {
                     let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
                     if check != slot_check(&head[4..12], &tail) {
@@ -748,6 +828,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut mru,
                         &mut title_views,
                         ClearedZeroSink::Direct(&mut cleared_zero),
+                        prev_null_or_empty,
                         memory,
                         epoch,
                     )
@@ -1717,5 +1798,94 @@ mod tests {
             None,
             "overlapping selective remap evicts stale pool 1 DirectPoolMru entry"
         );
+    }
+
+    #[test]
+    fn null_vsharp_fast_path_skips_redundant_side_writes_when_clean_and_zeroes_when_dirty() {
+        let mut records = [[0u32; 8]; 16];
+        let (host, heap) = setup_direct_host(&mut records);
+
+        // Slot 0: unstamped + cleared_zero=true -> NULL_VSHARP must still zero coherent Metal slot
+        // [0, 0, 0] while skipping redundant addresses/strides volatile writes.
+        // Slot 1: cleared_zero=false + stale title_views -> NULL_VSHARP MUST zero addresses/strides
+        // and remove title_views.
+        let addr_pages = heap.addresses.borrow().as_ref().unwrap().clone();
+        let stride_pages = heap.strides.borrow().as_ref().unwrap().clone();
+        let sentinel_addr = [0xDEAD_BEEFu32; 8];
+        addr_pages.write_at(0, &sentinel_addr);
+        stride_pages.write_at(0, &[77u32]);
+        addr_pages.write_at(8, &sentinel_addr);
+        stride_pages.write_at(1, &[88u32]);
+        unsafe {
+            (heap.heap.slots.as_ptr() as *mut [u64; 3]).add(0).write([0x1234, 5, 6]);
+            (heap.heap.slots.as_ptr() as *mut [u64; 3]).add(1).write([0x5678, 7, 8]);
+        }
+        heap.set_cleared_zero(0);
+        heap.clear_cleared_zero(1);
+        heap.title_views.borrow_mut().insert(1, (0x7000_0000, 64, None));
+
+        write_guest_slot(&mut records[0], u32::MAX, 10, NULL_VSHARP);
+        write_guest_slot(&mut records[1], u32::MAX, 11, NULL_VSHARP);
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding { table_entries: vec![(0, 2)], ..Binding::default() };
+        host.remirror_tables(&roots, Some(&binding));
+
+        assert_eq!(heap.heap.slots[0], [0, 0, 0], "coherent slot 0 still zeroed");
+        assert_eq!(heap.heap.slots[1], [0, 0, 0], "coherent slot 1 zeroed");
+        assert!(heap.is_cleared_zero(0));
+        assert!(heap.is_cleared_zero(1));
+        assert!(heap.title_views.borrow().get(&1).is_none());
+        let addr_ptr = addr_pages.ptr().cast::<u32>();
+        let stride_ptr = stride_pages.ptr().cast::<u32>();
+        let got_addr0: [u32; 8] = unsafe { std::slice::from_raw_parts(addr_ptr, 8).try_into().unwrap() };
+        let got_addr1: [u32; 8] = unsafe { std::slice::from_raw_parts(addr_ptr.add(8), 8).try_into().unwrap() };
+        assert_eq!(got_addr0, sentinel_addr, "clean unstamped NULL_VSHARP skips redundant addresses write");
+        assert_eq!(unsafe { *stride_ptr.add(0) }, 77, "clean unstamped NULL_VSHARP skips redundant strides write");
+        assert_eq!(got_addr1, [0; 8], "dirty slot 1 zeroes addresses");
+        assert_eq!(unsafe { *stride_ptr.add(1) }, 0, "dirty slot 1 zeroes strides");
+
+        // Rewriting fixed_null slot 0 with a new NULL_VSHARP generation also skips redundant side writes
+        // while still zeroing the coherent Metal slot.
+        unsafe { (heap.heap.slots.as_ptr() as *mut [u64; 3]).add(0).write([0x9999, 1, 2]) };
+        write_guest_slot(&mut records[0], u32::MAX, 12, NULL_VSHARP);
+        host.remirror_tables(&roots, Some(&binding));
+        assert_eq!(heap.heap.slots[0], [0, 0, 0], "fixed_null rewrite still zeroes coherent slot");
+        let got_addr0_again: [u32; 8] = unsafe { std::slice::from_raw_parts(addr_ptr, 8).try_into().unwrap() };
+        assert_eq!(got_addr0_again, sentinel_addr, "fixed_null + cleared_zero skips redundant addresses write");
+
+        // Overwriting a valid non-null slot with NULL_VSHARP MUST clear addresses/strides/title_views.
+        write_guest_slot(&mut records[0], u32::MAX, 13, cbv_vsharp(0x7000_0400, 256));
+        host.remirror_tables(&roots, Some(&binding));
+        assert!(!heap.is_cleared_zero(0));
+        assert!(heap.title_views.borrow().get(&0).is_some());
+        write_guest_slot(&mut records[0], u32::MAX, 14, NULL_VSHARP);
+        host.remirror_tables(&roots, Some(&binding));
+        assert!(heap.is_cleared_zero(0));
+        assert!(heap.title_views.borrow().get(&0).is_none());
+        let got_addr0_cleared: [u32; 8] = unsafe { std::slice::from_raw_parts(addr_ptr, 8).try_into().unwrap() };
+        assert_eq!(got_addr0_cleared, [0; 8]);
+        assert_eq!(unsafe { *stride_ptr.add(0) }, 0);
+    }
+
+    #[test]
+    fn direct_pool_mru_two_entry_front_alternation_and_prev_eviction() {
+        let mut mru = DirectPoolMru::default();
+        let a = 0x7000_0000u64;
+        let b = 0x7100_0000u64;
+        let c = 0x7200_0000u64;
+        mru.insert(a, a + 0x2_0000, 0x1_0000_0000, 1);
+        mru.insert(b, b + 0x2_0000, 0x2_0000_0000, 1);
+        mru.insert(c, c + 0x2_0000, 0x3_0000_0000, 1);
+
+        // Alternate between A and B: both stay hot in `(last, prev)`.
+        for _ in 0..8 {
+            assert_eq!(mru.lookup(a + 0x100, a + 0x200, 1), Some(a + 0x100 + 0x1_0000_0000));
+            assert_eq!(mru.lookup(b + 0x100, b + 0x200, 1), Some(b + 0x100 + 0x2_0000_0000));
+        }
+        // Now `last` is B and `prev` is A. Evict A selectively; B and C must survive.
+        mru.revalidate_selective(1, 2, |&(addr, len)| addr < a + 0x2_0000 && addr + len > a);
+        assert_eq!(mru.lookup(a + 0x100, a + 0x200, 2), None, "evicted prev pool A must miss");
+        assert_eq!(mru.lookup(b + 0x100, b + 0x200, 2), Some(b + 0x100 + 0x2_0000_0000));
+        assert_eq!(mru.lookup(c + 0x100, c + 0x200, 2), Some(c + 0x100 + 0x3_0000_0000));
     }
 }
