@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::addr::Mapping;
 use super::host::NativeHost;
 use super::hw_rt::{
     self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtPostbuild, HwRtTlasBuild,
@@ -1118,6 +1119,107 @@ pub(crate) fn drain(title: &mut MetalTitle) {
 fn hw_rt_empty_scene() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_EMPTY_SCENE").as_deref() == Ok("1"))
+}
+
+/// Guest VA ranges for `gone` pool ids from a cached PoolTable mapping snapshot.
+/// `None` when no mapping covers those pools — caller must fail closed (keep AS).
+pub(crate) fn released_pool_va_ranges_from_maps(
+    gone: &[usize],
+    maps: &[Mapping],
+) -> Option<Vec<(u64, u64)>> {
+    if gone.is_empty() {
+        return Some(Vec::new());
+    }
+    let gone_set: baremetal_core::fast_hash::HashSet<usize> =
+        gone.iter().copied().collect();
+    let mut ranges: Vec<(u64, u64)> = maps
+        .iter()
+        .filter(|m| gone_set.contains(&m.pool) && m.len > 0)
+        .map(|m| (m.at, m.at.saturating_add(m.len)))
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut out = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some((_, end)) = out.last_mut()
+            && lo <= *end
+        {
+            *end = (*end).max(hi);
+        } else {
+            out.push((lo, hi));
+        }
+    }
+    Some(out)
+}
+
+/// From `changed_since` half-open ranges, keep only parts not covered by current mappings
+/// (`at`, `len`). `None` when nothing remains — fail closed (do not drop AS).
+pub(crate) fn unmapped_parts_of_changed(
+    changed: &[(usize, usize)],
+    mapped_at_len: impl IntoIterator<Item = (usize, usize)>,
+) -> Option<Vec<(u64, u64)>> {
+    let mut mapped: Vec<(usize, usize)> = mapped_at_len
+        .into_iter()
+        .filter(|&(_, len)| len > 0)
+        .map(|(at, len)| (at, at.saturating_add(len)))
+        .collect();
+    super::memory::coalesce_ranges(&mut mapped);
+    let mut keep: Vec<(usize, usize)> = Vec::new();
+    for &(mut lo, hi) in changed {
+        if lo >= hi {
+            continue;
+        }
+        for &(mlo, mhi) in &mapped {
+            if mhi <= lo {
+                continue;
+            }
+            if mlo >= hi {
+                break;
+            }
+            if lo < mlo {
+                keep.push((lo, mlo.min(hi)));
+            }
+            lo = lo.max(mhi);
+            if lo >= hi {
+                break;
+            }
+        }
+        if lo < hi {
+            keep.push((lo, hi));
+        }
+    }
+    if keep.is_empty() {
+        return None;
+    }
+    super::memory::coalesce_ranges(&mut keep);
+    Some(keep.into_iter().map(|(a, b)| (a as u64, b as u64)).collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Times AS invalidate-for-released-pool ran on this thread.
+    static RELEASED_POOL_AS_INVALIDATE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static RELEASED_POOL_AS_INVALIDATE_RANGES: std::cell::RefCell<Vec<(u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn note_released_pool_as_invalidate(ranges: &[(u64, u64)]) {
+    RELEASED_POOL_AS_INVALIDATE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    RELEASED_POOL_AS_INVALIDATE_RANGES.with(|r| r.borrow_mut().extend_from_slice(ranges));
+}
+
+#[cfg(test)]
+pub(crate) fn take_released_pool_as_invalidate_calls() -> u32 {
+    RELEASED_POOL_AS_INVALIDATE_RANGES.with(|r| r.borrow_mut().clear());
+    RELEASED_POOL_AS_INVALIDATE_CALLS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_released_pool_as_invalidate_ranges() -> Vec<(u64, u64)> {
+    RELEASED_POOL_AS_INVALIDATE_RANGES.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
 /// Dest VAs that must be invalidated when cross-queue ordering fails (fail-closed).
@@ -3070,6 +3172,223 @@ mod near_field_filter_tests {
         assert!(
             static_kept.contains(&0),
             "enclosing room (dist_sq=0) must win under static_cap"
+        );
+    }
+}
+
+#[cfg(test)]
+mod released_pool_as_tests {
+    use super::{
+        released_pool_va_ranges_from_maps, take_released_pool_as_invalidate_calls,
+        take_released_pool_as_invalidate_ranges, unmapped_parts_of_changed,
+    };
+    use crate::native::addr::Mapping;
+    use crate::native::host::{DescriptorBackend, NativeHost};
+    use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+    use std::sync::Arc;
+
+    fn map(at: u64, len: u64, pool: usize) -> Mapping {
+        Mapping {
+            at,
+            len,
+            pool,
+            base: 0,
+            pool_len: len,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn released_pool_va_ranges_match_cached_maps_exactly() {
+        let maps = [
+            map(0x1000, 0x100, 1),
+            map(0x2000, 0x200, 2),
+            map(0x3000, 0x100, 1),
+        ];
+        let ranges = released_pool_va_ranges_from_maps(&[1], &maps).expect("resolvable");
+        assert_eq!(ranges, vec![(0x1000, 0x1100), (0x3000, 0x3100)]);
+    }
+
+    #[test]
+    fn released_pool_va_ranges_unresolvable_fail_closed() {
+        let maps = [map(0x1000, 0x100, 1)];
+        assert!(
+            released_pool_va_ranges_from_maps(&[99], &maps).is_none(),
+            "unknown pool must fail closed"
+        );
+        assert!(
+            released_pool_va_ranges_from_maps(&[1], &[]).is_none(),
+            "empty maps must fail closed"
+        );
+    }
+
+    #[test]
+    fn released_pool_adjacent_maps_coalesce() {
+        let maps = [map(0x1000, 0x100, 7), map(0x1100, 0x100, 7)];
+        let ranges = released_pool_va_ranges_from_maps(&[7], &maps).expect("resolvable");
+        assert_eq!(ranges, vec![(0x1000, 0x1200)]);
+    }
+
+    #[test]
+    fn unmapped_parts_drops_still_mapped_changed_ranges() {
+        assert!(
+            unmapped_parts_of_changed(&[(0x1000, 0x2000)], [(0x1000, 0x1000)]).is_none(),
+            "fully remapped-but-still-mapped must fail closed"
+        );
+        assert_eq!(
+            unmapped_parts_of_changed(&[(0x1000, 0x2000)], []),
+            Some(vec![(0x1000, 0x2000)]),
+            "gone mapping must remain"
+        );
+        assert_eq!(
+            unmapped_parts_of_changed(&[(0x1000, 0x3000)], [(0x1800, 0x800)]),
+            Some(vec![(0x1000, 0x1800), (0x2000, 0x3000)]),
+            "partial still-mapped hole must keep only unmapped ends"
+        );
+    }
+
+    #[test]
+    fn descriptor_backend_default_release_hw_rt_as_for_ranges_is_noop() {
+        let b = crate::native::host::mirror_tests::Recording::default();
+        let _ = take_released_pool_as_invalidate_calls();
+        b.release_hw_rt_as_for_ranges(&[(0x1000, 0x2000)]);
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            0,
+            "non-Metal DescriptorBackend must no-op release_hw_rt_as_for_ranges"
+        );
+    }
+
+    #[test]
+    fn released_pool_forget_invokes_as_invalidate_when_ranges_resolve() {
+        let Some(metal) =
+            baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new())
+        else {
+            return;
+        };
+        let memory = Arc::new(PoolTable::default());
+        let host = NativeHost::with_memory(metal, memory.clone());
+        let pool = PoolInfo {
+            id: 42,
+            base: 0x40_0000,
+            len: 0x2000,
+            memory_entry: None,
+        };
+        memory.pool_created(&pool);
+        memory.mapped(0x40_0000, 0x2000, &pool, 0);
+        let _ = host.mapping_list();
+        let _ = take_released_pool_as_invalidate_calls();
+
+        memory.pool_released(&pool);
+        let gone = host.released_pools();
+        assert_eq!(gone, vec![42]);
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            1,
+            "forget_released must invalidate AS for a resolvable released pool"
+        );
+    }
+
+    #[test]
+    fn released_pool_forget_fails_closed_without_cached_maps() {
+        let Some(metal) =
+            baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new())
+        else {
+            return;
+        };
+        let memory = Arc::new(PoolTable::default());
+        let host = NativeHost::with_memory(metal, memory.clone());
+        // Release without ever caching maps and with a generation that leaves no change log.
+        let pool = PoolInfo {
+            id: 7,
+            base: 0x50_0000,
+            len: 0x1000,
+            memory_entry: None,
+        };
+        memory.pool_created(&pool);
+        // No mapped() → pool_released notes no VA ranges; maps cache stays empty.
+        let _ = take_released_pool_as_invalidate_calls();
+        memory.pool_released(&pool);
+        let _ = host.released_pools();
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            0,
+            "unresolvable pool VA range must fail closed"
+        );
+    }
+
+    #[test]
+    fn released_pool_forget_fallback_releases_unmapped_changed_range() {
+        let Some(metal) =
+            baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new())
+        else {
+            return;
+        };
+        let memory = Arc::new(PoolTable::default());
+        let host = NativeHost::with_memory(metal, memory.clone());
+        // Sync release_generation so changed_since(prev) covers the map+release below.
+        let _ = host.released_pools();
+        let pool = PoolInfo {
+            id: 55,
+            base: 0x60_0000,
+            len: 0x2000,
+            memory_entry: None,
+        };
+        memory.pool_created(&pool);
+        memory.mapped(0x60_0000, 0x2000, &pool, 0);
+        // No mapping_list: cached maps stay empty → changed_since fallback.
+        let _ = take_released_pool_as_invalidate_calls();
+        memory.pool_released(&pool);
+        let gone = host.released_pools();
+        assert_eq!(gone, vec![55]);
+        assert_eq!(
+            take_released_pool_as_invalidate_ranges(),
+            vec![(0x60_0000, 0x60_2000)],
+            "fallback must release the unmapped VA"
+        );
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            1,
+            "fallback must release AS when the mapping is gone"
+        );
+    }
+
+    #[test]
+    fn released_pool_forget_fallback_skips_still_mapped_changed_va() {
+        let Some(metal) =
+            baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new())
+        else {
+            return;
+        };
+        let memory = Arc::new(PoolTable::default());
+        let host = NativeHost::with_memory(metal, memory.clone());
+        let _ = host.released_pools();
+        let keep = PoolInfo {
+            id: 8,
+            base: 0x70_0000,
+            len: 0x1000,
+            memory_entry: None,
+        };
+        let gone_pool = PoolInfo {
+            id: 9,
+            base: 0x71_0000,
+            len: 0x1000,
+            memory_entry: None,
+        };
+        memory.pool_created(&keep);
+        memory.mapped(0x70_0000, 0x1000, &keep, 0);
+        // Remap same VA: change log entry, mapping still present.
+        memory.mapped(0x70_0000, 0x1000, &keep, 0);
+        memory.pool_created(&gone_pool);
+        // Never-mapped release: enters forget AS path with empty resolvable ranges from maps.
+        let _ = take_released_pool_as_invalidate_calls();
+        memory.pool_released(&gone_pool);
+        let gone = host.released_pools();
+        assert_eq!(gone, vec![9]);
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            0,
+            "remapped-but-still-mapped VA must not trigger AS release"
         );
     }
 }

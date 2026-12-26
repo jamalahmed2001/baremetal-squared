@@ -91,6 +91,11 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
     }
+
+    /// Drops HW-RT acceleration structures whose guest VAs fall in released-pool `ranges`.
+    /// Backends without HW-RT have nothing to drop.
+    fn release_hw_rt_as_for_ranges(&self, _ranges: &[(u64, u64)]) {}
+
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
@@ -158,6 +163,11 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn clear_guest_active(&self, heap: &Self::Heap, index: usize) {
         baremetal_metal::metal::Metal::clear_guest_active(self, heap, index);
+    }
+    fn release_hw_rt_as_for_ranges(&self, ranges: &[(u64, u64)]) {
+        #[cfg(test)]
+        crate::native::hw_rt_feed::note_released_pool_as_invalidate(ranges);
+        self.hw_rt_invalidate_as_in_ranges(ranges);
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)

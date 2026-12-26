@@ -3767,10 +3767,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// on). [`Self::released_pools`] lists them.
     fn forget_released(&self) {
         let generation = self.memory.generation();
+        let prev_gen = self.release_generation.get();
         if self.release_generation.replace(generation) == generation { return; }
+        // Cached maps may still list the released pools' guest VAs (PoolTable already dropped them).
+        let cached_maps = self.maps.borrow().as_ref().map(|(_, m)| Rc::clone(m));
         let gone = self.memory.take_released();
         if gone.is_empty() {
             return;
+        }
+        // Fail closed when no VA range can be resolved: a wrongly-dropped BLAS is an RT artifact.
+        let ranges = cached_maps
+            .as_deref()
+            .and_then(|maps| {
+                super::hw_rt_feed::released_pool_va_ranges_from_maps(&gone, maps)
+            })
+            .or_else(|| {
+                // changed_since includes remaps; keep only ranges no longer mapped.
+                self.memory.changed_since(prev_gen).and_then(|chs| {
+                    let (_, maps) = self.memory.mappings();
+                    super::hw_rt_feed::unmapped_parts_of_changed(
+                        &chs,
+                        maps.iter().map(|&(at, len, _, _)| (at, len)),
+                    )
+                })
+            });
+        if let Some(ranges) = ranges.filter(|r| !r.is_empty()) {
+            self.backend.release_hw_rt_as_for_ranges(&ranges);
         }
         // Purge cached descriptor snapshots from earlier pool-table generations now so
         // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.

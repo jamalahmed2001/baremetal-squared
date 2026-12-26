@@ -146,6 +146,17 @@ fn invalidate_guest_as_increments_fail_closed_error_counter() {
 }
 
 #[test]
+fn hw_rt_invalidate_guest_as_in_ranges_skips_tlas_protected_blas() {
+    let mut cache = BvhMetalCache::default();
+    cache.bottom_generation.insert(0xA000, 1);
+    cache.bottom_generation.insert(0xB000, 2);
+    cache.tlas_blas_refs.insert(0xC000, vec![0xB000]);
+    cache.invalidate_guest_as_in_ranges(&[(0xA000, 0xC000)]);
+    assert!(!cache.has_blas(0xA000));
+    assert!(cache.has_blas(0xB000));
+}
+
+#[test]
 fn publish_fresh_blas_at_cap_never_self_evicts_or_orphans_bottom_entry() {
     let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
         return;
