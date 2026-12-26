@@ -25,6 +25,7 @@ fn desc(auto_exposure: bool) -> TemporalDesc {
         motion: MTLPixelFormat::RG16Float,
         output_format: MTLPixelFormat::RGBA16Float,
         auto_exposure,
+        reactive_mask_format: None,
     }
 }
 
@@ -232,6 +233,7 @@ impl Frame {
             motion: &self.motion,
             output: &self.output,
             exposure: Some(&self.exposure),
+            reactive: None,
             jitter,
             motion_scale: crate::gfx::metalfx_upscale::TITLE_MOTION_SCALE,
             depth_reversed: crate::gfx::metalfx_upscale::TITLE_DEPTH_REVERSED,
@@ -629,4 +631,62 @@ fn mismatches_are_named() {
     assert!(e.contains("depth") && e.contains("[2, 4]"), "{e}");
     let e = mismatch("output", (MTLPixelFormat::RGBA16Float, [4, 2], rw), want).unwrap_err();
     assert!(e.contains("output") && e.contains("lacks"), "{e}");
+}
+
+/// `reactive_mask_format: None` leaves today's descriptor flags and issues no reactive bind.
+#[test]
+fn reactive_none_is_a_noop() {
+    let d = desc(false);
+    assert_eq!(reactive_descriptor_plan(&d), (false, None));
+    assert_eq!(reactive_bind_count(&d), 0);
+    let Some((m, _q)) = gpu() else { return };
+    let built = build_descriptor(&m.dev, &d).expect("descriptor");
+    // SAFETY: fresh descriptor; reactive setters were not called.
+    unsafe {
+        assert!(!built.isReactiveMaskTextureEnabled());
+    }
+}
+
+/// A mask format enables the descriptor flag, sets the format, and binds exactly once.
+#[test]
+fn reactive_format_enables_and_binds_once() {
+    let format = MTLPixelFormat::R8Unorm;
+    let d = TemporalDesc {
+        reactive_mask_format: Some(format),
+        ..desc(false)
+    };
+    assert_eq!(reactive_descriptor_plan(&d), (true, Some(format)));
+    assert_eq!(reactive_bind_count(&d), 1);
+    let Some((m, q)) = gpu() else { return };
+    let built = build_descriptor(&m.dev, &d).expect("descriptor");
+    // SAFETY: descriptor configured with reactive mask enabled.
+    unsafe {
+        assert!(built.isReactiveMaskTextureEnabled());
+        assert_eq!(built.reactiveMaskTextureFormat(), format);
+    }
+    let scaler = TemporalScaler::new(&m.dev, d).expect("scaler with reactive mask");
+    assert_eq!(scaler.desc().reactive_mask_format, Some(format));
+    let f = frame(&m, &q, |_, _| [0.5; 3]);
+    let mask = input(
+        &m,
+        &q,
+        format,
+        IN,
+        &vec![0u8; IN[0] * IN[1]],
+        IN[0],
+    );
+    let cb = q.commandBuffer().unwrap();
+    let missing = TemporalFrame {
+        reactive: None,
+        ..f.inputs([0.0; 2], true)
+    };
+    let e = scaler.encode(&cb, &missing).unwrap_err();
+    assert!(e.contains("reactive"), "{e}");
+    let with_mask = TemporalFrame {
+        reactive: Some(&mask),
+        ..f.inputs([0.0; 2], true)
+    };
+    scaler.encode(&cb, &with_mask).expect("encode with reactive mask");
+    cb.commit();
+    cb.waitUntilCompleted();
 }

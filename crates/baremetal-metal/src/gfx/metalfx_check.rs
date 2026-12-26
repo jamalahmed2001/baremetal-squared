@@ -107,6 +107,7 @@ impl Check {
             output_format: MTLPixelFormat::RGBA16Float,
             // An exposure texture of 1, not auto exposure (#745, `metalfx_upscale::unit_exposure`).
             auto_exposure: false,
+            reactive_mask_format: None,
         };
         self.frame += 1;
         if let Some((done, made, copies)) = self.pending.take_if(|p| p.0.status().0 >= 4)
@@ -165,6 +166,7 @@ impl Check {
                 motion,
                 output,
                 exposure: self.exposure.as_deref(),
+                reactive: None,
                 jitter: [jx * pass.jitter[0], jy * pass.jitter[1]],
                 motion_scale,
                 depth_reversed: super::metalfx_upscale::TITLE_DEPTH_REVERSED,

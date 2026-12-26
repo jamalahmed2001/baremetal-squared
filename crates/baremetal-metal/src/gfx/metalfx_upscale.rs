@@ -580,6 +580,7 @@ impl Upscale {
             output_format,
             // An exposure texture of 1, not auto exposure (#745, `unit_exposure`).
             auto_exposure: false,
+            reactive_mask_format: None,
         };
         // Gate every required output before committing to MetalFX replacement.
         let out2_dims = pass.output2.as_ref().map(|t| {
@@ -675,6 +676,7 @@ impl Upscale {
             motion,
             output,
             exposure: Some(&exposure),
+            reactive: None,
             jitter: pass.jitter,
             motion_scale: TITLE_MOTION_SCALE,
             depth_reversed: TITLE_DEPTH_REVERSED,
@@ -950,6 +952,7 @@ fn temporal_desc_for_pass(pass: &UpscalePass<Rc<Texture>>) -> TemporalDesc {
         motion: motion.pixelFormat(),
         output_format,
         auto_exposure: false,
+        reactive_mask_format: None,
     }
 }
 
@@ -1215,6 +1218,7 @@ impl Mtl4Upscale {
             motion,
             output: &scaler_output,
             exposure: Some(&exposure),
+            reactive: None,
             jitter: pass.jitter,
             motion_scale: TITLE_MOTION_SCALE,
             depth_reversed: TITLE_DEPTH_REVERSED,
