@@ -929,16 +929,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.backend.write_descriptor(&heap.heap, index, &c.entry);
             false
         };
-        if let Some(pages) = &*heap.addresses.borrow() {
-            pages.write_at(8 * index, &c.address);
-        }
-        if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, c.stride, c.image_word);
-        }
-        if heap.kind == HeapKind::Sampler
-            && let Some(pages) = &*heap.sampler_words.borrow()
-        {
-            pages.write_at(4 * index, &c.sampler_words);
+        let addr_nz = c.address != [0; 8];
+        let stride_nz = c.stride != 0 || c.image_word != 0;
+        let samp_nz = heap.kind == HeapKind::Sampler && c.sampler_words != [0; 4];
+        if addr_nz || stride_nz || samp_nz {
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &c.address);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, c.stride, c.image_word);
+            }
+            if heap.kind == HeapKind::Sampler
+                && let Some(pages) = &*heap.sampler_words.borrow()
+            {
+                pages.write_at(4 * index, &c.sampler_words);
+            }
+            heap.set_side_table_nonzero(index);
+        } else if heap.take_side_table_nonzero(index) {
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &[0; 8]);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, 0, 0);
+            }
+            if heap.kind == HeapKind::Sampler
+                && let Some(pages) = &*heap.sampler_words.borrow()
+            {
+                pages.write_at(4 * index, &[0; 4]);
+            }
         }
         let mut any_view = false;
         if let Some(span) = c.span {
@@ -1207,7 +1225,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let count = (baremetal_shader::emit::HEAP_SAMPLERS as usize).max(heap.count);
         let pages = Rc::new(super::addr::Pages::new(&self.backend, count * 16)?);
         self.each_view(heap, |index, view| {
-            pages.write_at(4 * index, &Self::sampler_word_entry(Some(view)));
+            let words = Self::sampler_word_entry(Some(view));
+            if words != [0; 4] {
+                pages.write_at(4 * index, &words);
+                heap.set_side_table_nonzero(index);
+            }
         });
         *heap.sampler_words.borrow_mut() = Some(pages.clone());
         Ok(pages)

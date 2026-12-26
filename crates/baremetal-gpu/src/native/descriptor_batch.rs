@@ -21,6 +21,7 @@ pub(super) struct BatchGuestScratch {
     ordered: Vec<usize>,
     runnable: Vec<(usize, [u8; 12], Quick)>,
     merged: Vec<Range<usize>>,
+    dirty_spans: Vec<Range<usize>>,
     promote_merged: Vec<Range<usize>>,
     quick_promote_slots: Vec<usize>,
     drain: Vec<(usize, [u8; 12], bool)>,
@@ -578,6 +579,90 @@ impl PromoteTyped<'_> {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn heap_watch_eligible(&self, heap: &NativeHeap<B>, checking: bool) -> bool {
+        if !self.heap_write_watch
+            || checking
+            || super::super::descriptor_trace::on()
+            || heap.records.get() == super::super::list::Records::Released
+        {
+            return false;
+        }
+        if heap.records.get() != super::super::list::Records::Owned
+            && self.memory.has_va_aliases()
+            && self.memory.may_intersect_mapping(
+                heap.start as usize,
+                heap.count.saturating_mul(Self::step(heap.kind) as usize),
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn page_clean_deps(&self, deps: table_clean::Dependencies) -> table_clean::PageCleanDeps {
+        table_clean::PageCleanDeps {
+            mem_floor: self.mem_dep_effective_floor(deps.memory),
+            resources: deps.resources,
+            spans: deps.spans,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn classify_page_deps(heap: &NativeHeap<B>, range: Range<usize>) -> (bool, bool) {
+        if heap.kind == HeapKind::Sampler {
+            let pending = heap.pending_mirror.borrow();
+            let has_res = !pending.is_empty() && range.clone().any(|idx| pending.get(&idx).is_some());
+            return (false, has_res);
+        }
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let slot_views = heap.slot_has_views.borrow();
+        let title_views = heap.title_views.borrow();
+        let images = heap.images.borrow();
+        let guest = heap.guest.borrow();
+        let mut has_mem = guest.has_any_in_range(range.start, range.end);
+        let mut has_res = false;
+        let has_pending = !pending.is_empty();
+        let has_images = !images.of.is_empty();
+        let has_title = !title_views.is_empty();
+        let mut stamps = mirrored.cursor();
+        for idx in range {
+            if has_mem && has_res {
+                break;
+            }
+            if slot_views
+                .get(idx >> 6)
+                .is_some_and(|w| (w & (1u64 << (idx & 63))) != 0)
+            {
+                return (true, true);
+            }
+            if has_pending && pending.get(&idx).is_some() {
+                return (true, true);
+            }
+            if let Some(st) = stamps.get(idx)
+                && !st.fixed_null()
+            {
+                if !st.memory_independent() {
+                    has_mem = true;
+                }
+                if !st.resource_independent() && !st.is_direct_pool() {
+                    has_res = true;
+                }
+            }
+            if !has_res && has_images && images.of.contains_key(&idx) {
+                has_res = true;
+            }
+            if !has_mem && has_title && title_views.get(&idx).is_some() {
+                has_mem = true;
+            }
+        }
+        (has_mem, has_res)
+    }
+
     /// `spans` = `spans_replaced` (remap gen), not `spans_made` (alloc counter).
     pub(super) fn batch_dependencies(&self) -> table_clean::Dependencies {
         table_clean::Dependencies {
@@ -995,25 +1080,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
             let exclude_batch_ordered =
                 !(fast == mirror_cache::PrepMode::On && check.dependencies.is_none());
-            let mut total_scanned = 0u64;
-            for span in scratch.merged.iter() {
-                if exclude_batch_ordered {
-                    heap.typed_pending
-                        .borrow()
-                        .batch_ordered_into(span.start..span.end, &mut scratch.ordered);
+            if exclude_batch_ordered {
+                let tp = heap.typed_pending.borrow();
+                for span in scratch.merged.iter() {
+                    tp.batch_ordered_into(span.start..span.end, &mut scratch.ordered);
                 }
-                total_scanned += (span.end - span.start) as u64;
             }
+            #[cfg(target_os = "macos")]
+            let watch_active = if self.heap_write_watch {
+                let eligible = self.heap_watch_eligible(heap, check.dependencies.is_some());
+                let mut pw = heap.page_watch.borrow_mut();
+                if eligible && pw.ensure_registered(heap.start, heap.count, Self::step(heap.kind)) {
+                    let cur_deps = self.page_clean_deps(dependencies);
+                    let skipped =
+                        pw.filter_and_arm(&scratch.merged, cur_deps, &mut scratch.dirty_spans);
+                    #[cfg(test)]
+                    self.page_watch_skipped_slots
+                        .set(self.page_watch_skipped_slots.get() + skipped as u64);
+                    #[cfg(not(test))]
+                    let _ = skipped;
+                    true
+                } else {
+                    if !eligible {
+                        pw.disarm();
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let watch_active = false;
+            let scan_spans: &[Range<usize>] = if watch_active {
+                scratch.dirty_spans.as_slice()
+            } else {
+                scratch.merged.as_slice()
+            };
+            let total_scanned: u64 = scan_spans
+                .iter()
+                .map(|span| (span.end - span.start) as u64)
+                .sum();
+            #[cfg(test)]
+            self.batch_scanned_slots
+                .set(self.batch_scanned_slots.get() + total_scanned);
             let typed = scratch.ordered.as_slice();
             #[cfg(target_os = "macos")]
-            if self.trace_mirrors && !scratch.merged.is_empty() {
+            if self.trace_mirrors && !scan_spans.is_empty() {
                 frame_time::count(Metric::TableScan, 1);
                 frame_time::count(Metric::RecordLoads, 1);
                 frame_time::count(Metric::TableEntriesScanned, total_scanned);
             }
             #[cfg(not(target_os = "macos"))]
             let _ = total_scanned;
-            if !scratch.merged.is_empty() {
+            if !scan_spans.is_empty() {
                 quick.clear();
                 cached_hits.clear();
                 views.clear();
@@ -1021,7 +1140,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .then_some(&mut views);
                 self.classify_spans_guest(
                     heap,
-                    &scratch.merged,
+                    scan_spans,
                     dependencies,
                     &mut quick,
                     &mut cached_hits,
@@ -1225,6 +1344,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
                 continue;
             };
+            #[cfg(target_os = "macos")]
+            if watch_active {
+                let post_deps = self.page_clean_deps(mark_deps);
+                let mut pw = heap.page_watch.borrow_mut();
+                pw.commit_clean(
+                    post_deps,
+                    &scratch.blocked,
+                    &scratch.ordered,
+                    |range| Self::classify_page_deps(heap, range),
+                );
+            }
             if !scratch.blocked.is_empty() || !scratch.ordered.is_empty() {
                 batch_all_covered = false;
             }
@@ -1388,8 +1518,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         scratch.merged.retain_mut(|s| { s.end = s.end.min(heap.count); s.start < s.end });
         if scratch.merged.is_empty() { return; }
         #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
-            let total_scanned: u64 = scratch.merged.iter().map(|s| (s.end - s.start) as u64).sum();
+        let watch_active = if self.heap_write_watch {
+            let eligible = self.heap_watch_eligible(heap, check.dependencies.is_some());
+            let mut pw = heap.page_watch.borrow_mut();
+            if eligible && pw.ensure_registered(heap.start, heap.count, Self::step(heap.kind)) {
+                let cur_deps = self.page_clean_deps(dependencies);
+                pw.filter_and_arm(&scratch.merged, cur_deps, &mut scratch.dirty_spans);
+                true
+            } else {
+                if !eligible {
+                    pw.disarm();
+                }
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let watch_active = false;
+        let scan_spans: &[Range<usize>] = if watch_active {
+            scratch.dirty_spans.as_slice()
+        } else {
+            scratch.merged.as_slice()
+        };
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors && !scan_spans.is_empty() {
+            let total_scanned: u64 = scan_spans.iter().map(|s| (s.end - s.start) as u64).sum();
             frame_time::count(Metric::TableScan, 1);
             frame_time::count(Metric::RecordLoads, 1);
             frame_time::count(Metric::TableEntriesScanned, total_scanned);
@@ -1397,14 +1551,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let step = Self::step(heap.kind);
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG;
         let cz_skip = super::cleared_zero_skip_enabled();
-        {
+        if !scan_spans.is_empty() {
             let (mirrored, pending) = (heap.mirrored.borrow(), heap.pending_mirror.borrow());
             let (slot_views, cleared_zero) = (heap.slot_has_views.borrow(), heap.cleared_zero.borrow());
             let foreign_miss = self.foreign_miss.borrow();
             let mut resource_versions = None;
             let mut stamps = mirrored.cursor();
             let has_pending = !pending.is_empty();
-            for span in &scratch.merged {
+            for span in scan_spans {
                 for index in span.start..span.end {
                     // SAFETY: `records_readable` covers the live heap and `index < heap.count`.
                     let record = unsafe { record_loaded(heap.start + index as u64 * step) };
@@ -1452,6 +1606,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             *batch_all_covered = false;
             return;
         };
+        #[cfg(target_os = "macos")]
+        if watch_active {
+            let post_deps = self.page_clean_deps(mark_deps);
+            let mut pw = heap.page_watch.borrow_mut();
+            pw.commit_clean(
+                post_deps,
+                &scratch.blocked,
+                &[],
+                |range| Self::classify_page_deps(heap, range),
+            );
+        }
         if !scratch.blocked.is_empty() { *batch_all_covered = false; }
         if record_clean {
             let mut ch = scratch.clean_heap_pool.pop().unwrap_or(CleanHeap {
@@ -4360,5 +4525,212 @@ mod tests {
             Some(stale_deps.resources + 1)
         );
         let _ = slots;
+    }
+
+    /// Proves adaptive per-16 KiB-page heap write-watch:
+    /// 1. Cold interior pages are skipped across submissions (zero rescan).
+    /// 2. A direct guest/host store to a cold page faults, marks dirty, and rescans immediately.
+    /// 3. `forget_resource` / `resources_epoch` invalidates resource-dependent pages while keeping
+    ///    resource-independent pages clean; pool remaps invalidate memory-dependent pages.
+    /// 4. `heap_write_watch = false` (`BAREMETAL_HEAP_WRITE_WATCH=0`) is a 100% no-op.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn heap_write_watch_skips_cold_pages_faults_on_store_invalidates_on_epoch_and_opts_out() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let page_bytes = baremetal_platform::mem::page_size();
+        let spp = page_bytes / 32; // 512 resource slots per 16 KiB page
+        let n = spp * 6; // 6 pages -> at least 4 strictly interior full pages
+
+        let mut backing = vec![0u8; 0x4_0000];
+        let pool = PoolInfo {
+            id: 91,
+            base: backing.as_mut_ptr() as usize,
+            len: backing.len(),
+            memory_entry: None,
+        };
+        let va_base = 0x7900_0000u64;
+
+        let make_host = |watch_on: bool, slots: &mut [[u32; 8]]| {
+            let mut host = NativeHost::new(Recording::default());
+            host.dense_entries = true;
+            host.fast_buffers = true;
+            host.record_loads = true;
+            host.cache_mirrors = true;
+            host.table_clean = true;
+            host.table_ranges = true;
+            host.descriptor_batch = Mode::On;
+            host.guest_mode = PrepMode::On;
+            host.quick_run = quick_run::Switch::new(PrepMode::On);
+            host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+            host.heap_write_watch = watch_on;
+            host.memory.mapped(va_base as usize, backing.len(), &pool, 0);
+            host.refresh_spans();
+            let start = slots.as_mut_ptr() as u64;
+            let heap = host.heap(HeapKind::Resource, start, slots.len()).unwrap();
+            heap.records.set(crate::native::list::Records::Owned);
+            (host, heap, start)
+        };
+
+        let mut slots = vec![[0u32; 8]; n];
+        let (host, heap, start) = make_host(true, &mut slots);
+
+        // Compute interior page slot boundaries matching `HeapPages::register`.
+        let watch_base = ((start as usize) + page_bytes - 1) & !(page_bytes - 1);
+        let first_interior = (watch_base - start as usize) / 32;
+        // Page 0 (slots `first_interior..+spp`): CBV only (has_mem_dep=true, has_res_dep=false).
+        // Page 1 (slots `first_interior+spp..+2*spp`): texture SRV (has_res_dep=true).
+        // Page 2 (slots `first_interior+2*spp..+3*spp`): empty (has_mem_dep=false, has_res_dep=false).
+        let p0_slot = first_interior + 4;
+        let p1_slot = first_interior + spp + 4;
+        let p2_slot = first_interior + 2 * spp + 4;
+
+        let tex = Rc::new(901usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        host.register_texture(tex_key, &tex);
+        record(start + p0_slot as u64 * 32, View::Constant(va_base + 0x100, 256));
+        record(start + p1_slot as u64 * 32, View::Shader(tex_key, None));
+
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, n)],
+                ..Binding::default()
+            }),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        // Submit 1: registers watch, arms cold interior pages, scans full heap, marks pages clean.
+        host.batch_scanned_slots.set(0);
+        host.page_watch_skipped_slots.set(0);
+        {
+            let _prep = host.clean_tables.begin(true);
+            let _check = host.batch_tables(&[&list]);
+        }
+        assert!(heap.page_watch.borrow().is_registered());
+        let clean_after_1 = heap.page_watch.borrow().clean_page_count();
+        assert!(clean_after_1 >= 4, "expected >=4 clean interior pages, got {clean_after_1}");
+        assert_eq!(host.batch_scanned_slots.get(), n as u64);
+        assert!(heap.mirrored.borrow().contains_key(&p0_slot));
+        assert!(heap.mirrored.borrow().contains_key(&p1_slot));
+
+        // Submit 2: all interior cold pages MUST be skipped without rescanning!
+        host.batch_scanned_slots.set(0);
+        host.page_watch_skipped_slots.set(0);
+        {
+            let _prep = host.clean_tables.begin(true);
+            let _check = host.batch_tables(&[&list]);
+        }
+        assert_eq!(
+            host.page_watch_skipped_slots.get(),
+            (clean_after_1 * spp) as u64,
+            "every clean interior page must be skipped"
+        );
+        assert_eq!(
+            host.batch_scanned_slots.get(),
+            (n - clean_after_1 * spp) as u64,
+            "only unaligned edge slots (if any) may be scanned"
+        );
+
+        // Guest/host store directly into cold page 2 faults, marks page 2 dirty -> Submit 3 scans
+        // page 2 immediately and mirrors the new CBV while keeping other cold pages skipped!
+        record(start + p2_slot as u64 * 32, View::Constant(va_base + 0x400, 512));
+        host.batch_scanned_slots.set(0);
+        host.page_watch_skipped_slots.set(0);
+        {
+            let _prep = host.clean_tables.begin(true);
+            let _check = host.batch_tables(&[&list]);
+        }
+        assert!(
+            heap.mirrored.borrow().contains_key(&p2_slot),
+            "store to cold page must fault and be mirrored on next submit"
+        );
+        assert_eq!(
+            host.page_watch_skipped_slots.get(),
+            ((clean_after_1 - 1) * spp) as u64,
+            "untouched cold pages must stay skipped when one page faults"
+        );
+
+        // `forget_resource(tex_key)` bumps `resources_epoch`: page 1 (`has_res_dep == true`) must
+        // be rescanned while page 0 (`Constant` only, `has_res_dep == false`) stays clean!
+        host.forget_resource(tex_key);
+        host.batch_scanned_slots.set(0);
+        host.page_watch_skipped_slots.set(0);
+        {
+            let _prep = host.clean_tables.begin(true);
+            let _check = host.batch_tables(&[&list]);
+        }
+        assert!(
+            !heap.mirrored.borrow().contains_key(&p1_slot),
+            "forget_resource must invalidate resource-dependent page 1"
+        );
+        assert!(
+            host.page_watch_skipped_slots.get() >= spp as u64,
+            "resource-independent page 0 must stay clean across resources_epoch bump"
+        );
+
+        // Selective pool unmap + `refresh_spans()` + `follow_title_pages()` invalidates page 0
+        // (whose CBV overlaps `va_base`) and re-mirrors `p0_slot` as unmapped while untouched pages stay clean.
+        host.memory.unmapped(va_base as usize, 65536);
+        host.refresh_spans();
+        host.follow_title_pages();
+        assert!(
+            heap.unmapped.borrow().contains_key(&p0_slot),
+            "follow_title_pages must invalidate page 0 and re-mirror p0_slot as unmapped"
+        );
+        host.batch_scanned_slots.set(0);
+        {
+            let _prep = host.clean_tables.begin(true);
+            let _check = host.batch_tables(&[&list]);
+        }
+        assert!(
+            host.batch_scanned_slots.get() >= spp as u64,
+            "selective invalidation on page 0 must rescan page 0"
+        );
+
+        // Non-selective remap raising `mem_dep_floor` invalidates `has_mem_dep == true` pages.
+        let floor_before = host.mem_dep_floor.get();
+        let next_gen = host.memory.generation() + 1;
+        host.mem_dep_floor.set(next_gen);
+        assert_ne!(host.mem_dep_floor.get(), floor_before);
+        host.batch_scanned_slots.set(0);
+        {
+            let _prep = host.clean_tables.begin(true);
+            let _check = host.batch_tables(&[&list]);
+        }
+        assert!(
+            host.batch_scanned_slots.get() >= spp as u64,
+            "raising mem_dep_floor must invalidate memory-dependent pages"
+        );
+
+        // Opt-out (`heap_write_watch = false`, i.e. `BAREMETAL_HEAP_WRITE_WATCH=0`) is a 100% no-op.
+        let mut slots_off = vec![[0u32; 8]; n];
+        let (host_off, heap_off, _) = make_host(false, &mut slots_off);
+        let mut list_off = NativeList::default();
+        list_off.set_heaps(Some(&heap_off), None);
+        list_off.set_compute_pipeline(&pso);
+        list_off.set_compute_root_table(0, &heap_off, 0);
+        list_off.dispatch(1, 1, 1).unwrap();
+        for _ in 0..2 {
+            host_off.batch_scanned_slots.set(0);
+            host_off.page_watch_skipped_slots.set(0);
+            let _prep = host_off.clean_tables.begin(true);
+            let _check = host_off.batch_tables(&[&list_off]);
+            assert!(!heap_off.page_watch.borrow().is_registered(), "opt-out must never register watch");
+            assert_eq!(host_off.page_watch_skipped_slots.get(), 0);
+            assert_eq!(host_off.batch_scanned_slots.get(), n as u64);
+        }
+
+        crate::descriptor::forget(tex_key);
+        drop(host);
+        drop(host_off);
+        let _ = (slots, slots_off, backing);
     }
 }

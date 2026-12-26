@@ -25,13 +25,29 @@
 //! read-write memory (the device's view calls write them, as the title does), and the page around
 //! a record is the record's page.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAction {
+    sa_sigaction: usize,
+    sa_mask: u32,
+    sa_flags: i32,
+}
 
 unsafe extern "C" {
-    fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
 }
 const READ: i32 = 1;
 const READ_WRITE: i32 = 3;
+const SIGBUS: i32 = 10;
+const SIGSEGV: i32 = 11;
+const SA_SIGINFO: i32 = 0x40;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 
 /// `mprotect`, which only returns a status (nothing to allocate in a signal handler).
 ///
@@ -309,6 +325,372 @@ pub fn sites() -> (Vec<(u64, u64)>, u64) {
     (SITES_SEEN.sorted(), SITES_SEEN.overflow())
 }
 
+// ---------------------------------------------------------------------------
+// Per-16 KiB-page descriptor heap write-watch
+// ---------------------------------------------------------------------------
+
+/// Maximum number of descriptor heaps watched simultaneously.
+const MAX_HEAP_WATCHES: usize = 64;
+
+const SLOT_EMPTY: u8 = 0;
+const SLOT_BUSY: u8 = 1;
+const SLOT_ACTIVE: u8 = 2;
+
+struct HeapSlot {
+    state: AtomicU8,
+    base: AtomicUsize,
+    end: AtomicUsize,
+    page_shift: AtomicU32,
+    dirty_ptr: AtomicPtr<AtomicU64>,
+    armed_ptr: AtomicPtr<AtomicU64>,
+}
+
+impl HeapSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_EMPTY),
+            base: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+            page_shift: AtomicU32::new(0),
+            dirty_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            armed_ptr: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+}
+
+struct SyncPrev(UnsafeCell<SigAction>);
+// SAFETY: written once inside `SIGNAL_ONCE` before installing our handler; read-only afterwards.
+unsafe impl Sync for SyncPrev {}
+
+impl SyncPrev {
+    const fn new() -> Self {
+        Self(UnsafeCell::new(SigAction {
+            sa_sigaction: SIG_DFL,
+            sa_mask: 0,
+            sa_flags: 0,
+        }))
+    }
+}
+
+static HEAP_SLOTS: [HeapSlot; MAX_HEAP_WATCHES] = [const { HeapSlot::new() }; MAX_HEAP_WATCHES];
+static HEAP_WATCH_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static HEAP_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SIGNAL_ONCE: std::sync::Once = std::sync::Once::new();
+static PREV_SIGBUS: SyncPrev = SyncPrev::new();
+static PREV_SIGSEGV: SyncPrev = SyncPrev::new();
+
+#[inline]
+fn wait_in_flight_zero(max_spins: usize) -> bool {
+    for _ in 0..max_spins {
+        if IN_FLIGHT.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    IN_FLIGHT.load(Ordering::Acquire) == 0
+}
+
+unsafe extern "C" fn heap_signal_handler(sig: i32, si: *mut c_void, uctx: *mut c_void) {
+    // SAFETY: called by kernel on SIGBUS / SIGSEGV with POSIX siginfo_t + ucontext_t.
+    let handled = unsafe {
+        if !si.is_null() {
+            #[cfg(target_arch = "aarch64")]
+            let (is_write, pc) = if !uctx.is_null() {
+                let mctx = *(uctx as *const u8).add(48).cast::<*const u8>();
+                if !mctx.is_null() {
+                    let esr = *mctx.add(8).cast::<u32>();
+                    let pc = *mctx.add(272).cast::<u64>() as usize;
+                    ((esr & 0x40) != 0, pc)
+                } else {
+                    (true, 0)
+                }
+            } else {
+                (true, 0)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (is_write, pc) = (true, 0usize);
+
+            let addr = *(si as *const u8).add(24).cast::<usize>();
+            if is_write && HEAP_WATCH_ACTIVE.load(Ordering::Acquire) != 0 {
+                IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+                let mut hit = false;
+                for slot in &HEAP_SLOTS {
+                    if slot.state.load(Ordering::Acquire) != SLOT_ACTIVE {
+                        continue;
+                    }
+                    let base = slot.base.load(Ordering::Relaxed);
+                    let end = slot.end.load(Ordering::Relaxed);
+                    if addr >= base && addr < end {
+                        let shift = slot.page_shift.load(Ordering::Relaxed);
+                        let page_idx = (addr - base) >> shift;
+                        let word = page_idx >> 6;
+                        let bit = 1u64 << (page_idx & 63);
+                        let armed_ptr = slot.armed_ptr.load(Ordering::Relaxed);
+                        if (*armed_ptr.add(word)).load(Ordering::Acquire) & bit != 0 {
+                            let dirty_ptr = slot.dirty_ptr.load(Ordering::Relaxed);
+                            // Set dirty BEFORE reopening so no store commits while dirty == 0.
+                            (*dirty_ptr.add(word)).fetch_or(bit, Ordering::Release);
+                            let page_addr = base + (page_idx << shift);
+                            set(page_addr, 1usize << shift, READ_WRITE);
+                            hit = true;
+                        }
+                        break;
+                    }
+                }
+                IN_FLIGHT.fetch_sub(1, Ordering::Release);
+                if hit {
+                    if active() {
+                        let _ = on_write_fault(addr, pc);
+                    }
+                    true
+                } else {
+                    active() && on_write_fault(addr, pc)
+                }
+            } else {
+                is_write && active() && on_write_fault(addr, pc)
+            }
+        } else {
+            false
+        }
+    };
+    if handled {
+        return;
+    }
+    // Not ours: chain to the previous handler (e.g. `baremetal-recomp`'s `rt_host.c:on_fault`).
+    // SAFETY: `PREV_SIG*` was populated before our handler was installed.
+    unsafe {
+        let prev = match sig {
+            SIGBUS => *PREV_SIGBUS.0.get(),
+            SIGSEGV => *PREV_SIGSEGV.0.get(),
+            _ => return,
+        };
+        if prev.sa_flags & SA_SIGINFO != 0 && prev.sa_sigaction != SIG_DFL && prev.sa_sigaction != SIG_IGN {
+            let f: unsafe extern "C" fn(i32, *mut c_void, *mut c_void) =
+                std::mem::transmute(prev.sa_sigaction);
+            f(sig, si, uctx);
+        } else if prev.sa_sigaction == SIG_IGN {
+        } else if prev.sa_sigaction == SIG_DFL {
+            sigaction(sig, &prev, std::ptr::null_mut());
+        } else {
+            let f: unsafe extern "C" fn(i32) = std::mem::transmute(prev.sa_sigaction);
+            f(sig);
+        }
+    }
+}
+
+fn ensure_signal_handler() {
+    SIGNAL_ONCE.call_once(|| {
+        let sa = SigAction {
+            sa_sigaction: heap_signal_handler as *const () as usize,
+            sa_mask: 0,
+            sa_flags: SA_SIGINFO,
+        };
+        // Read previous actions BEFORE installing ours so no concurrent signal sees stale PREV.
+        // SAFETY: valid POSIX sigaction pointers.
+        unsafe {
+            sigaction(SIGBUS, std::ptr::null(), PREV_SIGBUS.0.get());
+            sigaction(SIGSEGV, std::ptr::null(), PREV_SIGSEGV.0.get());
+            fence(Ordering::Release);
+            sigaction(SIGBUS, &sa, std::ptr::null_mut());
+            sigaction(SIGSEGV, &sa, std::ptr::null_mut());
+        }
+    });
+}
+
+/// Signal-safe per-page write-watch covering the strictly interior full host pages of one
+/// descriptor heap. Dropping `HeapPages` restores `PROT_READ | PROT_WRITE` on all armed pages and
+/// waits for any in-flight signal handler to exit before freeing its bitsets.
+pub struct HeapPages {
+    slot: usize,
+    base: usize,
+    page_size: usize,
+    num_pages: usize,
+    dirty: Box<[AtomicU64]>,
+    armed: Box<[AtomicU64]>,
+}
+
+impl HeapPages {
+    /// Registers strictly interior full pages inside `[start, start + len)`.
+    /// Returns `None` if no full page fits inside the range or all watch slots are occupied.
+    pub fn register(start: usize, len: usize) -> Option<Self> {
+        let page_size = crate::mem::page_size();
+        if !page_size.is_power_of_two() || page_size == 0 {
+            return None;
+        }
+        let end_raw = start.checked_add(len)?;
+        let base = start.checked_add(page_size - 1)? & !(page_size - 1);
+        let end = end_raw & !(page_size - 1);
+        if base >= end {
+            return None;
+        }
+        let num_pages = (end - base) / page_size;
+        let words = num_pages.div_ceil(64);
+        let dirty: Box<[AtomicU64]> = (0..words).map(|_| AtomicU64::new(u64::MAX)).collect();
+        let armed: Box<[AtomicU64]> = (0..words).map(|_| AtomicU64::new(0)).collect();
+
+        ensure_signal_handler();
+
+        let _guard = HEAP_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let slot_idx = HEAP_SLOTS
+            .iter()
+            .position(|s| s.state.load(Ordering::Relaxed) == SLOT_EMPTY)?;
+        let slot = &HEAP_SLOTS[slot_idx];
+        slot.state.store(SLOT_BUSY, Ordering::Relaxed);
+        fence(Ordering::Release);
+        slot.base.store(base, Ordering::Relaxed);
+        slot.end.store(end, Ordering::Relaxed);
+        slot.page_shift.store(page_size.trailing_zeros(), Ordering::Relaxed);
+        slot.dirty_ptr.store(dirty.as_ptr() as *mut AtomicU64, Ordering::Relaxed);
+        slot.armed_ptr.store(armed.as_ptr() as *mut AtomicU64, Ordering::Relaxed);
+        HEAP_WATCH_ACTIVE.fetch_add(1, Ordering::Release);
+        slot.state.store(SLOT_ACTIVE, Ordering::Release);
+
+        Some(Self {
+            slot: slot_idx,
+            base,
+            page_size,
+            num_pages,
+            dirty,
+            armed,
+        })
+    }
+
+    #[inline]
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    #[inline]
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    #[inline]
+    pub fn num_pages(&self) -> usize {
+        self.num_pages
+    }
+
+    #[inline]
+    pub fn is_dirty(&self, page_idx: usize) -> bool {
+        debug_assert!(page_idx < self.num_pages);
+        (self.dirty[page_idx >> 6].load(Ordering::Acquire) & (1u64 << (page_idx & 63))) != 0
+    }
+
+    #[inline]
+    pub fn is_armed(&self, page_idx: usize) -> bool {
+        debug_assert!(page_idx < self.num_pages);
+        (self.armed[page_idx >> 6].load(Ordering::Acquire) & (1u64 << (page_idx & 63))) != 0
+    }
+
+    #[inline]
+    pub fn mark_dirty(&self, page_idx: usize) {
+        if page_idx < self.num_pages {
+            self.dirty[page_idx >> 6].fetch_or(1u64 << (page_idx & 63), Ordering::Release);
+        }
+    }
+
+    /// Clears `armed` on a page that already faulted (`is_dirty() == true`), once no signal
+    /// handler is in flight. Returns `true` if the page is now unarmed.
+    pub fn reclaim_faulted(&self, page_idx: usize) -> bool {
+        debug_assert!(page_idx < self.num_pages);
+        if !self.is_armed(page_idx) {
+            return true;
+        }
+        if !self.is_dirty(page_idx) {
+            return false;
+        }
+        if !wait_in_flight_zero(256) {
+            return false;
+        }
+        self.armed[page_idx >> 6].fetch_and(!(1u64 << (page_idx & 63)), Ordering::Release);
+        true
+    }
+
+    /// Arms a contiguous run of currently-unarmed pages `[first_page .. first_page + count)`
+    /// with a single `mprotect(PROT_READ)` call.
+    ///
+    /// Strictly enforces: `IN_FLIGHT == 0` -> clear `dirty` -> set `armed` -> `mprotect(PROT_READ)`.
+    /// Returns `false` (leaving all pages dirty and unarmed) if any handler is in flight or
+    /// `mprotect` fails.
+    pub fn arm_range(&self, first_page: usize, count: usize) -> bool {
+        if count == 0 || first_page + count > self.num_pages {
+            return false;
+        }
+        if !wait_in_flight_zero(1024) {
+            return false;
+        }
+        for p in first_page..first_page + count {
+            let bit = 1u64 << (p & 63);
+            self.dirty[p >> 6].fetch_and(!bit, Ordering::SeqCst);
+            self.armed[p >> 6].fetch_or(bit, Ordering::Release);
+        }
+        let addr = self.base + first_page * self.page_size;
+        let len = count * self.page_size;
+        // SAFETY: strictly interior pages owned by the caller's read-write descriptor heap;
+        // `HEAP_SLOTS[self.slot]` is active and `armed` is published before `mprotect`.
+        if unsafe { set(addr, len, READ) } {
+            true
+        } else {
+            // Fail closed: mark dirty and disarm.
+            for p in first_page..first_page + count {
+                let bit = 1u64 << (p & 63);
+                self.dirty[p >> 6].fetch_or(bit, Ordering::Release);
+            }
+            // SAFETY: restoring RW on pages this watch owns after a failed `PROT_READ` call.
+            let _ = unsafe { set(addr, len, READ_WRITE) };
+            while !wait_in_flight_zero(1024) {}
+            for p in first_page..first_page + count {
+                let bit = 1u64 << (p & 63);
+                self.armed[p >> 6].fetch_and(!bit, Ordering::Release);
+            }
+            false
+        }
+    }
+
+    /// Restores `PROT_READ | PROT_WRITE` on every armed page of this heap.
+    pub fn disarm_all(&self) {
+        let mut p = 0;
+        while p < self.num_pages {
+            if !self.is_armed(p) {
+                p += 1;
+                continue;
+            }
+            let start = p;
+            while p < self.num_pages && self.is_armed(p) {
+                p += 1;
+            }
+            let addr = self.base + start * self.page_size;
+            let len = (p - start) * self.page_size;
+            // SAFETY: restoring RW on pages this watch made read-only.
+            unsafe { set(addr, len, READ_WRITE) };
+            for q in start..p {
+                self.dirty[q >> 6].fetch_or(1u64 << (q & 63), Ordering::Release);
+            }
+        }
+        while !wait_in_flight_zero(1024) {}
+        for word in self.armed.iter() {
+            word.store(0, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for HeapPages {
+    fn drop(&mut self) {
+        self.disarm_all();
+        let _guard = HEAP_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &HEAP_SLOTS[self.slot];
+        slot.state.store(SLOT_BUSY, Ordering::Release);
+        while !wait_in_flight_zero(1024) {}
+        slot.base.store(0, Ordering::Relaxed);
+        slot.end.store(0, Ordering::Relaxed);
+        slot.dirty_ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+        slot.armed_ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+        HEAP_WATCH_ACTIVE.fetch_sub(1, Ordering::Release);
+        slot.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +808,102 @@ mod tests {
             assert_eq!(a[..na], [(0x10_0000, 0x10_0040)]);
             assert_eq!(nb, 0, "the other table is still being written");
         });
+    }
+
+    #[test]
+    fn heap_pages_arm_fault_rearm_and_concurrent_stores() {
+        let page = crate::mem::page_size();
+        // Allocate 6 pages via aligned Vec so at least 4 interior pages exist.
+        let mut buf = vec![0u8; page * 6];
+        let start = buf.as_mut_ptr() as usize;
+        let len = buf.len();
+        let watch = HeapPages::register(start, len).expect("must have interior pages");
+        assert!(watch.num_pages() >= 4);
+        assert_eq!(watch.base() % page, 0);
+        assert!(watch.base() >= start);
+        assert!(watch.base() + watch.num_pages() * page <= start + len);
+
+        // Freshly registered pages start dirty and unarmed.
+        for p in 0..watch.num_pages() {
+            assert!(watch.is_dirty(p));
+            assert!(!watch.is_armed(p));
+        }
+
+        // Arm all pages: dirty clears, armed sets.
+        assert!(watch.arm_range(0, watch.num_pages()));
+        for p in 0..watch.num_pages() {
+            assert!(!watch.is_dirty(p));
+            assert!(watch.is_armed(p));
+        }
+
+        // Read from armed page does NOT fault or mark dirty.
+        let p1_addr = watch.base() + page;
+        // SAFETY: interior page inside `buf`.
+        assert_eq!(unsafe { *(p1_addr as *const u8) }, 0);
+        assert!(!watch.is_dirty(1));
+
+        // Write to page 1 faults -> marks dirty, reopens page 1 only, store succeeds!
+        // SAFETY: interior page inside `buf`.
+        unsafe { *(p1_addr as *mut u64) = 0xDEAD_BEEF_CAFE_BABEu64 };
+        assert!(watch.is_dirty(1), "write to armed page must mark dirty");
+        assert!(!watch.is_dirty(0), "untouched page 0 must stay clean");
+        assert!(!watch.is_dirty(2), "untouched page 2 must stay clean");
+        // SAFETY: interior page inside `buf`.
+        assert_eq!(unsafe { *(p1_addr as *const u64) }, 0xDEAD_BEEF_CAFE_BABEu64);
+
+        // Reclaim faulted page 1 and re-arm it; next write must fault again.
+        assert!(watch.reclaim_faulted(1));
+        assert!(!watch.is_armed(1));
+        assert!(watch.arm_range(1, 1));
+        assert!(!watch.is_dirty(1));
+        assert!(watch.is_armed(1));
+        // SAFETY: interior page inside `buf`.
+        unsafe { *(p1_addr as *mut u64) = 0x1122_3344_5566_7788u64 };
+        assert!(watch.is_dirty(1));
+        // SAFETY: interior page inside `buf`.
+        assert_eq!(unsafe { *(p1_addr as *const u64) }, 0x1122_3344_5566_7788u64);
+
+        // Concurrent multi-threaded writes into the same armed page 2 all succeed cleanly.
+        let p2_addr = watch.base() + 2 * page;
+        assert!(!watch.is_dirty(2));
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                s.spawn(move || {
+                    for i in 0..64usize {
+                        let ptr = (p2_addr + (t * 64 + i) * 8) as *mut u64;
+                        // SAFETY: disjoint 8-byte slots inside page 2 of `buf`.
+                        unsafe { ptr.write_volatile(((t as u64) << 32) | i as u64) };
+                    }
+                });
+            }
+        });
+        assert!(watch.is_dirty(2));
+        for t in 0..4usize {
+            for i in 0..64usize {
+                let ptr = (p2_addr + (t * 64 + i) * 8) as *const u64;
+                // SAFETY: inside page 2 of `buf`.
+                assert_eq!(unsafe { ptr.read_volatile() }, ((t as u64) << 32) | i as u64);
+            }
+        }
+
+        // Drop restores RW on all remaining armed pages (e.g. page 0 and page 3).
+        let p0_addr = watch.base();
+        let p3_addr = watch.base() + 3 * page;
+        drop(watch);
+        // SAFETY: inside `buf`; pages must be RW after drop.
+        unsafe {
+            *(p0_addr as *mut u64) = 0xAAAA;
+            *(p3_addr as *mut u64) = 0xBBBB;
+        }
+        // SAFETY: `p0_addr` and `p3_addr` are interior pages inside `buf`.
+        assert_eq!(unsafe { *(p0_addr as *const u64) }, 0xAAAA);
+        // SAFETY: `p3_addr` is an interior page inside `buf`.
+        assert_eq!(unsafe { *(p3_addr as *const u64) }, 0xBBBB);
+    }
+
+    #[test]
+    fn heap_pages_subpage_range_returns_none() {
+        let mut small = [0u8; 256];
+        assert!(HeapPages::register(small.as_mut_ptr() as usize, small.len()).is_none());
     }
 }

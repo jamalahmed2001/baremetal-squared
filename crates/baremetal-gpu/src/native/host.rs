@@ -443,7 +443,7 @@ mod quick_run;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
-mod table_clean;
+pub(super) mod table_clean;
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
@@ -602,6 +602,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    #[cfg(test)]
+    count_quick_calls: Cell<u64>,
+    #[cfg(test)]
+    batch_scanned_slots: Cell<u64>,
+    #[cfg(test)]
+    page_watch_skipped_slots: Cell<u64>,
     quick_buffer_cleanup: mirror_cache::PrepMode,
     quick_run: quick_run::Switch,
     remirror_fast: quick_run::Switch,
@@ -619,6 +625,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
+    /// `BAREMETAL_HEAP_WRITE_WATCH` (default ON; `0` disables): per-16 KiB-page write-watch.
+    pub(super) heap_write_watch: bool,
     clean_tables: table_clean::CleanTables,
     note_written_memo: super::command_verify::PrepMode,
     note_written_fast: super::command_verify::PrepMode,
@@ -2283,6 +2291,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             entry_missed: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            #[cfg(test)]
+            count_quick_calls: Cell::new(0),
+            #[cfg(test)]
+            batch_scanned_slots: Cell::new(0),
+            #[cfg(test)]
+            page_watch_skipped_slots: Cell::new(0),
             quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
             quick_run: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_RUN)),
             remirror_fast: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::REMIRROR_FAST)),
@@ -2303,6 +2317,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_pool_mru: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
+            heap_write_watch: std::env::var("BAREMETAL_HEAP_WRITE_WATCH").as_deref() != Ok("0"),
             clean_tables: Default::default(),
             note_written_memo: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_MEMO),
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),
@@ -4097,6 +4112,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for (index, addr, len, was, now) in moved {
                 #[cfg(test)]
                 FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
+                heap.invalidate_page_watch_slot(index);
                 if Self::invalidate_mem_stamp(&mut heap.mirrored.borrow_mut(), index) {
                     self.bump_image_mirrored_ver();
                 }
@@ -4346,6 +4362,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // A cleared entry's stamp may be the one a covered key was given.
                 heap.mirrored.borrow_mut().remove(&index);
                 heap.pending_mirror.borrow_mut().remove(&index);
+                heap.invalidate_page_watch_slot(index);
                 handles.push(heap.start + index as u64 * step);
             }
         }
@@ -4372,6 +4389,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         heap.mirrored.borrow_mut().remove(&index);
         heap.pending_mirror.borrow_mut().remove(&index);
+        heap.invalidate_page_watch_slot(index);
         self.bump_image_mirrored_ver();
         self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
     }
@@ -4599,6 +4617,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
             // Fresh Metal heaps are zeroed, so every slot starts known-cleared.
             cleared_zero: RefCell::new(vec![u64::MAX; count.div_ceil(64)]),
+            side_table_nonzero: RefCell::new(vec![0; count.div_ceil(64)]),
+            page_watch: Default::default(),
             used: Default::default(),
             typed_pending: RefCell::new(super::list::PendingTyped::new(
                 self.descriptor_batch != descriptor_batch::Mode::Off,
@@ -4696,7 +4716,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.clean_tables.invalidate(start, 0, usize::MAX);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
-            if h.start == start { h.records.set(super::list::Records::Released); }
+            if h.start == start {
+                h.records.set(super::list::Records::Released);
+                h.page_watch.borrow_mut().disarm();
+            }
             h.start != start
         });
     }
@@ -4994,45 +5017,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.release_resource_inner(key, false);
     }
 
-    /// Whether `heap`'s companion side tables (`addresses`, `strides`, `sampler_words`) are absent
-    /// or already zero at `index` (safe to mark `cleared_zero` without touching GPU-shared pages).
-    fn side_tables_zeroed(heap: &NativeHeap<B>, index: usize) -> bool {
+    /// Zeroes `heap`'s companion side tables (`addresses`, `strides`, `sampler_words`) at `index`
+    /// only when `side_table_nonzero[index]` is set, clearing the bit.
+    fn zero_side_tables_if_nonzero(heap: &NativeHeap<B>, index: usize) {
+        if !heap.take_side_table_nonzero(index) {
+            return;
+        }
         if let Some(pages) = heap.addresses.borrow().as_ref() {
-            let at = 8 * index;
-            if (at + 8) * 4 > pages.byte_len() {
-                return false;
-            }
-            // SAFETY: `(at + 8) * 4 <= pages.byte_len()` inside dword-aligned `pages.buf`.
-            let words = unsafe { std::slice::from_raw_parts(pages.ptr().cast::<u32>().add(at), 8) };
-            if words != [0u32; 8] {
-                return false;
-            }
+            pages.write_at(8 * index, &[0; 8]);
         }
         if let Some(pages) = heap.strides.borrow().as_ref() {
-            let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
-            if index < nviews {
-                if (nviews + index + 1) * 4 > pages.byte_len() {
-                    return false;
-                }
-                // SAFETY: `(nviews + index + 1) * 4 <= pages.byte_len()` inside dword-aligned `pages.buf`.
-                let base = pages.ptr().cast::<u32>();
-                if unsafe { base.add(index).read() != 0 || base.add(nviews + index).read() != 0 } {
-                    return false;
-                }
-            }
+            Self::write_stride_words(pages, index, 0, 0);
         }
-        if let Some(pages) = heap.sampler_words.borrow().as_ref() {
-            let at = 4 * index;
-            if (at + 4) * 4 > pages.byte_len() {
-                return false;
-            }
-            // SAFETY: `(at + 4) * 4 <= pages.byte_len()` inside dword-aligned `pages.buf`.
-            let words = unsafe { std::slice::from_raw_parts(pages.ptr().cast::<u32>().add(at), 4) };
-            if words != [0u32; 4] {
-                return false;
-            }
+        if heap.kind == HeapKind::Sampler
+            && let Some(pages) = heap.sampler_words.borrow().as_ref()
+        {
+            pages.write_at(4 * index, &[0; 4]);
         }
-        true
     }
 
     /// Eviction can revive an unchanged record; final release waits for a replacement.
@@ -5078,11 +5079,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.pending_mirror.borrow_mut().remove(&index);
                     heap.title_views.borrow_mut().remove(&index);
                     heap.typed_pending.borrow_mut().set(index, false, false);
+                    Self::forget_views(heap, index);
                     self.clean_tables.invalidate(heap.start, index, index + 1);
+                    heap.invalidate_page_watch_slot(index);
                     self.backend.clear_entry(&heap.heap, index);
-                    if !heap.slot_has_views(index) && Self::side_tables_zeroed(heap, index) {
-                        heap.set_cleared_zero(index);
-                    }
+                    Self::zero_side_tables_if_nonzero(heap, index);
+                    heap.set_cleared_zero(index);
                     self.cleared.set(self.cleared.get() + 1);
                 }
                 // Reconcile the cleared slots into the backend's completion queue now so an idle
@@ -5120,10 +5122,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if remirror {
                     heap.mirrored.borrow_mut().remove(&index);
                     heap.pending_mirror.borrow_mut().remove(&index);
+                    heap.title_views.borrow_mut().remove(&index);
+                    Self::forget_views(heap, index);
+                    self.clean_tables.invalidate(heap.start, index, index + 1);
+                    heap.invalidate_page_watch_slot(index);
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 self.backend.clear_entry(&heap.heap, index);
-                if remirror && !heap.slot_has_views(index) && Self::side_tables_zeroed(heap, index) {
+                if remirror {
+                    Self::zero_side_tables_if_nonzero(heap, index);
                     heap.set_cleared_zero(index);
                 }
                 self.cleared.set(self.cleared.get() + 1);
@@ -5398,6 +5405,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
+        heap.invalidate_page_watch_slot(index);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
         let record = if readable {
@@ -5580,6 +5588,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     for (ci, (_, index, handle, readable, want)) in chunk.iter().enumerate() {
                         self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                        heap.invalidate_page_watch_slot(*index);
                         let (record, guest) = if *readable {
                             if guest_heap && *index < heap.count {
                                 if (match_mask & (1u64 << ci)) == 0 {
@@ -5940,8 +5949,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let images = heap.images.borrow();
         let mut slot_views = heap.slot_has_views.borrow_mut();
         let mut cleared_zero = heap.cleared_zero.borrow_mut();
+        let mut side_nonzero = heap.side_table_nonzero.borrow_mut();
         let addresses = heap.addresses.borrow();
         let strides = heap.strides.borrow();
+        let cz_skip = cleared_zero_skip_enabled();
         let mut foreign_miss = None;
         let mut had_image = false;
         let mut miss_foreign = 0u64;
@@ -5966,9 +5977,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let already_zeroed = cleared_zero
                 .get(word_idx)
                 .is_some_and(|&word| (word & bit) != 0);
-            // Match `quick_run.rs`: skip redundant GPU-shared volatile zero writes only when
-            // the slot was cleanly unstamped, had no auxiliary views, and was already `cleared_zero`.
-            if !(old_stamp.is_none() && already_zeroed && !slot_has_views) {
+            // Skip redundant GPU-shared volatile zero writes when cleanly `cleared_zero` OR when
+            // `side_table_nonzero` proves the side tables are already zero at `index`.
+            if !(old_stamp.is_none() && already_zeroed && !slot_has_views)
+                && side_nonzero
+                    .get(word_idx)
+                    .is_some_and(|&word| (word & bit) != 0)
+            {
+                side_nonzero[word_idx] &= !bit;
                 if let Some(pages) = addresses.as_deref() {
                     pages.write_at(8 * index, &[0; 8]);
                 }
@@ -5983,7 +5999,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cleared_zero[word_idx] |= bit;
             }
             if matches!(kind, Quick::Nothing { kind: Nothing::Foreign, .. }) {
-                if ForeignMissCache::is_cacheable(&record) {
+                // `will_set_cz` is always true here (Empty/Foreign + `slot_views` cleared above):
+                // match `quick_run.rs` by skipping `ForeignMissCache::insert` when `cz_skip` is on.
+                if !cz_skip && ForeignMissCache::is_cacheable(&record) {
                     foreign_miss
                         .get_or_insert_with(|| self.foreign_miss.borrow_mut())
                         .insert(&record);
@@ -5993,7 +6011,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 miss_empty += 1;
             }
         }
-        drop((mirrored, images, slot_views, cleared_zero, addresses, strides, foreign_miss));
+        drop((
+            mirrored,
+            images,
+            slot_views,
+            cleared_zero,
+            side_nonzero,
+            addresses,
+            strides,
+            foreign_miss,
+        ));
         if had_image {
             self.bump_image_mirrored_ver();
         }
@@ -7808,9 +7835,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let view = views.get(record).ok();
                 (self.address_words(view), self.stride_word(view))
             });
-            if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
-            // No texture view takes this path: no minimum LOD clamp.
-            if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0); }
+            let nz = address != [0; 8] || stride != 0;
+            if nz || heap.take_side_table_nonzero(index) {
+                if nz {
+                    heap.set_side_table_nonzero(index);
+                }
+                if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
+                // No texture view takes this path: no minimum LOD clamp.
+                if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0); }
+            }
         };
         match quick {
             Quick::General | Quick::Cached(_) | Quick::VerifyForeign => None,
@@ -7839,7 +7872,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             Quick::Buffer { addr, size, key, constant, words } => {
                 self.forget_released();
+                let hits_before = self.entry_hits.get();
                 let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size, key, constant, words, epoch)?;
+                let entry_hit = self.entry_hits.get() != hits_before;
                 let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
                 // The stamp is replaced below: nothing between here and there can fail.
                 if !skip_cleanup { Self::forget_views(heap, index); }
@@ -7868,7 +7903,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
                 heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, key));
-                self.count_quick(record, None, constant);
+                if !entry_hit {
+                    self.count_quick(record, None, constant);
+                } else {
+                    #[cfg(test)]
+                    self.quick_mirrored.set(self.quick_mirrored.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::MirrorQuick, 1);
+                    }
+                }
                 Some(Ok(true))
             }
         }
@@ -7945,7 +7989,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The decode-cache miss counters of one quick mirror, as the general path counts them.
     fn count_quick(&self, record: [u8; 12], nothing: Option<Nothing>, constant: bool) {
         #[cfg(test)]
-        self.quick_mirrored.set(self.quick_mirrored.get() + 1);
+        {
+            self.quick_mirrored.set(self.quick_mirrored.get() + 1);
+            self.count_quick_calls.set(self.count_quick_calls.get() + 1);
+        }
         // Only cache non-empty foreign records: `[0; 12]` is always skipped by `record_is_zero`
         // before `ForeignMissCache` is ever consulted, so skipping it avoids RefCell churn and
         // table pollution.
@@ -8056,20 +8103,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Err(e) => (None, Nothing::of(e)),
             }
         };
-        if heap.kind == HeapKind::Resource
-            && let Some(addresses) = &*heap.addresses.borrow()
-        {
-            addresses.write_at(8 * index, &self.address_words(view.as_ref()));
-        }
-        if heap.kind == HeapKind::Resource
-            && let Some(strides) = &*heap.strides.borrow()
-        {
-            self.write_strides(strides, index, view.as_ref());
+        if heap.kind == HeapKind::Resource {
+            let addresses = heap.addresses.borrow();
+            let strides = heap.strides.borrow();
+            if addresses.is_some() || strides.is_some() {
+                let addr_words = if addresses.is_some() {
+                    self.address_words(view.as_ref())
+                } else {
+                    [0; 8]
+                };
+                let (stride_w, image_w) = if strides.is_some() {
+                    (
+                        self.stride_word(view.as_ref()),
+                        view.as_ref().map_or(0, |v| self.image_word(v)),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let nz = addr_words != [0; 8] || stride_w != 0 || image_w != 0;
+                if nz || heap.take_side_table_nonzero(index) {
+                    if nz {
+                        heap.set_side_table_nonzero(index);
+                    }
+                    if let Some(pages) = addresses.as_deref() {
+                        pages.write_at(8 * index, &addr_words);
+                    }
+                    if let Some(pages) = strides.as_deref() {
+                        Self::write_stride_words(pages, index, stride_w, image_w);
+                    }
+                }
+            }
         }
         if heap.kind == HeapKind::Sampler
             && let Some(sampler_words) = &*heap.sampler_words.borrow()
         {
-            sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
+            let words = Self::sampler_word_entry(view.as_ref());
+            let nz = words != [0; 4];
+            if nz || heap.take_side_table_nonzero(index) {
+                if nz {
+                    heap.set_side_table_nonzero(index);
+                }
+                sampler_words.write_at(4 * index, &words);
+            }
         }
         let Some(view) = view else {
             if matches!(nothing, Nothing::Empty | Nothing::Foreign) {
@@ -9972,13 +10047,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
     }
 
-    /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
-    /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
-    fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
-        let image = view.map_or(0, |v| self.image_word(v));
-        Self::write_stride_words(pages, index, self.stride_word(view), image);
-    }
-
     fn image_word(&self, view: &crate::descriptor::View) -> u32 {
         super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
     }
@@ -10010,7 +10078,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A stride, then image metadata, for every index a shader can compute.
         let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
         // Read in place, a chunk of the heap per lock of the view table (#13).
-        self.each_view(heap, |index, view| self.write_strides(&pages, index, Some(view)));
+        self.each_view(heap, |index, view| {
+            let stride = self.stride_word(Some(view));
+            let image = self.image_word(view);
+            if stride != 0 || image != 0 {
+                Self::write_stride_words(&pages, index, stride, image);
+                heap.set_side_table_nonzero(index);
+            }
+        });
         *heap.strides.borrow_mut() = Some(pages.clone());
         Ok(pages)
     }
@@ -10494,7 +10569,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let pages = Rc::new(Pages::new(&self.backend, heap.count.max(1) * 32)?);
         // Read in place, a chunk of the heap per lock of the view table (#13).
-        self.each_view(heap, |index, view| pages.write_at(8 * index, &self.address_words(Some(view))));
+        self.each_view(heap, |index, view| {
+            let words = self.address_words(Some(view));
+            if words != [0; 8] {
+                pages.write_at(8 * index, &words);
+                heap.set_side_table_nonzero(index);
+            }
+        });
         *heap.addresses.borrow_mut() = Some(pages.clone());
         Ok(pages)
     }
@@ -10530,6 +10611,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_index: Default::default(),
             slot_has_views: RefCell::default(),
             cleared_zero: RefCell::default(),
+            side_table_nonzero: RefCell::default(),
+            page_watch: Default::default(),
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
@@ -19350,7 +19433,11 @@ mod tests {
             1,
             "slots 0 (cleared_zero) and 1 (ForeignMissCache) must skip; only slot 2 runs once"
         );
-        assert!(h.foreign_miss_hit(&foreign_c));
+        assert_eq!(
+            h.foreign_miss_hit(&foreign_c),
+            !cleared_zero_skip_enabled(),
+            "foreign_miss skips insert when will_set_cz && cz_skip (matching quick_run.rs)"
+        );
         assert!(heap.is_cleared_zero(2));
 
         // Second pass over the exact same 3 slots: all 3 skip (0 quick mirrors).
@@ -19499,6 +19586,7 @@ mod tests {
                 sentinel_stride,
                 sentinel_image,
             );
+            heap.set_side_table_nonzero(slot);
         }
 
         // Slot 0: unstamped + cleared_zero=true (default on fresh heap) + !slot_has_views -> SKIPS writes.
@@ -19580,7 +19668,11 @@ mod tests {
                 .is_none_or(|&w| (w & (1u64 << 3)) == 0),
             "slot 3 slot_has_views bit must be cleared"
         );
-        assert!(h.foreign_miss_hit(&foreign_rec), "slot 1 foreign record must be cached");
+        assert_eq!(
+            h.foreign_miss_hit(&foreign_rec),
+            !cleared_zero_skip_enabled(),
+            "foreign_miss skips insert when will_set_cz && cz_skip (matching quick_run.rs)"
+        );
         let _ = slots;
     }
 
@@ -20868,6 +20960,128 @@ mod tests {
         assert!(host.resolve_barrier_target_gpu_interval(guest_end, guest_start).is_none());
         assert!(host.resolve_barrier_target_gpu_interval(0x1000, 0x2000).is_none());
         host.memory.unmapped(guest_base as usize, backing.len());
+    }
+
+    /// Proves `side_table_nonzero` skips redundant uncached GPU-shared volatile zero writes when
+    /// `side_table_nonzero == 0`, zeros them when `== 1`, AND `release_resource_inner` clears
+    /// `slot_has_views`, zeroes side tables, and sets `cleared_zero` so evicted texture & buffer
+    /// slots produce zero post-eviction foreign misses.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn side_table_nonzero_skips_redundant_zeros_and_eviction_sets_cleared_zero() {
+        use crate::descriptor::{View, record};
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.record_loads = true;
+        h.dense_entries = true;
+        h.cache_mirrors = true;
+        h.remirror_fast = quick_run::Switch::new(mirror_cache::PrepMode::On);
+        h.quick_run = quick_run::Switch::new(mirror_cache::PrepMode::On);
+
+        let mut slots = [[0u32; 8]; 16];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, slots.len()).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        let addr_pages = h.view_addresses(&heap).expect("addr table");
+        let stride_pages = h.view_strides(&heap).expect("stride table");
+
+        let read_addr = |slot: usize| -> [u32; 8] {
+            // SAFETY: `addr_pages` covers 0..16.
+            unsafe { addr_pages.ptr().cast::<u32>().add(8 * slot).cast::<[u32; 8]>().read() }
+        };
+        let read_stride = |slot: usize| -> (u32, u32) {
+            // SAFETY: `stride_pages` covers `HEAP_VIEWS`.
+            unsafe {
+                let base = stride_pages.ptr().cast::<u32>();
+                (
+                    base.add(slot).read(),
+                    base.add(baremetal_shader::emit::HEAP_VIEWS as usize + slot).read(),
+                )
+            }
+        };
+
+        // 1. Stamped slot with `side_table_nonzero == 0` -> Foreign in `mirror_nothing_drain_run`
+        //    must skip volatile zero writes (proven via canary written without setting bit).
+        let canary = [0x1357_9BDFu32; 8];
+        addr_pages.write_at(0, &canary);
+        NativeHost::<super::mirror_tests::Recording>::write_stride_words(&stride_pages, 0, 0x44, 0x55);
+        heap.mirrored.borrow_mut().insert(
+            0,
+            MirrorStamp::new([9; 12], h.memory.generation(), h.resources_epoch.get(), false, false, false, None),
+        );
+        heap.clear_cleared_zero(0);
+        assert!(!heap.is_side_table_nonzero(0));
+        let foreign_rec: [u8; 12] = [0xFA, 0xCE, 0x11, 0x22, 1, 2, 3, 4, 5, 6, 7, 8];
+        h.mirror_nothing_drain_run(
+            &heap,
+            &[(0, foreign_rec, Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) })],
+        );
+        assert_eq!(read_addr(0), canary, "side_table_nonzero == 0 must skip addresses zero store");
+        assert_eq!(read_stride(0), (0x44, 0x55), "side_table_nonzero == 0 must skip strides zero store");
+        assert!(heap.is_cleared_zero(0));
+        assert!(!heap.mirrored.borrow().contains_key(&0));
+
+        // 2. Evicting a texture (`release_resource_inner(remirror = true)`) that had non-zero side
+        //    tables AND `slot_has_views == true` must clear `slot_has_views`, zero side tables,
+        //    clear `side_table_nonzero`, and set `cleared_zero` so subsequent foreign bytes skip.
+        let tex = Rc::new(777usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        record(start + 2 * 32, View::Shader(tex_key, None));
+        assert_eq!(h.mirror(start + 2 * 32), Ok(true));
+        // Simulate non-zero side tables + auxiliary view (e.g. depth twin) on slot 2.
+        addr_pages.write_at(8 * 2, &[0xDEAD_0002; 8]);
+        NativeHost::<super::mirror_tests::Recording>::write_stride_words(&stride_pages, 2, 32, 9);
+        heap.set_side_table_nonzero(2);
+        heap.twin_srvs.borrow_mut().insert(2, tex_key);
+        heap.mark_slot_has_view(2);
+        assert!(heap.slot_has_views(2));
+        assert!(heap.is_side_table_nonzero(2));
+        assert!(!heap.is_cleared_zero(2));
+
+        h.release_resource_inner(tex_key, true);
+        assert!(!heap.mirrored.borrow().contains_key(&2));
+        assert!(!heap.slot_has_views(2), "eviction must clear slot_has_views");
+        assert!(!heap.is_side_table_nonzero(2), "eviction must clear side_table_nonzero");
+        assert_eq!(read_addr(2), [0; 8], "eviction must zero addresses");
+        assert_eq!(read_stride(2), (0, 0), "eviction must zero strides");
+        assert!(heap.is_cleared_zero(2), "eviction must set cleared_zero");
+
+        // Overwrite evicted slot 2 with foreign bytes: `remirror_tables` must skip it with 0 misses!
+        slots[2][0] = 0xBEEF_CAFE;
+        let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        h.quick_mirrored.set(0);
+        h.remirror_tables(&roots, Some(&binding));
+        assert_eq!(
+            h.quick_mirrored.get(),
+            0,
+            "evicted slot overwritten with foreign bytes must cause zero foreign misses"
+        );
+
+        // 3. Releasing an own buffer (`release_resource_inner` buffer branch) clears `slot_has_views`,
+        //    zeros side tables, clears `side_table_nonzero`, and sets `cleared_zero`.
+        let mut own_backing = vec![0u8; 4096];
+        let own_addr = own_backing.as_mut_ptr() as u64;
+        let own_key = 0x5555_1234usize;
+        h.register_own_buffer(own_key, own_addr, own_backing.len() as u64);
+        record(start + 3 * 32, View::Shader(own_key, None));
+        assert_eq!(h.mirror(start + 3 * 32), Ok(true));
+        assert!(heap.slot_has_views(3), "own buffer must set slot_has_views");
+        assert!(heap.is_side_table_nonzero(3), "buffer view must set side_table_nonzero");
+        assert!(!heap.is_cleared_zero(3));
+
+        h.release_resource_inner(own_key, true);
+        assert!(!heap.mirrored.borrow().contains_key(&3));
+        assert!(!heap.slot_has_views(3), "buffer release must clear slot_has_views");
+        assert!(!heap.is_side_table_nonzero(3), "buffer release must clear side_table_nonzero");
+        assert_eq!(read_addr(3), [0; 8], "buffer release must zero addresses");
+        assert_eq!(read_stride(3), (0, 0), "buffer release must zero strides");
+        assert!(heap.is_cleared_zero(3), "buffer release must set cleared_zero");
+
+        crate::descriptor::forget(tex_key);
+        crate::descriptor::forget(own_key);
+        let _ = (slots, own_backing);
     }
 }
 

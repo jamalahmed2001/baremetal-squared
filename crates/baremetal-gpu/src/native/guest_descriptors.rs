@@ -884,11 +884,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn clear_guest_entry(&self, heap: &NativeHeap<B>, index: usize) {
         self.backend.clear_entry(&heap.heap, index);
-        if let Some(pages) = &*heap.addresses.borrow() {
-            pages.write_at(8 * index, &[0; 8]);
-        }
-        if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, 0, 0);
+        if heap.take_side_table_nonzero(index) {
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &[0; 8]);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, 0, 0);
+            }
         }
         heap.set_cleared_zero(index);
     }
@@ -1074,6 +1076,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let heap = &heaps[hi];
             for &index in &indices {
                 self.clean_tables.invalidate(heap.start, index, index + 1);
+                heap.invalidate_page_watch_slot(index);
             }
             let readable = self.records_readable(heap);
             stale.clear();
@@ -1524,6 +1527,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest.deactivate(index);
             drop(guest);
             self.clean_tables.invalidate(heap.start, index, index + 1);
+            heap.invalidate_page_watch_slot(index);
             self.mirror_guest_fallback_slot(heap, index, slot);
         }
     }
@@ -1559,6 +1563,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest.deactivate(index);
             drop(guest);
             self.clean_tables.invalidate(heap.start, index, index + 1);
+            heap.invalidate_page_watch_slot(index);
             self.mirror_guest_fallback_slot(heap, index, slot);
         }
     }
@@ -1625,11 +1630,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.clear_guest_entry(heap, index);
             return;
         }
-        if let Some(pages) = &*heap.addresses.borrow() {
-            pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
-        }
-        if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, stride, 0);
+        let addr_nz = v != [0; 4];
+        let stride_nz = stride != 0;
+        if addr_nz || stride_nz {
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, stride, 0);
+            }
+            heap.set_side_table_nonzero(index);
+        } else if heap.take_side_table_nonzero(index) {
+            if let Some(pages) = &*heap.addresses.borrow() {
+                pages.write_at(8 * index, &[0; 8]);
+            }
+            if let Some(pages) = &*heap.strides.borrow() {
+                Self::write_stride_words(pages, index, 0, 0);
+            }
         }
     }
 
@@ -1827,11 +1844,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .insert(cache_key, floor, addr, size, (entry, typed));
                 }
             }
-            if let Some(pages) = &*addresses {
-                pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
-            }
-            if let Some(pages) = &*strides {
-                Self::write_stride_words(pages, index, stride, 0);
+            if addresses.is_some() || strides.is_some() {
+                if let Some(pages) = &*addresses {
+                    pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
+                }
+                if let Some(pages) = &*strides {
+                    Self::write_stride_words(pages, index, stride, 0);
+                }
+                heap.set_side_table_nonzero(index);
             }
             let had_image = images.of.contains_key(&index)
                 || mirrored

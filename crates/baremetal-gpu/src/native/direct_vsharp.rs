@@ -279,6 +279,7 @@ pub(super) struct DirectVsharpBatch<'a, B: DescriptorBackend> {
     strides: std::cell::Ref<'a, Option<Rc<addr::Pages<B>>>>,
     slot_views: std::cell::Ref<'a, Vec<u64>>,
     cleared_zero: std::cell::Ref<'a, Vec<u64>>,
+    side_nonzero: std::cell::RefMut<'a, Vec<u64>>,
     images: std::cell::Ref<'a, crate::native::list::Shown>,
     mru: std::cell::RefMut<'a, DirectPoolMru>,
     title_views: std::cell::RefMut<'a, crate::native::list::TitleViews>,
@@ -307,6 +308,7 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             strides: heap.strides.borrow(),
             slot_views: heap.slot_has_views.borrow(),
             cleared_zero: heap.cleared_zero.borrow(),
+            side_nonzero: heap.side_table_nonzero.borrow_mut(),
             images: heap.images.borrow(),
             mru: host.direct_pool_mru.borrow_mut(),
             title_views: heap.title_views.borrow_mut(),
@@ -474,6 +476,7 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
                 self.addresses.as_deref(),
                 self.strides.as_deref(),
                 &self.slot_views,
+                &mut self.side_nonzero,
                 &mut self.mru,
                 &mut self.title_views,
                 ClearedZeroSink::Deferred {
@@ -515,13 +518,14 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             strides,
             slot_views,
             cleared_zero,
+            side_nonzero,
             images,
             mru,
             title_views,
             mut scratch,
             ..
         } = self;
-        drop((addresses, strides, slot_views, cleared_zero, images, mru, title_views));
+        drop((addresses, strides, slot_views, cleared_zero, side_nonzero, images, mru, title_views));
         if !scratch.cz_ops.is_empty() {
             let mut cz = heap.cleared_zero.borrow_mut();
             for (index, set) in scratch.cz_ops.drain(..) {
@@ -579,6 +583,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         addresses: Option<&addr::Pages<B>>,
         strides: Option<&addr::Pages<B>>,
         slot_views: &[u64],
+        side_nonzero: &mut Vec<u64>,
         mru: &mut DirectPoolMru,
         title_views: &mut crate::native::list::TitleViews,
         mut cleared_zero: ClearedZeroSink<'_>,
@@ -599,8 +604,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if v == NULL_VSHARP {
             // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
             unsafe { slots_ptr.add(index).write([0, 0, 0]) };
-            if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
-            if let Some(pages) = strides { write_direct_stride_words(pages, index, 0); }
+            let word = index >> 6;
+            let bit = 1u64 << (index & 63);
+            if side_nonzero.get(word).is_some_and(|w| (w & bit) != 0) {
+                side_nonzero[word] &= !bit;
+                if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
+                if let Some(pages) = strides { write_direct_stride_words(pages, index, 0); }
+            }
             title_views.remove(&index);
             if !has_slot_view_bit(slot_views, index) {
                 cleared_zero.set(index, true);
@@ -622,8 +632,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
         unsafe { slots_ptr.add(index).write([gpu_addr, 0, size]) };
         cleared_zero.set(index, false);
-        if let Some(pages) = addresses { pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]); }
-        if let Some(pages) = strides { write_direct_stride_words(pages, index, stride); }
+        if addresses.is_some() || strides.is_some() {
+            if let Some(pages) = addresses { pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]); }
+            if let Some(pages) = strides { write_direct_stride_words(pages, index, stride); }
+            set_cleared_zero_bit(side_nonzero, index, true);
+        }
         // Bindless slots may never appear in a root table. Follow their VA on remaps (#1066).
         title_views.insert(index, (addr, size, None));
         Some(Self::direct_pool_stamp(record, tail, memory, epoch, false))
@@ -717,6 +730,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut mru = self.direct_pool_mru.borrow_mut();
             let mut title_views = heap.title_views.borrow_mut();
             let mut cleared_zero = heap.cleared_zero.borrow_mut();
+            let mut side_nonzero = heap.side_table_nonzero.borrow_mut();
             guest.sync_promoted_memory(mem_dep_floor);
             let has_pending = !pending.is_empty();
             let mut apply = |index: usize, head: [u8; 16], tail: [u8; 16], verify_check: bool| {
@@ -745,6 +759,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         addresses.as_deref(),
                         strides.as_deref(),
                         &slot_views,
+                        &mut side_nonzero,
                         &mut mru,
                         &mut title_views,
                         ClearedZeroSink::Direct(&mut cleared_zero),
@@ -1615,6 +1630,66 @@ mod tests {
             host.memory.generation(),
         ));
         let _ = records;
+    }
+
+    /// Proves a non-counter `View::Unordered` buffer UAV takes `gd_direct`, mirrors coherently via
+    /// `DirectVsharpBatch`, clears via `unordered_clear_target` + `buffer_clear_byte`, and leaves
+    /// texture UAV `note_written` tracking intact.
+    #[test]
+    fn gd_direct_buffer_uav_mirrors_coherently_and_clears_without_note_written_regression() {
+        use crate::descriptor::{View, force_gd_direct, is_direct_guest_uav_record, record_in_mode, view};
+        use crate::native::GuestMode;
+        use crate::native::host::ClearTarget;
+        use crate::native::uav_clear::buffer_clear_byte;
+
+        let _on = force_gd_direct(true);
+        let mut records = [[0u32; 8]; 16];
+        let (mut host, heap) = setup_direct_host(&mut records);
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        let start = records.as_mut_ptr() as u64;
+
+        let buffer = crate::resource::test_buffer_at(0x7000_0400, 0x1000) as usize;
+        let mut uav_desc = [0u32; 10];
+        // Structured UAV: dim=BUFFER(1), count=8, stride=32 -> 256 bytes at 0x7000_0400.
+        (uav_desc[0], uav_desc[1], uav_desc[4], uav_desc[5]) = (0, 1, 8, 32);
+        record_in_mode(start, View::Unordered(buffer, 0, Some(uav_desc)), GuestMode::On, &host.memory);
+
+        let rec0: [u8; 12] = unsafe { record_loaded(start) };
+        assert!(is_direct_guest_uav_record(&rec0), "non-counter buffer UAV must carry UAV sentinel");
+
+        // Also place a texture UAV in slot 1 to confirm `note_written` still tracks textures.
+        let tex_key = 0x4444_0000usize;
+        let mut tex_desc = [0u32; 10];
+        (tex_desc[0], tex_desc[1]) = (28, 4); // RGBA8, TEXTURE2D
+        record_in_mode(start + 32, View::Unordered(tex_key, 0, Some(tex_desc)), GuestMode::On, &host.memory);
+
+        let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        host.remirror_tables(&roots, Some(&binding));
+
+        // Slot 0 mirrored coherently via DirectVsharpBatch (no GuestHeap job), side_table_nonzero set.
+        let stamp0 = heap.mirrored.borrow().get(&0).cloned().expect("slot 0 stamped");
+        assert!(stamp0.is_direct_pool(), "buffer UAV must mirror via coherent direct_vsharp");
+        assert!(heap.is_side_table_nonzero(0));
+        assert_eq!(heap.heap.slots[0], [0x3000_0400, 0, 256]);
+
+        // `ClearUnorderedAccessViewUint` still resolves ClearTarget::Buffer and clear byte.
+        let direct_view = view(start).expect("direct buffer UAV view");
+        let (target, _, _) = host.unordered_clear_target(&direct_view).expect("clear target");
+        assert!(matches!(target, ClearTarget::Buffer(0x7000_0400, 256)));
+        assert_eq!(buffer_clear_byte(&direct_view, [0x5A5A_5A5A, 0, 0, 0], false), Some(0x5A));
+
+        // `note_written` tracks the texture UAV and ignores the direct buffer UAV (sound: only textures tracked).
+        host.note_written(&roots, None);
+        let written = host.take_gpu_written();
+        assert!(written.contains(&tex_key), "texture UAV must still be reported by note_written");
+        assert!(!written.contains(&buffer), "buffer UAV does not need note_written");
+
+        crate::descriptor::drain_direct_guest_handles(|_| {});
+        let release: extern "system" fn(crate::object::This) -> u32 =
+            crate::object::slot(buffer as crate::object::This, 0x10);
+        assert_eq!(release(buffer as crate::object::This), 0);
     }
 
     #[test]

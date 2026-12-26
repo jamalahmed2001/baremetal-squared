@@ -332,6 +332,327 @@ impl CleanTables {
     }
 }
 
+/// Dependencies under which a watched 16 KiB descriptor-heap page was proven clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PageCleanDeps {
+    pub mem_floor: u64,
+    pub resources: u64,
+    pub spans: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Default)]
+struct PageState {
+    clean: Option<PageCleanDeps>,
+    has_mem_dep: bool,
+    has_res_dep: bool,
+    cooldown: u8,
+}
+
+/// Adaptive per-16 KiB-page write-watch for one `NativeHeap`.
+///
+/// Cold interior pages are armed `PROT_READ` (`clear dirty -> arm -> scan -> record clean deps`)
+/// so subsequent submissions skip scanning all 512 resource (or 1024 sampler) slots in O(1).
+/// Pages that fault enter a cooldown (`HOT_COOLDOWN` submissions) during which they stay
+/// `PROT_READ | PROT_WRITE` with zero `mprotect` syscalls or TLB shootdowns.
+#[derive(Default)]
+pub(in crate::native) struct HeapPageWatch {
+    #[cfg(target_os = "macos")]
+    watch: Option<baremetal_platform::watch::HeapPages>,
+    #[cfg(target_os = "macos")]
+    failed: bool,
+    #[cfg(target_os = "macos")]
+    slot_offset: usize,
+    #[cfg(target_os = "macos")]
+    slots_per_page: usize,
+    #[cfg(target_os = "macos")]
+    pages: Vec<PageState>,
+    #[cfg(target_os = "macos")]
+    newly_armed: Vec<usize>,
+    #[cfg(target_os = "macos")]
+    arm_candidates: Vec<usize>,
+}
+
+impl HeapPageWatch {
+    #[cfg(target_os = "macos")]
+    const HOT_COOLDOWN: u8 = 4;
+
+    /// Ensures the underlying `HeapPages` watch is registered for `[start, start + count * step)`.
+    /// Returns `false` if the heap has no strictly interior full page or is misaligned to `step`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn ensure_registered(&mut self, start: u64, count: usize, step: u64) -> bool {
+        if self.watch.is_some() {
+            return true;
+        }
+        if self.failed || start == 0 || count == 0 || step == 0 {
+            return false;
+        }
+        let step_usize = step as usize;
+        let start_usize = start as usize;
+        if start_usize % step_usize != 0 {
+            self.failed = true;
+            return false;
+        }
+        let Some(len) = count.checked_mul(step_usize) else {
+            self.failed = true;
+            return false;
+        };
+        let Some(watch) = baremetal_platform::watch::HeapPages::register(start_usize, len) else {
+            self.failed = true;
+            return false;
+        };
+        let page_size = watch.page_size();
+        if page_size % step_usize != 0 || (watch.base() - start_usize) % step_usize != 0 {
+            self.failed = true;
+            return false;
+        }
+        let num_pages = watch.num_pages();
+        self.slot_offset = (watch.base() - start_usize) / step_usize;
+        self.slots_per_page = page_size / step_usize;
+        self.pages = vec![PageState::default(); num_pages];
+        self.watch = Some(watch);
+        true
+    }
+
+    #[inline]
+    pub(in crate::native) fn invalidate_slot(&mut self, index: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.slots_per_page == 0 || index < self.slot_offset {
+                return;
+            }
+            let p = (index - self.slot_offset) / self.slots_per_page;
+            if let Some(st) = self.pages.get_mut(p) {
+                st.clean = None;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = index;
+    }
+
+    #[inline]
+    pub(in crate::native) fn invalidate_range(&mut self, first: usize, end: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.slots_per_page == 0 || first >= end || self.pages.is_empty() {
+                return;
+            }
+            let watched_end = self.slot_offset + self.pages.len() * self.slots_per_page;
+            let lo = first.max(self.slot_offset);
+            let hi = end.min(watched_end);
+            if lo >= hi {
+                return;
+            }
+            let p_lo = (lo - self.slot_offset) / self.slots_per_page;
+            let p_hi = (hi - 1 - self.slot_offset) / self.slots_per_page;
+            for st in &mut self.pages[p_lo..=p_hi] {
+                st.clean = None;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (first, end);
+    }
+
+    /// Disarms all pages and clears all clean metadata (called on `drop_heap` or when a placed
+    /// heap becomes VA-aliased).
+    pub(super) fn disarm(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(watch) = &self.watch {
+                watch.disarm_all();
+            }
+            for st in &mut self.pages {
+                st.clean = None;
+                st.cooldown = 0;
+            }
+            self.newly_armed.clear();
+            self.arm_candidates.clear();
+        }
+    }
+
+    /// Filters `merged` into `dirty_spans` (omitting provably-unwritten clean interior pages) and
+    /// arms cold full pages BEFORE the caller scans `dirty_spans`.
+    ///
+    /// Returns the number of slots skipped across clean pages.
+    #[cfg(target_os = "macos")]
+    pub(super) fn filter_and_arm(
+        &mut self,
+        merged: &[Range<usize>],
+        deps: PageCleanDeps,
+        dirty_spans: &mut Vec<Range<usize>>,
+    ) -> usize {
+        dirty_spans.clear();
+        self.newly_armed.clear();
+        self.arm_candidates.clear();
+        let Some(watch) = &self.watch else {
+            dirty_spans.extend_from_slice(merged);
+            return 0;
+        };
+        let slot_offset = self.slot_offset;
+        let spp = self.slots_per_page;
+        let num_pages = self.pages.len();
+        let watched_end = slot_offset + num_pages * spp;
+        let mut skipped = 0usize;
+
+        let push_dirty = |out: &mut Vec<Range<usize>>, lo: usize, hi: usize| {
+            if lo >= hi {
+                return;
+            }
+            if let Some(last) = out.last_mut()
+                && last.end == lo
+            {
+                last.end = hi;
+            } else {
+                out.push(lo..hi);
+            }
+        };
+
+        for span in merged {
+            if span.start >= span.end {
+                continue;
+            }
+            // Leading slots before page 0 (partial edge page): always dirty.
+            if span.start < slot_offset {
+                push_dirty(dirty_spans, span.start, span.end.min(slot_offset));
+            }
+            let in_lo = span.start.max(slot_offset);
+            let in_hi = span.end.min(watched_end);
+            if in_lo < in_hi {
+                let p_first = (in_lo - slot_offset) / spp;
+                let p_last = (in_hi - 1 - slot_offset) / spp;
+                for p in p_first..=p_last {
+                    let p_lo = slot_offset + p * spp;
+                    let p_hi = p_lo + spp;
+                    let sub_lo = in_lo.max(p_lo);
+                    let sub_hi = in_hi.min(p_hi);
+                    let armed = watch.is_armed(p);
+                    let dirty = watch.is_dirty(p);
+                    let st = &mut self.pages[p];
+                    if armed && !dirty {
+                        if let Some(saved) = st.clean
+                            && (!st.has_mem_dep
+                                || (saved.mem_floor == deps.mem_floor && saved.spans == deps.spans))
+                            && (!st.has_res_dep || saved.resources == deps.resources)
+                        {
+                            skipped += sub_hi - sub_lo;
+                            continue;
+                        }
+                        // Still armed & unwritten, but deps changed or host invalidated clean state.
+                        st.clean = None;
+                        if sub_lo == p_lo && sub_hi == p_hi {
+                            self.newly_armed.push(p);
+                        }
+                    } else if armed && dirty {
+                        // Page faulted since last arm: enter hot-page cooldown (zero mprotect).
+                        st.clean = None;
+                        st.cooldown = Self::HOT_COOLDOWN;
+                        let _ = watch.reclaim_faulted(p);
+                    } else {
+                        // Unarmed RW page.
+                        st.clean = None;
+                        if st.cooldown > 0 {
+                            st.cooldown -= 1;
+                        } else if sub_lo == p_lo && sub_hi == p_hi {
+                            self.arm_candidates.push(p);
+                        }
+                    }
+                    push_dirty(dirty_spans, sub_lo, sub_hi);
+                }
+            }
+            // Trailing slots past last interior page (partial edge page): always dirty.
+            if span.end > watched_end {
+                push_dirty(dirty_spans, span.start.max(watched_end), span.end);
+            }
+        }
+
+        // Coalesce contiguous arm candidates into minimal `mprotect(PROT_READ)` syscalls BEFORE scan.
+        let mut i = 0;
+        while i < self.arm_candidates.len() {
+            let run_start = self.arm_candidates[i];
+            let mut run_end = run_start + 1;
+            i += 1;
+            while i < self.arm_candidates.len() && self.arm_candidates[i] == run_end {
+                run_end += 1;
+                i += 1;
+            }
+            if watch.arm_range(run_start, run_end - run_start) {
+                for p in run_start..run_end {
+                    self.newly_armed.push(p);
+                }
+            }
+        }
+        skipped
+    }
+
+    /// Commits clean metadata for pages armed before this scan that remained unwritten and free of
+    /// blocked/ordered slots. `classify_deps(p_lo..p_hi)` returns `(has_mem_dep, has_res_dep)`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn commit_clean(
+        &mut self,
+        deps: PageCleanDeps,
+        blocked: &[Range<usize>],
+        ordered: &[usize],
+        mut classify_deps: impl FnMut(Range<usize>) -> (bool, bool),
+    ) {
+        let Some(watch) = &self.watch else {
+            self.newly_armed.clear();
+            return;
+        };
+        let slot_offset = self.slot_offset;
+        let spp = self.slots_per_page;
+        for &p in &self.newly_armed {
+            let p_lo = slot_offset + p * spp;
+            let p_hi = p_lo + spp;
+            if !watch.is_armed(p) {
+                continue;
+            }
+            if watch.is_dirty(p) {
+                // Concurrent write faulted during the scan: leave dirty & enter cooldown.
+                self.pages[p].clean = None;
+                self.pages[p].cooldown = Self::HOT_COOLDOWN;
+                let _ = watch.reclaim_faulted(p);
+                continue;
+            }
+            let has_blocked = {
+                let first = blocked.partition_point(|b| b.end <= p_lo);
+                blocked.get(first).is_some_and(|b| b.start < p_hi)
+            };
+            if has_blocked {
+                continue;
+            }
+            let has_ordered = {
+                let first = ordered.partition_point(|&idx| idx < p_lo);
+                ordered.get(first).is_some_and(|&idx| idx < p_hi)
+            };
+            if has_ordered {
+                continue;
+            }
+            let (has_mem_dep, has_res_dep) = classify_deps(p_lo..p_hi);
+            self.pages[p].clean = Some(deps);
+            self.pages[p].has_mem_dep = has_mem_dep;
+            self.pages[p].has_res_dep = has_res_dep;
+        }
+        self.newly_armed.clear();
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn clean_page_count(&self) -> usize {
+        let Some(watch) = &self.watch else {
+            return 0;
+        };
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|&(p, st)| st.clean.is_some() && watch.is_armed(p) && !watch.is_dirty(p))
+            .count()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn is_registered(&self) -> bool {
+        self.watch.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
