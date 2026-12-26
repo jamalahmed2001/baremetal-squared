@@ -7091,6 +7091,84 @@ pub(crate) fn flush_mtl4_open_batch_on_queue(queue: &Queue) -> bool {
     flushed
 }
 
+/// Fast Metal 4 ordering path for `hw_rt_order_after_queue`: attaches `(event, val)` onto
+/// `queue`'s open `OpenBatch` without splitting the CB (flushed lazily only when `build_queue`
+/// actually commits a CB waiting on `event`), or signals directly on `MTL4CommandQueue` with
+/// zero CB allocation when no batch is open. Returns `None` to fall back to `Queue::signal_event_gpu`
+/// for Metal 3 / QFO queues.
+pub(crate) fn attach_or_signal_mtl4_event_on_queue(
+    queue: &Queue,
+    event: &ProtocolObject<dyn MTLSharedEvent>,
+    val: u64,
+) -> Option<crate::metal::SignalEventOutcome> {
+    if !crate::mtl4::mtl4_enabled() || queue.5.borrow().is_none() || queue.fence_started() {
+        return None;
+    }
+    let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+    if async_encode::has_worker_fence_state_for(queue_id) {
+        return None;
+    }
+    let target = queue.3.get();
+    {
+        let slot = queue.5.borrow();
+        let mtl4_q = slot.as_ref()?;
+        let mtl4_owns_tip = target > 0
+            && target == mtl4_q.queued_order_seq()
+            && mtl4_q.queued_m3_epoch() == queue.m3_submit_epoch();
+        if !mtl4_owns_tip {
+            return None;
+        }
+        if queue.2.signaledValue() >= target {
+            return Some(crate::metal::SignalEventOutcome::AlreadyIdle);
+        }
+    }
+    if async_encode::mtl4_async_enabled() && async_encode::queued_for_queue(queue_id) > 0 {
+        async_encode::drain();
+    }
+    async_encode::sync_queue_fence_state(queue);
+    if queue.fence_started() {
+        return None;
+    }
+    let slot = queue.5.borrow();
+    let mtl4_q = slot.as_ref()?;
+    let target = queue.3.get();
+    let m3_epoch = queue.m3_submit_epoch();
+    let mut inner = mtl4_q.lock();
+    if let Some(ref mut batch) = inner.open_batch {
+        if batch.reserved_order_seq == 0 {
+            batch.reserved_order_seq = queue.next_event_seq();
+            batch.m3_epoch = m3_epoch;
+            queue.clear_last_enc_render();
+        }
+        batch.record_signal_pair(event.retain(), val);
+        batch.last_append_at = std::time::Instant::now();
+        let b_serial = batch.serial;
+        let b_seq = batch.reserved_order_seq;
+        let b_ep = batch.m3_epoch;
+        let arc = mtl4_q.clone_inner_arc();
+        drop(inner);
+        mtl4_q.set_queued_order(b_seq, b_ep);
+        crate::mtl4::register_open_batch_queue(queue_id, b_serial, &arc);
+        return Some(crate::metal::SignalEventOutcome::Signaled);
+    }
+    let mtl4_owns_tip = target > 0
+        && target == inner.last_order_seq()
+        && inner.last_m3_epoch() == m3_epoch;
+    if !mtl4_owns_tip {
+        return None;
+    }
+    if queue.2.signaledValue() >= target {
+        return Some(crate::metal::SignalEventOutcome::AlreadyIdle);
+    }
+    if RESIDENCY.changes().is_some() {
+        inner.signal_event(event, val);
+        inner.record_committed_event(&event.retain(), val);
+    } else {
+        raise_at_least(event, val);
+    }
+    Some(crate::metal::SignalEventOutcome::Signaled)
+}
+
 /// Flushes any open batched Metal 4 command buffer on `queue`, committing it to `queue.5`
 /// and advancing `queue.2` / `queue.3`, and accounts every uncommitted CB into `metal.committed`.
 pub(crate) fn flush_mtl4_open_batch_on_queue_counted(metal: &Metal, queue: &Queue) -> bool {
@@ -7179,16 +7257,15 @@ fn flush_other_mtl4_open_batches_inner(
     let mut flushed = 0usize;
     for (qid, reg_serial, arc) in others {
         let mut inner = arc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref batch) = inner.open_batch else {
+        let Some(batch_serial) = inner.open_batch.as_ref().map(|b| b.serial) else {
             flushed += inner.take_unaccounted_commits() as usize;
             drop(inner);
             crate::mtl4::unregister_open_batch_queue(qid, reg_serial);
             continue;
         };
-        if waits.is_some_and(|w| !batch.signals_any_event(w)) {
+        if waits.is_some_and(|w| !inner.open_batch_owes_any_wait(w)) {
             continue;
         }
-        let batch_serial = batch.serial;
         let _ = flush_mtl4_batch_commit_with_reason(&mut inner, reason);
         flushed += inner.take_unaccounted_commits() as usize;
         drop(inner);
@@ -8150,6 +8227,16 @@ pub(super) fn execute_mtl4_submission(
     let mut collector = std::mem::take(&mut mtl4.collector_scratch);
     collector.clear_scratch();
     let mut has_render = !input.prepared_renders.is_empty();
+    if has_render
+        || input.passes.iter().any(|p| {
+            matches!(
+                p,
+                Pass::Render(_) | Pass::ClearColorRects { .. } | Pass::Upscale(_)
+            )
+        })
+    {
+        mtl4.note_seen_render();
+    }
     mtl4.with_extra_ids(|extra_ids| {
         if !input.guest.is_empty()
             && let Some([k0, k1, k2]) = ctx.guest_kernels
@@ -8786,11 +8873,22 @@ pub(super) fn execute_mtl4_submission(
                         batch.pending_queue_render_only = false;
                         continue;
                     }
+                    let needs_alias_before = ops.iter().any(|op| {
+                        copy_back::blit_op_encodes_work(op)
+                            && matches!(
+                                op,
+                                BlitOp::CopyTexture { .. }
+                                    | BlitOp::CopyBufferToTexture { .. }
+                                    | BlitOp::CopyTextureToBuffer { .. }
+                                    | BlitOp::CopyDepthPlane { .. }
+                                    | BlitOp::Copy { len: 4096.., .. }
+                            )
+                    });
                     let (enc, _) = ensure_compute_enc_mtl4(
                         &mut mtl4,
                         &mut batch,
                         crate::mtl4::STAGE_BLIT,
-                        false,
+                        needs_alias_before,
                     )?;
                     let Some(had_any_op) = encode_blit_mtl4(
                         ctx.dev,
@@ -9239,6 +9337,7 @@ pub(super) fn execute_mtl4_submission(
                     batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
                     batch.cb_last_stages |= batch.enc_all_stages;
                     batch.cb_ended_render_only = false;
+                    batch.pending_aliasing = true;
                     clear_passes_count += 1;
                 }
                 Pass::Upscale(up) => {
@@ -9355,16 +9454,20 @@ pub(super) fn execute_mtl4_submission(
     }
 
     // Accumulate CPU-recovery fills, take guest ownership, encode signals, and advance pass count.
-    // Flush immediately on texture uploads (`CopyTexture` / `CopyBufferToTexture`), shared-buffer
-    // `CopyTextureToBuffer` readbacks, and shared `BlitOp::Fill` when
-    // `BAREMETAL_METAL4_BATCH_KEEP_FILLS=0`. Flushing texture uploads guarantees streamed terrain
-    // and dynamic textures commit immediately and can never sit uncommitted behind an `OpenBatch`
-    // while another queue renders from them. When `keep_fills` is ON (default under
-    // `BAREMETAL_METAL4_BATCH=1`), `BlitOp::Fill` breadcrumbs coalesce inside `OpenBatch`
-    // alongside `BlitOp::Copy` and same-queue title signals (auto-flushed by cross-queue waits,
-    // `wait`/`present`, `completed(&fence)` 500 µs stale polling, the watchdog, and
-    // `flush_mtl4_open_batches_now()`).
+    // Flush immediately ONLY for:
+    // (a) MetalFX frame-interpolation depth/motion capture,
+    // (b) shared-buffer `CopyTextureToBuffer` readbacks,
+    // (c) shared `BlitOp::Fill` when `BAREMETAL_METAL4_BATCH_KEEP_FILLS=0`,
+    // (d) texture / page-sized pool uploads (`CopyTexture`, `CopyBufferToTexture`,
+    //     `BlitOp::Copy >= 4KB`) on a secondary / copy / compute-only queue (`!is_graphics_queue`)
+    //     so streamed terrain & placed-texture bakes never sit uncommitted while the graphics queue
+    //     renders from them.
+    // On the primary graphics queue (`mtl4.has_seen_render()`), Metal 4's unified compute+blit
+    // encoder keeps `CopyTexture`, `CopyBufferToTexture`, and `BlitOp::Copy` inside `OpenBatch`
+    // with `batch.pending_aliasing = true` (`STAGE_BLIT -> STAGE_DISPATCH | STAGE_RENDER_ALL`
+    // `Device | ResourceAlias` barrier), avoiding ~55k/run extra CB commits with full coherence.
     let keep_fills = ctx.batch_enabled && crate::mtl4::mtl4_batch_keep_fills_flag();
+    let is_graphics_queue = mtl4.has_seen_render();
     let mut has_flush_blit = false;
     for pass in input.passes {
         match pass {
@@ -9397,15 +9500,17 @@ pub(super) fn execute_mtl4_submission(
                             has_flush_blit = true;
                         }
                         BlitOp::Copy { len, .. }
-                            if *len >= 4096 && copy_back::blit_op_encodes_work(op) =>
+                            if !is_graphics_queue
+                                && *len >= 4096
+                                && copy_back::blit_op_encodes_work(op) =>
                         {
-                            // Page-sized GPU buffer copies include DirectStorage/placed-texture
-                            // pool uploads; commit immediately so write_watch and cross-queue
-                            // terrain-atlas bakes never observe stale memory behind OpenBatch.
+                            // Secondary/copy queue page-sized pool upload: commit immediately so
+                            // write_watch and cross-queue terrain-atlas bakes never observe stale
+                            // memory behind an uncommitted OpenBatch.
                             has_flush_blit = true;
                         }
                         BlitOp::CopyTexture { .. } | BlitOp::CopyBufferToTexture { .. }
-                            if copy_back::blit_op_encodes_work(op) =>
+                            if !is_graphics_queue && copy_back::blit_op_encodes_work(op) =>
                         {
                             has_flush_blit = true;
                         }
@@ -10919,11 +11024,19 @@ fn encode_blit_mtl4(
                         || overlaps(&blit_writes, dst_line_s, dst_line_e)
                         || overlaps(&blit_reads, dst_line_s, dst_line_e);
                     if hazard {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
-                            enc,
-                            crate::mtl4::STAGE_BLIT,
-                            crate::mtl4::STAGE_BLIT,
-                        );
+                        if had_tex_op {
+                            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                                enc,
+                                crate::mtl4::STAGE_BLIT,
+                                crate::mtl4::STAGE_BLIT,
+                            );
+                        } else {
+                            crate::mtl4::Mtl4Queue::barrier_stages(
+                                enc,
+                                crate::mtl4::STAGE_BLIT,
+                                crate::mtl4::STAGE_BLIT,
+                            );
+                        }
                         blit_writes.clear();
                         blit_reads.clear();
                         had_tex_op = false;
@@ -10939,6 +11052,13 @@ fn encode_blit_mtl4(
                     blit_reads.push((src_line_s, src_line_e));
                     blit_writes.push((dst_line_s, dst_line_e));
                     had_any_op = true;
+                    // Mark `pending_aliasing` on page-sized copies (>= 4KB) so any subsequent
+                    // compute/render pass reading an aliased placed texture or pool view gets
+                    // `Device | ResourceAlias` visibility, while tiny buffer copies keep fast
+                    // Device-only barriers.
+                    if *len >= 4096 {
+                        batch.pending_aliasing = true;
+                    }
                 }
                 BlitOp::Copy { .. } => {}
                 BlitOp::CopyTexture {
@@ -10994,7 +11114,7 @@ fn encode_blit_mtl4(
                             Retained::cast_unchecked(scratch.clone())
                         });
                         if had_any_op {
-                            crate::mtl4::Mtl4Queue::barrier_stages(
+                            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                                 enc,
                                 crate::mtl4::STAGE_BLIT,
                                 crate::mtl4::STAGE_BLIT,
@@ -11018,7 +11138,7 @@ fn encode_blit_mtl4(
                                 depth_plane(src),
                             );
                         }
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -11079,7 +11199,7 @@ fn encode_blit_mtl4(
                         continue;
                     }
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -11224,7 +11344,7 @@ fn encode_blit_mtl4(
                         continue;
                     };
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,
@@ -11277,7 +11397,7 @@ fn encode_blit_mtl4(
                         continue;
                     };
                     if had_any_op {
-                        crate::mtl4::Mtl4Queue::barrier_stages(
+                        crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                             enc,
                             crate::mtl4::STAGE_BLIT,
                             crate::mtl4::STAGE_BLIT,

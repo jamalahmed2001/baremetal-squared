@@ -50,8 +50,8 @@ const OPEN_BATCH_MAX_AGE_US: u64 = 10_000;
 const OPEN_BATCH_OWED_FILL_WAIT_US: u64 = 500;
 const OPEN_BATCH_OWED_FILL_MAX_AGE_US: u64 = 2_500;
 /// Tight bounded caps (µs) for `owed_fills` batches when CPU is actively submitting mid-frame.
-const OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US: u64 = 1_000;
-const OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US: u64 = 2_500;
+const OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US: u64 = 2_500;
+const OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US: u64 = 6_000;
 /// Idle threshold (µs) before a CPU `completed(&fence)` poller auto-flushes an open batched CB
 /// carrying a pending signal for that fence.
 pub(crate) const OPEN_BATCH_POLL_STALE_US: u64 = 500;
@@ -1512,15 +1512,6 @@ impl OpenBatch {
         }
     }
 
-    /// True when this batch's pending signals (or `order_event`) match any awaited event in `waits`.
-    pub(crate) fn signals_any_event(&self, waits: &[(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)]) -> bool {
-        let order_key = Retained::as_ptr(&self.order_event) as *const () as usize;
-        waits.iter().any(|(ev, _)| {
-            let key = Retained::as_ptr(ev) as *const () as usize;
-            key == order_key || self.signaled_events.contains_key(&key)
-        })
-    }
-
     pub(crate) fn record_signal_pair(
         &mut self,
         ev: Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -1737,7 +1728,7 @@ fn effective_batch_deadlines_with_activity(
     let (wait_us, max_age_us) = if has_owed_fills {
         let max_age = base_max_age_us.min(OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US);
         let wait = base_wait_us
-            .min(OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US)
+            .max(OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US)
             .min(max_age);
         (wait, max_age)
     } else {
@@ -1840,6 +1831,9 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
     if queues.is_empty() {
         return 0;
     }
+    let cpu_active = mtl4_batch_wait_override_us().is_none()
+        && is_cpu_submitting_recently(OPEN_BATCH_ACTIVITY_WINDOW_US);
+    let base_max_age_us = OPEN_BATCH_MAX_AGE_US.max(stale_us);
     let mut flushed = 0usize;
     for (qid, reg_serial, q) in queues {
         objc2::rc::autoreleasepool(|_| {
@@ -1850,18 +1844,28 @@ pub(crate) fn flush_mtl4_open_batches_for_event_if_stale(
                 return;
             };
             let matches_event = if any_event {
-                !batch.signal_pairs.is_empty()
+                batch.signal_pairs.iter().any(|(ev, raw)| {
+                    *raw > 0
+                        && ev.signaledValue() < *raw
+                        && !inner.committed_signal_satisfied(ev, *raw)
+                })
             } else {
-                batch.signaled_events.contains_key(&event_ptr)
+                batch.signal_pairs.iter().any(|(ev, raw)| {
+                    Retained::as_ptr(ev) as *const () as usize == event_ptr
+                        && *raw > 0
+                        && ev.signaledValue() < *raw
+                        && !inner.committed_signal_satisfied(ev, *raw)
+                })
             };
             if !matches_event {
                 return;
             }
             let batch_serial = batch.serial;
-            let (stale_dur, max_age) = effective_batch_deadlines(
+            let (stale_dur, max_age) = effective_batch_deadlines_with_activity(
                 !batch.owed_fills.is_empty(),
+                cpu_active,
                 stale_us,
-                OPEN_BATCH_MAX_AGE_US,
+                base_max_age_us,
             );
             if batch.last_append_at.elapsed() >= stale_dur || batch.opened_at.elapsed() >= max_age {
                 if crate::gfx::flush_mtl4_batch_commit_with_reason(
@@ -2108,6 +2112,14 @@ pub(crate) struct Mtl4QueueInner {
     /// Events already waited on or signaled by earlier committed CBs on THIS `MTL4CommandQueue`
     /// (pruned as soon as `ev.signaledValue() >= raw`; retained while in-flight to avoid ABA).
     committed_events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    /// Events strictly SIGNALED by earlier committed CBs on THIS `MTL4CommandQueue` (never waits;
+    /// pruned once `ev.signaledValue() >= raw`). Used so cross-queue waits for already-committed
+    /// values `<= r` never needlessly flush a newer `OpenBatch` carrying `s > r` on the same fence.
+    committed_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    /// True once this queue has ever encoded a graphics pass (`Pass::Render`, `ClearColorRects`,
+    /// or `Upscale`), distinguishing the primary Direct/Graphics queue from secondary Copy/Compute
+    /// queues so graphics-queue blits coalesce inside `OpenBatch` with intra-CB aliasing barriers.
+    has_seen_render: bool,
     /// Consecutive `failed && gpu_s <= 0.5 ms` CB completions; >= 2 triggers fresh `MTL4CommandQueue`
     /// recreation in `begin_cb` so a poisoned AGX queue never wedges gameplay.
     consecutive_zero_fails: Arc<std::sync::atomic::AtomicU32>,
@@ -2497,6 +2509,8 @@ impl Mtl4QueueInner {
             last_pending_aliasing: false,
             unaccounted_commits: 0,
             committed_events: Vec::new(),
+            committed_signals: Vec::new(),
+            has_seen_render: false,
             consecutive_zero_fails: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             collector_scratch: crate::gfx::Mtl4TransientCollector::new(),
             pooled_rpd: MTL4RenderPassDescriptor::new(),
@@ -2565,6 +2579,76 @@ impl Mtl4QueueInner {
     #[inline]
     pub(crate) fn has_open_batch(&self) -> bool {
         self.open_batch.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn note_seen_render(&mut self) {
+        self.has_seen_render = true;
+    }
+
+    #[inline]
+    pub(crate) fn has_seen_render(&self) -> bool {
+        self.has_seen_render
+    }
+
+    /// Record an `MTLSharedEvent` value strictly SIGNALED by a committed CB on THIS queue.
+    pub(crate) fn record_committed_signal(&mut self, ev: &ProtocolObject<dyn MTLSharedEvent>, raw: u64) {
+        if raw == 0 || ev.signaledValue() >= raw {
+            return;
+        }
+        let key = (ev as *const ProtocolObject<dyn MTLSharedEvent>).cast::<()>() as usize;
+        let mut found = false;
+        self.committed_signals.retain_mut(|(e, r)| {
+            if e.signaledValue() >= *r {
+                return false;
+            }
+            if Retained::as_ptr(e) as *const () as usize == key {
+                *r = (*r).max(raw);
+                found = true;
+            }
+            true
+        });
+        if !found {
+            self.committed_signals.push((ev.retain(), raw));
+        }
+    }
+
+    /// True if `(ev, raw)` has landed OR was already SIGNALED by an earlier committed CB on THIS queue.
+    pub(crate) fn committed_signal_satisfied(&self, ev: &ProtocolObject<dyn MTLSharedEvent>, raw: u64) -> bool {
+        if raw == 0 || ev.signaledValue() >= raw {
+            return true;
+        }
+        let key = (ev as *const ProtocolObject<dyn MTLSharedEvent>).cast::<()>() as usize;
+        self.committed_signals
+            .iter()
+            .any(|(e, r)| Retained::as_ptr(e) as *const () as usize == key && *r >= raw)
+    }
+
+    /// True when `self.open_batch` owes at least one unsatisfied, not-yet-committed signal in `waits`.
+    /// Skips flushing when an earlier committed CB on this queue already signaled `>= raw` for `ev`,
+    /// or when `open_batch`'s pending signal on `ev` is `< raw`.
+    pub(crate) fn open_batch_owes_any_wait(
+        &self,
+        waits: &[(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)],
+    ) -> bool {
+        let Some(ref batch) = self.open_batch else {
+            return false;
+        };
+        let order_key = Retained::as_ptr(&batch.order_event) as *const () as usize;
+        waits.iter().any(|(ev, raw)| {
+            if *raw == 0 || ev.signaledValue() >= *raw {
+                return false;
+            }
+            if self.committed_signal_satisfied(ev, *raw) {
+                return false;
+            }
+            let key = Retained::as_ptr(ev) as *const () as usize;
+            if key == order_key {
+                batch.reserved_order_seq == 0 || batch.reserved_order_seq >= *raw
+            } else {
+                batch.signaled_events.get(&key).is_some_and(|&s| s >= *raw)
+            }
+        })
     }
 
     /// Record an `MTLSharedEvent` value already waited on or signaled by a committed CB on THIS queue.
@@ -2818,6 +2902,8 @@ impl Mtl4QueueInner {
             .prune_dead(false);
         self.committed_events
             .retain(|(ev, raw)| ev.signaledValue() < *raw);
+        self.committed_signals
+            .retain(|(ev, raw)| ev.signaledValue() < *raw);
     }
 
     /// Drop an uncommitted recording left by an early-return path that skipped `abort_cb`/`abort_encode`.
@@ -3046,17 +3132,22 @@ impl Mtl4QueueInner {
         }
     }
 
-    pub(crate) fn signal_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    pub(crate) fn signal_event(&mut self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
         let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
         // SAFETY: live queue + event; selector from MTL4CommandQueue.h.
         unsafe {
             bm_mtl4_queue_signal_event(self.queue_raw, as_void(ev), value);
         }
+        self.record_committed_signal(event, value);
     }
 
     /// Signal the internal allocator-reclaim event after queue/title signals have been emitted.
     pub(crate) fn signal_completion(&self, mark: u64) {
-        self.signal_event(&self.completion_event, mark);
+        let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.completion_event);
+        // SAFETY: live queue + completion_event; selector from MTL4CommandQueue.h.
+        unsafe {
+            bm_mtl4_queue_signal_event(self.queue_raw, as_void(ev), mark);
+        }
     }
 
     pub(crate) fn wait_drawable(&self, drawable: &ProtocolObject<dyn MTLDrawable>) {
@@ -3519,6 +3610,7 @@ impl Mtl4QueueInner {
         self.last_ended_render_only = false;
         self.last_pending_aliasing = true;
         self.committed_events.clear();
+        self.committed_signals.clear();
         true
     }
 
@@ -3637,7 +3729,7 @@ impl Mtl4QueueInner {
         debug_assert_eq!(self.pending_completion, Some(completion_mark));
         self.end_encode(enc);
         self.commit();
-        self.signal_event(&self.completion_event, completion_mark);
+        self.signal_completion(completion_mark);
     }
 
     /// Bind root (TLAB) + pre-cached heap GPU addresses into slots 0/1/2 (zero ObjC `gpuAddress()`).
@@ -9939,33 +10031,38 @@ mod tests {
             effective_batch_deadlines_with_activity(false, true, 0, OPEN_BATCH_MAX_AGE_US);
         assert_eq!(w_zero, Duration::ZERO);
 
-        // 2. Mid-frame active CPU WITH owed_fills: stays tightly bounded (<= 1_000 µs wait, 2_500 µs max_age).
+        // 2. Mid-frame active CPU WITH owed_fills: extends idle wait to 2.5 ms (up to 6 ms max_age)
+        //    so WriteValue breadcrumbs coalesce across 1–2.5 ms CPU prep gaps without splitting CBs.
         let (w_fill_def, age_fill_def) = effective_batch_deadlines_with_activity(
             true,
             true,
             DEFAULT_BATCH_WAIT_US,
             OPEN_BATCH_MAX_AGE_US,
         );
-        assert_eq!(w_fill_def, Duration::from_micros(DEFAULT_BATCH_WAIT_US));
+        assert_eq!(
+            w_fill_def,
+            Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US)
+        );
+        assert_eq!(w_fill_def, Duration::from_micros(2_500));
         assert_eq!(
             age_fill_def,
             Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US)
         );
-        assert_eq!(age_fill_def, Duration::from_micros(2_500));
+        assert_eq!(age_fill_def, Duration::from_micros(6_000));
         let (w_fill_hi, age_fill_hi) =
-            effective_batch_deadlines_with_activity(true, true, 2_500, OPEN_BATCH_MAX_AGE_US);
-        assert_eq!(
-            w_fill_hi,
-            Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_WAIT_US)
-        );
-        assert_eq!(w_fill_hi, Duration::from_micros(1_000));
+            effective_batch_deadlines_with_activity(true, true, 4_000, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_fill_hi, Duration::from_micros(4_000));
         assert_eq!(
             age_fill_hi,
             Duration::from_micros(OPEN_BATCH_ACTIVE_OWED_FILL_MAX_AGE_US)
         );
-        let (w_fill_sm, _) =
-            effective_batch_deadlines_with_activity(true, true, 250, OPEN_BATCH_MAX_AGE_US);
-        assert_eq!(w_fill_sm, Duration::from_micros(250));
+        let (w_fill_cap, age_fill_cap) =
+            effective_batch_deadlines_with_activity(true, true, DEFAULT_BATCH_WAIT_US, 1_500);
+        assert_eq!(w_fill_cap, Duration::from_micros(1_500));
+        assert_eq!(age_fill_cap, Duration::from_micros(1_500));
+        let (w_fill_zero, _) =
+            effective_batch_deadlines_with_activity(true, true, 0, OPEN_BATCH_MAX_AGE_US);
+        assert_eq!(w_fill_zero, Duration::ZERO);
 
         // 3. Idle CPU (!cpu_active): keeps fast 800 µs / 500 µs deadlines.
         assert_eq!(
@@ -10030,7 +10127,8 @@ mod tests {
         )));
 
         let m = Metal::new().expect("Metal").with_heap_sets();
-        let q = m.create_queue().expect("queue");
+        let q_copy = m.create_queue().expect("copy queue");
+        let q_gfx = m.create_queue().expect("graphics queue");
         let done = m.create_fence(0).expect("fence");
 
         let lib = dev
@@ -10051,18 +10149,101 @@ mod tests {
 
         let (upload_buf, upload_base) = m.host_buffer(64).expect("upload_buf");
         let (readback_buf, readback_base) = m.host_buffer(64).expect("readback_buf");
-        // SAFETY: freshly allocated 64-byte shared buffers.
+        let (page_src, page_src_base) = m.host_buffer(4096).expect("page_src");
+        let (page_dst, page_dst_base) = m.host_buffer(4096).expect("page_dst");
+        // SAFETY: freshly allocated shared buffers.
         unsafe {
             std::ptr::write_bytes(upload_base, 0x5A, 64);
             std::ptr::write_bytes(readback_base, 0x00, 64);
+            std::ptr::write_bytes(page_src_base, 0xA7, 4096);
+            std::ptr::write_bytes(page_dst_base, 0x00, 4096);
         }
 
         flush_mtl4_open_batches_now();
-        let m3_before = q.m3_submit_epoch();
+        let m3_copy_before = q_copy.m3_submit_epoch();
+        let m3_gfx_before = q_gfx.m3_submit_epoch();
         let subs0 = submissions();
         let blit_flushes0 = flush_reason_count(FlushReason::FlushBlit);
 
-        // 1. Pure compute submission stays open in OpenBatch for coalescing.
+        // --- Part A: Secondary / copy queue (never saw Pass::Render) flushes uploads immediately ---
+        let upload = [Pass::Blit(vec![BlitOp::CopyBufferToTexture {
+            src: (&upload_buf, upload_base),
+            len: 64,
+            row_pitch: 16,
+            slice_pitch: 64,
+            size: [4, 4, 1],
+            dst: &tex_a,
+            dst_mip: 0,
+            dst_slice: 0,
+            dst_origin: [0, 0, 0],
+        }])];
+        m.submit_passes(
+            &q_copy,
+            &PassSubmission {
+                waits: &[],
+                passes: &upload,
+                signals: &[],
+            },
+        )
+        .expect("copy-queue CopyBufferToTexture submit");
+        assert!(
+            !q_copy.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "secondary/copy queue CopyBufferToTexture MUST flush OpenBatch immediately"
+        );
+        assert_eq!(submissions(), subs0 + 1);
+        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_flushes0 + 1);
+
+        let tex_copy = [Pass::Blit(vec![BlitOp::CopyTexture {
+            src: &tex_a,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0, 0, 0],
+            size: [4, 4, 1],
+            dst: &tex_b,
+            dst_mip: 0,
+            dst_slice: 0,
+            dst_origin: [0, 0, 0],
+        }])];
+        m.submit_passes(
+            &q_copy,
+            &PassSubmission {
+                waits: &[],
+                passes: &tex_copy,
+                signals: &[],
+            },
+        )
+        .expect("copy-queue CopyTexture submit");
+        assert!(
+            !q_copy.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "secondary/copy queue CopyTexture MUST flush OpenBatch immediately"
+        );
+        assert_eq!(submissions(), subs0 + 2);
+        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_flushes0 + 2);
+
+        let page_copy = [Pass::Blit(vec![BlitOp::Copy {
+            src: (&page_src, page_src_base),
+            dst: (&page_dst, page_dst_base),
+            len: 4096,
+        }])];
+        m.submit_passes(
+            &q_copy,
+            &PassSubmission {
+                waits: &[],
+                passes: &page_copy,
+                signals: &[],
+            },
+        )
+        .expect("copy-queue >=4KB BlitOp::Copy submit");
+        assert!(
+            !q_copy.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "secondary/copy queue >=4KB BlitOp::Copy MUST flush OpenBatch immediately"
+        );
+        assert_eq!(submissions(), subs0 + 3);
+        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_flushes0 + 3);
+
+        // --- Part B: Graphics queue (has seen Pass::Render) coalesces blits with aliasing barriers ---
+        let subs_gfx0 = submissions();
+        let blit_gfx0 = flush_reason_count(FlushReason::FlushBlit);
         let disp = [Dispatch {
             pipeline: &pipe,
             root: RootArgs::default(),
@@ -10097,7 +10278,7 @@ mod tests {
             barrier_before: BarrierBefore::None,
         }];
         m.submit_passes(
-            &q,
+            &q_gfx,
             &PassSubmission {
                 waits: &[],
                 passes: &[Pass::Compute(&disp)],
@@ -10105,13 +10286,9 @@ mod tests {
             },
         )
         .expect("pure compute submit");
-        assert!(
-            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "pure Pass::Compute must stay open in OpenBatch for coalescing"
-        );
-        assert_eq!(submissions(), subs0);
+        assert!(q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch());
+        assert_eq!(submissions(), subs_gfx0);
 
-        // 2. Pure render submission coalesces into the same OpenBatch and stays open.
         let clear = [Pass::Render(RenderPass {
             color: vec![ColorTarget {
                 texture: &tex_a,
@@ -10124,7 +10301,7 @@ mod tests {
             discard_depth: false,
         })];
         m.submit_passes(
-            &q,
+            &q_gfx,
             &PassSubmission {
                 waits: &[],
                 passes: &clear,
@@ -10132,95 +10309,77 @@ mod tests {
             },
         )
         .expect("pure render submit");
+        assert!(q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch());
         assert!(
-            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "pure Pass::Render must stay open in OpenBatch for coalescing"
+            q_gfx.5.borrow().as_ref().expect("mtl4").lock().has_seen_render(),
+            "Pass::Render must mark queue as primary graphics queue"
         );
-        assert_eq!(submissions(), subs0);
+        assert_eq!(submissions(), subs_gfx0);
 
-        // 3. BlitOp::CopyBufferToTexture MUST flush OpenBatch immediately.
-        let upload = [Pass::Blit(vec![BlitOp::CopyBufferToTexture {
-            src: (&upload_buf, upload_base),
-            len: 64,
-            row_pitch: 16,
-            slice_pitch: 64,
-            size: [4, 4, 1],
-            dst: &tex_a,
-            dst_mip: 0,
-            dst_slice: 0,
-            dst_origin: [0, 0, 0],
-        }])];
+        // Overwrite upload/page pattern for graphics-queue intra-CB blit chain.
+        // SAFETY: freshly allocated shared buffers; copy-queue work only read `upload_buf`/`page_src`.
+        unsafe {
+            std::ptr::write_bytes(upload_base, 0x7E, 64);
+            std::ptr::write_bytes(page_src_base, 0x3C, 4096);
+            std::ptr::write_bytes(page_dst_base, 0x00, 4096);
+        }
+
+        // Graphics-queue CopyBufferToTexture, CopyTexture, and >=4KB BlitOp::Copy MUST all stay
+        // open in OpenBatch (zero FlushBlit commits) with `pending_aliasing == true`.
         m.submit_passes(
-            &q,
+            &q_gfx,
             &PassSubmission {
                 waits: &[],
                 passes: &upload,
                 signals: &[],
             },
         )
-        .expect("CopyBufferToTexture submit");
+        .expect("gfx CopyBufferToTexture submit");
         assert!(
-            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "BlitOp::CopyBufferToTexture MUST flush OpenBatch immediately"
+            q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "graphics-queue CopyBufferToTexture must stay coalesced in OpenBatch"
         );
-        assert_eq!(submissions(), subs0 + 1);
-        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_flushes0 + 1);
-
-        // 4. Another pure render submission opens a fresh OpenBatch and stays open.
-        m.submit_passes(
-            &q,
-            &PassSubmission {
-                waits: &[],
-                passes: &[Pass::Render(RenderPass {
-                    color: vec![ColorTarget {
-                        texture: &tex_b,
-                        clear: Some([0.0, 0.0, 0.0, 1.0]),
-                    }],
-                    depth: None,
-                    draws: Vec::new(),
-                    barrier_before: false,
-                    discard_color_mask: 0,
-                    discard_depth: false,
-                })],
-                signals: &[],
-            },
-        )
-        .expect("second pure render submit");
         assert!(
-            q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "pure Pass::Render after flush must stay open for coalescing"
+            q_gfx.5.borrow().as_ref().expect("mtl4").lock().open_batch.as_ref().unwrap().pending_aliasing,
+            "CopyBufferToTexture must set pending_aliasing for intra-CB coherence"
         );
-        assert_eq!(submissions(), subs0 + 1);
 
-        // 5. BlitOp::CopyTexture MUST flush OpenBatch immediately.
-        let tex_copy = [Pass::Blit(vec![BlitOp::CopyTexture {
-            src: &tex_a,
-            src_mip: 0,
-            src_slice: 0,
-            src_origin: [0, 0, 0],
-            size: [4, 4, 1],
-            dst: &tex_b,
-            dst_mip: 0,
-            dst_slice: 0,
-            dst_origin: [0, 0, 0],
-        }])];
         m.submit_passes(
-            &q,
+            &q_gfx,
             &PassSubmission {
                 waits: &[],
                 passes: &tex_copy,
                 signals: &[],
             },
         )
-        .expect("CopyTexture submit");
+        .expect("gfx CopyTexture submit");
         assert!(
-            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
-            "BlitOp::CopyTexture MUST flush OpenBatch immediately"
+            q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "graphics-queue CopyTexture must stay coalesced in OpenBatch"
         );
-        assert_eq!(submissions(), subs0 + 2);
-        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_flushes0 + 2);
 
-        // 6. Read back `tex_b` to verify both flushed texture blits landed exact texels on GPU.
+        m.submit_passes(
+            &q_gfx,
+            &PassSubmission {
+                waits: &[],
+                passes: &page_copy,
+                signals: &[],
+            },
+        )
+        .expect("gfx >=4KB BlitOp::Copy submit");
+        assert!(
+            q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "graphics-queue >=4KB BlitOp::Copy must stay coalesced in OpenBatch"
+        );
+        assert!(
+            q_gfx.5.borrow().as_ref().expect("mtl4").lock().open_batch.as_ref().unwrap().pending_aliasing,
+            "page-sized BlitOp::Copy (>=4KB) must set pending_aliasing for placed-texture coherence"
+        );
+        assert_eq!(submissions(), subs_gfx0, "zero CB commits across gfx compute+render+3 blits");
+        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_gfx0);
+
+        // Shared CopyTextureToBuffer readback MUST still flush immediately on the graphics queue
+        // and return exact texels + page copy bytes from the coalesced intra-CB blits.
         let readback = [Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
             src: &tex_b,
             src_mip: 0,
@@ -10233,7 +10392,7 @@ mod tests {
             len: 64,
         }])];
         m.submit_passes(
-            &q,
+            &q_gfx,
             &PassSubmission {
                 waits: &[],
                 passes: &readback,
@@ -10241,15 +10400,224 @@ mod tests {
             },
         )
         .expect("readback submit");
-        assert!(m.wait(&done, 1, 5000), "readback must complete");
-        assert_eq!(q.m3_submit_epoch(), m3_before, "zero Metal 3 fallbacks");
-        // SAFETY: GPU completed `done = 1`; shared readback buffer is readable.
-        let out = unsafe { std::slice::from_raw_parts(readback_base, 64) };
         assert!(
-            out.iter().all(|&b| b == 0x5A),
-            "flushed CopyBufferToTexture -> CopyTexture must preserve texels, got {:?}",
+            !q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "shared CopyTextureToBuffer readback MUST flush OpenBatch immediately"
+        );
+        assert_eq!(submissions(), subs_gfx0 + 1);
+        assert_eq!(flush_reason_count(FlushReason::FlushBlit), blit_gfx0 + 1);
+        assert!(m.wait(&done, 1, 5000), "readback must complete");
+        assert_eq!(q_copy.m3_submit_epoch(), m3_copy_before, "zero M3 fallbacks on copy queue");
+        assert_eq!(q_gfx.m3_submit_epoch(), m3_gfx_before, "zero M3 fallbacks on gfx queue");
+        // SAFETY: GPU completed `done = 1`; shared readback/page buffers are readable.
+        let out = unsafe { std::slice::from_raw_parts(readback_base, 64) };
+        let page_out = unsafe { std::slice::from_raw_parts(page_dst_base, 4096) };
+        assert!(
+            out.iter().all(|&b| b == 0x7E),
+            "coalesced gfx CopyBufferToTexture -> CopyTexture must preserve exact texels, got {:?}",
             &out[..8]
         );
+        assert!(
+            page_out.iter().all(|&b| b == 0x3C),
+            "coalesced gfx >=4KB BlitOp::Copy must land exact bytes, got {:?}",
+            &page_out[..8]
+        );
+    }
+
+    #[test]
+    fn mtl4_cross_queue_wait_skips_flush_when_signal_already_committed_and_flushes_when_owed() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let _async_reset = AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(
+            false,
+        )));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let qa = m.create_queue().expect("qa");
+        let qb = m.create_queue().expect("qb");
+        let qc = m.create_queue().expect("qc");
+        let gate = m.create_fence(0).expect("gate");
+        let mono = m.create_fence(0).expect("mono");
+        let done_b = m.create_fence(0).expect("done_b");
+        let done_c = m.create_fence(0).expect("done_c");
+
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt_a = m.create_texture(&rt_desc).expect("rt_a");
+        let rt_b = m.create_texture(&rt_desc).expect("rt_b");
+        let rt_c = m.create_texture(&rt_desc).expect("rt_c");
+        fn clear<'a>(tex: &'a crate::gfx::Texture) -> [Pass<'a, Metal>; 1] {
+            [Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: tex,
+                    clear: Some([0.2, 0.3, 0.4, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            })]
+        }
+
+        flush_mtl4_open_batches_now();
+        // 1. Queue A commits CB1 waiting on `gate=1` and signaling `mono=1` (in-flight, not landed).
+        m.submit_passes(
+            &qa,
+            &PassSubmission {
+                waits: &[(&gate, 1)],
+                passes: &clear(&rt_a),
+                signals: &[(&mono, 1)],
+            },
+        )
+        .expect("qa cb1");
+        flush_mtl4_open_batches_now();
+        assert_eq!(m.completed(&mono), 0, "mono=1 must still be gated in flight");
+
+        // 2. Queue A opens a fresh OpenBatch signaling `mono=2` (uncommitted).
+        m.submit_passes(
+            &qa,
+            &PassSubmission {
+                waits: &[],
+                passes: &clear(&rt_a),
+                signals: &[(&mono, 2)],
+            },
+        )
+        .expect("qa cb2");
+        assert!(qa.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // 3. Queue B waits on `mono=1` (ALREADY committed by CB1): MUST NOT flush Queue A's OpenBatch!
+        let xq0 = flush_reason_count(FlushReason::CrossQueue);
+        m.submit_passes(
+            &qb,
+            &PassSubmission {
+                waits: &[(&mono, 1)],
+                passes: &clear(&rt_b),
+                signals: &[(&done_b, 1)],
+            },
+        )
+        .expect("qb wait mono=1");
+        assert!(
+            qa.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "waiting on already-committed mono=1 must NOT flush Queue A's OpenBatch holding mono=2"
+        );
+        assert_eq!(
+            flush_reason_count(FlushReason::CrossQueue),
+            xq0,
+            "CrossQueue flush count must stay unchanged when signal is already committed"
+        );
+
+        // 4. Queue C waits on `mono=2` (owed by Queue A's OpenBatch): MUST flush Queue A immediately!
+        m.submit_passes(
+            &qc,
+            &PassSubmission {
+                waits: &[(&mono, 2)],
+                passes: &clear(&rt_c),
+                signals: &[(&done_c, 1)],
+            },
+        )
+        .expect("qc wait mono=2");
+        assert!(
+            !qa.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "waiting on uncommitted mono=2 MUST flush Queue A's OpenBatch"
+        );
+        assert_eq!(flush_reason_count(FlushReason::CrossQueue), xq0 + 1);
+
+        // 5. Release `gate=1` and verify all three queues complete with zero deadlock.
+        flush_mtl4_open_batches_now();
+        m.signal(&gate, 1);
+        assert!(m.wait(&done_b, 1, 5000), "qb must complete cleanly");
+        assert!(m.wait(&done_c, 1, 5000), "qc must complete cleanly");
+    }
+
+    #[test]
+    fn mtl4_completed_poll_respects_cpu_activity_and_flushes_once_idle() {
+        use crate::backend::ComputeBackend as _;
+        use crate::resources::{
+            ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        let _guard = Mtl4TestFlagsGuard::set(Some(true), Some(true), Some(true));
+        let _async_reset = AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(
+            false,
+        )));
+
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("q");
+        let fence = m.create_fence(0).expect("fence");
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt = m.create_texture(&rt_desc).expect("rt");
+        let clear = [Pass::Render(RenderPass {
+            color: vec![ColorTarget {
+                texture: &rt,
+                clear: Some([0.5, 0.5, 0.5, 1.0]),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        })];
+
+        flush_mtl4_open_batches_now();
+        let poll0 = flush_reason_count(FlushReason::CompletedPoll);
+        {
+            let _active = Mtl4SubmitActivityGuard::enter();
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &clear,
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .expect("submit");
+            assert!(q.5.borrow().as_ref().expect("mtl4").has_open_batch());
+            // Wait past the 500 µs idle poll threshold while still actively submitting mid-frame.
+            std::thread::sleep(std::time::Duration::from_micros(700));
+            assert_eq!(m.completed(&fence), 0);
+            assert!(
+                q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+                "mid-frame completed(&fence) poll must NOT split an active OpenBatch at 700 µs"
+            );
+            assert_eq!(flush_reason_count(FlushReason::CompletedPoll), poll0);
+        }
+        // Once CPU is idle (no recent submit activity), completed(&fence) flushes immediately (>500 µs).
+        clear_submit_activity_for_test();
+        let _ = m.completed(&fence);
+        assert!(
+            !q.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "idle completed(&fence) poll must flush stale OpenBatch immediately"
+        );
+        assert_eq!(flush_reason_count(FlushReason::CompletedPoll), poll0 + 1);
+        assert!(m.wait(&fence, 1, 5000), "flushed fence must complete on GPU");
     }
 
     struct InlineClearFlagGuard(Option<bool>);

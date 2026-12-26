@@ -1361,6 +1361,14 @@ pub struct BvhMetalCache {
     pre_build_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
     pre_build_serial: u64,
     pending_pre_wait: u64,
+    /// Highest `pre_build_event` value already waited on by a committed or open `build_queue` CB.
+    max_build_queue_pre_wait: u64,
+    /// True when the latest `pre_build_event` signal took the Metal 3 / QFO `async_encode` path.
+    pre_build_async_pending: bool,
+    /// Per-queue last ordered `(order_seq, m3_submit_epoch, submitted_count)` and its
+    /// `pre_build_event` serial so repeated `hw_rt_order_after_queue` calls with zero intervening
+    /// submissions avoid redundant signals and CB splits.
+    ordered_queue_tips: HashMap<usize, ((u64, u64, u64), u64)>,
     /// 4-deep ring of dedicated RT `MTLResidencySet`s holding VRT1 headers + live TLASes + live BLAS children.
     /// Replaces ~50k per-frame ObjC `useResource` calls with one `cb.useResidencySet` per CB while
     /// never mutating a residency set still referenced by an in-flight GPU command buffer.
@@ -1574,8 +1582,10 @@ impl BvhMetalCache {
 
     /// Drop BLAS/TLAS live entries at `guest_va` so a failed rebuild cannot reuse stale geometry.
     pub fn invalidate_guest_as(&mut self, guest_va: u64) {
-        if let Some(hash) = self.bottom_generation.remove(&guest_va) {
-            self.bottom.remove(&(guest_va, hash));
+        if let Some(hash) = self.bottom_generation.remove(&guest_va)
+            && let Some(old) = self.bottom.remove(&(guest_va, hash))
+        {
+            self.retire_as(old.structure.clone());
         }
         self.bottom_lru.remove(&guest_va);
         self.clear_blas_alias(guest_va);
@@ -1583,11 +1593,21 @@ impl BvhMetalCache {
         self.blas_write_gens.remove(&guest_va);
         self.blas_live_sig.remove(&guest_va);
         self.blas_build_epoch.remove(&guest_va);
-        self.blas_refit_pool.remove(&guest_va);
-        if let Some(hash) = self.top_generation.remove(&guest_va) {
-            self.top.remove(&(guest_va, hash));
+        if let Some(ring) = self.blas_refit_pool.remove(&guest_va) {
+            for s in ring.structures.into_iter().flatten() {
+                self.retire_as(s);
+            }
         }
-        self.tlas_pool.remove(&guest_va);
+        if let Some(hash) = self.top_generation.remove(&guest_va)
+            && let Some(old) = self.top.remove(&(guest_va, hash))
+        {
+            self.retire_as(old.structure);
+        }
+        if let Some(ring) = self.tlas_pool.remove(&guest_va) {
+            for s in ring.structures.into_iter().flatten() {
+                self.retire_as(s);
+            }
+        }
         self.tlas_input_fp.remove(&guest_va);
         if let Some(slot) = self.tlas_slots.remove(&guest_va) {
             let idx = slot as usize;
@@ -1743,11 +1763,24 @@ impl BvhMetalCache {
             }
             self.pending_encoder_phase = None;
             let committed = if let Some(cb) = self.pending_cb.take() {
-                if crate::gfx::async_encode::mtl4_async_enabled() {
-                    crate::gfx::async_encode::drain();
-                }
-                if crate::mtl4::has_any_open_batch() {
-                    crate::mtl4::flush_mtl4_open_batches_now();
+                // Only flush the specific Metal 4 queue (if any) whose `OpenBatch` still owes
+                // `pre_build_event = self.pending_producer_event`. Static AS builds (producer == 0)
+                // and already-committed/landed producer signals leave unrelated graphics/compute
+                // `OpenBatch`es coalesced.
+                let pre_val = self.pending_producer_event;
+                if pre_val > 0
+                    && let Some(ev) = self.pre_build_event.as_ref()
+                    && ev.signaledValue() < pre_val
+                {
+                    if std::mem::take(&mut self.pre_build_async_pending)
+                        && crate::gfx::async_encode::enabled()
+                    {
+                        crate::gfx::async_encode::drain();
+                    }
+                    if ev.signaledValue() < pre_val && crate::mtl4::has_any_open_batch() {
+                        let wait = [(ev.clone(), pre_val)];
+                        let _ = crate::gfx::flush_other_mtl4_open_batches_for_waits(0, &wait);
+                    }
                 }
                 self.commit_rt_command_buffer(cb, false);
                 true
@@ -1933,14 +1966,42 @@ impl BvhMetalCache {
             .collect();
         for (va, hash) in stale {
             self.top_generation.remove(&va);
-            self.top.remove(&(va, hash));
-            self.tlas_pool.remove(&va);
+            if let Some(old) = self.top.remove(&(va, hash)) {
+                self.retire_as(old.structure);
+            }
+            if let Some(ring) = self.tlas_pool.remove(&va) {
+                for s in ring.structures.into_iter().flatten() {
+                    self.retire_as(s);
+                }
+            }
             self.tlas_slots.remove(&va);
             self.tlas_input_fp.remove(&va);
             self.tlas_blas_refs.remove(&va);
         }
-        self.tlas_pool.retain(|va, _| keep.contains_key(va));
-        self.top.retain(|(va, _), _| keep.contains_key(va));
+        let drop_pool_vas: Vec<u64> = self
+            .tlas_pool
+            .keys()
+            .copied()
+            .filter(|va| !keep.contains_key(va))
+            .collect();
+        for va in drop_pool_vas {
+            if let Some(ring) = self.tlas_pool.remove(&va) {
+                for s in ring.structures.into_iter().flatten() {
+                    self.retire_as(s);
+                }
+            }
+        }
+        let drop_top_keys: Vec<(u64, u64)> = self
+            .top
+            .keys()
+            .copied()
+            .filter(|(va, _)| !keep.contains_key(va))
+            .collect();
+        for key in drop_top_keys {
+            if let Some(old) = self.top.remove(&key) {
+                self.retire_as(old.structure);
+            }
+        }
         self.tlas_blas_refs.retain(|va, _| keep.contains_key(va));
         self.tlas_input_fp.retain(|va, _| keep.contains_key(va));
     }
@@ -2144,8 +2205,11 @@ impl BvhMetalCache {
                 && let Some(ev) = self.pre_build_event.as_ref()
             {
                 let val = std::mem::take(&mut self.pending_pre_wait);
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&**ev), val);
-                self.pending_producer_event = val;
+                if val > self.max_build_queue_pre_wait && ev.signaledValue() < val {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&**ev), val);
+                    self.pending_producer_event = val;
+                    self.max_build_queue_pre_wait = val;
+                }
             }
             self.pending_cb = Some(cb);
             self.pending_queue = q;
@@ -2795,8 +2859,9 @@ impl BvhMetalCache {
         }
         if let Some(old) = self.top_generation.insert(guest_va, content_hash)
             && old != content_hash
+            && let Some(old_tlas) = self.top.remove(&(guest_va, old))
         {
-            self.top.remove(&(guest_va, old));
+            self.retire_as(old_tlas.structure);
         }
         let builder = match BvhBuilder::with_mode(queue, mode) {
             Ok(builder) => builder,
@@ -2856,8 +2921,9 @@ impl BvhMetalCache {
         let rid = resource_id_public(tlas.structure.gpuResourceID());
         if let Some(old) = self.top_generation.insert(guest_va, content_hash)
             && old != content_hash
+            && let Some(old_tlas) = self.top.remove(&(guest_va, old))
         {
-            self.top.remove(&(guest_va, old));
+            self.retire_as(old_tlas.structure);
         }
         self.top.insert(key, tlas);
         // Each title TLAS needs its own VRT1 stub / IR header slot (shadow ≠ GI).
@@ -3043,10 +3109,16 @@ impl BvhMetalCache {
             });
             if let Some(old) = self.slot_to_guest[slot as usize] {
                 self.tlas_slots.remove(&old);
-                if let Some(hash) = self.top_generation.remove(&old) {
-                    self.top.remove(&(old, hash));
+                if let Some(hash) = self.top_generation.remove(&old)
+                    && let Some(old_tlas) = self.top.remove(&(old, hash))
+                {
+                    self.retire_as(old_tlas.structure);
                 }
-                self.tlas_pool.remove(&old);
+                if let Some(ring) = self.tlas_pool.remove(&old) {
+                    for s in ring.structures.into_iter().flatten() {
+                        self.retire_as(s);
+                    }
+                }
                 if self.latest_top.is_some_and(|(va, _)| va == old) {
                     self.latest_top = None;
                     self.ir_as_header_rid = 0;
@@ -3777,7 +3849,26 @@ impl crate::metal::Metal {
         &self,
         queue: &crate::metal::Queue,
     ) -> Result<(), Fallback> {
+        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let tip = (queue.3.get(), queue.m3_submit_epoch(), queue.submitted_count());
+        if tip == (0, 0, 0) && !queue.fence_started() {
+            return Ok(());
+        }
         let mut cache = self.bvh_metal.borrow_mut();
+        if !queue.fence_started()
+            && let Some(&(prev_tip, prev_serial)) = cache.ordered_queue_tips.get(&queue_id)
+            && prev_tip == tip
+        {
+            let landed = prev_serial == 0
+                || cache
+                    .pre_build_event
+                    .as_ref()
+                    .is_some_and(|e| e.signaledValue() >= prev_serial);
+            if !landed && prev_serial > cache.max_build_queue_pre_wait {
+                cache.pending_pre_wait = cache.pending_pre_wait.max(prev_serial);
+            }
+            return Ok(());
+        }
         let ev = match cache.pre_build_event.as_ref() {
             Some(e) => e.clone(),
             None => {
@@ -3791,22 +3882,40 @@ impl crate::metal::Metal {
             }
         };
         let next = cache.pre_build_serial.wrapping_add(1);
-        if crate::gfx::async_encode::mtl4_async_enabled() {
-            crate::gfx::async_encode::drain();
-        }
-        // Only flush `queue`'s open batch before signaling `pre_build_event` on `queue`
-        // (unrelated Metal 4 queues do not need to split their open batches here).
-        crate::gfx::flush_mtl4_open_batch_on_queue(queue);
-        match queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
+        let (outcome, used_fallback) = match crate::gfx::attach_or_signal_mtl4_event_on_queue(
+            queue,
+            ProtocolObject::from_ref(&*ev),
+            next,
+        ) {
+            Some(out) => (out, false),
+            None => (
+                queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next),
+                true,
+            ),
+        };
+        match outcome {
             crate::metal::SignalEventOutcome::Signaled => {
                 cache.pre_build_serial = next;
+                if used_fallback && crate::gfx::async_encode::enabled() {
+                    cache.pre_build_async_pending = true;
+                }
+                let final_tip = (queue.3.get(), queue.m3_submit_epoch(), queue.submitted_count());
+                if !queue.fence_started() {
+                    cache.ordered_queue_tips.insert(queue_id, (final_tip, next));
+                }
                 if cache.pending_cb.is_some() {
                     cache.flush_pending_builds();
                 }
                 cache.pending_pre_wait = next;
                 Ok(())
             }
-            crate::metal::SignalEventOutcome::AlreadyIdle => Ok(()),
+            crate::metal::SignalEventOutcome::AlreadyIdle => {
+                let final_tip = (queue.3.get(), queue.m3_submit_epoch(), queue.submitted_count());
+                if !queue.fence_started() {
+                    cache.ordered_queue_tips.insert(queue_id, (final_tip, 0));
+                }
+                Ok(())
+            }
             crate::metal::SignalEventOutcome::Failed => {
                 cache.order_errors = cache.order_errors.saturating_add(1);
                 HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -5000,9 +5109,14 @@ fn build_live_tlas_from_records(
         let structure = dev
             .newAccelerationStructureWithSize(cap)
             .ok_or(Fallback::MetalBuildFailed)?;
-        let ring = cache.tlas_pool.entry(guest_va).or_default();
-        ring.as_sizes[slot] = structure.size();
-        ring.structures[slot] = Some(structure.clone());
+        let replaced = {
+            let ring = cache.tlas_pool.entry(guest_va).or_default();
+            ring.as_sizes[slot] = structure.size();
+            ring.structures[slot].replace(structure.clone())
+        };
+        if let Some(old) = replaced {
+            cache.retire_as(old);
+        }
         structure
     };
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
@@ -6427,6 +6541,295 @@ kernel void skip_probe(instance_acceleration_structure accel [[buffer(0)]],
             "active ring (<120 frames idle) must keep all TLAS_RING slots untouched"
         );
         cache.flush_pending_builds();
+    }
+
+    #[test]
+    fn mtl4_async_rt_queue_orders_producer_lazily_and_preserves_unrelated_open_batches() {
+        use crate::backend::ComputeBackend as _;
+        use crate::mtl4::{FlushReason, flush_mtl4_open_batches_now, flush_reason_count};
+        use crate::resources::{
+            BlitOp, ColorTarget, Format, GraphicsBackend as _, Pass, PassSubmission, RenderPass,
+            ResourceBackend as _, TextureDesc,
+        };
+
+        struct Mtl4Reset;
+        impl Drop for Mtl4Reset {
+            fn drop(&mut self) {
+                crate::mtl4::set_mtl4_batch_for_test(None);
+                crate::mtl4::set_mtl4_render_for_test(None);
+                crate::mtl4::set_mtl4_for_test(None);
+            }
+        }
+        struct AsyncReset(Option<bool>);
+        impl Drop for AsyncReset {
+            fn drop(&mut self) {
+                crate::gfx::async_encode::set_async_encode_for_test(self.0);
+            }
+        }
+        crate::mtl4::set_mtl4_for_test(Some(true));
+        crate::mtl4::set_mtl4_render_for_test(Some(true));
+        crate::mtl4::set_mtl4_batch_for_test(Some(true));
+        let _mtl4_reset = Mtl4Reset;
+        let _async_reset = AsyncReset(crate::gfx::async_encode::set_async_encode_for_test(Some(
+            false,
+        )));
+
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let metal = metal.with_heap_sets();
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+        if !crate::mtl4::mtl4_enabled() {
+            return;
+        }
+
+        let q_gfx = metal.create_queue().expect("gfx queue");
+        let q_other = metal.create_queue().expect("unrelated queue");
+        let Some(_) = q_gfx.5.borrow().as_ref() else {
+            return;
+        };
+
+        let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rt_desc.render_target = true;
+        let rt_gfx = metal.create_texture(&rt_desc).expect("rt_gfx");
+        let rt_other = metal.create_texture(&rt_desc).expect("rt_other");
+
+        // GPU-written vertex buffer: CPU zeros `dst_vb`, GPU copies valid triangle from `src_vb`.
+        let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let idx: [u16; 3] = [0, 1, 2];
+        let (src_vb, src_vb_base) = metal.host_buffer(64).expect("src_vb");
+        let (dst_vb, dst_vb_base) = metal.host_buffer(64).expect("dst_vb");
+        let (ibuf, ibuf_base) = metal.host_buffer(16).expect("ibuf");
+        // SAFETY: freshly allocated shared host buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytemuck_bytes(&verts).as_ptr(), src_vb_base, 36);
+            std::ptr::write_bytes(dst_vb_base, 0x00, 64);
+            std::ptr::copy_nonoverlapping(bytemuck_bytes(&idx).as_ptr(), ibuf_base, 6);
+        }
+
+        flush_mtl4_open_batches_now();
+        let sig_ev0 = flush_reason_count(FlushReason::SignalEvent);
+        let flush_now0 = flush_reason_count(FlushReason::FlushNow);
+
+        // 1. Open an unrelated queue's OpenBatch (must NEVER be flushed by RT builds).
+        metal
+            .submit_passes(
+                &q_other,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(RenderPass {
+                        color: vec![ColorTarget {
+                            texture: &rt_other,
+                            clear: Some([0.1, 0.2, 0.3, 1.0]),
+                        }],
+                        depth: None,
+                        draws: Vec::new(),
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    })],
+                    signals: &[],
+                },
+            )
+            .expect("unrelated render submit");
+        assert!(q_other.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // 2. Submit graphics work (render + GPU vertex copy simulating skinning) on `q_gfx`.
+        metal
+            .submit_passes(
+                &q_gfx,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[
+                        Pass::Render(RenderPass {
+                            color: vec![ColorTarget {
+                                texture: &rt_gfx,
+                                clear: Some([0.0, 0.0, 0.0, 1.0]),
+                            }],
+                            depth: None,
+                            draws: Vec::new(),
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                        Pass::Blit(vec![BlitOp::Copy {
+                            src: (&src_vb, src_vb_base),
+                            dst: (&dst_vb, dst_vb_base),
+                            len: 36,
+                        }]),
+                    ],
+                    signals: &[],
+                },
+            )
+            .expect("gfx skinning copy submit");
+        assert!(q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch());
+
+        // 3. `hw_rt_order_after_queue(q_gfx)` attaches `pre_build_event` lazily onto `q_gfx`'s
+        //    OpenBatch with ZERO immediate SignalEvent flush; repeating with no new submits is a no-op.
+        metal
+            .hw_rt_order_after_queue(&q_gfx)
+            .expect("first hw_rt_order_after_queue");
+        let pre_serial_after_first = metal.bvh_metal.borrow().pre_build_serial;
+        assert!(
+            q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "hw_rt_order_after_queue must lazily attach onto Metal 4 OpenBatch without splitting CB"
+        );
+        assert_eq!(
+            flush_reason_count(FlushReason::SignalEvent),
+            sig_ev0,
+            "zero SignalEvent flushes when attaching to Metal 4 OpenBatch"
+        );
+        metal
+            .hw_rt_order_after_queue(&q_gfx)
+            .expect("deduped hw_rt_order_after_queue");
+        assert_eq!(
+            metal.bvh_metal.borrow().pre_build_serial,
+            pre_serial_after_first,
+            "unchanged queue tip must deduplicate repeated hw_rt_order_after_queue"
+        );
+
+        // 4. Encode BLAS + TLAS from the GPU-written `dst_vb`. Under `BAREMETAL_ASYNC_RT_QUEUE=1`,
+        //    `hw_rt_ensure_tlas` commits `build_queue` immediately, flushing ONLY `q_gfx`'s OpenBatch
+        //    (producer of `pre_build_event`) while keeping `q_other`'s OpenBatch untouched!
+        let geom = LiveTriangleGeom {
+            vertex: &dst_vb.buf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: MTL_FLOAT3,
+            index: Some((&ibuf.buf, 0)),
+            index_stride: 2,
+            index_count: 3,
+            transform: None,
+            opaque: true,
+        };
+        metal
+            .hw_rt_ensure_blas(0xB1B0, 1, &[geom], 0xB1B1, false, true)
+            .expect("ensure_blas from GPU-written vertices");
+        let instances = [LiveInstance {
+            blas_va: 0xB1B0,
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: 77,
+            mask: 0xFF,
+            contribution: 0,
+            flags: 0,
+        }];
+        metal
+            .hw_rt_ensure_tlas(0xB1B2, 1, &instances)
+            .expect("ensure_tlas");
+        if !async_rt_queue_enabled() {
+            metal.bvh_metal.borrow_mut().flush_pending_builds();
+        }
+        assert!(
+            !metal.bvh_metal.borrow().has_pending_builds(),
+            "AS CB must be committed after ensure_tlas under ASYNC_RT_QUEUE=1"
+        );
+        assert!(
+            !q_gfx.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "producer queue carrying pre_build_event MUST be flushed before build_queue commit"
+        );
+        assert!(
+            q_other.5.borrow().as_ref().expect("mtl4").has_open_batch(),
+            "unrelated queue's OpenBatch MUST remain open when build_queue flushes"
+        );
+        assert_eq!(
+            flush_reason_count(FlushReason::FlushNow),
+            flush_now0,
+            "flush_pending_builds must NEVER call global flush_mtl4_open_batches_now"
+        );
+
+        // 5. Verify GPU rayquery waiting on `hw_rt_sync_event()` hits the GPU-written triangle!
+        let (event, val) = metal.hw_rt_sync_event().expect("sync event");
+        assert!(val > 0);
+        let (bound, children, _, _) = metal.hw_rt_tlas_bind().expect("tlas bind");
+        let shader = NSString::from_str(
+            r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hit_id(instance_acceleration_structure accel [[buffer(0)]],
+                   device uint *out [[buffer(1)]]) {
+    ray r;
+    r.origin = float3(0.25f, 0.25f, 1.0f);
+    r.direction = float3(0.0f, 0.0f, -1.0f);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[0] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+}
+"#,
+        );
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(&shader, None)
+            .expect("msl");
+        let f = lib
+            .newFunctionWithName(&NSString::from_str("hit_id"))
+            .expect("hit_id");
+        let pso = metal
+            .dev
+            .newComputePipelineStateWithFunction_error(&f)
+            .expect("pso");
+        let out = metal
+            .dev
+            .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .expect("out");
+        let trace_q = metal.dev.newCommandQueue().expect("trace_q");
+        let cb = trace_q.commandBuffer().expect("cb");
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), val);
+        let enc = cb.computeCommandEncoder().expect("enc");
+        enc.setComputePipelineState(&pso);
+        // SAFETY: buffer indices match kernel signature.
+        unsafe {
+            enc.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+            enc.setBuffer_offset_atIndex(Some(&out), 0, 1);
+        }
+        let child_refs: Vec<&ProtocolObject<dyn MTLResource>> = children
+            .iter()
+            .map(|c| ProtocolObject::from_ref(&**c))
+            .collect();
+        if !child_refs.is_empty() {
+            // SAFETY: every child pointer is valid and retained for the duration of the CB.
+            unsafe {
+                enc.useResources_count_usage(
+                    NonNull::new(child_refs.as_ptr() as *mut _).unwrap(),
+                    child_refs.len(),
+                    MTLResourceUsage::Read,
+                );
+            }
+        }
+        enc.dispatchThreads_threadsPerThreadgroup(
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(cb.error().is_none(), "trace CB failed: {:?}", cb.error());
+        // SAFETY: GPU completed; 4-byte shared output buffer is readable.
+        let hit_id = unsafe { *out.contents().as_ptr().cast::<u32>() };
+        assert_eq!(
+            hit_id, 77,
+            "RT trace must hit exact GPU-written triangle ordered via pre_build_event -> build_event"
+        );
+        flush_mtl4_open_batches_now();
     }
 
     fn bytemuck_bytes<T: Copy>(v: &[T]) -> &[u8] {
