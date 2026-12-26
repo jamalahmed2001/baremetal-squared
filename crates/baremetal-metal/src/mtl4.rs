@@ -3946,6 +3946,23 @@ impl Mtl4Queue {
     }
 
     /// Producer barrier ordering all work up to `after_stages` before subsequent encoders'
+    /// `before_queue_stages` with Device-only visibility (non-aliasing standalone textures).
+    pub(crate) fn barrier_producer(
+        enc: *mut c_void,
+        after_stages: u64,
+        before_queue_stages: u64,
+    ) {
+        unsafe {
+            bm_mtl4_enc_producer_barrier(
+                enc,
+                after_stages,
+                before_queue_stages,
+                Self::INTRA_BUFFER_BARRIER_VIS,
+            );
+        }
+    }
+
+    /// Producer barrier ordering all work up to `after_stages` before subsequent encoders'
     /// `before_queue_stages` with `Device | ResourceAlias` visibility (e.g. before `MTL4FXTemporalScaler`).
     pub(crate) fn barrier_producer_aliasing(
         enc: *mut c_void,

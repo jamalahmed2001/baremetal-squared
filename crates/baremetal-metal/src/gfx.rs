@@ -5860,7 +5860,7 @@ pub(super) fn build_mtl4_prepared_renders(
                 // passes so `InlineClearBatchState` batches them in compute with 0 render encoders
                 // and `encode_inline_color_clears_mtl4` never drops packed tail attachments.
                 let inline_clears_on = crate::mtl4::mtl4_inline_color_clears_enabled();
-                if fold_clears_on
+                if (fold_clears_on || parallel_submit::tbdr_merge_safe_enabled())
                     && folded_idxs.is_empty()
                     && parallel_submit::is_clear_only_render(rp)
                     && !(inline_clears_on
@@ -7898,6 +7898,7 @@ fn inline_clear_alias_key(tex: &Texture) -> (usize, bool) {
 #[derive(Default)]
 struct InlineClearBatchState {
     active: bool,
+    any_aliasable: bool,
     roots: [usize; 32],
     root_len: usize,
     last_kernel: Option<crate::mtl4::InlineClearKernel>,
@@ -7913,12 +7914,21 @@ impl InlineClearBatchState {
     ) -> Result<*mut std::ffi::c_void, ()> {
         if self.active {
             let enc = batch.open_compute_enc.ok_or(())?;
+            self.any_aliasable |= any_aliasable;
             if barrier_before {
-                crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                    enc,
-                    crate::mtl4::STAGE_DISPATCH,
-                    crate::mtl4::STAGE_DISPATCH,
-                );
+                if self.any_aliasable {
+                    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                        enc,
+                        crate::mtl4::STAGE_DISPATCH,
+                        crate::mtl4::STAGE_DISPATCH,
+                    );
+                } else {
+                    crate::mtl4::Mtl4Queue::barrier_stages(
+                        enc,
+                        crate::mtl4::STAGE_DISPATCH,
+                        crate::mtl4::STAGE_DISPATCH,
+                    );
+                }
                 #[cfg(test)]
                 crate::mtl4::note_inline_clear_barrier_for_test(
                     crate::mtl4::InlineClearBarrierKind::Intra,
@@ -7946,6 +7956,7 @@ impl InlineClearBatchState {
         #[cfg(not(test))]
         let _ = emitted_pre;
         self.active = true;
+        self.any_aliasable = any_aliasable;
         self.root_len = 0;
         self.last_kernel = None;
         Ok(enc)
@@ -8020,24 +8031,40 @@ impl InlineClearBatchState {
             return;
         }
         if let Some(enc) = batch.open_compute_enc {
-            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                enc,
-                crate::mtl4::STAGE_DISPATCH,
-                crate::mtl4::STAGE_ALL_UNIFIED,
-            );
-            crate::mtl4::Mtl4Queue::barrier_producer_aliasing(
-                enc,
-                crate::mtl4::STAGE_DISPATCH,
-                crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
-            );
+            if self.any_aliasable {
+                crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                    enc,
+                    crate::mtl4::STAGE_DISPATCH,
+                    crate::mtl4::STAGE_ALL_UNIFIED,
+                );
+                crate::mtl4::Mtl4Queue::barrier_producer_aliasing(
+                    enc,
+                    crate::mtl4::STAGE_DISPATCH,
+                    crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                );
+            } else {
+                crate::mtl4::Mtl4Queue::barrier_stages(
+                    enc,
+                    crate::mtl4::STAGE_DISPATCH,
+                    crate::mtl4::STAGE_ALL_UNIFIED,
+                );
+                crate::mtl4::Mtl4Queue::barrier_producer(
+                    enc,
+                    crate::mtl4::STAGE_DISPATCH,
+                    crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
+                );
+            }
             #[cfg(test)]
             crate::mtl4::note_inline_clear_barrier_for_test(
                 crate::mtl4::InlineClearBarrierKind::Post,
             );
         }
-        batch.pending_aliasing = true;
+        if self.any_aliasable {
+            batch.pending_aliasing = true;
+        }
         Self::note_dispatched(batch);
         self.active = false;
+        self.any_aliasable = false;
         self.root_len = 0;
         self.last_kernel = None;
     }

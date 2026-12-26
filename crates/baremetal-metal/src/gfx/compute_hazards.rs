@@ -3118,6 +3118,7 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
     if wave_dag_on && active.len() > 1 && active[1..].iter().any(|(_, b)| b.is_set()) {
         if !waves_built {
             build_dispatch_waves(metal, &active, wave_dag, &mut unbounded_buffers, &resolve);
+            waves_built = true;
         }
         let dag_saved = plan_wave_dag(
             metal,
@@ -3135,6 +3136,9 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
         );
         if dag_saved != 0 {
             frame_time::count(Metric::ComputeBarriersSkippable, dag_saved);
+            // `plan_wave_dag` permuted `active`; rebuild `wave_dag.waves` so Pass 2 exact interval
+            // lookup stays 1:1 aligned with `active[idx]`.
+            build_dispatch_waves(metal, &active, wave_dag, &mut unbounded_buffers, &resolve);
         }
     }
     // Debt-aware Textures: flush only when `owed_tex_write` (or #211 typed aliases of prior buffer
@@ -3150,6 +3154,8 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
         .collect::<Vec<_>>();
     if buffer_barriers && !active.is_empty() {
         let mut owed_buf_write = false;
+        let mut owed_buf_writes: Vec<(u64, u64)> = Vec::new();
+        let mut owed_buf_writes_unknown = false;
         // Raw buffer writes since the last AGX Texture L1 flush (`Textures`/`Full` barrier):
         // a narrowed `Buffers`-only barrier clears `owed_buf_write` but does NOT invalidate
         // AGX Texture L1 for later typed-buffer SRVs (#211).
@@ -3359,15 +3365,30 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
             }
             if narrow {
                 buffer_only_synthetic[start] = true;
-                // Pure buffer WAR with zero owed buffer/texture writes and zero pending Texture-L1
-                // debt needs execution ordering only (`MTL4VisibilityOptions::None` on Metal 4;
-                // Metal 3 emits `MTLBarrierScope::Buffers` via `buffer_only_synthetic`).
-                let pure_buf_war = !is_aliasing
-                    && !owed_buf_write
+                // Pure buffer WAR with zero owed buffer/texture writes — OR interval-proven
+                // disjoint from every unflushed prior buffer write in `owed_buf_writes` — needs
+                // execution ordering only (`MTL4VisibilityOptions::None` on Metal 4; Metal 3 emits
+                // `MTLBarrierScope::Buffers` via `buffer_only_synthetic`). Keep `owed_buf_writes`
+                // intact across `ExecOnly` so any later wave touching a prior write gets `Device`.
+                let exact_pure_war = waves_built
+                    && !owed_buf_writes_unknown
+                    && !is_aliasing
                     && !owed_tex_write
                     && !wave_writes_tex
                     && !(owed_buf_for_typed && wave_reads_typed)
-                    && wave_writes_buf;
+                    && wave_writes_buf
+                    && (start..end).all(|idx| {
+                        let w = &wave_dag.waves[idx];
+                        (w.unknown & (HARD_UNKNOWN | RAW_BINDLESS | WHOLE_BUFFER_READ)) == 0
+                            && !any_overlap_sorted(&owed_buf_writes, &w.intervals.all)
+                    });
+                let pure_buf_war = exact_pure_war
+                    || (!is_aliasing
+                        && !owed_buf_write
+                        && !owed_tex_write
+                        && !wave_writes_tex
+                        && !(owed_buf_for_typed && wave_reads_typed)
+                        && wave_writes_buf);
                 if pure_buf_war {
                     planned_scope[start] = PlannedScope::ExecOnly;
                     if trace_compute_wave_dag_enabled() {
@@ -3377,8 +3398,10 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
                     }
                 } else {
                     planned_scope[start] = PlannedScope::Buffers;
+                    owed_buf_write = false;
+                    owed_buf_writes.clear();
+                    owed_buf_writes_unknown = false;
                 }
-                owed_buf_write = false;
                 if !is_synthetic[start] && owed_tex_write {
                     owed_tex_crossed_title = true;
                 }
@@ -3394,6 +3417,8 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
                 } else {
                     planned_scope[start] = PlannedScope::Full;
                     owed_buf_write = false;
+                    owed_buf_writes.clear();
+                    owed_buf_writes_unknown = false;
                 }
                 // Textures or Full barrier clears any owed texture/typed write debt and Texture L1
                 // debt from earlier raw-buffer writes.
@@ -3408,6 +3433,36 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
                 prior_acc.reset(start);
             }
             owed_buf_write |= wave_writes_buf;
+            if waves_built && wave_writes_buf && !owed_buf_writes_unknown {
+                for idx in start..end {
+                    let w = &wave_dag.waves[idx];
+                    if (w.unknown & HARD_UNKNOWN) != 0
+                        || (!allow_heap_placed && wave_dag.has_heap_placed_tex[idx])
+                    {
+                        owed_buf_writes_unknown = true;
+                        break;
+                    }
+                    if !w.intervals.writes.is_empty() {
+                        owed_buf_writes.extend_from_slice(&w.intervals.writes);
+                    }
+                }
+                if !owed_buf_writes_unknown && owed_buf_writes.len() > 1 {
+                    owed_buf_writes.sort_unstable();
+                    let mut out = 0usize;
+                    for i in 0..owed_buf_writes.len() {
+                        let (s, e) = owed_buf_writes[i];
+                        if out > 0 && s <= owed_buf_writes[out - 1].1 {
+                            owed_buf_writes[out - 1].1 = owed_buf_writes[out - 1].1.max(e);
+                        } else {
+                            owed_buf_writes[out] = (s, e);
+                            out += 1;
+                        }
+                    }
+                    owed_buf_writes.truncate(out);
+                }
+            } else if !waves_built && wave_writes_buf {
+                owed_buf_writes_unknown = true;
+            }
             owed_buf_for_typed |= wave_writes_buf;
             owed_tex_write |= wave_writes_tex;
             owed_tex_from_shader |= wave_shader_tex;

@@ -1236,6 +1236,7 @@ fn drain_commands(host: &MetalHost, pending: Vec<HwRtCommand>) {
             }
         }
     }
+    host.backend.hw_rt_flush_async_builds();
     FEED_TLAS_INSTANCES.fetch_add(drained_instances, Ordering::Relaxed);
     maybe_log_feed(host, drained_instances);
 }

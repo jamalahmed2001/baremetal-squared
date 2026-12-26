@@ -2317,7 +2317,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_pool_mru: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
-            heap_write_watch: std::env::var("BAREMETAL_HEAP_WRITE_WATCH").as_deref() != Ok("0"),
+            heap_write_watch: std::env::var("BAREMETAL_HEAP_WRITE_WATCH").as_deref() == Ok("1"),
             clean_tables: Default::default(),
             note_written_memo: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_MEMO),
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),

@@ -4366,12 +4366,16 @@ impl crate::metal::Metal {
         {
             let mut cache = self.bvh_metal.borrow_mut();
             cache.ensure_tlas(&queue, guest_va, content_hash, instances)?;
-            // Opt-in: commit now so build_queue runs AS while the graphics queue rasters.
-            if async_rt_queue_enabled() {
-                cache.flush_pending_builds();
-            }
         }
         Ok(())
+    }
+
+    /// Commits any pending async HW-RT builds once per drain batch when `BAREMETAL_ASYNC_RT_QUEUE=1`
+    /// so `build_queue` runs AS builds concurrently with raster without per-TLAS `CrossQueue` flushes.
+    pub fn hw_rt_flush_async_builds(&self) {
+        if async_rt_queue_enabled() {
+            self.bvh_metal.borrow_mut().flush_pending_builds();
+        }
     }
 
     /// In-process count of unchanged immutable-decoded PERFORM_UPDATE skips.
