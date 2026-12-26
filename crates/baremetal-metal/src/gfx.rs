@@ -7234,6 +7234,7 @@ pub(super) fn execute_mtl4_submission(
     input: Mtl4ExecInput<'_, '_>,
     sync_owner: Option<(&Metal, &Queue)>,
 ) -> Mtl4ExecOutcome {
+    let _activity = crate::mtl4::Mtl4SubmitActivityGuard::enter();
     let mut incoming_waits = input.incoming_waits;
     // Drop already-landed waits FIRST (critical on the async worker path where earlier GPU work
     // may have completed while the job sat in the channel).
@@ -8441,12 +8442,15 @@ pub(super) fn execute_mtl4_submission(
     }
 
     // Accumulate CPU-recovery fills, take guest ownership, encode signals, and advance pass count.
-    // Flush immediately on shared-buffer `CopyTextureToBuffer` readbacks (and on shared
-    // `BlitOp::Fill` only when `BAREMETAL_METAL4_BATCH_KEEP_FILLS=0`); when `keep_fills` is ON
-    // (default under `BAREMETAL_METAL4_BATCH=1`), `BlitOp::Fill` breadcrumbs coalesce inside
-    // `OpenBatch` alongside `BlitOp::Copy` and same-queue title signals (auto-flushed by
-    // cross-queue waits, `wait`/`present`, `completed(&fence)` 250 µs stale polling, the
-    // watchdog, and `flush_mtl4_open_batches_now()`).
+    // Flush immediately on texture uploads (`CopyTexture` / `CopyBufferToTexture`), shared-buffer
+    // `CopyTextureToBuffer` readbacks, and shared `BlitOp::Fill` when
+    // `BAREMETAL_METAL4_BATCH_KEEP_FILLS=0`. Flushing texture uploads guarantees streamed terrain
+    // and dynamic textures commit immediately and can never sit uncommitted behind an `OpenBatch`
+    // while another queue renders from them. When `keep_fills` is ON (default under
+    // `BAREMETAL_METAL4_BATCH=1`), `BlitOp::Fill` breadcrumbs coalesce inside `OpenBatch`
+    // alongside `BlitOp::Copy` and same-queue title signals (auto-flushed by cross-queue waits,
+    // `wait`/`present`, `completed(&fence)` 500 µs stale polling, the watchdog, and
+    // `flush_mtl4_open_batches_now()`).
     let keep_fills = ctx.batch_enabled && crate::mtl4::mtl4_batch_keep_fills_flag();
     let mut has_flush_blit = false;
     for pass in input.passes {
@@ -8476,6 +8480,11 @@ pub(super) fn execute_mtl4_submission(
                         BlitOp::CopyTextureToBuffer { dst, .. }
                             if copy_back::blit_op_encodes_work(op)
                                 && dst.0.buf.storageMode() == MTLStorageMode::Shared =>
+                        {
+                            has_flush_blit = true;
+                        }
+                        BlitOp::CopyTexture { .. } | BlitOp::CopyBufferToTexture { .. }
+                            if copy_back::blit_op_encodes_work(op) =>
                         {
                             has_flush_blit = true;
                         }
@@ -10419,6 +10428,7 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        let _activity = crate::mtl4::mtl4_enabled().then(crate::mtl4::Mtl4SubmitActivityGuard::enter);
         let track_rt_writes = self.bvh_metal.borrow().should_track_gpu_writes();
         let res = self.submit_passes_inner(queue, work);
         if res.is_ok() || res.as_ref().is_err_and(|e| e.committed) {
