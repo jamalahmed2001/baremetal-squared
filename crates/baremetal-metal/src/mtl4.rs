@@ -3085,15 +3085,19 @@ impl Mtl4QueueInner {
         let color_attachments = rpd.colorAttachments();
         let new_colors = prep.color_count as usize;
         for i in 0..new_colors {
+            // SAFETY: color attachment index below 8.
+            let a = unsafe { color_attachments.objectAtIndexedSubscript(i) };
             if let Some(ref c) = prep.colors[i] {
-                // SAFETY: color attachment index below 8.
-                let a = unsafe { color_attachments.objectAtIndexedSubscript(i) };
                 a.setTexture(Some(&c.texture.0));
                 a.setStoreAction(c.store_action);
                 a.setLoadAction(c.load_action);
                 if c.load_action == MTLLoadAction::Clear {
                     a.setClearColor(c.clear_color);
                 }
+            } else if i < self.pooled_rpd_color_count {
+                a.setTexture(None);
+                a.setLoadAction(MTLLoadAction::DontCare);
+                a.setStoreAction(MTLStoreAction::DontCare);
             }
         }
         for i in new_colors..self.pooled_rpd_color_count {
