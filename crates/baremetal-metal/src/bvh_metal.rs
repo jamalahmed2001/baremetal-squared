@@ -690,6 +690,9 @@ const MAX_CPU_HASH_BYTES: usize = 1024 * 1024;
 /// Bounded history of GPU buffer write intervals `[start, end)` tracked for BLAS reuse soundness.
 const MAX_TRACKED_WRITE_SPANS: usize = 4096;
 
+/// Cap on pool-scoped unbounded write ranges; overflow fails closed to the global watermark.
+const MAX_TRACKED_UNBOUNDED_POOLS: usize = 256;
+
 /// Result of querying [`GpuBufferWriteTracker`] for a byte range `[gpu_start, gpu_end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RangeWriteStatus {
@@ -709,12 +712,15 @@ pub(crate) struct RangeWriteStatus {
 /// Deduplicates repeated writes to the same `(gpu_start, gpu_end)` interval so steady-state frame
 /// loops do not trigger false ring eviction. Unbounded/untracked writes and evicted spans advance
 /// monotonic watermarks so queries fail closed rather than skipping a refit when a GPU write could
-/// overlap or still be in flight.
+/// overlap or still be in flight. Prefer [`Self::record_unbounded_pools`] when writer reach is known.
 #[derive(Default)]
 pub(crate) struct GpuBufferWriteTracker {
     epoch: u64,
+    /// Global fail-closed watermark when writer reach cannot be scoped to pools.
     unbounded_epoch: u64,
     unbounded_serial: u64,
+    /// Pool-scoped unbounded writes: `(gpu_start, gpu_end) -> (epoch, submit_mark)`.
+    unbounded_pools: HashMap<(u64, u64), (u64, u64)>,
     evicted_epoch: u64,
     evicted_serial: u64,
     /// Deduplicated `(gpu_start, gpu_end) -> (epoch, submit_mark)` table.
@@ -760,10 +766,47 @@ impl GpuBufferWriteTracker {
         }
     }
 
+    /// Fail-closed: writer reach is unknown — every buffer is possibly written.
     pub(crate) fn record_unbounded(&mut self, submit_mark: u64) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.unbounded_epoch = self.epoch;
         self.unbounded_serial = self.unbounded_serial.max(submit_mark);
+    }
+
+    /// Scope an unbounded write to reachable pool ranges `[start, end)`.
+    /// Empty/invalid `pools` or scoped-table overflow fails closed like [`Self::record_unbounded`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_unbounded_pools(&mut self, pools: &[(u64, u64)], submit_mark: u64) {
+        let mut any = false;
+        for &(start, end) in pools {
+            if start < end {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            self.record_unbounded(submit_mark);
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        for &(start, end) in pools {
+            if start >= end {
+                continue;
+            }
+            if let Some(entry) = self.unbounded_pools.get_mut(&(start, end)) {
+                entry.0 = self.epoch;
+                entry.1 = entry.1.max(submit_mark);
+                continue;
+            }
+            if self.unbounded_pools.len() >= MAX_TRACKED_UNBOUNDED_POOLS {
+                // Cannot prove which pool to drop — poison globally rather than under-report.
+                self.unbounded_epoch = self.epoch;
+                self.unbounded_serial = self.unbounded_serial.max(submit_mark);
+                return;
+            }
+            self.unbounded_pools
+                .insert((start, end), (self.epoch, submit_mark));
+        }
     }
 
     pub(crate) fn query_range(
@@ -790,8 +833,19 @@ impl GpuBufferWriteTracker {
                 }
             }
         }
-        let written_since = explicit_written_since || self.unbounded_epoch > since_epoch;
-        let latest_serial = explicit_latest_serial.max(self.unbounded_serial);
+        // Global unbounded still poisons every range; scoped pools only when they overlap.
+        let mut unbounded_written = self.unbounded_epoch > since_epoch;
+        let mut unbounded_serial = self.unbounded_serial;
+        for (&(s, e), &(ep, ser)) in &self.unbounded_pools {
+            if s < gpu_end && gpu_start < e {
+                unbounded_serial = unbounded_serial.max(ser);
+                if ep > since_epoch {
+                    unbounded_written = true;
+                }
+            }
+        }
+        let written_since = explicit_written_since || unbounded_written;
+        let latest_serial = explicit_latest_serial.max(unbounded_serial);
         RangeWriteStatus {
             written_since,
             latest_serial,
@@ -980,17 +1034,8 @@ fn resolve_title_dep(
             written_since: true,
         };
     }
-    // Fast-fail before scanning `tracker.spans` or hashing when an unbounded GPU write is still in
-    // flight: `latest_serial >= unbounded_serial`, so `strict_quiescent` is mathematically false.
-    if tracker.unbounded_serial != 0 && !work_done(tracker.unbounded_serial) {
-        let written_since = prev_epoch.is_some_and(|pe| {
-            tracker.unbounded_epoch > pe || tracker.evicted_epoch > pe
-        });
-        return DepResolution {
-            strict_gen: BlasDepWriteGen::Unknown,
-            written_since,
-        };
-    }
+    // Resolve GPU-VA first so pool-scoped unbounded writes only poison overlapping buffers;
+    // a global (unknown-pool) unbounded still lands in `status.latest_serial` for every range.
     let gpu_start = buf.gpuAddress().saturating_add(offset as u64);
     let gpu_end = gpu_start.saturating_add(byte_len as u64);
     let status = tracker.query_range(gpu_start, gpu_end, prev_epoch.unwrap_or(0));
@@ -1739,6 +1784,17 @@ impl BvhMetalCache {
     #[inline]
     pub(crate) fn record_gpu_write_unbounded(&mut self, submit_mark: u64) {
         self.gpu_writes.record_unbounded(submit_mark);
+    }
+
+    /// Scope an unbounded GPU write to reachable pool ranges; empty `pools` fails closed.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_gpu_write_unbounded_pools(
+        &mut self,
+        pools: &[(u64, u64)],
+        submit_mark: u64,
+    ) {
+        self.gpu_writes.record_unbounded_pools(pools, submit_mark);
     }
 
     /// Drop BLAS/TLAS live entries at `guest_va` so a failed rebuild cannot reuse stale geometry.
@@ -7614,6 +7670,144 @@ kernel void probe(instance_acceleration_structure accel [[buffer(0)]],
             assert_eq!(cache.blas_periodic_rebuilt() - p0, 0);
             assert_eq!(cache.blas_refit_pool[&VA_DISABLED].refit_count, 6);
         }
+    }
+}
+
+#[cfg(test)]
+mod unbounded_pool_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_unbounded_spares_disjoint_buffer_and_poisons_overlap_or_unknown() {
+        let mut tracker = GpuBufferWriteTracker::default();
+        let e0 = tracker.current_epoch();
+
+        // Writer reach proven inside pool [0x2000, 0x3000): leave [0x1000, 0x1100) alone.
+        tracker.record_unbounded_pools(&[(0x2000, 0x3000)], 10);
+        let e1 = tracker.current_epoch();
+        let disjoint = tracker.query_range(0x1000, 0x1100, e0);
+        assert!(
+            !disjoint.written_since,
+            "buffer outside unbounded writer's pool must not be poisoned"
+        );
+        assert_eq!(disjoint.latest_serial, 0);
+
+        let overlap = tracker.query_range(0x2800, 0x2900, e0);
+        assert!(
+            overlap.written_since,
+            "buffer overlapping unbounded writer's pool must fail closed"
+        );
+        assert_eq!(overlap.latest_serial, 10);
+
+        // After acknowledging e1, scoped pool no longer reports written_since.
+        let after = tracker.query_range(0x2800, 0x2900, e1);
+        assert!(!after.written_since);
+        assert_eq!(after.latest_serial, 10);
+
+        // Empty pools = unknown reach → global fail-closed for every buffer.
+        tracker.record_unbounded_pools(&[], 20);
+        let unknown = tracker.query_range(0x1000, 0x1100, e1);
+        assert!(
+            unknown.written_since,
+            "unresolvable pool must fail closed like record_unbounded"
+        );
+        assert_eq!(unknown.latest_serial, 20);
+
+        // Invalid-only pools also fail closed.
+        let e2 = tracker.current_epoch();
+        tracker.record_unbounded_pools(&[(5, 5), (9, 1)], 30);
+        let invalid = tracker.query_range(0x9000, 0x9100, e2);
+        assert!(
+            invalid.written_since,
+            "invalid pool list must fail closed"
+        );
+    }
+
+    #[test]
+    fn scoped_unbounded_lets_unchanged_blas_skip_refit() {
+        use crate::metal::Metal;
+        let Some(metal) = Metal::new().ok() else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            return;
+        }
+        let pool = dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .expect("shared buffer");
+        let base = pool.gpuAddress();
+        let base_ptr = pool.contents().as_ptr().cast::<u8>();
+        let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let idxs: [u16; 3] = [0, 1, 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), base_ptr, 36);
+            std::ptr::copy_nonoverlapping(idxs.as_ptr().cast::<u8>(), base_ptr.add(64), 6);
+        }
+        let make_geom = || LiveTriangleGeom {
+            vertex: pool.as_ref(),
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: 30,
+            index: Some((pool.as_ref(), 64)),
+            index_stride: 2,
+            index_count: 3,
+            transform: None,
+            opaque: true,
+        };
+        const VA: u64 = 0xA100_0000;
+        const HASH: u64 = 42;
+        const SIG: u64 = 7;
+
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, false, true)
+            .expect("initial dynamic build");
+
+        // Unrelated pool: title geometry must strict_skip (blas_unchanged path).
+        let skips_before = cache.refit_skipped();
+        let refits_before = cache.refitted();
+        cache.record_gpu_write_unbounded_pools(&[(base + 0x800, base + 0xC00)], 0);
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
+            .expect("perform update after unrelated unbounded");
+        assert_eq!(
+            cache.refit_skipped(),
+            skips_before + 1,
+            "BLAS outside unbounded writer's pool must skip refit"
+        );
+        assert_eq!(cache.refitted(), refits_before);
+
+        // Overlapping pool: must still refit (fail closed).
+        let skips_mid = cache.refit_skipped();
+        let refits_mid = cache.refitted();
+        cache.record_gpu_write_unbounded_pools(&[(base, base + 128)], 0);
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
+            .expect("perform update after overlapping unbounded");
+        assert_eq!(
+            cache.refitted(),
+            refits_mid + 1,
+            "BLAS overlapping unbounded writer's pool must refit"
+        );
+        assert_eq!(cache.refit_skipped(), skips_mid);
+
+        // Unknown pool: must still refit.
+        let skips_end = cache.refit_skipped();
+        let refits_end = cache.refitted();
+        cache.record_gpu_write_unbounded_pools(&[], 0);
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
+            .expect("perform update after unknown unbounded");
+        assert_eq!(
+            cache.refitted(),
+            refits_end + 1,
+            "unknown unbounded pool must fail closed and refit"
+        );
+        assert_eq!(cache.refit_skipped(), skips_end);
+        cache.flush_pending_builds();
     }
 }
 
