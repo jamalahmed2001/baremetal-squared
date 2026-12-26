@@ -1634,6 +1634,7 @@ struct TextureMeta {
     mtl_format: MTLPixelFormat,
     width: usize,
     height: usize,
+    depth: usize,
     slices: usize,
     array_length: usize,
     mip_levels: usize,
@@ -1673,6 +1674,7 @@ impl TextureMeta {
             mtl_format: t.pixelFormat(),
             width: t.width(),
             height: t.height(),
+            depth: t.depth(),
             slices,
             array_length,
             mip_levels: t.mipmapLevelCount(),
@@ -4612,11 +4614,13 @@ impl ResourceBackend for Metal {
         let root_ptr = Retained::as_ptr(&tex) as *const u8 as usize;
         let can_write = usage.contains(MTLTextureUsage::ShaderWrite);
         let array_length = if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 };
+        let depth = if d.dim == TexDim::D3 { d.depth_or_layers } else { 1 };
         let meta = TextureMeta {
             ty,
             mtl_format,
             width: d.width,
             height: d.height,
+            depth,
             slices: array_length,
             array_length,
             mip_levels: d.mips,
@@ -4892,6 +4896,7 @@ impl ResourceBackend for Metal {
             mtl_format: format,
             width: tex.width(),
             height: tex.height(),
+            depth: tex.depth(),
             slices,
             array_length,
             mip_levels: levels.length,
@@ -7481,6 +7486,9 @@ pub(crate) fn classify_inline_color_clear_mtl4(
             MTLTextureType::Type2DArray => {
                 m.array_length > 0 && c.texture.target_layers.max(1) <= m.array_length
             }
+            MTLTextureType::Type3D => {
+                m.depth > 0 && c.texture.target_layers.max(1) <= m.depth
+            }
             _ => false,
         };
         if c.clear.is_none()
@@ -7510,14 +7518,183 @@ pub(crate) fn can_inline_color_clear_mtl4(rp: &RenderPass<'_, Metal>) -> bool {
     classify_inline_color_clear_mtl4(rp) == InlineColorClearCheck::Eligible
 }
 
+/// True when `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1` and `target` can be cleared directly on
+/// `MTL4ComputeCommandEncoder` by `Pass::ClearColorRects` (skipping the scratch RT + blit copy).
+pub(crate) fn can_inline_clear_color_rects_mtl4(target: &Texture) -> bool {
+    if !crate::mtl4::mtl4_inline_color_clears_enabled() {
+        return false;
+    }
+    if !target.can_write || target.gpu_id == 0 || target.format.is_depth() {
+        return false;
+    }
+    let m = &target.meta;
+    if m.sample_count != 1 || m.width == 0 || m.height == 0 {
+        return false;
+    }
+    let type_ok = match m.ty {
+        MTLTextureType::Type2D => target.target_layers == 1,
+        MTLTextureType::Type2DArray => {
+            m.array_length > 0
+                && target.target_layers >= 1
+                && target.target_layers <= m.array_length
+        }
+        _ => false,
+    };
+    type_ok && crate::mtl4::inline_clear_value_kind(m.mtl_format).is_some()
+}
+
+#[inline]
+fn inline_clear_root(tex: &Texture) -> usize {
+    if tex.root_ptr != 0 {
+        tex.root_ptr
+    } else {
+        Retained::as_ptr(&tex.tex) as *const () as usize
+    }
+}
+
+/// Coalesces consecutive disjoint inline Metal 4 compute color clears (`Pass::Render` 0-draw and
+/// `Pass::ClearColorRects`) inside ONE pre-barrier and ONE deferred post-barrier.
+#[derive(Default)]
+struct InlineClearBatchState {
+    active: bool,
+    roots: [usize; 32],
+    root_len: usize,
+    last_kernel: Option<crate::mtl4::InlineClearKernel>,
+}
+
+impl InlineClearBatchState {
+    fn begin_pass(
+        &mut self,
+        mtl4: &mut crate::mtl4::Mtl4QueueInner,
+        batch: &mut crate::mtl4::OpenBatch,
+        barrier_before: bool,
+    ) -> Result<*mut std::ffi::c_void, ()> {
+        if self.active {
+            let enc = batch.open_compute_enc.ok_or(())?;
+            if barrier_before {
+                crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                    enc,
+                    crate::mtl4::STAGE_DISPATCH,
+                    crate::mtl4::STAGE_DISPATCH,
+                );
+                #[cfg(test)]
+                crate::mtl4::note_inline_clear_barrier_for_test(
+                    crate::mtl4::InlineClearBarrierKind::Intra,
+                );
+                self.root_len = 0;
+            }
+            return Ok(enc);
+        }
+        let needs_pre_alias =
+            batch.enc_all_stages != 0 || batch.pending_queue_stages != 0 || barrier_before;
+        let (enc, emitted_pre) = ensure_compute_enc_mtl4(
+            mtl4,
+            batch,
+            crate::mtl4::STAGE_DISPATCH,
+            needs_pre_alias,
+        )?;
+        #[cfg(test)]
+        if emitted_pre {
+            crate::mtl4::note_inline_clear_barrier_for_test(
+                crate::mtl4::InlineClearBarrierKind::Pre,
+            );
+        }
+        #[cfg(not(test))]
+        let _ = emitted_pre;
+        self.active = true;
+        self.root_len = 0;
+        self.last_kernel = None;
+        Ok(enc)
+    }
+
+    fn record_root(&mut self, enc: *mut std::ffi::c_void, root: usize) {
+        if self.roots[..self.root_len].contains(&root) || self.root_len == self.roots.len() {
+            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                enc,
+                crate::mtl4::STAGE_DISPATCH,
+                crate::mtl4::STAGE_DISPATCH,
+            );
+            #[cfg(test)]
+            crate::mtl4::note_inline_clear_barrier_for_test(
+                crate::mtl4::InlineClearBarrierKind::Intra,
+            );
+            self.root_len = 0;
+        }
+        self.roots[self.root_len] = root;
+        self.root_len += 1;
+    }
+
+    fn bind_kernel(
+        &mut self,
+        mtl4: &mut crate::mtl4::Mtl4QueueInner,
+        batch: &mut crate::mtl4::OpenBatch,
+        enc: *mut std::ffi::c_void,
+        psos: &crate::mtl4::InlineClearPsos,
+        kernel: crate::mtl4::InlineClearKernel,
+    ) {
+        let pso = psos.get(kernel);
+        let pso_key = Retained::as_ptr(pso) as *const () as usize;
+        if batch.seen_retained.insert(pso_key) {
+            // SAFETY: `MTLComputePipelineState` protocol object is an `AnyObject`.
+            let any: Retained<objc2::runtime::AnyObject> =
+                unsafe { Retained::cast_unchecked(pso.clone()) };
+            mtl4.retain_for_active_slot(any);
+        }
+        if self.last_kernel != Some(kernel) {
+            crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
+            self.last_kernel = Some(kernel);
+            #[cfg(test)]
+            crate::mtl4::note_inline_clear_barrier_for_test(
+                crate::mtl4::InlineClearBarrierKind::PipelineSet,
+            );
+        }
+    }
+
+    #[inline]
+    fn note_dispatched(batch: &mut crate::mtl4::OpenBatch) {
+        batch.pending_queue_render_only = false;
+        batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+        batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+        batch.cb_last_stages |= batch.enc_all_stages;
+        batch.cb_ended_render_only = false;
+        batch.unbarriered_render_roots.clear();
+    }
+
+    /// Flush the deferred post-barrier (`Device | ResourceAlias`) and set `batch.pending_aliasing`.
+    /// Must run before ANY non-inline-clear pass and at the end of `input.passes`.
+    fn flush(&mut self, batch: &mut crate::mtl4::OpenBatch) {
+        if !self.active {
+            return;
+        }
+        if let Some(enc) = batch.open_compute_enc {
+            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                enc,
+                crate::mtl4::STAGE_DISPATCH,
+                crate::mtl4::STAGE_DISPATCH,
+            );
+            #[cfg(test)]
+            crate::mtl4::note_inline_clear_barrier_for_test(
+                crate::mtl4::InlineClearBarrierKind::Post,
+            );
+        }
+        batch.pending_aliasing = true;
+        Self::note_dispatched(batch);
+        self.active = false;
+        self.root_len = 0;
+        self.last_kernel = None;
+    }
+}
+
 /// Encode an eligible 0-draw color-only clear pass on `MTL4ComputeCommandEncoder` without
 /// opening a render encoder. Returns `Ok(Some(dispatched))` when inlined, `Ok(None)` if
 /// pipeline compilation failed (caller falls back to the 0-draw render pass), or `Err(())`
-/// on encoder/TLAB failure.
+/// on encoder/TLAB failure. Defers the post-barrier in `inline_batch` so consecutive disjoint
+/// clears share one pre-barrier and one post-barrier.
 fn encode_inline_color_clears_mtl4(
     dev: &ProtocolObject<dyn MTLDevice>,
     mtl4: &mut crate::mtl4::Mtl4QueueInner,
     batch: &mut crate::mtl4::OpenBatch,
+    inline_batch: &mut InlineClearBatchState,
     args: *mut std::ffi::c_void,
     rp: &RenderPass<'_, Metal>,
     prep: &PreparedRender,
@@ -7543,22 +7720,14 @@ fn encode_inline_color_clears_mtl4(
         })
     });
     if !any_stored {
+        if rp.barrier_before {
+            inline_batch.flush(batch);
+        }
         return Ok(Some(0));
     }
 
-    let needs_pre_alias =
-        batch.enc_all_stages != 0 || batch.pending_queue_stages != 0 || rp.barrier_before;
-    let (enc, _) = ensure_compute_enc_mtl4(
-        mtl4,
-        batch,
-        crate::mtl4::STAGE_DISPATCH,
-        needs_pre_alias,
-    )?;
-
+    let enc = inline_batch.begin_pass(mtl4, batch, rp.barrier_before)?;
     let mut dispatched: u64 = 0;
-    let mut last_kernel: Option<crate::mtl4::InlineClearKernel> = None;
-    let mut seen_roots = [0usize; 8];
-    let mut seen_root_len = 0usize;
 
     for (i, c) in rp.color.iter().enumerate() {
         let Some(att) = prep.colors[i].as_ref() else {
@@ -7570,44 +7739,21 @@ fn encode_inline_color_clears_mtl4(
         let m = &c.texture.meta;
         let kind = crate::mtl4::inline_clear_value_kind(m.mtl_format).ok_or(())?;
         let kernel = crate::mtl4::InlineClearKernel::select(m.ty, kind).ok_or(())?;
-        let root = if c.texture.root_ptr != 0 {
-            c.texture.root_ptr
-        } else {
-            Retained::as_ptr(&c.texture.tex) as *const () as usize
-        };
-        if seen_roots[..seen_root_len].contains(&root) {
-            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-                enc,
-                crate::mtl4::STAGE_DISPATCH,
-                crate::mtl4::STAGE_DISPATCH,
-            );
-        } else if seen_root_len < seen_roots.len() {
-            seen_roots[seen_root_len] = root;
-            seen_root_len += 1;
-        }
-
-        let pso = psos.get(kernel);
-        let pso_key = Retained::as_ptr(pso) as *const () as usize;
-        if batch.seen_retained.insert(pso_key) {
-            // SAFETY: `MTLComputePipelineState` protocol object is an `AnyObject`.
-            let any: Retained<objc2::runtime::AnyObject> =
-                unsafe { Retained::cast_unchecked(pso.clone()) };
-            mtl4.retain_for_active_slot(any);
-        }
-        if last_kernel != Some(kernel) {
-            crate::mtl4::Mtl4Queue::set_pipeline(enc, pso);
-            last_kernel = Some(kernel);
-        }
+        let root = inline_clear_root(c.texture);
+        inline_batch.record_root(enc, root);
+        inline_batch.bind_kernel(mtl4, batch, enc, psos, kernel);
 
         let width = prep.rt_size.0.min(m.width);
         let height = prep.rt_size.1.min(m.height);
-        let layers = if m.ty == MTLTextureType::Type2DArray {
-            prep.layers.max(1).min(m.array_length)
-        } else {
-            1
+        let layers = match m.ty {
+            MTLTextureType::Type2DArray => prep.layers.max(1).min(m.array_length),
+            MTLTextureType::Type3D => prep.layers.max(1).min(m.depth),
+            _ => 1,
         };
         let clear_args = crate::mtl4::InlineClearArgs::from_clear_color(
             c.texture.gpu_id,
+            0,
+            0,
             width as u32,
             height as u32,
             layers as u32,
@@ -7627,20 +7773,88 @@ fn encode_inline_color_clears_mtl4(
         dispatched += 1;
     }
 
-    // Flush AGX Texture L1 for both subsequent compute dispatches in this open encoder
-    // and any later render/compute encoder (`pending_aliasing = true`).
-    crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
-        enc,
-        crate::mtl4::STAGE_DISPATCH,
-        crate::mtl4::STAGE_DISPATCH,
+    if dispatched > 0 {
+        InlineClearBatchState::note_dispatched(batch);
+    }
+    Ok(Some(dispatched))
+}
+
+/// Encode an eligible `Pass::ClearColorRects` directly on `MTL4ComputeCommandEncoder` without
+/// clearing `prep.scratch` via a render pass + copying via blit. Participates in `inline_batch`
+/// so consecutive disjoint clears share one pre-barrier and one deferred post-barrier.
+fn encode_inline_clear_color_rects_mtl4(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    mtl4: &mut crate::mtl4::Mtl4QueueInner,
+    batch: &mut crate::mtl4::OpenBatch,
+    inline_batch: &mut InlineClearBatchState,
+    args: *mut std::ffi::c_void,
+    target: &Texture,
+    prep: &PreparedClearRect,
+) -> Result<Option<u64>, ()> {
+    if prep.regions.is_empty() || target.target_layers == 0 {
+        return Ok(Some(0));
+    }
+    let psos_cell = mtl4.inline_clear_psos_cell();
+    let psos = match psos_cell.get_or_init(|| crate::mtl4::InlineClearPsos::compile(dev)) {
+        Ok(psos) => psos,
+        Err(err) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(%err, "metal4: inline color clear PSO compile failed; falling back to scratch clear");
+            });
+            return Ok(None);
+        }
+    };
+
+    let m = &target.meta;
+    let kind = crate::mtl4::inline_clear_value_kind(m.mtl_format).ok_or(())?;
+    let kernel = crate::mtl4::InlineClearKernel::select(m.ty, kind).ok_or(())?;
+    let enc = inline_batch.begin_pass(mtl4, batch, false)?;
+    let root = inline_clear_root(target);
+    inline_batch.record_root(enc, root);
+    inline_batch.bind_kernel(mtl4, batch, enc, psos, kernel);
+
+    let clamped = parallel_submit::clamp_clear_color(prep.pf, prep.color);
+    let layers = if m.ty == MTLTextureType::Type2DArray {
+        target.target_layers.max(1).min(m.array_length)
+    } else {
+        1
+    };
+    let mut dispatched: u64 = 0;
+    for &(dst_origin, sz) in &prep.regions {
+        if sz[0] == 0 || sz[1] == 0 {
+            continue;
+        }
+        let clear_args = crate::mtl4::InlineClearArgs::from_clear_color(
+            target.gpu_id,
+            dst_origin[0] as u32,
+            dst_origin[1] as u32,
+            sz[0] as u32,
+            sz[1] as u32,
+            layers as u32,
+            kind,
+            clamped,
+        );
+        let args_gpu = mtl4
+            .tlab_copy_or_overflow(pod_bytes(&clear_args))
+            .ok_or(())?;
+        crate::mtl4::Mtl4Queue::arg_set_address(args, args_gpu, 0);
+        crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+        crate::mtl4::Mtl4Queue::dispatch_direct(
+            enc,
+            [sz[0].div_ceil(8), sz[1].div_ceil(8), layers],
+            [8, 8, 1],
+        );
+        dispatched += 1;
+    }
+
+    if dispatched > 0 {
+        InlineClearBatchState::note_dispatched(batch);
+    }
+    #[cfg(test)]
+    crate::mtl4::note_inline_clear_barrier_for_test(
+        crate::mtl4::InlineClearBarrierKind::RectInlined,
     );
-    batch.pending_aliasing = true;
-    batch.pending_queue_render_only = false;
-    batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
-    batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
-    batch.cb_last_stages |= batch.enc_all_stages;
-    batch.cb_ended_render_only = false;
-    batch.unbarriered_render_roots.clear();
     Ok(Some(dispatched))
 }
 
@@ -8118,6 +8332,7 @@ pub(super) fn execute_mtl4_submission(
     let mut hoisted_render_records: Vec<GateRecord<'_>> = Vec::new();
     let mut hoisted_render_pass_offsets: Vec<(usize, Vec<Option<usize>>, usize, usize)> = Vec::new();
     let args = mtl4.args_raw();
+    let mut inline_clear_batch = InlineClearBatchState::default();
 
     let encode_ok = (|| -> Result<(), ()> {
         // Encode `guest::Pending` descriptor translation jobs directly on the open
@@ -8178,6 +8393,7 @@ pub(super) fn execute_mtl4_submission(
         for (pass_idx, pass) in input.passes.iter().enumerate() {
             match pass {
                 Pass::Compute(dispatches) => {
+                    inline_clear_batch.flush(&mut batch);
                     let planned = input
                         .compute_plans
                         .get(pass_idx)
@@ -8485,6 +8701,7 @@ pub(super) fn execute_mtl4_submission(
                     batch.cb_ended_render_only = false;
                 }
                 Pass::Blit(ops) => {
+                    inline_clear_batch.flush(&mut batch);
                     if copy_back::blit_ops_needing_encoder(ops) == 0 {
                         batch.unbarriered_render_roots.clear();
                         batch.pending_queue_render_only = false;
@@ -8517,6 +8734,7 @@ pub(super) fn execute_mtl4_submission(
                 Pass::Render(rp) if ctx.render_on => {
                     let Some(prep) = input.prepared_renders.get_mut(pass_idx).and_then(Option::take)
                     else {
+                        inline_clear_batch.flush(&mut batch);
                         if rp.barrier_before {
                             batch.unbarriered_render_roots.clear();
                             batch.pending_queue_render_only = false;
@@ -8536,7 +8754,13 @@ pub(super) fn execute_mtl4_submission(
                             match classify_inline_color_clear_mtl4(rp) {
                                 InlineColorClearCheck::Eligible => {
                                     if let Some(dispatched) = encode_inline_color_clears_mtl4(
-                                        ctx.dev, &mut mtl4, &mut batch, args, rp, &prep,
+                                        ctx.dev,
+                                        &mut mtl4,
+                                        &mut batch,
+                                        &mut inline_clear_batch,
+                                        args,
+                                        rp,
+                                        &prep,
                                     )? {
                                         crate::mtl4::note_mtl4_inline_clear_outcome(
                                             crate::mtl4::InlineClearOutcome::Inlined,
@@ -8568,6 +8792,7 @@ pub(super) fn execute_mtl4_submission(
                                 | InlineColorClearCheck::NotZeroDraw => {}
                             }
                         }
+                        inline_clear_batch.flush(&mut batch);
                         // Fast path for 0-draw (clear-only) render passes: skip gate hoisting/collection,
                         // UAV/indirect scans, and draw encoder setup while preserving exact barrier semantics.
                         if let Some(cenc) = batch.open_compute_enc.take() {
@@ -8619,6 +8844,7 @@ pub(super) fn execute_mtl4_submission(
                         render_passes_count += 1;
                         continue;
                     }
+                    inline_clear_batch.flush(&mut batch);
                     let (gates, gated_gpu, allow_hoisted_indirect) = if hoist_render_gates_on {
                         if pass_idx >= hoisted_render_run_end {
                             let planned_end =
@@ -8832,10 +9058,27 @@ pub(super) fn execute_mtl4_submission(
                 Pass::ClearColorRects { target, .. } if ctx.render_on => {
                     let Some(prep) = input.prepared_clears.get_mut(pass_idx).and_then(Option::take)
                     else {
+                        inline_clear_batch.flush(&mut batch);
                         batch.unbarriered_render_roots.clear();
                         batch.pending_queue_render_only = false;
                         continue;
                     };
+                    if can_inline_clear_color_rects_mtl4(target)
+                        && let Some(dispatched) = encode_inline_clear_color_rects_mtl4(
+                            ctx.dev,
+                            &mut mtl4,
+                            &mut batch,
+                            &mut inline_clear_batch,
+                            args,
+                            target,
+                            &prep,
+                        )?
+                    {
+                        compute_dispatches_count += dispatched;
+                        clear_passes_count += 1;
+                        continue;
+                    }
+                    inline_clear_batch.flush(&mut batch);
                     if let Some(cenc) = batch.open_compute_enc.take() {
                         mtl4.close_encoder(cenc);
                         if batch.enc_all_stages != 0 {
@@ -8920,6 +9163,7 @@ pub(super) fn execute_mtl4_submission(
                     clear_passes_count += 1;
                 }
                 Pass::Upscale(up) => {
+                    inline_clear_batch.flush(&mut batch);
                     if ctx.interp_capture || up.capture_only {
                         let interp_inputs = ctx.interp_inputs.ok_or(())?;
                         let (cenc, _) = ensure_compute_enc_mtl4(
@@ -8981,11 +9225,15 @@ pub(super) fn execute_mtl4_submission(
                         return Err(());
                     }
                 }
-                _ => return Err(()),
+                _ => {
+                    inline_clear_batch.flush(&mut batch);
+                    return Err(());
+                }
             }
         }
         Ok(())
     })();
+    inline_clear_batch.flush(&mut batch);
 
     if encode_ok.is_err() {
         if !appended_to_existing {
