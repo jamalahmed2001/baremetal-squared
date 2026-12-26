@@ -611,6 +611,7 @@ struct OwnedPlan {
     buffer_only_synthetic: SliceRange,
     planned_scope: SliceRange,
     resource_barriers: SliceRange,
+    barrier_needs_alias: Option<SliceRange>,
 }
 
 struct OwnedPassBundle {
@@ -633,6 +634,7 @@ struct OwnedPassBundle {
     plan_active_slab: Vec<(u32, BarrierBefore)>,
     plan_buf_only_slab: Vec<bool>,
     plan_scope_slab: Vec<compute_hazards::PlannedScope>,
+    plan_alias_slab: Vec<bool>,
     resource_barrier_slab: Vec<Res>,
     resource_barrier_spans: Vec<(u32, u32)>,
 }
@@ -953,7 +955,7 @@ struct BundleIntern {
     heap_map: FastMap<usize, u32>,
     cp_map: FastMap<usize, u32>,
     rp_map: FastMap<usize, u32>,
-    last_buf: (usize, u32),
+    last_buf: [(usize, u32); 4],
     last_tex: (usize, u32),
     last_heap: (usize, u32),
     last_cp: (usize, u32),
@@ -973,6 +975,7 @@ struct BundleIntern {
     plan_active_slab: Vec<(u32, BarrierBefore)>,
     plan_buf_only_slab: Vec<bool>,
     plan_scope_slab: Vec<compute_hazards::PlannedScope>,
+    plan_alias_slab: Vec<bool>,
     resource_barrier_slab: Vec<Res>,
     resource_barrier_spans: Vec<(u32, u32)>,
 }
@@ -1000,6 +1003,7 @@ impl BundleIntern {
         let mut plan_active_slab = bundle.plan_active_slab;
         let mut plan_buf_only_slab = bundle.plan_buf_only_slab;
         let mut plan_scope_slab = bundle.plan_scope_slab;
+        let mut plan_alias_slab = bundle.plan_alias_slab;
         let resource_barrier_slab = bundle.resource_barrier_slab;
         let mut resource_barrier_spans = bundle.resource_barrier_spans;
         if buffers.capacity() < 64 { buffers.reserve(64 - buffers.len()); }
@@ -1019,6 +1023,7 @@ impl BundleIntern {
         if plan_active_slab.capacity() < est_cmds { plan_active_slab.reserve(est_cmds - plan_active_slab.len()); }
         if plan_buf_only_slab.capacity() < est_cmds { plan_buf_only_slab.reserve(est_cmds - plan_buf_only_slab.len()); }
         if plan_scope_slab.capacity() < est_cmds { plan_scope_slab.reserve(est_cmds - plan_scope_slab.len()); }
+        if plan_alias_slab.capacity() < est_cmds { plan_alias_slab.reserve(est_cmds - plan_alias_slab.len()); }
         if resource_barrier_spans.capacity() < est_cmds {
             resource_barrier_spans.reserve(est_cmds - resource_barrier_spans.len());
         }
@@ -1028,7 +1033,7 @@ impl BundleIntern {
             heap_map: maps.heap_map,
             cp_map: maps.cp_map,
             rp_map: maps.rp_map,
-            last_buf: (0, 0),
+            last_buf: [(0, 0); 4],
             last_tex: (0, 0),
             last_heap: (0, 0),
             last_cp: (0, 0),
@@ -1048,6 +1053,7 @@ impl BundleIntern {
             plan_active_slab,
             plan_buf_only_slab,
             plan_scope_slab,
+            plan_alias_slab,
             resource_barrier_slab,
             resource_barrier_spans,
         };
@@ -1082,6 +1088,7 @@ impl BundleIntern {
             plan_active_slab: self.plan_active_slab,
             plan_buf_only_slab: self.plan_buf_only_slab,
             plan_scope_slab: self.plan_scope_slab,
+            plan_alias_slab: self.plan_alias_slab,
             resource_barrier_slab: self.resource_barrier_slab,
             resource_barrier_spans: self.resource_barrier_spans,
         }
@@ -1147,8 +1154,27 @@ impl BundleIntern {
     #[inline]
     fn buf(&mut self, b: &Buffer) -> u32 {
         let k = b as *const Buffer as usize;
-        if k == self.last_buf.0 {
-            return self.last_buf.1;
+        if k == self.last_buf[0].0 {
+            return self.last_buf[0].1;
+        }
+        if k == self.last_buf[1].0 {
+            self.last_buf.swap(0, 1);
+            return self.last_buf[0].1;
+        }
+        if k == self.last_buf[2].0 {
+            let hit = self.last_buf[2];
+            self.last_buf[2] = self.last_buf[1];
+            self.last_buf[1] = self.last_buf[0];
+            self.last_buf[0] = hit;
+            return hit.1;
+        }
+        if k == self.last_buf[3].0 {
+            let hit = self.last_buf[3];
+            self.last_buf[3] = self.last_buf[2];
+            self.last_buf[2] = self.last_buf[1];
+            self.last_buf[1] = self.last_buf[0];
+            self.last_buf[0] = hit;
+            return hit.1;
         }
         let i = if let Some(&i) = self.buf_map.get(&k) {
             i
@@ -1158,7 +1184,10 @@ impl BundleIntern {
             self.buf_map.insert(k, i);
             i
         };
-        self.last_buf = (k, i);
+        self.last_buf[3] = self.last_buf[2];
+        self.last_buf[2] = self.last_buf[1];
+        self.last_buf[1] = self.last_buf[0];
+        self.last_buf[0] = (k, i);
         i
     }
 
@@ -1264,6 +1293,7 @@ impl OwnedPassBundle {
             plan_active_slab: Vec::new(),
             plan_buf_only_slab: Vec::new(),
             plan_scope_slab: Vec::new(),
+            plan_alias_slab: Vec::new(),
             resource_barrier_slab: Vec::new(),
             resource_barrier_spans: Vec::new(),
         }
@@ -1288,6 +1318,7 @@ impl OwnedPassBundle {
         self.plan_active_slab.clear();
         self.plan_buf_only_slab.clear();
         self.plan_scope_slab.clear();
+        self.plan_alias_slab.clear();
         self.resource_barrier_slab.clear();
         self.resource_barrier_spans.clear();
     }
@@ -1388,8 +1419,24 @@ impl OwnedPassBundle {
                         };
                         let scope_start = intern.plan_scope_slab.len() as u32;
                         intern.plan_scope_slab.extend_from_slice(&p.planned_scope);
-                        let resource_barriers =
-                            intern.push_resource_barriers(&mut p.resource_barriers);
+                        let (resource_barriers, barrier_needs_alias) = if mtl4_fast
+                            && let Some(ref alias_flags) = p.barrier_needs_alias
+                        {
+                            let alias_start = intern.plan_alias_slab.len() as u32;
+                            intern.plan_alias_slab.extend_from_slice(alias_flags);
+                            (
+                                SliceRange { start: 0, len: 0 },
+                                Some(SliceRange {
+                                    start: alias_start,
+                                    len: alias_flags.len() as u32,
+                                }),
+                            )
+                        } else {
+                            (
+                                intern.push_resource_barriers(&mut p.resource_barriers),
+                                None,
+                            )
+                        };
                         OwnedPlan {
                             active: SliceRange {
                                 start: active_start,
@@ -1404,6 +1451,7 @@ impl OwnedPassBundle {
                                 len: p.planned_scope.len() as u32,
                             },
                             resource_barriers,
+                            barrier_needs_alias,
                         }
                     });
                     owned_passes.push(OwnedPass::Compute(SliceRange {
@@ -1958,6 +2006,7 @@ impl OwnedPassBundle {
                         planned_scope: self.plan_scope_slab[s0..s0 + p.planned_scope.len as usize]
                             .to_vec(),
                         resource_barriers: self.rebuild_resource_barriers(&p),
+                        barrier_needs_alias: None,
                         title_dep_planned: true,
                     }
                 })
@@ -1965,8 +2014,10 @@ impl OwnedPassBundle {
             .collect()
     }
 
-    /// Metal 4 worker plan builder: evaluates `mtl4_barrier_needs_resource_alias` directly against
-    /// `self.resource_barrier_slab` slices with ZERO `Vec<Res>` clones and ZERO ObjC retain/release.
+    /// Metal 4 worker plan builder: copies pre-resolved `plan_alias_slab` flags directly when
+    /// captured from `plan_pass_mtl4` (zero `resource_barrier_slab` retains and zero worker
+    /// `MTLResource::heap`/`parentTexture` calls), falling back to `mtl4_barrier_needs_resource_alias`
+    /// over `resource_barrier_slab` slices otherwise.
     #[allow(clippy::type_complexity)]
     fn build_plans_mtl4<'a>(
         &'a self,
@@ -1983,23 +2034,29 @@ impl OwnedPassBundle {
                     let a0 = p.active.start as usize;
                     let s0 = p.planned_scope.start as usize;
                     let scopes = &self.plan_scope_slab[s0..s0 + p.planned_scope.len as usize];
-                    let rb_s = p.resource_barriers.start as usize;
-                    let spans = &self.resource_barrier_spans
-                        [rb_s..rb_s + p.resource_barriers.len as usize];
-                    let mut alias_flags = Vec::with_capacity(scopes.len());
-                    for (i, &scope) in scopes.iter().enumerate() {
-                        let res_slice = spans.get(i).and_then(|&(start, len)| {
-                            if start == u32::MAX {
-                                None
-                            } else {
-                                let lo = start as usize;
-                                Some(&self.resource_barrier_slab[lo..lo + len as usize])
-                            }
-                        });
-                        alias_flags.push(compute_hazards::mtl4_barrier_needs_resource_alias(
-                            scope, res_slice, false,
-                        ));
-                    }
+                    let alias_flags = if let Some(ar) = p.barrier_needs_alias {
+                        let lo = ar.start as usize;
+                        self.plan_alias_slab[lo..lo + ar.len as usize].to_vec()
+                    } else {
+                        let rb_s = p.resource_barriers.start as usize;
+                        let spans = &self.resource_barrier_spans
+                            [rb_s..rb_s + p.resource_barriers.len as usize];
+                        let mut flags = Vec::with_capacity(scopes.len());
+                        for (i, &scope) in scopes.iter().enumerate() {
+                            let res_slice = spans.get(i).and_then(|&(start, len)| {
+                                if start == u32::MAX {
+                                    None
+                                } else {
+                                    let lo = start as usize;
+                                    Some(&self.resource_barrier_slab[lo..lo + len as usize])
+                                }
+                            });
+                            flags.push(compute_hazards::mtl4_barrier_needs_resource_alias(
+                                scope, res_slice, false,
+                            ));
+                        }
+                        flags
+                    };
                     plans.push(Some(compute_hazards::PlannedPass {
                         active: self.plan_active_slab[a0..a0 + p.active.len as usize]
                             .iter()
@@ -2008,6 +2065,7 @@ impl OwnedPassBundle {
                         buffer_only_synthetic: Vec::new(),
                         planned_scope: scopes.to_vec(),
                         resource_barriers: Vec::new(),
+                        barrier_needs_alias: None,
                         title_dep_planned: true,
                     }));
                     needs_alias.push(Some(alias_flags));
@@ -4591,6 +4649,7 @@ mod tests {
                 compute_hazards::PlannedScope::None,
             ],
             resource_barriers: vec![None, Some(vec![r0.clone(), r1.clone()]), None],
+            barrier_needs_alias: None,
             title_dep_planned: true,
         };
         let passes = [Pass::Compute(&dispatches)];
@@ -7230,5 +7289,145 @@ mod tests {
             async_pixels, sync_pixels,
             "async Metal 4 render + ClearColorRects output must match sync byte-for-byte"
         );
+    }
+
+    #[test]
+    fn bundle_intern_buf_4_entry_mru_returns_identical_indices_for_alternating_4_vb_streams() {
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let bufs: Vec<Buffer> = (0..5)
+            .map(|_| m.host_buffer(256).expect("test buffer").0)
+            .collect();
+        let (mut intern, passes, plans) =
+            BundleIntern::from_recycled(OwnedPassBundle::empty(), 64);
+
+        // Prime 4 alternating VB streams and verify MRU hits return exact indices across patterns.
+        let mut expected = [0u32; 4];
+        for i in 0..4 {
+            expected[i] = intern.buf(&bufs[i]);
+            assert_eq!(expected[i], i as u32);
+        }
+        assert_eq!(intern.buffers.len(), 4);
+
+        // Repeat alternating 4-VB patterns (forward, reverse, interleaved) — all hit 4-entry MRU.
+        let patterns: [[usize; 4]; 4] = [
+            [0, 1, 2, 3],
+            [3, 2, 1, 0],
+            [0, 2, 1, 3],
+            [1, 3, 0, 2],
+        ];
+        for _ in 0..16 {
+            for pat in &patterns {
+                for &slot in pat {
+                    let got = intern.buf(&bufs[slot]);
+                    assert_eq!(got, expected[slot], "MRU mismatch for slot {slot}");
+                    assert_eq!(
+                        intern.last_buf[0],
+                        (&bufs[slot] as *const Buffer as usize, expected[slot]),
+                        "hit must promote to MRU slot 0"
+                    );
+                }
+            }
+        }
+        assert_eq!(intern.buffers.len(), 4, "no duplicate buffer snapshots");
+
+        // 5th buffer evicts LRU from the 4-entry cache; re-accessing any prior buffer still hits buf_map.
+        let idx4 = intern.buf(&bufs[4]);
+        assert_eq!(idx4, 4);
+        assert_eq!(intern.buffers.len(), 5);
+        for i in 0..5 {
+            assert_eq!(intern.buf(&bufs[i]), i as u32);
+        }
+        assert_eq!(intern.buffers.len(), 5, "map lookup must not duplicate evicted buffer");
+
+        let _bundle = intern.finish(passes, plans);
+    }
+
+    #[test]
+    fn capture_mtl4_copies_barrier_needs_alias_directly_with_zero_resource_barrier_slab() {
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str("kernel void no_work() {}"),
+                None,
+            )
+            .unwrap();
+        let function = library
+            .newFunctionWithName(&objc2_foundation::NSString::from_str("no_work"))
+            .unwrap();
+        let pipe = crate::metal::Pipeline(
+            m.dev
+                .newComputePipelineStateWithFunction_error(&function)
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+        let mk = |barrier_before: BarrierBefore| Dispatch {
+            pipeline: &pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps { resource: None, sampler: None },
+            heap_access: HeapAccess::default(),
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before,
+        };
+        let dispatches = [
+            mk(BarrierBefore::None),
+            mk(BarrierBefore::Title),
+            mk(BarrierBefore::TitleBuffers),
+            mk(BarrierBefore::Required),
+        ];
+        let planned = compute_hazards::PlannedPass {
+            active: vec![
+                (&dispatches[0], BarrierBefore::None),
+                (&dispatches[1], BarrierBefore::Title),
+                (&dispatches[2], BarrierBefore::TitleBuffers),
+                (&dispatches[3], BarrierBefore::Required),
+            ],
+            buffer_only_synthetic: vec![false, false, true, false],
+            planned_scope: vec![
+                compute_hazards::PlannedScope::None,
+                compute_hazards::PlannedScope::Textures,
+                compute_hazards::PlannedScope::Buffers,
+                compute_hazards::PlannedScope::Full,
+            ],
+            resource_barriers: Vec::new(),
+            barrier_needs_alias: Some(vec![false, false, false, true]),
+            title_dep_planned: true,
+        };
+        let passes = [Pass::Compute(&dispatches)];
+        let mut plans = [Some(planned)];
+
+        let mut bundle = OwnedPassBundle::capture_mtl4(&passes, &mut plans, dispatches.len());
+        assert!(
+            bundle.resource_barrier_slab.is_empty() && bundle.resource_barrier_spans.is_empty(),
+            "Metal 4 capture with pre-resolved barrier_needs_alias must not populate resource_barrier_slab"
+        );
+        assert_eq!(bundle.plan_alias_slab, vec![false, false, false, true]);
+
+        let mut scratch = RebuildScratch::new();
+        let compute_storage = bundle.build_compute_storage(&mut scratch);
+        let (rebuilt_plans, rebuilt_alias) = bundle.build_plans_mtl4(&compute_storage);
+        assert_eq!(
+            rebuilt_alias[0].as_deref(),
+            Some(&[false, false, false, true][..]),
+            "build_plans_mtl4 must copy pre-resolved barrier_needs_alias directly"
+        );
+        assert_eq!(rebuilt_plans[0].as_ref().unwrap().active.len(), 4);
+
+        let alias_cap = bundle.plan_alias_slab.capacity();
+        bundle.clear();
+        assert!(bundle.plan_alias_slab.is_empty());
+        assert!(bundle.plan_alias_slab.capacity() >= alias_cap);
     }
 }

@@ -53,12 +53,40 @@ use std::rc::Rc;
 
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
+
+static ANY_HEAP_PLACED_BUFFER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) struct DenseAlloc {
     pub(crate) res: Res,
     pub(crate) alive: crate::metal::Alive,
     /// Cached `res.respondsToSelector(sel!(textureType))`: `true` for standalone or child
     /// `MTLTexture` allocations, `false` for `MTLBuffer` and buffer-backed textures.
     pub(crate) is_texture: bool,
+    /// Cached `MTLResource::heap(&*res).is_some()`: `true` when this root allocation is placed
+    /// on an `MTLHeap` (can alias other resources in physical GPU memory).
+    pub(crate) is_heap_placed: bool,
+}
+
+impl DenseAlloc {
+    #[inline]
+    pub(crate) fn new(res: Res, alive: crate::metal::Alive, is_texture: bool) -> Self {
+        let is_heap_placed = MTLResource::heap(&*res).is_some();
+        if !is_texture && is_heap_placed {
+            ANY_HEAP_PLACED_BUFFER.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Self {
+            res,
+            alive,
+            is_texture,
+            is_heap_placed,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn any_heap_placed_buffer_registered() -> bool {
+        ANY_HEAP_PLACED_BUFFER.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl crate::dense::StickyAlive for DenseAlloc {
@@ -2390,6 +2418,14 @@ impl RenderPipeline {
     }
 }
 
+struct StaticSamplersInner {
+    table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    gpu_address: u64,
+    offset: usize,
+    /// The table holds only their resource IDs.
+    _samplers: Box<[Retained<ProtocolObject<dyn MTLSamplerState>>]>,
+}
+
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
 /// shader, but one table of `IRDescriptorTableEntry` (sampler, 0, LOD bias), `s0` first, whose
 /// address the stage's top-level argument buffer holds at `offset`, right after the root
@@ -2397,13 +2433,7 @@ impl RenderPipeline {
 /// bytes followed the parameters, which sampled zeros on M1 and M2 (Apple7, Apple8) GPUs and
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
 #[derive(Clone)]
-pub(crate) struct StaticSamplers {
-    table: Retained<ProtocolObject<dyn MTLBuffer>>,
-    gpu_address: u64,
-    offset: usize,
-    /// The table holds only their resource IDs.
-    _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
-}
+pub(crate) struct StaticSamplers(std::sync::Arc<StaticSamplersInner>);
 
 /// Common root / static-sampler arg length: stay on a `[u8; 256]` stack when it fits.
 const ROOT_ARGS_STACK: usize = 256;
@@ -2471,12 +2501,17 @@ impl StaticSamplers {
     fn with_args<R>(t: Option<&Self>, root: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
         match t {
             None => f(root),
-            Some(t) => with_patched_root_args(root, t.offset, t.gpu_address, f),
+            Some(t) => with_patched_root_args(root, t.0.offset, t.0.gpu_address, f),
         }
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
-        t.map(|t| ProtocolObject::from_ref(&*t.table))
+        t.map(|t| ProtocolObject::from_ref(&*t.0.table))
+    }
+
+    #[cfg(test)]
+    fn shares_storage_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -2572,6 +2607,43 @@ mod static_samplers_with_args_tests {
             assert_eq!(&buf[..over.len()], over.as_slice());
             assert_eq!(&buf[over.len()..], &[0u8; 8]);
         });
+    }
+
+    #[test]
+    fn static_samplers_clone_shares_arc_storage_without_realloc() {
+        use objc2_metal::{MTLBuffer as _, MTLDevice as _, MTLResourceOptions, MTLSamplerDescriptor};
+
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let table = dev
+            .newBufferWithLength_options(48, MTLResourceOptions::StorageModeShared)
+            .expect("table buf");
+        let gpu_address = table.gpuAddress();
+        let sd = MTLSamplerDescriptor::new();
+        let s0 = dev.newSamplerStateWithDescriptor(&sd).expect("s0");
+        let s1 = dev.newSamplerStateWithDescriptor(&sd).expect("s1");
+        let original = StaticSamplers(std::sync::Arc::new(super::StaticSamplersInner {
+            table,
+            gpu_address,
+            offset: 16,
+            _samplers: vec![s0, s1].into_boxed_slice(),
+        }));
+        let cloned = original.clone();
+        assert!(
+            original.shares_storage_with(&cloned),
+            "StaticSamplers::clone must share the underlying Arc (1 atomic inc, zero Vec/sampler retain)"
+        );
+        assert_eq!(
+            StaticSamplers::table(Some(&original)).map(|r| r as *const _ as usize),
+            StaticSamplers::table(Some(&cloned)).map(|r| r as *const _ as usize),
+        );
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        StaticSamplers::with_args(Some(&original), &[1, 2, 3, 4], |p| a.extend_from_slice(p));
+        StaticSamplers::with_args(Some(&cloned), &[1, 2, 3, 4], |p| b.extend_from_slice(p));
+        assert_eq!(a, b);
+        assert_eq!(&a[16..24], &gpu_address.to_le_bytes());
     }
 }
 
@@ -3269,7 +3341,7 @@ impl Metal {
                         &*r.0,
                         objc2::sel!(textureType),
                     );
-                    DenseAlloc { res: r.0.clone(), alive: r.2.clone(), is_texture }
+                    DenseAlloc::new(r.0.clone(), r.2.clone(), is_texture)
                 },
                 || new_view.expect("view key present").clone(),
                 read_only,
@@ -3736,12 +3808,14 @@ impl Metal {
             samplers.push(s);
         }
         let gpu_address = table.gpuAddress();
-        Ok(Some(StaticSamplers {
-            table,
-            gpu_address,
-            offset,
-            _samplers: samplers,
-        }))
+        Ok(Some(StaticSamplers(std::sync::Arc::new(
+            StaticSamplersInner {
+                table,
+                gpu_address,
+                offset,
+                _samplers: samplers.into_boxed_slice(),
+            },
+        ))))
     }
 
     /// Reserved heap slot ← IR AS header entry; `USER_HW_RT_TLAS` ← that slot index.
@@ -4315,7 +4389,7 @@ impl ResourceBackend for Metal {
             let change = dense.set_entry(
                 index,
                 Some(id),
-                || DenseAlloc { res: alloc_ref.retain(), alive: buffer.alive.clone(), is_texture: false },
+                || DenseAlloc::new(alloc_ref.retain(), buffer.alive.clone(), false),
                 Some(tex),
                 false,
             );
@@ -4401,11 +4475,11 @@ impl ResourceBackend for Metal {
             let change = dense.set_entry(
                 index,
                 Some(new_id),
-                move || DenseAlloc {
-                    res: res_keep.expect("populated above"),
-                    alive: t.alive.clone(),
+                move || DenseAlloc::new(
+                    res_keep.expect("populated above"),
+                    t.alive.clone(),
                     is_texture,
-                },
+                ),
                 view_keep,
                 read_only,
             );
@@ -8248,10 +8322,19 @@ pub(super) fn execute_mtl4_submission(
                                     .and_then(|v| v.get(pass_idx))
                                     .and_then(Option::as_deref)
                                     .and_then(|flags| flags.get(i).copied())
+                                    .or_else(|| {
+                                        planned
+                                            .barrier_needs_alias
+                                            .as_deref()
+                                            .and_then(|flags| flags.get(i).copied())
+                                    })
                                     .unwrap_or_else(|| {
                                         compute_hazards::mtl4_barrier_needs_resource_alias(
                                             planned_scope,
-                                            planned.resource_barriers[i].as_deref(),
+                                            planned
+                                                .resource_barriers
+                                                .get(i)
+                                                .and_then(Option::as_deref),
                                             false,
                                         )
                                     })
@@ -10127,7 +10210,7 @@ impl Metal {
             let mut plans = Vec::with_capacity(work.passes.len());
             for pass in work.passes {
                 if let Pass::Compute(dispatches) = pass {
-                    plans.push(Some(compute_hazards::plan_pass(
+                    plans.push(Some(compute_hazards::plan_pass_mtl4(
                         self, dispatches, true, true,
                     )));
                 } else {

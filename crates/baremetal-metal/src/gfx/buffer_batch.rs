@@ -40,11 +40,7 @@ impl Metal {
             Some(id),
             || {
                 made = true;
-                DenseAlloc {
-                    res: allocation.retain(),
-                    alive: alive.clone(),
-                    is_texture: false,
-                }
+                DenseAlloc::new(allocation.retain(), alive.clone(), false)
             },
             None,
             false,
@@ -143,11 +139,7 @@ impl Metal {
                     Some(id),
                     || {
                         made = true;
-                        DenseAlloc {
-                            res: allocation.retain(),
-                            alive: e.buffer.alive.clone(),
-                            is_texture: false,
-                        }
+                        DenseAlloc::new(allocation.retain(), e.buffer.alive.clone(), false)
                     },
                     None,
                     false,
