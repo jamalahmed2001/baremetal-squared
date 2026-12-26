@@ -39,7 +39,10 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 pub(crate) mod mtl4;
 #[cfg(target_os = "macos")]
-pub use mtl4::{flush_mtl4_open_batches_now, has_any_open_batch as has_any_mtl4_open_batch};
+pub use mtl4::{
+    flush_mtl4_open_batches_now, flush_mtl4_open_batches_with_owed_fills,
+    has_any_open_batch as has_any_mtl4_open_batch,
+};
 #[cfg(target_os = "macos")]
 pub mod metalfx_temporal;
 #[cfg(target_os = "macos")]

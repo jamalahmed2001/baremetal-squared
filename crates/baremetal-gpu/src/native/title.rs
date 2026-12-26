@@ -2429,7 +2429,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         *queues = queues_cell.into_inner();
         #[cfg(target_os = "macos")]
         if held.has_value_wait_head() && baremetal_metal::has_any_mtl4_open_batch() {
-            baremetal_metal::flush_mtl4_open_batches_now();
+            if done.held.iter().any(|(_, k)| matches!(k, HoldKind::Value(_))) {
+                baremetal_metal::flush_mtl4_open_batches_now();
+            } else {
+                baremetal_metal::flush_mtl4_open_batches_with_owed_fills();
+            }
         }
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]

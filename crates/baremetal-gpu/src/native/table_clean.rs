@@ -344,16 +344,21 @@ pub(super) struct PageCleanDeps {
 #[derive(Clone, Copy, Default)]
 struct PageState {
     clean: Option<PageCleanDeps>,
+    clean_lo: usize,
+    clean_hi: usize,
     has_mem_dep: bool,
     has_res_dep: bool,
     cooldown: u8,
+    cooldown_exp: u8,
+    hit_streak: u8,
 }
 
 /// Adaptive per-16 KiB-page write-watch for one `NativeHeap`.
 ///
 /// Cold interior pages are armed `PROT_READ` (`clear dirty -> arm -> scan -> record clean deps`)
-/// so subsequent submissions skip scanning all 512 resource (or 1024 sampler) slots in O(1).
-/// Pages that fault enter a cooldown (`HOT_COOLDOWN` submissions) during which they stay
+/// for either full pages or sub-page slot ranges `[clean_lo, clean_hi)` so subsequent submissions
+/// skip scanning unchanged static descriptor tables in O(1). Pages that fault enter exponential
+/// cooldown (`4 -> 8 -> 16 -> 32 -> 64 -> 128` submissions) during which they stay
 /// `PROT_READ | PROT_WRITE` with zero `mprotect` syscalls or TLB shootdowns.
 #[derive(Default)]
 pub(in crate::native) struct HeapPageWatch {
@@ -368,14 +373,16 @@ pub(in crate::native) struct HeapPageWatch {
     #[cfg(target_os = "macos")]
     pages: Vec<PageState>,
     #[cfg(target_os = "macos")]
-    newly_armed: Vec<usize>,
+    newly_armed: Vec<(usize, usize, usize)>,
     #[cfg(target_os = "macos")]
-    arm_candidates: Vec<usize>,
+    arm_candidates: Vec<(usize, usize, usize)>,
 }
 
 impl HeapPageWatch {
     #[cfg(target_os = "macos")]
     const HOT_COOLDOWN: u8 = 4;
+    #[cfg(target_os = "macos")]
+    const MAX_COOLDOWN_EXP: u8 = 5; // 4 << 5 = 128 submissions between probes on hot pages
 
     /// Ensures the underlying `HeapPages` watch is registered for `[start, start + count * step)`.
     /// Returns `false` if the heap has no strictly interior full page or is misaligned to `step`.
@@ -424,6 +431,8 @@ impl HeapPageWatch {
             let p = (index - self.slot_offset) / self.slots_per_page;
             if let Some(st) = self.pages.get_mut(p) {
                 st.clean = None;
+                st.clean_lo = 0;
+                st.clean_hi = 0;
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -447,6 +456,8 @@ impl HeapPageWatch {
             let p_hi = (hi - 1 - self.slot_offset) / self.slots_per_page;
             for st in &mut self.pages[p_lo..=p_hi] {
                 st.clean = None;
+                st.clean_lo = 0;
+                st.clean_hi = 0;
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -463,15 +474,19 @@ impl HeapPageWatch {
             }
             for st in &mut self.pages {
                 st.clean = None;
+                st.clean_lo = 0;
+                st.clean_hi = 0;
                 st.cooldown = 0;
+                st.cooldown_exp = 0;
+                st.hit_streak = 0;
             }
             self.newly_armed.clear();
             self.arm_candidates.clear();
         }
     }
 
-    /// Filters `merged` into `dirty_spans` (omitting provably-unwritten clean interior pages) and
-    /// arms cold full pages BEFORE the caller scans `dirty_spans`.
+    /// Filters `merged` into `dirty_spans` (omitting provably-unwritten clean interior ranges) and
+    /// arms cold interior pages BEFORE the caller scans `dirty_spans`.
     ///
     /// Returns the number of slots skipped across clean pages.
     #[cfg(target_os = "macos")]
@@ -507,6 +522,24 @@ impl HeapPageWatch {
             }
         };
 
+        let record_candidate = |list: &mut Vec<(usize, usize, usize)>, p: usize, lo: usize, hi: usize| {
+            if let Some(last) = list.last_mut()
+                && last.0 == p
+            {
+                // Merge adjacent/overlapping ranges on the same page; otherwise keep wider range
+                // (never claim an unscanned gap between disjoint spans on one page as clean).
+                if lo <= last.2 && hi >= last.1 {
+                    last.1 = last.1.min(lo);
+                    last.2 = last.2.max(hi);
+                } else if (hi - lo) > (last.2 - last.1) {
+                    last.1 = lo;
+                    last.2 = hi;
+                }
+            } else {
+                list.push((p, lo, hi));
+            }
+        };
+
         for span in merged {
             if span.start >= span.end {
                 continue;
@@ -530,30 +563,72 @@ impl HeapPageWatch {
                     let st = &mut self.pages[p];
                     if armed && !dirty {
                         if let Some(saved) = st.clean
+                            && st.clean_lo < st.clean_hi
                             && (!st.has_mem_dep
                                 || (saved.mem_floor == deps.mem_floor && saved.spans == deps.spans))
                             && (!st.has_res_dep || saved.resources == deps.resources)
                         {
-                            skipped += sub_hi - sub_lo;
+                            if sub_lo >= st.clean_lo && sub_hi <= st.clean_hi {
+                                st.hit_streak = st.hit_streak.saturating_add(1);
+                                st.cooldown_exp = 0;
+                                skipped += sub_hi - sub_lo;
+                                continue;
+                            }
+                            // Partial overlap/adjacency: skip the covered overlap, scan only the
+                            // uncovered prefix/suffix, and widen the clean interval on commit.
+                            if sub_lo <= st.clean_hi && sub_hi >= st.clean_lo {
+                                let ov_lo = sub_lo.max(st.clean_lo);
+                                let ov_hi = sub_hi.min(st.clean_hi);
+                                skipped += ov_hi.saturating_sub(ov_lo);
+                                if sub_lo < st.clean_lo {
+                                    push_dirty(dirty_spans, sub_lo, st.clean_lo);
+                                }
+                                if sub_hi > st.clean_hi {
+                                    push_dirty(dirty_spans, st.clean_hi, sub_hi);
+                                }
+                                record_candidate(
+                                    &mut self.newly_armed,
+                                    p,
+                                    sub_lo.min(st.clean_lo),
+                                    sub_hi.max(st.clean_hi),
+                                );
+                                continue;
+                            }
+                            // Disjoint sub-span on the same clean page: scan it; replace clean
+                            // range only if this span is wider so we never lose a larger clean span.
+                            push_dirty(dirty_spans, sub_lo, sub_hi);
+                            if (sub_hi - sub_lo) > (st.clean_hi - st.clean_lo) {
+                                record_candidate(&mut self.newly_armed, p, sub_lo, sub_hi);
+                            }
                             continue;
                         }
                         // Still armed & unwritten, but deps changed or host invalidated clean state.
                         st.clean = None;
-                        if sub_lo == p_lo && sub_hi == p_hi {
-                            self.newly_armed.push(p);
-                        }
+                        st.clean_lo = 0;
+                        st.clean_hi = 0;
+                        record_candidate(&mut self.newly_armed, p, sub_lo, sub_hi);
                     } else if armed && dirty {
-                        // Page faulted since last arm: enter hot-page cooldown (zero mprotect).
+                        // Page faulted since last arm: enter exponential hot-page cooldown (zero mprotect).
                         st.clean = None;
-                        st.cooldown = Self::HOT_COOLDOWN;
+                        st.clean_lo = 0;
+                        st.clean_hi = 0;
+                        st.cooldown_exp = if st.hit_streak > 0 {
+                            0
+                        } else {
+                            st.cooldown_exp.saturating_add(1).min(Self::MAX_COOLDOWN_EXP)
+                        };
+                        st.cooldown = Self::HOT_COOLDOWN << st.cooldown_exp;
+                        st.hit_streak = 0;
                         let _ = watch.reclaim_faulted(p);
                     } else {
                         // Unarmed RW page.
                         st.clean = None;
+                        st.clean_lo = 0;
+                        st.clean_hi = 0;
                         if st.cooldown > 0 {
                             st.cooldown -= 1;
-                        } else if sub_lo == p_lo && sub_hi == p_hi {
-                            self.arm_candidates.push(p);
+                        } else {
+                            record_candidate(&mut self.arm_candidates, p, sub_lo, sub_hi);
                         }
                     }
                     push_dirty(dirty_spans, sub_lo, sub_hi);
@@ -568,16 +643,17 @@ impl HeapPageWatch {
         // Coalesce contiguous arm candidates into minimal `mprotect(PROT_READ)` syscalls BEFORE scan.
         let mut i = 0;
         while i < self.arm_candidates.len() {
-            let run_start = self.arm_candidates[i];
-            let mut run_end = run_start + 1;
+            let run_idx_start = i;
+            let run_page_start = self.arm_candidates[i].0;
+            let mut run_page_end = run_page_start + 1;
             i += 1;
-            while i < self.arm_candidates.len() && self.arm_candidates[i] == run_end {
-                run_end += 1;
+            while i < self.arm_candidates.len() && self.arm_candidates[i].0 == run_page_end {
+                run_page_end += 1;
                 i += 1;
             }
-            if watch.arm_range(run_start, run_end - run_start) {
-                for p in run_start..run_end {
-                    self.newly_armed.push(p);
+            if watch.arm_range(run_page_start, run_page_end - run_page_start) {
+                for &(p, lo, hi) in &self.arm_candidates[run_idx_start..i] {
+                    self.newly_armed.push((p, lo, hi));
                 }
             }
         }
@@ -585,7 +661,7 @@ impl HeapPageWatch {
     }
 
     /// Commits clean metadata for pages armed before this scan that remained unwritten and free of
-    /// blocked/ordered slots. `classify_deps(p_lo..p_hi)` returns `(has_mem_dep, has_res_dep)`.
+    /// blocked/ordered slots in `[lo, hi)`. `classify_deps(lo..hi)` returns `(has_mem_dep, has_res_dep)`.
     #[cfg(target_os = "macos")]
     pub(super) fn commit_clean(
         &mut self,
@@ -598,39 +674,47 @@ impl HeapPageWatch {
             self.newly_armed.clear();
             return;
         };
-        let slot_offset = self.slot_offset;
-        let spp = self.slots_per_page;
-        for &p in &self.newly_armed {
-            let p_lo = slot_offset + p * spp;
-            let p_hi = p_lo + spp;
-            if !watch.is_armed(p) {
+        for &(p, lo, hi) in &self.newly_armed {
+            if lo >= hi || !watch.is_armed(p) {
                 continue;
             }
             if watch.is_dirty(p) {
-                // Concurrent write faulted during the scan: leave dirty & enter cooldown.
-                self.pages[p].clean = None;
-                self.pages[p].cooldown = Self::HOT_COOLDOWN;
+                // Concurrent write faulted during the scan: leave dirty & enter exponential cooldown.
+                let st = &mut self.pages[p];
+                st.clean = None;
+                st.clean_lo = 0;
+                st.clean_hi = 0;
+                st.cooldown_exp = if st.hit_streak > 0 {
+                    0
+                } else {
+                    st.cooldown_exp.saturating_add(1).min(Self::MAX_COOLDOWN_EXP)
+                };
+                st.cooldown = Self::HOT_COOLDOWN << st.cooldown_exp;
+                st.hit_streak = 0;
                 let _ = watch.reclaim_faulted(p);
                 continue;
             }
             let has_blocked = {
-                let first = blocked.partition_point(|b| b.end <= p_lo);
-                blocked.get(first).is_some_and(|b| b.start < p_hi)
+                let first = blocked.partition_point(|b| b.end <= lo);
+                blocked.get(first).is_some_and(|b| b.start < hi)
             };
             if has_blocked {
                 continue;
             }
             let has_ordered = {
-                let first = ordered.partition_point(|&idx| idx < p_lo);
-                ordered.get(first).is_some_and(|&idx| idx < p_hi)
+                let first = ordered.partition_point(|&idx| idx < lo);
+                ordered.get(first).is_some_and(|&idx| idx < hi)
             };
             if has_ordered {
                 continue;
             }
-            let (has_mem_dep, has_res_dep) = classify_deps(p_lo..p_hi);
-            self.pages[p].clean = Some(deps);
-            self.pages[p].has_mem_dep = has_mem_dep;
-            self.pages[p].has_res_dep = has_res_dep;
+            let (has_mem_dep, has_res_dep) = classify_deps(lo..hi);
+            let st = &mut self.pages[p];
+            st.clean = Some(deps);
+            st.clean_lo = lo;
+            st.clean_hi = hi;
+            st.has_mem_dep = has_mem_dep;
+            st.has_res_dep = has_res_dep;
         }
         self.newly_armed.clear();
     }

@@ -1992,6 +1992,7 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
             buf,
             base: ptr,
@@ -2000,7 +2001,7 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
-            _compute_pool_range: None,
+            _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
             is_resident: Default::default(),
             alive: Alive::new(),
@@ -2086,12 +2087,13 @@ impl ComputeBackend for Metal {
             .newBufferWithLength_options(len, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("no host buffer")?;
         let base = buf.contents().as_ptr().cast::<u8>();
+        let compute_pool_range = self.compute_pool_ranges.track(&buf, base, len);
         let buffer = Buffer {
             buf,
             base,
             len,
             pool: false,
-            _compute_pool_range: None,
+            _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
             is_resident: Default::default(),
             alive: Alive::new(),
