@@ -1799,6 +1799,43 @@ impl BvhMetalCache {
 
     /// Drop BLAS/TLAS live entries at `guest_va` so a failed rebuild cannot reuse stale geometry.
     pub fn invalidate_guest_as(&mut self, guest_va: u64) {
+        self.drop_guest_as(guest_va, true);
+    }
+
+    /// Drop BLAS/TLAS whose guest VAs fall in released-pool `ranges`. Skips BLASes still
+    /// referenced by a live TLAS (same protection as cap-driven eviction). Pool release must
+    /// not bump order-error counters.
+    pub fn invalidate_guest_as_in_ranges(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let in_range = |va: u64| ranges.iter().any(|&(lo, hi)| va >= lo && va < hi);
+
+        // Drop in-range TLASes first so their BLAS refs stop protecting.
+        let tlas_vas: Vec<u64> = self
+            .top_generation
+            .keys()
+            .copied()
+            .filter(|&va| in_range(va))
+            .collect();
+        for va in tlas_vas {
+            self.drop_guest_as(va, false);
+        }
+
+        let protected = blas_eviction_protected(&self.tlas_blas_refs, &self.blas_alias, None);
+        let blas_vas: Vec<u64> = self
+            .bottom_generation
+            .keys()
+            .copied()
+            .filter(|va| in_range(*va) && !protected.contains(va))
+            .collect();
+        for va in blas_vas {
+            self.drop_guest_as(va, false);
+        }
+    }
+
+    /// Shared BLAS/TLAS drop used by failed-build invalidation and released-pool cleanup.
+    fn drop_guest_as(&mut self, guest_va: u64, count_order_error: bool) {
         if let Some(hash) = self.bottom_generation.remove(&guest_va)
             && let Some(old) = self.bottom.remove(&(guest_va, hash))
         {
@@ -1826,6 +1863,7 @@ impl BvhMetalCache {
             }
         }
         self.tlas_input_fp.remove(&guest_va);
+        self.tlas_blas_refs.remove(&guest_va);
         if let Some(slot) = self.tlas_slots.remove(&guest_va) {
             let idx = slot as usize;
             if idx < self.slot_to_guest.len() && self.slot_to_guest[idx] == Some(guest_va) {
@@ -1836,8 +1874,10 @@ impl BvhMetalCache {
             self.latest_top = None;
             self.ir_as_header_rid = 0;
         }
-        self.order_errors = self.order_errors.saturating_add(1);
-        HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+        if count_order_error {
+            self.order_errors = self.order_errors.saturating_add(1);
+            HW_RT_ORDER_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Signal + stamp + commit an AS command buffer into the frame-time / RT-queue trackers.
@@ -4163,6 +4203,13 @@ impl crate::metal::Metal {
     /// Invalidate BLAS/TLAS output at `guest_va` after a failed order/signal/build.
     pub fn hw_rt_invalidate_as(&self, guest_va: u64) {
         self.bvh_metal.borrow_mut().invalidate_guest_as(guest_va);
+    }
+
+    /// Drop BLAS/TLAS whose guest VAs fall in released-pool ranges (TLAS-ref protected).
+    pub fn hw_rt_invalidate_as_in_ranges(&self, ranges: &[(u64, u64)]) {
+        self.bvh_metal
+            .borrow_mut()
+            .invalidate_guest_as_in_ranges(ranges);
     }
 
     pub fn hw_rt_order_errors(&self) -> u64 {

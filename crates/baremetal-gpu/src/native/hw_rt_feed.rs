@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::addr::Mapping;
 use super::host::NativeHost;
 use super::hw_rt::{
     self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtPostbuild, HwRtTlasBuild,
@@ -1118,6 +1119,57 @@ pub(crate) fn drain(title: &mut MetalTitle) {
 fn hw_rt_empty_scene() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_EMPTY_SCENE").as_deref() == Ok("1"))
+}
+
+/// Guest VA ranges for `gone` pool ids from a cached PoolTable mapping snapshot.
+/// `None` when no mapping covers those pools — caller must fail closed (keep AS).
+pub(crate) fn released_pool_va_ranges_from_maps(
+    gone: &[usize],
+    maps: &[Mapping],
+) -> Option<Vec<(u64, u64)>> {
+    if gone.is_empty() {
+        return Some(Vec::new());
+    }
+    let gone_set: baremetal_core::fast_hash::HashSet<usize> =
+        gone.iter().copied().collect();
+    let mut ranges: Vec<(u64, u64)> = maps
+        .iter()
+        .filter(|m| gone_set.contains(&m.pool) && m.len > 0)
+        .map(|m| (m.at, m.at.saturating_add(m.len)))
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut out = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some((_, end)) = out.last_mut()
+            && lo <= *end
+        {
+            *end = (*end).max(hi);
+        } else {
+            out.push((lo, hi));
+        }
+    }
+    Some(out)
+}
+
+/// Drop live AS entries whose guest VAs fall in released-pool ranges.
+pub(crate) fn invalidate_as_for_released_pool_ranges(metal: &Metal, ranges: &[(u64, u64)]) {
+    #[cfg(test)]
+    RELEASED_POOL_AS_INVALIDATE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    metal.hw_rt_invalidate_as_in_ranges(ranges);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Times [`invalidate_as_for_released_pool_ranges`] ran on this thread.
+    static RELEASED_POOL_AS_INVALIDATE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_released_pool_as_invalidate_calls() -> u32 {
+    RELEASED_POOL_AS_INVALIDATE_CALLS.with(|c| c.replace(0))
 }
 
 /// Dest VAs that must be invalidated when cross-queue ordering fails (fail-closed).
@@ -3070,6 +3122,117 @@ mod near_field_filter_tests {
         assert!(
             static_kept.contains(&0),
             "enclosing room (dist_sq=0) must win under static_cap"
+        );
+    }
+}
+
+#[cfg(test)]
+mod released_pool_as_tests {
+    use super::{
+        released_pool_va_ranges_from_maps, take_released_pool_as_invalidate_calls,
+    };
+    use crate::native::addr::Mapping;
+    use crate::native::host::NativeHost;
+    use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+    use std::sync::Arc;
+
+    fn map(at: u64, len: u64, pool: usize) -> Mapping {
+        Mapping {
+            at,
+            len,
+            pool,
+            base: 0,
+            pool_len: len,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn released_pool_va_ranges_match_cached_maps_exactly() {
+        let maps = [
+            map(0x1000, 0x100, 1),
+            map(0x2000, 0x200, 2),
+            map(0x3000, 0x100, 1),
+        ];
+        let ranges = released_pool_va_ranges_from_maps(&[1], &maps).expect("resolvable");
+        assert_eq!(ranges, vec![(0x1000, 0x1100), (0x3000, 0x3100)]);
+    }
+
+    #[test]
+    fn released_pool_va_ranges_unresolvable_fail_closed() {
+        let maps = [map(0x1000, 0x100, 1)];
+        assert!(
+            released_pool_va_ranges_from_maps(&[99], &maps).is_none(),
+            "unknown pool must fail closed"
+        );
+        assert!(
+            released_pool_va_ranges_from_maps(&[1], &[]).is_none(),
+            "empty maps must fail closed"
+        );
+    }
+
+    #[test]
+    fn released_pool_adjacent_maps_coalesce() {
+        let maps = [map(0x1000, 0x100, 7), map(0x1100, 0x100, 7)];
+        let ranges = released_pool_va_ranges_from_maps(&[7], &maps).expect("resolvable");
+        assert_eq!(ranges, vec![(0x1000, 0x1200)]);
+    }
+
+    #[test]
+    fn released_pool_forget_invokes_as_invalidate_when_ranges_resolve() {
+        let Some(metal) =
+            baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new())
+        else {
+            return;
+        };
+        let memory = Arc::new(PoolTable::default());
+        let host = NativeHost::with_memory(metal, memory.clone());
+        let pool = PoolInfo {
+            id: 42,
+            base: 0x40_0000,
+            len: 0x2000,
+            memory_entry: None,
+        };
+        memory.pool_created(&pool);
+        memory.mapped(0x40_0000, 0x2000, &pool, 0);
+        let _ = host.mapping_list();
+        let _ = take_released_pool_as_invalidate_calls();
+
+        memory.pool_released(&pool);
+        let gone = host.released_pools();
+        assert_eq!(gone, vec![42]);
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            1,
+            "forget_released must invalidate AS for a resolvable released pool"
+        );
+    }
+
+    #[test]
+    fn released_pool_forget_fails_closed_without_cached_maps() {
+        let Some(metal) =
+            baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new())
+        else {
+            return;
+        };
+        let memory = Arc::new(PoolTable::default());
+        let host = NativeHost::with_memory(metal, memory.clone());
+        // Release without ever caching maps and with a generation that leaves no change log.
+        let pool = PoolInfo {
+            id: 7,
+            base: 0x50_0000,
+            len: 0x1000,
+            memory_entry: None,
+        };
+        memory.pool_created(&pool);
+        // No mapped() → pool_released notes no VA ranges; maps cache stays empty.
+        let _ = take_released_pool_as_invalidate_calls();
+        memory.pool_released(&pool);
+        let _ = host.released_pools();
+        assert_eq!(
+            take_released_pool_as_invalidate_calls(),
+            0,
+            "unresolvable pool VA range must fail closed"
         );
     }
 }

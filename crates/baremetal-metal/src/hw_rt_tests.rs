@@ -3,9 +3,10 @@
 use super::*;
 use crate::bvh_decode::Mode;
 use crate::bvh_metal::{
-    async_rt_queue_enabled, ir_as_slot_header, BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom,
-    IR_AS_HEADER_BYTES, TOP_SLOTS, VRT1_HEADER_COUNT,
+    async_rt_queue_enabled, ir_as_slot_header, BvhBuilder, BvhMetalCache, Fallback, LiveInstance,
+    LiveTriangleGeom, MetalBvh, IR_AS_HEADER_BYTES, TOP_SLOTS, VRT1_HEADER_COUNT,
 };
+use std::rc::Rc;
 use objc2::rc::Retained;
 use crate::gfx::Heap;
 use baremetal_backend::backend::{RootLayout, RootParam};
@@ -1883,4 +1884,102 @@ fn hw_rt_static_blas_two_phase_async_compaction_and_alias() {
         new_root_size < orig_size,
         "compacted size {new_root_size} must be < orig {orig_size}"
     );
+}
+
+#[test]
+fn hw_rt_released_pool_ranges_drop_unreferenced_blas_only() {
+    let mut cache = BvhMetalCache::default();
+    cache.bottom_generation.insert(0x1000, 1);
+    cache.bottom_generation.insert(0x2000, 2);
+    cache.bottom_generation.insert(0x5000, 3);
+    // Live TLAS outside the released pool still references 0x2000.
+    cache.tlas_blas_refs.insert(0x9000, vec![0x2000]);
+
+    let before = cache.order_errors();
+    cache.invalidate_guest_as_in_ranges(&[(0x1000, 0x3000)]);
+    assert_eq!(
+        cache.order_errors(),
+        before,
+        "pool release must not bump order-error counters"
+    );
+
+    assert!(
+        !cache.has_blas(0x1000),
+        "BLAS in released pool must drop"
+    );
+    assert!(
+        cache.has_blas(0x2000),
+        "BLAS still referenced by a live TLAS must survive"
+    );
+    assert!(
+        cache.has_blas(0x5000),
+        "BLAS outside released ranges must survive"
+    );
+    assert_eq!(cache.bottom_generation.len(), 2);
+}
+
+#[test]
+fn hw_rt_released_pool_ranges_drop_tlas_then_unprotect_blas() {
+    let mut cache = BvhMetalCache::default();
+    cache.bottom_generation.insert(0x1000, 1);
+    cache.top_generation.insert(0x1100, 9);
+    cache.tlas_blas_refs.insert(0x1100, vec![0x1000]);
+
+    cache.invalidate_guest_as_in_ranges(&[(0x1000, 0x2000)]);
+
+    assert!(
+        !cache.top_generation.contains_key(&0x1100),
+        "TLAS in released pool must drop"
+    );
+    assert!(
+        !cache.has_blas(0x1000),
+        "BLAS only protected by that TLAS must drop after it"
+    );
+    assert!(cache.tlas_blas_refs.is_empty());
+}
+
+#[test]
+fn hw_rt_released_pool_empty_or_miss_ranges_fail_closed() {
+    let mut cache = BvhMetalCache::default();
+    cache.bottom_generation.insert(0x1000, 1);
+    cache.invalidate_guest_as_in_ranges(&[]);
+    cache.invalidate_guest_as_in_ranges(&[(0x8000, 0x9000)]);
+    assert!(
+        cache.has_blas(0x1000),
+        "unrelated/empty ranges must leave AS in place"
+    );
+}
+
+#[test]
+fn hw_rt_released_pool_feed_stats_drop_with_live_blas_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    if !metal.dev.supportsRaytracing() {
+        return;
+    }
+    let Some(structure) = metal.dev.newAccelerationStructureWithSize(256) else {
+        return;
+    };
+    let make_bvh = || {
+        Rc::new(MetalBvh {
+            structure: structure.clone(),
+            primitive_nodes: Vec::new(),
+            bounds: ([0.0; 3], [0.0; 3]),
+            root: 0,
+            refittable: false,
+        })
+    };
+    let mut cache = BvhMetalCache::default();
+    cache.publish_fresh_blas_with_cap(0x1000, 1, 1, Vec::new(), make_bvh(), 64);
+    cache.publish_fresh_blas_with_cap(0x2000, 2, 2, Vec::new(), make_bvh(), 64);
+    cache.tlas_blas_refs.insert(0x9000, vec![0x2000]);
+    let (blas_before, ..) = cache.feed_stats();
+    assert_eq!(blas_before, 2);
+
+    cache.invalidate_guest_as_in_ranges(&[(0x1000, 0x1800)]);
+    let (blas_live, ..) = cache.feed_stats();
+    assert_eq!(blas_live, 1, "feed_stats blas_live must drop for released-pool BLAS");
+    assert!(cache.has_blas(0x2000));
+    assert!(!cache.has_blas(0x1000));
 }
