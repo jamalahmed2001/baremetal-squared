@@ -3139,6 +3139,18 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
             // `plan_wave_dag` permuted `active`; rebuild `wave_dag.waves` so Pass 2 exact interval
             // lookup stays 1:1 aligned with `active[idx]`.
             build_dispatch_waves(metal, &active, wave_dag, &mut unbounded_buffers, &resolve);
+            // `build_dispatch_waves` does not re-apply the DAG-only `RAW_BINDLESS` widening that
+            // `plan_wave_dag` adds for typed-bindless / buffer-backed-2D-texture reads. Re-apply it
+            // so `exact_pure_war` sees the same `unknown` bits on both paths (fail closed).
+            for (idx, (d, _)) in active.iter().enumerate() {
+                if (d.heap_access.reads_typed_buffers && d.heap_access.unbounded_typed_buffers)
+                    || (has_buf_2d_tex && d.heap_access.unbounded_textures)
+                {
+                    if let Some(w) = wave_dag.waves.get_mut(idx) {
+                        w.unknown |= RAW_BINDLESS;
+                    }
+                }
+            }
         }
     }
     // Debt-aware Textures: flush only when `owed_tex_write` (or #211 typed aliases of prior buffer
@@ -3380,6 +3392,7 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
                     && (start..end).all(|idx| {
                         let w = &wave_dag.waves[idx];
                         (w.unknown & (HARD_UNKNOWN | RAW_BINDLESS | WHOLE_BUFFER_READ)) == 0
+                            && (allow_heap_placed || !wave_dag.has_heap_placed_tex[idx])
                             && !any_overlap_sorted(&owed_buf_writes, &w.intervals.all)
                     });
                 let pure_buf_war = exact_pure_war
