@@ -983,6 +983,8 @@ impl Metal {
             (pending > 0).then_some((&*queue.2, pending))
         }).flatten();
         let inputs = self.interp_inputs.borrow_mut().take_latest();
+        // Bump only after the interp CB commits (bypasses leave the epoch alone).
+        let bump_epoch = || queue.bump_m3_submit_epoch();
         let half = interp.real_frame_with_fence(
             &self.dev,
             &queue.0,
@@ -991,10 +993,8 @@ impl Metal {
             std::time::Instant::now(),
             qf.as_deref(),
             queue_event,
+            Some(&bump_epoch),
         );
-        if queue_event.is_some() {
-            queue.bump_m3_submit_epoch();
-        }
         let out = match (half, interp.output()) {
             (Some(half), Some(output)) => match next_drawable(surface, hdr)? {
                 Some(real) => {
@@ -1554,6 +1554,99 @@ mod tests {
         let c = surface.interp.borrow().counters();
         assert_eq!((c.real, c.encodes, c.shown, c.skipped_no_inputs, c.failed), (4, 0, 0, 4, 0), "{c:?}");
         assert_eq!(surface.frames(), 4);
+    }
+
+    /// Interp bypass with a pending shared-event must not phantom-bump `m3_submit_epoch`
+    /// (that desync stalls MTL4). Relay + present-commit still bump once each.
+    #[test]
+    fn interp_bypass_with_pending_event_does_not_phantom_bump_m3_epoch() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        metal.interp_capture.set(true);
+        let queue = metal.create_queue().unwrap();
+        if queue.fence_started() {
+            return;
+        }
+        // Pending > 0 makes `queue_event` Some (old bug bumped on that alone). Signal it so the
+        // present CB's relay wait does not hang the GPU.
+        let seq = queue.next_event_seq();
+        queue.2.setSignaledValue(seq);
+        assert!(queue.pending_event_seq() > 0);
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[64, 64, 64, 255].repeat(w * h), w * 4, w * h * 4);
+        let before = queue.m3_submit_epoch();
+        metal.present(&queue, &surface, &[&picture]).unwrap();
+        let delta = queue.m3_submit_epoch().wrapping_sub(before);
+        // relay_queue_fence_into_cb (+1) + present cb.commit (+1); no interp bypass bump.
+        assert_eq!(
+            delta, 2,
+            "no-input bypass must not bump m3_submit_epoch beyond relay+present"
+        );
+        let fence = metal.create_fence(0).unwrap();
+        metal
+            .submit(
+                &queue,
+                &Submission {
+                    waits: &[],
+                    dispatches: &[],
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
+        assert_eq!(surface.interp.borrow().counters().skipped_no_inputs, 1);
+    }
+
+    /// Movie-plane bypass with a pending shared-event likewise leaves the interp epoch alone.
+    #[test]
+    fn interp_movie_bypass_with_pending_event_does_not_phantom_bump_m3_epoch() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        use crate::present_pair::Mode;
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let (w, h) = (160, 90);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        *surface.interp.borrow_mut() = crate::present_interp::FrameInterp::new(Mode::On);
+        metal.interp_capture.set(true);
+        let queue = metal.create_queue().unwrap();
+        if queue.fence_started() {
+            return;
+        }
+        let seq = queue.next_event_seq();
+        queue.2.setSignaledValue(seq);
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[64, 64, 64, 255].repeat(w * h), w * 4, w * h * 4);
+        crate::present_interp::set_movie_plane_active(true);
+        let before = queue.m3_submit_epoch();
+        let presented = metal.present(&queue, &surface, &[&picture]);
+        crate::present_interp::set_movie_plane_active(false);
+        presented.unwrap();
+        let delta = queue.m3_submit_epoch().wrapping_sub(before);
+        assert_eq!(
+            delta, 2,
+            "movie bypass must not bump m3_submit_epoch beyond relay+present"
+        );
+        let fence = metal.create_fence(0).unwrap();
+        metal
+            .submit(
+                &queue,
+                &Submission {
+                    waits: &[],
+                    dispatches: &[],
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
     }
 
     /// Plane-1 HUD overlay stays excluded from `MTLFXFrameInterpolator` and is composited crisp

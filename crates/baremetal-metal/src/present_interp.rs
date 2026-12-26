@@ -664,11 +664,12 @@ impl FrameInterp {
         inputs: Option<InterpFrameInputs>,
         now: Instant,
     ) -> Option<Duration> {
-        self.real_frame_with_fence(dev, queue, src, inputs, now, None, None)
+        self.real_frame_with_fence(dev, queue, src, inputs, now, None, None, None)
     }
 
     /// Like [`Self::real_frame`], optionally relaying an ordered queue's persistent fence or
     /// pending shared-event wait into the copy blit that reads `src`.
+    /// `on_commit` runs only after that CB is really committed — never on bypass early-returns.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn real_frame_with_fence(
         &mut self,
@@ -679,6 +680,7 @@ impl FrameInterp {
         now: Instant,
         queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
         queue_event: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
+        on_commit: Option<&dyn Fn()>,
     ) -> Option<Duration> {
         if self.pair.mode() == Mode::Off {
             return None;
@@ -744,7 +746,7 @@ impl FrameInterp {
             }
             Step::Encode { .. } => {}
         }
-        let shown = self.encode(queue, src, &inputs, step, queue_fence, queue_event);
+        let shown = self.encode(queue, src, &inputs, step, queue_fence, queue_event, on_commit);
         self.log(now);
         shown
     }
@@ -760,6 +762,7 @@ impl FrameInterp {
         step: Step,
         queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
         queue_event: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
+        on_commit: Option<&dyn Fn()>,
     ) -> Option<Duration> {
         let Some(g) = &mut self.gpu else {
             self.pair.failed();
@@ -860,6 +863,10 @@ impl FrameInterp {
         // SAFETY: Metal retains the completion block until the callback runs.
         unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
         cb.commit();
+        // m3_submit_epoch advances only for a really committed CB (not bypass paths).
+        if let Some(on_commit) = on_commit {
+            on_commit();
+        }
         g.cur ^= 1;
         shown
     }
@@ -1185,6 +1192,195 @@ mod movie_bypass_tests {
         assert!(movie_plane_active());
         set_movie_plane_active(false);
         assert!(!movie_plane_active());
+    }
+}
+
+/// `m3_submit_epoch` must advance only when an interp CB is committed (not on bypass).
+#[cfg(test)]
+mod m3_epoch_tests {
+    use super::*;
+    use crate::backend::ComputeBackend;
+    use crate::metalfx_interpolate::tests::{SIZE, gpu, square, square_x};
+    use crate::present_pair::Mode;
+    use std::time::{Duration, Instant};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn half_bits(v: f32) -> u16 {
+        if v == 0.0 {
+            return 0;
+        }
+        let b = v.to_bits();
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        assert!((1..31).contains(&exp), "{v} is not a normal half");
+        (((b >> 16) & 0x8000) | ((exp as u32) << 10) | ((b >> 13) & 0x3ff)) as u16
+    }
+
+    fn square_inputs(
+        m: &crate::metal::Metal,
+        q: &ProtocolObject<dyn MTLCommandQueue>,
+        x: usize,
+        motion_x: f32,
+    ) -> InterpFrameInputs {
+        let [w, h] = SIZE;
+        let mut depth_bytes = Vec::with_capacity(w * h * 4);
+        let mut mv_bytes = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for px in 0..w {
+                let mv = if (x..x + 16).contains(&px) && (37..53).contains(&y) {
+                    [motion_x, 0.0]
+                } else {
+                    [0.0, 0.0]
+                };
+                let d: f32 = if mv != [0.0, 0.0] { 0.75 } else { 0.0 };
+                depth_bytes.extend_from_slice(&d.to_le_bytes());
+                mv_bytes.extend_from_slice(&half_bits(mv[0]).to_le_bytes());
+                mv_bytes.extend_from_slice(&half_bits(mv[1]).to_le_bytes());
+            }
+        }
+        // SAFETY: positive 2D dimensions; Metal validates at creation.
+        let mk = |format, bytes: &[u8]| {
+            let td = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format, w, h, false,
+                )
+            };
+            td.setStorageMode(MTLStorageMode::Private);
+            td.setUsage(MTLTextureUsage::ShaderRead);
+            let t = m.dev.newTextureWithDescriptor(&td).expect("texture");
+            let row = bytes.len() / h;
+            let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap();
+            // SAFETY: `bytes` outlives the copy into a new shared staging buffer.
+            let src = unsafe {
+                m.dev.newBufferWithBytes_length_options(
+                    ptr,
+                    bytes.len(),
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .expect("staging");
+            let cb = q.commandBuffer().unwrap();
+            let blit = cb.blitCommandEncoder().unwrap();
+            // SAFETY: buffer holds `h` rows of `row` bytes matching `w x h`.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &src, 0, row, row * h,
+                    MTLSize { width: w, height: h, depth: 1 },
+                    &t, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            t
+        };
+        InterpFrameInputs::from_textures(
+            mk(MTLPixelFormat::R32Float, &depth_bytes),
+            mk(MTLPixelFormat::RG16Float, &mv_bytes),
+            CaptureMeta {
+                depth_reversed: true,
+                motion_scale: [1.0, 1.0],
+                jitter: [0.125, -0.25],
+                reset: false,
+            },
+        )
+    }
+
+    #[test]
+    fn bypass_no_inputs_leaves_m3_submit_epoch_unchanged() {
+        let Some((m, _)) = gpu() else { return };
+        let queue = m.create_queue().unwrap();
+        let mut fi = FrameInterp::new(Mode::On);
+        let frame = square(&m, &queue.0, square_x(0));
+        let before = queue.m3_submit_epoch();
+        let bump = || queue.bump_m3_submit_epoch();
+        assert_eq!(
+            fi.real_frame_with_fence(
+                &m.dev,
+                &queue.0,
+                &frame,
+                None,
+                Instant::now(),
+                None,
+                None,
+                Some(&bump),
+            ),
+            None
+        );
+        assert_eq!(
+            queue.m3_submit_epoch(),
+            before,
+            "no-input bypass must not bump m3_submit_epoch"
+        );
+    }
+
+    #[test]
+    fn bypass_movie_leaves_m3_submit_epoch_unchanged() {
+        let Some((m, _)) = gpu() else { return };
+        let queue = m.create_queue().unwrap();
+        set_movie_plane_active(false);
+        let mut fi = FrameInterp::new(Mode::On);
+        let frame = square(&m, &queue.0, square_x(0));
+        let inputs = square_inputs(&m, &queue.0, square_x(0), 0.0);
+        set_movie_plane_active(true);
+        let before = queue.m3_submit_epoch();
+        let bump = || queue.bump_m3_submit_epoch();
+        assert_eq!(
+            fi.real_frame_with_fence(
+                &m.dev,
+                &queue.0,
+                &frame,
+                Some(inputs),
+                Instant::now(),
+                None,
+                None,
+                Some(&bump),
+            ),
+            None
+        );
+        set_movie_plane_active(false);
+        assert_eq!(
+            queue.m3_submit_epoch(),
+            before,
+            "movie bypass must not bump m3_submit_epoch"
+        );
+    }
+
+    #[test]
+    fn real_generated_frame_advances_m3_submit_epoch_once() {
+        let Some((m, _)) = gpu() else { return };
+        let queue = m.create_queue().unwrap();
+        let mut fi = FrameInterp::new(Mode::On);
+        let start = Instant::now();
+        let bump = || queue.bump_m3_submit_epoch();
+        let mut saw_shown = false;
+        for n in 0..5u64 {
+            let frame = square(&m, &queue.0, square_x(n as usize));
+            let inputs = square_inputs(&m, &queue.0, square_x(n as usize), -16.0);
+            let before = queue.m3_submit_epoch();
+            let shown = fi.real_frame_with_fence(
+                &m.dev,
+                &queue.0,
+                &frame,
+                Some(inputs),
+                start + ms(40 * n),
+                None,
+                None,
+                Some(&bump),
+            );
+            let after = queue.m3_submit_epoch();
+            assert_eq!(after, before + 1, "each encode commit bumps epoch once (n={n})");
+            if shown.is_some() {
+                saw_shown = true;
+                assert_eq!(after - before, 1, "generated frame advances epoch exactly once");
+            }
+        }
+        let cb = queue.0.commandBuffer().unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(saw_shown, "expected a ready midpoint");
     }
 }
 
