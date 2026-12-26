@@ -450,6 +450,10 @@ struct BlasRefitRing {
     sizes_cache: Option<(u64, usize, usize, usize)>,
     /// Monotonic `BvhMetalCache::frame_tick` of the most recent refit on this VA.
     last_refit_frame: u64,
+    /// Consecutive `refit()` operations since the last full BLAS build (`0` after any full build).
+    refit_count: u32,
+    /// Exact `MTLAccelerationStructureUsage` flags used to build the current live BLAS in this ring.
+    last_usage: Option<MTLAccelerationStructureUsage>,
 }
 
 impl BlasRefitRing {
@@ -468,6 +472,14 @@ struct TlasRing {
     as_sizes: [usize; TLAS_RING],
     buf_sizes: [usize; TLAS_RING],
     i: usize,
+    /// Consecutive TLAS `refit()` operations since the last full rebuild (`0` after a full build).
+    refit_count: u32,
+    /// Instance count of `last_refittable` (must match exactly to refit).
+    last_instance_count: usize,
+    /// Child BLAS VA + size + instance-index topology hash of `last_refittable`.
+    last_topology_hash: u64,
+    /// Most recent TLAS for this guest VA if it was built/refit with `MTLAccelerationStructureUsage::Refit`.
+    last_refittable: Option<AccelerationStructure>,
 }
 
 impl TlasRing {
@@ -1181,6 +1193,125 @@ fn tlas_usage() -> MTLAccelerationStructureUsage {
     })
 }
 
+/// Default periodic full-rebuild cadence for dynamic BLASes (`WinMac #187`: prevents ~1.8×
+/// BVH traversal decay across repeated `refit()` calls). `0` disables periodic rebuild.
+const BLAS_REBUILD_CADENCE_DEFAULT: u32 = 64;
+
+#[cfg(test)]
+std::thread_local! {
+    static TLAS_REFIT_CADENCE_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static BLAS_REBUILD_CADENCE_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_tlas_refit_cadence_for_test(cadence: Option<u32>) {
+    TLAS_REFIT_CADENCE_OVERRIDE.with(|c| c.set(cadence));
+}
+
+#[cfg(test)]
+pub(crate) fn set_blas_rebuild_cadence_for_test(cadence: Option<u32>) {
+    BLAS_REBUILD_CADENCE_OVERRIDE.with(|c| c.set(cadence));
+}
+
+/// Parses `BAREMETAL_METAL_RT_TOP_REFIT`: default `0` (off, exact no-op); `N >= 2` refits
+/// `N - 1` consecutive TLAS updates and performs a full `PreferFastIntersection` rebuild on the `N`th.
+pub(crate) fn parse_tlas_refit_cadence(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(0)
+}
+
+fn tlas_refit_cadence() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TLAS_REFIT_CADENCE_OVERRIDE.with(Cell::get) {
+        return n;
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        parse_tlas_refit_cadence(
+            std::env::var("BAREMETAL_METAL_RT_TOP_REFIT")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Parses `BAREMETAL_METAL_BLAS_REBUILD_CADENCE`: default `64`, `0` disables periodic rebuild.
+pub(crate) fn parse_blas_rebuild_cadence(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim) {
+        Some("0") => 0,
+        Some(s) => s.parse::<u32>().unwrap_or(BLAS_REBUILD_CADENCE_DEFAULT),
+        None => BLAS_REBUILD_CADENCE_DEFAULT,
+    }
+}
+
+fn blas_rebuild_cadence() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = BLAS_REBUILD_CADENCE_OVERRIDE.with(Cell::get) {
+        return n;
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        parse_blas_rebuild_cadence(
+            std::env::var("BAREMETAL_METAL_BLAS_REBUILD_CADENCE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Returns `true` when an existing refittable TLAS is eligible to `refitAccelerationStructure`
+/// instead of doing a full build. Fails closed to full build (`false`) on flag-off (`cadence < 2`),
+/// cadence boundary (`prev_refit_count + 1 >= cadence`), instance count mismatch, child BLAS
+/// set/size/index topology mismatch, or invalid refit sizes/scratch.
+#[inline]
+pub(crate) fn should_refit_tlas(
+    cadence: u32,
+    prev_refit_count: u32,
+    has_prev_refittable: bool,
+    same_instance_count: bool,
+    same_topology: bool,
+    sizes_ok: bool,
+) -> bool {
+    cadence >= 2
+        && has_prev_refittable
+        && prev_refit_count.saturating_add(1) < cadence
+        && same_instance_count
+        && same_topology
+        && sizes_ok
+}
+
+/// Returns `true` when a dynamic BLAS has reached its periodic full-rebuild cadence (`N` updates
+/// since the last full build). Returns `false` when disabled (`cadence == 0`).
+#[inline]
+pub(crate) fn should_force_blas_rebuild(prev_refit_count: u32, cadence: u32) -> bool {
+    cadence > 0 && prev_refit_count.saturating_add(1) >= cadence
+}
+
+/// Topology + child-set/size fingerprint for Metal TLAS refit eligibility.
+/// Allows dynamic BLAS ring-slot swaps of the same guest VA and AS size, while failing closed on
+/// any child BLAS set/order/size change or instance-to-BLAS index / active-mask flip.
+fn tlas_refit_topology_hash(
+    records: &[MTLAccelerationStructureUserIDInstanceDescriptor],
+    children: &[AccelerationStructure],
+    child_vas: &[u64],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = FxHasher::default();
+    records.len().hash(&mut h);
+    children.len().hash(&mut h);
+    child_vas.len().hash(&mut h);
+    for (child, &va) in children.iter().zip(child_vas.iter()) {
+        va.hash(&mut h);
+        child.size().hash(&mut h);
+    }
+    for r in records {
+        r.accelerationStructureIndex.hash(&mut h);
+        (r.mask == 0).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// AS-encoder batch kind: BLAS↔TLAS always splits (AGX overlap); same-phase may share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AsEncoderPhase {
@@ -1401,6 +1532,8 @@ pub struct BvhMetalCache {
     tlas_blas_gens_scratch: Vec<u64>,
     /// Reused child RID scratch for TLAS fingerprinting.
     tlas_child_rids_scratch: Vec<u64>,
+    /// Reused child BLAS VA scratch for TLAS refit topology fingerprinting.
+    tlas_child_vas_scratch: Vec<u64>,
     /// Reused BLAS VA → child index scratch map for `collect_live_tlas_records`.
     tlas_indices_scratch: HashMap<u64, u32>,
     /// Guest VA → last Metal TLAS input fingerprint (instance descs + child RIDs + BLAS gens).
@@ -1411,8 +1544,16 @@ pub struct BvhMetalCache {
     deduped: u64,
     /// TLAS GPU builds skipped (byte-identical Metal instance descs + BLAS gens/RIDs).
     tlas_deduped: u64,
+    /// TLAS updates encoded via Metal `refitAccelerationStructure` (`BAREMETAL_METAL_RT_TOP_REFIT`).
+    tlas_refitted: u64,
+    /// TLAS updates encoded via Metal full `buildAccelerationStructure`.
+    tlas_rebuilt: u64,
     /// In-place BLAS refits / rebuilds that reused an existing `MTLAccelerationStructure`.
     refitted: u64,
+    /// Dynamic BLAS updates encoded via Metal `refitAccelerationStructure`.
+    blas_refit_ops: u64,
+    /// Dynamic BLAS updates forced to full `PreferFastIntersection | Refit` rebuild by cadence.
+    blas_periodic_rebuilt: u64,
     /// PERFORM_UPDATE skipped: immutable decoded verts + matching content hash / geom_sig.
     refit_skipped: u64,
     /// Two-phase async static BLAS compaction: size queries encoded into the open `pending_cb`.
@@ -1510,8 +1651,28 @@ impl BvhMetalCache {
         self.tlas_deduped
     }
 
+    /// TLAS updates encoded via Metal `refitAccelerationStructure`.
+    pub fn tlas_refitted(&self) -> u64 {
+        self.tlas_refitted
+    }
+
+    /// TLAS updates encoded via Metal full `buildAccelerationStructure`.
+    pub fn tlas_rebuilt(&self) -> u64 {
+        self.tlas_rebuilt
+    }
+
     pub fn refitted(&self) -> u64 {
         self.refitted
+    }
+
+    /// Dynamic BLAS updates encoded via Metal `refitAccelerationStructure`.
+    pub fn blas_refit_ops(&self) -> u64 {
+        self.blas_refit_ops
+    }
+
+    /// Dynamic BLAS updates forced to full `PreferFastIntersection | Refit` rebuild by periodic cadence.
+    pub fn blas_periodic_rebuilt(&self) -> u64 {
+        self.blas_periodic_rebuilt
     }
 
     /// PERFORM_UPDATE calls that skipped GPU refit (immutable decoded geometry, unchanged hash).
@@ -2724,17 +2885,21 @@ impl BvhMetalCache {
         dest: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
+        phase: AsEncoderPhase,
         scratch_len: Option<usize>,
     ) -> Result<(), Fallback> {
         let scratch_len = scratch_len.unwrap_or_else(|| {
             let sizes = queue.device().accelerationStructureSizesWithDescriptor(desc);
             sizes.refitScratchBufferSize.max(1)
         });
-        if self.pending_compute_encoder.is_some() {
+        if phase == AsEncoderPhase::Blas && self.pending_compute_encoder.is_some() {
             self.queue_pending_blas_refit(queue, source, dest, desc, hold, scratch_len);
             return Ok(());
         }
-        if !self.pending_blas_ops.is_empty() {
+        if phase == AsEncoderPhase::Tlas
+            || self.pending_compute_encoder.is_some()
+            || !self.pending_blas_ops.is_empty()
+        {
             self.drain_pending_blas_ops(queue)?;
         }
         let (scratch, offset) = if rt_scratch_per_job_enabled() {
@@ -2743,7 +2908,7 @@ impl BvhMetalCache {
             self.ensure_scratch(&queue.device(), scratch_len)?;
             (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
         };
-        self.begin_as_encoder_phase(AsEncoderPhase::Blas);
+        self.begin_as_encoder_phase(phase);
         {
             let encoder = self.pending_encoder_for(queue)?;
             // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize;
@@ -2758,7 +2923,14 @@ impl BvhMetalCache {
                 );
             }
         }
-        self.pending_blas_count = self.pending_blas_count.saturating_add(1);
+        match phase {
+            AsEncoderPhase::Blas => {
+                self.pending_blas_count = self.pending_blas_count.saturating_add(1);
+            }
+            AsEncoderPhase::Tlas => {
+                self.pending_tlas_count = self.pending_tlas_count.saturating_add(1);
+            }
+        }
         self.pending_hold.push(hold);
         Ok(())
     }
@@ -3275,6 +3447,10 @@ impl BvhMetalCache {
             return Ok(self.bottom.get(&key).expect("just inserted"));
         }
         let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
+        if let Some(ring) = self.blas_refit_pool.get_mut(&guest_va) {
+            ring.refit_count = 0;
+            ring.last_usage = refittable.then(blas_refit_usage);
+        }
         let structure = (!refittable).then(|| bvh.structure.clone());
         self.publish_fresh_blas_with_cap(
             guest_va,
@@ -3399,6 +3575,7 @@ impl BvhMetalCache {
         let dev = queue.device();
         let mut records_buf = std::mem::take(&mut self.tlas_records_scratch);
         let mut indices_buf = std::mem::take(&mut self.tlas_indices_scratch);
+        let mut child_vas_buf = std::mem::take(&mut self.tlas_child_vas_scratch);
         let prepared = collect_live_tlas_records_into(
             instances,
             |i| {
@@ -3409,9 +3586,10 @@ impl BvhMetalCache {
             },
             &mut records_buf,
             &mut indices_buf,
+            &mut child_vas_buf,
         );
         self.tlas_indices_scratch = indices_buf;
-        let (records, children, input_fp) = match prepared {
+        let (records, children, child_vas, input_fp) = match prepared {
             Ok(children) => {
                 let mut child_rids = std::mem::take(&mut self.tlas_child_rids_scratch);
                 child_rids.clear();
@@ -3433,6 +3611,7 @@ impl BvhMetalCache {
                         children: existing.children.clone(),
                     };
                     self.tlas_records_scratch = records_buf;
+                    self.tlas_child_vas_scratch = child_vas_buf;
                     self.tlas_resolve_scratch = resolved;
                     self.tlas_deduped = self.tlas_deduped.wrapping_add(1);
                     self.cached = self.cached.wrapping_add(1);
@@ -3440,10 +3619,11 @@ impl BvhMetalCache {
                     self.set_latest_tlas(guest_va, content_hash, clone);
                     return Ok(self.top.get(&key).expect("just remapped"));
                 }
-                (records_buf, children, Some(fp))
+                (records_buf, children, child_vas_buf, Some(fp))
             }
             Err(e) => {
                 self.tlas_records_scratch = records_buf;
+                self.tlas_child_vas_scratch = child_vas_buf;
                 self.tlas_blas_gens_scratch = blas_gens;
                 self.tlas_resolve_scratch = resolved;
                 return Err(e);
@@ -3460,7 +3640,7 @@ impl BvhMetalCache {
             self.drain_ready_compactions(queue);
         }
         let tlas = {
-            let built = build_live_tlas_from_records(self, queue, guest_va, records, children);
+            let built = build_live_tlas_from_records(self, queue, guest_va, records, children, child_vas);
             self.tlas_resolve_scratch = resolved;
             built?
         };
@@ -4821,12 +5001,13 @@ fn build_live_blas(
     hold_sanitized(cache, &overrides);
     let sanitized = live_geoms_with_overrides(geometries, &overrides);
     let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
-    if refittable {
-        desc.setUsage(blas_refit_usage());
+    let usage = if refittable {
+        blas_refit_usage()
     } else {
         // Static world BLAS: optimize BVH layout for fast Apple9 ray traversal (metalx FAST_AS).
-        desc.setUsage(MTLAccelerationStructureUsage::PreferFastIntersection);
-    }
+        MTLAccelerationStructureUsage::PreferFastIntersection
+    };
+    desc.setUsage(usage);
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
     let build_scratch = sizes.buildScratchBufferSize.max(1);
@@ -4879,7 +5060,22 @@ fn update_live_blas(
     hold_sanitized(cache, &overrides);
     let sanitized = live_geoms_with_overrides(geometries, &overrides);
     let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
-    let usage = blas_refit_usage();
+    let (cur_refit_count, prev_usage) = cache
+        .blas_refit_pool
+        .get(&guest_va)
+        .map_or((0, None), |r| (r.refit_count, r.last_usage));
+    let force_periodic_rebuild = should_force_blas_rebuild(cur_refit_count, blas_rebuild_cadence());
+    let usage = if force_periodic_rebuild {
+        // WinMac #187: periodically rebuild decayed refit trees with PreferFastIntersection | Refit.
+        MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastIntersection
+    } else if existing.refittable
+        && let Some(u) = prev_usage
+    {
+        // Match the exact usage flags the source AS was built with for valid Metal refit.
+        u
+    } else {
+        blas_refit_usage()
+    };
     desc.setUsage(usage);
     let layout_hash = blas_geom_layout_hash(&sanitized, usage.bits() as usize);
     let cached = cache
@@ -4919,8 +5115,13 @@ fn update_live_blas(
         let s = dev
             .newAccelerationStructureWithSize(cap)
             .ok_or(Fallback::MetalBuildFailed)?;
-        let ring = cache.blas_refit_pool.entry(guest_va).or_default();
-        ring.structures[slot] = Some(s.clone());
+        let replaced = {
+            let ring = cache.blas_refit_pool.entry(guest_va).or_default();
+            ring.structures[slot].replace(s.clone())
+        };
+        if let Some(old) = replaced {
+            cache.retire_as(old);
+        }
         s
     };
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
@@ -4930,7 +5131,11 @@ fn update_live_blas(
             std::env::var("BAREMETAL_HW_RT_NO_REFIT").ok().as_deref() == Some("1")
         })
     };
-    if !no_refit && existing.refittable && existing.structure.size() >= need {
+    if !no_refit
+        && !force_periodic_rebuild
+        && existing.refittable
+        && existing.structure.size() >= need
+    {
         // Retain source AS until the refit CB commits.
         let hold_src: Retained<AnyObject> =
             unsafe { Retained::cast_unchecked(existing.structure.clone()) };
@@ -4940,9 +5145,14 @@ fn update_live_blas(
             &dest,
             &desc,
             hold,
+            AsEncoderPhase::Blas,
             Some(refit_scratch),
         )?;
         cache.pending_hold.push(hold_src);
+        let ring = cache.blas_refit_pool.entry(guest_va).or_default();
+        ring.refit_count = cur_refit_count.saturating_add(1);
+        ring.last_usage = Some(usage);
+        cache.blas_refit_ops = cache.blas_refit_ops.wrapping_add(1);
     } else {
         cache.encode_build(
             queue,
@@ -4952,6 +5162,12 @@ fn update_live_blas(
             AsEncoderPhase::Blas,
             Some(build_scratch),
         )?;
+        let ring = cache.blas_refit_pool.entry(guest_va).or_default();
+        ring.refit_count = 0;
+        ring.last_usage = Some(usage);
+        if force_periodic_rebuild {
+            cache.blas_periodic_rebuilt = cache.blas_periodic_rebuilt.wrapping_add(1);
+        }
     }
     Ok(Rc::new(MetalBvh {
         structure: dest,
@@ -4977,17 +5193,19 @@ fn write_instance_records(
     }
 }
 
-/// Build Metal instance descriptors into reused `records`/`indices` scratch + unique BLAS children
-/// (1:1 ordinal with guest instances).
+/// Build Metal instance descriptors into reused `records`/`indices`/`child_vas` scratch + unique
+/// BLAS children (1:1 ordinal with guest instances).
 fn collect_live_tlas_records_into<'a>(
     instances: &[LiveInstance],
     resolve: impl Fn(usize) -> Option<&'a MetalBvh>,
     records: &mut Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
     indices: &mut HashMap<u64, u32>,
+    child_vas: &mut Vec<u64>,
 ) -> Result<Vec<AccelerationStructure>, Fallback> {
     indices.clear();
     records.clear();
     records.reserve(instances.len());
+    child_vas.clear();
     let mut children = Vec::with_capacity(instances.len().min(512));
     for (i, inst) in instances.iter().enumerate() {
         let child = resolve(i);
@@ -4995,6 +5213,7 @@ fn collect_live_tlas_records_into<'a>(
             let index = *indices.entry(inst.blas_va).or_insert_with(|| {
                 let index = children.len() as u32;
                 children.push(child.structure.clone());
+                child_vas.push(inst.blas_va);
                 index
             });
             if let Ok(rec) = live_instance_record(inst, index) {
@@ -5038,7 +5257,14 @@ fn collect_live_tlas_records<'a>(
 > {
     let mut records = Vec::with_capacity(instances.len());
     let mut indices = HashMap::default();
-    let children = collect_live_tlas_records_into(instances, resolve, &mut records, &mut indices)?;
+    let mut child_vas = Vec::new();
+    let children = collect_live_tlas_records_into(
+        instances,
+        resolve,
+        &mut records,
+        &mut indices,
+        &mut child_vas,
+    )?;
     Ok((records, children))
 }
 
@@ -5048,18 +5274,22 @@ fn build_live_tlas_from_records(
     guest_va: u64,
     mut records: Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
     children: Vec<AccelerationStructure>,
+    mut child_vas: Vec<u64>,
 ) -> Result<MetalTlas, Fallback> {
     let dev = queue.device();
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
         cache.tlas_records_scratch = records;
+        cache.tlas_child_vas_scratch = child_vas;
         return Err(Fallback::UnsupportedDevice);
     }
     if children.is_empty() {
         cache.tlas_records_scratch = records;
+        cache.tlas_child_vas_scratch = child_vas;
         return Err(Fallback::Empty);
     }
+    let cadence = tlas_refit_cadence();
     let need_buf = std::mem::size_of_val(records.as_slice()).max(1);
-    let (slot, reused_buf, reused_as) = {
+    let (slot, reused_buf, reused_as, prev_refit_count, prev_inst_count, prev_topo_hash, prev_source) = {
         let ring = cache.tlas_pool.entry(guest_va).or_default();
         let slot = ring.next_slot();
         let buf = ring.instance_bufs[slot]
@@ -5067,9 +5297,22 @@ fn build_live_tlas_from_records(
             .filter(|b| b.length() >= need_buf)
             .cloned();
         let structure = ring.structures[slot].clone();
-        (slot, buf, structure)
+        (
+            slot,
+            buf,
+            structure,
+            ring.refit_count,
+            ring.last_instance_count,
+            ring.last_topology_hash,
+            ring.last_refittable.clone(),
+        )
     };
     let record_count = records.len();
+    let topology_hash = if cadence >= 2 {
+        tlas_refit_topology_hash(&records, &children, &child_vas)
+    } else {
+        0
+    };
     let buf = if let Some(existing) = reused_buf {
         write_instance_records(&existing, &records);
         existing
@@ -5082,6 +5325,7 @@ fn build_live_tlas_from_records(
             Some(b) => b,
             None => {
                 cache.tlas_records_scratch = records;
+                cache.tlas_child_vas_scratch = child_vas;
                 return Err(Fallback::MetalBuildFailed);
             }
         };
@@ -5092,17 +5336,32 @@ fn build_live_tlas_from_records(
         buf
     };
     cache.tlas_records_scratch = std::mem::take(&mut records);
+    child_vas.clear();
+    cache.tlas_child_vas_scratch = child_vas;
     let desc = MTLInstanceAccelerationStructureDescriptor::new();
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
     desc.setInstanceDescriptorBuffer(Some(&buf));
     desc.setInstanceCount(record_count);
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
     // PreferFastIntersection: PreferFastBuild inflates large-TLAS RTGI traversal (+15..25 ms/f).
-    desc.setUsage(tlas_usage());
+    // When BAREMETAL_METAL_RT_TOP_REFIT=N (>=2), add Refit usage so frames 1..N-1 can refit
+    // into the ring pool; when off (0), keep exact tlas_usage() no-op.
+    let usage = if cadence >= 2 {
+        tlas_usage() | MTLAccelerationStructureUsage::Refit
+    } else {
+        tlas_usage()
+    };
+    desc.setUsage(usage);
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need_as = sizes.accelerationStructureSize;
     let build_scratch = sizes.buildScratchBufferSize.max(1);
-    let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {
+    let refit_scratch_raw = sizes.refitScratchBufferSize;
+    let structure = if let Some(existing) = reused_as.filter(|s| {
+        s.size() >= need_as
+            && prev_source
+                .as_ref()
+                .is_none_or(|src| !std::ptr::eq(Retained::as_ptr(s), Retained::as_ptr(src)))
+    }) {
         existing
     } else {
         let cap = quantize_cap(need_as, AS_SIZE_QUANTUM);
@@ -5122,15 +5381,58 @@ fn build_live_tlas_from_records(
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    cache.encode_build(
-        queue,
-        &structure,
-        &desc,
-        hold_desc,
-        AsEncoderPhase::Tlas,
-        Some(build_scratch),
-    )?;
-    cache.pending_hold.push(hold_buf);
+    let sizes_ok = need_as > 0
+        && structure.size() >= need_as
+        && prev_source.as_ref().is_some_and(|src| {
+            src.size() >= need_as
+                && !std::ptr::eq(Retained::as_ptr(src), Retained::as_ptr(&structure))
+        });
+    let do_refit = should_refit_tlas(
+        cadence,
+        prev_refit_count,
+        prev_source.is_some(),
+        record_count == prev_inst_count,
+        topology_hash == prev_topo_hash,
+        sizes_ok,
+    );
+    if do_refit {
+        let src = prev_source.expect("checked in should_refit_tlas");
+        // SAFETY: source AS retained until the refit CB commits.
+        let hold_src: Retained<AnyObject> = unsafe { Retained::cast_unchecked(src.clone()) };
+        // Apple9 returns `refitScratchBufferSize == 0` for TLAS refit (in-place/no-scratch kernel);
+        // clamp to >= 1 byte so the scratch buffer binding remains valid while honoring larger sizes.
+        cache.encode_refit(
+            queue,
+            &src,
+            &structure,
+            &desc,
+            hold_desc,
+            AsEncoderPhase::Tlas,
+            Some(refit_scratch_raw.max(1)),
+        )?;
+        cache.pending_hold.push(hold_src);
+        cache.pending_hold.push(hold_buf);
+        let ring = cache.tlas_pool.entry(guest_va).or_default();
+        ring.refit_count = prev_refit_count.saturating_add(1);
+        ring.last_refittable = Some(structure.clone());
+        cache.tlas_refitted = cache.tlas_refitted.wrapping_add(1);
+    } else {
+        cache.encode_build(
+            queue,
+            &structure,
+            &desc,
+            hold_desc,
+            AsEncoderPhase::Tlas,
+            Some(build_scratch),
+        )?;
+        cache.pending_hold.push(hold_buf);
+        let ring = cache.tlas_pool.entry(guest_va).or_default();
+        ring.refit_count = 0;
+        ring.last_instance_count = record_count;
+        ring.last_topology_hash = topology_hash;
+        ring.last_refittable = (cadence >= 2).then(|| structure.clone());
+        cache.tlas_rebuilt = cache.tlas_rebuilt.wrapping_add(1);
+    }
     Ok(MetalTlas {
         structure,
         // Length is the live instance count for feed diagnostics.
@@ -6836,6 +7138,477 @@ kernel void hit_id(instance_acceleration_structure accel [[buffer(0)]],
         // SAFETY: T is Copy POD used only for test vertex/index uploads.
         unsafe {
             std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
+        }
+    }
+}
+
+#[cfg(test)]
+mod top_refit_and_blas_rebuild_cadence_tests {
+    use super::*;
+
+    struct CadenceGuard;
+    impl Drop for CadenceGuard {
+        fn drop(&mut self) {
+            set_tlas_refit_cadence_for_test(None);
+            set_blas_rebuild_cadence_for_test(None);
+        }
+    }
+
+    fn inst(id: u32, blas_va: u64, tx: f32) -> LiveInstance {
+        LiveInstance {
+            blas_va,
+            transform: [
+                [1.0, 0.0, 0.0, tx],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: id,
+            mask: 0xFF,
+            contribution: 0,
+            flags: 0,
+        }
+    }
+
+    fn trace_single_ray(
+        dev: &Device,
+        queue: &CommandQueue,
+        metal: &crate::metal::Metal,
+        tlas: &AccelerationStructure,
+        children: &[AccelerationStructure],
+        origin: [f32; 3],
+    ) -> u32 {
+        let shader = NSString::from_str(&format!(
+            r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void probe(instance_acceleration_structure accel [[buffer(0)]],
+                  device uint *out [[buffer(1)]]) {{
+    ray r;
+    r.origin = float3({:.4}f, {:.4}f, {:.4}f);
+    r.direction = float3(0.0f, 0.0f, -1.0f);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[0] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+}}
+"#,
+            origin[0], origin[1], origin[2]
+        ));
+        let lib = dev.newLibraryWithSource_options_error(&shader, None).unwrap();
+        let f = lib.newFunctionWithName(&NSString::from_str("probe")).unwrap();
+        let pso = dev.newComputePipelineStateWithFunction_error(&f).unwrap();
+        let out = dev
+            .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        if let Some((ev, val)) = metal.hw_rt_sync_event()
+            && val > 0
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), val);
+        }
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        // SAFETY: buffer bindings match kernel signature.
+        unsafe {
+            enc.setAccelerationStructure_atBufferIndex(Some(tlas), 0);
+            enc.setBuffer_offset_atIndex(Some(&out), 0, 1);
+        }
+        for child in children {
+            enc.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+        }
+        enc.useResource_usage(ProtocolObject::from_ref(&**tlas), MTLResourceUsage::Read);
+        let one = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatchThreads_threadsPerThreadgroup(one, one);
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+        // SAFETY: GPU finished; 4-byte shared buffer readable.
+        unsafe { *out.contents().as_ptr().cast::<u32>() }
+    }
+
+    #[test]
+    fn parse_and_gate_tlas_refit_and_blas_rebuild_cadence_fail_closed() {
+        // BAREMETAL_METAL_RT_TOP_REFIT: default 0 (off); N < 2 disables; N >= 2 enables.
+        assert_eq!(parse_tlas_refit_cadence(None), 0);
+        assert_eq!(parse_tlas_refit_cadence(Some("0")), 0);
+        assert_eq!(parse_tlas_refit_cadence(Some("1")), 0);
+        assert_eq!(parse_tlas_refit_cadence(Some("bad")), 0);
+        assert_eq!(parse_tlas_refit_cadence(Some("2")), 2);
+        assert_eq!(parse_tlas_refit_cadence(Some("12")), 12);
+
+        // Flag off -> exact no-op (always false).
+        assert!(!should_refit_tlas(0, 0, true, true, true, true));
+        assert!(!should_refit_tlas(1, 0, true, true, true, true));
+        // N = 4: refit for prev_refit_count = 0, 1, 2; full rebuild on 3 (4th frame).
+        assert!(should_refit_tlas(4, 0, true, true, true, true));
+        assert!(should_refit_tlas(4, 1, true, true, true, true));
+        assert!(should_refit_tlas(4, 2, true, true, true, true));
+        assert!(!should_refit_tlas(4, 3, true, true, true, true));
+        // Any mismatch fails closed to full build.
+        assert!(!should_refit_tlas(12, 0, false, true, true, true));
+        assert!(!should_refit_tlas(12, 0, true, false, true, true));
+        assert!(!should_refit_tlas(12, 0, true, true, false, true));
+        assert!(!should_refit_tlas(12, 0, true, true, true, false));
+
+        // BAREMETAL_METAL_BLAS_REBUILD_CADENCE: default 64, 0 disables.
+        assert_eq!(parse_blas_rebuild_cadence(None), 64);
+        assert_eq!(parse_blas_rebuild_cadence(Some("0")), 0);
+        assert_eq!(parse_blas_rebuild_cadence(Some("bad")), 64);
+        assert_eq!(parse_blas_rebuild_cadence(Some("32")), 32);
+        assert_eq!(parse_blas_rebuild_cadence(Some("1")), 1);
+
+        assert!(!should_force_blas_rebuild(1000, 0));
+        assert!(!should_force_blas_rebuild(0, 64));
+        assert!(!should_force_blas_rebuild(62, 64));
+        assert!(should_force_blas_rebuild(63, 64));
+        assert!(should_force_blas_rebuild(0, 1));
+    }
+
+    #[test]
+    fn gpu_tlas_refit_cadence_refits_then_rebuilds_and_fails_closed_on_mismatches() {
+        let _guard = CadenceGuard;
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+
+        let verts_a: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let verts_b: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let vbuf_a = upload(&dev, &verts_a).expect("vbuf_a");
+        let vbuf_b = upload(&dev, &verts_b).expect("vbuf_b");
+        let vbuf_c = upload(&dev, &verts_a).expect("vbuf_c");
+        fn mk_geom(v: &SharedBuffer) -> LiveTriangleGeom<'_> {
+            LiveTriangleGeom {
+                vertex: v,
+                vertex_offset: 0,
+                vertex_stride: 12,
+                vertex_count: 3,
+                vertex_format: MTL_FLOAT3,
+                index: None,
+                index_stride: 0,
+                index_count: 0,
+                transform: None,
+                opaque: true,
+            }
+        }
+
+        const BLAS_A: u64 = 0x7100;
+        const BLAS_B: u64 = 0x7200;
+        const BLAS_C: u64 = 0x7300;
+        const TLAS_OFF: u64 = 0x8100;
+        const TLAS_ON: u64 = 0x8200;
+
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            cache
+                .ensure_blas(&queue, BLAS_A, 1, &[mk_geom(&vbuf_a)], 0x11, false, true)
+                .expect("BLAS_A");
+            cache
+                .ensure_blas(&queue, BLAS_B, 1, &[mk_geom(&vbuf_b)], 0x22, false, false)
+                .expect("BLAS_B");
+            cache
+                .ensure_blas(&queue, BLAS_C, 1, &[mk_geom(&vbuf_c)], 0x33, false, false)
+                .expect("BLAS_C");
+            cache.flush_pending_builds();
+        }
+
+        // 1. Flag OFF (cadence = 0): exact no-op — every TLAS miss does a full rebuild, 0 refits.
+        set_tlas_refit_cadence_for_test(Some(0));
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let r0 = cache.tlas_refitted();
+            let b0 = cache.tlas_rebuilt();
+            for step in 0..4u64 {
+                let instances = [
+                    inst(10, BLAS_A, step as f32),
+                    inst(20, BLAS_B, 5.0 + step as f32),
+                ];
+                cache
+                    .ensure_tlas(&queue, TLAS_OFF, 100 + step, &instances)
+                    .expect("flag-off TLAS");
+            }
+            cache.flush_pending_builds();
+            assert_eq!(cache.tlas_refitted() - r0, 0, "flag-off must perform 0 TLAS refits");
+            assert_eq!(cache.tlas_rebuilt() - b0, 4, "flag-off must full-build all 4 misses");
+            assert!(
+                cache.tlas_pool[&TLAS_OFF].last_refittable.is_none(),
+                "flag-off must not track refittable TLAS state"
+            );
+        }
+
+        // 2. Cadence N = 4: build 1 -> refit 1..3 -> full rebuild on 4th update -> refit on 5th.
+        set_tlas_refit_cadence_for_test(Some(4));
+        set_blas_rebuild_cadence_for_test(Some(0)); // isolate TLAS test from BLAS periodic rebuild
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let r0 = cache.tlas_refitted();
+            let b0 = cache.tlas_rebuilt();
+
+            // Frame 0: initial full build (with Refit usage).
+            let f0 = [inst(10, BLAS_A, 0.0), inst(20, BLAS_B, 4.0)];
+            cache.ensure_tlas(&queue, TLAS_ON, 1, &f0).expect("f0");
+            assert_eq!((cache.tlas_rebuilt() - b0, cache.tlas_refitted() - r0), (1, 0));
+            assert_eq!(cache.tlas_pool[&TLAS_ON].refit_count, 0);
+
+            // Frames 1..=3: moving transforms, same instance count & child set -> 3 refits!
+            for step in 1..=3u64 {
+                let tx_a = step as f32 * 0.5;
+                let tx_b = 4.0 + step as f32 * 0.5;
+                let fi = [inst(10, BLAS_A, tx_a), inst(20, BLAS_B, tx_b)];
+                cache.ensure_tlas(&queue, TLAS_ON, 1 + step, &fi).expect("refit");
+                assert_eq!(cache.tlas_refitted() - r0, step);
+                assert_eq!(cache.tlas_rebuilt() - b0, 1);
+                assert_eq!(cache.tlas_pool[&TLAS_ON].refit_count, step as u32);
+            }
+            cache.flush_pending_builds();
+        }
+        // RayQuery on refitted TLAS after frame 3 (tx_a = 1.5, tx_b = 5.5).
+        {
+            let (bound, children) = {
+                let cache = metal.bvh_metal.borrow();
+                let tlas = &cache.top[&(TLAS_ON, 4)];
+                (tlas.structure.clone(), tlas.children.clone())
+            };
+            assert_eq!(
+                trace_single_ray(&dev, &queue, &metal, &bound, &children, [1.75, 0.25, 1.0]),
+                10,
+                "refitted TLAS must hit moved instance 10 at x=1.75"
+            );
+            assert_eq!(
+                trace_single_ray(&dev, &queue, &metal, &bound, &children, [5.75, 0.25, 1.0]),
+                20,
+                "refitted TLAS must hit moved instance 20 at x=5.75"
+            );
+        }
+
+        // Frame 4 (4th update -> cadence N=4 triggers full rebuild, resetting refit_count = 0),
+        // followed by Frame 5 (refit #1 of next cycle with a dynamic child BLAS refit in parallel),
+        // then fail-closed checks on instance count change and child BLAS set swap!
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let r0 = cache.tlas_refitted();
+            let b0 = cache.tlas_rebuilt();
+
+            // Frame 4: cadence boundary -> full rebuild.
+            let f4 = [inst(10, BLAS_A, 2.0), inst(20, BLAS_B, 6.0)];
+            cache.ensure_tlas(&queue, TLAS_ON, 5, &f4).expect("f4 rebuild");
+            assert_eq!((cache.tlas_rebuilt() - b0, cache.tlas_refitted() - r0), (1, 0));
+            assert_eq!(cache.tlas_pool[&TLAS_ON].refit_count, 0);
+
+            // Frame 5: refit dynamic BLAS_A (rotates BLAS ring slot) + move TLAS -> TLAS refits cleanly!
+            let moved_a: [[f32; 3]; 3] = [[0.2, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.0, 0.0]];
+            // SAFETY: shared buffer write before encode.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    moved_a.as_ptr().cast::<u8>(),
+                    vbuf_a.contents().as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&moved_a),
+                );
+            }
+            cache
+                .ensure_blas(&queue, BLAS_A, 2, &[mk_geom(&vbuf_a)], 0x11, true, true)
+                .expect("refit BLAS_A");
+            let f5 = [inst(10, BLAS_A, 3.0), inst(20, BLAS_B, 7.0)];
+            cache.ensure_tlas(&queue, TLAS_ON, 6, &f5).expect("f5 refit");
+            assert_eq!((cache.tlas_rebuilt() - b0, cache.tlas_refitted() - r0), (1, 1));
+            assert_eq!(cache.tlas_pool[&TLAS_ON].refit_count, 1);
+
+            // Frame 6: instance count change (2 -> 3) -> fails closed to full rebuild!
+            let f6 = [
+                inst(10, BLAS_A, 3.0),
+                inst(20, BLAS_B, 7.0),
+                inst(30, BLAS_C, 11.0),
+            ];
+            cache.ensure_tlas(&queue, TLAS_ON, 7, &f6).expect("f6 count change");
+            assert_eq!((cache.tlas_rebuilt() - b0, cache.tlas_refitted() - r0), (2, 1));
+            assert_eq!(cache.tlas_pool[&TLAS_ON].refit_count, 0);
+
+            // Frame 7: same instance count (3) but child BLAS set swap (BLAS_C -> BLAS_B) -> fails closed!
+            let f7 = [
+                inst(10, BLAS_A, 3.5),
+                inst(20, BLAS_B, 7.5),
+                inst(30, BLAS_B, 11.5),
+            ];
+            cache.ensure_tlas(&queue, TLAS_ON, 8, &f7).expect("f7 child set swap");
+            assert_eq!((cache.tlas_rebuilt() - b0, cache.tlas_refitted() - r0), (3, 1));
+            assert_eq!(cache.tlas_pool[&TLAS_ON].refit_count, 0);
+            cache.flush_pending_builds();
+        }
+        // Verify Frame 7 RayQuery hits all 3 instances cleanly.
+        {
+            let (bound, children) = {
+                let cache = metal.bvh_metal.borrow();
+                let tlas = &cache.top[&(TLAS_ON, 8)];
+                (tlas.structure.clone(), tlas.children.clone())
+            };
+            assert_eq!(
+                trace_single_ray(&dev, &queue, &metal, &bound, &children, [3.95, 0.25, 1.0]),
+                10
+            );
+            assert_eq!(
+                trace_single_ray(&dev, &queue, &metal, &bound, &children, [7.75, 0.25, 1.0]),
+                20
+            );
+            assert_eq!(
+                trace_single_ray(&dev, &queue, &metal, &bound, &children, [11.75, 0.25, 1.0]),
+                30
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_periodic_dynamic_blas_rebuild_cadence_refreshes_tree_and_resets_counter() {
+        let _guard = CadenceGuard;
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+
+        let verts0: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let vbuf = upload(&dev, &verts0).expect("vbuf");
+        let mk_geom = || LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: MTL_FLOAT3,
+            index: None,
+            index_stride: 0,
+            index_count: 0,
+            transform: None,
+            opaque: true,
+        };
+        let set_verts = |dx: f32| {
+            let v: [[f32; 3]; 3] = [[dx, 0.0, 0.0], [dx + 1.0, 0.0, 0.0], [dx, 1.0, 0.0]];
+            // SAFETY: shared buffer updated before Metal encode.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    v.as_ptr().cast::<u8>(),
+                    vbuf.contents().as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&v),
+                );
+            }
+        };
+
+        const VA_CADENCE: u64 = 0x9100;
+        const VA_DISABLED: u64 = 0x9200;
+        const TLAS_VA: u64 = 0x9300;
+
+        // 1. Cadence N = 4: updates 1..=3 refit; update 4 forces full PreferFastIntersection|Refit
+        //    rebuild & resets refit_count = 0; updates 5..=7 refit; update 8 forces 2nd rebuild.
+        set_blas_rebuild_cadence_for_test(Some(4));
+        set_tlas_refit_cadence_for_test(Some(0));
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let r0 = cache.blas_refit_ops();
+            let p0 = cache.blas_periodic_rebuilt();
+            cache
+                .ensure_blas(&queue, VA_CADENCE, 1, &[mk_geom()], 0xAA, false, true)
+                .expect("seed");
+            assert_eq!((cache.blas_refit_ops() - r0, cache.blas_periodic_rebuilt() - p0), (0, 0));
+
+            for step in 1..=8u32 {
+                set_verts(step as f32 * 0.25);
+                let _ = cache
+                    .ensure_blas(
+                        &queue,
+                        VA_CADENCE,
+                        1 + step as u64,
+                        &[mk_geom()],
+                        0xAA,
+                        true,
+                        true,
+                    )
+                    .expect("update");
+                if step % 4 == 0 {
+                    assert_eq!(
+                        cache.blas_refit_pool[&VA_CADENCE].last_usage,
+                        Some(
+                            MTLAccelerationStructureUsage::Refit
+                                | MTLAccelerationStructureUsage::PreferFastIntersection
+                        ),
+                        "periodic rebuild at step {step} must use Refit | PreferFastIntersection"
+                    );
+                    assert_eq!(cache.blas_refit_pool[&VA_CADENCE].refit_count, 0);
+                } else {
+                    assert_eq!(cache.blas_refit_pool[&VA_CADENCE].refit_count, step % 4);
+                }
+            }
+            assert_eq!(cache.blas_refit_ops() - r0, 6, "6 of 8 updates must refit");
+            assert_eq!(cache.blas_periodic_rebuilt() - p0, 2, "steps 4 and 8 must force periodic rebuild");
+
+            // Step 9: refit right after the PreferFastIntersection|Refit rebuild + trace RayQuery!
+            set_verts(2.5);
+            cache
+                .ensure_blas(&queue, VA_CADENCE, 10, &[mk_geom()], 0xAA, true, true)
+                .expect("post-rebuild refit");
+            assert_eq!(cache.blas_refit_ops() - r0, 7);
+            assert_eq!(cache.blas_refit_pool[&VA_CADENCE].refit_count, 1);
+
+            cache
+                .ensure_tlas(&queue, TLAS_VA, 1, &[inst(55, VA_CADENCE, 0.0)])
+                .expect("TLAS for rebuilt BLAS");
+            cache.flush_pending_builds();
+        }
+        {
+            let (bound, children) = {
+                let cache = metal.bvh_metal.borrow();
+                let tlas = &cache.top[&(TLAS_VA, 1)];
+                (tlas.structure.clone(), tlas.children.clone())
+            };
+            assert_eq!(
+                trace_single_ray(&dev, &queue, &metal, &bound, &children, [2.75, 0.25, 1.0]),
+                55,
+                "post-periodic-rebuild refitted BLAS must hit triangle at x=2.75"
+            );
+        }
+
+        // 2. Disabled (cadence = 0): all 6 updates refit, 0 periodic rebuilds.
+        set_blas_rebuild_cadence_for_test(Some(0));
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let r0 = cache.blas_refit_ops();
+            let p0 = cache.blas_periodic_rebuilt();
+            set_verts(0.0);
+            cache
+                .ensure_blas(&queue, VA_DISABLED, 1, &[mk_geom()], 0xBB, false, true)
+                .expect("seed disabled");
+            for step in 1..=6u32 {
+                set_verts(step as f32 * 0.1);
+                cache
+                    .ensure_blas(
+                        &queue,
+                        VA_DISABLED,
+                        1 + step as u64,
+                        &[mk_geom()],
+                        0xBB,
+                        true,
+                        true,
+                    )
+                    .expect("disabled refit");
+            }
+            cache.flush_pending_builds();
+            assert_eq!(cache.blas_refit_ops() - r0, 6);
+            assert_eq!(cache.blas_periodic_rebuilt() - p0, 0);
+            assert_eq!(cache.blas_refit_pool[&VA_DISABLED].refit_count, 6);
         }
     }
 }
