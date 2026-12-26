@@ -1039,6 +1039,8 @@ pub struct Heap {
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
+    /// True on `shallow_snapshot()` clones passed to async encode workers (empty CPU slot tables).
+    is_snapshot: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1275,6 +1277,59 @@ impl Heap {
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
             kept: std::rc::Weak::new(),
+            is_snapshot: true,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_live(&self) -> bool {
+        !self.is_snapshot
+    }
+
+    /// True if any allocation key in `keys` is currently live in this descriptor heap (fail-closed
+    /// on shallow snapshots).
+    pub(super) fn contains_any_alloc_key(&self, keys: &[usize]) -> bool {
+        if self.is_snapshot {
+            return true;
+        }
+        if let Some(dense) = &self.dense {
+            let dense = dense.borrow();
+            dense.counts().any(|(id, _, _)| keys.contains(&id))
+        } else {
+            let counts = self.alloc_counts.borrow();
+            keys.iter()
+                .any(|k| counts.get(k).is_some_and(|&(c, _)| c > 0))
+        }
+    }
+
+    /// True if any descriptor slot in `start..end` names an allocation key in `keys` (fail-closed
+    /// on shallow snapshots or huge ranges > 4096 slots).
+    pub(super) fn range_hits_any_alloc_key(&self, start: usize, end: usize, keys: &[usize]) -> bool {
+        const MAX_SAFE_SCAN: usize = 4096;
+        if self.is_snapshot || end.saturating_sub(start) > MAX_SAFE_SCAN {
+            return true;
+        }
+        if let Some(dense) = &self.dense {
+            let dense = dense.borrow();
+            for idx in start..end {
+                if let Some((id, _, _)) = dense.get(idx)
+                    && keys.contains(&id)
+                {
+                    return true;
+                }
+            }
+            false
+        } else {
+            let refs = self.refs.borrow();
+            for idx in start..end {
+                if let Some(r) = refs.get(&idx) {
+                    let id = (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                    if keys.contains(&id) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
     }
 
@@ -1641,6 +1696,7 @@ struct TextureMeta {
     sample_count: usize,
     is_buffer: bool,
     is_heap_placed: bool,
+    swizzled: bool,
     has_parent: bool,
     parent_ptr: usize,
     parent_level: usize,
@@ -1651,6 +1707,11 @@ impl TextureMeta {
     fn of(t: &ProtocolObject<dyn MTLTexture>) -> Self {
         let is_buffer = t.buffer().is_some();
         let is_heap_placed = MTLResource::heap(t).is_some();
+        let sw = t.swizzle();
+        let swizzled = sw.red != MTLTextureSwizzle::Red
+            || sw.green != MTLTextureSwizzle::Green
+            || sw.blue != MTLTextureSwizzle::Blue
+            || sw.alpha != MTLTextureSwizzle::Alpha;
         let (parent_ptr, parent_level, parent_slice) = match t.parentTexture() {
             Some(p) => (
                 Retained::as_ptr(&p) as *const u8 as usize,
@@ -1681,6 +1742,7 @@ impl TextureMeta {
             sample_count: t.sampleCount(),
             is_buffer,
             is_heap_placed,
+            swizzled,
             has_parent: !is_buffer && parent_ptr != 0,
             parent_ptr,
             parent_level,
@@ -2319,12 +2381,13 @@ impl Texture {
     ) -> Self {
         let gpu_id = resource_id(tex.gpuResourceID());
         let root_ptr = Retained::as_ptr(&tex) as *const u8 as usize;
+        let can_write = tex.usage().contains(MTLTextureUsage::ShaderWrite);
         let meta = TextureMeta::of(&tex);
         Texture {
             tex,
             gpu_id,
             root_ptr,
-            can_write: false,
+            can_write,
             format,
             meta,
             alive: crate::metal::Alive::inert(),
@@ -3506,6 +3569,7 @@ impl Metal {
             sweep_threshold_bytes: Cell::new(0),
             set_commits: Cell::new(0),
             kept: Rc::downgrade(&self.kept_until_done),
+            is_snapshot: false,
         };
         heap.commit_set(self);
         if let Some(set) = &heap.set { self.request(set); }
@@ -4706,6 +4770,7 @@ impl ResourceBackend for Metal {
             sample_count: 1,
             is_buffer: false,
             is_heap_placed: false,
+            swizzled: false,
             has_parent: false,
             parent_ptr: 0,
             parent_level: 0,
@@ -4982,6 +5047,7 @@ impl ResourceBackend for Metal {
             sample_count: t.meta.sample_count,
             is_buffer: t.meta.is_buffer,
             is_heap_placed: t.meta.is_heap_placed,
+            swizzled,
             has_parent,
             parent_ptr,
             parent_level,
@@ -5679,10 +5745,12 @@ pub(super) fn build_mtl4_prepared_renders(
     if !passes.iter().any(|p| matches!(p, Pass::Render(_))) {
         return Ok(Vec::new());
     }
-    let allow_elide = parallel_submit::adjacent_clear_dontcare_enabled()
-        || parallel_submit::cross_gap_store_elide_enabled();
-    let elides = if allow_elide {
+    let cross_gap_elide = parallel_submit::cross_gap_store_elide_enabled();
+    let adjacent_elide = parallel_submit::adjacent_clear_dontcare_enabled();
+    let elides = if cross_gap_elide {
         store_elide::plan(passes)
+    } else if adjacent_elide {
+        store_elide::plan_adjacent(passes)
     } else {
         Vec::new()
     };
@@ -5788,14 +5856,27 @@ pub(super) fn build_mtl4_prepared_renders(
                 }
                 // Coalesce consecutive orphan same-geometry clear-only (0-draw) render passes
                 // into ONE multi-attachment encoder (never merges passes with draws).
+                // When `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`, skip coalescing inline-eligible
+                // passes so `InlineClearBatchState` batches them in compute with 0 render encoders
+                // and `encode_inline_color_clears_mtl4` never drops packed tail attachments.
+                let inline_clears_on = crate::mtl4::mtl4_inline_color_clears_enabled();
                 if fold_clears_on
                     && folded_idxs.is_empty()
                     && parallel_submit::is_clear_only_render(rp)
+                    && !(inline_clears_on
+                        && classify_inline_color_clear_mtl4(rp) == InlineColorClearCheck::Eligible)
                 {
                     let mut coalesce_end = passes.len();
                     for k in (pass_idx + 1)..passes.len() {
                         if dead_clear_only.get(k).copied().unwrap_or(false)
                             || folded_away.get(k).copied().unwrap_or(false)
+                            || (inline_clears_on
+                                && matches!(
+                                    &passes[k],
+                                    Pass::Render(rk)
+                                        if classify_inline_color_clear_mtl4(rk)
+                                            == InlineColorClearCheck::Eligible
+                                ))
                         {
                             coalesce_end = k;
                             break;
@@ -6207,7 +6288,12 @@ fn dispatch_render_gates_mtl4(
         return Ok(None);
     }
     let pso = gates_pso.ok_or(())?;
+    // Preserve `pending_aliasing` across the intra-encoder gate dispatch so the immediately
+    // following render encoder still emits `barrier_after_queue_aliasing` (`Device | ResourceAlias`)
+    // after inline compute clears or Texture-L1 writes.
+    let prev_alias = batch.pending_aliasing;
     let (cenc, _) = ensure_compute_enc_mtl4(mtl4, batch, crate::mtl4::STAGE_DISPATCH, false)?;
+    batch.pending_aliasing |= prev_alias;
     let out_gpu = encode_render_gates_mtl4(mtl4, cenc, pso, records, gate_table_bytes)?;
     batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
     batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
@@ -7063,6 +7149,90 @@ pub(crate) struct PreparedRender {
     pub(crate) targetless_1x: bool,
 }
 
+impl PreparedRender {
+    /// True iff `self`'s color and depth/stencil attachments match `rp` 1-to-1 by exact
+    /// `MTLTexture` pointer (rejects coalesced multi-pass `PreparedRender`s).
+    #[inline]
+    fn matches_rp_attachments(&self, rp: &RenderPass<'_, Metal>) -> bool {
+        if usize::from(self.color_count) != rp.color.len() {
+            return false;
+        }
+        for (i, c) in rp.color.iter().enumerate() {
+            let Some(att) = self.colors[i].as_ref() else {
+                return false;
+            };
+            if Retained::as_ptr(&att.texture.0) != Retained::as_ptr(&c.texture.tex) {
+                return false;
+            }
+        }
+        match (&self.depth, &rp.depth) {
+            (None, None) => self.stencil.is_none(),
+            (Some(d), Some(rd)) => {
+                Retained::as_ptr(&d.texture.0) == Retained::as_ptr(&rd.texture.tex)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn contains_tex_ptr(&self, ptr: *const ProtocolObject<dyn MTLTexture>) -> bool {
+        self.colors[..usize::from(self.color_count)]
+            .iter()
+            .any(|a| a.as_ref().is_some_and(|c| Retained::as_ptr(&c.texture.0) == ptr))
+            || self
+                .depth
+                .as_ref()
+                .is_some_and(|d| Retained::as_ptr(&d.texture.0) == ptr)
+    }
+
+    #[inline]
+    fn all_loads(&self) -> bool {
+        let color_ok = self.colors[..usize::from(self.color_count)]
+            .iter()
+            .all(|a| a.as_ref().is_none_or(|c| c.load_action == MTLLoadAction::Load));
+        let depth_ok = self
+            .depth
+            .as_ref()
+            .is_none_or(|d| d.load_action == MTLLoadAction::Load);
+        let stencil_ok = self
+            .stencil
+            .as_ref()
+            .is_none_or(|s| s.load_action == MTLLoadAction::Load);
+        color_ok && depth_ok && stencil_ok
+    }
+
+    #[inline]
+    fn all_stores(&self) -> bool {
+        let color_ok = self.colors[..usize::from(self.color_count)]
+            .iter()
+            .all(|a| a.as_ref().is_none_or(|c| c.store_action == MTLStoreAction::Store));
+        let depth_ok = self
+            .depth
+            .as_ref()
+            .is_none_or(|d| d.store_action == MTLStoreAction::Store);
+        let stencil_ok = self
+            .stencil
+            .as_ref()
+            .is_none_or(|s| s.store_action == MTLStoreAction::Store);
+        color_ok && depth_ok && stencil_ok
+    }
+
+    #[inline]
+    fn copy_store_actions_from(&mut self, tail: &PreparedRender) {
+        for i in 0..usize::from(self.color_count).min(usize::from(tail.color_count)) {
+            if let (Some(dst), Some(src)) = (&mut self.colors[i], &tail.colors[i]) {
+                dst.store_action = src.store_action;
+            }
+        }
+        if let (Some(dst), Some(src)) = (&mut self.depth, &tail.depth) {
+            dst.store_action = src.store_action;
+        }
+        if let (Some(dst), Some(src)) = (&mut self.stencil, &tail.stencil) {
+            dst.store_action = src.store_action;
+        }
+    }
+}
+
 /// Flushes any open batched Metal 4 command buffer on `queue`, committing it to `queue.5`
 /// and advancing `queue.2` / `queue.3`. Returns `true` if an open batch was flushed.
 pub(crate) fn flush_mtl4_open_batch_on_queue(queue: &Queue) -> bool {
@@ -7650,6 +7820,7 @@ pub(crate) fn classify_inline_color_clear_mtl4(
         if c.clear.is_none()
             || c.texture.gpu_id == 0
             || m.sample_count != 1
+            || m.swizzled
             || !type_ok
             || m.width == 0
             || m.height == 0
@@ -7684,7 +7855,7 @@ pub(crate) fn can_inline_clear_color_rects_mtl4(target: &Texture) -> bool {
         return false;
     }
     let m = &target.meta;
-    if m.sample_count != 1 || m.width == 0 || m.height == 0 {
+    if m.sample_count != 1 || m.swizzled || m.width == 0 || m.height == 0 {
         return false;
     }
     let type_ok = match m.ty {
@@ -7699,13 +7870,27 @@ pub(crate) fn can_inline_clear_color_rects_mtl4(target: &Texture) -> bool {
     type_ok && crate::mtl4::inline_clear_value_kind(m.mtl_format).is_some()
 }
 
+/// Alias-conflict key `(key, is_aliasable)` for inline compute clear batching:
+/// - `MTLHeap`-placed textures key by their `MTLHeap` pointer so two distinct placed textures on
+///   the same heap (e.g. terrain virtual-texture pages) NEVER clear concurrently without a
+///   `Device | ResourceAlias` barrier.
+/// - Buffer-backed textures key by their backing `MTLBuffer` pointer.
+/// - Regular textures key by `attachment_key(tex).0` (`parent_ptr` -> `root_ptr` -> `tex_ptr`).
 #[inline]
-fn inline_clear_root(tex: &Texture) -> usize {
-    if tex.root_ptr != 0 {
-        tex.root_ptr
-    } else {
-        Retained::as_ptr(&tex.tex) as *const () as usize
+fn inline_clear_alias_key(tex: &Texture) -> (usize, bool) {
+    if tex.meta.is_heap_placed {
+        let heap_key = MTLResource::heap(&*tex.tex)
+            .map_or(0, |h| Retained::as_ptr(&h) as *const () as usize);
+        return (heap_key, true);
     }
+    if tex.meta.is_buffer {
+        let buf_key = tex
+            .tex
+            .buffer()
+            .map_or(0, |b| Retained::as_ptr(&b) as *const () as usize);
+        return (buf_key, true);
+    }
+    (attachment_key(tex).0, false)
 }
 
 /// Coalesces consecutive disjoint inline Metal 4 compute color clears (`Pass::Render` 0-draw and
@@ -7724,6 +7909,7 @@ impl InlineClearBatchState {
         mtl4: &mut crate::mtl4::Mtl4QueueInner,
         batch: &mut crate::mtl4::OpenBatch,
         barrier_before: bool,
+        any_aliasable: bool,
     ) -> Result<*mut std::ffi::c_void, ()> {
         if self.active {
             let enc = batch.open_compute_enc.ok_or(())?;
@@ -7741,8 +7927,10 @@ impl InlineClearBatchState {
             }
             return Ok(enc);
         }
-        let needs_pre_alias =
-            batch.enc_all_stages != 0 || batch.pending_queue_stages != 0 || barrier_before;
+        let needs_pre_alias = batch.enc_all_stages != 0
+            || batch.pending_queue_stages != 0
+            || barrier_before
+            || any_aliasable;
         let (enc, emitted_pre) = ensure_compute_enc_mtl4(
             mtl4,
             batch,
@@ -7764,7 +7952,11 @@ impl InlineClearBatchState {
     }
 
     fn record_root(&mut self, enc: *mut std::ffi::c_void, root: usize) {
-        if self.roots[..self.root_len].contains(&root) || self.root_len == self.roots.len() {
+        // Key `0` means an unresolved heap/buffer backing: always fail closed with an intra barrier.
+        if root == 0
+            || self.roots[..self.root_len].contains(&root)
+            || self.root_len == self.roots.len()
+        {
             crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                 enc,
                 crate::mtl4::STAGE_DISPATCH,
@@ -7776,8 +7968,10 @@ impl InlineClearBatchState {
             );
             self.root_len = 0;
         }
-        self.roots[self.root_len] = root;
-        self.root_len += 1;
+        if root != 0 {
+            self.roots[self.root_len] = root;
+            self.root_len += 1;
+        }
     }
 
     fn bind_kernel(
@@ -7816,7 +8010,10 @@ impl InlineClearBatchState {
         batch.unbarriered_render_roots.clear();
     }
 
-    /// Flush the deferred post-barrier (`Device | ResourceAlias`) and set `batch.pending_aliasing`.
+    /// Flush the deferred post-barrier (`Device | ResourceAlias`) for BOTH subsequent compute/blit
+    /// work in this open encoder AND every subsequent render/compute/blit encoder on the queue
+    /// (via `barrier_producer_aliasing` + `batch.pending_aliasing = true`, immune to intermediate
+    /// `gates_pso` or compute passes clearing `batch.pending_aliasing` before `renc` opens).
     /// Must run before ANY non-inline-clear pass and at the end of `input.passes`.
     fn flush(&mut self, batch: &mut crate::mtl4::OpenBatch) {
         if !self.active {
@@ -7826,7 +8023,12 @@ impl InlineClearBatchState {
             crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
                 enc,
                 crate::mtl4::STAGE_DISPATCH,
+                crate::mtl4::STAGE_ALL_UNIFIED,
+            );
+            crate::mtl4::Mtl4Queue::barrier_producer_aliasing(
+                enc,
                 crate::mtl4::STAGE_DISPATCH,
+                crate::mtl4::STAGE_ALL_UNIFIED_RENDER,
             );
             #[cfg(test)]
             crate::mtl4::note_inline_clear_barrier_for_test(
@@ -7855,7 +8057,7 @@ fn encode_inline_color_clears_mtl4(
     rp: &RenderPass<'_, Metal>,
     prep: &PreparedRender,
 ) -> Result<Option<u64>, ()> {
-    if prep.rt_size.0 == 0 || prep.rt_size.1 == 0 {
+    if prep.rt_size.0 == 0 || prep.rt_size.1 == 0 || !prep.matches_rp_attachments(rp) {
         return Ok(None);
     }
     let psos_cell = mtl4.inline_clear_psos_cell();
@@ -7878,11 +8080,25 @@ fn encode_inline_color_clears_mtl4(
     if !any_stored {
         if rp.barrier_before {
             inline_batch.flush(batch);
+            batch.unbarriered_render_roots.clear();
+            batch.pending_queue_render_only = false;
+            batch.cb_ended_render_only = false;
+            if batch.open_compute_enc.is_none() && batch.pending_queue_stages == 0 {
+                batch.pending_queue_stages = crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
+            }
+            if batch.cb_last_stages == 0 {
+                batch.cb_last_stages = crate::mtl4::STAGE_ALL_UNIFIED_RENDER;
+            }
         }
         return Ok(Some(0));
     }
 
-    let enc = inline_batch.begin_pass(mtl4, batch, rp.barrier_before)?;
+    let any_aliasable = rp.color.iter().enumerate().any(|(i, c)| {
+        prep.colors[i].as_ref().is_some_and(|a| {
+            a.load_action == MTLLoadAction::Clear && a.store_action == MTLStoreAction::Store
+        }) && (c.texture.meta.is_heap_placed || c.texture.meta.is_buffer)
+    });
+    let enc = inline_batch.begin_pass(mtl4, batch, rp.barrier_before, any_aliasable)?;
     let mut dispatched: u64 = 0;
 
     for (i, c) in rp.color.iter().enumerate() {
@@ -7895,7 +8111,7 @@ fn encode_inline_color_clears_mtl4(
         let m = &c.texture.meta;
         let kind = crate::mtl4::inline_clear_value_kind(m.mtl_format).ok_or(())?;
         let kernel = crate::mtl4::InlineClearKernel::select(m.ty, kind).ok_or(())?;
-        let root = inline_clear_root(c.texture);
+        let (root, _) = inline_clear_alias_key(c.texture);
         inline_batch.record_root(enc, root);
         inline_batch.bind_kernel(mtl4, batch, enc, psos, kernel);
 
@@ -7965,8 +8181,8 @@ fn encode_inline_clear_color_rects_mtl4(
     let m = &target.meta;
     let kind = crate::mtl4::inline_clear_value_kind(m.mtl_format).ok_or(())?;
     let kernel = crate::mtl4::InlineClearKernel::select(m.ty, kind).ok_or(())?;
-    let enc = inline_batch.begin_pass(mtl4, batch, false)?;
-    let root = inline_clear_root(target);
+    let (root, is_aliasable) = inline_clear_alias_key(target);
+    let enc = inline_batch.begin_pass(mtl4, batch, false, is_aliasable)?;
     inline_batch.record_root(enc, root);
     inline_batch.bind_kernel(mtl4, batch, enc, psos, kernel);
 
@@ -7980,6 +8196,15 @@ fn encode_inline_clear_color_rects_mtl4(
     for &(dst_origin, sz) in &prep.regions {
         if sz[0] == 0 || sz[1] == 0 {
             continue;
+        }
+        // Serialize multiple rects writing the same texture so adjacent/overlapping rects
+        // sharing an AGX lossless compression tile never race in the concurrent compute encoder.
+        if dispatched > 0 {
+            crate::mtl4::Mtl4Queue::barrier_stages_aliasing(
+                enc,
+                crate::mtl4::STAGE_DISPATCH,
+                crate::mtl4::STAGE_DISPATCH,
+            );
         }
         let clear_args = crate::mtl4::InlineClearArgs::from_clear_color(
             target.gpu_id,
@@ -8012,6 +8237,25 @@ fn encode_inline_clear_color_rects_mtl4(
         crate::mtl4::InlineClearBarrierKind::RectInlined,
     );
     Ok(Some(dispatched))
+}
+
+/// Per-serial stash carrying `TITLE`-computed [`parallel_submit::SafeTbdrMergePlan`]s across
+/// `async_encode::enqueue_mtl4_job` without touching `async_encode.rs` or cloning `Heap`s.
+/// Never touched when `BAREMETAL_TBDR_MERGE_SAFE=0` (flag-off is an exact no-op).
+static MTL4_SAFE_MERGE_PLANS: std::sync::OnceLock<
+    std::sync::Mutex<FastMap<u64, parallel_submit::SafeTbdrMergePlan>>,
+> = std::sync::OnceLock::new();
+
+fn stash_mtl4_safe_merge_plan(serial: u64, plan: parallel_submit::SafeTbdrMergePlan) {
+    let map = MTL4_SAFE_MERGE_PLANS.get_or_init(|| std::sync::Mutex::new(FastMap::default()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(serial, plan);
+}
+
+fn take_mtl4_safe_merge_plan(serial: u64) -> Option<parallel_submit::SafeTbdrMergePlan> {
+    let map = MTL4_SAFE_MERGE_PLANS.get()?;
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.remove(&serial)
 }
 
 pub(super) struct Mtl4ExecContext<'a> {
@@ -8344,19 +8588,38 @@ pub(super) fn execute_mtl4_submission(
                         }
                     }
                     Pass::Render(rp) if ctx.render_on => {
-                        if input
-                            .prepared_renders
-                            .get(pass_idx)
-                            .is_none_or(Option::is_none)
-                        {
+                        let Some(Some(prep)) = input.prepared_renders.get(pass_idx) else {
                             continue;
-                        }
+                        };
                         has_render = true;
                         for c in &rp.color {
                             collector.push_tex(c.texture, ctx.pool_set_ids, extra_ids);
                         }
                         if let Some(dp) = &rp.depth {
                             collector.push_tex(dp.texture, ctx.pool_set_ids, extra_ids);
+                        }
+                        // If `prep` coalesced subsequent 0-draw clear passes (`prepared_renders[k] == None`),
+                        // ensure every coalesced attachment texture is also retained & resident.
+                        if !prep.matches_rp_attachments(rp) {
+                            let mut k = pass_idx + 1;
+                            while k < input.passes.len()
+                                && input.prepared_renders.get(k).is_some_and(Option::is_none)
+                            {
+                                let Pass::Render(rk) = &input.passes[k] else {
+                                    break;
+                                };
+                                for c in &rk.color {
+                                    if prep.contains_tex_ptr(Retained::as_ptr(&c.texture.tex)) {
+                                        collector.push_tex(c.texture, ctx.pool_set_ids, extra_ids);
+                                    }
+                                }
+                                if let Some(dp) = &rk.depth
+                                    && prep.contains_tex_ptr(Retained::as_ptr(&dp.texture.tex))
+                                {
+                                    collector.push_tex(dp.texture, ctx.pool_set_ids, extra_ids);
+                                }
+                                k += 1;
+                            }
                         }
                         for d in &rp.draws {
                             collector.retain_obj(&d.pipeline.pso);
@@ -8499,6 +8762,24 @@ pub(super) fn execute_mtl4_submission(
     let mut hoisted_render_pass_offsets: Vec<(usize, Vec<Option<usize>>, usize, usize)> = Vec::new();
     let args = mtl4.args_raw();
     let mut inline_clear_batch = InlineClearBatchState::default();
+    // Flag-off (`BAREMETAL_TBDR_MERGE_SAFE=0`) is a 100% no-op: no plan, no lock, no alloc.
+    let safe_merge_plan: Option<parallel_submit::SafeTbdrMergePlan> =
+        if ctx.render_on && parallel_submit::tbdr_merge_safe_enabled() {
+            match input.reserved_serial {
+                Some((serial, _)) => take_mtl4_safe_merge_plan(serial),
+                None => {
+                    let plan = parallel_submit::SafeTbdrMergePlan::plan(
+                        input.passes,
+                        !parallel_submit::clear_fold_enabled(),
+                    );
+                    (!plan.is_empty()).then_some(plan)
+                }
+            }
+        } else {
+            None
+        };
+    let mut merge_skip_until: usize = 0;
+    let mut deferred_clear_barrier = false;
 
     let encode_ok = (|| -> Result<(), ()> {
         // Encode `guest::Pending` descriptor translation jobs directly on the open
@@ -8920,10 +9201,33 @@ pub(super) fn execute_mtl4_submission(
                     }
                 }
                 Pass::Render(rp) if ctx.render_on => {
-                    let Some(prep) = input.prepared_renders.get_mut(pass_idx).and_then(Option::take)
+                    if pass_idx < merge_skip_until {
+                        continue;
+                    }
+                    // Sound adjacent 0-draw Clear(pass_idx) + Draw(pass_idx + 1) fold under
+                    // `BAREMETAL_TBDR_MERGE_SAFE=1` (when `BAREMETAL_CLEAR_FOLD=0`).
+                    if let Some(ref plan) = safe_merge_plan
+                        && plan
+                            .clear_folded_away
+                            .get(pass_idx)
+                            .copied()
+                            .unwrap_or(false)
+                        && input
+                            .prepared_renders
+                            .get(pass_idx + 1)
+                            .is_some_and(Option::is_some)
+                    {
+                        let _ = input.prepared_renders.get_mut(pass_idx).and_then(Option::take);
+                        deferred_clear_barrier |= rp.barrier_before;
+                        parallel_submit::note_tbdr_merge_safe_clear_folded();
+                        continue;
+                    }
+                    let Some(mut prep) =
+                        input.prepared_renders.get_mut(pass_idx).and_then(Option::take)
                     else {
                         inline_clear_batch.flush(&mut batch);
-                        if rp.barrier_before {
+                        let carry_barrier = std::mem::take(&mut deferred_clear_barrier);
+                        if rp.barrier_before || carry_barrier {
                             batch.unbarriered_render_roots.clear();
                             batch.pending_queue_render_only = false;
                             batch.cb_ended_render_only = false;
@@ -8937,8 +9241,21 @@ pub(super) fn execute_mtl4_submission(
                         }
                         continue;
                     };
+                    let carry_barrier = std::mem::take(&mut deferred_clear_barrier);
+                    if let Some(ref plan) = safe_merge_plan
+                        && let Some(clear_idx) = plan
+                            .folded_clear_from
+                            .get(pass_idx)
+                            .copied()
+                            .flatten()
+                        && let Some(Pass::Render(clear_rp)) = input.passes.get(clear_idx)
+                    {
+                        apply_folded_clear_mtl4(&mut prep, clear_rp, rp);
+                    }
                     if rp.draws.is_empty() {
-                        if crate::mtl4::mtl4_inline_color_clears_enabled() {
+                        if prep.matches_rp_attachments(rp)
+                            && crate::mtl4::mtl4_inline_color_clears_enabled()
+                        {
                             match classify_inline_color_clear_mtl4(rp) {
                                 InlineColorClearCheck::Eligible => {
                                     if let Some(dispatched) = encode_inline_color_clears_mtl4(
@@ -9033,6 +9350,52 @@ pub(super) fn execute_mtl4_submission(
                         continue;
                     }
                     inline_clear_batch.flush(&mut batch);
+                    // Determine sound merged draw run `pass_idx..merge_end` under `BAREMETAL_TBDR_MERGE_SAFE=1`.
+                    // Check `prep.all_stores()` and every tail `pk.all_loads()` so `tbdr_load_elide` /
+                    // `store_elide` never conflict with merging, and inherit final store actions from `prep_last`.
+                    let mut merge_end = pass_idx + 1;
+                    if let Some(ref plan) = safe_merge_plan {
+                        let planned_end = plan
+                            .draw_merge_end
+                            .get(pass_idx)
+                            .copied()
+                            .unwrap_or(0)
+                            .min(input.passes.len());
+                        if planned_end > pass_idx + 1 && prep.all_stores() {
+                            let mut k = pass_idx + 1;
+                            while k < planned_end {
+                                let ok = input
+                                    .prepared_renders
+                                    .get(k)
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|pk| {
+                                        matches!(&input.passes[k], Pass::Render(rk) if pk.matches_rp_attachments(rk))
+                                            && pk.all_loads()
+                                            && pk.rt_size == prep.rt_size
+                                            && pk.layers == prep.layers
+                                            && pk.targetless == prep.targetless
+                                            && pk.targetless_1x == prep.targetless_1x
+                                    });
+                                if !ok {
+                                    break;
+                                }
+                                // Tail passes prior to the last must store into the next tail; the
+                                // final tail's store actions become the merged encoder's store actions.
+                                if k + 1 < planned_end
+                                    && !input.prepared_renders[k]
+                                        .as_ref()
+                                        .is_some_and(PreparedRender::all_stores)
+                                {
+                                    k += 1;
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            if k > pass_idx + 1 {
+                                merge_end = k;
+                            }
+                        }
+                    }
                     let (gates, gated_gpu, allow_hoisted_indirect) = if hoist_render_gates_on {
                         if pass_idx >= hoisted_render_run_end {
                             let planned_end =
@@ -9133,6 +9496,68 @@ pub(super) fn execute_mtl4_submission(
                         )?;
                         (gates, gated_gpu, false)
                     };
+                    // Resolve indirect draw gates & final store actions for any merged tail passes
+                    // BEFORE closing `open_compute_enc` and BEFORE opening the single `renc`.
+                    let mut merged_tail_gates: Vec<(usize, Vec<Option<usize>>, Option<u64>, bool)> =
+                        Vec::new();
+                    if merge_end > pass_idx + 1 {
+                        merged_tail_gates.reserve(merge_end - (pass_idx + 1));
+                        let mut unhoisted_records: Vec<GateRecord<'_>> = Vec::new();
+                        let mut unhoisted_slots: Vec<(usize, usize, usize)> = Vec::new();
+                        for k in (pass_idx + 1)..merge_end {
+                            if let Some(tail_prep) =
+                                input.prepared_renders.get_mut(k).and_then(Option::take)
+                                && k + 1 == merge_end
+                            {
+                                prep.copy_store_actions_from(&tail_prep);
+                            }
+                            if hoist_render_gates_on
+                                && let Some(slice) =
+                                    hoisted_render_slices.get_mut(k).and_then(Option::take)
+                            {
+                                let g_gpu =
+                                    (slice.record_count > 0).then_some(slice.out_gpu_slice);
+                                merged_tail_gates.push((
+                                    k,
+                                    slice.gates,
+                                    g_gpu,
+                                    slice.from_prior_hoist,
+                                ));
+                            } else if let Pass::Render(rp_k) = &input.passes[k] {
+                                let (g_k, recs_k) =
+                                    collect_render_gate_records(rp_k, Some(prep.rt_size));
+                                let rec_base = unhoisted_records.len();
+                                let rec_count = recs_k.len();
+                                unhoisted_records.extend(recs_k);
+                                let slot_idx = merged_tail_gates.len();
+                                merged_tail_gates.push((k, g_k, None, false));
+                                if rec_count > 0 {
+                                    unhoisted_slots.push((slot_idx, rec_base, rec_count));
+                                }
+                            }
+                        }
+                        if !unhoisted_records.is_empty() {
+                            let tail_out_gpu = dispatch_render_gates_mtl4(
+                                &mut mtl4,
+                                &mut batch,
+                                ctx.gates_pso,
+                                &unhoisted_records,
+                                &mut gate_table_bytes,
+                                &mut gate_records_count,
+                                &mut gate_dispatches_count,
+                            )?;
+                            if let Some(base) = tail_out_gpu {
+                                for (slot_idx, rec_base, _) in unhoisted_slots {
+                                    merged_tail_gates[slot_idx].2 =
+                                        Some(base + (rec_base * GATE_STRIDE) as u64);
+                                }
+                            }
+                        }
+                        merge_skip_until = merge_end;
+                        parallel_submit::note_tbdr_merge_safe_draw_merged(
+                            (merge_end - pass_idx - 1) as u64,
+                        );
+                    }
                     if let Some(cenc) = batch.open_compute_enc.take() {
                         mtl4.close_encoder(cenc);
                         if batch.enc_all_stages != 0 {
@@ -9142,20 +9567,37 @@ pub(super) fn execute_mtl4_submission(
                         batch.enc_last_stage = 0;
                         batch.enc_all_stages = 0;
                     }
-                    let writes_uav = parallel_submit::render_pass_writes_uav(rp);
+                    let writes_uav = parallel_submit::render_pass_writes_uav(rp)
+                        || merged_tail_gates.iter().any(|&(k, _, _, _)| {
+                            matches!(&input.passes[k], Pass::Render(rk) if parallel_submit::render_pass_writes_uav(rk))
+                        });
                     let has_aliasable_attachment = render_pass_has_aliasable_attachment(rp);
+                    let any_hoisted_indirect = (allow_hoisted_indirect && gated_gpu.is_some())
+                        || merged_tail_gates
+                            .iter()
+                            .any(|&(_, _, g_gpu, from_prior)| from_prior && g_gpu.is_some());
                     let has_indirect_draw = rp
                         .draws
                         .iter()
-                        .any(|d| d.indirect.is_some() || d.count.is_some());
+                        .any(|d| d.indirect.is_some() || d.count.is_some())
+                        || merged_tail_gates.iter().any(|&(k, _, _, _)| {
+                            matches!(&input.passes[k], Pass::Render(rk) if rk.draws.iter().any(|d| d.indirect.is_some() || d.count.is_some()))
+                        });
+                    let all_allow_rr_frag = render_allows_rr_frag_wait_with_hoist(
+                        rp,
+                        allow_hoisted_indirect,
+                    ) && merged_tail_gates.iter().all(|&(k, _, _, from_prior)| {
+                        matches!(&input.passes[k], Pass::Render(rk) if render_allows_rr_frag_wait_with_hoist(rk, from_prior))
+                    });
                     let can_defer_disjoint = batch.pending_queue_stages != 0
                         && crate::mtl4::mtl4_render_disjoint_defer_enabled()
                         && batch.pending_queue_render_only
                         && !batch.pending_aliasing
                         && !rp.barrier_before
+                        && !carry_barrier
                         && !writes_uav
                         && !has_aliasable_attachment
-                        && !(allow_hoisted_indirect && gated_gpu.is_some())
+                        && !any_hoisted_indirect
                         && !has_indirect_draw
                         && render_pass_has_attachments(rp)
                         && !batch.unbarriered_render_roots.is_empty()
@@ -9175,9 +9617,9 @@ pub(super) fn execute_mtl4_submission(
                             );
                         } else if batch.pending_queue_render_only
                             && rr_frag_wait_enabled()
-                            && render_allows_rr_frag_wait_with_hoist(rp, allow_hoisted_indirect)
+                            && all_allow_rr_frag
                         {
-                            if allow_hoisted_indirect && gated_gpu.is_some() {
+                            if any_hoisted_indirect {
                                 crate::mtl4::Mtl4Queue::barrier_after_queue(
                                     renc,
                                     crate::mtl4::STAGE_DISPATCH,
@@ -9205,7 +9647,7 @@ pub(super) fn execute_mtl4_submission(
                         );
                         batch.unbarriered_render_roots.clear();
                     }
-                    let emitted_draws = encode_render_draws_mtl4(
+                    let mut emitted_draws = encode_render_draws_mtl4(
                         &mut mtl4,
                         renc,
                         &rp.draws,
@@ -9217,6 +9659,22 @@ pub(super) fn execute_mtl4_submission(
                         prep.targetless_1x,
                         ctx.rt_ring_idx,
                     )?;
+                    for &(k, ref t_gates, t_gated_gpu, _) in &merged_tail_gates {
+                        if let Pass::Render(rp_k) = &input.passes[k] {
+                            emitted_draws += encode_render_draws_mtl4(
+                                &mut mtl4,
+                                renc,
+                                &rp_k.draws,
+                                t_gates,
+                                t_gated_gpu,
+                                ctx.default_depth,
+                                prep.rt_size,
+                                prep.targetless,
+                                prep.targetless_1x,
+                                ctx.rt_ring_idx,
+                            )?;
+                        }
+                    }
                     mtl4.close_encoder(renc);
                     if emitted_draws == 0 {
                         // 0-draw render pass: never wipe prior `pending_queue_stages` or
@@ -10736,6 +11194,22 @@ impl Metal {
             let mtl4_inner = mtl4_q.clone_inner_arc();
             drop(mtl4_slot);
 
+            let stashed_merge_plan =
+                if has_render && render_on && parallel_submit::tbdr_merge_safe_enabled() {
+                    let plan = parallel_submit::SafeTbdrMergePlan::plan(
+                        work.passes,
+                        !parallel_submit::clear_fold_enabled(),
+                    );
+                    if !plan.is_empty() {
+                        stash_mtl4_safe_merge_plan(serial, plan);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
             let params = async_encode::Mtl4EnqueueParams {
                 dev: crate::encode_parallel::SendObj(self.dev.clone()),
                 default_depth: crate::encode_parallel::SendObj(self.default_depth.clone()),
@@ -10777,6 +11251,9 @@ impl Metal {
             if let Err(e) =
                 async_encode::enqueue_mtl4_job(params, work.passes, &mut compute_plans)
             {
+                if stashed_merge_plan {
+                    let _ = take_mtl4_safe_merge_plan(serial);
+                }
                 return Some(Err(e));
             }
             return match signal_error {
@@ -22395,5 +22872,1095 @@ mod unaligned_typed_view_tests {
                 assert_matches_objc("heap_placed_2d", &ht);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b2b_tbdr_pass_tests {
+    use super::*;
+    use baremetal_backend::backend::{ComputeBackend as _, HeapAccess, HeapRange, Heaps, RootArgs};
+    use baremetal_backend::resources::{
+        BlitOp, ClearRect, ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format,
+        GraphicsBackend as _, HeapKind, Pass, PassSubmission, RenderPass, ResourceBackend as _,
+        TexDim, TextureDesc, Topology, ViewDesc, ViewDim,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{
+        MTLCompareFunction, MTLDepthStencilDescriptor, MTLHeapDescriptor, MTLHeapType,
+        MTLPixelFormat, MTLRenderPipelineDescriptor, MTLStencilDescriptor, MTLStencilOperation,
+        MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    };
+
+    struct Mtl4TestEnv {
+        prev_async: Option<bool>,
+        prev_merge: Option<bool>,
+    }
+
+    impl Mtl4TestEnv {
+        fn enter(inline_clears: bool, merge_safe: bool) -> Option<Self> {
+            let m = Metal::new().ok()?;
+            if !crate::mtl4::shim_available(&m.dev) {
+                return None;
+            }
+            crate::mtl4::set_mtl4_for_test(Some(true));
+            crate::mtl4::set_mtl4_render_for_test(Some(true));
+            crate::mtl4::set_mtl4_batch_for_test(Some(false));
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(inline_clears));
+            let prev_async = async_encode::set_async_encode_for_test(Some(false));
+            let prev_merge = parallel_submit::set_tbdr_merge_safe_for_test(Some(merge_safe));
+            Some(Self {
+                prev_async,
+                prev_merge,
+            })
+        }
+    }
+
+    impl Drop for Mtl4TestEnv {
+        fn drop(&mut self) {
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(None);
+            crate::mtl4::set_mtl4_batch_for_test(None);
+            crate::mtl4::set_mtl4_render_for_test(None);
+            crate::mtl4::set_mtl4_for_test(None);
+            async_encode::set_async_encode_for_test(self.prev_async);
+            parallel_submit::set_tbdr_merge_safe_for_test(self.prev_merge);
+            parallel_submit::set_clear_fold_for_test(None);
+        }
+    }
+
+    fn clean_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn readback_2d(
+        m: &Metal,
+        q: &Queue,
+        done: &crate::metal::Fence,
+        fence_val: &mut u64,
+        tex: &Texture,
+        mip: usize,
+        slice: usize,
+        w: usize,
+        h: usize,
+        bpp: usize,
+    ) -> (Vec<u8>, usize) {
+        let row_pitch = (w * bpp).next_multiple_of(256);
+        let total = row_pitch * h;
+        let (rb, rb_ptr) = m.host_buffer(total).expect("rb");
+        // SAFETY: freshly allocated shared readback buffer.
+        unsafe { std::ptr::write_bytes(rb_ptr, 0xCC, total) };
+        *fence_val += 1;
+        m.submit_passes(
+            q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+                    src: tex,
+                    src_mip: mip,
+                    src_slice: slice,
+                    src_origin: [0, 0, 0],
+                    size: [w, h, 1],
+                    dst: (&rb, rb_ptr),
+                    row_pitch,
+                    slice_pitch: total,
+                    len: total,
+                }])],
+                signals: &[(done, *fence_val)],
+            },
+        )
+        .expect("readback submit");
+        assert!(m.wait(done, *fence_val, 5000), "readback wait");
+        // SAFETY: GPU finished writing `rb`.
+        let out = unsafe { std::slice::from_raw_parts(rb_ptr, total).to_vec() };
+        (out, row_pitch)
+    }
+
+    #[test]
+    fn mtl4_inline_clear_heap_placed_same_heap_and_multi_rect_bit_exact() {
+        let Some(_env) = Mtl4TestEnv::enter(true, false) else {
+            return;
+        };
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        const W: usize = 24;
+        const H: usize = 20;
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(4 * 1024 * 1024);
+        hd.setStorageMode(MTLStorageMode::Private);
+        hd.setType(MTLHeapType::Automatic);
+        let Some(heap) = m.dev.newHeapWithDescriptor(&hd) else {
+            return;
+        };
+        let mk_placed = |fmt: MTLPixelFormat, f: Format| -> Texture {
+            let td = MTLTextureDescriptor::new();
+            td.setTextureType(MTLTextureType::Type2D);
+            td.setPixelFormat(fmt);
+            td.setStorageMode(MTLStorageMode::Private);
+            td.setUsage(
+                MTLTextureUsage::RenderTarget
+                    | MTLTextureUsage::ShaderWrite
+                    | MTLTextureUsage::ShaderRead,
+            );
+            // SAFETY: valid 24x20 texture dimensions.
+            unsafe {
+                td.setWidth(W);
+                td.setHeight(H);
+            }
+            let raw = heap.newTextureWithDescriptor(&td).expect("placed tex");
+            let t = Texture::from_raw_for_test(raw, f);
+            assert!(t.meta.is_heap_placed, "must be heap-placed");
+            assert!(t.can_write, "must have ShaderWrite");
+            t
+        };
+
+        // Two distinct textures placed on the SAME MTLHeap: consecutive clears MUST emit an
+        // intra-batch ResourceAlias barrier (same heap key!) and match MTLLoadAction::Clear bit-exact.
+        let h1_inl = mk_placed(MTLPixelFormat::RGBA8Unorm, Format::Rgba8Unorm);
+        let h2_inl = mk_placed(MTLPixelFormat::RGBA8Unorm_sRGB, Format::Rgba8UnormSrgb);
+        let h1_ref = mk_placed(MTLPixelFormat::RGBA8Unorm, Format::Rgba8Unorm);
+        let h2_ref = mk_placed(MTLPixelFormat::RGBA8Unorm_sRGB, Format::Rgba8UnormSrgb);
+
+        let c1 = [0.25, 0.5, 0.75, 1.0];
+        let c2 = [0.214, 0.5, 0.73, 0.5];
+        let rects = [
+            ClearRect { left: 0, top: 0, right: 7, bottom: 8 },
+            ClearRect { left: 7, top: 0, right: 14, bottom: 8 }, // shares 16x4 AGX tile with rect 0!
+            ClearRect { left: 4, top: 3, right: 11, bottom: 11 }, // overlaps both!
+        ];
+        let c_rect = [0.8, 0.1, 0.4, 0.9];
+
+        // 1. Reference (inline clears OFF).
+        crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(false));
+        fence_val += 1;
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &h1_ref, clear: Some(c1) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &h2_ref, clear: Some(c2) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::ClearColorRects {
+                        target: &h1_ref,
+                        color: c_rect,
+                        rects: &rects,
+                    },
+                ],
+                signals: &[(&done, fence_val)],
+            },
+        )
+        .expect("ref heap submit");
+        assert!(m.wait(&done, fence_val, 5000));
+
+        // 2. Inline compute clear (ON).
+        crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(true));
+        let b0 = crate::mtl4::inline_clear_barriers_for_test();
+        let m3_before = q.m3_submit_epoch();
+        fence_val += 1;
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &h1_inl, clear: Some(c1) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &h2_inl, clear: Some(c2) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::ClearColorRects {
+                        target: &h1_inl,
+                        color: c_rect,
+                        rects: &rects,
+                    },
+                ],
+                signals: &[(&done, fence_val)],
+            },
+        )
+        .expect("inl heap submit");
+        assert!(m.wait(&done, fence_val, 5000));
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero M3 fallbacks");
+        let b1 = crate::mtl4::inline_clear_barriers_for_test();
+        assert!(
+            b1[crate::mtl4::InlineClearBarrierKind::Pre as usize]
+                > b0[crate::mtl4::InlineClearBarrierKind::Pre as usize],
+            "heap-placed clear must emit a pre-aliasing barrier even on a fresh CB"
+        );
+        assert!(
+            b1[crate::mtl4::InlineClearBarrierKind::Intra as usize]
+                - b0[crate::mtl4::InlineClearBarrierKind::Intra as usize]
+                >= 2,
+            "consecutive clears on textures sharing an MTLHeap must emit intra-batch aliasing barriers"
+        );
+
+        let (r1, p1) = readback_2d(&m, &q, &done, &mut fence_val, &h1_ref, 0, 0, W, H, 4);
+        let (i1, _) = readback_2d(&m, &q, &done, &mut fence_val, &h1_inl, 0, 0, W, H, 4);
+        let (r2, p2) = readback_2d(&m, &q, &done, &mut fence_val, &h2_ref, 0, 0, W, H, 4);
+        let (i2, _) = readback_2d(&m, &q, &done, &mut fence_val, &h2_inl, 0, 0, W, H, 4);
+        for y in 0..H {
+            assert_eq!(
+                &i1[y * p1..y * p1 + W * 4],
+                &r1[y * p1..y * p1 + W * 4],
+                "heap-placed h1 + multi-rect ClearColorRects row {y} must match bit-exact"
+            );
+            assert_eq!(
+                &i2[y * p2..y * p2 + W * 4],
+                &r2[y * p2..y * p2 + W * 4],
+                "heap-placed sRGB h2 row {y} must match bit-exact"
+            );
+        }
+    }
+
+    #[test]
+    fn mtl4_inline_clear_srgb_views_mip_slice_and_packed_formats_bit_exact() {
+        let Some(_env) = Mtl4TestEnv::enter(true, false) else {
+            return;
+        };
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        // 1. Packed / SNORM / 10-bit / 11-bit formats parity against MTLLoadAction::Clear.
+        const W: usize = 15;
+        const H: usize = 11;
+        let fmt_cases: &[(Format, usize, [f64; 4], &str)] = &[
+            (Format::Rg11b10Float, 4, [0.5, 1.25, 3.5, 1.0], "RG11B10Float"),
+            (Format::Rgb10a2Unorm, 4, [0.25, 0.5, 0.75, 0.6667], "RGB10A2Unorm"),
+            (Format::Rgba8Snorm, 4, [-0.5, 0.25, -1.0, 1.0], "RGBA8Snorm"),
+            (Format::Rgba16Snorm, 8, [-0.75, 0.125, 0.5, -1.0], "RGBA16Snorm"),
+            (Format::Rgb10a2Uint, 4, [511.0, 1023.0, 42.0, 3.0], "RGB10A2Uint"),
+            (Format::Bgra8Unorm, 4, [0.2, 0.4, 0.8, 1.0], "BGRA8Unorm"),
+        ];
+        for &(fmt, bpp, color, label) in fmt_cases {
+            let mut d = TextureDesc::d2(fmt, W, H);
+            d.render_target = true;
+            d.unordered_access = true;
+            let tref = m.create_texture(&d).expect(label);
+            let tinl = m.create_texture(&d).expect(label);
+
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(false));
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &tref, clear: Some(color) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    })],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("fmt ref");
+            assert!(m.wait(&done, fence_val, 5000));
+
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(true));
+            let rp_inl = RenderPass {
+                color: vec![ColorTarget { texture: &tinl, clear: Some(color) }],
+                depth: None,
+                draws: vec![],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            };
+            assert!(can_inline_color_clear_mtl4(&rp_inl), "{label}: must be eligible");
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(rp_inl)],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("fmt inl");
+            assert!(m.wait(&done, fence_val, 5000));
+
+            let (rb_r, rp) = readback_2d(&m, &q, &done, &mut fence_val, &tref, 0, 0, W, H, bpp);
+            let (rb_i, _) = readback_2d(&m, &q, &done, &mut fence_val, &tinl, 0, 0, W, H, bpp);
+            for y in 0..H {
+                assert_eq!(
+                    &rb_i[y * rp..y * rp + W * bpp],
+                    &rb_r[y * rp..y * rp + W * bpp],
+                    "{label}: row {y} must match MTLLoadAction::Clear bit-exact"
+                );
+            }
+        }
+
+        // 2. sRGB view of linear parent (RGBA8Unorm -> RGBA8Unorm_sRGB) & linear view of sRGB parent!
+        for &(parent_fmt, view_fmt, label) in &[
+            (Format::Rgba8Unorm, Format::Rgba8UnormSrgb, "linear->sRGB view"),
+            (Format::Rgba8UnormSrgb, Format::Rgba8Unorm, "sRGB->linear view"),
+        ] {
+            let mut d = TextureDesc::d2(parent_fmt, W, H);
+            d.render_target = true;
+            d.unordered_access = true;
+            let pref = m.create_texture(&d).expect(label);
+            let pinl = m.create_texture(&d).expect(label);
+            let vd = ViewDesc {
+                format: view_fmt,
+                dim: Some(ViewDim::D2),
+                mips: (0, 1),
+                slices: (0, 1),
+                swizzle: ViewDesc::IDENTITY,
+            };
+            let vref = m.create_texture_view(&pref, &vd).expect(label);
+            let vinl = m.create_texture_view(&pinl, &vd).expect(label);
+            let color = [0.214, 0.5, 0.73, 0.5];
+
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(false));
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &vref, clear: Some(color) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    })],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("twin ref");
+            assert!(m.wait(&done, fence_val, 5000));
+
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(true));
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &vinl, clear: Some(color) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    })],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("twin inl");
+            assert!(m.wait(&done, fence_val, 5000));
+
+            let (rb_r, rp) = readback_2d(&m, &q, &done, &mut fence_val, &pref, 0, 0, W, H, 4);
+            let (rb_i, _) = readback_2d(&m, &q, &done, &mut fence_val, &pinl, 0, 0, W, H, 4);
+            for y in 0..H {
+                assert_eq!(
+                    &rb_i[y * rp..y * rp + W * 4],
+                    &rb_r[y * rp..y * rp + W * 4],
+                    "{label}: row {y} must match bit-exact"
+                );
+            }
+        }
+
+        // 3. Mip > 0 view + Type2DArray non-zero slice view: exact subresource cleared, siblings untouched.
+        {
+            let mut ad = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+            ad.dim = TexDim::D2Array;
+            ad.depth_or_layers = 4;
+            ad.mips = 2;
+            ad.render_target = true;
+            ad.unordered_access = true;
+            let arr_ref = m.create_texture(&ad).expect("arr_ref");
+            let arr_inl = m.create_texture(&ad).expect("arr_inl");
+
+            let pitch0 = (16 * 4usize).next_multiple_of(256);
+            let pitch1 = (8 * 4usize).next_multiple_of(256);
+            for s in 0..4 {
+                let p0 = vec![0x20u8 + (s as u8) * 0x10; pitch0 * 16];
+                let p1 = vec![0x80u8 + (s as u8) * 0x10; pitch1 * 8];
+                m.upload_texture(&arr_ref, 0, s, &p0, pitch0, pitch0 * 16);
+                m.upload_texture(&arr_inl, 0, s, &p0, pitch0, pitch0 * 16);
+                m.upload_texture(&arr_ref, 1, s, &p1, pitch1, pitch1 * 8);
+                m.upload_texture(&arr_inl, 1, s, &p1, pitch1, pitch1 * 8);
+            }
+            // Clear mip 1, slices 1..=2 via layered target view.
+            let vd = ViewDesc {
+                format: Format::Rgba8Unorm,
+                dim: Some(ViewDim::D2Array),
+                mips: (1, 1),
+                slices: (1, 2),
+                swizzle: ViewDesc::IDENTITY,
+            };
+            let vref = m.create_layered_target_view(&arr_ref, &vd).expect("vref");
+            let vinl = m.create_layered_target_view(&arr_inl, &vd).expect("vinl");
+            let color = [0.25, 0.75, 0.5, 1.0];
+
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(false));
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &vref, clear: Some(color) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    })],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("mip/slice ref");
+            assert!(m.wait(&done, fence_val, 5000));
+
+            crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(true));
+            let rp_inl = RenderPass {
+                color: vec![ColorTarget { texture: &vinl, clear: Some(color) }],
+                depth: None,
+                draws: vec![],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            };
+            assert!(can_inline_color_clear_mtl4(&rp_inl));
+            fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[Pass::Render(rp_inl)],
+                    signals: &[(&done, fence_val)],
+                },
+            )
+            .expect("mip/slice inl");
+            assert!(m.wait(&done, fence_val, 5000));
+
+            for s in 0..4 {
+                let (r0, p0) = readback_2d(&m, &q, &done, &mut fence_val, &arr_ref, 0, s, 16, 16, 4);
+                let (i0, _) = readback_2d(&m, &q, &done, &mut fence_val, &arr_inl, 0, s, 16, 16, 4);
+                for y in 0..16 {
+                    assert_eq!(&i0[y * p0..y * p0 + 64], &r0[y * p0..y * p0 + 64], "mip0 slice {s}");
+                }
+                let (r1, p1) = readback_2d(&m, &q, &done, &mut fence_val, &arr_ref, 1, s, 8, 8, 4);
+                let (i1, _) = readback_2d(&m, &q, &done, &mut fence_val, &arr_inl, 1, s, 8, 8, 4);
+                for y in 0..8 {
+                    assert_eq!(&i1[y * p1..y * p1 + 32], &r1[y * p1..y * p1 + 32], "mip1 slice {s}");
+                }
+            }
+        }
+
+        // 4. Swizzled view must be rejected for inline compute clearing.
+        {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+            d.render_target = true;
+            d.unordered_access = true;
+            let base = m.create_texture(&d).expect("base");
+            let swz = m
+                .create_texture_view(
+                    &base,
+                    &ViewDesc {
+                        format: Format::Rgba8Unorm,
+                        dim: Some(ViewDim::D2),
+                        mips: (0, 1),
+                        slices: (0, 1),
+                        swizzle: [2, 1, 0, 3],
+                    },
+                )
+                .expect("swizzled view");
+            assert!(swz.meta.swizzled);
+            let rp_swz = RenderPass {
+                color: vec![ColorTarget { texture: &swz, clear: Some([1.0, 0.0, 0.0, 1.0]) }],
+                depth: None,
+                draws: vec![],
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            };
+            assert!(!can_inline_color_clear_mtl4(&rp_swz));
+            assert!(!can_inline_clear_color_rects_mtl4(&swz));
+        }
+    }
+
+    #[test]
+    fn mtl4_inline_clear_with_clear_fold_never_drops_coalesced_clears() {
+        let Some(_env) = Mtl4TestEnv::enter(true, false) else {
+            return;
+        };
+        parallel_submit::set_clear_fold_for_test(Some(true));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        const W: usize = 16;
+        const H: usize = 16;
+        let mk = || {
+            let mut d = TextureDesc::d2(Format::Rgba8Unorm, W, H);
+            d.render_target = true;
+            d.unordered_access = true;
+            let t = m.create_texture(&d).expect("rt");
+            let pitch = 256usize;
+            m.upload_texture(&t, 0, 0, &vec![0xFFu8; pitch * H], pitch, pitch * H);
+            t
+        };
+        let ta = mk();
+        let tb = mk();
+        let tc = mk();
+
+        // Regression for Bug #1: with BAREMETAL_CLEAR_FOLD=1 + BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1,
+        // consecutive same-geometry 0-draw clears must ALL execute (never drop tb or mis-clear ta!).
+        fence_val += 1;
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Render(RenderPass {
+                        color: vec![
+                            ColorTarget { texture: &ta, clear: None },
+                            ColorTarget { texture: &tb, clear: Some([0.0, 1.0, 0.0, 1.0]) },
+                        ],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &tc, clear: Some([0.0, 0.0, 1.0, 1.0]) }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                ],
+                signals: &[(&done, fence_val)],
+            },
+        )
+        .expect("clear fold + inline submit");
+        assert!(m.wait(&done, fence_val, 5000));
+
+        let (oa, pa) = readback_2d(&m, &q, &done, &mut fence_val, &ta, 0, 0, W, H, 4);
+        let (ob, pb) = readback_2d(&m, &q, &done, &mut fence_val, &tb, 0, 0, W, H, 4);
+        let (oc, pc) = readback_2d(&m, &q, &done, &mut fence_val, &tc, 0, 0, W, H, 4);
+        assert_eq!(&oa[0..4], &[255, 255, 255, 255], "ta (clear: None) must stay untouched");
+        assert_eq!(&ob[0..4], &[0, 255, 0, 255], "tb must be cleared green");
+        assert_eq!(&oc[0..4], &[0, 0, 255, 255], "tc must be cleared blue (never dropped!)");
+        let _ = (pa, pb, pc);
+    }
+
+    #[test]
+    fn mtl4_inline_clear_followed_by_indirect_render_pass_reads_cleared_texels() {
+        let Some(_env) = Mtl4TestEnv::enter(true, false) else {
+            return;
+        };
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        // Regression for Bug #2: inline compute clear -> render pass WITH INDIRECT DRAW (running
+        // `dispatch_render_gates_mtl4` on the open compute encoder before `renc` opens) that samples
+        // the cleared texture. Must observe GREEN, never stale MAGENTA!
+        const W: usize = 16;
+        const H: usize = 16;
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, W, H);
+        d.render_target = true;
+        d.unordered_access = true;
+        let tex_atlas = m.create_texture(&d).expect("atlas");
+        let tex_out = m.create_texture(&d).expect("out");
+
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct SampleArgs {
+                texture2d<float, access::read> tex;
+            };
+            vertex float4 v_full(uint id [[vertex_id]]) {
+                float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+                return float4(p, 0.0, 1.0);
+            }
+            fragment float4 f_sample(
+                float4 pos [[position]],
+                constant SampleArgs &a [[buffer(2)]]
+            ) {
+                return a.tex.read(uint2(pos.xy));
+            }
+        "#;
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+            .expect("msl");
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v_full")).as_deref());
+        pd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("f_sample")).as_deref());
+        // SAFETY: color attachment 0 exists.
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipe = RenderPipeline::test_msl(
+            m.dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .expect("pso"),
+        );
+
+        // Indirect draw record: vertex_count=3, instance_count=1, first_vertex=0, first_instance=0.
+        let (ind_buf, ind_ptr) = m.host_buffer(64).expect("ind_buf");
+        let ind_words: [u32; 4] = [3, 1, 0, 0];
+        // SAFETY: freshly allocated 64-byte shared buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ind_words.as_ptr().cast::<u8>(), ind_ptr, 16);
+        }
+
+        let mut frag_root = Vec::with_capacity(8);
+        frag_root.extend_from_slice(&tex_atlas.gpu_id_for_test().to_le_bytes());
+
+        let m3_before = q.m3_submit_epoch();
+        fence_val += 1;
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    // Pass 0: Render encoder fills atlas with MAGENTA (also forces render->compute transition).
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget {
+                            texture: &tex_atlas,
+                            clear: Some([1.0, 0.0, 1.0, 1.0]),
+                        }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    // Pass 1: Inline compute clear overwrites atlas to GREEN.
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget {
+                            texture: &tex_atlas,
+                            clear: Some([0.0, 1.0, 0.0, 1.0]),
+                        }],
+                        depth: None,
+                        draws: vec![],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    // Pass 2: Indirect draw (dispatches gates_pso!) samples atlas into tex_out.
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget {
+                            texture: &tex_out,
+                            clear: Some([1.0, 0.0, 1.0, 1.0]),
+                        }],
+                        depth: None,
+                        draws: vec![Draw {
+                            pipeline: &pipe,
+                            topology: Topology::Triangles,
+                            state: DrawState::default(),
+                            root: RootArgs(frag_root.clone()),
+                            fragment_root: Some(RootArgs(frag_root)),
+                            object_root: None,
+                            heaps: Heaps::default(),
+                            heap_access: HeapAccess::default(),
+                            resources: vec![],
+                            vertex_buffers: vec![],
+                            index_buffer: None,
+                            call: DrawCall::Arrays {
+                                vertex_count: 3,
+                                instance_count: 1,
+                                first_vertex: 0,
+                                first_instance: 0,
+                            },
+                            indirect: Some((&ind_buf, ind_ptr.cast_const())),
+                            count: None,
+                        }],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                ],
+                signals: &[(&done, fence_val)],
+            },
+        )
+        .expect("indirect read submit");
+        assert!(m.wait(&done, fence_val, 5000));
+        assert_eq!(q.m3_submit_epoch(), m3_before, "zero M3 fallbacks");
+
+        let (out, pitch) = readback_2d(&m, &q, &done, &mut fence_val, &tex_out, 0, 0, W, H, 4);
+        for y in 0..H {
+            for x in 0..W {
+                let off = y * pitch + x * 4;
+                assert_eq!(
+                    &out[off..off + 4],
+                    &[0, 255, 0, 255],
+                    "pixel ({x},{y}) after inline clear + indirect render must be GREEN (zero magenta!)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mtl4_tbdr_merge_safe_gpu_parity_draw_merge_clear_fold_and_srv_guard() {
+        let Some(_env) = Mtl4TestEnv::enter(false, false) else {
+            return;
+        };
+        parallel_submit::set_clear_fold_for_test(Some(false));
+        let m = Metal::new().expect("Metal").with_heap_sets();
+        let q = m.create_queue().expect("queue");
+        let done = m.create_fence(0).expect("fence");
+        let mut fence_val = 0u64;
+
+        const W: usize = 16;
+        const H: usize = 16;
+
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v_full(uint id [[vertex_id]]) {
+                float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+                return float4(p, 0.5, 1.0);
+            }
+            fragment float4 f_const(constant float4 &c [[buffer(2)]]) {
+                return c;
+            }
+        "#;
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(src), None)
+            .expect("msl");
+        let make_pso = |with_ds: bool| -> RenderPipeline {
+            let pd = MTLRenderPipelineDescriptor::new();
+            pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("v_full")).as_deref());
+            pd.setFragmentFunction(
+                lib.newFunctionWithName(&NSString::from_str("f_const")).as_deref(),
+            );
+            // SAFETY: color attachment 0 exists.
+            unsafe {
+                pd.colorAttachments()
+                    .objectAtIndexedSubscript(0)
+                    .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            }
+            if with_ds {
+                pd.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float_Stencil8);
+                pd.setStencilAttachmentPixelFormat(MTLPixelFormat::Depth32Float_Stencil8);
+            }
+            RenderPipeline::test_msl(
+                m.dev
+                    .newRenderPipelineStateWithDescriptor_error(&pd)
+                    .expect("pso"),
+            )
+        };
+        let pipe = make_pso(false);
+        let mut pipe_ds = make_pso(true);
+
+        // Stencil-equal-7 test depth-stencil state (proves D32S8 depth-only clear preserves stencil=7!).
+        let dsd = MTLDepthStencilDescriptor::new();
+        dsd.setDepthCompareFunction(MTLCompareFunction::Always);
+        dsd.setDepthWriteEnabled(true);
+        let st = MTLStencilDescriptor::new();
+        st.setStencilCompareFunction(MTLCompareFunction::Equal);
+        st.setStencilFailureOperation(MTLStencilOperation::Keep);
+        st.setDepthFailureOperation(MTLStencilOperation::Keep);
+        st.setDepthStencilPassOperation(MTLStencilOperation::Keep);
+        st.setReadMask(0xFF);
+        st.setWriteMask(0x00);
+        dsd.setFrontFaceStencil(Some(&st));
+        dsd.setBackFaceStencil(Some(&st));
+        pipe_ds.depth = m.dev.newDepthStencilStateWithDescriptor(&dsd);
+        pipe_ds.stencil = true;
+
+        fn mk_scissor_draw<'a>(
+            p: &'a RenderPipeline,
+            rgba: [f32; 4],
+            scissor: [i32; 4],
+            stencil_ref: u32,
+            heap: Option<&'a Heap>,
+            access: HeapAccess<'static>,
+        ) -> Draw<'a, Metal> {
+            let mut v = Vec::with_capacity(16);
+            for f in rgba {
+                v.extend_from_slice(&f.to_le_bytes());
+            }
+            let args = RootArgs(v);
+            Draw {
+                pipeline: p,
+                topology: Topology::Triangles,
+                state: DrawState {
+                    viewport: None,
+                    scissor: Some(scissor),
+                    stencil_ref,
+                    ..DrawState::default()
+                },
+                root: RootArgs(args.0.clone()),
+                fragment_root: Some(args),
+                object_root: None,
+                heaps: Heaps {
+                    resource: heap,
+                    sampler: None,
+                },
+                heap_access: access,
+                resources: vec![],
+                vertex_buffers: vec![],
+                index_buffer: None,
+                call: DrawCall::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                indirect: None,
+                count: None,
+            }
+        }
+
+        // 1. Positive Draw+Draw+Draw merge + Adjacent D32S8 depth-only Clear+Draw fold (ON vs OFF).
+        let run_scenario = |merge_on: bool, fence_val: &mut u64| -> (Vec<u8>, usize, (u64, u64)) {
+            parallel_submit::set_tbdr_merge_safe_for_test(Some(merge_on));
+            let mut cd = TextureDesc::d2(Format::Rgba8Unorm, W, H);
+            cd.render_target = true;
+            let rt = m.create_texture(&cd).expect("rt");
+            let mut dd = TextureDesc::d2(Format::D32FloatS8, W, H);
+            dd.render_target = true;
+            let ds = m.create_texture(&dd).expect("ds");
+
+            let c0 = parallel_submit::tbdr_merge_safe_counts_for_test();
+            *fence_val += 1;
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[
+                        // Seed color black + stencil = 7 (with barrier_before=true on next clear so it doesn't fold here).
+                        Pass::Render(RenderPass {
+                            color: vec![ColorTarget { texture: &rt, clear: Some([0.0, 0.0, 0.0, 1.0]) }],
+                            depth: Some(DepthTarget {
+                                texture: &ds,
+                                clear: Some(0.0),
+                                clear_stencil: Some(7),
+                            }),
+                            draws: vec![],
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                        // 0-draw depth-ONLY clear (preserves stencil=7!) -> folds into Draw A when merge_on!
+                        Pass::Render(RenderPass {
+                            color: vec![],
+                            depth: Some(DepthTarget {
+                                texture: &ds,
+                                clear: Some(1.0),
+                                clear_stencil: None,
+                            }),
+                            draws: vec![],
+                            barrier_before: true,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                        // Draw A: red left half [0..8, 0..16] (stencil == 7 passes only if stencil preserved!).
+                        Pass::Render(RenderPass {
+                            color: vec![ColorTarget { texture: &rt, clear: None }],
+                            depth: Some(DepthTarget {
+                                texture: &ds,
+                                clear: None,
+                                clear_stencil: None,
+                            }),
+                            draws: vec![mk_scissor_draw(
+                                &pipe_ds,
+                                [1.0, 0.0, 0.0, 1.0],
+                                [0, 0, 8, 16],
+                                7,
+                                None,
+                                clean_access(),
+                            )],
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                        // Draw B: green right half [8..16, 0..16] -> merges into Draw A's encoder!
+                        Pass::Render(RenderPass {
+                            color: vec![ColorTarget { texture: &rt, clear: None }],
+                            depth: Some(DepthTarget {
+                                texture: &ds,
+                                clear: None,
+                                clear_stencil: None,
+                            }),
+                            draws: vec![mk_scissor_draw(
+                                &pipe_ds,
+                                [0.0, 1.0, 0.0, 1.0],
+                                [8, 0, 16, 16],
+                                7,
+                                None,
+                                clean_access(),
+                            )],
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                        // Draw C: blue bottom strip [0..16, 12..16] -> merges into same encoder!
+                        Pass::Render(RenderPass {
+                            color: vec![ColorTarget { texture: &rt, clear: None }],
+                            depth: Some(DepthTarget {
+                                texture: &ds,
+                                clear: None,
+                                clear_stencil: None,
+                            }),
+                            draws: vec![mk_scissor_draw(
+                                &pipe_ds,
+                                [0.0, 0.0, 1.0, 1.0],
+                                [0, 12, 16, 16],
+                                7,
+                                None,
+                                clean_access(),
+                            )],
+                            barrier_before: false,
+                            discard_color_mask: 0,
+                            discard_depth: false,
+                        }),
+                    ],
+                    signals: &[(&done, *fence_val)],
+                },
+            )
+            .expect("tbdr merge scenario");
+            assert!(m.wait(&done, *fence_val, 5000));
+            let c1 = parallel_submit::tbdr_merge_safe_counts_for_test();
+            let (out, pitch) = readback_2d(&m, &q, &done, fence_val, &rt, 0, 0, W, H, 4);
+            (out, pitch, (c1.0 - c0.0, c1.1 - c0.1))
+        };
+
+        let (off_px, pitch, off_counts) = run_scenario(false, &mut fence_val);
+        let (on_px, _, on_counts) = run_scenario(true, &mut fence_val);
+        assert_eq!(off_counts, (0, 0), "flag-OFF must be an exact no-op");
+        assert_eq!(on_counts, (2, 1), "flag-ON must fold 1 D32S8 depth clear + merge 2 draw tails");
+        for y in 0..H {
+            assert_eq!(
+                &on_px[y * pitch..y * pitch + W * 4],
+                &off_px[y * pitch..y * pitch + W * 4],
+                "row {y} must match bit-for-bit with BAREMETAL_TBDR_MERGE_SAFE=1"
+            );
+        }
+        // Spot-check that stencil==7 passed (red left, green right, blue bottom).
+        assert_eq!(&on_px[0..4], &[255, 0, 0, 255], "top-left red");
+        assert_eq!(&on_px[8 * 4..9 * 4], &[0, 255, 0, 255], "top-right green");
+        assert_eq!(&on_px[14 * pitch..14 * pitch + 4], &[0, 0, 255, 255], "bottom blue");
+
+        // 2. Negative SRV-read guard: B has rt in its bounded heap range -> MUST NOT merge!
+        parallel_submit::set_tbdr_merge_safe_for_test(Some(true));
+        let mut cd = TextureDesc::d2(Format::Rgba8Unorm, W, H);
+        cd.render_target = true;
+        let rt_srv = m.create_texture(&cd).expect("rt_srv");
+        let heap = m.create_heap(HeapKind::Resource, 16).expect("heap");
+        m.write_texture(&heap, 0, &rt_srv, 0.0);
+        static SRV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let c0 = parallel_submit::tbdr_merge_safe_counts_for_test();
+        fence_val += 1;
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &rt_srv, clear: Some([0.0; 4]) }],
+                        depth: None,
+                        draws: vec![mk_scissor_draw(
+                            &pipe,
+                            [1.0, 0.0, 0.0, 1.0],
+                            [0, 0, 8, 16],
+                            0,
+                            None,
+                            clean_access(),
+                        )],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                    Pass::Render(RenderPass {
+                        color: vec![ColorTarget { texture: &rt_srv, clear: None }],
+                        depth: None,
+                        draws: vec![mk_scissor_draw(
+                            &pipe,
+                            [0.0, 1.0, 0.0, 1.0],
+                            [8, 0, 16, 16],
+                            0,
+                            Some(&heap),
+                            HeapAccess {
+                                buffer_only: false,
+                                ranges: &SRV_RANGE,
+                                ..clean_access()
+                            },
+                        )],
+                        barrier_before: false,
+                        discard_color_mask: 0,
+                        discard_depth: false,
+                    }),
+                ],
+                signals: &[(&done, fence_val)],
+            },
+        )
+        .expect("srv guard submit");
+        assert!(m.wait(&done, fence_val, 5000));
+        let c1 = parallel_submit::tbdr_merge_safe_counts_for_test();
+        assert_eq!(
+            c1.0 - c0.0,
+            0,
+            "B sampling A's color attachment in bounded heap range MUST NOT merge"
+        );
     }
 }

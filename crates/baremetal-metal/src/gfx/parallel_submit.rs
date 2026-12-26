@@ -145,6 +145,13 @@ fn watchdog_atomic_run_end(passes: &[Pass<'_, Metal>], start: usize) -> usize {
     {
         return (target_idx + 1).min(len);
     }
+    if tbdr_merge_safe_enabled()
+        && start + 1 < len
+        && let (Pass::Render(c), Pass::Render(next)) = (&passes[start], &passes[start + 1])
+        && can_fold_adjacent_clear_safe(c, next)
+    {
+        return (start + 2).min(len);
+    }
     if let Pass::Render(rp) = &passes[start]
         && !rp.draws.is_empty()
     {
@@ -152,7 +159,13 @@ fn watchdog_atomic_run_end(passes: &[Pass<'_, Metal>], start: usize) -> usize {
         while end < len {
             match &passes[end] {
                 Pass::Render(next) if is_skippable_noop_render(next) => end += 1,
-                Pass::Render(next) if can_merge_render_passes(rp, next) => end += 1,
+                Pass::Render(next)
+                    if can_merge_render_passes(rp, next)
+                        || (tbdr_merge_safe_enabled()
+                            && can_merge_render_passes_safe(rp, next)) =>
+                {
+                    end += 1;
+                }
                 _ => break,
             }
         }
@@ -1045,6 +1058,25 @@ fn encode_piece_passes<'p>(
             n += 1;
             continue;
         }
+        // Sound adjacent 0-draw Clear + Draw fold under BAREMETAL_TBDR_MERGE_SAFE=1
+        // (when BAREMETAL_CLEAR_FOLD is off).
+        if tbdr_merge_safe_enabled()
+            && !clear_fold_enabled()
+            && n + 1 < range.end
+            && !is_prepared_ambient(ambient_passes, n)
+            && !is_prepared_ambient(ambient_passes, n + 1)
+            && let (Pass::Render(c), Pass::Render(next)) = (&passes[n], &passes[n + 1])
+            && can_fold_adjacent_clear_safe(c, next)
+        {
+            compute_barriers::order_before_pass(order_ref, &passes[n], &mut wave);
+            if c.barrier_before {
+                pending_barrier = true;
+            }
+            folded_clears.push(c);
+            note_tbdr_merge_safe_clear_folded();
+            n += 1;
+            continue;
+        }
         // Dead orphan clear: later full clear of the same attachments before any texture read.
         if clear_fold_enabled()
             && let Pass::Render(c) = &passes[n]
@@ -1255,6 +1287,34 @@ fn encode_piece_passes<'p>(
                             // Tail order_before_pass before the single merged render encoder (blit merge does the same).
                             for i in n + 1..n + consumed {
                                 compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                            }
+                        } else if tbdr_merge_safe_enabled() && !rp.draws.is_empty() {
+                            let mut prev_rp = rp;
+                            while n + consumed < range.end {
+                                if is_prepared_ambient(ambient_passes, n + consumed) {
+                                    break;
+                                }
+                                match &passes[n + consumed] {
+                                    Pass::Render(next)
+                                        if can_merge_render_passes_safe(prev_rp, next) =>
+                                    {
+                                        merged_tail.push(next);
+                                        merged_idxs.push(n + consumed);
+                                        prev_rp = next;
+                                        consumed += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if !merged_tail.is_empty() {
+                                note_tbdr_merge_safe_draw_merged(merged_tail.len() as u64);
+                                for i in n + 1..n + consumed {
+                                    compute_barriers::order_before_pass(
+                                        order_ref,
+                                        &passes[i],
+                                        &mut wave,
+                                    );
+                                }
                             }
                         }
                         let pass_end = n + consumed;
@@ -2711,7 +2771,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn set_clear_fold_for_test(on: Option<bool>) {
+pub(super) fn set_clear_fold_for_test(on: Option<bool>) {
     TEST_CLEAR_FOLD.with(|c| c.set(on));
 }
 
@@ -2867,6 +2927,73 @@ pub(super) fn should_elide_noop_barrier_render(
 fn merge_render_passes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
+}
+
+/// `BAREMETAL_TBDR_MERGE_SAFE=1` (default `0` off — flag-off is an exact no-op):
+/// Sound consecutive same-target render-pass merging (plus adjacent 0-draw `Clear + Draw` fold)
+/// enforcing zero intervening passes, `!B.barrier_before`, identical attachments & sample counts,
+/// no `MTLHeap`/buffer aliasing, zero UAV writes in `A` or `B`, and fail-closed proof that `B`
+/// does not sample any attachment root written by `A` (`srt54558 #307`).
+#[inline]
+pub(super) fn tbdr_merge_safe_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_on) = TEST_TBDR_MERGE_SAFE.with(|c| c.get()) {
+        return override_on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TBDR_MERGE_SAFE").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TBDR_MERGE_SAFE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_tbdr_merge_safe_for_test(on: Option<bool>) -> Option<bool> {
+    TEST_TBDR_MERGE_SAFE.with(|c| c.replace(on))
+}
+
+static TBDR_MERGE_SAFE_DRAWS_MERGED: AtomicU64 = AtomicU64::new(0);
+static TBDR_MERGE_SAFE_CLEARS_FOLDED: AtomicU64 = AtomicU64::new(0);
+static TBDR_MERGE_SAFE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn note_tbdr_merge_safe_draw_merged(count: u64) {
+    if count == 0 {
+        return;
+    }
+    let merged = TBDR_MERGE_SAFE_DRAWS_MERGED.fetch_add(count, AtomicOrdering::Relaxed) + count;
+    let ev = TBDR_MERGE_SAFE_EVENTS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    if ev & 4095 == 0 {
+        tracing::info!(
+            draws_merged = merged,
+            clears_folded = TBDR_MERGE_SAFE_CLEARS_FOLDED.load(AtomicOrdering::Relaxed),
+            "metal: BAREMETAL_TBDR_MERGE_SAFE summary"
+        );
+    }
+}
+
+#[inline]
+pub(super) fn note_tbdr_merge_safe_clear_folded() {
+    let folded = TBDR_MERGE_SAFE_CLEARS_FOLDED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    let ev = TBDR_MERGE_SAFE_EVENTS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    if ev & 4095 == 0 {
+        tracing::info!(
+            draws_merged = TBDR_MERGE_SAFE_DRAWS_MERGED.load(AtomicOrdering::Relaxed),
+            clears_folded = folded,
+            "metal: BAREMETAL_TBDR_MERGE_SAFE summary"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn tbdr_merge_safe_counts_for_test() -> (u64, u64) {
+    (
+        TBDR_MERGE_SAFE_DRAWS_MERGED.load(AtomicOrdering::Relaxed),
+        TBDR_MERGE_SAFE_CLEARS_FOLDED.load(AtomicOrdering::Relaxed),
+    )
 }
 
 fn merge_same_targets_enabled() -> bool {
@@ -3174,7 +3301,12 @@ fn try_hoist_render_gates<'p>(
             continue;
         };
         let rt_size = match head_rp {
-            Some((head, sz)) if can_merge_render_passes(head, rp) => sz,
+            Some((head, sz))
+                if can_merge_render_passes(head, rp)
+                    || (tbdr_merge_safe_enabled() && can_merge_render_passes_safe(head, rp)) =>
+            {
+                sz
+            }
             _ => {
                 let sz = render_pass_rt_size(rp);
                 head_rp = Some((rp, sz));
@@ -3646,12 +3778,25 @@ pub(super) fn adjacent_clear_color_kill_mask(
     let next_area = render_pass_min_area(nrp);
     let fits_next = |t: &Texture| t.meta.width == next_area.0 && t.meta.height == next_area.1;
     for i in 0..rp.color.len() {
-        let ki = attachment_key(rp.color[i].texture);
-        for c in rp.color.iter().skip(i + 1) {
-            if attachment_key(c.texture) == ki && c.texture.target_layers == rp.color[i].texture.target_layers
-            {
-                return 0;
-            }
+        let ri = attachment_key(rp.color[i].texture).0;
+        if rp
+            .color
+            .iter()
+            .skip(i + 1)
+            .any(|c| attachment_key(c.texture).0 == ri)
+        {
+            return 0;
+        }
+    }
+    for i in 0..nrp.color.len() {
+        let ri = attachment_key(nrp.color[i].texture).0;
+        if nrp
+            .color
+            .iter()
+            .skip(i + 1)
+            .any(|c| attachment_key(c.texture).0 == ri)
+        {
+            return 0;
         }
     }
     let mut mask = 0u8;
@@ -4066,9 +4211,15 @@ fn keys_any_aliased(keys: &[ClearedTexKey]) -> bool {
     keys.iter().any(|&(_, _, aliased)| aliased)
 }
 
-/// Fail-closed: any non-buffer-only / texture-capable heap access may sample a cleared RT.
+/// Fail-closed: any non-buffer-only / texture-capable / guest-descriptor heap access may sample a cleared RT.
 fn heap_access_may_touch_textures(access: &crate::backend::HeapAccess<'_>) -> bool {
-    access.writes_textures || access.unbounded_texture_writes() || !access.buffer_only
+    !access.buffer_only
+        || access.writes_textures
+        || access.unbounded_textures
+        || access.unbounded_texture_writes()
+        || access.reads_typed_buffers
+        || access.guest_descriptors
+        || !access.ranges_complete
 }
 
 fn blit_touches_cleared_keys(op: &BlitOp<'_, Metal>, keys: &[ClearedTexKey]) -> bool {
@@ -4576,6 +4727,302 @@ fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
                 && b.clear_stencil.is_none()
         }
         _ => false,
+    }
+}
+
+/// Strict UAV-write predicate for safe TBDR pass merging: rejects ANY buffer UAV, texture UAV,
+/// incomplete range list, or GPU-translated guest descriptor access.
+#[inline]
+pub(super) fn render_pass_writes_uav_strict(rp: &RenderPass<'_, Metal>) -> bool {
+    rp.draws.iter().any(|d| {
+        heap_access_may_write_uav(&d.heap_access)
+            || d.heap_access.writes_textures
+            || d.heap_access.guest_descriptors
+    })
+}
+
+/// True when any two attachments (color-color or color-depth) of `rp` share a root texture.
+fn render_pass_has_duplicate_attachment_root(rp: &RenderPass<'_, Metal>) -> bool {
+    let mut roots = [0usize; 9];
+    let mut len = 0usize;
+    for t in rp
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(rp.depth.iter().map(|d| d.texture))
+    {
+        let root = attachment_key(t).0;
+        if roots[..len].contains(&root) {
+            return true;
+        }
+        if len < roots.len() {
+            roots[len] = root;
+            len += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn push_tex_identity_roots(t: &Texture, out: &mut [usize; 27], len: &mut usize) {
+    for key in [attachment_key(t).0, t.root_ptr, tex_ptr(t) as usize] {
+        if key != 0 && !out[..*len].contains(&key) && *len < out.len() {
+            out[*len] = key;
+            *len += 1;
+        }
+    }
+}
+
+fn collect_render_pass_roots(rp: &RenderPass<'_, Metal>, out: &mut [usize; 27]) -> usize {
+    let mut len = 0usize;
+    for c in &rp.color {
+        push_tex_identity_roots(c.texture, out, &mut len);
+    }
+    if let Some(d) = &rp.depth {
+        push_tex_identity_roots(d.texture, out, &mut len);
+    }
+    len
+}
+
+fn collect_cleared_render_pass_roots(rp: &RenderPass<'_, Metal>, out: &mut [usize; 27]) -> usize {
+    let mut len = 0usize;
+    for c in &rp.color {
+        if c.clear.is_some() {
+            push_tex_identity_roots(c.texture, out, &mut len);
+        }
+    }
+    if let Some(d) = &rp.depth
+        && (d.clear.is_some() || d.clear_stencil.is_some())
+    {
+        push_tex_identity_roots(d.texture, out, &mut len);
+    }
+    len
+}
+
+/// Fail-closed MetalWatch (`srt54558 #307`) check: returns `true` unless every draw in `rp` is
+/// proven NOT to sample any texture whose root is in `written_roots`.
+pub(super) fn render_pass_may_sample_roots(
+    rp: &RenderPass<'_, Metal>,
+    written_roots: &[usize],
+) -> bool {
+    if written_roots.is_empty() {
+        return false;
+    }
+    for d in &rp.draws {
+        let a = &d.heap_access;
+        // 1. DXIL-proven buffer-only draw with complete ranges and zero texture/typed-buffer access.
+        if a.buffer_only
+            && !a.writes_textures
+            && !a.unbounded_textures
+            && !a.unbounded_texture_writes()
+            && !a.reads_typed_buffers
+            && !a.guest_descriptors
+            && a.ranges_complete
+        {
+            continue;
+        }
+        // 2. GPU-translated guest descriptors: CPU heap tables cannot see runtime slots -> fail closed.
+        if a.guest_descriptors {
+            return true;
+        }
+        // 3. No resource descriptor heap bound: shaders cannot sample any SRV texture.
+        let Some(heap) = d.heaps.resource else {
+            continue;
+        };
+        // 4. Shallow-snapshot heap (async worker without precomputed plan): fail closed.
+        if !heap.is_live() {
+            return true;
+        }
+        // 5. Whole-heap absence: none of `written_roots` exist in any live slot of `heap`.
+        if !heap.contains_any_alloc_key(written_roots) {
+            continue;
+        }
+        // 6. Statically bounded texture reads: inspect only the draw's exact descriptor ranges.
+        if a.ranges_complete && (a.all_stages == 0 || !a.unbounded_textures) {
+            if a.ranges
+                .iter()
+                .any(|r| heap.range_hits_any_alloc_key(r.start, r.end, written_roots))
+            {
+                return true;
+            }
+            continue;
+        }
+        // 7. Unbounded/bindless texture read with a written attachment root present in `heap` -> fail closed.
+        return true;
+    }
+    false
+}
+
+/// 100%-sound consecutive same-target render-pass merge predicate (`BAREMETAL_TBDR_MERGE_SAFE=1`):
+/// - Both `first` and `next` have draws and at least one attachment (never merges targetless passes).
+/// - `!next.barrier_before`.
+/// - Exact same color attachments (root, mip, slice, format, type, sample count, dimensions, target_layers)
+///   and exact same depth/stencil attachment; `next` has `Load` on every attachment (no `Clear`, no discard).
+/// - Zero `MTLHeap`-placed or buffer-backed attachments (no hidden memory aliasing).
+/// - Zero duplicate attachment roots.
+/// - Neither `first` nor `next` writes any UAV (eliminates RAW/WAW/WAR and `ExecuteIndirect` deps).
+/// - `next` is proven NOT to sample any attachment root written by `first` (`srt54558 #307`).
+pub(super) fn can_merge_render_passes_safe(
+    first: &RenderPass<'_, Metal>,
+    next: &RenderPass<'_, Metal>,
+) -> bool {
+    if first.draws.is_empty()
+        || next.draws.is_empty()
+        || (first.color.is_empty() && first.depth.is_none())
+        || next.barrier_before
+        || next.discard_color_mask != 0
+        || next.discard_depth
+        || first.color.len() != next.color.len()
+        || first.color.len() > 8
+    {
+        return false;
+    }
+    let att_eq = |a: &Texture, b: &Texture| {
+        same_attachment_tex(a, b)
+            && a.meta.sample_count == b.meta.sample_count
+            && a.meta.width == b.meta.width
+            && a.meta.height == b.meta.height
+            && !tex_may_alias_buffer_or_heap(a)
+            && !tex_may_alias_buffer_or_heap(b)
+    };
+    if !first
+        .color
+        .iter()
+        .zip(&next.color)
+        .all(|(a, b)| b.clear.is_none() && att_eq(a.texture, b.texture))
+    {
+        return false;
+    }
+    match (&first.depth, &next.depth) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            if b.clear.is_some() || b.clear_stencil.is_some() || !att_eq(a.texture, b.texture) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    if render_pass_has_duplicate_attachment_root(first)
+        || render_pass_writes_uav_strict(first)
+        || render_pass_writes_uav_strict(next)
+    {
+        return false;
+    }
+    let mut a_roots = [0usize; 27];
+    let n_roots = collect_render_pass_roots(first, &mut a_roots);
+    !render_pass_may_sample_roots(next, &a_roots[..n_roots])
+}
+
+/// 100%-sound adjacent `Render(0 draws, Clear)` + `Render(draws, Load)` fold predicate
+/// (`BAREMETAL_TBDR_MERGE_SAFE=1`): respects full-slice rect legality, `D32S8` depth-vs-stencil
+/// plane separation, zero `MTLHeap`/buffer aliasing, and fail-closed proof that `next` does NOT
+/// sample any cleared attachment via SRV (tile-memory `LoadAction::Clear` is invisible to SRVs).
+pub(super) fn can_fold_adjacent_clear_safe(
+    clear: &RenderPass<'_, Metal>,
+    next: &RenderPass<'_, Metal>,
+) -> bool {
+    if !is_clear_only_render(clear)
+        || next.draws.is_empty()
+        || next.barrier_before
+        || !clear_fold_compatible(clear, next)
+        || render_pass_has_duplicate_attachment_root(clear)
+        || render_pass_has_duplicate_attachment_root(next)
+    {
+        return false;
+    }
+    let any_aliasable = |rp: &RenderPass<'_, Metal>| {
+        rp.color.iter().any(|c| tex_may_alias_buffer_or_heap(c.texture))
+            || rp
+                .depth
+                .as_ref()
+                .is_some_and(|d| tex_may_alias_buffer_or_heap(d.texture))
+    };
+    if any_aliasable(clear) || any_aliasable(next) {
+        return false;
+    }
+    let mut cleared_roots = [0usize; 27];
+    let n_roots = collect_cleared_render_pass_roots(clear, &mut cleared_roots);
+    !render_pass_may_sample_roots(next, &cleared_roots[..n_roots])
+}
+
+/// Precomputed per-submission safe TBDR render-pass merge & adjacent-clear fold plan.
+/// Computed against live `Heap`s on `TITLE` (so async Metal 4 worker threads get the exact same
+/// live-heap SRV proof without cloning descriptor heaps).
+#[derive(Default)]
+pub(super) struct SafeTbdrMergePlan {
+    /// For a head draw pass `i`, `draw_merge_end[i] > i + 1` gives the exclusive end of its
+    /// sound merged draw run (`i..draw_merge_end[i]`). `0` otherwise.
+    pub(super) draw_merge_end: Vec<usize>,
+    /// For a draw pass `j`, `folded_clear_from[j] = Some(i)` when adjacent 0-draw clear `i`
+    /// (`i + 1 == j`) is soundly folded into `j`'s `LoadAction::Clear`.
+    pub(super) folded_clear_from: Vec<Option<usize>>,
+    /// True for any pass index `i` consumed as an adjacent folded clear (`folded_clear_from[i+1] == Some(i)`).
+    pub(super) clear_folded_away: Vec<bool>,
+}
+
+impl SafeTbdrMergePlan {
+    pub(super) fn plan(passes: &[Pass<'_, Metal>], allow_adjacent_clear_fold: bool) -> Self {
+        let n = passes.len();
+        let mut plan = Self {
+            draw_merge_end: vec![0; n],
+            folded_clear_from: vec![None; n],
+            clear_folded_away: vec![false; n],
+        };
+        if n < 2 {
+            return plan;
+        }
+        // 1. Adjacent 0-draw Clear(i) + Draw(i + 1) folds (when BAREMETAL_CLEAR_FOLD is off).
+        if allow_adjacent_clear_fold {
+            for i in 0..(n - 1) {
+                if let (Pass::Render(c), Pass::Render(next)) = (&passes[i], &passes[i + 1])
+                    && can_fold_adjacent_clear_safe(c, next)
+                {
+                    plan.clear_folded_away[i] = true;
+                    plan.folded_clear_from[i + 1] = Some(i);
+                }
+            }
+        }
+        // 2. Consecutive same-target Draw(i) + Draw(i + 1) + ... runs.
+        let mut i = 0usize;
+        while i < n {
+            if plan.clear_folded_away[i] {
+                i += 1;
+                continue;
+            }
+            if let Pass::Render(first) = &passes[i]
+                && !first.draws.is_empty()
+            {
+                let mut end = i + 1;
+                let mut prev = first;
+                while end < n {
+                    if plan.clear_folded_away[end] {
+                        break;
+                    }
+                    match &passes[end] {
+                        Pass::Render(next) if can_merge_render_passes_safe(prev, next) => {
+                            prev = next;
+                            end += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if end > i + 1 {
+                    plan.draw_merge_end[i] = end;
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        plan
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        !self.clear_folded_away.iter().any(|&b| b)
+            && !self.draw_merge_end.iter().any(|&e| e > 0)
     }
 }
 
@@ -9391,6 +9838,564 @@ mod cb_budget_tests {
             "direct-only pass must not allocate gates Vec"
         );
         assert!(recs.is_empty() && recs.capacity() == 0);
+    }
+}
+
+#[cfg(test)]
+mod tbdr_merge_safe_tests {
+    use super::{
+        can_fold_adjacent_clear_safe, can_merge_render_passes_safe, set_tbdr_merge_safe_for_test,
+        tbdr_merge_safe_enabled, Heap, Metal, RenderPipeline, SafeTbdrMergePlan, Texture,
+    };
+    use baremetal_backend::backend::{HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FRAGMENT};
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, HeapKind, Pass, RenderPass,
+        ResourceBackend as _, TexDim, TextureDesc, Topology, ViewDesc, ViewDim,
+    };
+    use objc2_foundation::NSString;
+    use objc2_metal::{
+        MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLLibrary, MTLPixelFormat,
+        MTLRenderPipelineDescriptor, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+        MTLTextureUsage,
+    };
+
+    fn test_pipe(m: &Metal) -> RenderPipeline {
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    vertex float4 v(uint id [[vertex_id]]) { return float4(0.0, 0.0, 0.0, 1.0); }
+                    fragment float4 f() { return float4(1.0); }
+                "#,
+                ),
+                None,
+            )
+            .unwrap();
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(Some(&lib.newFunctionWithName(&NSString::from_str("v")).unwrap()));
+        pd.setFragmentFunction(Some(&lib.newFunctionWithName(&NSString::from_str("f")).unwrap()));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        RenderPipeline::test_msl(m.dev.newRenderPipelineStateWithDescriptor_error(&pd).unwrap())
+    }
+
+    fn clean_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn mk_draw<'a>(
+        pipe: &'a RenderPipeline,
+        heap: Option<&'a Heap>,
+        access: HeapAccess<'a>,
+    ) -> Draw<'a, Metal> {
+        Draw {
+            pipeline: pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps {
+                resource: heap,
+                sampler: None,
+            },
+            heap_access: access,
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }
+    }
+
+    fn mk_rt(m: &Metal, fmt: Format, w: usize, h: usize) -> Texture {
+        let mut d = TextureDesc::d2(fmt, w, h);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    #[test]
+    fn flag_defaults_off_and_test_override_toggles_cleanly() {
+        let prev = set_tbdr_merge_safe_for_test(Some(false));
+        assert!(!tbdr_merge_safe_enabled());
+        set_tbdr_merge_safe_for_test(Some(true));
+        assert!(tbdr_merge_safe_enabled());
+        set_tbdr_merge_safe_for_test(prev);
+    }
+
+    #[test]
+    fn safe_merge_allows_identical_uav_free_non_sampling_passes_and_sibling_views() {
+        let m = Metal::new().expect("Metal");
+        let rt = mk_rt(&m, Format::Rgba8Unorm, 16, 16);
+        let other = mk_rt(&m, Format::Rgba8Unorm, 16, 16);
+        let ds = mk_rt(&m, Format::D32FloatS8, 16, 16);
+        let pipe = test_pipe(&m);
+
+        let rt_view = m
+            .create_texture_view(
+                &rt,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2),
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+
+        let heap = m.create_heap(HeapKind::Resource, 32).unwrap();
+        // Slot 0 holds unrelated `other` (NOT `rt` or `ds`); slot 4 holds `rt`.
+        m.write_texture(&heap, 0, &other, 0.0);
+        m.write_texture(&heap, 4, &rt, 0.0);
+
+        static SLOT0_ONLY: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 2,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let bounded_other_srv = HeapAccess {
+            buffer_only: false,
+            ranges: &SLOT0_ONLY,
+            ..clean_access()
+        };
+
+        let a = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: Some([0.0; 4]) }],
+            depth: Some(DepthTarget { texture: &ds, clear: Some(1.0), clear_stencil: Some(0) }),
+            draws: vec![mk_draw(&pipe, Some(&heap), bounded_other_srv)],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let b = RenderPass {
+            color: vec![ColorTarget { texture: &rt_view, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, Some(&heap), bounded_other_srv)],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(
+            can_merge_render_passes_safe(&a, &b),
+            "identical sibling views with bounded non-overlapping SRVs and zero UAVs must merge"
+        );
+
+        // Whole-heap absence: even unbounded bindless texture read is safe when A's roots are not in heap.
+        let disjoint_heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+        m.write_texture(&disjoint_heap, 0, &other, 0.0);
+        let bindless_read = HeapAccess {
+            all_stages: STAGE_FRAGMENT,
+            buffer_only: false,
+            unbounded_textures: true,
+            ..clean_access()
+        };
+        let b_bindless = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, Some(&disjoint_heap), bindless_read)],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(
+            can_merge_render_passes_safe(&a, &b_bindless),
+            "bindless heap that contains none of A's attachment roots is safe to merge"
+        );
+    }
+
+    #[test]
+    fn safe_merge_blocks_every_unsafe_condition() {
+        let m = Metal::new().expect("Metal");
+        let rt = mk_rt(&m, Format::Rgba8Unorm, 16, 16);
+        let ds = mk_rt(&m, Format::D32FloatS8, 16, 16);
+        let pipe = test_pipe(&m);
+
+        let heap = m.create_heap(HeapKind::Resource, 32).unwrap();
+        m.write_texture(&heap, 3, &rt, 0.0);
+        m.write_texture(&heap, 5, &ds, 0.0);
+
+        let base_a = || RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let base_b = || RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(can_merge_render_passes_safe(&base_a(), &base_b()), "control must merge");
+
+        // 1. B.barrier_before == true -> blocked.
+        let mut b_barrier = base_b();
+        b_barrier.barrier_before = true;
+        assert!(!can_merge_render_passes_safe(&base_a(), &b_barrier), "barrier_before must block");
+
+        // 2. B clears color, depth, or stencil, or discards -> blocked.
+        let mut b_clr_c = base_b();
+        b_clr_c.color[0].clear = Some([0.0; 4]);
+        assert!(!can_merge_render_passes_safe(&base_a(), &b_clr_c), "color clear on B must block");
+
+        let mut b_clr_d = base_b();
+        b_clr_d.depth.as_mut().unwrap().clear = Some(1.0);
+        assert!(!can_merge_render_passes_safe(&base_a(), &b_clr_d), "depth clear on B must block");
+
+        let mut b_clr_s = base_b();
+        b_clr_s.depth.as_mut().unwrap().clear_stencil = Some(0);
+        assert!(!can_merge_render_passes_safe(&base_a(), &b_clr_s), "stencil clear on B must block");
+
+        let mut b_disc = base_b();
+        b_disc.discard_color_mask = 1;
+        assert!(!can_merge_render_passes_safe(&base_a(), &b_disc), "discard on B must block");
+
+        // 3. A writes fragment UAV -> blocked; B writes UAV (WAR hazard) -> blocked.
+        static UAV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let uav_access = HeapAccess {
+            ranges: &UAV_RANGE,
+            ..clean_access()
+        };
+        let mut a_uav = base_a();
+        a_uav.draws[0].heap_access = uav_access;
+        assert!(!can_merge_render_passes_safe(&a_uav, &base_b()), "A UAV write must block");
+        let mut b_uav = base_b();
+        b_uav.draws[0].heap_access = uav_access;
+        assert!(!can_merge_render_passes_safe(&base_a(), &b_uav), "B UAV write must block (WAR)");
+
+        // 4. srt54558 #307: B samples A's color OR depth attachment via SRV -> blocked!
+        static COLOR_SRV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 2,
+            end: 4,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        static DEPTH_SRV_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let mut b_reads_color = base_b();
+        b_reads_color.draws[0] = mk_draw(
+            &pipe,
+            Some(&heap),
+            HeapAccess {
+                buffer_only: false,
+                ranges: &COLOR_SRV_RANGE,
+                ..clean_access()
+            },
+        );
+        assert!(
+            !can_merge_render_passes_safe(&base_a(), &b_reads_color),
+            "B sampling A's color attachment must block (MetalWatch #307)"
+        );
+
+        let mut b_reads_depth = base_b();
+        b_reads_depth.draws[0] = mk_draw(
+            &pipe,
+            Some(&heap),
+            HeapAccess {
+                buffer_only: false,
+                ranges: &DEPTH_SRV_RANGE,
+                ..clean_access()
+            },
+        );
+        assert!(
+            !can_merge_render_passes_safe(&base_a(), &b_reads_depth),
+            "B sampling A's depth attachment must block (MetalWatch #307)"
+        );
+
+        // 5. Unbounded bindless texture read when A's root IS in heap -> fail-closed blocked!
+        let mut b_bindless_hit = base_b();
+        b_bindless_hit.draws[0] = mk_draw(
+            &pipe,
+            Some(&heap),
+            HeapAccess {
+                all_stages: STAGE_FRAGMENT,
+                buffer_only: false,
+                unbounded_textures: true,
+                ..clean_access()
+            },
+        );
+        assert!(
+            !can_merge_render_passes_safe(&base_a(), &b_bindless_hit),
+            "bindless texture read with A's root in heap must fail closed"
+        );
+
+        // 6. Shallow-snapshot heap -> fail-closed blocked!
+        let snap = heap.shallow_snapshot();
+        let mut b_snap = base_b();
+        b_snap.draws[0] = mk_draw(
+            &pipe,
+            Some(&snap),
+            HeapAccess {
+                buffer_only: false,
+                ranges: &[],
+                ..clean_access()
+            },
+        );
+        assert!(
+            !can_merge_render_passes_safe(&base_a(), &b_snap),
+            "shallow snapshot heap without live slot tables must fail closed"
+        );
+
+        // 7. Targetless passes -> blocked!
+        let tless_a = RenderPass {
+            color: vec![],
+            depth: None,
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let tless_b = RenderPass {
+            color: vec![],
+            depth: None,
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(!can_merge_render_passes_safe(&tless_a, &tless_b), "targetless must never merge");
+
+        // 8. MTLHeap-placed attachment -> blocked!
+        let hd = MTLHeapDescriptor::new();
+        hd.setSize(4 * 1024 * 1024);
+        hd.setStorageMode(MTLStorageMode::Private);
+        hd.setType(MTLHeapType::Automatic);
+        if let Some(mtl_heap) = m.dev.newHeapWithDescriptor(&hd) {
+            let td = MTLTextureDescriptor::new();
+            td.setTextureType(MTLTextureType::Type2D);
+            td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            td.setStorageMode(MTLStorageMode::Private);
+            td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            // SAFETY: valid 16x16 texture dimensions.
+            unsafe {
+                td.setWidth(16);
+                td.setHeight(16);
+            }
+            if let Some(placed) = mtl_heap.newTextureWithDescriptor(&td) {
+                let ht = Texture::from_raw_for_test(placed, Format::Rgba8Unorm);
+                let ha = RenderPass {
+                    color: vec![ColorTarget { texture: &ht, clear: None }],
+                    depth: None,
+                    draws: vec![mk_draw(&pipe, None, clean_access())],
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                };
+                let hb = RenderPass {
+                    color: vec![ColorTarget { texture: &ht, clear: None }],
+                    depth: None,
+                    draws: vec![mk_draw(&pipe, None, clean_access())],
+                    barrier_before: false,
+                    discard_color_mask: 0,
+                    discard_depth: false,
+                };
+                assert!(
+                    !can_merge_render_passes_safe(&ha, &hb),
+                    "MTLHeap-placed attachment must block safe merge"
+                );
+            }
+        }
+
+        // 9. Mismatched mip / array slice -> blocked!
+        let mut ad = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        ad.dim = TexDim::D2Array;
+        ad.depth_or_layers = 2;
+        ad.render_target = true;
+        let arr = m.create_texture(&ad).unwrap();
+        let s0 = m
+            .create_texture_view(
+                &arr,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2),
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        let s1 = m
+            .create_texture_view(
+                &arr,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Some(ViewDim::D2),
+                    mips: (0, 1),
+                    slices: (1, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        let pa = RenderPass {
+            color: vec![ColorTarget { texture: &s0, clear: None }],
+            depth: None,
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let pb = RenderPass {
+            color: vec![ColorTarget { texture: &s1, clear: None }],
+            depth: None,
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(!can_merge_render_passes_safe(&pa, &pb), "different array slice must block");
+
+        // 10. Intervening Blit/Compute stops SafeTbdrMergePlan::plan!
+        let seq = [
+            Pass::Render(base_a()),
+            Pass::Blit(vec![]),
+            Pass::Render(base_b()),
+        ];
+        let plan = SafeTbdrMergePlan::plan(&seq, true);
+        assert!(plan.is_empty(), "intervening blit must prevent merging");
+    }
+
+    #[test]
+    fn safe_adjacent_clear_fold_respects_d32s8_planes_full_area_and_srv_reads() {
+        let m = Metal::new().expect("Metal");
+        let rt = mk_rt(&m, Format::Rgba8Unorm, 16, 16);
+        let small = mk_rt(&m, Format::Rgba8Unorm, 8, 8);
+        let ds = mk_rt(&m, Format::D32FloatS8, 16, 16);
+        let pipe = test_pipe(&m);
+
+        // Positive: 0-draw depth-only clear on D32S8 followed by draw loading depth+stencil.
+        let clear_d = RenderPass {
+            color: vec![],
+            depth: Some(DepthTarget { texture: &ds, clear: Some(1.0), clear_stencil: None }),
+            draws: vec![],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let draw_ds = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(
+            can_fold_adjacent_clear_safe(&clear_d, &draw_ds),
+            "full-extent D32S8 depth-only clear folds into adjacent draw preserving stencil"
+        );
+
+        // Negative: clipped render area (small 8x8 co-bound on draw) -> blocked!
+        let draw_clipped = RenderPass {
+            color: vec![ColorTarget { texture: &small, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(
+            !can_fold_adjacent_clear_safe(&clear_d, &draw_clipped),
+            "smaller co-bound attachment clips render area -> must NOT fold clear"
+        );
+
+        // Negative: draw samples the cleared depth texture via SRV -> blocked!
+        let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+        m.write_texture(&heap, 0, &ds, 0.0);
+        static DS_RANGE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let draw_reads_ds = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(
+                &pipe,
+                Some(&heap),
+                HeapAccess {
+                    buffer_only: false,
+                    ranges: &DS_RANGE,
+                    ..clean_access()
+                },
+            )],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(
+            !can_fold_adjacent_clear_safe(&clear_d, &draw_reads_ds),
+            "next pass sampling cleared attachment via SRV must block clear fold"
+        );
+
+        // Plan test: [Clear(0), Draw(1), Draw(2)] folds 0->1 AND merges 1+2 into one encoder!
+        let draw_ds2 = RenderPass {
+            color: vec![ColorTarget { texture: &rt, clear: None }],
+            depth: Some(DepthTarget { texture: &ds, clear: None, clear_stencil: None }),
+            draws: vec![mk_draw(&pipe, None, clean_access())],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let passes = [
+            Pass::Render(clear_d),
+            Pass::Render(draw_ds),
+            Pass::Render(draw_ds2),
+        ];
+        let plan = SafeTbdrMergePlan::plan(&passes, true);
+        assert!(plan.clear_folded_away[0]);
+        assert_eq!(plan.folded_clear_from[1], Some(0));
+        assert_eq!(plan.draw_merge_end[1], 3);
     }
 }
 
