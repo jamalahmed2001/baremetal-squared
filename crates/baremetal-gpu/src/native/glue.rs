@@ -4643,6 +4643,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
 fn present_now(queue: usize, keys: &[usize]) {
     baremetal_metal::gfx::async_encode::drain();
     fence_access::prepare_queue(queue);
+    // Put-off refusals are not cached: a later draw retries, so the hole is one presented frame.
+    arm_put_off_present_hold();
     let mut prepared = prepare_deferred_offlock();
     let shown = with_title_draining_kind(Metric::HoldOther, &mut prepared, |t| {
         super::ic_trace::present(t);
@@ -6290,12 +6292,40 @@ static DROP_TOTALS: Mutex<Vec<(&'static str, &'static str, u64)>> = Mutex::new(V
 /// in `no_pipeline`: `no_pipeline - put_off` is what refusals cost.
 static PUT_OFF_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Put-off draws since the last present: a later guest draw retries, so the hole is one frame.
+static PUT_OFF_SINCE_PRESENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_put_off_draws(n: u64) {
+    PUT_OFF_DRAWS.fetch_add(n, Ordering::Relaxed);
+    PUT_OFF_SINCE_PRESENT.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Arms present to hold the previous complete frame when this tick dropped a put-off draw.
+fn arm_put_off_present_hold() {
+    if PUT_OFF_SINCE_PRESENT.swap(0, Ordering::Relaxed) > 0 {
+        baremetal_metal::present::hold_previous_complete_frame();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn put_off_since_present_arms_hold_once_then_clears() {
+    let _ = PUT_OFF_SINCE_PRESENT.swap(0, Ordering::Relaxed);
+    note_put_off_draws(2);
+    assert_eq!(PUT_OFF_SINCE_PRESENT.load(Ordering::Relaxed), 2);
+    arm_put_off_present_hold();
+    assert_eq!(PUT_OFF_SINCE_PRESENT.load(Ordering::Relaxed), 0);
+    // A complete tick leaves the hold disarmed.
+    arm_put_off_present_hold();
+    assert_eq!(PUT_OFF_SINCE_PRESENT.load(Ordering::Relaxed), 0);
+}
+
 /// [`dropped`] work `what` whose pipeline is missing for reason `why` (a [`why`] constant):
 /// warned the first time for each pair, and counted by pair.
 pub(super) fn dropped_for(what: &'static str, why: &'static str) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
     if why::is_put_off(why) {
-        PUT_OFF_DRAWS.fetch_add(1, Ordering::Relaxed);
+        note_put_off_draws(1);
     }
     let reason = if why.is_empty() { what } else { why };
     if pass_on() {
@@ -8094,7 +8124,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 Pipe::Refused(reason) => {
                     pipeline_trace::record(Work::Mesh, Skip::from_reason(reason), n);
                     if why::is_put_off(reason) {
-                        PUT_OFF_DRAWS.fetch_add(records, Ordering::Relaxed);
+                        note_put_off_draws(records);
                     }
                     MeshRefusal::NoPipeline
                 }
