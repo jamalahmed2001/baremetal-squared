@@ -354,6 +354,34 @@ pub(crate) static BAKE_DISPATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 
 /// `!covered && !evicted`) never flood warnings or starve real `still_null` warnings.
 static BAKE_WARN_FAIL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static BAKE_WARN_REVIVAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Heap slots a bake ensure hid because the named texture still needs its first upload
+/// (`uploads == 0`). Counter for the bake-race hole: a draw must not sample that slot until
+/// sync uploads and `remirror_shown` restore it (`BAKE_UNBAKED_HIDDEN`).
+pub(crate) static BAKE_UNBAKED_HIDDEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Hide unbaked heap slots before a draw can sample them. Off unless
+/// `BAREMETAL_BAKE_HIDE_UNBAKED=1` or `BAREMETAL_UPLOADS_ASYNC=1` (async uploads race encode).
+pub(super) fn bake_hide_unbaked() -> bool {
+    #[cfg(test)]
+    if HIDE_UNBAKED_FORCE.with(|f| f.get()) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        baremetal_core::env_on("BAREMETAL_BAKE_HIDE_UNBAKED")
+            || baremetal_core::env_on("BAREMETAL_UPLOADS_ASYNC")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static HIDE_UNBAKED_FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn force_hide_unbaked(on: bool) {
+    HIDE_UNBAKED_FORCE.with(|f| f.set(on));
+}
 
 /// Whether an unshown bindless slot resolved by `ensure_sources` represents a genuine anomaly
 /// (`WARN`) rather than routine first-sight / slot-reuse bindless mirroring (`DEBUG`).
@@ -6629,6 +6657,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let _ = self.ensure_unshown_source(
                     heap, index, key, placed, mir, shows_key, pipeline, work, &mut found,
                 );
+            } else if bake_hide_unbaked() && self.owner_needs_first_upload(key) {
+                // Already mirrored while still unbaked (realize + remirror / prior ensure): hide.
+                would_change = true;
+                self.hide_unbaked_heap_slot(heap, index, key, work);
+                found.null += 1;
+                found.still_null += 1;
+                work.counters()[2].fetch_add(1, Relaxed);
             }
             let owner = self.owner_of(key);
             let owner = self.sharing_object(owner).unwrap_or(owner);
@@ -6651,7 +6686,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if queue_upload
                 && placed.is_some_and(|(pa, _)| self.overlaps_live_gpu_written(owner, pa, owner_size))
             {
+                // Do not CPU-upload title memory over a live GPU target.
                 queue_upload = false;
+                self.unloaded.remove(&owner);
             }
             if queue_upload {
                 would_change = true;
@@ -6975,6 +7012,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     self.ensure_unshown_source(
                         heap, index, key, placed, mir, shows_key, pipeline, work, &mut found,
                     )
+                } else if bake_hide_unbaked() && self.owner_needs_first_upload(key) {
+                    self.hide_unbaked_heap_slot(heap, index, key, work);
+                    found.null += 1;
+                    found.still_null += 1;
+                    work.counters()[2].fetch_add(1, Relaxed);
+                    false
                 } else {
                     true
                 };
@@ -7002,6 +7045,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     })
                 {
                     queue_upload = false;
+                    self.unloaded.remove(&owner);
                 }
                 if queue_upload && self.unloaded.insert(owner) {
                     found.not_uploaded += 1;
@@ -7111,6 +7155,40 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         Some((live_rec, mir2, new_key, new_placed))
     }
 
+    /// Whether `key`'s owning tracked texture still needs its first title-memory upload
+    /// before a draw may sample it (not an RT, depth, or GPU-written surface).
+    fn owner_needs_first_upload(&self, key: usize) -> bool {
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+        self.textures.get(&owner).is_some_and(|t| {
+            t.uploads == 0
+                && !t.info.render_target()
+                && !t.gpu_written
+                && t.info.desc().is_none_or(|d| !d.format.is_depth())
+        })
+    }
+
+    /// Hide heap slots naming `key` so a draw cannot sample an unbaked texture. Slots move to
+    /// `gone` so [`NativeHost::remirror_shown`] restores them after the first upload; the
+    /// backend entry is cleared too (host `shows` alone left the Metal descriptor live).
+    fn hide_unbaked_heap_slot(&mut self, heap: &NativeHeap<B>, index: usize, key: usize, work: Work) {
+        let mut indices = if heap.shows_at(index) == Some(key) {
+            heap.take_entries(key)
+        } else {
+            Vec::new()
+        };
+        if !indices.contains(&index) {
+            heap.shows(index, None);
+            indices.push(index);
+        }
+        for i in indices {
+            heap.mirrored.borrow_mut().remove(&i);
+            heap.pending_mirror.borrow_mut().remove(&i);
+            heap.invalidate_page_watch_slot(i);
+            self.host.backend.clear_entry(&heap.heap, i);
+        }
+        BAKE_UNBAKED_HIDDEN[usize::from(work == Work::Dispatches)].fetch_add(1, Relaxed);
+    }
+
     /// Realizes and mirrors an unshown bindless texture slot before a draw or dispatch runs,
     /// shared by both `FastMode::On` and `FastMode::Off`/`Verify` paths.
     #[allow(clippy::too_many_arguments)]
@@ -7143,19 +7221,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         } else {
             self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
         };
-        // Fail closed: never leave a blank remade slot for the draw to sample when texels
-        // cannot be uploaded this submission (e.g. overlap with a live GPU-written target).
-        if now {
-            let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
-            let needs_upload = self.textures.get(&owner).is_some_and(|t| {
-                t.uploads == 0
-                    && !t.info.render_target()
-                    && !t.gpu_written
-                    && t.info.desc().is_none_or(|d| !d.format.is_depth())
-            });
-            if needs_upload && !self.unloaded.contains(&owner) {
-                heap.shows(index, None);
+        // Fail closed when gated on: never leave an unbaked slot for the draw to sample.
+        // `realize` already queues `unloaded`, so flicker2's `!unloaded.contains` gate never hid
+        // the common path (bake race under `BAREMETAL_UPLOADS_ASYNC`). Off: that narrower hide.
+        if now && self.owner_needs_first_upload(key) {
+            if bake_hide_unbaked() {
+                self.hide_unbaked_heap_slot(heap, index, key, work);
                 now = false;
+            } else {
+                let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+                if !self.unloaded.contains(&owner) {
+                    heap.shows(index, None);
+                    now = false;
+                }
             }
         }
         found.made += usize::from(now);
@@ -10834,5 +10912,98 @@ mod tests {
         crate::descriptor::forget(key);
         crate::descriptor::forget(idle);
         let _ = (memory, slots, idle_mem);
+    }
+
+    /// A heap-indexed draw must not sample a texture whose first upload has not finished:
+    /// ensure hides the slot (`BAKE_UNBAKED_HIDDEN` / `still_null`) while `unloaded` waits for
+    /// sync; after uploads and `remirror_shown` the slot is shown again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn heap_indexed_draw_never_samples_unbaked_texture() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use std::sync::Arc;
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                force_hide_unbaked(false);
+            }
+        }
+        force_hide_unbaked(true);
+        let _reset = Reset;
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let memory = vec![0x5au8; 4096];
+        let tex = crate::resource::test_texture_at(memory.as_ptr() as u64, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = tex as usize;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 16,
+            height: 16,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        t.texture_created(
+            key,
+            crate::native::textures::TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 16,
+                height: 16,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: memory.as_ptr(),
+                size: memory.len().min(4096),
+            },
+        );
+        assert!(t.realize(key));
+        assert_eq!(t.textures[&key].uploads, 0);
+        assert!(t.unloaded.contains(&key), "realize queues first upload (frame waits via unloaded)");
+
+        let slots = [0u32; 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+        crate::descriptor::record(start, View::Shader(key, None));
+        // Pre-mirror while unbaked: the hole flicker2's `!unloaded.contains` gate left open.
+        assert!(t.host.mirror(start).unwrap());
+        assert_eq!(heap.shows_at(0), Some(key));
+
+        let before = BAKE_UNBAKED_HIDDEN[0].load(Relaxed);
+        for mode in [FastMode::Off, FastMode::On] {
+            let got = t.ensure_sources_with_fast(&heap, &[0], "unbaked", 1, Work::Draws, None, mode);
+            assert_eq!(got.textures, 1, "mode={mode:?}");
+            assert!(
+                got.still_null >= 1,
+                "unbaked texture must stay hidden for the draw (mode={mode:?})"
+            );
+            assert_eq!(
+                heap.shows_at(0),
+                None,
+                "draw must not sample unbaked texels (mode={mode:?})"
+            );
+            assert!(t.unloaded.contains(&key), "still queued for upload (mode={mode:?})");
+        }
+        assert!(
+            BAKE_UNBAKED_HIDDEN[0].load(Relaxed) > before,
+            "BAKE_UNBAKED_HIDDEN counts the bake-race hide"
+        );
+
+        // After first upload, remirror restores the slot for sampling.
+        t.textures.get_mut(&key).unwrap().uploads = 1;
+        t.unloaded.remove(&key);
+        assert!(t.host.remirror_shown(key) >= 1);
+        assert_eq!(heap.shows_at(0), Some(key));
+        let ready = t.ensure_sources_with_fast(&heap, &[0], "baked", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!((ready.still_null, ready.made, heap.shows_at(0)), (0, 0, Some(key)));
+
+        crate::descriptor::forget(key);
+        let _ = (memory, slots);
     }
 }
