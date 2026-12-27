@@ -27,6 +27,12 @@ use crate::{HleExport, HleModule};
 mod slow;
 #[path = "gameinput_mouse_look.rs"]
 mod mouse_look;
+#[path = "gameinput_prompts.rs"]
+mod prompts;
+
+pub use prompts::{
+    MouseButton, PadControl, bound_prompt_keys, key_label, pc_control_hint_line, prompt_labels,
+};
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1220,9 +1226,15 @@ type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
+    let pc = pc_keymap_on();
     tracing::info!(
-        keymap = if pc_keymap_on() { "pc" } else { "classic" },
+        keymap = if pc { "pc" } else { "classic" },
         mouse_look = mouse_look_on(),
+        controls = if pc {
+            prompts::pc_control_hint_line()
+        } else {
+            "classic stand-in pad (see README)"
+        },
         "GameInputCreate"
     );
     if out.is_null() {
