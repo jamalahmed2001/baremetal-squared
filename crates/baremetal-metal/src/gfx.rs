@@ -6398,6 +6398,50 @@ fn record_render_pass_roots(rp: &RenderPass<'_, Metal>, roots: &mut Vec<usize>) 
     }
 }
 
+/// Shadow-map / depth SRV RAW: consumer must not sample unbarriered producer roots (TBDR srv_guard class).
+#[inline]
+pub(super) fn mtl4_disjoint_defer_blocked_by_srv(
+    consumer: &RenderPass<'_, Metal>,
+    unbarriered_roots: &[usize],
+) -> bool {
+    parallel_submit::render_pass_may_sample_roots(consumer, unbarriered_roots)
+}
+
+/// Pure Metal 4 disjoint-render defer predicate; SRV sample of prior roots fails closed (unit-tested).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mtl4_can_defer_disjoint_render_barrier(
+    pending_queue_stages: u64,
+    pending_queue_render_only: bool,
+    pending_aliasing: bool,
+    barrier_before: bool,
+    carry_barrier: bool,
+    writes_uav: bool,
+    has_aliasable_attachment: bool,
+    any_hoisted_indirect: bool,
+    has_indirect_draw: bool,
+    has_attachments: bool,
+    unbarriered_roots: &[usize],
+    consumer: &RenderPass<'_, Metal>,
+    merged_tail_may_sample: bool,
+) -> bool {
+    pending_queue_stages != 0
+        && crate::mtl4::mtl4_render_disjoint_defer_enabled()
+        && pending_queue_render_only
+        && !pending_aliasing
+        && !barrier_before
+        && !carry_barrier
+        && !writes_uav
+        && !has_aliasable_attachment
+        && !any_hoisted_indirect
+        && !has_indirect_draw
+        && has_attachments
+        && !unbarriered_roots.is_empty()
+        && !render_pass_overlaps_roots(consumer, unbarriered_roots)
+        && !mtl4_disjoint_defer_blocked_by_srv(consumer, unbarriered_roots)
+        && !merged_tail_may_sample
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_render_gates_mtl4(
     mtl4: &mut crate::mtl4::Mtl4QueueInner,
@@ -9740,19 +9784,31 @@ pub(super) fn execute_mtl4_submission(
                     ) && merged_tail_gates.iter().all(|&(k, _, _, from_prior)| {
                         matches!(&input.passes[k], Pass::Render(rk) if render_allows_rr_frag_wait_with_hoist(rk, from_prior))
                     });
-                    let can_defer_disjoint = batch.pending_queue_stages != 0
-                        && crate::mtl4::mtl4_render_disjoint_defer_enabled()
-                        && batch.pending_queue_render_only
-                        && !batch.pending_aliasing
-                        && !rp.barrier_before
-                        && !carry_barrier
-                        && !writes_uav
-                        && !has_aliasable_attachment
-                        && !any_hoisted_indirect
-                        && !has_indirect_draw
-                        && render_pass_has_attachments(rp)
-                        && !batch.unbarriered_render_roots.is_empty()
-                        && !render_pass_overlaps_roots(rp, &batch.unbarriered_render_roots);
+                    let merged_tail_may_sample = merged_tail_gates.iter().any(|&(k, _, _, _)| {
+                        matches!(
+                            &input.passes[k],
+                            Pass::Render(rk)
+                                if mtl4_disjoint_defer_blocked_by_srv(
+                                    rk,
+                                    &batch.unbarriered_render_roots,
+                                )
+                        )
+                    });
+                    let can_defer_disjoint = mtl4_can_defer_disjoint_render_barrier(
+                        batch.pending_queue_stages,
+                        batch.pending_queue_render_only,
+                        batch.pending_aliasing,
+                        rp.barrier_before,
+                        carry_barrier,
+                        writes_uav,
+                        has_aliasable_attachment,
+                        any_hoisted_indirect,
+                        has_indirect_draw,
+                        render_pass_has_attachments(rp),
+                        &batch.unbarriered_render_roots,
+                        rp,
+                        merged_tail_may_sample,
+                    );
                     let renc = mtl4.open_pooled_render_encoder(&prep).ok_or(())?;
                     if can_defer_disjoint {
                         #[cfg(test)]

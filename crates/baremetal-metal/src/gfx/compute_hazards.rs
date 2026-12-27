@@ -27090,4 +27090,282 @@ mod tests {
         ];
         assert_ne!(plan_pass_mtl4(&metal, &tex_war_pass, true, true).planned_scope[1], PlannedScope::ExecOnly);
     }
+
+    /// Shadow map producer → lighting consumer: Textures on the Title boundary, and never defer the
+    /// Metal 4 inter-pass queue barrier when lighting samples the producer root as an SRV.
+    #[test]
+    fn shadow_map_producer_consumer_keeps_textures_barrier_and_blocks_disjoint_defer() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FRAGMENT};
+        use crate::gfx::{
+            attachment_key, mtl4_can_defer_disjoint_render_barrier,
+            mtl4_disjoint_defer_blocked_by_srv, RenderPipeline,
+        };
+        use baremetal_backend::resources::{
+            ColorTarget, Draw, DrawCall, DrawState, Format, HeapKind, RenderPass, ResourceBackend,
+            TextureDesc, Topology, ViewDesc,
+        };
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        td.render_target = true;
+        let shadow = metal.create_texture(&td).unwrap();
+        let shadow_srv = metal
+            .create_texture_view(
+                &shadow,
+                &ViewDesc {
+                    format: Format::Rgba8Unorm,
+                    dim: Option::None,
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        metal.write_texture(&heap, 0, &shadow, 0.0);
+        metal.write_texture(&heap, 1, &shadow_srv, 0.0);
+        let shadow_root = attachment_key(&shadow).0;
+        assert_eq!(attachment_key(&shadow_srv).0, shadow_root);
+
+        let mut lit_td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        lit_td.render_target = true;
+        let lighting_rt = metal.create_texture(&lit_td).unwrap();
+
+        let tex_uav = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_srv_unbounded = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let srv_range = [HeapRange {
+            start: 1,
+            end: 2,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        let resolve = pool_resolver(&[]);
+
+        let mk = |pipe, ranges, writes_tex, unbound_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: if unbound_tex { 0xff } else { 0 },
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: unbound_tex,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // 1. Compute shadow UAV → Title → unbound image SRV must keep Textures (1750/5000 tiles).
+        let shadow_then_lit = [
+            mk(&p1, &tex_uav, true, false, None),
+            mk(&p2, &tex_srv_unbounded, false, true, Title),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &shadow_then_lit,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(planned.active[1].1, Title);
+        assert!(
+            !planned.buffer_only_synthetic[1],
+            "shadow UAV → lighting SRV Title must keep Textures"
+        );
+        assert!(
+            matches!(
+                planned.planned_scope[1],
+                PlannedScope::Textures | PlannedScope::Full
+            ),
+            "shadow producer/consumer must flush AGX Texture L1, got {:?}",
+            planned.planned_scope[1]
+        );
+
+        // 2. Render lighting that samples the unbarriered shadow root must keep the queue barrier.
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>\nusing namespace metal;\n\
+                     vertex float4 v(uint id [[vertex_id]]) { return float4(0,0,0,1); }\n\
+                     fragment float4 f() { return float4(1); }\n",
+                ),
+                Option::None,
+            )
+            .unwrap();
+        let pd = MTLRenderPipelineDescriptor::new();
+        pd.setVertexFunction(Some(
+            &lib.newFunctionWithName(&NSString::from_str("v")).unwrap(),
+        ));
+        pd.setFragmentFunction(Some(
+            &lib.newFunctionWithName(&NSString::from_str("f")).unwrap(),
+        ));
+        // SAFETY: color attachment 0 exists on a fresh descriptor.
+        unsafe {
+            pd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipe = RenderPipeline::test_msl(
+            metal
+                .dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .unwrap(),
+        );
+        let lighting_draw = Draw {
+            pipeline: &pipe,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: Option::None,
+            object_root: Option::None,
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: STAGE_FRAGMENT,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges: &srv_range,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: Option::None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: Option::None,
+            count: Option::None,
+        };
+        let lighting_rp = RenderPass {
+            color: vec![ColorTarget {
+                texture: &lighting_rt,
+                clear: Option::None,
+            }],
+            depth: Option::None,
+            draws: vec![lighting_draw],
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let clean_lit = RenderPass {
+            color: vec![ColorTarget {
+                texture: &lighting_rt,
+                clear: Option::None,
+            }],
+            depth: Option::None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        let unbarriered = [shadow_root];
+        assert!(
+            mtl4_disjoint_defer_blocked_by_srv(&lighting_rp, &unbarriered),
+            "lighting sampling shadow root via heap SRV must block disjoint defer"
+        );
+        assert!(
+            !mtl4_disjoint_defer_blocked_by_srv(&clean_lit, &unbarriered),
+            "attachment-only lighting with no heap SRV must stay eligible for defer"
+        );
+
+        crate::mtl4::set_mtl4_render_disjoint_defer_for_test(Some(true));
+        let defer_ok = mtl4_can_defer_disjoint_render_barrier(
+            crate::mtl4::STAGE_FRAGMENT,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            &unbarriered,
+            &clean_lit,
+            false,
+        );
+        let defer_shadow_srv = mtl4_can_defer_disjoint_render_barrier(
+            crate::mtl4::STAGE_FRAGMENT,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            &unbarriered,
+            &lighting_rp,
+            false,
+        );
+        crate::mtl4::set_mtl4_render_disjoint_defer_for_test(Option::None);
+        assert!(
+            defer_ok,
+            "disjoint lighting RT with no shadow SRV may defer under the flag"
+        );
+        assert!(
+            !defer_shadow_srv,
+            "lighting that samples the unbarriered shadow root must keep the queue barrier"
+        );
+    }
 }
