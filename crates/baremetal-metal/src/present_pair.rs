@@ -392,6 +392,17 @@ impl PresentPair {
         self.reset();
     }
 
+    /// Capture-seq hole between presented reals (put-off left an untaken snapshot): drop history and
+    /// pace without counting another real — the caller still feeds this frame through [`Self::real_frame`].
+    pub fn note_capture_hole(&mut self) {
+        if self.mode == Mode::Off {
+            return;
+        }
+        self.counters.skipped_put_off += 1;
+        self.pace.clear();
+        self.reset();
+    }
+
     /// Drop the history at the next frame (a camera cut, a menu, a refused encode).
     pub fn reset(&mut self) {
         if !self.reset_next {
@@ -682,6 +693,37 @@ mod latency_bound_tests {
         assert_eq!(pair.counters.ready, 0);
         assert_eq!(pair.counters.shown, 0);
         assert_eq!(pair.counters.encodes, 0);
+    }
+
+    /// A capture-seq hole (untaken UpscalePass snapshot) resets without a ready midpoint on recovery.
+    #[test]
+    fn capture_hole_resets_and_skips_ready_on_recovery() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120, 160] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let ready_before = pair.counters.ready;
+        let real_before = pair.counters.real;
+        pair.note_capture_hole();
+        assert_eq!(pair.counters.skipped_put_off, 1);
+        assert_eq!(pair.counters.real, real_before, "hole must not double-count the recovering real");
+        assert_eq!(pair.counters.ready, ready_before);
+        match pair.real_frame(t + ms(200), pic) {
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("capture hole recovery must reset and warm up, got {other:?}"),
+        }
     }
 
     /// Native FPS is real presents / time; generated `shown` frames must not inflate it.
