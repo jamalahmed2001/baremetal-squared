@@ -107,6 +107,13 @@ impl<J> Inbox<J> {
     pub(crate) fn take_jobs(&mut self) -> Vec<J> {
         self.jobs.drain(..).map(|(_, job)| job).collect()
     }
+
+    /// A new generated midpoint may be staged only when no deferred real is still waiting:
+    /// queueing another pair would delay the next real behind a late one.
+    #[allow(dead_code)] // consulted from present generated path outside this module
+    pub(crate) fn may_stage_generated(&self) -> bool {
+        self.jobs.is_empty()
+    }
 }
 
 /// A real picture drawn into `picture`, to be put on the next drawable and presented at `at`
@@ -273,6 +280,25 @@ mod latency_bound_tests {
         assert!(i.take_jobs().is_empty());
         assert_eq!(i.wanted(), Some(false), "acquires must survive the drain");
         assert_eq!(i.deliver(false), Some(Delivery::Caller(false)));
+    }
+
+    /// While a deferred real waits, a new generated must not be staged (would queue behind it).
+    #[test]
+    fn outstanding_deferred_blocks_staging_another_generated() {
+        let mut i = Inbox::default();
+        assert!(i.may_stage_generated());
+        i.push(Request::Acquire(false));
+        assert!(
+            i.may_stage_generated(),
+            "acquire-only must not block a generated midpoint"
+        );
+        i.push(Request::Present(false, "deferred_real"));
+        assert!(
+            !i.may_stage_generated(),
+            "outstanding deferred real must skip the next generated"
+        );
+        assert_eq!(i.take_jobs(), vec!["deferred_real"]);
+        assert!(i.may_stage_generated(), "after drain, staging is allowed again");
     }
 }
 
