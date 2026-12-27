@@ -5,6 +5,7 @@ pub mod descriptor_sites;
 pub mod discover;
 pub mod image;
 pub mod lift;
+pub mod marks;
 pub mod tso_relaxed;
 pub mod write_spill;
 
