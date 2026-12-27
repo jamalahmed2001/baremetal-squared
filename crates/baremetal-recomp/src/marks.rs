@@ -1,6 +1,6 @@
-//! Lift-time contract for view-heap store instrumentation: Marks, matcher, shadow verify.
-//!
-//! Mechanism only — no GPU host wiring, no image patching in this stage.
+//! View-heap Marks: matcher, store+mark stub, shadow verify, separate lift prep.
+
+use std::path::{Path, PathBuf};
 
 use crate::descriptor_sites::{self, Site, SITE_RVAS, known_site_windows};
 use crate::image::Image;
@@ -13,6 +13,10 @@ pub const CHUNK_SLOTS: u32 = 1024;
 pub const MAX_SLOTS: u32 = 1_048_576;
 /// Chunks needed for [`MAX_SLOTS`].
 pub const MAX_CHUNKS: u32 = MAX_SLOTS / CHUNK_SLOTS;
+/// Default separate lift folder name for a Marks-instrumented rebuild.
+pub const MARKS_LIFT_DIR_NAME: &str = "lift-1080p-rs67-m3pgo-marks";
+/// Untouched quality lift this Marks lift is cloned from.
+pub const SOURCE_LIFT_DIR_NAME: &str = "lift-1080p-rs67-m3pgo";
 
 const SLOT_WORDS: usize = (MAX_SLOTS as usize) / 64;
 const CHUNK_WORDS: usize = (MAX_CHUNKS as usize) / 64;
@@ -79,6 +83,172 @@ impl Marks {
         }
         out
     }
+
+    /// Clear slot/chunk bits; keeps heap identity so the next store can reuse it.
+    pub fn clear_bits(&mut self) {
+        self.chunks = [0; CHUNK_WORDS];
+        self.slots = [0; SLOT_WORDS];
+    }
+}
+
+/// Store+mark stub: heap identity + slot/chunk. False → keep the full scan.
+#[inline]
+pub fn note_store(marks: &mut Marks, heap_first_byte: u64, heap_len_bytes: u64, dest: u64) -> bool {
+    if heap_len_bytes == 0 || heap_len_bytes % SLOT_BYTES != 0 {
+        return false;
+    }
+    if dest < heap_first_byte || dest >= heap_first_byte.saturating_add(heap_len_bytes) {
+        return false;
+    }
+    let off = dest - heap_first_byte;
+    if off % SLOT_BYTES != 0 {
+        return false;
+    }
+    let slot = (off / SLOT_BYTES) as u32;
+    if slot >= MAX_SLOTS || slot >= (heap_len_bytes / SLOT_BYTES) as u32 {
+        return false;
+    }
+    marks.heap_first_byte = heap_first_byte;
+    marks.heap_len_bytes = heap_len_bytes;
+    marks.mark_slot(slot);
+    true
+}
+
+/// Fail closed: wrong heap identity → `None` (fall back to the full scan).
+pub fn decode_for_heap(marks: &Marks, heap_first_byte: u64, heap_len_bytes: u64) -> Option<&Marks> {
+    if marks.heap_len_bytes == 0
+        || marks.heap_len_bytes % SLOT_BYTES != 0
+        || marks.heap_first_byte != heap_first_byte
+        || marks.heap_len_bytes != heap_len_bytes
+    {
+        return None;
+    }
+    Some(marks)
+}
+
+/// C store+mark stub for a Marks lift (`marks_stub.c`).
+pub const MARKS_STUB_C: &str = r#"/* baremetal_recomp::marks store+mark stub */
+#include <stdint.h>
+enum { BM_SLOT_BYTES = 32, BM_CHUNK_SLOTS = 1024, BM_MAX_SLOTS = 1048576 };
+typedef struct {
+  uint64_t heap_first_byte;
+  uint64_t heap_len_bytes;
+  uint64_t chunks[16];
+  uint64_t slots[16384];
+} Marks;
+static inline int baremetal_marks_note(Marks *m, uint64_t heap_first, uint64_t heap_len, uint64_t dest) {
+  if (!m || heap_len == 0 || (heap_len % BM_SLOT_BYTES) != 0) return 0;
+  if (dest < heap_first || dest >= heap_first + heap_len) return 0;
+  uint64_t off = dest - heap_first;
+  if ((off % BM_SLOT_BYTES) != 0) return 0;
+  uint32_t slot = (uint32_t)(off / BM_SLOT_BYTES);
+  if (slot >= BM_MAX_SLOTS || slot >= (uint32_t)(heap_len / BM_SLOT_BYTES)) return 0;
+  m->heap_first_byte = heap_first;
+  m->heap_len_bytes = heap_len;
+  m->slots[slot / 64] |= (uint64_t)1 << (slot % 64);
+  uint32_t chunk = slot / BM_CHUNK_SLOTS;
+  m->chunks[chunk / 64] |= (uint64_t)1 << (chunk % 64);
+  return 1;
+}
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiftMarksError {
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for LiftMarksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "marks lift: {}", self.reason)
+    }
+}
+
+impl std::error::Error for LiftMarksError {}
+
+/// Clone `src_lift` → `dst_lift` and write Marks artifacts; never modifies `src_lift`.
+pub fn prepare_marks_lift_dir(src_lift: &Path, dst_lift: &Path) -> Result<PathBuf, LiftMarksError> {
+    if !src_lift.exists() {
+        return Err(LiftMarksError {
+            reason: "source lift directory missing",
+        });
+    }
+    if !src_lift.is_dir() {
+        return Err(LiftMarksError {
+            reason: "source lift path is not a directory",
+        });
+    }
+    let src = src_lift.canonicalize().map_err(|_| LiftMarksError {
+        reason: "source lift path cannot be resolved",
+    })?;
+    if let Ok(dst) = dst_lift.canonicalize() {
+        if dst == src {
+            return Err(LiftMarksError {
+                reason: "destination must differ from the untouched source lift",
+            });
+        }
+    }
+    if dst_lift.exists() {
+        // Only refresh Marks artifacts inside an existing separate dir; never touch src.
+        let marker = dst_lift.join("marks_stub.c");
+        std::fs::write(&marker, MARKS_STUB_C).map_err(|_| LiftMarksError {
+            reason: "could not write marks_stub.c into existing destination",
+        })?;
+        write_site_map(dst_lift)?;
+        return Ok(dst_lift.to_path_buf());
+    }
+    std::fs::create_dir_all(dst_lift).map_err(|_| LiftMarksError {
+        reason: "could not create destination lift directory",
+    })?;
+    copy_dir_recursive(&src, dst_lift).map_err(|_| LiftMarksError {
+        reason: "could not copy source lift into destination",
+    })?;
+    std::fs::write(dst_lift.join("marks_stub.c"), MARKS_STUB_C).map_err(|_| LiftMarksError {
+        reason: "could not write marks_stub.c",
+    })?;
+    write_site_map(dst_lift)?;
+    Ok(dst_lift.to_path_buf())
+}
+
+fn write_site_map(dir: &Path) -> Result<(), LiftMarksError> {
+    let mut text = String::from("# Marks view-heap store sites (rva base index disp)\n");
+    for site in descriptor_sites::known_site_destinations() {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            text,
+            "{:#x} {} {} {}",
+            site.rva, site.base, site.index, site.disp
+        );
+    }
+    std::fs::write(dir.join("marks.sites"), text).map_err(|_| LiftMarksError {
+        reason: "could not write marks.sites",
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            std::fs::create_dir_all(&to)?;
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks active + full scan still running; Err is a loud mismatch (scan kept).
+pub fn shadow_verify_gate(marks: &Marks, scan_dirty: &[u32]) -> Result<VerifyReport, String> {
+    let report = verify(marks, scan_dirty);
+    if report.agree() {
+        return Ok(report);
+    }
+    Err(format!(
+        "MARKS SHADOW-VERIFY MISMATCH: missed={} invented={} (full scan kept; Marks not trusted this frame)",
+        report.missed, report.invented
+    ))
 }
 
 /// Why [`match_sites`] refused; always names the site RVA. No windows are returned on error.
@@ -316,7 +486,6 @@ mod tests {
         let mut marks = Marks::new(0x1000_0000, 64 * SLOT_BYTES);
         marks.mark_slot(3);
         marks.mark_slot(7);
-        // Scan agrees on 3, misses nothing invented for 7, but has 5 instead of matching fully:
         // marks={3,7}, scan={3,5} => missed 5, invented 7.
         let report = verify(&marks, &[3, 5]);
         assert_eq!(report.missed, 1);
@@ -325,5 +494,68 @@ mod tests {
         let agree = verify(&marks, &[3, 7]);
         assert_eq!(agree, VerifyReport { missed: 0, invented: 0 });
         assert!(agree.agree());
+    }
+
+    #[test]
+    fn stub_writes_expected_marks_for_synthetic_store() {
+        let heap = 0x2000_0000u64;
+        let len = 128 * SLOT_BYTES;
+        let mut marks = Marks::new(0, 0);
+        assert!(note_store(&mut marks, heap, len, heap + 5 * SLOT_BYTES));
+        assert_eq!(marks.heap_first_byte, heap);
+        assert_eq!(marks.heap_len_bytes, len);
+        assert!(marks.slot_dirty(5));
+        assert!(!marks.slot_dirty(4));
+        assert_eq!(marks.dirty_slots(), vec![5]);
+        // Misaligned / out of range refuse and leave prior bits alone.
+        assert!(!note_store(&mut marks, heap, len, heap + 5 * SLOT_BYTES + 1));
+        assert!(!note_store(&mut marks, heap, len, heap + len));
+        assert_eq!(marks.dirty_slots(), vec![5]);
+        assert!(decode_for_heap(&marks, heap, len).is_some());
+        assert!(decode_for_heap(&marks, heap + 1, len).is_none());
+    }
+
+    #[test]
+    fn shadow_verify_gate_reports_deliberate_one_slot_difference() {
+        let mut marks = Marks::new(0x1000_0000, 32 * SLOT_BYTES);
+        marks.mark_slot(1);
+        marks.mark_slot(2);
+        let err = shadow_verify_gate(&marks, &[1, 3]).unwrap_err();
+        assert!(err.contains("MARKS SHADOW-VERIFY MISMATCH"));
+        assert!(err.contains("missed=1"));
+        assert!(err.contains("invented=1"));
+        assert!(shadow_verify_gate(&marks, &[1, 2]).is_ok());
+    }
+
+    #[test]
+    fn prepare_marks_lift_dir_leaves_source_byte_for_byte() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bm-marks-lift-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = tmp.join(SOURCE_LIFT_DIR_NAME);
+        let dst = tmp.join(MARKS_LIFT_DIR_NAME);
+        std::fs::create_dir_all(src.join("rt")).unwrap();
+        std::fs::write(src.join("rt").join("sentinel.txt"), b"untouched-source").unwrap();
+        let before = std::fs::read(src.join("rt").join("sentinel.txt")).unwrap();
+        prepare_marks_lift_dir(&src, &dst).expect("prepare");
+        assert_eq!(std::fs::read(src.join("rt").join("sentinel.txt")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dst.join("rt").join("sentinel.txt")).unwrap(),
+            before
+        );
+        let stub = std::fs::read_to_string(dst.join("marks_stub.c")).unwrap();
+        assert!(stub.contains("baremetal_marks_note"));
+        let sites = std::fs::read_to_string(dst.join("marks.sites")).unwrap();
+        assert!(sites.contains("0x4d9f04f"));
+        assert_eq!(
+            prepare_marks_lift_dir(&src, &src).unwrap_err().reason,
+            "destination must differ from the untouched source lift"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

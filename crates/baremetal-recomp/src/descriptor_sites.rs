@@ -83,6 +83,52 @@ pub struct Site {
     pub window: Vec<u8>,
 }
 
+/// Destination form of one known fill store (x86 reg numbers, for the mark stub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteDest {
+    pub rva: u32,
+    pub base: u8,
+    pub index: u8,
+    pub disp: u8,
+}
+
+/// Today's six sites with the store destination the stub needs (fail closed if undecodable).
+pub fn known_site_destinations() -> &'static [SiteDest] {
+    &[
+        SiteDest { rva: 0x4d9f04f, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4d9f10d, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4d9f19d, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4eec95e, base: 1, index: 0, disp: 0 },
+        SiteDest { rva: 0x4eeca08, base: 7, index: 0, disp: 0 },
+        SiteDest { rva: 0x4eeca83, base: 2, index: 0, disp: 0 },
+    ]
+}
+
+/// Low-3-bit base/index/disp from a site's VEX store, or `None` if undecodable.
+pub fn site_destination(site: &Site) -> Option<SiteDest> {
+    let pref = match site.window.get(site.store)? {
+        0xc5 => 3usize,
+        0xc4 => 4,
+        _ => return None,
+    };
+    let modrm = *site.window.get(site.store + pref)?;
+    if modrm & 7 != 4 {
+        return None;
+    }
+    let sib = *site.window.get(site.store + pref + 1)?;
+    let disp = match modrm >> 6 {
+        0 => 0u8,
+        1 => *site.window.get(site.store + pref + 2)?,
+        _ => return None,
+    };
+    Some(SiteDest {
+        rva: site.rva,
+        base: sib & 7,
+        index: (sib >> 3) & 7,
+        disp,
+    })
+}
+
 /// Scans executable sections of an already-loaded PE for the six descriptor-store
 /// sites. Truncated or undecodable candidates are refused (omitted), never guessed.
 pub fn find(img: &Image<'_>) -> Vec<Site> {
@@ -356,5 +402,24 @@ mod tests {
         let pe = pe_with_text(0x1000, &text);
         let img = Image::parse(&pe).unwrap();
         assert!(find(&img).is_empty());
+    }
+
+    #[test]
+    fn known_destinations_match_decoded_windows() {
+        let wins = six_windows();
+        let text_rva = 0x4d9f000u32;
+        let span = 0x4eecb00 - text_rva;
+        let mut text = vec![0xccu8; span as usize];
+        for &(rva, _, _, bytes) in &wins {
+            let off = (rva - text_rva) as usize;
+            text[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        let pe = pe_with_text(text_rva, &text);
+        let sites = find(&Image::parse(&pe).unwrap());
+        let known = known_site_destinations();
+        assert_eq!(sites.len(), 6);
+        for (site, expect) in sites.iter().zip(known.iter()) {
+            assert_eq!(site_destination(site), Some(*expect));
+        }
     }
 }

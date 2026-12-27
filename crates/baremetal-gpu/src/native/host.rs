@@ -632,6 +632,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     note_written_fast: super::command_verify::PrepMode,
     note_written_epoch: Cell<u64>,
     note_written_scratch: RefCell<Vec<usize>>,
+    /// `BAREMETAL_MARKS=1|verify`: Marks active, full scan still runs; verify compares them.
+    marks_shadow: bool,
+    marks: RefCell<Option<Box<note_written::ViewHeapMarks>>>,
     memory_table_fast: super::command_verify::PrepMode,
     pub(super) memory_table_scratch: RefCell<Vec<u32>>,
     typed_indices_scratch: RefCell<Vec<usize>>,
@@ -2323,6 +2326,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),
             note_written_epoch: Cell::new(1),
             note_written_scratch: RefCell::default(),
+            marks_shadow: matches!(
+                std::env::var("BAREMETAL_MARKS").as_deref(),
+                Ok("1") | Ok("verify")
+            ),
+            marks: RefCell::new(None),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             typed_indices_scratch: RefCell::default(),
@@ -8530,6 +8538,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(n) => *at..(*at + n).min(h.count),
                 None => Self::table_span(h, slot, *at, binding),
             };
+            // Full scan always runs; Marks never replace it in this task.
             self.append_table_written_for_note(h, span, &mut written);
         }
         if !written.is_empty() {
@@ -8540,6 +8549,67 @@ impl<B: DescriptorBackend> NativeHost<B> {
             written.clear();
         }
         *self.note_written_scratch.borrow_mut() = written;
+    }
+
+    /// Install Marks the store stub wrote (shadow-verify / tests; scan stays on).
+    pub(super) fn set_view_heap_marks(&self, marks: note_written::ViewHeapMarks) {
+        *self.marks.borrow_mut() = Some(Box::new(marks));
+    }
+
+    /// Store+mark stub entry: record one view-heap store into Marks (allocation-free).
+    pub(super) fn note_view_heap_store(
+        &self,
+        heap_first_byte: u64,
+        heap_len_bytes: u64,
+        dest: u64,
+    ) -> bool {
+        let mut slot = self.marks.borrow_mut();
+        let marks = slot.get_or_insert_with(|| {
+            Box::new(note_written::ViewHeapMarks::new(heap_first_byte, heap_len_bytes))
+        });
+        note_written::note_store(marks, heap_first_byte, heap_len_bytes, dest)
+    }
+
+    /// Marks active + full scan still running: compare; on mismatch keep the scan's answer.
+    pub(super) fn shadow_verify_marks_slots(
+        &self,
+        heap_first: u64,
+        heap_len: u64,
+        span: std::ops::Range<usize>,
+        scan_dirty: &[u32],
+    ) -> Result<note_written::MarksVerifyReport, String> {
+        let marks_guard = self.marks.borrow();
+        let Some(marks) = marks_guard.as_deref() else {
+            return Err("MARKS SHADOW-VERIFY: no Marks; full scan kept".into());
+        };
+        let Some(marks) = note_written::decode_for_heap(marks, heap_first, heap_len) else {
+            return Err("MARKS SHADOW-VERIFY: Marks undecodable for heap; full scan kept".into());
+        };
+        // Consume Marks for the scanned span (same slots a write-driven path would visit).
+        let _consumed = note_written::consume_dirty_slots(marks, heap_first, heap_len, span);
+        match note_written::shadow_verify_gate(marks, scan_dirty) {
+            Ok(r) => Ok(r),
+            Err(msg) => {
+                let report = note_written::verify_marks(marks, scan_dirty);
+                note_written::report_marks_mismatch(heap_first, report.missed, report.invented);
+                Err(msg)
+            }
+        }
+    }
+
+    fn shadow_verify_marks_after_scan(
+        &self,
+        heap: &NativeHeap<B>,
+        span: std::ops::Range<usize>,
+        scan_dirty: &[u32],
+    ) {
+        if !self.marks_shadow || self.marks.borrow().is_none() {
+            return;
+        }
+        let heap_len = heap.count as u64 * Self::step(heap.kind);
+        if let Err(msg) = self.shadow_verify_marks_slots(heap.start, heap_len, span, scan_dirty) {
+            tracing::error!(heap = heap.start, "{msg}");
+        }
     }
 
     /// The entries of the table bound at root `slot` from entry `at` that a submission checks
@@ -9163,6 +9233,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
+                }
+                if self.marks_shadow {
+                    let scan_dirty: Vec<u32> = quick.iter().map(|(i, _, _)| *i as u32).collect();
+                    self.shadow_verify_marks_after_scan(h, *at..end, &scan_dirty);
                 }
                 exact_from = if quick.is_empty() {
                     end
