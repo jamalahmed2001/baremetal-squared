@@ -1156,6 +1156,7 @@ fn since(now: &Counters, before: &Counters) -> Counters {
         stalls: now.stalls - before.stalls,
         warm_up: now.warm_up - before.warm_up,
         skipped_pace: now.skipped_pace - before.skipped_pace,
+        skipped_cadence: now.skipped_cadence - before.skipped_cadence,
         skipped_slow: now.skipped_slow - before.skipped_slow,
         skipped_no_inputs: now.skipped_no_inputs - before.skipped_no_inputs,
         skipped_put_off: now.skipped_put_off - before.skipped_put_off,
@@ -1219,7 +1220,7 @@ mod movie_bypass_tests {
 #[cfg(test)]
 mod pacing_cost_tests {
     use super::*;
-    use crate::present_pair::{PresentPair, READY_MAX, native_fps};
+    use crate::present_pair::{PresentPair, READY_MAX, Step, native_fps};
 
     #[test]
     fn log_line_real_fps_is_native_only() {
@@ -1281,6 +1282,44 @@ mod pacing_cost_tests {
         pair.bypass_movie(t);
         assert_eq!(pair.counters.skipped_no_inputs, 1);
         assert_eq!(pair.counters.shown, 0);
+        assert_eq!(pair.counters.ready, 0);
+    }
+
+    /// Cadence: a real gap over 1.5× paced skips the midpoint (ready stays unset).
+    #[test]
+    fn cadence_skip_leaves_ready_none_so_real_is_not_deferred() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, Duration::from_millis(80));
+        let t = Instant::now();
+        let pic = crate::present_pair::Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120, 160, 200] {
+            let _ = pair.real_frame(t + Duration::from_millis(at), pic);
+        }
+        let step = pair.real_frame(t + Duration::from_millis(270), pic);
+        assert!(
+            matches!(step, Step::Encode { ready: None, .. }),
+            "over-interval real must not return a deferral, got {step:?}"
+        );
+        assert_eq!(pair.counters.skipped_cadence, 1);
+    }
+
+    /// Phone / HUD overlays are never the interpolated colour: only bypass paths, no encodes.
+    #[test]
+    fn phone_and_hud_bypass_never_encodes_a_midpoint() {
+        let mut fi = FrameInterp::new(Mode::On);
+        fi.bypass_put_off(Instant::now()); // put-off hole (held draw) also fails closed
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        pair.bypass_no_inputs(t); // HUD-only / no UpscalePass
+        pair.bypass_movie(t); // phone / movie plane
+        assert_eq!(fi.counters().skipped_put_off, 1);
+        assert_eq!(pair.counters.skipped_no_inputs, 1);
+        assert_eq!(pair.counters.encodes, 0);
         assert_eq!(pair.counters.ready, 0);
     }
 }

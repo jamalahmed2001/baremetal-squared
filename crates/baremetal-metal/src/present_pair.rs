@@ -21,6 +21,11 @@
 //! [`PresentPair::no_drawable`]. A put-off / held frame must call [`PresentPair::bypass_put_off`]
 //! so history is dropped instead of blending across the hole.
 //!
+//! Cadence: a generated midpoint must never delay a real. Once the paced interval is at least
+//! [`READY_MAX`], a real whose gap is more than 1.5× that interval skips the midpoint for that
+//! pair (`ready = None`, [`Counters::skipped_cadence`]) rather than queueing — queueing one slow
+//! real turns into two late presents. Smaller test/micro paces are left alone.
+//!
 //! Native FPS for logs and the window title is real presents only ([`native_fps`]); generated
 //! midpoints are counted separately (`shown` / `presented_fps`) and must not be folded in.
 
@@ -209,6 +214,8 @@ pub struct Counters {
     pub warm_up: u64,
     /// Warm encodes not ready because there was no pace.
     pub skipped_pace: u64,
+    /// Encodes whose midpoint was skipped: this real's gap overran the paced interval.
+    pub skipped_cadence: u64,
     /// Frames bypassed because raw frame delta exceeded [`SLOW_FRAME`] (or during re-arm hysteresis).
     pub skipped_slow: u64,
     /// Frames bypassed because no real depth/motion inputs were captured for this frame.
@@ -270,6 +277,8 @@ impl PresentPair {
         }
         let c = &mut self.counters;
         c.real += 1;
+        // Paced interval before this gap: used so a slow current frame cannot inflate the bar.
+        let paced = self.pace.half_interval().map(|h| h + h);
         let gap = self.pace.note(now);
         if self.picture.replace(picture) != Some(picture) {
             c.resets += 1;
@@ -320,14 +329,24 @@ impl PresentPair {
         let ready = if self.since_reset <= WARM_UP {
             c.warm_up += 1;
             None
+        } else if paced.is_some_and(|interval| {
+            // Real-game pace only; >1.5× paced turns one late real into two presents if queued.
+            interval >= READY_MAX && gap > interval + interval / 2
+        }) {
+            c.skipped_cadence += 1;
+            None
         } else {
-            // Cap deferred wait so a slow median cannot push the real picture past READY_MAX.
-            let half = self.pace.half_interval().map(|h| h.min(READY_MAX));
-            match half {
-                Some(_) => c.ready += 1,
-                None => c.skipped_pace += 1,
+            match self.pace.half_interval() {
+                None => {
+                    c.skipped_pace += 1;
+                    None
+                }
+                // Cap deferred wait so a slow median cannot push the real picture past READY_MAX.
+                Some(half) => {
+                    c.ready += 1;
+                    Some(half.min(READY_MAX))
+                }
             }
-            half
         };
         Step::Encode {
             reset,
@@ -556,6 +575,113 @@ mod latency_bound_tests {
                 ..
             }
         ));
+    }
+
+    /// A real gap more than 1.5× the paced interval skips the generated midpoint (no queue/defer).
+    #[test]
+    fn real_over_paced_interval_skips_generated_not_queued() {
+        // Pace at 40 ms; raise SLOW_FRAME so a 70 ms hitch stays an Encode, not Bypass.
+        // 70 > 40 + 20 → skip; 55 ms (=1.375×) and the slow_frame 42 ms warm-up must not.
+        let mut pair = PresentPair::with_slow_frame(Mode::On, ms(80));
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120, 160] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        assert!(
+            matches!(
+                pair.real_frame(t + ms(200), pic),
+                Step::Encode {
+                    ready: Some(_),
+                    ..
+                }
+            ),
+            "steady 40 ms must still show a midpoint"
+        );
+        let ready_before = pair.counters.ready;
+        assert!(
+            matches!(
+                pair.real_frame(t + ms(255), pic),
+                Step::Encode {
+                    ready: Some(_),
+                    ..
+                }
+            ),
+            "55 ms after 40 ms pace is within the 1.5× cadence bar"
+        );
+        match pair.real_frame(t + ms(255 + 70), pic) {
+            Step::Encode {
+                ready: None,
+                reset: false,
+                ..
+            } => {}
+            other => panic!("70 ms over 40 ms pace must skip generated, got {other:?}"),
+        }
+        assert_eq!(pair.counters.skipped_cadence, 1);
+        assert_eq!(
+            pair.counters.ready,
+            ready_before + 1,
+            "only the cadence hitch must omit a ready midpoint"
+        );
+    }
+
+    /// Put-off and cut both bypass blending: history reset, no ready midpoint across the hole.
+    #[test]
+    fn put_off_and_cut_bypass_and_reset_history() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120, 160] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        pair.bypass_put_off(t + ms(180));
+        assert_eq!(pair.counters.skipped_put_off, 1);
+        assert!(matches!(
+            pair.real_frame(t + ms(220), pic),
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            }
+        ));
+        for at in [260u64, 300, 340] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        pair.cut();
+        assert_eq!(pair.counters.cuts, 1);
+        assert!(matches!(
+            pair.real_frame(t + ms(380), pic),
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            }
+        ));
+    }
+
+    /// HUD / phone frames are not scene pairs: no-inputs and movie bypass never mark ready.
+    #[test]
+    fn hud_and_phone_frames_are_not_interpolated() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        pair.bypass_no_inputs(t);
+        pair.bypass_movie(t + ms(40));
+        assert_eq!(pair.counters.skipped_no_inputs, 1);
+        assert_eq!(pair.counters.ready, 0);
+        assert_eq!(pair.counters.shown, 0);
+        assert_eq!(pair.counters.encodes, 0);
     }
 
     /// Native FPS is real presents / time; generated `shown` frames must not inflate it.
