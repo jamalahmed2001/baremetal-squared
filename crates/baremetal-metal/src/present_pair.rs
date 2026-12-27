@@ -15,8 +15,14 @@
 //! `metalfx_interpolate_tests`), so they are encoded but not ready.
 //!
 //! Presentation latency stays bounded without an extra tripwire: kept gaps are ≤ [`STALL`] so a
-//! ready half-interval is ≤ [`STALL`] / 2, and a deferred real the caller cannot stage (no second
-//! drawable / no spare) is presented at once via [`PresentPair::no_drawable`].
+//! ready half-interval is ≤ [`STALL`] / 2, the deferred present offset is also capped by
+//! [`READY_MAX`] (so a slow median cannot push the real picture out by more than that), and a
+//! deferred real the caller cannot stage (no second drawable / no spare) is presented at once via
+//! [`PresentPair::no_drawable`]. A put-off / held frame must call [`PresentPair::bypass_put_off`]
+//! so history is dropped instead of blending across the hole.
+//!
+//! Native FPS for logs and the window title is real presents only ([`native_fps`]); generated
+//! midpoints are counted separately (`shown` / `presented_fps`) and must not be folded in.
 
 use std::time::{Duration, Instant};
 
@@ -43,8 +49,21 @@ pub fn configured_slow_frame() -> Duration {
 /// preventing strobing on/off when raw frame time hovers around the bypass limit.
 pub const SLOW_REARM_FRAMES: u32 = 2;
 
+/// Cap on the deferred real present offset after a generated midpoint (measured P95 rose ~44 ms
+/// with uncapped ~28 ms halves at ~16 native FPS); midpoint still encodes, real lands sooner.
+pub const READY_MAX: Duration = Duration::from_millis(20);
+
 /// Encodes after a reset that return the current picture rather than a midpoint.
 pub const WARM_UP: u32 = 2;
+
+/// Real presents per second over `secs`; generated midpoints must not be passed as `real`.
+pub fn native_fps(real: u64, secs: f64) -> f64 {
+    if secs > 0.0 {
+        real as f64 / secs
+    } else {
+        0.0
+    }
+}
 
 /// The mean luminance difference (0 to 1, on a 32 by 18 grid, [`crate::present_cut`]) above
 /// which two pictures are a hard cut: no midpoint is shown between them. On high-contrast blobs a
@@ -194,6 +213,8 @@ pub struct Counters {
     pub skipped_slow: u64,
     /// Frames bypassed because no real depth/motion inputs were captured for this frame.
     pub skipped_no_inputs: u64,
+    /// Frames bypassed because a put-off / held present left a hole in the pair stream.
+    pub skipped_put_off: u64,
     /// Ready pictures not shown because a second drawable was not there.
     pub skipped_no_drawable: u64,
     /// Shown pairs whose real picture the drawable worker presented (no second drawable at the
@@ -300,7 +321,8 @@ impl PresentPair {
             c.warm_up += 1;
             None
         } else {
-            let half = self.pace.half_interval();
+            // Cap deferred wait so a slow median cannot push the real picture past READY_MAX.
+            let half = self.pace.half_interval().map(|h| h.min(READY_MAX));
             match half {
                 Some(_) => c.ready += 1,
                 None => c.skipped_pace += 1,
@@ -333,6 +355,19 @@ impl PresentPair {
         if self.mode == Mode::Off {
             return;
         }
+        let _ = self.pace.note(now);
+        self.pace.clear();
+        self.reset();
+    }
+
+    /// Fail-closed bypass when a put-off / held present skips encoding: drops history and pace so
+    /// the next real frame cannot blend a stale pair across the hole.
+    pub fn bypass_put_off(&mut self, now: Instant) {
+        if self.mode == Mode::Off {
+            return;
+        }
+        self.counters.real += 1;
+        self.counters.skipped_put_off += 1;
         let _ = self.pace.note(now);
         self.pace.clear();
         self.reset();
@@ -428,6 +463,116 @@ mod latency_bound_tests {
         assert_eq!(pair.counters.skipped_no_drawable, 2);
         assert_eq!(pair.counters.deferred, 0, "no_drawable must not mark a defer");
         assert_eq!(pair.mode(), Mode::On);
+    }
+
+    /// Slow medians still encode, but the deferred real wait is capped at [`READY_MAX`].
+    #[test]
+    fn ready_present_offset_is_capped_at_ready_max() {
+        // 56 ms gaps → uncapped half 28 ms; raise SLOW_FRAME so they stay eligible.
+        let mut pair = PresentPair::with_slow_frame(Mode::On, ms(80));
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 56, 112, 168, 224] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        match pair.real_frame(t + ms(280), pic) {
+            Step::Encode {
+                ready: Some(wait), ..
+            } => {
+                assert_eq!(wait, READY_MAX, "56 ms gaps → half 28 ms must clamp to READY_MAX");
+                assert!(wait < ms(28), "cap must cut the uncapped half");
+            }
+            other => panic!("expected capped ready encode, got {other:?}"),
+        }
+    }
+
+    /// A stall bypasses (no midpoint); a put-off hole also bypasses and forces reset on recovery.
+    #[test]
+    fn stall_and_put_off_bypass_instead_of_blending_a_stale_pair() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        assert!(matches!(
+            pair.real_frame(t + ms(120) + STALL + ms(1), pic),
+            Step::Bypass
+        ));
+        assert_eq!(pair.counters.stalls, 1);
+
+        let mut pair = PresentPair::new(Mode::On);
+        for at in [0u64, 40, 80, 120] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let ready_before = pair.counters.ready;
+        pair.bypass_put_off(t + ms(140));
+        assert_eq!(pair.counters.skipped_put_off, 1);
+        assert_eq!(pair.counters.ready, ready_before, "put-off must not count a ready midpoint");
+        match pair.real_frame(t + ms(180), pic) {
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("put-off recovery must reset and warm up, got {other:?}"),
+        }
+    }
+
+    /// Camera cut drops history: next encode resets and is not ready.
+    #[test]
+    fn camera_cut_resets_history_before_the_next_encode() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        pair.cut();
+        assert_eq!(pair.counters.cuts, 1);
+        assert!(matches!(
+            pair.real_frame(t + ms(160), pic),
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            }
+        ));
+    }
+
+    /// Native FPS is real presents / time; generated `shown` frames must not inflate it.
+    #[test]
+    fn native_fps_excludes_generated_frames() {
+        assert_eq!(native_fps(64, 8.0), 8.0);
+        assert_eq!(native_fps(0, 1.0), 0.0);
+        assert_eq!(native_fps(10, 0.0), 0.0);
+        // 64 real + 56 shown over 8 s → native stays 8.0, not 15.0 presented.
+        let real = 64u64;
+        let shown = 56u64;
+        assert_eq!(native_fps(real, 8.0), 8.0);
+        assert_ne!(
+            native_fps(real, 8.0),
+            native_fps(real + shown, 8.0),
+            "folding shown into native_fps must fail this test"
+        );
     }
 }
 

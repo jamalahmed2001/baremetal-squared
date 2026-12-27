@@ -1,7 +1,9 @@
 //! MetalFX frame interpolation at present (`BAREMETAL_PRESENT_INTERPOLATION`, an experiment,
-//! #153): each real frame's picture (plane 0, the scene without the UI) is copied into one of two
-//! host textures, and the picture halfway between it and the one before is encoded into a private
-//! output in a command buffer of its own, before the present.
+//! #153): each real frame's picture (plane 0, the scene without the UI / HUD / phone) is copied
+//! into one of two host textures, and the picture halfway between it and the one before is encoded
+//! into a private output in a command buffer of its own, after UpscalePass depth/motion capture and
+//! before the present (same queue: serialised after the real frame's work; overlapping encode with
+//! the frame's own UpscalePass CB is outside this module).
 //!
 //! Real depth, per-pixel motion vectors, `depth_reversed`, `motion_scale`, `jitter` and camera-cut
 //! `reset` are snapshotted into a completion-owned private texture ring directly inside the
@@ -23,7 +25,7 @@
 use crate::frame_time::{Metric, count};
 use crate::metalfx_interpolate::{InterpolateDesc, InterpolateFrame, Interpolator};
 use crate::present_cut::CutDetector;
-use crate::present_pair::{Counters, Mode, Picture, PresentPair, Step, is_cut};
+use crate::present_pair::{Counters, Mode, Picture, PresentPair, Step, is_cut, native_fps};
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -926,6 +928,19 @@ impl FrameInterp {
     pub(crate) fn failed(&mut self) {
         self.pair.failed();
     }
+
+    /// Put-off / held present: drop history so the next real frame cannot blend a stale pair.
+    #[allow(dead_code)] // wired from present put-off hold outside this module
+    pub(crate) fn bypass_put_off(&mut self, now: Instant) {
+        if self.pair.mode() == Mode::Off {
+            return;
+        }
+        if let Some(g) = &mut self.gpu {
+            g.compared = None;
+        }
+        self.reset_filter.reset();
+        self.pair.bypass_put_off(now);
+    }
 }
 
 fn compile_motion_sanitize(
@@ -1143,6 +1158,7 @@ fn since(now: &Counters, before: &Counters) -> Counters {
         skipped_pace: now.skipped_pace - before.skipped_pace,
         skipped_slow: now.skipped_slow - before.skipped_slow,
         skipped_no_inputs: now.skipped_no_inputs - before.skipped_no_inputs,
+        skipped_put_off: now.skipped_put_off - before.skipped_put_off,
         skipped_no_drawable: now.skipped_no_drawable - before.skipped_no_drawable,
         deferred: now.deferred - before.deferred,
         failed: now.failed - before.failed,
@@ -1151,10 +1167,14 @@ fn since(now: &Counters, before: &Counters) -> Counters {
 
 /// One log line for a window of `secs` seconds: real frames, generated ones shown, both per
 /// second, each counter, the largest cut metric, and the mean GPU time of one interpolation (with
-/// its copy).
+/// its copy). `real_fps` is native only ([`native_fps`]); `presented_fps` adds generated frames.
 fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: f32) -> String {
-    let per_s = |n: u64| if secs > 0.0 { n as f64 / secs } else { 0.0 };
     let presented = c.real + c.shown;
+    let presented_fps = if secs > 0.0 {
+        presented as f64 / secs
+    } else {
+        0.0
+    };
     let gpu = gpu_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.2}"));
     format!(
         "present interpolation: mode={mode:?} real={} real_fps={:.1} shown={} presented={presented} \
@@ -1162,9 +1182,9 @@ fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: 
          cut_diff_max={diff_max:.3} skipped_pace={} skipped_slow={} skipped_no_inputs={} \
          skipped_no_drawable={} deferred={} failed={} interp_gpu_ms={gpu}",
         c.real,
-        per_s(c.real),
+        native_fps(c.real, secs),
         c.shown,
-        per_s(presented),
+        presented_fps,
         c.encodes,
         c.ready,
         c.warm_up,
@@ -1192,6 +1212,76 @@ mod movie_bypass_tests {
         assert!(movie_plane_active());
         set_movie_plane_active(false);
         assert!(!movie_plane_active());
+    }
+}
+
+/// Pacing, put-off bypass, motion-scale contract, plane-0/HUD separation, native-FPS log.
+#[cfg(test)]
+mod pacing_cost_tests {
+    use super::*;
+    use crate::present_pair::{PresentPair, READY_MAX, native_fps};
+
+    #[test]
+    fn log_line_real_fps_is_native_only() {
+        let window = Counters {
+            real: 64,
+            shown: 56,
+            encodes: 64,
+            ready: 60,
+            ..Default::default()
+        };
+        let line = log_line(Mode::On, &window, 8.0, None, 0.0);
+        assert!(line.contains("real_fps=8.0"), "{line}");
+        assert!(line.contains("presented_fps=15.0"), "{line}");
+        assert_eq!(native_fps(window.real, 8.0), 8.0);
+        assert_ne!(native_fps(window.real, 8.0), native_fps(window.real + window.shown, 8.0));
+    }
+
+    #[test]
+    fn motion_scale_defaults_to_render_pixels_and_preserves_sign() {
+        // MetalFX: displacement in render pixels; +X right, +Y down with scale [1,1].
+        assert_eq!(sanitize_vec2([1.0, 1.0], [1.0, 1.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_vec2([-16.0, 12.0], [1.0, 1.0]), [-16.0, 12.0]);
+        assert_eq!(
+            sanitize_motion_texel([-16.0, 12.0], [1280, 720]),
+            [-16.0, 12.0],
+            "in-frame signed render-pixel motion must pass through"
+        );
+        assert_eq!(
+            sanitize_vec2([f32::NAN, 1.0], [1.0, 1.0]),
+            [1.0, 1.0],
+            "non-finite scale falls back to identity render pixels"
+        );
+    }
+
+    #[test]
+    fn put_off_bypass_clears_history_without_showing() {
+        let mut fi = FrameInterp::new(Mode::On);
+        let before = fi.counters();
+        fi.bypass_put_off(Instant::now());
+        let c = fi.counters();
+        assert_eq!(c.skipped_put_off, before.skipped_put_off + 1);
+        assert_eq!(c.shown, 0);
+        assert_eq!(c.deferred, 0);
+        assert!(c.resets >= before.resets);
+    }
+
+    #[test]
+    fn ready_max_is_at_most_twenty_ms() {
+        assert_eq!(READY_MAX, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn ui_and_movie_paths_bypass_so_hud_is_not_scene_interpolated() {
+        // Plane-0 only reaches encode; missing UpscalePass (menus/HUD-only) and movie planes
+        // fail closed via bypass — they must not feed MetalFX as scene content.
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        pair.bypass_no_inputs(t);
+        pair.bypass_movie(t);
+        assert_eq!(pair.counters.skipped_no_inputs, 1);
+        assert_eq!(pair.counters.shown, 0);
+        assert_eq!(pair.counters.ready, 0);
     }
 }
 

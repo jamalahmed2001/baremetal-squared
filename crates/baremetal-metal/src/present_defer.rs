@@ -100,6 +100,13 @@ impl<J> Inbox<J> {
         }
         self.acquires.pop_front().map(Delivery::Caller)
     }
+
+    /// Drain deferred jobs (put-off / stall): caller must `Deferred::present(None)` each so
+    /// spares return; acquire requests stay so the next plain present can proceed.
+    #[allow(dead_code)] // wired from present put-off path outside this module
+    pub(crate) fn take_jobs(&mut self) -> Vec<J> {
+        self.jobs.drain(..).map(|(_, job)| job).collect()
+    }
 }
 
 /// A real picture drawn into `picture`, to be put on the next drawable and presented at `at`
@@ -253,6 +260,19 @@ mod latency_bound_tests {
         assert_eq!(i.deliver(false), Some(Delivery::Job("second")));
         assert_eq!(i.deliver(false), Some(Delivery::Caller(false)));
         assert!(i.is_empty());
+    }
+
+    /// Put-off / stall drains deferred jobs without dropping pending acquire requests.
+    #[test]
+    fn take_jobs_drains_deferred_pair_work_fail_closed() {
+        let mut i = Inbox::default();
+        i.push(Request::Present(false, "stale"));
+        i.push(Request::Present(true, "hdr"));
+        i.push(Request::Acquire(false));
+        assert_eq!(i.take_jobs(), vec!["stale", "hdr"]);
+        assert!(i.take_jobs().is_empty());
+        assert_eq!(i.wanted(), Some(false), "acquires must survive the drain");
+        assert_eq!(i.deliver(false), Some(Delivery::Caller(false)));
     }
 }
 
