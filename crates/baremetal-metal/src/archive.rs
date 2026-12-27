@@ -85,17 +85,25 @@ const MAX_ARCHIVE_FILES: usize = 128;
 /// Most bytes of pipeline archives [`Archive::open_in`] loads; the rest are deleted. Because
 /// `metal/` outlives translator builds (#19), every translator change whose DXIL differs adds
 /// pipelines while `MTLBinaryArchive` has no entry eviction. A world run adds ~30-80 MiB and a full
-/// offline warm about 800 MiB. Big files take the budget first (newest written first), then small
-/// files fill what is left, so newer run files never push out a warm that fits (#207).
+/// offline warm about 800 MiB. Newest substantial small runs take a reserved slice first
+/// ([`SMALL_RUN_RESERVE_BYTES`]); big warms then fill what is left, then other small runs, so a
+/// full set of warms cannot delete the gameplay archives a later frame still needs (#207 family).
 const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// Bytes of [`MAX_ARCHIVE_BYTES`] kept for the newest substantial small runs before big warms
+/// claim the rest. Without this, seven ~580 MiB warms fill the 4 GiB cap alone and the newest
+/// gameplay run (~30–80 MiB of cold compute PSOs) is deleted on the next open, forcing multi-second
+/// recompiles of pipelines that run just paid for. Guess: ~3 world-run archives.
+const SMALL_RUN_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// An archive file at least this big is a warm (an offline `translate --cache`, about 800 MiB),
-/// kept ahead of run files by both caps. Files are never stamped on load (#193), so write age is
-/// all the caps can see: without this, a warm every run hits was the oldest file and went first
-/// (#207). Guess: 128 MiB, above a world run's own file (~30-80 MiB) so run files compete as small
-/// ones, but low enough that multi-scene prewarm shards (~128–256 MiB) stay protected ahead of
-/// small run files. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the
-/// budget newest first and pushed the warm out (review of #237).
+/// kept ahead of older run files by both caps once the newest small runs have their reserve.
+/// Files are never stamped on load (#193), so write age is all the caps can see: without the
+/// warm/small split, a warm every run hits was the oldest file and went first (#207). Guess: 128
+/// MiB, above a world run's own file (~30-80 MiB) so run files compete as small ones, but low
+/// enough that multi-scene prewarm shards (~128–256 MiB) stay protected ahead of older small run
+/// files. At 64 MiB, 16 newer world-run files of ~78 MiB counted as big, took the budget newest
+/// first and pushed the warm out (review of #237).
 const BIG_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Below this, a small run is a fragment (empty / tiny prewarm flush). Count-cap eviction drops
@@ -122,50 +130,75 @@ struct Run {
     big: bool,
 }
 
-/// Which of `runs` (newest first) the caps keep, each whole: big runs take the byte budget first,
-/// newest first; then substantial small runs (at least [`FRAGMENT_ARCHIVE_BYTES`]), newest first,
-/// then fragments into whatever file/byte room remains. Fragments never force a substantial small
-/// run out under the count cap (the newest substantial is kept whatever its number). Returns, in
-/// the input order, `None` for a run kept or why it is dropped. shortcut: the plan comes before
-/// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
-/// and may have pushed out one that would have fitted; it is deleted, so the next run plans
-/// without it.
+/// Which of `runs` (newest first) the caps keep, each whole: newest substantial small runs take
+/// up to [`SMALL_RUN_RESERVE_BYTES`] (and the file count) first so gameplay archives survive when
+/// offline warms alone would fill [`MAX_ARCHIVE_BYTES`]; big runs then take the remaining byte
+/// budget, newest first; then further substantial small runs and fragments into whatever room
+/// remains. Fragments never force a substantial small run out under the count cap (the newest
+/// substantial is kept whatever its number). Returns, in the input order, `None` for a run kept
+/// or why it is dropped. shortcut: the plan comes before loading, so a file Metal then refuses
+/// (another GPU or OS) still took its share of the bytes and may have pushed out one that would
+/// have fitted; it is deleted, so the next run plans without it.
 fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
+    keep_runs_reserved(runs, max_bytes, max_files, SMALL_RUN_RESERVE_BYTES)
+}
+
+fn keep_runs_reserved(runs: &[Run], max_bytes: u64, max_files: usize, small_reserve: u64) -> Vec<Option<Dropped>> {
     let mut out = vec![None; runs.len()];
+    let mut claimed = vec![false; runs.len()];
     let mut total = 0u64;
-    let mut fits = |bytes: u64| match total.checked_add(bytes).filter(|&t| t <= max_bytes) {
-        Some(t) => {
-            total = t;
-            true
+    let mut small_files = 0usize;
+    let mut full = false;
+    // Newest gameplay / world-run archives before warms claim the whole byte cap.
+    assign_small_runs(runs, &mut out, &mut claimed, &mut total, &mut small_files, &mut full, max_files, true, small_reserve.min(max_bytes), max_bytes);
+    for (i, run) in runs.iter().enumerate().filter(|(_, run)| run.big) {
+        if !total.checked_add(run.bytes).is_some_and(|t| t <= max_bytes) {
+            out[i] = Some(Dropped::Bytes);
+        } else {
+            total += run.bytes;
         }
-        None => false,
-    };
-    for (run, out) in runs.iter().zip(&mut out).filter(|(run, _)| run.big) {
-        if !fits(run.bytes) {
-            *out = Some(Dropped::Bytes);
-        }
+        claimed[i] = true;
     }
-    let mut assign_small = |substantial: bool, small_files: &mut usize, full: &mut bool| {
-        for (run, slot) in runs.iter().zip(&mut out).filter(|(run, _)| !run.big) {
-            let is_fragment = run.bytes < FRAGMENT_ARCHIVE_BYTES;
-            if is_fragment == substantial {
-                continue;
-            }
-            *full |= *small_files > 0 && *small_files + run.files > max_files;
-            if *full {
-                *slot = Some(Dropped::Count);
-            } else if fits(run.bytes) {
-                *small_files += run.files;
-            } else {
-                *slot = Some(Dropped::Bytes);
-            }
-        }
-    };
-    let (mut small_files, mut full) = (0usize, false);
-    // Substantial small runs first so a flood of tiny prewarm shards cannot take the 64 slots.
-    assign_small(true, &mut small_files, &mut full);
-    assign_small(false, &mut small_files, &mut full);
+    // Substantial small runs first so a flood of tiny prewarm shards cannot take the file slots.
+    assign_small_runs(runs, &mut out, &mut claimed, &mut total, &mut small_files, &mut full, max_files, true, max_bytes, max_bytes);
+    assign_small_runs(runs, &mut out, &mut claimed, &mut total, &mut small_files, &mut full, max_files, false, max_bytes, max_bytes);
     out
+}
+
+fn assign_small_runs(
+    runs: &[Run],
+    out: &mut [Option<Dropped>],
+    claimed: &mut [bool],
+    total: &mut u64,
+    small_files: &mut usize,
+    full: &mut bool,
+    max_files: usize,
+    substantial: bool,
+    limit: u64,
+    max_bytes: u64,
+) {
+    for (i, run) in runs.iter().enumerate() {
+        if run.big || claimed[i] {
+            continue;
+        }
+        let is_fragment = run.bytes < FRAGMENT_ARCHIVE_BYTES;
+        if is_fragment == substantial {
+            continue;
+        }
+        *full |= *small_files > 0 && *small_files + run.files > max_files;
+        if *full {
+            out[i] = Some(Dropped::Count);
+            claimed[i] = true;
+        } else if total.checked_add(run.bytes).is_some_and(|t| t <= limit) {
+            *total += run.bytes;
+            *small_files += run.files;
+            claimed[i] = true;
+        } else if limit >= max_bytes {
+            out[i] = Some(Dropped::Bytes);
+            claimed[i] = true;
+        }
+        // Reserve full: leave unclaimed for the post-warm pass under the real cap.
+    }
 }
 
 /// The run that wrote the archive file `name`: its name without the number of the write. The
@@ -1263,18 +1296,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
 
+        // Rasterization off requires a void vertex return (Metal rejects float4).
         let vs = r#"
             #include <metal_stdlib>
             using namespace metal;
-            vertex float4 v_main(uint vid [[vertex_id]]) {
-                return float4(0.0, 0.0, 0.0, 1.0);
-            }
+            vertex void v_main(uint vid [[vertex_id]]) {}
         "#;
         let library = dev
             .newLibraryWithSource_options_error(&NSString::from_str(vs), None)
             .expect("vertex-only library");
         let d = MTLRenderPipelineDescriptor::new();
-        // SAFETY: vertex-only depth prepass; rasterization off so Metal accepts a nil fragment.
+        // SAFETY: vertex-only; rasterization off so Metal accepts a nil fragment.
         unsafe {
             d.setVertexFunction(library.newFunctionWithName(&NSString::from_str("v_main")).as_deref());
             d.setRasterizationEnabled(false);
@@ -1321,6 +1353,11 @@ mod tests {
     fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
         let runs: Vec<Run> = files.iter().map(|&bytes| Run { files: 1, bytes, big: bytes >= BIG_ARCHIVE_BYTES }).collect();
         keep_runs(&runs, max_bytes, max_files)
+    }
+
+    fn keep_archives_reserved(files: &[u64], max_bytes: u64, max_files: usize, reserve: u64) -> Vec<Option<Dropped>> {
+        let runs: Vec<Run> = files.iter().map(|&bytes| Run { files: 1, bytes, big: bytes >= BIG_ARCHIVE_BYTES }).collect();
+        keep_runs_reserved(&runs, max_bytes, max_files, reserve)
     }
 
     /// Count cap: 64 newest 1 MiB fragments must not evict an older 100 MiB warm shard (v412 deleted
@@ -1390,6 +1427,32 @@ mod tests {
         // Two warms over the cap: the older warm goes.
         let kept = keep_archives(&[900 * MIB, 900 * MIB, MIB], 1024 * MIB, 64);
         assert_eq!(kept, vec![None, Some(Dropped::Bytes), None]);
+    }
+
+    /// Newest gameplay archive (~80 MiB) must outlive a stale warm when offline warms alone fill
+    /// [`MAX_ARCHIVE_BYTES`]. Without [`SMALL_RUN_RESERVE_BYTES`], seven 585 MiB warms take the
+    /// whole 4096 MiB cap and the newest small run is deleted — the live 5.2 GB metal/ case that
+    /// forced multi-second compute PSO recompiles. Revert the reserve to 0 to fail this.
+    #[test]
+    fn newest_gameplay_archive_outlives_stale_warm_when_warms_fill_byte_cap() {
+        const MIB: u64 = 1 << 20;
+        // Newest first: one substantial small gameplay run, then seven warms that fill 4096 MiB.
+        let mut files = vec![80 * MIB];
+        files.extend(std::iter::repeat_n(585 * MIB, 7));
+        let kept = keep_archives(&files, 4096 * MIB, 128);
+        assert_eq!(kept[0], None, "newest gameplay archive stays under the {} MiB reserve", SMALL_RUN_RESERVE_BYTES >> 20);
+        assert_eq!(
+            kept[1..].iter().filter(|k| k.is_none()).count(),
+            6,
+            "six warms fit beside the reserved gameplay run"
+        );
+        assert_eq!(kept.iter().filter(|k| **k == Some(Dropped::Bytes)).count(), 1);
+        assert_eq!(kept[7], Some(Dropped::Bytes), "oldest warm is the stale one dropped");
+
+        // Reserve 0 reproduces the bug: warms fill the cap, gameplay goes.
+        let broken = keep_archives_reserved(&files, 4096 * MIB, 128, 0);
+        assert_eq!(broken[0], Some(Dropped::Bytes), "without the reserve the newest gameplay run is evicted");
+        assert!(broken[1..].iter().all(Option::is_none), "all seven warms fit alone in 4096 MiB");
     }
 
     #[test]
