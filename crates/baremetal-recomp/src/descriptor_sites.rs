@@ -20,6 +20,58 @@ use crate::image::{Image, SCN_EXEC};
 /// Bytes from the `and` through the following `cmp`, at most [`WINDOW`].
 const WINDOW: usize = 48;
 
+/// RVAs of the six fill stores in today's title build (graphics, then compute).
+pub const SITE_RVAS: [u32; 6] = [0x4d9f04f, 0x4d9f10d, 0x4d9f19d, 0x4eec95e, 0x4eeca08, 0x4eeca83];
+
+/// Exact window bytes at each [`SITE_RVAS`] entry (`and` through `cmp`) for today's build.
+pub fn known_site_windows() -> &'static [(u32, &'static [u8])] {
+    &[
+        (
+            0x4d9f04f,
+            &[
+                0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6,
+                0x47, 0x0b, 0x39, 0xc5,
+            ],
+        ),
+        (
+            0x4d9f10d,
+            &[
+                0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6,
+                0x47, 0x0f, 0x41, 0x39, 0xc5,
+            ],
+        ),
+        // REX-prefixed `and r9d` in the image; finder starts at `81` (RVA+1).
+        (
+            0x4d9f19d,
+            &[
+                0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc4, 0xc1, 0x7c, 0x10, 0x02, 0xc4, 0xc1, 0x7c, 0x11, 0x04, 0x31,
+                0x44, 0x0f, 0xb6, 0x4f, 0x0d, 0x44, 0x39, 0xc8,
+            ],
+        ),
+        (
+            0x4eec95e,
+            &[
+                0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x01, 0x0f,
+                0xb6, 0x42, 0x0b, 0x39, 0xc5,
+            ],
+        ),
+        (
+            0x4eeca08,
+            &[
+                0x81, 0xe7, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x06, 0xc4, 0xa1, 0x7c, 0x11, 0x04, 0x07, 0x0f,
+                0xb6, 0x72, 0x0d, 0x39, 0xf0,
+            ],
+        ),
+        (
+            0x4eeca83,
+            &[
+                0x81, 0xe2, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02, 0x0f,
+                0xb6, 0x42, 0x0f, 0x41, 0x39, 0xc6,
+            ],
+        ),
+    ]
+}
+
 /// A patchable descriptor-heap store: image RVA of the `and`, its file offset,
 /// the store's offset and length inside `window`, and the window bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +81,52 @@ pub struct Site {
     pub store: usize,
     pub store_len: usize,
     pub window: Vec<u8>,
+}
+
+/// Destination form of one known fill store (x86 reg numbers, for the mark stub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteDest {
+    pub rva: u32,
+    pub base: u8,
+    pub index: u8,
+    pub disp: u8,
+}
+
+/// Today's six sites with the store destination the stub needs (fail closed if undecodable).
+pub fn known_site_destinations() -> &'static [SiteDest] {
+    &[
+        SiteDest { rva: 0x4d9f04f, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4d9f10d, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4d9f19d, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4eec95e, base: 1, index: 0, disp: 0 },
+        SiteDest { rva: 0x4eeca08, base: 7, index: 0, disp: 0 },
+        SiteDest { rva: 0x4eeca83, base: 2, index: 0, disp: 0 },
+    ]
+}
+
+/// Low-3-bit base/index/disp from a site's VEX store, or `None` if undecodable.
+pub fn site_destination(site: &Site) -> Option<SiteDest> {
+    let pref = match site.window.get(site.store)? {
+        0xc5 => 3usize,
+        0xc4 => 4,
+        _ => return None,
+    };
+    let modrm = *site.window.get(site.store + pref)?;
+    if modrm & 7 != 4 {
+        return None;
+    }
+    let sib = *site.window.get(site.store + pref + 1)?;
+    let disp = match modrm >> 6 {
+        0 => 0u8,
+        1 => *site.window.get(site.store + pref + 2)?,
+        _ => return None,
+    };
+    Some(SiteDest {
+        rva: site.rva,
+        base: sib & 7,
+        index: (sib >> 3) & 7,
+        disp,
+    })
 }
 
 /// Scans executable sections of an already-loaded PE for the six descriptor-store
@@ -194,66 +292,16 @@ mod tests {
     use super::*;
     use crate::image::Image;
 
-    /// The six windows from the title (bytes only; no image). Store offsets are
-    /// relative to the `and` opcode (`81`), matching the finder RVA rule.
+    /// Store offsets/lengths relative to the `and` (`81`), matching the finder RVA rule.
     fn six_windows() -> Vec<(u32, usize, usize, &'static [u8])> {
         // (planted RVA of `81`, store_at, store_len, window from `and` through `cmp`)
         vec![
-            (
-                0x4d9f04f,
-                10,
-                5,
-                &[
-                    0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6,
-                    0x47, 0x0b, 0x39, 0xc5,
-                ],
-            ),
-            (
-                0x4d9f10d,
-                10,
-                5,
-                &[
-                    0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6,
-                    0x47, 0x0f, 0x41, 0x39, 0xc5,
-                ],
-            ),
-            // REX-prefixed `and r9d` in the image; finder starts at `81` (RVA+1).
-            (
-                0x4d9f19d,
-                11,
-                6,
-                &[
-                    0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc4, 0xc1, 0x7c, 0x10, 0x02, 0xc4, 0xc1, 0x7c, 0x11, 0x04, 0x31,
-                    0x44, 0x0f, 0xb6, 0x4f, 0x0d, 0x44, 0x39, 0xc8,
-                ],
-            ),
-            (
-                0x4eec95e,
-                10,
-                6,
-                &[
-                    0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x01, 0x0f,
-                    0xb6, 0x42, 0x0b, 0x39, 0xc5,
-                ],
-            ),
-            (
-                0x4eeca08,
-                10,
-                6,
-                &[
-                    0x81, 0xe7, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x06, 0xc4, 0xa1, 0x7c, 0x11, 0x04, 0x07, 0x0f,
-                    0xb6, 0x72, 0x0d, 0x39, 0xf0,
-                ],
-            ),
-            (
-                0x4eeca83,
-                10,
-                6,
-                &[
-                    0x81, 0xe2, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02, 0x0f,
-                    0xb6, 0x42, 0x0f, 0x41, 0x39, 0xc6,
-                ],
-            ),
+            (0x4d9f04f, 10, 5, known_site_windows()[0].1),
+            (0x4d9f10d, 10, 5, known_site_windows()[1].1),
+            (0x4d9f19d, 11, 6, known_site_windows()[2].1),
+            (0x4eec95e, 10, 6, known_site_windows()[3].1),
+            (0x4eeca08, 10, 6, known_site_windows()[4].1),
+            (0x4eeca83, 10, 6, known_site_windows()[5].1),
         ]
     }
 
@@ -354,5 +402,24 @@ mod tests {
         let pe = pe_with_text(0x1000, &text);
         let img = Image::parse(&pe).unwrap();
         assert!(find(&img).is_empty());
+    }
+
+    #[test]
+    fn known_destinations_match_decoded_windows() {
+        let wins = six_windows();
+        let text_rva = 0x4d9f000u32;
+        let span = 0x4eecb00 - text_rva;
+        let mut text = vec![0xccu8; span as usize];
+        for &(rva, _, _, bytes) in &wins {
+            let off = (rva - text_rva) as usize;
+            text[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        let pe = pe_with_text(text_rva, &text);
+        let sites = find(&Image::parse(&pe).unwrap());
+        let known = known_site_destinations();
+        assert_eq!(sites.len(), 6);
+        for (site, expect) in sites.iter().zip(known.iter()) {
+            assert_eq!(site_destination(site), Some(*expect));
+        }
     }
 }

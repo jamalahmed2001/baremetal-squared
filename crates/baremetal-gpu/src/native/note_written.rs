@@ -4,6 +4,187 @@ use crate::descriptor::{self, View};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Matches `baremetal_recomp::marks` (view-heap store Marks contract).
+pub(super) const MARKS_SLOT_BYTES: u64 = 32;
+pub(super) const MARKS_CHUNK_SLOTS: u32 = 1024;
+pub(super) const MARKS_MAX_SLOTS: u32 = 1_048_576;
+const MARKS_SLOT_WORDS: usize = (MARKS_MAX_SLOTS as usize) / 64;
+const MARKS_CHUNK_WORDS: usize = (MARKS_MAX_SLOTS as usize / MARKS_CHUNK_SLOTS as usize) / 64;
+
+/// `#[repr(C)]` Marks the store stub writes; layout must stay aligned with recomp.
+#[repr(C)]
+#[derive(Clone)]
+pub(super) struct ViewHeapMarks {
+    pub heap_first_byte: u64,
+    pub heap_len_bytes: u64,
+    pub chunks: [u64; MARKS_CHUNK_WORDS],
+    pub slots: [u64; MARKS_SLOT_WORDS],
+}
+
+impl ViewHeapMarks {
+    pub(super) fn new(heap_first_byte: u64, heap_len_bytes: u64) -> Self {
+        Self {
+            heap_first_byte,
+            heap_len_bytes,
+            chunks: [0; MARKS_CHUNK_WORDS],
+            slots: [0; MARKS_SLOT_WORDS],
+        }
+    }
+
+    pub(super) fn slot_count(&self) -> u32 {
+        ((self.heap_len_bytes / MARKS_SLOT_BYTES) as u32).min(MARKS_MAX_SLOTS)
+    }
+
+    pub(super) fn mark_slot(&mut self, slot: u32) {
+        if slot >= self.slot_count() {
+            return;
+        }
+        self.slots[(slot / 64) as usize] |= 1u64 << (slot % 64);
+        let chunk = slot / MARKS_CHUNK_SLOTS;
+        self.chunks[(chunk / 64) as usize] |= 1u64 << (chunk % 64);
+    }
+
+    pub(super) fn slot_dirty(&self, slot: u32) -> bool {
+        if slot >= MARKS_MAX_SLOTS {
+            return false;
+        }
+        self.slots[(slot / 64) as usize] & (1u64 << (slot % 64)) != 0
+    }
+
+    pub(super) fn dirty_slots(&self) -> Vec<u32> {
+        let n = self.slot_count();
+        (0..n).filter(|&s| self.slot_dirty(s)).collect()
+    }
+}
+
+/// Store+mark stub effect (allocation-free). False → fall back to the full scan.
+pub(super) fn note_store(
+    marks: &mut ViewHeapMarks,
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    dest: u64,
+) -> bool {
+    if heap_len_bytes == 0 || heap_len_bytes % MARKS_SLOT_BYTES != 0 {
+        return false;
+    }
+    if dest < heap_first_byte || dest >= heap_first_byte.saturating_add(heap_len_bytes) {
+        return false;
+    }
+    let off = dest - heap_first_byte;
+    if off % MARKS_SLOT_BYTES != 0 {
+        return false;
+    }
+    let slot = (off / MARKS_SLOT_BYTES) as u32;
+    if slot >= MARKS_MAX_SLOTS || slot >= (heap_len_bytes / MARKS_SLOT_BYTES) as u32 {
+        return false;
+    }
+    marks.heap_first_byte = heap_first_byte;
+    marks.heap_len_bytes = heap_len_bytes;
+    marks.mark_slot(slot);
+    true
+}
+
+/// Fail closed: Marks for another heap / empty → `None` (keep the full scan).
+pub(super) fn decode_for_heap<'a>(
+    marks: &'a ViewHeapMarks,
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+) -> Option<&'a ViewHeapMarks> {
+    if marks.heap_len_bytes == 0
+        || marks.heap_len_bytes % MARKS_SLOT_BYTES != 0
+        || marks.heap_first_byte != heap_first_byte
+        || marks.heap_len_bytes != heap_len_bytes
+    {
+        return None;
+    }
+    Some(marks)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MarksVerifyReport {
+    pub missed: u32,
+    pub invented: u32,
+}
+
+impl MarksVerifyReport {
+    pub(super) fn agree(self) -> bool {
+        self.missed == 0 && self.invented == 0
+    }
+}
+
+/// Shadow-verify Marks vs the same frame's full-scan dirty slots.
+pub(super) fn verify_marks(marks: &ViewHeapMarks, scan_dirty: &[u32]) -> MarksVerifyReport {
+    let n = marks.slot_count();
+    let mut scan_bits = vec![0u64; MARKS_SLOT_WORDS];
+    for &slot in scan_dirty {
+        if slot < n {
+            scan_bits[(slot / 64) as usize] |= 1u64 << (slot % 64);
+        }
+    }
+    let words = (n as usize).div_ceil(64).min(MARKS_SLOT_WORDS);
+    let mut missed = 0u32;
+    let mut invented = 0u32;
+    for w in 0..words {
+        let m = marks.slots[w];
+        let s = scan_bits[w];
+        let last = if w + 1 == words && n % 64 != 0 {
+            (1u64 << (n % 64)) - 1
+        } else {
+            u64::MAX
+        };
+        missed += (s & !m & last).count_ones();
+        invented += (m & !s & last).count_ones();
+    }
+    MarksVerifyReport { missed, invented }
+}
+
+/// Loud gate: Marks active, full scan still running. Err keeps the scan's answer.
+pub(super) fn shadow_verify_gate(
+    marks: &ViewHeapMarks,
+    scan_dirty: &[u32],
+) -> Result<MarksVerifyReport, String> {
+    let report = verify_marks(marks, scan_dirty);
+    if report.agree() {
+        return Ok(report);
+    }
+    Err(format!(
+        "MARKS SHADOW-VERIFY MISMATCH: missed={} invented={} (full scan kept; Marks not trusted this frame)",
+        report.missed, report.invented
+    ))
+}
+
+/// Consume Marks for `span`: dirty slots that a full scan of the same span would also visit.
+/// `None` when Marks cannot be decoded for this heap (caller keeps the full scan).
+pub(super) fn consume_dirty_slots(
+    marks: &ViewHeapMarks,
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    span: Range<usize>,
+) -> Option<Vec<usize>> {
+    let marks = decode_for_heap(marks, heap_first_byte, heap_len_bytes)?;
+    let mut out = Vec::new();
+    for slot in span {
+        let s = slot as u32;
+        if marks.slot_dirty(s) {
+            out.push(slot);
+        }
+    }
+    Some(out)
+}
+
+#[cold]
+pub(super) fn report_marks_mismatch(heap: u64, missed: u32, invented: u32) {
+    static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+    let n = MISMATCHES.fetch_add(1, Relaxed) + 1;
+    tracing::error!(
+        mismatch = n,
+        heap,
+        missed,
+        invented,
+        "MARKS SHADOW-VERIFY MISMATCH: full scan kept; Marks not trusted this frame"
+    );
+}
+
 /// Bitmask of `Root::Table` slots (`0..16`) the compute shader's metadata proves may be written.
 /// Returns `None` when writes may be unbounded or target an unmasked slot, meaning
 /// [`NativeHost::note_written`] must conservatively scan every bound resource table.
@@ -322,5 +503,39 @@ mod tests {
             assert_eq!(keys, [0xdddd_0000, 0xcccc_0000]);
         }
         drop(slots);
+    }
+
+    #[test]
+    fn marks_consumer_matches_scan_dirty_slots() {
+        let heap = 0x3000_0000u64;
+        let len = 64 * MARKS_SLOT_BYTES;
+        let mut marks = ViewHeapMarks::new(0, 0);
+        assert!(note_store(&mut marks, heap, len, heap + 2 * MARKS_SLOT_BYTES));
+        assert!(note_store(&mut marks, heap, len, heap + 7 * MARKS_SLOT_BYTES));
+        let scan = vec![2u32, 7];
+        assert!(shadow_verify_gate(&marks, &scan).is_ok());
+        let consumed = consume_dirty_slots(&marks, heap, len, 0..16).unwrap();
+        assert_eq!(consumed, vec![2usize, 7]);
+        // Same state the full scan would report for those slots.
+        assert_eq!(consumed, scan.iter().map(|&s| s as usize).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn marks_shadow_verify_reports_one_slot_difference() {
+        let mut marks = ViewHeapMarks::new(0x1000_0000, 32 * MARKS_SLOT_BYTES);
+        marks.mark_slot(1);
+        marks.mark_slot(2);
+        let err = shadow_verify_gate(&marks, &[1, 3]).unwrap_err();
+        assert!(err.contains("MARKS SHADOW-VERIFY MISMATCH"));
+        let report = verify_marks(&marks, &[1, 3]);
+        assert_eq!(report, MarksVerifyReport { missed: 1, invented: 1 });
+        assert!(!report.agree());
+    }
+
+    #[test]
+    fn undecodable_marks_fall_back_to_full_scan() {
+        let marks = ViewHeapMarks::new(0x1000, 64 * MARKS_SLOT_BYTES);
+        assert!(decode_for_heap(&marks, 0x2000, 64 * MARKS_SLOT_BYTES).is_none());
+        assert!(consume_dirty_slots(&marks, 0x2000, 64 * MARKS_SLOT_BYTES, 0..4).is_none());
     }
 }
