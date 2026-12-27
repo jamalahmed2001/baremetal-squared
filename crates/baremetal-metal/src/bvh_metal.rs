@@ -775,7 +775,6 @@ impl GpuBufferWriteTracker {
 
     /// Scope an unbounded write to reachable pool ranges `[start, end)`.
     /// Empty/invalid `pools` or scoped-table overflow fails closed like [`Self::record_unbounded`].
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record_unbounded_pools(&mut self, pools: &[(u64, u64)], submit_mark: u64) {
         let mut any = false;
         for &(start, end) in pools {
@@ -1788,13 +1787,29 @@ impl BvhMetalCache {
 
     /// Scope an unbounded GPU write to reachable pool ranges; empty `pools` fails closed.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record_gpu_write_unbounded_pools(
         &mut self,
         pools: &[(u64, u64)],
         submit_mark: u64,
     ) {
         self.gpu_writes.record_unbounded_pools(pools, submit_mark);
+    }
+
+    /// Test/wiring helper: query the GPU write tracker for `[gpu_start, gpu_end)`.
+    #[cfg(test)]
+    pub(crate) fn test_query_gpu_writes(
+        &self,
+        gpu_start: u64,
+        gpu_end: u64,
+        since_epoch: u64,
+    ) -> RangeWriteStatus {
+        self.gpu_writes.query_range(gpu_start, gpu_end, since_epoch)
+    }
+
+    /// Test/wiring helper: current GPU write tracker epoch.
+    #[cfg(test)]
+    pub(crate) fn test_gpu_write_epoch(&self) -> u64 {
+        self.gpu_writes.current_epoch()
     }
 
     /// Drop BLAS/TLAS live entries at `guest_va` so a failed rebuild cannot reuse stale geometry.
