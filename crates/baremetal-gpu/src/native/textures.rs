@@ -7498,6 +7498,9 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: FastMap<usize, u32>,
+    /// Keys [`super::textures::bake`] ensured for the current submission: not given up under
+    /// [`Title::keep_to_budget`] until the next bake clears and re-pins.
+    pub(super) submission_pins: FastSet<usize>,
     #[cfg(target_os = "macos")]
     frame_names: names::FrameNames,
     /// Shared `Arc<Layout>` handles per live texture key so probe/sync jobs clone an `Arc`
@@ -7554,6 +7557,7 @@ impl Default for Budget {
             frame_base: crate::frame::current(),
             logged: None,
             named: FastMap::default(),
+            submission_pins: FastSet::default(),
             #[cfg(target_os = "macos")]
             frame_names: names::FrameNames::default(),
             layouts: std::cell::RefCell::new(FastMap::default()),
@@ -7668,6 +7672,10 @@ pub(super) const RECHECK: u64 = 64;
 /// frame.
 pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 
+/// Measured sampled-texture working-set ceiling on a 36 GB Mac (recommended_working_set 28_753 MiB
+/// minus ~13_667 MiB non-budget overhead). A configured budget in \[8192 MiB, this) thrash-evicts.
+pub const MEASURED_WORKING_SET_TEXTURE_BUDGET: u64 = 15_086 << 20;
+
 /// Bytes of host texture copies to allow: `BAREMETAL_METAL_TEXTURE_BUDGET_MB` MiB. Off (0) unless
 /// that is set to a number, until there are runs on more machines.
 pub fn texture_budget(var: Option<&str>) -> u64 {
@@ -7721,17 +7729,31 @@ static OVERLAP_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 static SHARED_TRACE: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
-    /// Sets the texture budget in bytes (0: none).
+    /// Sets the texture budget in bytes (0: none). A configured budget at or above 8192 MiB but
+    /// below [`MEASURED_WORKING_SET_TEXTURE_BUDGET`] is raised to that ceiling so keep_to_budget
+    /// does not thrash-evict the measured sampled working set.
     pub fn set_texture_budget(&mut self, bytes: u64) {
-        self.budget.limit = bytes;
+        const LAUNCHER_FLOOR: u64 = 8192 << 20;
+        self.budget.limit = if bytes >= LAUNCHER_FLOOR && bytes < MEASURED_WORKING_SET_TEXTURE_BUDGET
+        {
+            MEASURED_WORKING_SET_TEXTURE_BUDGET
+        } else {
+            bytes
+        };
     }
 
     /// Whether `t` (title texture `key`) may be given up: a sampled texture filled only from title
     /// memory (not a render target, depth or GPU-written texture, nor one ever viewed for unordered
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
-    /// references are all there are: `Title::textures` and the host's resources).
+    /// references are all there are: `Title::textures` and the host's resources), and that this
+    /// submission has not queued for upload or pinned for a heap-indexed draw.
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        self.holds_only_memory(key, t)
+            && Rc::strong_count(&t.texture) <= 2
+            && !self.host.texture_in_use(key)
+            && !self.heap_read_lately(key)
+            && !self.unloaded.contains(&key)
+            && !self.is_named(key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -7985,12 +8007,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    /// Whether `key` is pinned by the current submission (either explicitly in `budget.named`
-    /// or via the active per-frame cached set while `frame_names.in_flight` is set).
+    /// Whether `key` is pinned by the current submission (either explicitly in `budget.named`,
+    /// via the active per-frame cached set while `frame_names.in_flight` is set, or by bake's
+    /// heap-draw ensure pins).
     #[inline]
     pub(super) fn is_named(&self, key: usize) -> bool {
         self.budget.named.contains_key(&key)
+            || self.budget.submission_pins.contains(&key)
             || (self.budget.frame_names.in_flight && self.budget.frame_names.keys.contains(&key))
+    }
+
+    /// Pins `key` (and its sharing owner) so [`Self::keep_to_budget`] cannot give it up under the
+    /// submission that just ensured it for a heap-indexed draw.
+    pub(crate) fn pin_submission_texture(&mut self, key: usize) {
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+        self.budget.submission_pins.insert(key);
+        self.budget.submission_pins.insert(owner);
+    }
+
+    /// Clears bake ensure-pins from a prior submission before the next ensure pass re-pins.
+    pub(crate) fn clear_submission_pins(&mut self) {
+        self.budget.submission_pins.clear();
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
@@ -8346,6 +8383,69 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let serial = self.sync_serial;
             self.heap_read.retain(|_, s| s.saturating_add(HEAP_READ_KEEP) >= serial);
         }
+    }
+}
+
+#[cfg(test)]
+mod place_budget_tests {
+    use super::{MEASURED_WORKING_SET_TEXTURE_BUDGET, Title};
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::memory::PoolTable;
+    use super::TextureInfo;
+    use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::sync::Arc;
+
+    #[test]
+    fn set_texture_budget_raises_launcher_place_floor_to_measured_working_set() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.set_texture_budget(8192 << 20);
+        assert_eq!(t.budget.limit, MEASURED_WORKING_SET_TEXTURE_BUDGET);
+        t.set_texture_budget(1);
+        assert_eq!(t.budget.limit, 1, "tiny test budgets stay tiny");
+        t.set_texture_budget(0);
+        assert_eq!(t.budget.limit, 0, "0 stays off");
+    }
+
+    #[test]
+    fn unloaded_placed_texture_is_not_evicted_under_budget() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let mem = vec![0u8; layout.size as usize];
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: mem.as_ptr(),
+                size: mem.len(),
+            },
+        );
+        assert!(t.realize(1));
+        assert!(t.unloaded.contains(&1), "realize queues first upload");
+        t.set_texture_budget(1);
+        t.budget.next_check = 0;
+        t.keep_to_budget();
+        assert!(
+            t.textures.contains_key(&1) && t.host.knows(1),
+            "unloaded placed texture must not be given up before its submission uploads it"
+        );
+        let _ = mem;
     }
 }
 

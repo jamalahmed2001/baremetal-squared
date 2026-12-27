@@ -5195,6 +5195,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if !super::switch::on(super::switch::BAKE_SOURCES) {
             return;
         }
+        // Drop prior submission's ensure-pins before re-pinning what this pass keeps.
+        self.clear_submission_pins();
         let mut scan = self.take_bake_scan_scratch(fast_mode == FastMode::On);
         {
             let _list_scan = ft::Timer::new(Metric::SyncNamedListScan);
@@ -6633,6 +6635,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let stamp = self.sync_serial.saturating_add(1);
             self.heap_read.insert(owner, stamp);
             self.heap_read.insert(key, stamp);
+            self.pin_submission_texture(key);
             let serial = self.budget.serial.saturating_add(1);
             let mut queue_upload = false;
             let mut owner_size = 0u64;
@@ -6893,6 +6896,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let owner = self.sharing_object(owner).unwrap_or(owner);
                 self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
+                self.pin_submission_texture(key);
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = used_serial;
                     self.budget.touch_lru(owner, used_serial);
@@ -6979,6 +6983,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let stamp = self.sync_serial.saturating_add(1);
                 self.heap_read.insert(owner, stamp);
                 self.heap_read.insert(key, stamp);
+                self.pin_submission_texture(key);
                 let serial = self.budget.serial.saturating_add(1);
                 let mut queue_upload = false;
                 let mut owner_size = 0u64;
@@ -7133,11 +7138,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let skip_stale_mirror = self.host.texture_at(key).is_none()
             && (mir == "mir=ver_stale"
                 || (mir == "mir=rec_stale" && !covered && !evicted && !shows_key));
-        let now = if skip_stale_mirror {
+        let mut now = if skip_stale_mirror {
             false
         } else {
             self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key)
         };
+        // Fail closed: never leave a blank remade slot for the draw to sample when texels
+        // cannot be uploaded this submission (e.g. overlap with a live GPU-written target).
+        if now {
+            let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+            let needs_upload = self.textures.get(&owner).is_some_and(|t| {
+                t.uploads == 0
+                    && !t.info.render_target()
+                    && !t.gpu_written
+                    && t.info.desc().is_none_or(|d| !d.format.is_depth())
+            });
+            if needs_upload && !self.unloaded.contains(&owner) {
+                heap.shows(index, None);
+                now = false;
+            }
+        }
         found.made += usize::from(now);
         found.still_null += usize::from(!now);
         let n = work.counters()[2].fetch_add(1, Relaxed);
@@ -10659,5 +10679,160 @@ mod tests {
         crate::descriptor::forget(key_b);
         crate::descriptor::forget(key_c);
         drop((memory, slots, scratch));
+    }
+
+    /// A placed texture a submission's bake ensure pinned must not be given up under that
+    /// submission's `keep_to_budget`, even when over budget and no heap entry shows it.
+    #[test]
+    fn placed_texture_submission_pin_is_not_evicted_under_budget() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use std::sync::Arc;
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let mem_pin = vec![0u8; layout.size as usize];
+        let mem_idle = vec![0u8; layout.size as usize];
+        let info = |mem: &[u8]| crate::native::textures::TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory: mem.as_ptr(),
+            size: mem.len(),
+        };
+        t.texture_created(1, info(&mem_pin));
+        t.texture_created(2, info(&mem_idle));
+        assert!(t.realize(1) && t.realize(2));
+        // Idle already uploaded: only the pin (not `unloaded`) protects key 1.
+        t.textures.get_mut(&2).unwrap().uploads = 1;
+        t.unloaded.remove(&2);
+        t.unloaded.remove(&1);
+        t.textures.get_mut(&1).unwrap().uploads = 1;
+        t.pin_submission_texture(1);
+        t.set_texture_budget(1);
+        t.budget.next_check = 0;
+        t.budget.frame_names.in_flight = false;
+        t.keep_to_budget();
+        assert!(
+            t.host.knows(1) && t.textures.contains_key(&1),
+            "submission-pinned placed texture must survive keep_to_budget"
+        );
+        assert!(
+            !t.textures.contains_key(&2),
+            "unpinned idle texture is given up under budget"
+        );
+        let _ = (mem_pin, mem_idle);
+    }
+
+    /// An evicted texture a heap-indexed draw names is remade and shown before the draw;
+    /// `keep_to_budget` under that pin must not give it up again.
+    #[test]
+    fn placed_evicted_texture_is_remade_before_draw_and_not_re_evicted() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use std::sync::Arc;
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let memory = vec![0x5au8; 4096];
+        let tex = crate::resource::test_texture_at(memory.as_ptr() as u64, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = tex as usize;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 16,
+            height: 16,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        t.texture_created(
+            key,
+            crate::native::textures::TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 16,
+                height: 16,
+                depth_or_layers: 1,
+                flags: 0,
+                layout: layout.clone(),
+                memory: memory.as_ptr(),
+                size: memory.len().min(layout.size as usize),
+            },
+        );
+        assert!(t.realize(key));
+        t.textures.get_mut(&key).unwrap().uploads = 1;
+        t.unloaded.remove(&key);
+        let slots = [0u32; 8];
+        let start = slots.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+        crate::descriptor::record(start, View::Shader(key, None));
+        assert!(t.host.mirror(start).unwrap());
+        assert_eq!(heap.shows_at(0), Some(key));
+
+        t.host.evict_texture(key);
+        assert!(t.host.is_evicted(key));
+        assert_eq!(heap.shows_at(0), None);
+
+        t.clear_submission_pins();
+        let got = t.ensure_sources_with_fast(&heap, &[0], "revive_place", 1, Work::Draws, None, FastMode::Off);
+        assert_eq!(
+            (got.still_null, got.made, got.textures),
+            (0, 1, 1),
+            "evicted texture must be remade and shown before the draw"
+        );
+        assert_eq!(heap.shows_at(0), Some(key));
+        assert!(t.is_named(key), "remade texture is pinned for the submission");
+
+        let idle_mem = vec![0u8; 4096];
+        let idle_tex =
+            crate::resource::test_texture_at(idle_mem.as_ptr() as u64, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+        let idle = idle_tex as usize;
+        t.texture_created(
+            idle,
+            crate::native::textures::TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 16,
+                height: 16,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: idle_mem.as_ptr(),
+                size: idle_mem.len().min(t.textures[&key].info.size),
+            },
+        );
+        assert!(t.realize(idle));
+        t.textures.get_mut(&idle).unwrap().uploads = 1;
+        t.unloaded.remove(&idle);
+        t.unloaded.remove(&key);
+        t.set_texture_budget(1);
+        t.budget.next_check = 0;
+        t.budget.frame_names.in_flight = false;
+        t.keep_to_budget();
+        assert!(
+            t.host.knows(key) && heap.shows_at(0) == Some(key),
+            "remade texture must not be re-evicted under the draw that needs it"
+        );
+        crate::descriptor::forget(key);
+        crate::descriptor::forget(idle);
+        let _ = (memory, slots, idle_mem);
     }
 }
