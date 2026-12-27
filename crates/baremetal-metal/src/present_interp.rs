@@ -135,6 +135,8 @@ pub(crate) struct InterpFrameInputs {
     pub motion_scale: [f32; 2],
     pub jitter: [f32; 2],
     pub reset: bool,
+    /// Ring capture sequence (`None` for test-built textures that skip hole checks).
+    capture_seq: Option<u64>,
     /// Shared slot consumer CB handle so [`InterpInputsCapture`] keeps the snapshot textures
     /// untouched until the interpolation command buffer finishes on the GPU.
     consumer_cb: Option<Rc<RefCell<Option<Cb>>>>,
@@ -157,6 +159,7 @@ impl InterpFrameInputs {
             motion_scale: sanitize_vec2(meta.motion_scale, [1.0, 1.0]),
             jitter: sanitize_vec2(meta.jitter, [0.0, 0.0]),
             reset: meta.reset,
+            capture_seq: None,
             consumer_cb: None,
         }
     }
@@ -208,6 +211,7 @@ struct PendingCapture {
     slot: usize,
     input: [usize; 2],
     meta: CaptureMeta,
+    seq: u64,
 }
 
 /// Completion-owned ring of private depth/motion snapshots populated during `UpscalePass` and
@@ -218,8 +222,24 @@ pub(crate) struct InterpInputsCapture {
     slots: Vec<SnapshotSlot>,
     next: usize,
     latest: Option<PendingCapture>,
+    /// Monotonic id stamped on each successful capture; untaken overwrites skip an id (a hole).
+    next_seq: u64,
     warned_invalid: bool,
     warned_exhausted: bool,
+}
+
+/// Next capture sequence id; an untaken prior snapshot burns one id so present sees a hole.
+fn next_capture_seq(next_seq: &mut u64, had_untaken: bool) -> u64 {
+    if had_untaken {
+        *next_seq = next_seq.saturating_add(1);
+    }
+    *next_seq = next_seq.saturating_add(1);
+    *next_seq
+}
+
+/// Whether `on` may show a midpoint this frame.
+fn presentable_midpoint(mode: Mode, ready: Option<Duration>) -> Option<Duration> {
+    ready.filter(|_| mode == Mode::On)
 }
 
 fn valid_capture_textures(
@@ -365,6 +385,7 @@ impl InterpInputsCapture {
         slot.producer_cb = Some(cb.retain());
         slot.producer_mtl4 = None;
         self.next = slot_idx.wrapping_add(1);
+        let seq = next_capture_seq(&mut self.next_seq, self.latest.is_some());
         self.latest = Some(PendingCapture {
             slot: slot_idx,
             input,
@@ -374,6 +395,7 @@ impl InterpInputsCapture {
                 jitter: sanitize_vec2(meta.jitter, [0.0, 0.0]),
                 reset: meta.reset || prev_reset,
             },
+            seq,
         });
         true
     }
@@ -471,6 +493,7 @@ impl InterpInputsCapture {
         slot.producer_mtl4 = Some((completion_event.clone(), completion_mark));
         let out = (slot.depth.clone(), slot.motion.clone());
         self.next = slot_idx.wrapping_add(1);
+        let seq = next_capture_seq(&mut self.next_seq, self.latest.is_some());
         self.latest = Some(PendingCapture {
             slot: slot_idx,
             input,
@@ -480,6 +503,7 @@ impl InterpInputsCapture {
                 jitter: sanitize_vec2(meta.jitter, [0.0, 0.0]),
                 reset: meta.reset || prev_reset,
             },
+            seq,
         });
         Some(out)
     }
@@ -497,6 +521,7 @@ impl InterpInputsCapture {
             motion_scale: pending.meta.motion_scale,
             jitter: pending.meta.jitter,
             reset: pending.meta.reset,
+            capture_seq: Some(pending.seq),
             consumer_cb: Some(slot.consumer_cb.clone()),
         })
     }
@@ -505,6 +530,7 @@ impl InterpInputsCapture {
     pub(crate) fn has_latest(&self) -> bool {
         self.latest.is_some()
     }
+
 }
 
 /// Maximum valid absolute motion magnitude (render pixels) before treating a texel as an unwritten
@@ -623,6 +649,10 @@ pub(crate) struct FrameInterp {
     diff_max: f32,
     /// Guards against phantom upscaler reset storms without suppressing isolated cuts or GPU CutDetector.
     reset_filter: UpscaleResetFilter,
+    /// Last ring `capture_seq` consumed with a real colour; a gap means depth/motion skipped a real.
+    last_capture_seq: Option<u64>,
+    /// Output holds a midpoint that `on` may present; cleared on any hole.
+    ready_picture: bool,
 }
 
 impl FrameInterp {
@@ -634,6 +664,8 @@ impl FrameInterp {
             window: None,
             diff_max: 0.0,
             reset_filter: UpscaleResetFilter::default(),
+            last_capture_seq: None,
+            ready_picture: false,
         }
     }
 
@@ -692,6 +724,8 @@ impl FrameInterp {
                 g.compared = None;
             }
             self.reset_filter.reset();
+            self.ready_picture = false;
+            self.last_capture_seq = None;
             self.pair.bypass_movie(now);
             return None;
         }
@@ -700,6 +734,8 @@ impl FrameInterp {
                 g.compared = None;
             }
             self.reset_filter.reset();
+            self.ready_picture = false;
+            self.last_capture_seq = None;
             self.pair.bypass_no_inputs(now);
             self.log(now);
             return None;
@@ -711,9 +747,25 @@ impl FrameInterp {
                 g.compared = None;
             }
             self.reset_filter.reset();
+            self.ready_picture = false;
+            self.last_capture_seq = None;
             self.pair.bypass_no_inputs(now);
             self.log(now);
             return None;
+        }
+        // Untaken capture overwrite burns a seq id: depth/motion no longer matches the prior real.
+        if let (Some(prev), Some(cur)) = (self.last_capture_seq, inputs.capture_seq) {
+            if cur != prev + 1 {
+                if let Some(g) = &mut self.gpu {
+                    g.compared = None;
+                }
+                self.reset_filter.reset();
+                self.ready_picture = false;
+                self.pair.note_capture_hole();
+            }
+        }
+        if let Some(seq) = inputs.capture_seq {
+            self.last_capture_seq = Some(seq);
         }
         let picture = Picture {
             size: [src.width(), src.height()],
@@ -730,6 +782,7 @@ impl FrameInterp {
         }
         if self.reset_filter.accept(inputs.reset, inputs.jitter) {
             self.pair.reset();
+            self.ready_picture = false;
         }
         let step = self.pair.real_frame(now, picture);
         match step {
@@ -738,6 +791,7 @@ impl FrameInterp {
                 if let Some(g) = &mut self.gpu {
                     g.compared = None;
                 }
+                self.ready_picture = false;
                 self.log(now);
                 return None;
             }
@@ -745,6 +799,7 @@ impl FrameInterp {
                 self.gpu = Gpu::new(dev, src, &inputs)
                     .inspect_err(|e| tracing::warn!("present interpolation: no interpolator: {e}"))
                     .ok();
+                self.ready_picture = false;
             }
             Step::Encode { .. } => {}
         }
@@ -766,6 +821,7 @@ impl FrameInterp {
         queue_event: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
         on_commit: Option<&dyn Fn()>,
     ) -> Option<Duration> {
+        self.ready_picture = false;
         let Some(g) = &mut self.gpu else {
             self.pair.failed();
             return None;
@@ -827,7 +883,7 @@ impl FrameInterp {
             match encoded {
                 Ok(()) => {
                     count(Metric::InterpEncodes, 1);
-                    shown = ready.filter(|_| self.pair.mode() == Mode::On);
+                    shown = presentable_midpoint(self.pair.mode(), ready);
                     if ready.is_some()
                         && let Some(path) = DUMP.lock().unwrap_or_else(|e| e.into_inner()).take()
                     {
@@ -870,6 +926,7 @@ impl FrameInterp {
             on_commit();
         }
         g.cur ^= 1;
+        self.ready_picture = shown.is_some();
         shown
     }
 
@@ -901,6 +958,26 @@ impl FrameInterp {
     #[cfg(test)]
     pub(crate) fn counters(&self) -> Counters {
         self.pair.counters
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready_picture(&self) -> bool {
+        self.ready_picture
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready_picture_for_test(&mut self, ready: bool) {
+        self.ready_picture = ready;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_capture_seq(&self) -> Option<u64> {
+        self.last_capture_seq
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_capture_seq_for_test(&mut self, seq: Option<u64>) {
+        self.last_capture_seq = seq;
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -939,6 +1016,8 @@ impl FrameInterp {
             g.compared = None;
         }
         self.reset_filter.reset();
+        self.ready_picture = false;
+        self.last_capture_seq = None;
         self.pair.bypass_put_off(now);
     }
 }
@@ -1321,6 +1400,69 @@ mod pacing_cost_tests {
         assert_eq!(pair.counters.skipped_no_inputs, 1);
         assert_eq!(pair.counters.encodes, 0);
         assert_eq!(pair.counters.ready, 0);
+    }
+
+    /// Untaken capture overwrite skips a seq id so present sees a depth/motion hole.
+    #[test]
+    fn untaken_capture_seq_skips_an_id_for_the_hole() {
+        let mut seq = 0u64;
+        assert_eq!(next_capture_seq(&mut seq, false), 1);
+        assert_eq!(next_capture_seq(&mut seq, false), 2);
+        // Put-off left latest untaken; next UpscalePass burns id 3 and stamps 4.
+        assert_eq!(next_capture_seq(&mut seq, true), 4);
+        assert_ne!(
+            4,
+            2 + 1,
+            "present must not treat depth/motion as consecutive with the prior real"
+        );
+        let wait = Some(Duration::from_millis(20));
+        assert_eq!(presentable_midpoint(Mode::On, wait), wait);
+        assert_eq!(presentable_midpoint(Mode::Check, wait), None);
+    }
+
+    /// Capture-seq gap is a put-off hole (`skipped_put_off`); bypass leaves no ready picture.
+    #[test]
+    fn capture_seq_gap_and_bypass_clear_ready_picture() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = crate::present_pair::Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        // Clear the initial reset_next so the hole's reset is counted.
+        for at in [0u64, 40, 80, 120] {
+            let _ = pair.real_frame(t + Duration::from_millis(at), pic);
+        }
+        let ready_before = pair.counters.ready;
+        pair.note_capture_hole();
+        // Counter that shows the hole: skipped_put_off (ready must not advance across it).
+        assert_eq!(pair.counters.skipped_put_off, 1);
+        assert_eq!(pair.counters.ready, ready_before);
+        assert!(pair.counters.resets >= 1);
+        match pair.real_frame(t + Duration::from_millis(160), pic) {
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            } => {}
+            other => panic!("after capture hole, generated must not be ready, got {other:?}"),
+        }
+        let mut fi = FrameInterp::new(Mode::On);
+        fi.set_last_capture_seq_for_test(Some(2));
+        fi.set_ready_picture_for_test(true);
+        let cur = 4u64; // untaken overwrite after seq 2
+        assert_ne!(
+            cur,
+            fi.last_capture_seq().unwrap() + 1,
+            "depth/motion seq must not match the real it would be halved from"
+        );
+        fi.bypass_put_off(Instant::now());
+        assert!(!fi.ready_picture(), "bypass must clear ready picture");
+        assert_eq!(fi.last_capture_seq(), None);
+        assert_eq!(fi.counters().skipped_put_off, 1);
     }
 }
 
