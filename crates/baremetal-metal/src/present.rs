@@ -25,7 +25,7 @@ use objc2_quartz_core::{CAEDRMetadata, CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
 use baremetal_core::fast_hash::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Draws a texture over the whole target. Compiled by Metal's own compiler at run time (this is
 /// the one shader of the backend that is not converted DXIL).
@@ -85,6 +85,22 @@ pub fn set_window_hidden(hidden: bool) {
     if HIDDEN.swap(hidden, std::sync::atomic::Ordering::Relaxed) != hidden {
         tracing::info!(hidden, "present: the window's visibility changed");
     }
+}
+
+/// Prefer the last complete present on screen over encoding a frame that dropped a put-off draw.
+const HOLD_PREVIOUS_ON_PUT_OFF: bool = true;
+
+/// Armed when this tick dropped a put-off draw; cleared by the next [`Metal::try_present`].
+static HOLD_PREVIOUS_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// One-shot: the next present should keep the previous complete frame on screen (no re-encode).
+pub fn hold_previous_complete_frame() {
+    HOLD_PREVIOUS_COMPLETE.store(true, Ordering::Relaxed);
+}
+
+/// Whether a put-off hole may hold the previous complete present (fail closed otherwise).
+fn should_hold_previous_complete(armed: bool, frames: u64, pending: u8) -> bool {
+    HOLD_PREVIOUS_ON_PUT_OFF && armed && frames > 0 && pending == 0
 }
 
 // CAMetalLayer supports drawable acquisition on a background rendering thread. Only the
@@ -500,6 +516,15 @@ impl PresentBackend for Metal {
         }
         // A hidden window shows nothing; a drawable asked for already is still taken below.
         if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && surface.pending.get() == 0 {
+            surface.frames.set(surface.frames.get() + 1);
+            if counting_green() {
+                surface.green.borrow_mut().presented();
+            }
+            return Ok(true);
+        }
+        // Put-off drop this tick: leave the last complete drawable on screen (same shape as hidden).
+        let hold = HOLD_PREVIOUS_COMPLETE.swap(false, Ordering::Relaxed);
+        if should_hold_previous_complete(hold, surface.frames.get(), surface.pending.get()) {
             surface.frames.set(surface.frames.get() + 1);
             if counting_green() {
                 surface.green.borrow_mut().presented();
@@ -1725,6 +1750,60 @@ mod tests {
 
     /// [`HIDDEN`] is the process's: the tests that present take turns.
     static PRESENTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn put_off_hold_decision_fails_closed_without_a_prior_complete_frame() {
+        assert!(should_hold_previous_complete(true, 1, 0));
+        assert!(!should_hold_previous_complete(true, 0, 0), "first present must keep today's path");
+        assert!(!should_hold_previous_complete(true, 1, 1), "a drawable already asked for must keep today's path");
+        assert!(!should_hold_previous_complete(false, 1, 0), "a complete frame is unchanged when hold is not armed");
+    }
+
+    #[test]
+    fn put_off_incomplete_frame_holds_previous_complete_without_reencoding() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        // One complete present first (hidden path: counts a frame without a drawable).
+        set_window_hidden(true);
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(true));
+        set_window_hidden(false);
+        assert_eq!(surface.frames(), 1);
+        // No drawable available: without hold this would wait; with hold the previous stays on screen.
+        let (requests, _requests_rx) = std::sync::mpsc::channel();
+        let (_results, drawables) = std::sync::mpsc::channel();
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+        hold_previous_complete_frame();
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(true));
+        assert_eq!(surface.frames(), 2);
+        assert!(surface.last.borrow().is_none(), "hold must not re-encode into a new drawable");
+        // Disarmed: same missing drawable waits as today.
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(false));
+        assert_eq!(surface.frames(), 2);
+    }
+
+    #[test]
+    fn put_off_hold_on_first_present_fails_closed_to_todays_wait() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let (requests, _requests_rx) = std::sync::mpsc::channel();
+        let (_results, drawables) = std::sync::mpsc::channel();
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+        hold_previous_complete_frame();
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(false));
+        assert_eq!(surface.frames(), 0);
+    }
 
     #[test]
     fn a_hidden_window_presents_without_a_drawable() {
