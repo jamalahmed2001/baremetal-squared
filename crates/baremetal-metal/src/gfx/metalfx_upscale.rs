@@ -626,6 +626,10 @@ fn reactive_depth_format_ok(f: MTLPixelFormat) -> bool {
             | MTLPixelFormat::R16Float
             | MTLPixelFormat::Depth32Float
             | MTLPixelFormat::Depth16Unorm
+            // The title supplies Depth32Float_Stencil8 (MTLPixelFormat 260). Without it
+            // `reactive_inputs_usable` returned false on EVERY frame, so the reactive mask was
+            // never active in-game. The scaler reads the depth plane, not the stencil.
+            | MTLPixelFormat::Depth32Float_Stencil8
     )
 }
 
