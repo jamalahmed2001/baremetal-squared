@@ -1117,16 +1117,17 @@ static int pendingSilentMode = -1;
 }
 
 - (NSView *)keyboardMapping {
-    // Keep this reference aligned with fallback() in the GameInput module.
+    // Short names match badge accessibilityLabels so pad presses highlight the keys.
+    // Bindings match gameinput_prompts PC_PROMPT_KEYS (BAREMETAL_KEYMAP=pc).
     NSArray<NSArray<NSString *> *> *bindings = @[
-        @[@"A (Sprint/OK)", @"Shift / Return", @"B (Crouch/Back)", @"Ctrl / R / Delete"],
-        @[@"X (Jump)", @"Space / X", @"Y (Vehicle)", @"F / Y"],
-        @[@"LB (Wheel)", @"Tab", @"RB (Cover)", @"Q / E"],
-        @[@"LT (Aim/Brake)", @"Right-Click / Z", @"RT (Shoot/Gas)", @"Left-Click / C"],
-        @[@"L3 (Horn)", @"G / Option", @"R3 (Look Back)", @"Middle-Click / H"],
-        @[@"Menu (Pause)", @"Esc / P", @"View (Camera)", @"V"],
+        @[@"A", @"Shift / Enter", @"B", @"Ctrl / R / Bksp"],
+        @[@"X", @"Space / X", @"Y", @"F / Y"],
+        @[@"LB", @"Tab", @"RB", @"Q / E"],
+        @[@"LT", @"RMB / Z", @"RT", @"LMB / C"],
+        @[@"L3", @"G / Alt", @"R3", @"MMB / H"],
+        @[@"Menu", @"Esc / P", @"View", @"V"],
         @[@"Left stick", @"W A S D", @"Right stick", @"Mouse / I J K L"],
-        @[@"D-pad", @"Arrow keys", @"Toggle Mouse", @"Click / F12 / Esc"],
+        @[@"D-pad", @"Arrow keys", @"", @""],
     ];
     self.keyboardEquivalents = [NSMutableDictionary dictionary];
     NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];
