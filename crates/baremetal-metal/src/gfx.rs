@@ -5581,7 +5581,133 @@ fn mtl4_compute_dispatches_may_write_textures(
     })
 }
 
-/// Pack a validated `plan_coalesced_clear_only` run (`start..run_end`) into one synthetic
+/// Attachment geometry for clear-only coalesce matching (width, height, samples, layers).
+fn clear_only_geom_mtl4(t: &Texture) -> (usize, usize, usize, usize) {
+    (t.meta.width, t.meta.height, t.meta.sample_count, t.target_layers)
+}
+
+/// Exclusive end (`>= start + 2`) for consecutive same-geometry clear-only renders.
+/// Always considered (no switch): fail-closed on size/sample/layer mismatch, >8 colors,
+/// a second distinct depth texture, a non-clear / draw pass, or fewer than two clears.
+fn plan_coalesced_clear_only_mtl4(
+    passes: &[Pass<'_, Metal>],
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let Pass::Render(c0) = &passes[start] else {
+        return None;
+    };
+    if !parallel_submit::is_clear_only_render(c0) {
+        return None;
+    }
+    let mut geom = None;
+    for t in c0
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(c0.depth.iter().map(|d| d.texture))
+    {
+        let g = clear_only_geom_mtl4(t);
+        match geom {
+            None => geom = Some(g),
+            Some(want) if want != g => return None,
+            _ => {}
+        }
+    }
+    let geom = geom?;
+    let tex_id = |t: &Texture| Retained::as_ptr(&t.tex) as *const () as usize;
+    let mut color_ids: Vec<usize> = Vec::new();
+    let mut depth_id: Option<usize> = None;
+    for c in &c0.color {
+        if c.clear.is_none() {
+            continue;
+        }
+        let id = tex_id(c.texture);
+        if !color_ids.contains(&id) {
+            color_ids.push(id);
+        }
+    }
+    if let Some(d) = &c0.depth {
+        depth_id = Some(tex_id(d.texture));
+    }
+    if color_ids.len() > 8 {
+        return None;
+    }
+    let skippable_noop = |rp: &RenderPass<'_, Metal>| {
+        !rp.barrier_before
+            && parallel_submit::is_noop_empty_render_pass(
+                rp.draws.len(),
+                rp.color.iter().any(|c| c.clear.is_some()),
+                rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                rp.depth
+                    .as_ref()
+                    .is_some_and(|d| d.clear_stencil.is_some()),
+                false,
+            )
+    };
+    let mut run_end = start + 1;
+    let mut clear_count = 1usize;
+    while run_end < end {
+        let Pass::Render(ck) = &passes[run_end] else {
+            break;
+        };
+        if skippable_noop(ck) {
+            run_end += 1;
+            continue;
+        }
+        if !parallel_submit::is_clear_only_render(ck) {
+            break;
+        }
+        if !ck
+            .color
+            .iter()
+            .map(|c| c.texture)
+            .chain(ck.depth.iter().map(|d| d.texture))
+            .all(|t| clear_only_geom_mtl4(t) == geom)
+        {
+            break;
+        }
+        let mut new_colors = 0usize;
+        for c in &ck.color {
+            if c.clear.is_none() {
+                continue;
+            }
+            let id = tex_id(c.texture);
+            if !color_ids.contains(&id) {
+                new_colors += 1;
+            }
+        }
+        if color_ids.len() + new_colors > 8 {
+            break;
+        }
+        if let Some(d) = &ck.depth {
+            let id = tex_id(d.texture);
+            if depth_id.is_some_and(|have| have != id) {
+                break;
+            }
+        }
+        for c in &ck.color {
+            if c.clear.is_none() {
+                continue;
+            }
+            let id = tex_id(c.texture);
+            if !color_ids.contains(&id) {
+                color_ids.push(id);
+            }
+        }
+        if let Some(d) = &ck.depth {
+            depth_id = Some(tex_id(d.texture));
+        }
+        clear_count += 1;
+        run_end += 1;
+    }
+    (clear_count >= 2).then_some(run_end)
+}
+
+/// Pack a validated `plan_coalesced_clear_only_mtl4` run (`start..run_end`) into one synthetic
 /// 0-draw multi-attachment `RenderPass` (never merges passes with draws).
 fn pack_coalesced_clear_only_mtl4<'a>(
     passes: &'a [Pass<'a, Metal>],
@@ -5854,14 +5980,12 @@ pub(super) fn build_mtl4_prepared_renders(
                     prepared_renders.push(None);
                     continue;
                 }
-                // Coalesce consecutive orphan same-geometry clear-only (0-draw) render passes
-                // into ONE multi-attachment encoder (never merges passes with draws).
-                // When `BAREMETAL_MTL4_INLINE_COLOR_CLEARS=1`, skip coalescing inline-eligible
-                // passes so `InlineClearBatchState` batches them in compute with 0 render encoders
-                // and `encode_inline_color_clears_mtl4` never drops packed tail attachments.
+                // Coalesce consecutive same-geometry clear-only (0-draw) passes into one
+                // multi-attachment encoder (always on; never merges passes with draws).
+                // When inline color clears are on, skip inline-eligible passes so compute
+                // batching keeps every attachment and never drops a packed clear.
                 let inline_clears_on = crate::mtl4::mtl4_inline_color_clears_enabled();
-                if (fold_clears_on || parallel_submit::tbdr_merge_safe_enabled())
-                    && folded_idxs.is_empty()
+                if folded_idxs.is_empty()
                     && parallel_submit::is_clear_only_render(rp)
                     && !(inline_clears_on
                         && classify_inline_color_clear_mtl4(rp) == InlineColorClearCheck::Eligible)
@@ -5883,7 +6007,7 @@ pub(super) fn build_mtl4_prepared_renders(
                         }
                     }
                     if let Some(run_end) =
-                        parallel_submit::plan_coalesced_clear_only(passes, pass_idx, coalesce_end)
+                        plan_coalesced_clear_only_mtl4(passes, pass_idx, coalesce_end)
                     {
                         let packed = pack_coalesced_clear_only_mtl4(passes, pass_idx, run_end);
                         match prepare_mtl4_render_pass_desc(
@@ -22813,8 +22937,141 @@ mod unaligned_typed_view_tests {
         assert!(prepared[0].is_none(), "0-draw non-clear render pass must be elided");
         assert!(prepared[1].is_none(), "render pass with only statically-skipped draws and no clear must be elided");
         assert!(prepared[2].is_some(), "0-draw color clear render pass must NEVER be elided");
-        assert!(prepared[3].is_some(), "0-draw depth clear render pass must NEVER be elided");
+        // Same-geometry depth clear coalesces into the prior clear-only encoder (still Clear, not dropped).
+        assert!(
+            prepared[3].is_none()
+                && prepared[2]
+                    .as_ref()
+                    .is_some_and(|p| p.depth.is_some() && p.color_count >= 1),
+            "adjacent same-geometry depth clear must coalesce into the color clear encoder"
+        );
         assert!(prepared[4].is_some(), "render pass with an effective draw must NEVER be elided");
+    }
+
+    #[test]
+    fn mtl4_coalesces_two_reducible_clear_only_passes_without_fold_switch() {
+        use baremetal_backend::resources::{
+            ColorTarget, Format, Pass, RenderPass, ResourceBackend, TextureDesc,
+        };
+
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        parallel_submit::set_clear_fold_for_test(Some(false));
+        let _prev_merge = parallel_submit::set_tbdr_merge_safe_for_test(Some(false));
+        crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(false));
+
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 32, 32);
+        d.render_target = true;
+        let ta = m.create_texture(&d).unwrap();
+        let tb = m.create_texture(&d).unwrap();
+        let passes = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &ta,
+                    clear: Some([1.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &tb,
+                    clear: Some([0.0, 1.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert!(
+            plan_coalesced_clear_only_mtl4(&passes, 0, passes.len()) == Some(2),
+            "same-geometry clear-only pair must plan as one run"
+        );
+        let prepared = build_mtl4_prepared_renders(&m.dev, &passes).expect("prepare");
+        assert_eq!(prepared.len(), 2);
+        assert!(
+            prepared[0].is_some(),
+            "coalesced clear-only run must emit one prepared render"
+        );
+        assert!(
+            prepared[1].is_none(),
+            "second clear-only in a coalesced run must not open its own encoder"
+        );
+        let prep = prepared[0].as_ref().unwrap();
+        assert_eq!(prep.color_count, 2, "packed pass must clear both attachments");
+        assert!(prep.colors[0].as_ref().is_some_and(|c| c.load_action == MTLLoadAction::Clear));
+        assert!(prep.colors[1].as_ref().is_some_and(|c| c.load_action == MTLLoadAction::Clear));
+
+        parallel_submit::set_clear_fold_for_test(None);
+        parallel_submit::set_tbdr_merge_safe_for_test(_prev_merge);
+        crate::mtl4::set_mtl4_inline_color_clears_for_test(None);
+    }
+
+    #[test]
+    fn mtl4_leaves_unproven_clear_only_passes_uncoalesced() {
+        use baremetal_backend::resources::{
+            ColorTarget, Format, Pass, RenderPass, ResourceBackend, TextureDesc,
+        };
+
+        let Some(m) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        parallel_submit::set_clear_fold_for_test(Some(false));
+        let _prev_merge = parallel_submit::set_tbdr_merge_safe_for_test(Some(false));
+        crate::mtl4::set_mtl4_inline_color_clears_for_test(Some(false));
+
+        let mut small = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        small.render_target = true;
+        let mut big = TextureDesc::d2(Format::Rgba8Unorm, 32, 32);
+        big.render_target = true;
+        let ta = m.create_texture(&small).unwrap();
+        let tb = m.create_texture(&big).unwrap();
+        let passes = [
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &ta,
+                    clear: Some([1.0, 0.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget {
+                    texture: &tb,
+                    clear: Some([0.0, 1.0, 0.0, 1.0]),
+                }],
+                depth: None,
+                draws: Vec::new(),
+                barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
+            }),
+        ];
+        assert!(
+            plan_coalesced_clear_only_mtl4(&passes, 0, passes.len()).is_none(),
+            "mismatched sizes must not coalesce"
+        );
+        let prepared = build_mtl4_prepared_renders(&m.dev, &passes).expect("prepare");
+        assert_eq!(prepared.len(), 2);
+        assert!(
+            prepared[0].is_some() && prepared[1].is_some(),
+            "unproven pair must keep both clear-only encoders"
+        );
+        assert_eq!(prepared[0].as_ref().unwrap().color_count, 1);
+        assert_eq!(prepared[1].as_ref().unwrap().color_count, 1);
+
+        parallel_submit::set_clear_fold_for_test(None);
+        parallel_submit::set_tbdr_merge_safe_for_test(_prev_merge);
+        crate::mtl4::set_mtl4_inline_color_clears_for_test(None);
     }
 
     #[test]
