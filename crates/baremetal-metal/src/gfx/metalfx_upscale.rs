@@ -21,6 +21,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static MISSED: AtomicU64 = AtomicU64::new(0);
 /// Frames that fell back because a required secondary output could not be produced cleanly.
 static OUT2_FALLBACK: AtomicU64 = AtomicU64::new(0);
+/// Frames whose motion texture was edge-clamped before MetalFX (sentinel / OOB → 0).
+static MOTION_EDGE_CLAMPED: AtomicU64 = AtomicU64::new(0);
 
 /// Title motion vectors are already in render pixels (`6-mfx` probe: scale `[1, 1]`).
 pub(crate) const TITLE_MOTION_SCALE: [f32; 2] = [1.0, 1.0];
@@ -57,9 +59,19 @@ pub fn out2_fallback_so_far() -> u64 {
     OUT2_FALLBACK.load(Relaxed)
 }
 
+fn note_motion_edge_clamped() {
+    MOTION_EDGE_CLAMPED.fetch_add(1, Relaxed);
+}
+
+/// Frames that bound an edge-clamped motion texture into MetalFX temporal.
+pub fn motion_edge_clamped_so_far() -> u64 {
+    MOTION_EDGE_CLAMPED.load(Relaxed)
+}
+
 use super::*;
 use crate::metalfx_temporal::{
-    Mtl4TemporalScaler, TemporalDesc, TemporalFrame, TemporalScaler, REACTIVE_MASK_FORMAT,
+    motion_edge_clamp_plan, Mtl4TemporalScaler, TemporalDesc, TemporalFrame, TemporalScaler,
+    REACTIVE_MASK_FORMAT,
 };
 
 type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -141,6 +153,10 @@ pub(crate) struct Upscale {
     reactive_ring: ReactiveMaskRing,
     /// Two private depth copies at render size; ping-pong previous frame for disocclusion.
     prev_depth: PrevDepthRing,
+    /// Lazy-compiled motion edge-clamp kernel; `None` until first attempt, `Some(Err)` fail-closed.
+    motion_clamp_pipeline: Option<Result<PipelineState, String>>,
+    /// Completion-owned RG16Float motion copies (sentinel / OOB zeroed).
+    motion_clamp_ring: MotionClampRing,
 }
 
 /// `BAREMETAL_METALFX_PROBE=1` enables the 64-frame GPU→CPU crop readback in replace / `6-mfx`.
@@ -454,6 +470,18 @@ fn sanitize_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         sanitize_enabled_from_env(std::env::var("BAREMETAL_METALFX_SANITIZE").ok().as_deref())
+    })
+}
+
+/// `BAREMETAL_METALFX_MOTION_CLAMP=0` disables motion edge clamp; default is on (sky sentinel fix).
+pub(crate) fn motion_clamp_enabled_from_env(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0"))
+}
+
+fn motion_clamp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        motion_clamp_enabled_from_env(std::env::var("BAREMETAL_METALFX_MOTION_CLAMP").ok().as_deref())
     })
 }
 
@@ -886,6 +914,193 @@ fn alloc_prev_depth_tex_on_dev(
         .ok_or_else(|| "no previous-depth texture".into())
 }
 
+const MOTION_CLAMP_RING: usize = 4;
+
+/// Completion-owned motion copies after edge clamp (no cross-frame WAR across in-flight CBs).
+#[derive(Default)]
+struct MotionClampRing {
+    key: Option<([usize; 2], MTLPixelFormat)>,
+    slots: Vec<(RawTexture, Option<Cb>)>,
+    next: usize,
+}
+
+impl MotionClampRing {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy.as_ref().is_some_and(|cb| cb.status().0 >= 4) {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        m: &Metal,
+        dims: [usize; 2],
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<RawTexture, String> {
+        let key = (dims, format);
+        if self.key != Some(key) {
+            self.clear();
+            self.key = Some(key);
+        }
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                self.slots[idx].1 = Some(cb.retain());
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < MOTION_CLAMP_RING {
+            let tex = alloc_motion_clamp_tex(m, dims, format, usage)?;
+            self.slots.push((tex.clone(), Some(cb.retain())));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx: motion clamp ring exhausted (in-flight submits)".into())
+    }
+}
+
+const MOTION_CLAMP_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+// Zero non-finite / sentinel (-10000) / out-of-frame motion so temporal history stays in-rect.
+kernel void motion_edge_clamp(
+    texture2d<float, access::read>  src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = src.get_width();
+    uint h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 v = src.read(gid);
+    uint bx = as_type<uint>(v.x) & 0x7fffffffu;
+    uint by = as_type<uint>(v.y) & 0x7fffffffu;
+    bool finite = (bx < 0x7f800000u) && (by < 0x7f800000u);
+    float lim_x = min(float(w), 4096.0f);
+    float lim_y = min(float(h), 4096.0f);
+    bool valid = finite && (fabs(v.x) < lim_x) && (fabs(v.y) < lim_y);
+    float2 clean = valid ? v.xy : float2(0.0f, 0.0f);
+    dst.write(float4(clean, 0.0f, 0.0f), gid);
+}"#;
+
+fn compile_motion_clamp_pipeline(
+    dev: &ProtocolObject<dyn MTLDevice>,
+) -> Result<PipelineState, String> {
+    let lib = dev
+        .newLibraryWithSource_options_error(&NSString::from_str(MOTION_CLAMP_MSL), None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let func = lib
+        .newFunctionWithName(&NSString::from_str("motion_edge_clamp"))
+        .ok_or("motion_edge_clamp not in library")?;
+    dev.newComputePipelineStateWithFunction_error(&func)
+        .map_err(|e| e.localizedDescription().to_string())
+}
+
+fn alloc_motion_clamp_tex(
+    m: &Metal,
+    dims: [usize; 2],
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Result<RawTexture, String> {
+    alloc_motion_clamp_tex_on_dev(&m.dev, dims, format, usage)
+}
+
+fn alloc_motion_clamp_tex_on_dev(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    [w, h]: [usize; 2],
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Result<RawTexture, String> {
+    // SAFETY: plain 2D private motion-sized descriptor; Metal validates at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w, h, false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(usage);
+    dev.newTextureWithDescriptor(&td)
+        .ok_or_else(|| "no motion clamp texture".into())
+}
+
+fn motion_format_ok(f: MTLPixelFormat) -> bool {
+    matches!(
+        f,
+        MTLPixelFormat::RG16Float | MTLPixelFormat::RG32Float | MTLPixelFormat::RGBA16Float
+    )
+}
+
+/// Builds the edge-clamped motion texture, or `None` to keep today's raw motion path.
+fn try_motion_edge_clamp(
+    m: &Metal,
+    input: [usize; 2],
+    motion: &ProtocolObject<dyn MTLTexture>,
+    motion_usage: MTLTextureUsage,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    order: Option<&Order<'_>>,
+    fence: Option<&ProtocolObject<dyn MTLFence>>,
+    use_gate: bool,
+    pipeline_cache: &mut Option<Result<PipelineState, String>>,
+    ring: &mut MotionClampRing,
+) -> Option<RawTexture> {
+    if !motion_clamp_enabled() {
+        return None;
+    }
+    let format = motion.pixelFormat();
+    let dims = [motion.width(), motion.height()];
+    if dims != input || !motion_format_ok(format) {
+        return None;
+    }
+    let pipeline = pipeline_cache
+        .get_or_insert_with(|| compile_motion_clamp_pipeline(&m.dev))
+        .as_ref()
+        .map_err(|e| {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!(%e, "metalfx: motion edge clamp compile failed; raw"));
+        })
+        .ok()?;
+    let usage = MTLTextureUsage::ShaderWrite | motion_usage;
+    let dst = match ring.acquire(m, input, format, usage, cb) {
+        Ok(t) => t,
+        Err(e) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!(%e, "metalfx: motion clamp acquire failed"));
+            return None;
+        }
+    };
+    debug_assert!(motion_edge_clamp_plan(true, true, true));
+    let raw_enc = cb.computeCommandEncoder()?;
+    let enc = Encoding::new(raw_enc);
+    if use_gate {
+        if let Some(o) = order {
+            o.wait_compute(&enc);
+        }
+    }
+    enc.setComputePipelineState(&**pipeline);
+    // SAFETY: motion (src) and dst match motion_edge_clamp bindings.
+    unsafe {
+        enc.setTexture_atIndex(Some(motion), 0);
+        enc.setTexture_atIndex(Some(&*dst), 1);
+    }
+    let (groups, gs) = sanitize_threadgroup_grid(input[0], input[1]);
+    enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(gs));
+    if let (true, Some(f)) = (use_gate, fence) {
+        enc.updateFence(f);
+    }
+    enc.end();
+    note_motion_edge_clamped();
+    Some(dst)
+}
+
 fn blit_depth_to(
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
@@ -1074,6 +1289,7 @@ impl Upscale {
         self.exposure_ring.reclaim();
         self.sanitize_ring.reclaim();
         self.reactive_ring.reclaim();
+        self.motion_clamp_ring.reclaim();
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
         if made != Some(desc) {
             // Never make a scaler while the old one's work is in flight (a scaler made then
@@ -1085,6 +1301,7 @@ impl Upscale {
             self.scaler = None;
             self.sanitize_ring.clear();
             self.reactive_ring.clear();
+            self.motion_clamp_ring.clear();
             self.prev_depth.clear();
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
                 let output = output(m, desc.output, scaler.usage()[3], desc.output_format)?;
@@ -1126,6 +1343,18 @@ impl Upscale {
             &mut self.sanitize_pipeline, &mut self.sanitize_ring,
         );
         let reset = should_reset_history(pass.reset, fresh);
+        let motion_clamped = try_motion_edge_clamp(
+            m,
+            input,
+            motion,
+            scaler.usage()[2],
+            cb,
+            order,
+            fence.as_deref(),
+            use_gate,
+            &mut self.motion_clamp_pipeline,
+            &mut self.motion_clamp_ring,
+        );
         let reactive = if want_reactive {
             try_reactive_mask(
                 m,
@@ -1148,7 +1377,7 @@ impl Upscale {
             // Scaler expects a mask; skip MetalFX this frame rather than bind a wrong/empty mask.
             return Ok(false);
         }
-        if sanitized.is_none() && reactive.is_none() {
+        if sanitized.is_none() && reactive.is_none() && motion_clamped.is_none() {
             if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
                 let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
                 if let Some(order) = order { order.wait_blit(&gate); }
@@ -1158,10 +1387,12 @@ impl Upscale {
         }
         let color_for_scaler: &ProtocolObject<dyn MTLTexture> =
             sanitized.as_deref().unwrap_or(color);
+        let motion_for_scaler: &ProtocolObject<dyn MTLTexture> =
+            motion_clamped.as_deref().unwrap_or(motion);
         let frame = TemporalFrame {
             color: color_for_scaler,
             depth,
-            motion,
+            motion: motion_for_scaler,
             output,
             exposure: Some(&exposure),
             reactive: reactive.as_deref(),
@@ -1473,6 +1704,64 @@ struct Mtl4ReactiveMaskRing {
     next: usize,
 }
 
+/// Event-mark-owned motion edge-clamp ring for Metal 4.
+#[derive(Default)]
+struct Mtl4MotionClampRing {
+    key: Option<([usize; 2], MTLPixelFormat)>,
+    slots: Vec<(RawTexture, Option<(SharedEvent, u64)>)>,
+    next: usize,
+}
+
+impl Mtl4MotionClampRing {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy
+                .as_ref()
+                .is_some_and(|(ev, mark)| ev.signaledValue() >= *mark)
+            {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        dims: [usize; 2],
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage,
+        event: &SharedEvent,
+        mark: u64,
+    ) -> Result<RawTexture, String> {
+        let key = (dims, format);
+        if self.key != Some(key) {
+            self.clear();
+            self.key = Some(key);
+        }
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                self.slots[idx].1 = Some((event.clone(), mark));
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < MOTION_CLAMP_RING {
+            let tex = alloc_motion_clamp_tex_on_dev(dev, dims, format, usage)?;
+            self.slots.push((tex.clone(), Some((event.clone(), mark))));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx-mtl4: motion clamp ring exhausted (in-flight submits)".into())
+    }
+}
+
 impl Mtl4ReactiveMaskRing {
     fn clear(&mut self) {
         *self = Self::default();
@@ -1529,6 +1818,8 @@ pub(crate) struct Mtl4Upscale {
     sanitize_pipeline: Option<Result<PipelineState, String>>,
     reactive_pipeline: Option<Result<ReactivePipelines, String>>,
     reactive_ring: Mtl4ReactiveMaskRing,
+    motion_clamp_pipeline: Option<Result<PipelineState, String>>,
+    motion_clamp_ring: Mtl4MotionClampRing,
     prev_depth: PrevDepthRing,
     view: Option<(usize, RawTexture)>,
     out2_view: Option<(usize, RawTexture)>,
@@ -1597,6 +1888,7 @@ impl Mtl4Upscale {
             self.scaler = None;
             self.sanitize_ring.clear();
             self.reactive_ring.clear();
+            self.motion_clamp_ring.clear();
             self.prev_depth.clear();
             let created = Mtl4TemporalScaler::new(dev, compiler, desc).and_then(|scaler| {
                 let out_tex = output_on_dev(dev, desc.output, scaler.usage()[3], desc.output_format)?;
@@ -1624,6 +1916,13 @@ impl Mtl4Upscale {
             }
             self.sanitize_pipeline = Some(res);
         }
+        if motion_clamp_enabled() && self.motion_clamp_pipeline.is_none() {
+            let res = compile_motion_clamp_pipeline(dev);
+            if let Err(ref e) = res {
+                tracing::warn!(%e, "metalfx-mtl4: motion edge clamp compile failed; raw");
+            }
+            self.motion_clamp_pipeline = Some(res);
+        }
         Ok(())
     }
 
@@ -1649,6 +1948,7 @@ impl Mtl4Upscale {
         self.exposure_ring.reclaim();
         self.sanitize_ring.reclaim();
         self.reactive_ring.reclaim();
+        self.motion_clamp_ring.reclaim();
 
         let (scaler, scaler_output) = self
             .scaler
@@ -1777,6 +2077,64 @@ impl Mtl4Upscale {
         let reset = should_reset_history(pass.reset, fresh);
         let color_for_scaler: &ProtocolObject<dyn MTLTexture> =
             sanitized.as_deref().unwrap_or(color);
+        let motion_clamped: Option<RawTexture> = if motion_clamp_enabled()
+            && motion_format_ok(motion.pixelFormat())
+            && [motion.width(), motion.height()] == desc.input
+            && let Some(Ok(pso)) = self.motion_clamp_pipeline.as_ref()
+        {
+            let usage = MTLTextureUsage::ShaderWrite | scaler_usage[2];
+            match self.motion_clamp_ring.acquire(
+                dev,
+                desc.input,
+                motion.pixelFormat(),
+                usage,
+                &mtl4.completion_event,
+                batch.mark,
+            ) {
+                Ok(dst) => {
+                    let dst_ptr = NonNull::from(ProtocolObject::from_ref(&*dst));
+                    // SAFETY: `MTLTexture` is an `AnyObject`.
+                    let dst_any: Retained<AnyObject> =
+                        unsafe { Retained::cast_unchecked(dst.clone()) };
+                    batch.add_extra_alloc(dst_ptr, dst_any.clone(), None);
+                    mtl4.retain_for_active_slot(dst_any);
+                    // SAFETY: `MTLComputePipelineState` is an `AnyObject`.
+                    let pso_any: Retained<AnyObject> =
+                        unsafe { Retained::cast_unchecked(pso.clone()) };
+                    mtl4.retain_for_active_slot(pso_any);
+
+                    let (cenc, _) = super::ensure_compute_enc_mtl4(
+                        mtl4,
+                        batch,
+                        crate::mtl4::STAGE_DISPATCH,
+                        true,
+                    )
+                    .map_err(|()| "metalfx-mtl4: motion clamp compute encoder failed")?;
+                    let tbl = mtl4.present_fs_args_raw();
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, motion, 0);
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, &dst, 1);
+                    crate::mtl4::Mtl4Queue::set_pipeline(cenc, pso);
+                    crate::mtl4::Mtl4Queue::set_argument_table(cenc, tbl);
+                    let (groups, gs) = sanitize_threadgroup_grid(desc.input[0], desc.input[1]);
+                    crate::mtl4::Mtl4Queue::dispatch_direct(cenc, groups, gs);
+                    batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+                    batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+                    note_motion_edge_clamped();
+                    Some(dst)
+                }
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(%e, "metalfx-mtl4: motion clamp acquire failed");
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let motion_for_scaler: &ProtocolObject<dyn MTLTexture> =
+            motion_clamped.as_deref().unwrap_or(motion);
         let reactive: Option<RawTexture> = if want_reactive {
             let Some(Ok((detail, cut))) = self.reactive_pipeline.as_ref() else {
                 return Err("metalfx-mtl4: reactive pipeline missing".into());
@@ -1894,7 +2252,7 @@ impl Mtl4Upscale {
         let frame = TemporalFrame {
             color: color_for_scaler,
             depth,
-            motion,
+            motion: motion_for_scaler,
             output: &scaler_output,
             exposure: Some(&exposure),
             reactive: reactive.as_deref(),
@@ -1951,6 +2309,33 @@ impl Mtl4Upscale {
         batch.pending_aliasing = true;
         RUNNING.store(true, Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod motion_edge_clamp_tests {
+    use super::*;
+    use crate::metalfx_temporal::{
+        motion_edge_clamp_plan, motion_edge_clamp_texel, sky_like_history_kept,
+    };
+
+    #[test]
+    fn motion_clamp_env_defaults_on_and_plan_fails_closed() {
+        assert!(motion_clamp_enabled_from_env(None));
+        assert!(motion_clamp_enabled_from_env(Some("1")));
+        assert!(!motion_clamp_enabled_from_env(Some("0")));
+        assert!(!motion_edge_clamp_plan(false, true, true));
+        assert!(motion_edge_clamp_plan(true, true, true));
+    }
+
+    #[test]
+    fn sky_sentinel_motion_clamps_to_zero_and_keeps_history() {
+        let size = [1280, 720];
+        let clamped = motion_edge_clamp_texel([-10000.0, -10000.0], size);
+        assert_eq!(clamped, [0.0, 0.0]);
+        assert!(sky_like_history_kept(false, false, clamped));
+        assert!(!sky_like_history_kept(false, false, [-10000.0, -10000.0]));
+        assert_eq!(should_reset_history(false, false), false);
     }
 }
 

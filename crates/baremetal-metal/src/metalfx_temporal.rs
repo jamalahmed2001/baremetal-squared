@@ -8,6 +8,12 @@
 //! size when colour/depth inputs allow; `reactive_mask_format: None` / `reactive: None` keeps
 //! today's byte-for-byte path (check mode and fail-closed frames stay there).
 //!
+//! Sky / cloud aliasing with the reactive mask on is a **motion** problem, not jitter: the title
+//! clears unwritten motion to `-10000`, flat sky stays non-reactive, and those sentinels pull
+//! history outside the render rect. [`motion_edge_clamp_texel`] zeroes them (same rule as the
+//! frame-interpolator sanitize); the upscale path applies it fail-closed. Jitter is already the
+//! title CBV as MetalFX wants it (render pixels, minus the sample offset).
+//!
 //! The checks here are the rules MetalFX states for its textures: each one must have the format
 //! and size the scaler was made for and at least the usage the scaler asks for, and the output
 //! must be private storage. A frame that breaks one is refused with the reason before anything
@@ -91,6 +97,46 @@ pub(crate) fn reactive_descriptor_plan(
         Some(format) => (true, Some(format)),
         None => (false, None),
     }
+}
+
+/// Maximum absolute motion (render pixels) treated as a written vector; beyond this (and the
+/// title's `-10000` clear) is an unwritten / out-of-frame sample that must not drive history.
+pub const MOTION_EDGE_MAX_ABS: f32 = 4096.0;
+
+/// Whether the replace path should run the motion edge-clamp pre-pass.
+/// Fail closed: any false gate keeps today's raw motion texture.
+pub fn motion_edge_clamp_plan(configured: bool, pipeline_ok: bool, tex_ready: bool) -> bool {
+    configured && pipeline_ok && tex_ready
+}
+
+/// Resolves MetalFX `inputContentWidth/Height`. An override outside `(0, input]` is ignored so
+/// the scaler keeps today's full-input content rect.
+pub fn input_content_size(input: [usize; 2], content: Option<[usize; 2]>) -> [usize; 2] {
+    match content {
+        Some([w, h]) if (1..=input[0]).contains(&w) && (1..=input[1]).contains(&h) => [w, h],
+        _ => input,
+    }
+}
+
+/// CPU mirror of the motion edge clamp: zero non-finite, sentinel (`-10000`), and out-of-frame
+/// (`|mv| >= size`) vectors so history cannot sample outside the render rect.
+pub fn motion_edge_clamp_texel(mv: [f32; 2], [w, h]: [usize; 2]) -> [f32; 2] {
+    let bx = mv[0].to_bits() & 0x7fff_ffff;
+    let by = mv[1].to_bits() & 0x7fff_ffff;
+    let finite = bx < 0x7f80_0000 && by < 0x7f80_0000;
+    let lim_x = (w as f32).min(MOTION_EDGE_MAX_ABS);
+    let lim_y = (h as f32).min(MOTION_EDGE_MAX_ABS);
+    if finite && mv[0].abs() < lim_x && mv[1].abs() < lim_y {
+        mv
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+/// Sky-like low-motion history: after edge clamp, unwritten sky motion is zero and a steady
+/// frame keeps history (`pass_reset` / `scaler_fresh` both false).
+pub fn sky_like_history_kept(pass_reset: bool, scaler_fresh: bool, clamped_motion: [f32; 2]) -> bool {
+    clamped_motion == [0.0, 0.0] && !pass_reset && !scaler_fresh
 }
 
 /// A MetalFX temporal scaler and what it was made for.
@@ -219,8 +265,10 @@ unsafe fn apply_frame_and_encode(
         if desc.reactive_mask_format.is_some() {
             s.setReactiveMaskTexture(frame.reactive);
         }
-        s.setInputContentWidth(desc.input[0]);
-        s.setInputContentHeight(desc.input[1]);
+        // No per-frame content override on TemporalFrame yet: fail closed to full input (today).
+        let [cw, ch] = input_content_size(desc.input, None);
+        s.setInputContentWidth(cw);
+        s.setInputContentHeight(ch);
         s.setJitterOffsetX(frame.jitter[0]);
         s.setJitterOffsetY(frame.jitter[1]);
         s.setMotionVectorScaleX(frame.motion_scale[0]);
@@ -456,6 +504,65 @@ fn mismatch(role: &str, want: Shape, got: Shape) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod edge_clamp_tests {
+    use super::*;
+
+    #[test]
+    fn motion_edge_clamp_plan_is_noop_unless_fully_configured() {
+        assert!(!motion_edge_clamp_plan(false, true, true));
+        assert!(!motion_edge_clamp_plan(true, false, true));
+        assert!(!motion_edge_clamp_plan(true, true, false));
+        assert!(motion_edge_clamp_plan(true, true, true));
+    }
+
+    #[test]
+    fn input_content_size_fails_closed_to_full_input() {
+        let input = [1280, 720];
+        assert_eq!(input_content_size(input, None), input);
+        assert_eq!(input_content_size(input, Some([0, 720])), input);
+        assert_eq!(input_content_size(input, Some([1280, 0])), input);
+        assert_eq!(input_content_size(input, Some([1920, 720])), input);
+        assert_eq!(input_content_size(input, Some([960, 540])), [960, 540]);
+    }
+
+    #[test]
+    fn motion_edge_clamp_zeroes_sentinel_and_keeps_sky_history() {
+        let size = [1280, 720];
+        assert_eq!(
+            motion_edge_clamp_texel([-10000.0, -10000.0], size),
+            [0.0, 0.0],
+            "title clear sentinel must not drive history"
+        );
+        assert_eq!(
+            motion_edge_clamp_texel([1280.0, 0.0], size),
+            [0.0, 0.0],
+            "out-of-frame x"
+        );
+        assert_eq!(
+            motion_edge_clamp_texel([0.0, -720.0], size),
+            [0.0, 0.0],
+            "out-of-frame y"
+        );
+        assert_eq!(
+            motion_edge_clamp_texel([f32::NAN, 1.0], size),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            motion_edge_clamp_texel([-24.5, 18.25], size),
+            [-24.5, 18.25],
+            "in-frame motion passes through"
+        );
+        let clamped = motion_edge_clamp_texel([-10000.0, -10000.0], size);
+        assert!(
+            sky_like_history_kept(false, false, clamped),
+            "sky-like zero motion keeps history on a steady frame"
+        );
+        assert!(!sky_like_history_kept(true, false, clamped));
+        assert!(!sky_like_history_kept(false, true, clamped));
+    }
 }
 
 #[cfg(test)]

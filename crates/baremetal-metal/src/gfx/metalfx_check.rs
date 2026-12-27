@@ -6,6 +6,9 @@
 //! Every [`EVERY`] frames a centre crop of each candidate's output and of FidelityFX's is copied
 //! back and compared, and a `metalfx check` line gives each candidate's mean difference, the
 //! NaNs, the resets, and what the motion vectors hold.
+//!
+//! Check mode keeps `reactive: None` and raw title motion (no edge clamp): fitting must see the
+//! title's `-10000` clears. Sky bleed risk is the marked share from [`motion_stats`].
 
 use super::*;
 use crate::metalfx_temporal::{TemporalDesc, TemporalFrame, TemporalScaler};
@@ -334,6 +337,15 @@ fn difference(fsr: &[u32], metalfx: &[u16]) -> (f64, u32) {
     (sum / n.max(1) as f64, nans)
 }
 
+/// Marked-share threshold: above this, unwritten (`-10000`) motion covers enough of the frame
+/// that temporal history bleeds on sky-like regions unless the replace path edge-clamps.
+pub(crate) const SKY_MOTION_BLEED_MARKED: f32 = 0.05;
+
+/// Whether `motion_stats`' marked share indicates sky/cloud history bleed risk.
+pub(crate) fn sky_motion_bleed_risk(marked_share: f32) -> bool {
+    marked_share > SKY_MOTION_BLEED_MARKED
+}
+
 /// What RG16Float motion vectors hold: the share of marked pixels; then of the others the mean
 /// absolute x and y, the largest absolute component, and the shares moving 32 to 1000 render
 /// pixels and under 4 (a vector too long for its pixel, as in #14, shows in the first).
@@ -354,6 +366,33 @@ fn motion_stats(rg: &[u16]) -> (f32, [f32; 2], f32, f32, f32) {
     let mean = sum.map(|s| (s / f64::from(n.max(1))) as f32);
     let share = |k: u32| k as f32 / (marked + n).max(1) as f32;
     (share(marked), mean, max, share(far), share(near))
+}
+
+#[cfg(test)]
+mod sky_bleed_tests {
+    use super::*;
+
+    #[test]
+    fn check_path_stays_reactive_none_and_reports_marked_sky_bleed() {
+        let desc = TemporalDesc {
+            input: [1280, 720],
+            output: [1920, 1080],
+            color: MTLPixelFormat::RGBA16Float,
+            depth: MTLPixelFormat::Depth32Float,
+            motion: MTLPixelFormat::RG16Float,
+            output_format: MTLPixelFormat::RGBA16Float,
+            auto_exposure: false,
+            reactive_mask_format: None,
+        };
+        assert!(desc.reactive_mask_format.is_none());
+        // One of four texels marked (-10000): share 0.25 → sky bleed risk.
+        let rg = [0xf0e2u16, 0xf0e2, 0x3c00, 0xc000, 0, 0x3800, 0x5100, 0];
+        let (marked, ..) = motion_stats(&rg);
+        assert!((marked - 0.25).abs() < 1e-5);
+        assert!(sky_motion_bleed_risk(marked));
+        assert!(!sky_motion_bleed_risk(0.0));
+        assert!(!sky_motion_bleed_risk(SKY_MOTION_BLEED_MARKED));
+    }
 }
 
 #[cfg(test)]
