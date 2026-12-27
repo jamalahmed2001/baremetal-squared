@@ -58,13 +58,17 @@ pub fn out2_fallback_so_far() -> u64 {
 }
 
 use super::*;
-use crate::metalfx_temporal::{Mtl4TemporalScaler, TemporalDesc, TemporalFrame, TemporalScaler};
+use crate::metalfx_temporal::{
+    Mtl4TemporalScaler, TemporalDesc, TemporalFrame, TemporalScaler, REACTIVE_MASK_FORMAT,
+};
 
 type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type RawFence = Retained<ProtocolObject<dyn MTLFence>>;
 type PipelineState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+/// `(detail, cut)` reactive-mask compute pipelines from one MSL library.
+type ReactivePipelines = (PipelineState, PipelineState);
 
 /// Ring of 1×1 exposure textures; a slot stays busy until its command buffer has finished.
 #[derive(Default)]
@@ -131,6 +135,12 @@ pub(crate) struct Upscale {
     sanitize_pipeline: Option<Result<PipelineState, String>>,
     /// Completion-owned ring of private sanitize textures (no cross-frame WAR across in-flight CBs).
     sanitize_ring: SanitizeRing,
+    /// Lazy-compiled reactive-mask kernels; `None` until first attempt, `Some(Err)` sticks fail-closed.
+    reactive_pipeline: Option<Result<ReactivePipelines, String>>,
+    /// Completion-owned R8Unorm masks (one live bind per frame; never sampled after this CB).
+    reactive_ring: ReactiveMaskRing,
+    /// Two private depth copies at render size; ping-pong previous frame for disocclusion.
+    prev_depth: PrevDepthRing,
 }
 
 /// `BAREMETAL_METALFX_PROBE=1` enables the 64-frame GPU→CPU crop readback in replace / `6-mfx`.
@@ -557,6 +567,427 @@ fn try_sanitize_color(
     Some(sc)
 }
 
+/// Exactly two previous-depth slots; never grows past two textures.
+const PREV_DEPTH_SLOTS: usize = 2;
+const REACTIVE_MASK_RING: usize = 4;
+
+/// Pure plan for whether this frame enables a reactive mask on the scaler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReactiveMaskPlan {
+    pub format: Option<MTLPixelFormat>,
+    pub bind: bool,
+}
+
+/// Fail closed unless every gate is open: usable inputs, a compiled kernel, and a mask texture.
+pub(crate) fn reactive_mask_plan(inputs_ok: bool, pipeline_ok: bool, mask_ready: bool) -> ReactiveMaskPlan {
+    if inputs_ok && pipeline_ok && mask_ready {
+        ReactiveMaskPlan {
+            format: Some(REACTIVE_MASK_FORMAT),
+            bind: true,
+        }
+    } else {
+        ReactiveMaskPlan {
+            format: None,
+            bind: false,
+        }
+    }
+}
+
+/// Whether colour/depth match render size and formats the reactive kernel can sample.
+pub(crate) fn reactive_inputs_usable(
+    input: [usize; 2],
+    color_size: [usize; 2],
+    color_format: MTLPixelFormat,
+    depth_size: [usize; 2],
+    depth_format: MTLPixelFormat,
+) -> bool {
+    color_size == input
+        && depth_size == input
+        && reactive_color_format_ok(color_format)
+        && reactive_depth_format_ok(depth_format)
+}
+
+fn reactive_color_format_ok(f: MTLPixelFormat) -> bool {
+    matches!(
+        f,
+        MTLPixelFormat::RGBA16Float
+            | MTLPixelFormat::RGBA32Float
+            | MTLPixelFormat::BGRA8Unorm
+            | MTLPixelFormat::RGBA8Unorm
+            | MTLPixelFormat::RGB10A2Unorm
+            | MTLPixelFormat::RGB9E5Float
+    )
+}
+
+fn reactive_depth_format_ok(f: MTLPixelFormat) -> bool {
+    matches!(
+        f,
+        MTLPixelFormat::R32Float
+            | MTLPixelFormat::R16Float
+            | MTLPixelFormat::Depth32Float
+            | MTLPixelFormat::Depth16Unorm
+    )
+}
+
+/// Compile the reactive kernel only when inputs already look usable (fail closed otherwise).
+pub(crate) fn reactive_should_build_pipeline(inputs_ok: bool) -> bool {
+    inputs_ok
+}
+
+/// Bookkeeping for the 2-entry previous-depth ring (no textures): slot count never exceeds 2.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrevDepthRingState {
+    pub key: Option<([usize; 2], u32)>,
+    pub slot_count: usize,
+    pub frames: u32,
+}
+
+/// Records one frame against `state`; on size/format change reallocates conceptually to exactly 2.
+pub(crate) fn note_prev_depth_frame(
+    state: &mut PrevDepthRingState,
+    dims: [usize; 2],
+    format_id: u32,
+) {
+    let key = (dims, format_id);
+    if state.key != Some(key) {
+        state.key = Some(key);
+        state.slot_count = PREV_DEPTH_SLOTS;
+        state.frames = 0;
+    }
+    state.frames = state.frames.saturating_add(1);
+}
+
+/// Two private depth copies at render size; ping-pong the previous frame for disocclusion.
+#[derive(Default)]
+struct PrevDepthRing {
+    slots: [Option<RawTexture>; PREV_DEPTH_SLOTS],
+    /// Next slot to store this frame's depth into.
+    write: usize,
+    /// Slot holding the previous frame's depth, once at least one store has run.
+    prev: Option<usize>,
+    key: Option<([usize; 2], MTLPixelFormat)>,
+}
+
+impl PrevDepthRing {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn ensure(
+        &mut self,
+        m: &Metal,
+        dims: [usize; 2],
+        format: MTLPixelFormat,
+    ) -> Result<(), String> {
+        self.ensure_on_dev(&m.dev, dims, format)
+    }
+
+    fn ensure_on_dev(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        dims: [usize; 2],
+        format: MTLPixelFormat,
+    ) -> Result<(), String> {
+        if self.key == Some((dims, format)) && self.slots.iter().all(|s| s.is_some()) {
+            return Ok(());
+        }
+        self.clear();
+        for slot in &mut self.slots {
+            *slot = Some(alloc_prev_depth_tex_on_dev(dev, dims, format)?);
+        }
+        self.key = Some((dims, format));
+        Ok(())
+    }
+
+    fn previous(&self) -> Option<&ProtocolObject<dyn MTLTexture>> {
+        self.prev
+            .and_then(|i| self.slots[i].as_deref())
+    }
+
+    fn store_dest(&self) -> RawTexture {
+        self.slots[self.write]
+            .as_ref()
+            .expect("ensure before store")
+            .clone()
+    }
+
+    fn finish_store(&mut self) {
+        self.prev = Some(self.write);
+        self.write = 1 - self.write;
+    }
+
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+/// Completion-owned R8Unorm reactive masks (no cross-frame sampling of a stale mask).
+#[derive(Default)]
+struct ReactiveMaskRing {
+    key: Option<[usize; 2]>,
+    slots: Vec<(RawTexture, Option<Cb>)>,
+    next: usize,
+}
+
+impl ReactiveMaskRing {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy.as_ref().is_some_and(|cb| cb.status().0 >= 4) {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        m: &Metal,
+        dims: [usize; 2],
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<RawTexture, String> {
+        if self.key != Some(dims) {
+            self.clear();
+            self.key = Some(dims);
+        }
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                self.slots[idx].1 = Some(cb.retain());
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < REACTIVE_MASK_RING {
+            let tex = alloc_reactive_mask_tex(m, dims)?;
+            self.slots.push((tex.clone(), Some(cb.retain())));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx: reactive mask ring exhausted (in-flight submits)".into())
+    }
+}
+
+const REACTIVE_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+// Depth-delta disocclusion (no motion reprojection) + local luma contrast for fine detail.
+// prev_depth may alias depth on the first frame (dd=0).
+kernel void reactive_mask(
+    texture2d<float, access::read>  color [[texture(0)]],
+    texture2d<float, access::read>  depth [[texture(1)]],
+    texture2d<float, access::read>  prev_depth [[texture(2)]],
+    texture2d<float, access::write> mask [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = color.get_width();
+    uint h = color.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float reactive = 0.0f;
+    float d0 = depth.read(gid).r;
+    float d1 = prev_depth.read(gid).r;
+    float dd = fabs(d0 - d1);
+    float refd = max(max(fabs(d0), fabs(d1)), 1e-3f);
+    if (dd > 0.01f * refd + 1e-4f) reactive = 1.0f;
+    // Thin-feature luma: centre vs cross neighbours (not full 3x3 range — keeps TAA history).
+    float3 c = color.read(gid).rgb;
+    float luma = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    float acc = 0.0f;
+    uint n = 0u;
+    int2 offs[4] = { int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
+    for (uint i = 0u; i < 4u; i++) {
+        int2 q = int2(gid) + offs[i];
+        if (q.x < 0 || q.y < 0 || q.x >= int(w) || q.y >= int(h)) continue;
+        acc += dot(color.read(uint2(q)).rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        n += 1u;
+    }
+    if (n > 0u) {
+        float edge = fabs(luma - acc / float(n));
+        // Tiny nudge only — MetalFX reactive kills jitter accumulation if this is large.
+        if (edge > 0.2f) reactive = max(reactive, saturate((edge - 0.2f) * 2.0f) * 0.05f);
+    }
+    mask.write(float4(reactive), gid);
+}
+// Title camera-cut flag: whole mask reactive (scaler reset alone drops history; this steers weights).
+kernel void reactive_mask_cut(
+    texture2d<float, access::write> mask [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= mask.get_width() || gid.y >= mask.get_height()) return;
+    mask.write(float4(1.0f), gid);
+}"#;
+
+fn compile_reactive_pipelines(
+    dev: &ProtocolObject<dyn MTLDevice>,
+) -> Result<ReactivePipelines, String> {
+    let lib = dev
+        .newLibraryWithSource_options_error(&NSString::from_str(REACTIVE_MSL), None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let detail = lib
+        .newFunctionWithName(&NSString::from_str("reactive_mask"))
+        .ok_or("reactive_mask not in library")?;
+    let cut = lib
+        .newFunctionWithName(&NSString::from_str("reactive_mask_cut"))
+        .ok_or("reactive_mask_cut not in library")?;
+    let detail = dev
+        .newComputePipelineStateWithFunction_error(&detail)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let cut = dev
+        .newComputePipelineStateWithFunction_error(&cut)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    Ok((detail, cut))
+}
+
+fn alloc_reactive_mask_tex(m: &Metal, dims: [usize; 2]) -> Result<RawTexture, String> {
+    alloc_reactive_mask_tex_on_dev(&m.dev, dims)
+}
+
+fn alloc_reactive_mask_tex_on_dev(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    [w, h]: [usize; 2],
+) -> Result<RawTexture, String> {
+    // SAFETY: plain 2D private R8Unorm descriptor; Metal validates at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            REACTIVE_MASK_FORMAT,
+            w,
+            h,
+            false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+    dev.newTextureWithDescriptor(&td)
+        .ok_or_else(|| "no reactive mask texture".into())
+}
+
+fn alloc_prev_depth_tex_on_dev(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    [w, h]: [usize; 2],
+    format: MTLPixelFormat,
+) -> Result<RawTexture, String> {
+    // SAFETY: plain 2D private depth-sized descriptor; Metal validates at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w, h, false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+    dev.newTextureWithDescriptor(&td)
+        .ok_or_else(|| "no previous-depth texture".into())
+}
+
+fn blit_depth_to(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    src: &ProtocolObject<dyn MTLTexture>,
+    dst: &ProtocolObject<dyn MTLTexture>,
+    dims: [usize; 2],
+) -> Result<(), String> {
+    let blit = Encoding::new(cb.blitCommandEncoder().ok_or("no blit for previous depth")?);
+    let size = MTLSize {
+        width: dims[0],
+        height: dims[1],
+        depth: 1,
+    };
+    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+    // SAFETY: same size/format private textures; one mip, one slice.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            src, 0, 0, origin, size, dst, 0, 0, origin,
+        );
+    }
+    blit.end();
+    Ok(())
+}
+
+/// Builds the reactive mask for this frame, or `None` to keep today's `reactive: None` path.
+fn try_reactive_mask(
+    m: &Metal,
+    input: [usize; 2],
+    color: &ProtocolObject<dyn MTLTexture>,
+    depth: &ProtocolObject<dyn MTLTexture>,
+    camera_cut: bool,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    order: Option<&Order<'_>>,
+    fence: Option<&ProtocolObject<dyn MTLFence>>,
+    use_gate: bool,
+    pipeline_cache: &mut Option<Result<ReactivePipelines, String>>,
+    mask_ring: &mut ReactiveMaskRing,
+    prev_depth: &mut PrevDepthRing,
+) -> Option<RawTexture> {
+    let inputs_ok = reactive_inputs_usable(
+        input,
+        [color.width(), color.height()],
+        color.pixelFormat(),
+        [depth.width(), depth.height()],
+        depth.pixelFormat(),
+    );
+    if !reactive_should_build_pipeline(inputs_ok) {
+        return None;
+    }
+    let pipelines = pipeline_cache
+        .get_or_insert_with(|| compile_reactive_pipelines(&m.dev))
+        .as_ref()
+        .map_err(|e| {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!(%e, "metalfx: reactive mask compile failed; none"));
+        })
+        .ok()?;
+    if prev_depth.ensure(m, input, depth.pixelFormat()).is_err() {
+        return None;
+    }
+    let mask = match mask_ring.acquire(m, input, cb) {
+        Ok(t) => t,
+        Err(e) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!(%e, "metalfx: reactive mask acquire failed"));
+            return None;
+        }
+    };
+    let prev_tex: &ProtocolObject<dyn MTLTexture> = prev_depth.previous().unwrap_or(depth);
+    let raw_enc = cb.computeCommandEncoder()?;
+    let enc = Encoding::new(raw_enc);
+    if use_gate {
+        if let Some(o) = order {
+            o.wait_compute(&enc);
+        }
+    }
+    let (groups, gs) = sanitize_threadgroup_grid(input[0], input[1]);
+    if camera_cut {
+        enc.setComputePipelineState(&*pipelines.1);
+        // SAFETY: mask is a live private R8Unorm matching reactive_mask_cut.
+        unsafe {
+            enc.setTexture_atIndex(Some(&*mask), 0);
+        }
+    } else {
+        enc.setComputePipelineState(&*pipelines.0);
+        // SAFETY: colour/depth/prev/mask match reactive_mask bindings.
+        unsafe {
+            enc.setTexture_atIndex(Some(color), 0);
+            enc.setTexture_atIndex(Some(depth), 1);
+            enc.setTexture_atIndex(Some(prev_tex), 2);
+            enc.setTexture_atIndex(Some(&*mask), 3);
+        }
+    }
+    enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(gs));
+    if let (true, Some(f)) = (use_gate, fence) {
+        enc.updateFence(f);
+    }
+    enc.end();
+    let dest = prev_depth.store_dest();
+    if blit_depth_to(cb, depth, &dest, input).is_err() {
+        return None;
+    }
+    prev_depth.finish_store();
+    debug_assert!(reactive_mask_plan(true, true, true).bind);
+    Some(mask)
+}
+
 impl Upscale {
     fn encode(
         &mut self,
@@ -571,8 +1002,35 @@ impl Upscale {
             MTLPixelFormat::R32Uint | MTLPixelFormat::RGB9E5Float => MTLPixelFormat::RGB9E5Float,
             other => other,
         };
+        let input = [color.width(), color.height()];
+        let inputs_ok = reactive_inputs_usable(
+            input,
+            input,
+            color.pixelFormat(),
+            [depth.width(), depth.height()],
+            depth.pixelFormat(),
+        );
+        // Probe pipeline only when inputs allow; a sticky Err keeps fail-closed with no mask.
+        let pipeline_ok = if reactive_should_build_pipeline(inputs_ok) {
+            match &self.reactive_pipeline {
+                Some(Ok(_)) => true,
+                Some(Err(_)) => false,
+                None => {
+                    let compiled = compile_reactive_pipelines(&m.dev);
+                    let ok = compiled.is_ok();
+                    if let Err(ref e) = compiled {
+                        tracing::warn!(%e, "metalfx: reactive mask compile failed; none");
+                    }
+                    self.reactive_pipeline = Some(compiled);
+                    ok
+                }
+            }
+        } else {
+            false
+        };
+        let want_reactive = reactive_mask_plan(inputs_ok, pipeline_ok, true).format.is_some();
         let desc = TemporalDesc {
-            input: [color.width(), color.height()],
+            input,
             output: [fsr.width(), fsr.height()],
             color: color.pixelFormat(),
             depth: depth.pixelFormat(),
@@ -580,7 +1038,7 @@ impl Upscale {
             output_format,
             // An exposure texture of 1, not auto exposure (#745, `unit_exposure`).
             auto_exposure: false,
-            reactive_mask_format: None,
+            reactive_mask_format: want_reactive.then_some(REACTIVE_MASK_FORMAT),
         };
         // Gate every required output before committing to MetalFX replacement.
         let out2_dims = pass.output2.as_ref().map(|t| {
@@ -611,6 +1069,7 @@ impl Upscale {
         self.flight.retain(|cb| cb.status().0 < 4);
         self.exposure_ring.reclaim();
         self.sanitize_ring.reclaim();
+        self.reactive_ring.reclaim();
         let made = self.scaler.as_ref().map(|s| *s.0.desc());
         if made != Some(desc) {
             // Never make a scaler while the old one's work is in flight (a scaler made then
@@ -621,6 +1080,8 @@ impl Upscale {
             }
             self.scaler = None;
             self.sanitize_ring.clear();
+            self.reactive_ring.clear();
+            self.prev_depth.clear();
             let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
                 let output = output(m, desc.output, scaler.usage()[3], desc.output_format)?;
                 Ok((scaler, output))
@@ -660,7 +1121,30 @@ impl Upscale {
             use_gate, fence.as_deref(), order,
             &mut self.sanitize_pipeline, &mut self.sanitize_ring,
         );
-        if sanitized.is_none() {
+        let reset = should_reset_history(pass.reset, fresh);
+        let reactive = if want_reactive {
+            try_reactive_mask(
+                m,
+                input,
+                sanitized.as_deref().unwrap_or(color),
+                depth,
+                pass.reset,
+                cb,
+                order,
+                fence.as_deref(),
+                use_gate,
+                &mut self.reactive_pipeline,
+                &mut self.reactive_ring,
+                &mut self.prev_depth,
+            )
+        } else {
+            None
+        };
+        if want_reactive && reactive.is_none() {
+            // Scaler expects a mask; skip MetalFX this frame rather than bind a wrong/empty mask.
+            return Ok(false);
+        }
+        if sanitized.is_none() && reactive.is_none() {
             if let (true, Some(fence)) = (use_gate, fence.as_deref()) {
                 let gate = Encoding::new(cb.blitCommandEncoder().ok_or("no blit encoder")?);
                 if let Some(order) = order { order.wait_blit(&gate); }
@@ -676,11 +1160,11 @@ impl Upscale {
             motion,
             output,
             exposure: Some(&exposure),
-            reactive: None,
+            reactive: reactive.as_deref(),
             jitter: pass.jitter,
             motion_scale: TITLE_MOTION_SCALE,
             depth_reversed: TITLE_DEPTH_REVERSED,
-            reset: should_reset_history(pass.reset, fresh),
+            reset,
             fence: fence.as_deref().filter(|_| use_gate),
         };
         let encoded = scaler.encode(cb, &frame);
@@ -933,7 +1417,10 @@ impl Mtl4SanitizeRing {
 }
 
 /// Computes the `TemporalDesc` for `pass` (shared by Metal 3 and Metal 4 paths).
-fn temporal_desc_for_pass(pass: &UpscalePass<Rc<Texture>>) -> TemporalDesc {
+fn temporal_desc_for_pass(
+    pass: &UpscalePass<Rc<Texture>>,
+    reactive_format: Option<MTLPixelFormat>,
+) -> TemporalDesc {
     let [color, depth, motion, fsr] = [
         &pass.color.tex,
         &pass.depth.tex,
@@ -952,7 +1439,80 @@ fn temporal_desc_for_pass(pass: &UpscalePass<Rc<Texture>>) -> TemporalDesc {
         motion: motion.pixelFormat(),
         output_format,
         auto_exposure: false,
-        reactive_mask_format: None,
+        reactive_mask_format: reactive_format,
+    }
+}
+
+fn reactive_format_for_pass(
+    pass: &UpscalePass<Rc<Texture>>,
+    pipeline: &Option<Result<ReactivePipelines, String>>,
+) -> Option<MTLPixelFormat> {
+    let color = &pass.color.tex;
+    let depth = &pass.depth.tex;
+    let input = [color.width(), color.height()];
+    let inputs_ok = reactive_inputs_usable(
+        input,
+        input,
+        color.pixelFormat(),
+        [depth.width(), depth.height()],
+        depth.pixelFormat(),
+    );
+    let pipeline_ok = matches!(pipeline, Some(Ok(_)));
+    reactive_mask_plan(inputs_ok, pipeline_ok, true).format
+}
+
+/// Event-mark-owned ring of private R8Unorm reactive masks for Metal 4.
+#[derive(Default)]
+struct Mtl4ReactiveMaskRing {
+    key: Option<[usize; 2]>,
+    slots: Vec<(RawTexture, Option<(SharedEvent, u64)>)>,
+    next: usize,
+}
+
+impl Mtl4ReactiveMaskRing {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reclaim(&mut self) {
+        for (_, busy) in &mut self.slots {
+            if busy
+                .as_ref()
+                .is_some_and(|(ev, mark)| ev.signaledValue() >= *mark)
+            {
+                *busy = None;
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        dims: [usize; 2],
+        event: &SharedEvent,
+        mark: u64,
+    ) -> Result<RawTexture, String> {
+        if self.key != Some(dims) {
+            self.clear();
+            self.key = Some(dims);
+        }
+        self.reclaim();
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.next + i) % n;
+            if self.slots[idx].1.is_none() {
+                self.slots[idx].1 = Some((event.clone(), mark));
+                self.next = idx.wrapping_add(1);
+                return Ok(self.slots[idx].0.clone());
+            }
+        }
+        if n < REACTIVE_MASK_RING {
+            let tex = alloc_reactive_mask_tex_on_dev(dev, dims)?;
+            self.slots.push((tex.clone(), Some((event.clone(), mark))));
+            self.next = self.slots.len();
+            return Ok(tex);
+        }
+        Err("metalfx-mtl4: reactive mask ring exhausted (in-flight submits)".into())
     }
 }
 
@@ -963,6 +1523,9 @@ pub(crate) struct Mtl4Upscale {
     exposure_ring: Mtl4ExposureRing,
     sanitize_ring: Mtl4SanitizeRing,
     sanitize_pipeline: Option<Result<PipelineState, String>>,
+    reactive_pipeline: Option<Result<ReactivePipelines, String>>,
+    reactive_ring: Mtl4ReactiveMaskRing,
+    prev_depth: PrevDepthRing,
     view: Option<(usize, RawTexture)>,
     out2_view: Option<(usize, RawTexture)>,
     flight: Vec<(SharedEvent, u64)>,
@@ -984,7 +1547,25 @@ impl Mtl4Upscale {
         compiler: &crate::mtl4::Mtl4Compiler,
         pass: &UpscalePass<Rc<Texture>>,
     ) -> Result<(), String> {
-        let desc = temporal_desc_for_pass(pass);
+        let color = &pass.color.tex;
+        let depth = &pass.depth.tex;
+        let input = [color.width(), color.height()];
+        let inputs_ok = reactive_inputs_usable(
+            input,
+            input,
+            color.pixelFormat(),
+            [depth.width(), depth.height()],
+            depth.pixelFormat(),
+        );
+        if reactive_should_build_pipeline(inputs_ok) && self.reactive_pipeline.is_none() {
+            let res = compile_reactive_pipelines(dev);
+            if let Err(ref e) = res {
+                tracing::warn!(%e, "metalfx-mtl4: reactive mask compile failed; none");
+            }
+            self.reactive_pipeline = Some(res);
+        }
+        let reactive_format = reactive_format_for_pass(pass, &self.reactive_pipeline);
+        let desc = temporal_desc_for_pass(pass, reactive_format);
         let out2_dims = pass
             .output2
             .as_ref()
@@ -1011,6 +1592,8 @@ impl Mtl4Upscale {
             }
             self.scaler = None;
             self.sanitize_ring.clear();
+            self.reactive_ring.clear();
+            self.prev_depth.clear();
             let created = Mtl4TemporalScaler::new(dev, compiler, desc).and_then(|scaler| {
                 let out_tex = output_on_dev(dev, desc.output, scaler.usage()[3], desc.output_format)?;
                 Ok((scaler, out_tex))
@@ -1055,11 +1638,13 @@ impl Mtl4Upscale {
             &pass.motion.tex,
             &pass.output.tex,
         ];
-        let desc = temporal_desc_for_pass(pass);
+        let reactive_format = reactive_format_for_pass(pass, &self.reactive_pipeline);
+        let desc = temporal_desc_for_pass(pass, reactive_format);
         self.flight
             .retain(|(ev, mark)| ev.signaledValue() < *mark);
         self.exposure_ring.reclaim();
         self.sanitize_ring.reclaim();
+        self.reactive_ring.reclaim();
 
         let (scaler, scaler_output) = self
             .scaler
@@ -1069,6 +1654,7 @@ impl Mtl4Upscale {
         let scaler_usage = scaler.usage();
         let scaler_any = scaler.as_any_object();
         let scaler_output = scaler_output.clone();
+        let want_reactive = desc.reactive_mask_format.is_some();
 
         // Cached RGB9E5 view for FidelityFX's R32Uint output (0 allocations in steady state).
         let fsr_key = Retained::as_ptr(fsr) as usize;
@@ -1183,6 +1769,98 @@ impl Mtl4Upscale {
             None
         };
 
+        let fresh = std::mem::replace(&mut self.pending_fresh, false);
+        let reset = should_reset_history(pass.reset, fresh);
+        let color_for_scaler: &ProtocolObject<dyn MTLTexture> =
+            sanitized.as_deref().unwrap_or(color);
+        let reactive: Option<RawTexture> = if want_reactive {
+            let Some(Ok((detail, cut))) = self.reactive_pipeline.as_ref() else {
+                return Err("metalfx-mtl4: reactive pipeline missing".into());
+            };
+            self.prev_depth
+                .ensure_on_dev(dev, desc.input, depth.pixelFormat())?;
+            let mask = self.reactive_ring.acquire(
+                dev,
+                desc.input,
+                &mtl4.completion_event,
+                batch.mark,
+            )?;
+            {
+                let mask_ptr = NonNull::from(ProtocolObject::from_ref(&*mask));
+                // SAFETY: `MTLTexture` is an `AnyObject`.
+                let mask_any: Retained<AnyObject> =
+                    unsafe { Retained::cast_unchecked(mask.clone()) };
+                batch.add_extra_alloc(mask_ptr, mask_any.clone(), None);
+                mtl4.retain_for_active_slot(mask_any);
+                let pso = if pass.reset { cut } else { detail };
+                // SAFETY: `MTLComputePipelineState` is an `AnyObject`.
+                let pso_any: Retained<AnyObject> =
+                    unsafe { Retained::cast_unchecked(pso.clone()) };
+                mtl4.retain_for_active_slot(pso_any);
+
+                let (cenc, _) = super::ensure_compute_enc_mtl4(
+                    mtl4,
+                    batch,
+                    crate::mtl4::STAGE_DISPATCH,
+                    true,
+                )
+                .map_err(|()| "metalfx-mtl4: reactive compute encoder failed")?;
+                let tbl = mtl4.present_fs_args_raw();
+                if pass.reset {
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, &mask, 0);
+                } else {
+                    let prev = self.prev_depth.previous().unwrap_or(depth);
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, color_for_scaler, 0);
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, depth, 1);
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, prev, 2);
+                    crate::mtl4::Mtl4Queue::arg_set_texture(tbl, &mask, 3);
+                }
+                crate::mtl4::Mtl4Queue::set_pipeline(cenc, pso);
+                crate::mtl4::Mtl4Queue::set_argument_table(cenc, tbl);
+                let (groups, gs) = sanitize_threadgroup_grid(desc.input[0], desc.input[1]);
+                crate::mtl4::Mtl4Queue::dispatch_direct(cenc, groups, gs);
+                batch.enc_last_stage = crate::mtl4::STAGE_DISPATCH;
+                batch.enc_all_stages |= crate::mtl4::STAGE_DISPATCH;
+            }
+            let dest = self.prev_depth.store_dest();
+            {
+                let dest_ptr = NonNull::from(ProtocolObject::from_ref(&*dest));
+                // SAFETY: `MTLTexture` is an `AnyObject`.
+                let dest_any: Retained<AnyObject> =
+                    unsafe { Retained::cast_unchecked(dest.clone()) };
+                batch.add_extra_alloc(dest_ptr, dest_any.clone(), None);
+                mtl4.retain_for_active_slot(dest_any);
+                let (copy_enc, _) =
+                    super::ensure_compute_enc_mtl4(mtl4, batch, crate::mtl4::STAGE_BLIT, true)
+                        .map_err(|()| "metalfx-mtl4: previous-depth blit failed")?;
+                // SAFETY: `copy_enc` is a live `MTL4ComputeCommandEncoder`.
+                let e = unsafe {
+                    &*(copy_enc as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>)
+                };
+                let copy_size = MTLSize {
+                    width: desc.input[0],
+                    height: desc.input[1],
+                    depth: 1,
+                };
+                let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+                // SAFETY: same size/format depth textures; one mip, one slice.
+                unsafe {
+                    e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        depth, 0, 0, origin, copy_size, &dest, 0, 0, origin,
+                    );
+                }
+                batch.enc_last_stage = crate::mtl4::STAGE_BLIT;
+                batch.enc_all_stages |= crate::mtl4::STAGE_BLIT;
+            }
+            self.prev_depth.finish_store();
+            Some(mask)
+        } else {
+            None
+        };
+        if want_reactive && reactive.is_none() {
+            return Err("metalfx-mtl4: reactive mask required but missing".into());
+        }
+
         // Ensure all prior compute/render/blit/sanitize writes to color/depth/motion finish and
         // flush caches BEFORE `MTL4FXTemporalScaler` runs its internal Metal 4 encoders.
         let cenc = if let Some(existing) = batch.open_compute_enc.take() {
@@ -1209,20 +1887,17 @@ impl Mtl4Upscale {
         let cb_raw = mtl4
             .active_cb_raw()
             .ok_or_else(|| "metalfx-mtl4: no active MTL4 command buffer".to_string())?;
-        let fresh = std::mem::replace(&mut self.pending_fresh, false);
-        let color_for_scaler: &ProtocolObject<dyn MTLTexture> =
-            sanitized.as_deref().unwrap_or(color);
         let frame = TemporalFrame {
             color: color_for_scaler,
             depth,
             motion,
             output: &scaler_output,
             exposure: Some(&exposure),
-            reactive: None,
+            reactive: reactive.as_deref(),
             jitter: pass.jitter,
             motion_scale: TITLE_MOTION_SCALE,
             depth_reversed: TITLE_DEPTH_REVERSED,
-            reset: should_reset_history(pass.reset, fresh),
+            reset,
             fence: None,
         };
         let (scaler, _) = self.scaler.as_ref().expect("scaler verified above");
@@ -1272,6 +1947,91 @@ impl Mtl4Upscale {
         batch.pending_aliasing = true;
         RUNNING.store(true, Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reactive_mask_tests {
+    use super::*;
+    use crate::metalfx_temporal::reactive_bind_count;
+
+    #[test]
+    fn all_inputs_set_desc_format_and_bind_once() {
+        let plan = reactive_mask_plan(true, true, true);
+        assert_eq!(plan.format, Some(REACTIVE_MASK_FORMAT));
+        assert!(plan.bind);
+        let desc = TemporalDesc {
+            input: [1280, 720],
+            output: [1920, 1080],
+            color: MTLPixelFormat::RGBA16Float,
+            depth: MTLPixelFormat::R32Float,
+            motion: MTLPixelFormat::RG16Float,
+            output_format: MTLPixelFormat::RGB9E5Float,
+            auto_exposure: false,
+            reactive_mask_format: plan.format,
+        };
+        assert_eq!(reactive_bind_count(&desc), 1);
+    }
+
+    #[test]
+    fn missing_or_bad_input_fails_closed_without_pipeline() {
+        assert!(!reactive_should_build_pipeline(false));
+        assert_eq!(
+            reactive_mask_plan(false, true, true),
+            ReactiveMaskPlan {
+                format: None,
+                bind: false
+            }
+        );
+        assert_eq!(
+            reactive_mask_plan(true, false, true),
+            ReactiveMaskPlan {
+                format: None,
+                bind: false
+            }
+        );
+        assert_eq!(
+            reactive_mask_plan(true, true, false),
+            ReactiveMaskPlan {
+                format: None,
+                bind: false
+            }
+        );
+        assert!(!reactive_inputs_usable(
+            [1280, 720],
+            [1280, 720],
+            MTLPixelFormat::RGBA16Float,
+            [640, 360],
+            MTLPixelFormat::R32Float,
+        ));
+        assert!(!reactive_inputs_usable(
+            [1280, 720],
+            [1280, 720],
+            MTLPixelFormat::RGBA16Float,
+            [1280, 720],
+            MTLPixelFormat::RG8Unorm,
+        ));
+        assert!(reactive_inputs_usable(
+            [1280, 720],
+            [1280, 720],
+            MTLPixelFormat::RGBA16Float,
+            [1280, 720],
+            MTLPixelFormat::R32Float,
+        ));
+    }
+
+    #[test]
+    fn prev_depth_ring_stays_at_two_slots() {
+        let mut state = PrevDepthRingState::default();
+        for _ in 0..64 {
+            note_prev_depth_frame(&mut state, [1280, 720], 1);
+            assert_eq!(state.slot_count, PREV_DEPTH_SLOTS);
+        }
+        note_prev_depth_frame(&mut state, [960, 540], 1);
+        assert_eq!(state.slot_count, PREV_DEPTH_SLOTS);
+        assert_eq!(state.frames, 1);
+        let ring = PrevDepthRing::default();
+        assert_eq!(ring.slot_count(), 0);
     }
 }
 

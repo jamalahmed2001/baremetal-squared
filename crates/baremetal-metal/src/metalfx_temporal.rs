@@ -4,8 +4,9 @@
 //! flag, an exposure (a 1x1 texture, or MetalFX's own auto exposure), and optionally a reactive
 //! mask (`MTLFXTemporalScalerDescriptor` / `setReactiveMaskTexture:`).
 //!
-//! Nothing in the frame calls this yet, so the title's picture does not change. The next step
-//! of #745 feeds it from the title's FidelityFX dispatch, behind `BAREMETAL_UPSCALER`.
+//! The replace upscale path (`gfx/metalfx_upscale`) produces an R8Unorm reactive mask at render
+//! size when colour/depth inputs allow; `reactive_mask_format: None` / `reactive: None` keeps
+//! today's byte-for-byte path (check mode and fail-closed frames stay there).
 //!
 //! The checks here are the rules MetalFX states for its textures: each one must have the format
 //! and size the scaler was made for and at least the usage the scaler asks for, and the output
@@ -14,6 +15,9 @@
 //!
 //! Sharpness / camera: `objc2-metal-fx` 0.3.2's `MTLFXTemporalScaler` / `MTLFXTemporalScalerBase`
 //! expose no `setSharpness:` or camera setters (those live on the frame interpolator). Omitted.
+
+/// Pixel format of the reactive mask the upscale producer writes (render size, R8Unorm).
+pub const REACTIVE_MASK_FORMAT: MTLPixelFormat = MTLPixelFormat::R8Unorm;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
