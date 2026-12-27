@@ -13,6 +13,10 @@
 //! format, and when the caller says so ([`PresentPair::reset`]: a camera cut). After a drop the
 //! first [`WARM_UP`] encodes return the current picture unchanged (measured in
 //! `metalfx_interpolate_tests`), so they are encoded but not ready.
+//!
+//! Presentation latency stays bounded without an extra tripwire: kept gaps are ≤ [`STALL`] so a
+//! ready half-interval is ≤ [`STALL`] / 2, and a deferred real the caller cannot stage (no second
+//! drawable / no spare) is presented at once via [`PresentPair::no_drawable`].
 
 use std::time::{Duration, Instant};
 
@@ -367,6 +371,63 @@ impl PresentPair {
     /// The interpolator could not be made, or refused the frame.
     pub fn failed(&mut self) {
         self.counters.failed += 1;
+    }
+}
+
+/// Latency bounds already enforced by [`Pace`] / [`PresentPair::no_drawable`] (no extra tripwire).
+#[cfg(test)]
+mod latency_bound_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A gap over [`STALL`] is returned but not kept, and prior gaps are dropped.
+    #[test]
+    fn a_pace_gap_over_stall_clears_history() {
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        pace.note(t);
+        pace.note(t + ms(40));
+        pace.note(t + ms(80));
+        assert_eq!(pace.half_interval(), Some(ms(20)));
+        let gap = pace.note(t + ms(80) + STALL + ms(1));
+        assert!(gap.is_some_and(|g| g > STALL));
+        assert_eq!(pace.half_interval(), None, "stall must drop kept gaps");
+        // One good gap after the clear is not enough for a half-interval.
+        pace.note(t + ms(80) + STALL + ms(1) + ms(40));
+        assert_eq!(pace.half_interval(), None);
+        pace.note(t + ms(80) + STALL + ms(1) + ms(80));
+        assert_eq!(pace.half_interval(), Some(ms(20)));
+    }
+
+    /// Ready half-intervals cannot exceed [`STALL`] / 2: larger gaps never enter the pace window.
+    #[test]
+    fn half_interval_never_exceeds_half_stall() {
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        pace.note(t);
+        // Four gaps at the stall ceiling.
+        for i in 1..=4u32 {
+            pace.note(t + STALL * i);
+        }
+        assert_eq!(pace.half_interval(), Some(STALL / 2));
+        // A gap just over STALL clears; half-interval stays absent until two good gaps return.
+        pace.note(t + STALL * 4 + STALL + ms(1));
+        assert_eq!(pace.half_interval(), None);
+    }
+
+    /// Caller's fail-closed path when a pair cannot be staged: count and present the real one now.
+    #[test]
+    fn no_drawable_counts_the_present_at_once_path() {
+        let mut pair = PresentPair::new(Mode::On);
+        assert_eq!(pair.counters.skipped_no_drawable, 0);
+        pair.no_drawable();
+        pair.no_drawable();
+        assert_eq!(pair.counters.skipped_no_drawable, 2);
+        assert_eq!(pair.counters.deferred, 0, "no_drawable must not mark a defer");
+        assert_eq!(pair.mode(), Mode::On);
     }
 }
 
