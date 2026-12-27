@@ -1096,6 +1096,34 @@ fn apply_inputs(g: &mut Graphics, inputs: &[Input]) {
     drop((names, records, subobject));
 }
 
+/// Seed the in-process seen set from lines already on disk.
+/// Fail closed: unreadable/missing files yield an empty set so append still proceeds.
+fn seed_seen_from_manifest(path: &std::path::Path) -> std::collections::HashSet<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return std::collections::HashSet::new();
+    };
+    text.lines().map(str::to_owned).collect()
+}
+
+/// Append `line` once: seed `seen` from the file on first use, then skip duplicates.
+fn note_manifest_line_at(
+    path: &std::path::Path,
+    line: String,
+    seen: &mut Option<std::collections::HashSet<String>>,
+) {
+    let set = seen.get_or_insert_with(|| seed_seen_from_manifest(path));
+    if !set.insert(line.clone()) {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// Append a deduplicated manifest line when `BAREMETAL_PSO_MANIFEST` is set.
 pub fn note_manifest_line(line: String) {
     let Some(path) = manifest_path() else {
@@ -1104,17 +1132,7 @@ pub fn note_manifest_line(line: String) {
     use std::sync::Mutex;
     static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let set = seen.get_or_insert_with(Default::default);
-    if !set.insert(line.clone()) {
-        return;
-    }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{line}");
-    }
+    note_manifest_line_at(&path, line, &mut seen);
 }
 
 fn manifest_path() -> Option<std::path::PathBuf> {
@@ -1445,5 +1463,47 @@ compute b4101c1d5cf8a990
                 .collect::<std::collections::HashSet<_>>()
                 .len()
         );
+    }
+
+    fn read_manifest_body(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn note_manifest_skips_line_already_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.txt");
+        let existing = "v2 compute stages=compute:aaaaaaaaaaaaaaaa rect=0 one=0 exact=1";
+        std::fs::write(&path, format!("{existing}\n")).unwrap();
+        let mut seen = None;
+        note_manifest_line_at(&path, existing.to_string(), &mut seen);
+        assert_eq!(read_manifest_body(&path), format!("{existing}\n"));
+    }
+
+    #[test]
+    fn note_manifest_appends_new_line_once_and_skips_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.txt");
+        let existing = "v2 compute stages=compute:bbbbbbbbbbbbbbbb rect=0 one=0 exact=1";
+        std::fs::write(&path, format!("{existing}\n")).unwrap();
+        let fresh = "v2 compute stages=compute:cccccccccccccccc rect=0 one=0 exact=1";
+        let mut seen = None;
+        note_manifest_line_at(&path, fresh.to_string(), &mut seen);
+        note_manifest_line_at(&path, fresh.to_string(), &mut seen);
+        assert_eq!(
+            read_manifest_body(&path),
+            format!("{existing}\n{fresh}\n")
+        );
+    }
+
+    #[test]
+    fn note_manifest_still_appends_when_existing_file_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing path cannot be read; fail closed seeds empty and still appends.
+        let path = dir.path().join("missing").join("manifest.txt");
+        let line = "v2 compute stages=compute:dddddddddddddddd rect=0 one=0 exact=1";
+        let mut seen = None;
+        note_manifest_line_at(&path, line.to_string(), &mut seen);
+        assert_eq!(read_manifest_body(&path), format!("{line}\n"));
     }
 }
