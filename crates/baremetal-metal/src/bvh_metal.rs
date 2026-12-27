@@ -1005,6 +1005,7 @@ struct DepResolution {
     /// Strict write-gen (`Unknown` whenever any overlapping OR unbounded GPU write is still in flight).
     strict_gen: BlasDepWriteGen,
     /// True if any overlapping explicit, evicted, or unbounded write happened since `prev_epoch`.
+    #[cfg(test)]
     written_since: bool,
 }
 
@@ -1024,12 +1025,14 @@ fn resolve_title_dep(
     let Some(end) = offset.checked_add(byte_len) else {
         return DepResolution {
             strict_gen: BlasDepWriteGen::Unknown,
+            #[cfg(test)]
             written_since: true,
         };
     };
     if end > buf.length() {
         return DepResolution {
             strict_gen: BlasDepWriteGen::Unknown,
+            #[cfg(test)]
             written_since: true,
         };
     }
@@ -1039,10 +1042,17 @@ fn resolve_title_dep(
     let gpu_end = gpu_start.saturating_add(byte_len as u64);
     let status = tracker.query_range(gpu_start, gpu_end, prev_epoch.unwrap_or(0));
     let written_since = prev_epoch.is_some() && status.written_since;
-    let strict_quiescent = status.latest_serial == 0 || work_done(status.latest_serial);
+    // serial 0 means "never written" or "write recorded without a completable mark": only the
+    // former is quiescent. A post-build write with mark 0 stays Unknown (fail closed).
+    let strict_quiescent = if status.latest_serial == 0 {
+        !written_since
+    } else {
+        work_done(status.latest_serial)
+    };
     if !strict_quiescent {
         return DepResolution {
             strict_gen: BlasDepWriteGen::Unknown,
+            #[cfg(test)]
             written_since,
         };
     }
@@ -1052,12 +1062,14 @@ fn resolve_title_dep(
     };
     DepResolution {
         strict_gen,
+        #[cfg(test)]
         written_since,
     }
 }
 
 struct GeomDepSummary {
     strict_gens: BlasGeomWriteGens,
+    #[cfg(test)]
     any_written_since: bool,
 }
 
@@ -1067,6 +1079,7 @@ fn inspect_geom_deps_with_work_done(
     prev_epoch: Option<u64>,
     work_done: impl Fn(u64) -> bool + Copy,
 ) -> GeomDepSummary {
+    #[cfg(test)]
     let mut any_written_since = false;
     let v_strict = if g.vertex_count == 0 {
         BlasDepWriteGen::Absent
@@ -1081,7 +1094,10 @@ fn inspect_geom_deps_with_work_done(
             prev_epoch,
             work_done,
         );
-        any_written_since |= r.written_since;
+        #[cfg(test)]
+        {
+            any_written_since |= r.written_since;
+        }
         r.strict_gen
     } else {
         BlasDepWriteGen::Unknown
@@ -1103,7 +1119,10 @@ fn inspect_geom_deps_with_work_done(
             prev_epoch,
             work_done,
         );
-        any_written_since |= r.written_since;
+        #[cfg(test)]
+        {
+            any_written_since |= r.written_since;
+        }
         r.strict_gen
     } else {
         BlasDepWriteGen::Unknown
@@ -1119,7 +1138,10 @@ fn inspect_geom_deps_with_work_done(
                 prev_epoch,
                 work_done,
             );
-            any_written_since |= r.written_since;
+            #[cfg(test)]
+            {
+                any_written_since |= r.written_since;
+            }
             r.strict_gen
         }
     };
@@ -1129,6 +1151,7 @@ fn inspect_geom_deps_with_work_done(
             index: i_strict,
             transform: t_strict,
         },
+        #[cfg(test)]
         any_written_since,
     }
 }
@@ -3497,7 +3520,6 @@ impl BvhMetalCache {
         } else {
             Vec::new()
         };
-        let mut any_strict_written_since = false;
         // Static builds (`!is_update && !allow_update`) dedup via `content_hash`/`geom_sig` above
         // and never enter `strict_skip`, so skip CPU `blake3` hashing of static title buffers.
         if refittable {
@@ -3509,7 +3531,6 @@ impl BvhMetalCache {
                     crate::gfx::work_done,
                 );
                 strict_write_gens.push(summary.strict_gens);
-                any_strict_written_since |= summary.any_written_since;
             }
         }
         let structural_match = is_update
@@ -3517,18 +3538,13 @@ impl BvhMetalCache {
             && self.blas_live_sig.get(&guest_va) == Some(&live_sig)
             && self.bottom_generation.get(&guest_va) == Some(&content_hash)
             && self.bottom.contains_key(&key);
+        // Matching quiescent Known digests (or immutable decoded) prove unchanged bytes; in-flight
+        // writes stay Unknown and fail closed. Pool poison alone must not block skip.
         let strict_skip = structural_match
-            && !any_strict_written_since
             && self
                 .blas_write_gens
                 .get(&guest_va)
                 .is_some_and(|prev| blas_write_gens_allow_unchanged_reuse(prev, &strict_write_gens));
-        // Unchanged proven deps: skip GPU sanitize/refit ONLY on `strict_skip` (zero overlapping
-        // or unbounded GPU writes since last quiescent build, and bit-for-bit identical quiescent
-        // digests — or purely immutable decoded uploads that no title shader can address). Never
-        // skip title buffers under in-flight unbounded GPU writes: dynamic skinned/animated shadow
-        // occluders mutated by raw-bindless compute shaders must refit every frame so RTGI and
-        // ray-traced shadows never pop or lag by 1-2 frames.
         if strict_skip {
             self.refit_skipped = self.refit_skipped.wrapping_add(1);
             self.cached = self.cached.wrapping_add(1);
@@ -7837,7 +7853,7 @@ mod unbounded_pool_scope_tests {
         // Unrelated pool: title geometry must strict_skip (blas_unchanged path).
         let skips_before = cache.refit_skipped();
         let refits_before = cache.refitted();
-        cache.record_gpu_write_unbounded_pools(&[(base + 0x800, base + 0xC00)], 0);
+        cache.record_gpu_write_unbounded_pools(&[(base + 0x800, base + 0xC00)], 1);
         let _ = cache
             .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
             .expect("perform update after unrelated unbounded");
@@ -7848,31 +7864,90 @@ mod unbounded_pool_scope_tests {
         );
         assert_eq!(cache.refitted(), refits_before);
 
-        // Overlapping pool: must still refit (fail closed).
+        // Overlapping pool + completable serial + unchanged bytes: matching digests skip (B).
         let skips_mid = cache.refit_skipped();
         let refits_mid = cache.refitted();
-        cache.record_gpu_write_unbounded_pools(&[(base, base + 128)], 0);
+        cache.record_gpu_write_unbounded_pools(&[(base, base + 128)], 1);
+        let (gens_after_poison, written) =
+            infer_geom_write_gens_with_work_done(&cache, &make_geom(), Some(0), |_| true);
+        assert!(
+            written,
+            "overlapping pool must report written_since for the representative dynamic BLAS"
+        );
+        assert!(
+            matches!(gens_after_poison.vertex, BlasDepWriteGen::Known(_)),
+            "quiescent overlapping pool must still yield a Known vertex digest"
+        );
         let _ = cache
             .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
-            .expect("perform update after overlapping unbounded");
+            .expect("perform update after overlapping unbounded, unchanged bytes");
+        assert_eq!(
+            cache.refit_skipped(),
+            skips_mid + 1,
+            "unchanged BLAS must skip even when its pool was named by an unbounded writer"
+        );
+        assert_eq!(cache.refitted(), refits_mid);
+
+        // Overlapping pool + mutated vertex bytes: digest changes → must refit.
+        let skips_mut = cache.refit_skipped();
+        let refits_mut = cache.refitted();
+        unsafe {
+            base_ptr.write(0x3F);
+        }
+        cache.record_gpu_write_unbounded_pools(&[(base, base + 128)], 1);
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
+            .expect("perform update after overlapping unbounded + edit");
         assert_eq!(
             cache.refitted(),
-            refits_mid + 1,
-            "BLAS overlapping unbounded writer's pool must refit"
+            refits_mut + 1,
+            "touched geometry under overlapping pool must refit"
         );
-        assert_eq!(cache.refit_skipped(), skips_mid);
+        assert_eq!(cache.refit_skipped(), skips_mut);
 
-        // Unknown pool: must still refit.
+        // Separate buffer (no prior non-zero serial): mark-0 → Unknown → refit.
+        let pool0 = dev
+            .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+            .expect("mark0 buffer");
+        let base0 = pool0.gpuAddress();
+        let base0_ptr = pool0.contents().as_ptr().cast::<u8>();
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), base0_ptr, 36);
+            std::ptr::copy_nonoverlapping(idxs.as_ptr().cast::<u8>(), base0_ptr.add(64), 6);
+        }
+        let make_geom0 = || LiveTriangleGeom {
+            vertex: pool0.as_ref(),
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: 30,
+            index: Some((pool0.as_ref(), 64)),
+            index_stride: 2,
+            index_count: 3,
+            transform: None,
+            opaque: true,
+        };
+        const VA2: u64 = 0xA100_1000;
+        let _ = cache
+            .ensure_blas(&queue, VA2, HASH, &[make_geom0()], SIG, false, true)
+            .expect("seed second dynamic BLAS");
         let skips_end = cache.refit_skipped();
         let refits_end = cache.refitted();
-        cache.record_gpu_write_unbounded_pools(&[], 0);
+        cache.record_gpu_write_unbounded_pools(&[(base0, base0 + 128)], 0);
+        let (mark0_gens, _) =
+            infer_geom_write_gens_with_work_done(&cache, &make_geom0(), Some(0), |_| true);
+        assert_eq!(
+            mark0_gens.vertex,
+            BlasDepWriteGen::Unknown,
+            "mark-0 overlapping write must keep vertex write-gen Unknown"
+        );
         let _ = cache
-            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
-            .expect("perform update after unknown unbounded");
+            .ensure_blas(&queue, VA2, HASH, &[make_geom0()], SIG, true, true)
+            .expect("perform update after mark-0 overlapping unbounded");
         assert_eq!(
             cache.refitted(),
             refits_end + 1,
-            "unknown unbounded pool must fail closed and refit"
+            "mark-0 overlapping pool must fail closed and refit"
         );
         assert_eq!(cache.refit_skipped(), skips_end);
         cache.flush_pending_builds();

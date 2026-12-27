@@ -813,11 +813,11 @@ fn title_buffer_perform_update_skips_unchanged_and_forces_refit_on_overlap_or_ed
     assert_eq!(skips2, 2, "unrelated write in same buffer must skip refit");
     assert_eq!(refits2, 0);
 
-    // 4. Overlapping GPU Blit::Fill to vertex span [0..36) MUST force refit.
+    // 4. Overlapping GPU Blit::Fill that actually changes vertex bytes MUST force refit.
     let fill_vtx = Pass::Blit(vec![BlitOp::Fill {
         dst: (&pool, base_ptr),
         len: 12,
-        value: 0x00,
+        value: 0xAA, // not 0x00: first float was already 0.0, so zeros would not change the digest
     }]);
     metal
         .submit_passes(
@@ -934,13 +934,57 @@ fn title_buffer_perform_update_skips_unchanged_and_forces_refit_on_overlap_or_ed
         assert_eq!(cache.refitted(), 6, "changed geometry count must force refit");
     }
 
-    // 11. Unbounded GPU writes MUST ALWAYS fail closed and force refit (never skip under
-    //     unbounded writes, because skinned/animated dynamic shadow occluders written by
-    //     raw-bindless compute passes otherwise lag/pop RTGI & ray-traced shadows by 1-2 frames).
+    // 11. Completable unbounded + unchanged bytes: matching Known digests skip. Mark-0 unbounded
+    //     (no completable serial) stays Unknown and must refit.
     {
         let mut cache = metal.bvh_metal.borrow_mut();
-        for expected_refit in 7..=9u64 {
+        let skips_before = cache.refit_skipped();
+        let refits_before = cache.refitted();
+        cache.record_gpu_write_unbounded(1);
+        let (gens, written) = infer_geom_write_gens_with_work_done(
+            &cache,
+            &make_geom(0, false),
+            Some(0),
+            |_| true,
+        );
+        assert!(written, "unbounded watermark must report written_since");
+        assert!(
+            matches!(gens.vertex, BlasDepWriteGen::Known(_)),
+            "quiescent unbounded must still hash to Known"
+        );
+        let _ = cache
+            .ensure_blas(
+                &queue,
+                VA,
+                HASH,
+                &[make_geom(0, false), make_geom(0, false)],
+                SIG,
+                true,
+                true,
+            )
+            .expect("skip after quiescent unbounded, unchanged bytes");
+        assert_eq!(
+            cache.refit_skipped(),
+            skips_before + 1,
+            "unchanged title BLAS must skip after quiescent unbounded poison"
+        );
+        assert_eq!(cache.refitted(), refits_before);
+
+        // Global mark-0 unbounded: after a prior non-zero serial on this pool, latest_serial stays
+        // non-zero so hashing can still run — mutate a float so the digest changes and forces refit.
+        for step in 0..3u64 {
+            let mut xform_bump = xform;
+            xform_bump[3] = 3.0 + step as f32;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    xform_bump.as_ptr().cast::<u8>(),
+                    base_ptr.add(128),
+                    48,
+                );
+            }
             cache.record_gpu_write_unbounded(0);
+            let refits_before_m0 = cache.refitted();
+            let skips_m0 = cache.refit_skipped();
             let _ = cache
                 .ensure_blas(
                     &queue,
@@ -951,13 +995,13 @@ fn title_buffer_perform_update_skips_unchanged_and_forces_refit_on_overlap_or_ed
                     true,
                     true,
                 )
-                .expect("refit after unbounded GPU write");
+                .expect("refit after content change under unbounded write");
             assert_eq!(
                 cache.refitted(),
-                expected_refit,
-                "unbounded GPU write must always fail closed and force refit"
+                refits_before_m0 + 1,
+                "changed geometry must refit under unbounded write ({step})"
             );
-            assert_eq!(cache.refit_skipped(), 3, "unbounded GPU write must never increment skip");
+            assert_eq!(cache.refit_skipped(), skips_m0);
         }
         cache.flush_pending_builds();
     }

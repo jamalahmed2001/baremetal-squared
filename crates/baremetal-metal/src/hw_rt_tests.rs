@@ -3,8 +3,9 @@
 use super::*;
 use crate::bvh_decode::Mode;
 use crate::bvh_metal::{
-    async_rt_queue_enabled, ir_as_slot_header, BvhBuilder, BvhMetalCache, Fallback, LiveInstance,
-    LiveTriangleGeom, MetalBvh, IR_AS_HEADER_BYTES, TOP_SLOTS, VRT1_HEADER_COUNT,
+    async_rt_queue_enabled, infer_geom_write_gens_with_work_done, ir_as_slot_header, BvhBuilder,
+    BvhMetalCache, BlasDepWriteGen, Fallback, LiveInstance, LiveTriangleGeom, MetalBvh,
+    IR_AS_HEADER_BYTES, TOP_SLOTS, VRT1_HEADER_COUNT,
 };
 use std::rc::Rc;
 use objc2::rc::Retained;
@@ -1122,13 +1123,17 @@ fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
     assert_eq!(cache.deduped(), 0);
 
     // Repeated PERFORM_UPDATE with IDENTICAL content_hash (real game `content_hash_blas`):
-    // 1. When vertex data is written (GPU skinning), every frame must refit into a distinct ring slot.
+    // 1. When vertex bytes change (GPU skinning), every frame must refit into a distinct ring slot.
     // 2. When vertex/index data is genuinely untouched, PERFORM_UPDATE skips cleanly and keeps RID.
     let v_gpu = vbuf.gpuAddress();
     let v_len = vbuf.length() as u64;
     let mut prev_rid = 0u64;
     for frame in 0..4 {
-        cache.record_gpu_write_span(v_gpu, v_gpu + v_len, 0);
+        // Skinning write: completable serial + mutated verts (digest change forces refit).
+        unsafe {
+            vbuf.contents().as_ptr().cast::<f32>().write(frame as f32 * 0.1);
+        }
+        cache.record_gpu_write_span(v_gpu, v_gpu + v_len, 1);
         let geom = live_quad(&vbuf, &ibuf);
         let bvh = cache
             .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
@@ -1139,7 +1144,8 @@ fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
     }
     assert_eq!(cache.built(), 2, "PERFORM_UPDATE must not trigger full builds");
     assert_eq!(cache.refitted(), 4, "every written PERFORM_UPDATE frame must refit");
-    // Unchanged PERFORM_UPDATE with no overlapping write skips and preserves RID.
+    // Unchanged PERFORM_UPDATE with quiescent overlapping write still skips (matching digest).
+    cache.record_gpu_write_span(v_gpu, v_gpu + v_len, 1);
     let geom = live_quad(&vbuf, &ibuf);
     let bvh_skip = cache
         .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
@@ -1154,6 +1160,112 @@ fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
         "ALLOW_UPDATE/PERFORM_UPDATE BLAS must report dynamic"
     );
     assert_eq!(cache.blas_is_dynamic(0xDEAD), None);
+}
+
+#[test]
+fn hw_rt_dynamic_blas_skips_when_pool_poisoned_but_bytes_unchanged_on_apple9() {
+    // Hypothesis B: pool-scoped watermark sets written_since every frame for a representative
+    // dynamic BLAS, but quiescent matching digests must still strict_skip; a real byte edit refits.
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let v_gpu = vbuf.gpuAddress();
+    let v_len = vbuf.length() as u64;
+    let sig = 0xB0B0u64;
+    const VA: u64 = 0xE200;
+    const HASH: u64 = 9;
+    let mut cache = metal.bvh_metal.borrow_mut();
+    let geom = live_quad(&vbuf, &ibuf);
+    cache
+        .ensure_blas(&queue, VA, HASH, &[geom], sig, false, true)
+        .expect("seed dynamic BLAS");
+
+    // Frame loop: writer names the whole vertex pool (completable serial), geometry bytes untouched.
+    for frame in 0..3u32 {
+        cache.record_gpu_write_unbounded_pools(&[(v_gpu, v_gpu + v_len)], 1);
+        let (gens, written) =
+            infer_geom_write_gens_with_work_done(&cache, &live_quad(&vbuf, &ibuf), Some(0), |_| true);
+        assert!(written, "frame {frame}: pool poison must set written_since");
+        assert!(
+            matches!(gens.vertex, BlasDepWriteGen::Known(_)),
+            "frame {frame}: quiescent pool poison must still yield Known vertex digest"
+        );
+        let skips_before = cache.refit_skipped();
+        let refits_before = cache.refitted();
+        cache
+            .ensure_blas(&queue, VA, HASH, &[live_quad(&vbuf, &ibuf)], sig, true, true)
+            .expect("unchanged perform update");
+        assert_eq!(
+            cache.refit_skipped(),
+            skips_before + 1,
+            "frame {frame}: unchanged dynamic BLAS must skip despite pool poison"
+        );
+        assert_eq!(cache.refitted(), refits_before);
+    }
+
+    // Touched geometry under the same pool poison must refit.
+    unsafe {
+        vbuf.contents().as_ptr().cast::<f32>().write(2.0);
+    }
+    cache.record_gpu_write_unbounded_pools(&[(v_gpu, v_gpu + v_len)], 1);
+    let skips = cache.refit_skipped();
+    let refits = cache.refitted();
+    cache
+        .ensure_blas(&queue, VA, HASH, &[live_quad(&vbuf, &ibuf)], sig, true, true)
+        .expect("mutated perform update");
+    assert_eq!(cache.refitted(), refits + 1, "mutated dynamic BLAS must refit");
+    assert_eq!(cache.refit_skipped(), skips);
+
+    // Separate buffers (no prior non-zero serial): mark-0 write → Unknown → refit.
+    let (vbuf0, ibuf0) = unit_quad_buffers(&metal);
+    let v0 = vbuf0.gpuAddress();
+    let v0_len = vbuf0.length() as u64;
+    const VA_MARK0: u64 = 0xE210;
+    cache
+        .ensure_blas(
+            &queue,
+            VA_MARK0,
+            HASH,
+            &[live_quad(&vbuf0, &ibuf0)],
+            sig + 1,
+            false,
+            true,
+        )
+        .expect("seed mark0 BLAS");
+    cache.record_gpu_write_unbounded_pools(&[(v0, v0 + v0_len)], 0);
+    let (mark0_gens, _) = infer_geom_write_gens_with_work_done(
+        &cache,
+        &live_quad(&vbuf0, &ibuf0),
+        Some(0),
+        |_| true,
+    );
+    assert_eq!(
+        mark0_gens.vertex,
+        BlasDepWriteGen::Unknown,
+        "mark-0 overlapping write must keep vertex write-gen Unknown"
+    );
+    let skips = cache.refit_skipped();
+    let refits = cache.refitted();
+    cache
+        .ensure_blas(
+            &queue,
+            VA_MARK0,
+            HASH,
+            &[live_quad(&vbuf0, &ibuf0)],
+            sig + 1,
+            true,
+            true,
+        )
+        .expect("mark-0 unknown perform update");
+    assert_eq!(cache.refitted(), refits + 1, "mark-0 writer must fail closed and refit");
+    assert_eq!(cache.refit_skipped(), skips);
+    cache.flush_pending_builds();
 }
 
 #[test]
