@@ -856,6 +856,13 @@ fn live_title(frame: Option<&FrameSample>, host: &HostStats, prewarm: Option<&st
     )
 }
 
+/// Formats a known finite counter; `None` when the counter has no reading yet.
+fn metric(value: f64, precision: usize, suffix: &str) -> Option<String> {
+    value
+        .is_finite()
+        .then(|| format!("{value:.precision$}{suffix}"))
+}
+
 fn title_text_for(
     name: &str,
     commit: &str,
@@ -870,36 +877,47 @@ fn title_text_for(
         Console::SeriesX => "Series X",
         Console::SeriesS => "Series S",
     };
-    let fps = frame.and_then(|sample| sample.fps).unwrap_or(f64::NAN);
-    let avg_ms = frame.map_or(f64::NAN, FrameSample::average_ms);
-    let worst_ms = frame.map_or(f64::NAN, FrameSample::reported_worst_ms);
-    let metric = |value: f64, precision: usize, suffix: &str| {
-        if value.is_finite() {
-            format!("{value:.precision$}{suffix}")
-        } else {
-            "—".to_owned()
-        }
-    };
-    let shown = frame
-        .and_then(|sample| sample.shown_fps)
-        .map_or_else(String::new, |shown| format!(" ({} shown)", metric(shown, 1, "")));
-    let activity = prewarm
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{} fps{shown}", metric(fps, 1, "")));
     let branch_suffix = if branch == "main" { String::new() } else { format!(" ({branch})") };
-    let gpu_memory = if prewarm.is_some() {
-        String::new()
-    } else {
-        format!(" (GPU {})", metric(host.gpu_memory_gb, 1, ""))
-    };
-    format!(
-        "{name} | {commit}{branch_suffix} | {model} | {activity} | {} avg / {} worst | Mem {}{gpu_memory} | CPU {} / GPU {}",
-        metric(avg_ms, 1, " ms"),
-        metric(worst_ms, 1, " ms"),
-        metric(host.footprint_gb, 1, " GB"),
-        metric(host.cpu_percent, 0, "%"),
-        metric(host.gpu_percent, 0, "%"),
-    )
+    let mut parts = vec![
+        name.to_owned(),
+        format!("{commit}{branch_suffix}"),
+        model.to_owned(),
+    ];
+    if let Some(prewarm) = prewarm {
+        parts.push(prewarm.to_owned());
+    } else if let Some(fps) = frame.and_then(|sample| sample.fps) {
+        // shown_fps is only set with present interpolation; omit rather than invent a count.
+        let shown = frame
+            .and_then(|sample| sample.shown_fps)
+            .and_then(|shown| metric(shown, 1, ""))
+            .map_or_else(String::new, |shown| format!(" ({shown} shown)"));
+        parts.push(format!("{fps:.1} fps{shown}"));
+    }
+    let avg = frame.and_then(|sample| metric(sample.average_ms(), 1, " ms"));
+    let worst = frame.and_then(|sample| metric(sample.reported_worst_ms(), 1, " ms"));
+    match (avg, worst) {
+        (Some(avg), Some(worst)) => parts.push(format!("{avg} avg / {worst} worst")),
+        (Some(avg), None) => parts.push(format!("{avg} avg")),
+        (None, Some(worst)) => parts.push(format!("{worst} worst")),
+        (None, None) => {}
+    }
+    if let Some(mem) = metric(host.footprint_gb, 1, " GB") {
+        // GPU bytes come from the Metal device; omit when unsampled rather than a dash reading.
+        let gpu = (prewarm.is_none())
+            .then(|| metric(host.gpu_memory_gb, 1, ""))
+            .flatten()
+            .map_or_else(String::new, |gpu| format!(" (GPU {gpu})"));
+        parts.push(format!("Mem {mem}{gpu}"));
+    }
+    let cpu = metric(host.cpu_percent, 0, "%");
+    let gpu = metric(host.gpu_percent, 0, "%");
+    match (cpu, gpu) {
+        (Some(cpu), Some(gpu)) => parts.push(format!("CPU {cpu} / GPU {gpu}")),
+        (Some(cpu), None) => parts.push(format!("CPU {cpu}")),
+        (None, Some(gpu)) => parts.push(format!("GPU {gpu}")),
+        (None, None) => {}
+    }
+    parts.join(" | ")
 }
 
 /// The prewarm before the title (`warm::PROGRESS`) drawn over the layer, before the title draws
@@ -1223,7 +1241,14 @@ unsafe fn event_loop(
                         bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0), host_update);
                     }
                     if let (true, Some(view)) = (frame_time_visible, frame_time_overlay) {
-                        bm_frame_time_update(view.as_ptr(), sample.average_ms(), sample.reported_worst_ms());
+                        let avg = sample.average_ms();
+                        let worst = sample.reported_worst_ms();
+                        // Overlay formats missing values as dashes; hide until both are real readings.
+                        let ready = avg.is_finite() && worst.is_finite();
+                        let _: () = msg_send![view.as_ptr(), setHidden: Bool::new(!ready)];
+                        if ready {
+                            bm_frame_time_update(view.as_ptr(), avg, worst);
+                        }
                     }
                     let title = live_title(Some(&sample), &host_stats, prewarm.as_ref().map(|(text, _)| text.as_str()));
                     let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
@@ -1364,17 +1389,48 @@ mod tests {
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame), &host, None),
             "baremetal | 41d6563 (feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
         );
+        // No counters yet: omit fields rather than dash placeholders that look like readings.
         assert_eq!(
             title_text_for("baremetal", "unknown", "detached", Console::SeriesX, None, &HostStats::UNAVAILABLE, None),
-            "baremetal | unknown (detached) | Series X | — fps | — avg / — worst | Mem — (GPU —) | CPU — / GPU —"
+            "baremetal | unknown (detached) | Series X"
         );
         let missing_gpu = HostStats { footprint_gb: 12.3, ..HostStats::UNAVAILABLE };
         let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, None, &missing_gpu, None);
-        assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB (GPU —)"));
+        assert_eq!(title, "baremetal | 41d6563 | Series S | Mem 12.3 GB");
         let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0, shown_fps: None };
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
-            "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
+            "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
+        );
+    }
+
+    #[test]
+    fn title_omits_each_field_without_a_counter_and_formats_known_ones() {
+        use baremetal_hle::console::Console;
+        assert_eq!(metric(f64::NAN, 1, " ms"), None);
+        assert_eq!(metric(100.6, 1, " ms").as_deref(), Some("100.6 ms"));
+        assert_eq!(metric(42.0, 0, "%").as_deref(), Some("42%"));
+        let host = HostStats { footprint_gb: 27.5, gpu_memory_gb: 21.5, cpu_percent: 42.0, gpu_percent: 78.0 };
+        // Avg uses the full-precision rate; the title rounds fps to one decimal for display.
+        let playing = FrameSample { fps: Some(1000.0 / 100.6), worst_ms: 129.0, shown_fps: None };
+        assert_eq!(
+            title_text_for("BareMetalVI", "f6fabf6", "parity/integrate", Console::SeriesS, Some(&playing), &host, None),
+            "BareMetalVI | f6fabf6 (parity/integrate) | Series S | 9.9 fps | 100.6 ms avg / 129.0 ms worst | Mem 27.5 GB (GPU 21.5) | CPU 42% / GPU 78%"
+        );
+        let avg_only = FrameSample { fps: Some(10.0), worst_ms: 0.0, shown_fps: None };
+        assert_eq!(
+            title_text_for("baremetal", "abc1234", "main", Console::SeriesS, Some(&avg_only), &host, None),
+            "baremetal | abc1234 | Series S | 10.0 fps | 100.0 ms avg | Mem 27.5 GB (GPU 21.5) | CPU 42% / GPU 78%"
+        );
+        let worst_only = FrameSample { fps: None, worst_ms: 80.0, shown_fps: None };
+        assert_eq!(
+            title_text_for("baremetal", "abc1234", "main", Console::SeriesX, Some(&worst_only), &HostStats::UNAVAILABLE, None),
+            "baremetal | abc1234 | Series X | 80.0 ms worst"
+        );
+        let cpu_only = HostStats { cpu_percent: 55.0, ..HostStats::UNAVAILABLE };
+        assert_eq!(
+            title_text_for("baremetal", "abc1234", "main", Console::SeriesS, None, &cpu_only, None),
+            "baremetal | abc1234 | Series S | CPU 55%"
         );
     }
 
