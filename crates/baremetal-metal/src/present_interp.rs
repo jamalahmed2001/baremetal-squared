@@ -1307,13 +1307,18 @@ mod m3_epoch_tests {
                 None,
                 Some(&bump),
             ),
-            None
+            None,
+            "no-input bypass must not defer a real frame"
         );
         assert_eq!(
             queue.m3_submit_epoch(),
             before,
             "no-input bypass must not bump m3_submit_epoch"
         );
+        let c = fi.counters();
+        assert_eq!(c.skipped_no_inputs, 1);
+        assert_eq!(c.deferred, 0);
+        assert_eq!(c.shown, 0);
     }
 
     #[test]
@@ -1338,7 +1343,8 @@ mod m3_epoch_tests {
                 None,
                 Some(&bump),
             ),
-            None
+            None,
+            "movie bypass must not defer a real frame"
         );
         set_movie_plane_active(false);
         assert_eq!(
@@ -1346,6 +1352,9 @@ mod m3_epoch_tests {
             before,
             "movie bypass must not bump m3_submit_epoch"
         );
+        let c = fi.counters();
+        assert_eq!(c.deferred, 0);
+        assert_eq!(c.shown, 0);
     }
 
     #[test]

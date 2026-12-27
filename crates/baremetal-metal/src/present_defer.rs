@@ -13,6 +13,12 @@
 //! The worker serves such jobs before the drawables asked for by the presents
 //! ([`Inbox::deliver`]): a drawable it was already waiting for when the job came goes to the job,
 //! and the request it was for is served by the next one. The submit thread never waits.
+//!
+//! Latency is already fail-closed and bounded (no extra guard): at most [`SPARES`] deferred reals
+//! can be out; a further pair with no spare presents the real picture on the one drawable
+//! (`skipped_no_drawable`). Jobs are FIFO and never replaced, so a deferred wait is always
+//! released when its drawable arrives or when [`Deferred::present`] runs with `None`. The scheduled
+//! present offset is half a pace gap, itself capped by [`crate::present_pair::STALL`].
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -203,6 +209,50 @@ impl Spares {
     /// Where a job sends its texture back.
     pub(crate) fn back(&self) -> Sender<Tex> {
         self.back.clone()
+    }
+}
+
+/// Outstanding deferred reals cannot exceed [`SPARES`]; the next pair presents the real one now.
+#[cfg(test)]
+mod latency_bound_tests {
+    use super::*;
+    use crate::metal::Metal;
+
+    fn gpu() -> Option<Metal> {
+        crate::msc::test_resource(Metal::new())
+    }
+
+    #[test]
+    fn no_spare_means_present_real_at_once() {
+        let Some(m) = gpu() else { return };
+        let f = MTLPixelFormat::BGRA8Unorm;
+        let mut s = Spares::default();
+        let held: Vec<Tex> = (0..SPARES)
+            .map(|_| s.take(&m.dev, [8, 4], f).expect("spare within cap"))
+            .collect();
+        assert!(
+            s.take(&m.dev, [8, 4], f).is_none(),
+            "caller must present the real picture at once (skipped_no_drawable)"
+        );
+        assert_eq!(held.len(), SPARES);
+        // Releasing one spare re-arms deferral; the cap never grows past SPARES.
+        let back = s.back();
+        back.send(held.into_iter().next().unwrap()).unwrap();
+        assert!(s.take(&m.dev, [8, 4], f).is_some());
+        assert!(s.take(&m.dev, [8, 4], f).is_none());
+    }
+
+    /// Jobs stay in order: a later present cannot replace an earlier deferred real.
+    #[test]
+    fn deferred_jobs_are_fifo_never_replaced() {
+        let mut i = Inbox::default();
+        i.push(Request::Present(false, "first"));
+        i.push(Request::Present(false, "second"));
+        i.push(Request::Acquire(false));
+        assert_eq!(i.deliver(false), Some(Delivery::Job("first")));
+        assert_eq!(i.deliver(false), Some(Delivery::Job("second")));
+        assert_eq!(i.deliver(false), Some(Delivery::Caller(false)));
+        assert!(i.is_empty());
     }
 }
 
