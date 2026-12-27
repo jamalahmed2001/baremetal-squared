@@ -251,6 +251,9 @@ const ALIAS_DUE: u64 = 3;
 /// Copies into placed views of another format made ([`Title::alias_copy_list`]).
 pub(super) static ALIAS_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Placed views that now name a GPU-written object's host texture ([`Title::share_with`]).
+pub(super) static PLACED_ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Which texture a key names now ([`Tracked::serial`]).
 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -319,8 +322,9 @@ impl TextureInfo {
     /// A placed view `placed` can show this GPU-written texture's host texture
     /// (`BAREMETAL_PLACED_SHARE`): the same memory and texels (extent, layers, samples), in a
     /// Metal-view-compatible format (including same-width non-packed uncompressed casts, sRGB/BC6H
-    /// twins, and depth/stencil SRV views), and no more levels than this one has. The rule of the
-    /// D3D12 path's `resource::alias_source` for the pairs Metal can view directly.
+    /// twins, and depth/stencil SRV views). Levels and tile mode may differ, as for
+    /// [`Self::shows_placed`]: [`Title::share_with`] cuts the view's levels to the object's. The
+    /// D3D12 path's `resource::alias_source` rule for the pairs Metal can view directly.
     fn shows_placed_wide(&self, placed: &TextureInfo) -> bool {
         let formats = match (self.desc().map(|d| d.format), placed.desc().map(|d| d.format)) {
             (Some(a), Some(b)) => placed_view_format_compatible(a, b),
@@ -331,7 +335,6 @@ impl TextureInfo {
             && self.dimension == placed.dimension
             && (self.width, self.height, self.depth_or_layers) == (placed.width, placed.height, placed.depth_or_layers)
             && self.layout.desc.samples == placed.layout.desc.samples
-            && placed.layout.mips.len() <= self.layout.mips.len()
     }
 
     /// Whether placed view `placed` holds the same bytes as this texture in a format no host view
@@ -3096,7 +3099,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_created(&mut self, key: usize, info: TextureInfo) {
         self.barrier_owned.remove(&key);
         // An object made at memory a placed view already names ([`Self::alias_placed_late`]).
-        let placed = (!is_placed_key(key) && info.format == 42)
+        let placed = (!is_placed_key(key)
+            && (info.format == 42
+                || (switch::on(switch::SHARE) && (info.written_kind() || info.render_target()))))
             .then(|| self.placed.get(&(info.memory as u64)).map(|&(k, _)| k))
             .flatten();
         self.pending.insert(key, info);
@@ -4292,7 +4297,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .or_else(|| self.copies_of.get(&placed).map(|(_, i)| i))
             .or_else(|| self.pending.get(&placed))
             .or_else(|| self.shared.values().flatten().find(|(_, k, _)| *k == placed).map(|(_, _, i)| i));
-        let Some(info) = info.filter(|i| object.shows_placed(i)).cloned() else { return };
+        let Some(info) = info
+            .filter(|i| object.shows_placed(i) || (switch::on(switch::SHARE) && object.shows_placed_wide(i)))
+            .cloned()
+        else {
+            return;
+        };
         self.share_with(address, placed, &info, obj, "placed first");
     }
 
@@ -4332,8 +4342,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // Entries a shader reaches by an index it computes are in no table: written now.
             self.host.remirror_shown(key);
         }
-        static ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = ALIASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let n = PLACED_ALIASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 1000 {
             let object = self.textures.get(&self.owner_of(obj)).map(|t| &t.info);
             // How the two descriptions differ, where they do (the cases an exact match missed).
@@ -8346,6 +8355,86 @@ fn keys_to_sync(unloaded: &FastSet<usize>, dirty: &FastSet<usize>) -> Vec<usize>
 
 /// The textures of a title host, by title resource key.
 pub type Textures<B> = FastMap<usize, Tracked<B>>;
+
+/// A placed SRV described with more levels than its GPU-written RT at the same memory must share
+/// that RT's host texture (`BAREMETAL_PLACED_SHARE`); keeping its own title-memory copy leaves the
+/// consumer sampling zeros (black). Matches the phone produce-then-sample order: placed first,
+/// then the RT object.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_placed_view_with_more_levels_shares_its_gpu_written_rt() {
+    use crate::native::host::mirror_tests::Recording;
+    use baremetal_formats::texture::{Desc, Swizzle};
+    use std::sync::atomic::Ordering;
+
+    let _share = switch::force(switch::SHARE);
+    let make = |mips: u32, format: u32, flags: u32, memory: *const u8| {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        TextureInfo {
+            dimension: Dimension::Tex2d,
+            format,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            flags,
+            size: layout.size as usize,
+            layout,
+            memory,
+        }
+    };
+    let memory = vec![0u8; 64 * 64 * 4 * 2];
+    let ptr = memory.as_ptr();
+    // DXGI 28 = RGBA8, 29 = RGBA8 sRGB: Metal-view-compatible, not the R9G9B9E5 narrow path.
+    let object = make(1, 28, RENDER_TARGET, ptr);
+    let view = make(3, 29, 0, ptr);
+    assert!(
+        object.layout.mips.len() < view.layout.mips.len(),
+        "fixture: view describes more levels than the RT"
+    );
+    assert!(
+        object.shows_placed_wide(&view),
+        "wide share must allow a view with more levels (share_with cuts them)"
+    );
+
+    let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    let address = ptr as u64;
+    let placed = placed_key(address, &[0; 14]);
+    let obj = 0x2000_3040usize;
+    assert!(is_placed_key(placed) && !is_placed_key(obj));
+
+    title.placed.insert(address, (placed, 0));
+    title.texture_created(placed, view);
+    assert!(title.realize(placed), "placed view gets its own copy first");
+    assert!(title.textures.contains_key(&placed), "title-memory copy (zeros) before the RT");
+    let before = PLACED_ALIASED.load(Ordering::Relaxed);
+    let own = title.host.texture_at(placed).expect("placed host texture");
+
+    title.texture_created(obj, object);
+    assert!(
+        title.sharing_object(placed) == Some(obj),
+        "RT created after the view moves the view onto the RT"
+    );
+    // share_with runs from alias_placed_late, and again from realize's share_late before the
+    // first share records the view (nested): the counter must move.
+    assert!(PLACED_ALIASED.load(Ordering::Relaxed) > before);
+    assert!(!title.textures.contains_key(&placed), "zeroed copy is gone");
+    let shown = title.host.texture_at(placed).expect("placed still shown");
+    let producer = title.texture_of(obj).expect("RT host texture");
+    assert!(std::rc::Rc::ptr_eq(&shown, &producer), "consumer samples the GPU-written RT");
+    assert!(!std::rc::Rc::ptr_eq(&own, &shown), "not left on the title-memory copy");
+    let _ = memory;
+}
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "textures_tests.rs"]
