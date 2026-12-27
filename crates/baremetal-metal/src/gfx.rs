@@ -12001,7 +12001,8 @@ impl GraphicsBackend for Metal {
 impl Metal {
     fn record_hw_rt_gpu_writes(&self, passes: &[Pass<'_, Self>], submit_mark: u64) {
         let mut spans: Vec<(u64, u64)> = Vec::new();
-        let mut unbounded = false;
+        let mut unbounded_global = false;
+        let mut unbounded_pools: Vec<(u64, u64)> = Vec::new();
         for pass in passes {
             match pass {
                 Pass::Blit(ops) => {
@@ -12024,29 +12025,81 @@ impl Metal {
                 Pass::Compute(dispatches) => {
                     for d in *dispatches {
                         if !compute_hazards::collect_dispatch_write_spans(d, &mut spans) {
-                            unbounded = true;
+                            let has_range_write = d.heap_access.ranges.iter().any(|r| r.writes);
+                            let has_root_write = d
+                                .root_heap_views
+                                .as_deref()
+                                .is_some_and(|v| v.iter().any(|&(_, w)| w));
+                            // Unresolved heap/root writes may name buffers outside `resources`.
+                            if let Some(pools) = Self::unbounded_pools_from_named_resources(
+                                &d.resources,
+                                d.heap_access,
+                                has_range_write || has_root_write,
+                            ) {
+                                unbounded_pools.extend(pools);
+                            } else {
+                                unbounded_global = true;
+                            }
                         }
                     }
                 }
                 Pass::Render(rp) => {
                     for d in &rp.draws {
                         if !compute_hazards::collect_draw_write_spans(d, &mut spans) {
-                            unbounded = true;
+                            let has_range_write = d.heap_access.ranges.iter().any(|r| r.writes);
+                            if let Some(pools) = Self::unbounded_pools_from_named_resources(
+                                &d.resources,
+                                d.heap_access,
+                                has_range_write,
+                            ) {
+                                unbounded_pools.extend(pools);
+                            } else {
+                                unbounded_global = true;
+                            }
                         }
                     }
                 }
                 Pass::Ambient(_) | Pass::Upscale(_) | Pass::ClearColorRects { .. } => {}
             }
         }
-        if !spans.is_empty() || unbounded {
+        if !spans.is_empty() || unbounded_global || !unbounded_pools.is_empty() {
             let mut bvh = self.bvh_metal.borrow_mut();
             if !spans.is_empty() {
                 bvh.record_gpu_write_spans(&spans, submit_mark);
             }
-            if unbounded {
+            if unbounded_global {
                 bvh.record_gpu_write_unbounded(submit_mark);
+            } else if !unbounded_pools.is_empty() {
+                bvh.record_gpu_write_unbounded_pools(&unbounded_pools, submit_mark);
             }
         }
+    }
+
+    /// Pool GPU-VA ranges from named root buffers when an unbounded writer cannot escape them.
+    /// Returns `None` on alias/opaque/incomplete reach, unresolved heap writes, or no ranges.
+    fn unbounded_pools_from_named_resources(
+        resources: &[&Buffer],
+        access: HeapAccess<'_>,
+        unresolved_heap_writes: bool,
+    ) -> Option<Vec<(u64, u64)>> {
+        if access.va_aliases
+            || access.guest_descriptors
+            || !access.ranges_complete
+            || unresolved_heap_writes
+            || resources.is_empty()
+        {
+            return None;
+        }
+        let mut pools = Vec::with_capacity(resources.len());
+        for buf in resources {
+            let start = buf.buf.gpuAddress();
+            let len = buf.buf.length() as u64;
+            if start == 0 || len == 0 {
+                return None;
+            }
+            pools.push((start, start.saturating_add(len)));
+        }
+        Some(pools)
     }
 
     fn submit_passes_inner(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
@@ -23989,5 +24042,201 @@ mod b2b_tbdr_pass_tests {
             0,
             "B sampling A's color attachment in bounded heap range MUST NOT merge"
         );
+    }
+}
+
+#[cfg(test)]
+mod bvh_metal_unbounded_pool_wire_tests {
+    use super::*;
+    use crate::backend::{BarrierBefore, Dispatch, HEAP_WRITE_BUFFERS, HeapAccess, RootArgs};
+    use crate::bvh_metal::LiveTriangleGeom;
+    use crate::mem::{Region, page_size};
+    use objc2_metal::{MTLGPUFamily, MTLResourceOptions};
+
+    const AFFINE: &[u8] = include_bytes!("../tests/affine.dxil");
+
+    fn clean_buf_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            heap_write_mask: 0,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+            reads_typed_buffers: false,
+            unbounded_typed_buffers: false,
+            unbounded_buffers: false,
+            unbounded_textures: false,
+            va_aliases: false,
+            untracked_resources: false,
+            untracked_writes: false,
+            root_cbv_reads: &[],
+        }
+    }
+
+    fn unbounded_named_dispatch<'a>(
+        pipeline: &'a crate::metal::Pipeline,
+        resources: Vec<&'a Buffer>,
+        access: HeapAccess<'a>,
+    ) -> Dispatch<'a, Metal> {
+        Dispatch {
+            pipeline,
+            root: RootArgs::default(),
+            resources,
+            heaps: Heaps::default(),
+            heap_access: access,
+            root_heap_views: None,
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        }
+    }
+
+    #[test]
+    fn bvh_metal_wire_scopes_unbounded_to_named_pool_and_fails_closed() {
+        let Some(metal) = Metal::new().ok() else {
+            return;
+        };
+        let pipeline = metal
+            .create_compute_pipeline(AFFINE)
+            .expect("affine pipeline");
+        let region_a = Region::new(page_size(), None).unwrap();
+        let region_b = Region::new(page_size(), None).unwrap();
+        let pool_a = metal
+            .wrap_title_memory(region_a.ptr, region_a.len)
+            .expect("pool A");
+        let pool_b = metal
+            .wrap_title_memory(region_b.ptr, region_b.len)
+            .expect("pool B");
+        let a0 = pool_a.buf.gpuAddress();
+        let a1 = a0 + pool_a.buf.length() as u64;
+        let b0 = pool_b.buf.gpuAddress();
+        let b1 = b0 + pool_b.buf.length() as u64;
+
+        // Unbounded buffer writer with only pool A named and no resource heap: scope to A.
+        let mut scoped = clean_buf_access();
+        scoped.all_writes = true;
+        scoped.heap_write_mask = HEAP_WRITE_BUFFERS;
+        scoped.untracked_writes = true;
+        scoped.untracked_resources = true;
+        let d_scoped = unbounded_named_dispatch(&pipeline, vec![&pool_a], scoped);
+        let epoch0 = metal.bvh_metal.borrow().test_gpu_write_epoch();
+        metal.record_hw_rt_gpu_writes(&[Pass::Compute(std::slice::from_ref(&d_scoped))], 11);
+        {
+            let cache = metal.bvh_metal.borrow();
+            let outside = cache.test_query_gpu_writes(b0, b1, epoch0);
+            assert!(
+                !outside.written_since,
+                "buffer outside named unbounded pool must not be poisoned"
+            );
+            let overlap = cache.test_query_gpu_writes(a0, a1, epoch0);
+            assert!(
+                overlap.written_since,
+                "buffer overlapping named unbounded pool must fail closed"
+            );
+            assert_eq!(overlap.latest_serial, 11);
+        }
+
+        // Incomplete ranges: cannot prove reach → global poison.
+        let epoch1 = metal.bvh_metal.borrow().test_gpu_write_epoch();
+        let mut unknown = clean_buf_access();
+        unknown.ranges_complete = false;
+        unknown.untracked_writes = true;
+        let d_unknown = unbounded_named_dispatch(&pipeline, vec![&pool_a], unknown);
+        metal.record_hw_rt_gpu_writes(&[Pass::Compute(std::slice::from_ref(&d_unknown))], 22);
+        {
+            let cache = metal.bvh_metal.borrow();
+            let outside = cache.test_query_gpu_writes(b0, b1, epoch1);
+            assert!(
+                outside.written_since,
+                "unresolvable unbounded reach must poison globally"
+            );
+            assert_eq!(outside.latest_serial, 22);
+        }
+    }
+
+    #[test]
+    fn bvh_metal_wire_lets_outside_pool_blas_skip_refit() {
+        let Some(metal) = Metal::new().ok() else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            return;
+        }
+        let pipeline = metal
+            .create_compute_pipeline(AFFINE)
+            .expect("affine pipeline");
+        let geom_pool = dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .expect("geom pool");
+        let base = geom_pool.gpuAddress();
+        let base_ptr = geom_pool.contents().as_ptr().cast::<u8>();
+        let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let idxs: [u16; 3] = [0, 1, 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), base_ptr, 36);
+            std::ptr::copy_nonoverlapping(idxs.as_ptr().cast::<u8>(), base_ptr.add(64), 6);
+        }
+        let make_geom = || LiveTriangleGeom {
+            vertex: geom_pool.as_ref(),
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: 30,
+            index: Some((geom_pool.as_ref(), 64)),
+            index_stride: 2,
+            index_count: 3,
+            transform: None,
+            opaque: true,
+        };
+        const VA: u64 = 0xA200_0000;
+        const HASH: u64 = 77;
+        const SIG: u64 = 3;
+
+        let region_a = Region::new(page_size(), None).unwrap();
+        let writer_pool = metal
+            .wrap_title_memory(region_a.ptr, region_a.len)
+            .expect("writer pool");
+        // Writer pool must be disjoint from geometry MTLBuffer.
+        assert!(
+            writer_pool.buf.gpuAddress() + writer_pool.buf.length() as u64 <= base
+                || base + 4096 <= writer_pool.buf.gpuAddress(),
+            "test requires writer pool disjoint from geom"
+        );
+
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let _ = cache
+                .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, false, true)
+                .expect("initial dynamic build");
+        }
+
+        let mut scoped = clean_buf_access();
+        scoped.all_writes = true;
+        scoped.heap_write_mask = HEAP_WRITE_BUFFERS;
+        scoped.untracked_writes = true;
+        scoped.untracked_resources = true;
+        let d = unbounded_named_dispatch(&pipeline, vec![&writer_pool], scoped);
+        metal.record_hw_rt_gpu_writes(&[Pass::Compute(std::slice::from_ref(&d))], 0);
+
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let skips_before = cache.refit_skipped();
+        let refits_before = cache.refitted();
+        let _ = cache
+            .ensure_blas(&queue, VA, HASH, &[make_geom()], SIG, true, true)
+            .expect("perform update after unrelated scoped unbounded");
+        assert_eq!(
+            cache.refit_skipped(),
+            skips_before + 1,
+            "BLAS outside wired unbounded pool must skip refit"
+        );
+        assert_eq!(cache.refitted(), refits_before);
+        cache.flush_pending_builds();
     }
 }
