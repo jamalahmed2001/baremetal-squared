@@ -1125,15 +1125,32 @@ pub(crate) fn bound(this: This) {
     #[cfg(target_os = "macos")]
     if let Some(path) = crate::shader_cache::first_binds_file() {
         let due = with_first_binds(|l| {
+            let mut urgent = false;
             for shader in &p.shaders {
-                l.add(&shader.hash);
+                if l.add(&shader.hash) && first_bind_flush_urgent(shader.stage, shader.size) {
+                    urgent = true;
+                }
             }
-            l.due()
+            // Large first-sight compute must not wait for WRITE_EVERY=64 (thinned manifest gap).
+            if urgent {
+                l.flush()
+            } else {
+                l.due()
+            }
         });
         if let Some(text) = due {
             crate::prewarm::write(path, &text);
         }
     }
+}
+
+/// ≥64 KiB compute containers cold-compile for seconds (live 144734: 166–170 KiB).
+#[cfg(target_os = "macos")]
+const LARGE_COMPUTE_FIRST_BIND: usize = 64 * 1024;
+
+#[cfg(target_os = "macos")]
+fn first_bind_flush_urgent(stage: &str, size: usize) -> bool {
+    stage == "compute" && size >= LARGE_COMPUTE_FIRST_BIND
 }
 
 /// Shader hashes as printed in the pipeline diagnostics.
@@ -1888,6 +1905,17 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    /// Large never-archived compute must flush first-binds at once; revert the threshold to fail.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn large_compute_first_bind_flushes_urgently() {
+        assert!(super::first_bind_flush_urgent("compute", 64 * 1024));
+        assert!(super::first_bind_flush_urgent("compute", 170_592));
+        assert!(!super::first_bind_flush_urgent("compute", 64 * 1024 - 1));
+        assert!(!super::first_bind_flush_urgent("pixel", 170_592));
+        assert!(!super::first_bind_flush_urgent("mesh", 170_592));
     }
 
     /// A description's ES, HS, LS and FS pieces are named when either of their pairs is set.

@@ -32,7 +32,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -326,6 +326,8 @@ pub(crate) struct Archive {
     looked: [AtomicU32; 2],
     /// Of those, the lookups that found `changing` taken and searched `settled` (#108).
     looked_aside: [AtomicU32; 2],
+    /// Cold compute miss: next writer round skips [`WRITE_EVERY`] so a first-sight compile hits disk.
+    early_write: AtomicBool,
     #[cfg(test)]
     fault: Mutex<Option<Fault>>,
 }
@@ -438,6 +440,7 @@ impl Archive {
             parts: Mutex::default(),
             looked: Default::default(),
             looked_aside: Default::default(),
+            early_write: AtomicBool::new(false),
             #[cfg(test)]
             fault: Mutex::default(),
         });
@@ -455,7 +458,12 @@ impl Archive {
                 // A round that left pipelines queued goes again at once, nearly (#217).
                 std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
-                left = a.round(SAVE_EVERY, write_every());
+                let wait = if a.early_write.swap(false, Ordering::Relaxed) {
+                    Duration::ZERO
+                } else {
+                    write_every()
+                };
+                left = a.round(SAVE_EVERY, wait);
                 let looked = a.looked_counts();
                 if trace_archive() && looked != logged {
                     eprintln!(
@@ -612,6 +620,8 @@ impl Archive {
         let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_compute(dev, d, crash_key, Some(kept))?;
         self.queue("compute pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+        // First-sight miss: reserve cannot help; skip WRITE_EVERY so the next open can hit.
+        self.early_write.store(true, Ordering::Relaxed);
         Ok(p)
     }
 
@@ -1972,6 +1982,29 @@ mod tests {
                 None,
             )
             .expect("reopened archive should hit FailOnBinaryArchiveMiss");
+    }
+
+    /// Archived compute hits; never-archived still compiles. Revert early_write / miss→queue to fail.
+    #[test]
+    fn archived_compute_is_taken_from_archive_unarchived_still_compiles() {
+        let Some(dev) = test_device() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        let kept = compute_descriptor(&dev, "freeze_why_kept");
+        a.compute(&dev, &kept, "freeze_why_kept").unwrap();
+        assert!(a.early_write.load(Ordering::Relaxed), "cold miss requests an early archive write");
+        a.save();
+        assert!(archived_compute(&a, &dev, "freeze_why_kept"), "archived compute must hit");
+
+        let later = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&later, &dev, "freeze_why_kept"), "reopened archive still hits");
+        assert!(!archived_compute(&later, &dev, "freeze_why_never"), "never-archived still misses");
+        let miss = compute_descriptor(&dev, "freeze_why_never");
+        later.early_write.store(false, Ordering::Relaxed);
+        later.compute(&dev, &miss, "freeze_why_never").unwrap();
+        assert!(later.early_write.load(Ordering::Relaxed), "unarchived compile still queues + early-write");
+        later.save();
+        assert!(archived_compute(&later, &dev, "freeze_why_never"), "fallback compile then archives");
     }
 
     /// Converted libraries, as a title's (every function is `main`): 8 compute pipelines and 8
