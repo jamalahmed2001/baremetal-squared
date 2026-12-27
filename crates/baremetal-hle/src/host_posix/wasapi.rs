@@ -5,10 +5,10 @@
 //!
 //! The title is told the device mixes 48 kHz float stereo and may initialise
 //! any PCM or float format; what it releases is converted to float, folded to
-//! the device's two channels and queued. The client's event is signalled
-//! every period while it runs, as Windows does, and also when it starts.
-//! `BAREMETAL_WASAPI_WAV=<file>` writes what reaches the device as a float
-//! WAV (a debugging aid).
+//! stereo, resampled to the mix rate and queued on the shared 48 kHz stream.
+//! The client's event is signalled every period while it runs, as Windows does,
+//! and also when it starts. `BAREMETAL_WASAPI_WAV=<file>` writes what reaches
+//! the device as a float WAV (a debugging aid).
 //!
 //! shortcut: shared mode only, one render endpoint and no capture, no
 //! `IAudioStreamVolume`/`ISimpleAudioVolume`, no device notifications; add
@@ -206,6 +206,48 @@ fn fold(src: &[f32], n: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// Linear-interpolates interleaved stereo `src` from `src_rate` into [`MIX_RATE`].
+/// `phase` is the fractional source-frame cursor carried across releases.
+fn resample_stereo(src: &[f32], src_rate: u32, phase: &mut f64, out: &mut Vec<f32>) {
+    if src_rate == 0 || src_rate == MIX_RATE {
+        out.extend_from_slice(src);
+        return;
+    }
+    let src_frames = src.len() / DEVICE_CHANNELS;
+    if src_frames == 0 {
+        return;
+    }
+    let step = f64::from(src_rate) / f64::from(MIX_RATE);
+    while *phase < src_frames as f64 - 1e-9 {
+        let i = (*phase as usize).min(src_frames - 1);
+        let t = (*phase - i as f64) as f32;
+        let i1 = (i + 1).min(src_frames - 1);
+        for ch in 0..DEVICE_CHANNELS {
+            let a = src[i * DEVICE_CHANNELS + ch];
+            let b = src[i1 * DEVICE_CHANNELS + ch];
+            out.push(a + (b - a) * t);
+        }
+        *phase += step;
+    }
+    *phase -= src_frames as f64;
+}
+
+/// Client-format frames as mix-rate frames (ring / device units).
+fn to_mix_frames(client_frames: usize, client_rate: u32) -> usize {
+    if client_rate == 0 || client_rate == MIX_RATE {
+        return client_frames;
+    }
+    (client_frames as u64 * u64::from(MIX_RATE) / u64::from(client_rate)) as usize
+}
+
+/// Mix-rate frames as client-format frames (padding / GetBuffer units).
+fn to_client_frames(mix_frames: usize, client_rate: u32) -> usize {
+    if client_rate == 0 || client_rate == MIX_RATE {
+        return mix_frames;
+    }
+    (mix_frames as u64 * u64::from(client_rate) / u64::from(MIX_RATE)) as usize
+}
+
 struct Wav {
     file: File,
     frames: u64,
@@ -247,13 +289,15 @@ struct State {
     /// The title's event handle.
     event: usize,
     since_event: usize,
-    /// Frames the device has played, for `IAudioClock`.
+    /// Frames the device has played, for `IAudioClock` (client-format units).
     position: u64,
     /// Frames the title released and their peak since the last log line.
     released: u64,
     peak: f32,
     logged: Instant,
     wav: Option<Wav>,
+    /// Fractional source frame for [`resample_stereo`] across releases.
+    resample_phase: f64,
 }
 
 /// What the title's objects and CoreAudio's thread share.
@@ -280,6 +324,7 @@ impl Shared {
                 peak: 0.0,
                 logged: Instant::now(),
                 wav: baremetal_core::switches::WASAPI_WAV.var().ok().and_then(|p| Wav::create(&p)),
+                resample_phase: 0.0,
             }),
             format,
             buffer_frames,
@@ -289,7 +334,15 @@ impl Shared {
     }
 
     pub fn padding(&self) -> usize {
-        lock(&self.state).ring.frames()
+        to_client_frames(lock(&self.state).ring.frames(), self.format.rate)
+    }
+
+    fn mix_capacity(&self) -> usize {
+        to_mix_frames(self.buffer_frames, self.format.rate)
+    }
+
+    fn mix_period(&self) -> usize {
+        (MIX_RATE / 100) as usize
     }
 
     pub fn get_buffer(&self, frames: usize) -> Result<*mut u8, HRESULT> {
@@ -318,22 +371,39 @@ impl Shared {
             vec![0.0; frames * DEVICE_CHANNELS]
         } else {
             let bytes = &staging.0[..frames * f.frame_bytes()];
-            let samples = mixer::decode(f, bytes).unwrap_or_else(|| vec![0.0; frames * f.channels]);
+            let samples = match mixer::decode(f, bytes) {
+                Some(s) => s,
+                None => {
+                    tracing::error!(
+                        rate = f.rate,
+                        channels = f.channels,
+                        bits = f.bits,
+                        float = f.float,
+                        frames,
+                        "WASAPI: ReleaseBuffer decode failed; inserting silence"
+                    );
+                    vec![0.0; frames * f.channels]
+                }
+            };
             let mut out = Vec::with_capacity(frames * DEVICE_CHANNELS);
             fold(&samples, f.channels, &mut out);
             out
         };
         drop(staging);
-        self.push(&stereo);
+        let mut mix = Vec::with_capacity(to_mix_frames(frames, f.rate).saturating_mul(DEVICE_CHANNELS));
+        {
+            let mut state = lock(&self.state);
+            state.released += frames as u64;
+            state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
+            resample_stereo(&stereo, f.rate, &mut state.resample_phase, &mut mix);
+        }
+        self.push(&mix);
         S_OK
     }
 
-    /// Queues stereo frames for the device.
+    /// Queues mix-rate stereo frames for the device.
     pub fn push(&self, stereo: &[f32]) {
-        let mut state = lock(&self.state);
-        state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
-        state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
-        state.ring.push(stereo);
+        lock(&self.state).ring.push(stereo);
     }
 
     /// One tick of the clock of a title's event: the event to set, if the
@@ -352,16 +422,16 @@ impl Shared {
     pub fn tick(&self) -> (Option<usize>, Duration) {
         let state = lock(&self.state);
         let frames = state.ring.frames();
-        let event = (state.running && state.event != 0 && frames < self.buffer_frames)
-            .then_some(state.event);
+        let capacity = self.mix_capacity();
+        let event = (state.running && state.event != 0 && frames < capacity).then_some(state.event);
         let period =
-            Duration::from_micros(self.period as u64 * 1_000_000 / u64::from(self.format.rate));
-        let short = frames + 2 * self.period < self.buffer_frames;
+            Duration::from_micros(self.period as u64 * 1_000_000 / u64::from(self.format.rate.max(1)));
+        let short = frames + 2 * self.mix_period() < capacity;
         (event, if short { period / 2 } else { period })
     }
 
-    /// CoreAudio wants `out` (stereo floats). Returns the title's event
-    /// handle if a period has passed.
+    /// CoreAudio wants `out` (stereo floats at [`MIX_RATE`]). Returns the
+    /// title's event handle if a period has passed.
     pub fn render(&self, out: &mut [f32]) -> Option<usize> {
         let mut state = lock(&self.state);
         if !state.running {
@@ -370,7 +440,7 @@ impl Shared {
         }
         let frames = out.len() / DEVICE_CHANNELS;
         state.ring.pull(out);
-        state.position += frames as u64;
+        state.position += to_client_frames(frames, self.format.rate) as u64;
         if let Some(wav) = &mut state.wav {
             let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
             if wav.file.write_all(&bytes).is_ok() {
@@ -382,7 +452,7 @@ impl Shared {
                 tracing::info!(
                     frames = state.released,
                     peak = state.peak,
-                    padding = state.ring.frames(),
+                    padding = to_client_frames(state.ring.frames(), self.format.rate),
                     "WASAPI: render client released frames in the last second"
                 );
             }
@@ -391,9 +461,10 @@ impl Shared {
                 let _ = wav.header();
             }
         }
+        let mix_period = self.mix_period();
         state.since_event += frames;
-        if state.since_event >= self.period {
-            state.since_event %= self.period;
+        if state.since_event >= mix_period {
+            state.since_event %= mix_period;
             return (state.event != 0).then_some(state.event);
         }
         None
@@ -563,16 +634,26 @@ extern "efiapi" fn enum_endpoints(
     give(out, || simple(vtable, IID_COLLECTION))
 }
 
+const ROLE_COMMUNICATIONS: u32 = 2;
+
 extern "efiapi" fn default_endpoint(
     _this: *mut Simple,
     flow: u32,
-    _role: u32,
+    role: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if flow != 0 {
-        warn_once(format!("default endpoint requested for data flow {flow} (no capture device)"));
+        warn_once(format!(
+            "default endpoint requested for data flow {flow} role {role} (no capture device)"
+        ));
         put(out, std::ptr::null_mut());
         return E_NOTFOUND;
+    }
+    if role == ROLE_COMMUNICATIONS {
+        tracing::info!(
+            role,
+            "WASAPI: communications-role render endpoint (shared default device)"
+        );
     }
     give(out, || simple(&DEVICE, IID_DEVICE))
 }
@@ -850,7 +931,25 @@ fn initialize(
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
     let Some(format) = parse_format(wave).filter(rate_ok) else {
-        warn_once("Initialize with an unsupported format".into());
+        // Loud: a rejected format must not look like a silent successful stream.
+        let (rate, channels, bits) = if wave.is_null() {
+            (0, 0, 0)
+        } else {
+            // SAFETY: WAVEFORMATEX channels/rate/bits sit at fixed offsets.
+            unsafe {
+                (
+                    wave.add(4).cast::<u32>().read_unaligned(),
+                    usize::from(wave.add(2).cast::<u16>().read_unaligned()),
+                    wave.add(14).cast::<u16>().read_unaligned(),
+                )
+            }
+        };
+        tracing::error!(
+            rate,
+            channels,
+            bits,
+            "WASAPI: Initialize rejected unsupported format (device Default Output)"
+        );
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     };
     let period = (format.rate / 100) as usize;
@@ -859,8 +958,10 @@ fn initialize(
     let frames = requested.max(period * 2);
     let shared = Shared::new(format, frames, period);
     let render = shared.clone();
+    // Always the shared mix rate: a voice client at 16 kHz must join XAudio2 /
+    // spatial on the same AudioQueue, not open a separate (often silent) one.
     let output = open(
-        format.rate,
+        MIX_RATE,
         DEVICE_CHANNELS as u32,
         Box::new(move |out| match out {
             Ok(out) => {
@@ -874,10 +975,25 @@ fn initialize(
     let output = match output {
         Ok(o) => o,
         Err(e) => {
-            tracing::warn!("WASAPI: no output: {e}");
+            tracing::error!(
+                error = %e,
+                rate = format.rate,
+                channels = format.channels,
+                "WASAPI: no output for client format (device Default Output)"
+            );
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
         }
     };
+    if format.rate != MIX_RATE || format.channels != DEVICE_CHANNELS {
+        tracing::info!(
+            rate = format.rate,
+            channels = format.channels,
+            bits = format.bits,
+            float = format.float,
+            mix_rate = MIX_RATE,
+            "WASAPI: client format routed into shared mix via resample"
+        );
+    }
     tracing::info!(
         rate = format.rate,
         channels = format.channels,
@@ -941,6 +1057,7 @@ extern "efiapi" fn client_format_supported(
     if parse_format(wave).is_some_and(|f| rate_ok(&f)) {
         S_OK
     } else {
+        warn_once("IsFormatSupported rejected a format".into());
         AUDCLNT_E_UNSUPPORTED_FORMAT
     }
 }
@@ -1318,6 +1435,92 @@ mod tests {
         let mut out = [0.0; 2];
         shared.render(&mut out);
         assert_eq!(out, [0.5, -0.5]);
+    }
+
+    // 16 kHz mono (phone / comms voice) must fold+resample into the shared mix.
+    #[test]
+    fn voice_like_mono_stream_is_mixed_into_shared_rate() {
+        let f = Format { channels: 1, rate: 16_000, bits: 32, float: true };
+        let shared = Shared::new(f, 320, 160);
+        let n = 160; // 10 ms at 16 kHz
+        let p = shared.get_buffer(n).unwrap();
+        let mono: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect();
+        // SAFETY: staging holds `n` mono float frames.
+        unsafe {
+            std::ptr::copy_nonoverlapping(mono.as_ptr().cast::<u8>(), p, mono.len() * 4);
+        }
+        assert_eq!(shared.release(n, 0), S_OK);
+        // 160 client frames at 16 kHz → 480 mix frames; without resample the ring stays at 160.
+        assert_eq!(lock(&shared.state).ring.frames(), 480);
+        assert_eq!(shared.padding(), n);
+        lock(&shared.state).running = true;
+        let mut out = vec![0.0; 480 * DEVICE_CHANNELS];
+        shared.render(&mut out);
+        let peak = out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(
+            peak > 0.2,
+            "16 kHz mono voice must be audible after resample into 48 kHz mix (peak={peak})"
+        );
+        // Signal fills the whole 10 ms mix period, not only the first third.
+        assert!(out[400 * 2].abs() > 0.1 && out[1].abs() > 0.1);
+    }
+
+    #[test]
+    fn mix_rate_stereo_is_unchanged_by_resample() {
+        let shared = Shared::new(STEREO_F32, 960, 480);
+        write(&shared, &[0.25, -0.5, 0.125, 0.0]);
+        lock(&shared.state).running = true;
+        let mut out = [0.0; 4];
+        shared.render(&mut out);
+        assert_eq!(out, [0.25, -0.5, 0.125, 0.0]);
+    }
+
+    #[test]
+    fn initialize_opens_shared_mix_rate_for_voice_format() {
+        struct Sink;
+        impl Output for Sink {}
+        static OPENED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+        fn capture(rate: u32, channels: u32, _render: coreaudio::Render) -> std::io::Result<Box<dyn Output>> {
+            lock(&OPENED).push((rate, channels));
+            Ok(Box::new(Sink))
+        }
+        lock(&OPENED).clear();
+        // WAVEFORMATEX: IEEE float, mono, 16 kHz.
+        let mut wave = Vec::new();
+        wave.extend(3u16.to_le_bytes());
+        wave.extend(1u16.to_le_bytes());
+        wave.extend(16_000u32.to_le_bytes());
+        wave.extend((16_000u32 * 4).to_le_bytes());
+        wave.extend(4u16.to_le_bytes());
+        wave.extend(32u16.to_le_bytes());
+        wave.extend(0u16.to_le_bytes());
+        let client = leak(Client {
+            vtable: CLIENT.as_ptr(),
+            refs: AtomicU32::new(1),
+            active: Mutex::new(None),
+        });
+        assert_eq!(
+            initialize(client, 0, 0, 100_000, wave.as_ptr(), capture),
+            S_OK
+        );
+        let opened = lock(&OPENED).clone();
+        assert_eq!(
+            opened,
+            vec![(MIX_RATE, DEVICE_CHANNELS as u32)],
+            "voice client must join the shared 48 kHz stereo mix"
+        );
+        assert_eq!(client_release(client), 0);
+    }
+
+    #[test]
+    fn communications_role_returns_the_render_device() {
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            default_endpoint(std::ptr::null_mut(), 0, ROLE_COMMUNICATIONS, &mut out),
+            S_OK
+        );
+        assert!(!out.is_null());
+        assert_eq!(simple_release(out.cast()), 0);
     }
 
     #[test]
