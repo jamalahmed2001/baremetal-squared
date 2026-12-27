@@ -5502,11 +5502,12 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
-    // makes it), and its shaders go to the front of the prewarm pool.
+    // makes it), and its shaders go to the front of the prewarm pool. Off-lock rounds skip this
+    // early put-off so translation is deferred unlocked and the draw is retried, not lost.
     let is_bake = is_bake_pipeline(targets, Some(key));
     let left = frame_left();
     // The first lookup already admitted this pipeline's preparation under the frame's budget.
-    if !is_bake && !resuming_mesh && left.is_zero()
+    if !is_bake && !resuming_mesh && left.is_zero() && !offlock_can_defer()
         && let Some((stages, graphics)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
@@ -5704,6 +5705,11 @@ fn compile_wait(t: &MetalTitle) -> std::time::Duration {
     }
     if frame_spent_by_crash() {
         return std::time::Duration::ZERO;
+    }
+    // Off-lock capture needs a non-zero budget: zero returns put-off with no wait and the draw is
+    // dropped instead of deferred (wait runs unlocked via ColdWork::Compile, not under TITLE).
+    if offlock_can_defer() {
+        return ARCHIVED;
     }
     let frame = crate::frame::current();
     let mut past = PAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -6251,6 +6257,16 @@ fn mesh_refused_key(shaders: &[String], why: &str, targets: &TargetFormats) -> S
     format!("{shaders:?} mesh refused {why} into {targets:?}")
 }
 
+/// What a refused draw is counted as: its pipeline's stage hashes, why, and target formats.
+fn draw_refused_key(shaders: &[String], why: &str, targets: &TargetFormats) -> String {
+    format!("{shaders:?} draw refused {why} into {targets:?}")
+}
+
+/// Put-off draws under an offlock round are deferred for retry (not counted as permanently lost).
+fn defer_put_off_draw(why: &str) -> bool {
+    offlock_can_defer() && why::is_put_off(why)
+}
+
 #[cfg(test)]
 #[test]
 fn refused_mesh_dispatches_are_counted_by_pipeline_and_reason() {
@@ -6267,6 +6283,43 @@ fn refused_mesh_dispatches_are_counted_by_pipeline_and_reason() {
     tally(&mut counts, key.clone(), 3);
     assert_eq!(counts.len(), 3, "one entry per pipeline, reason and targets");
     assert_eq!(counts[0], (key, 40), "an execution of n records counts n");
+}
+
+#[cfg(test)]
+#[test]
+fn refused_draws_are_reported_with_pipeline_key_and_reason() {
+    use baremetal_backend::resources::Format;
+    let targets = TargetFormats { color: vec![Format::Rgba8Unorm], depth: Some(Format::D32Float) };
+    let stages = ["vertex 58d926085fca4999".to_string(), "pixel edc1cad8ffb79bc9".to_string()];
+    let key = draw_refused_key(&stages, why::PUT_OFF_COMPILE, &targets);
+    assert!(key.contains("vertex 58d926085fca4999") && key.contains("pixel edc1cad8ffb79bc9"), "{key}");
+    assert!(key.contains("draw refused") && key.contains(why::PUT_OFF_COMPILE), "{key}");
+    assert!(key.contains("Rgba8Unorm") && key.contains("D32Float"), "{key}");
+    let mut counts = Vec::new();
+    tally(&mut counts, key.clone(), 1);
+    tally(&mut counts, draw_refused_key(&stages, why::CONVERSION, &targets), 1);
+    tally(&mut counts, key.clone(), 2);
+    assert_eq!(counts.len(), 2, "one entry per pipeline key and reason");
+    assert_eq!(counts[0], (key, 3));
+}
+
+#[cfg(test)]
+#[test]
+fn put_off_draws_under_offlock_are_deferred_not_lost() {
+    assert!(!defer_put_off_draw(why::PUT_OFF_COMPILE), "no offlock: may drop for this frame");
+    assert!(!defer_put_off_draw(why::CONVERSION), "hard refusal is never deferred");
+    OFFLOCK_ACTIVE.set(true);
+    let _clear = Defer(|| OFFLOCK_ACTIVE.set(false));
+    assert!(defer_put_off_draw(why::PUT_OFF_COMPILE), "offlock put-off is deferred and retried");
+    assert!(defer_put_off_draw(why::PUT_OFF_TRANSLATION));
+    assert!(!defer_put_off_draw(why::NO_SHADERS), "missing shaders stay refused");
+    // Deferred path schedules cold work so with_list_cold retries instead of dropped_for.
+    let before = DROPPED.load(Ordering::Relaxed);
+    assert!(defer_put_off_draw(why::PUT_OFF_COMPILE));
+    schedule_cold_work(ColdWork::Translate(Vec::new()));
+    assert!(cold_pending(), "deferred put-off leaves work for another round");
+    assert!(finish_cold_work());
+    assert_eq!(DROPPED.load(Ordering::Relaxed), before, "deferred put-off must not count as lost");
 }
 
 /// Work dropped since the last present, by reason, for the `BAREMETAL_TRACE_TARGETS` frame line.
@@ -8050,12 +8103,13 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
             let start = std::time::Instant::now();
             let identity = (l.pipeline, l.targets.clone());
             let resuming = prepared.as_ref() == Some(&identity);
+            // Past the frame budget, still defer translation unlocked so the mesh is retried,
+            // not refused as NoPipeline for want of a sync wait under TITLE.
             if !inline_final
                 && render_offlock()
                 && !t.pipelines.contains_key(&identity.0)
                 && !t.console_pipes.contains_key(&identity)
                 && let Some(cold) = crate::pipeline::cold_mesh_stages(identity.0 as This)
-                && !frame_left().is_zero()
             {
                 let prep = match cold {
                     crate::pipeline::ColdMeshStages::Link(mesh, pixel) => MeshPreparation::Link(mesh, pixel),
@@ -8124,6 +8178,10 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 Pipe::Refused(reason) => {
                     pipeline_trace::record(Work::Mesh, Skip::from_reason(reason), n);
                     if why::is_put_off(reason) {
+                        // Off-lock: put-off with no wait yet — retry this recording, do not refuse.
+                        if !inline_final && render_offlock() {
+                            return Some((identity, MeshPreparation::Cold(ColdWork::Translate(Vec::new()))));
+                        }
                         note_put_off_draws(records);
                     }
                     MeshRefusal::NoPipeline
@@ -9874,7 +9932,8 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
             let cold: Vec<_> = crate::pipeline::native_stages(l.pipeline as This)
                 .map(|(stages, _)| stages.into_iter().map(|s| s.1).filter(|s| !s.native_ready()).collect())
                 .unwrap_or_default();
-            if !cold.is_empty() && !frame_left().is_zero() {
+            // Past the frame budget, offlock still defers translation unlocked so the draw is retried.
+            if !cold.is_empty() && (!frame_left().is_zero() || offlock_can_defer()) {
                 COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Translate(cold)));
                 return None;
             }
@@ -9913,10 +9972,10 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
         }
     };
     let Pipe::Render(pso, binding) = made else {
-        dropped_for("a draw without a host render pipeline", match made {
+        let reason = match &made {
             Pipe::Refused(reason) => {
                 pipeline_trace::record(Work::Draw, Skip::from_reason(reason), records);
-                reason
+                *reason
             }
             Pipe::MeshRefused(_) => {
                 pipeline_trace::record(Work::Draw, Skip::Refused, records);
@@ -9924,11 +9983,16 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
             }
             Pipe::Compute(_) => "a compute pipeline",
             _ => "a guessed pipeline that made none",
-        });
-        trace_drop(l);
-        if tracing_targets() {
-            trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets), 1);
+        };
+        // Always report the pipeline key; TRACE_TARGETS no longer gates observability.
+        trace_drop_pipe(draw_refused_key(&stage_hashes(l.pipeline), reason, &l.targets), records.max(1));
+        // Put-off under offlock: defer and retry this recording; do not count as a lost draw.
+        if defer_put_off_draw(reason) {
+            schedule_cold_work(ColdWork::Translate(Vec::new()));
+            return None;
         }
+        dropped_for("a draw without a host render pipeline", reason);
+        trace_drop(l);
         return None;
     };
     if pso.mesh_threads().is_some() != mesh {
