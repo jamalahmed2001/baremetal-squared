@@ -1966,7 +1966,7 @@ fn bake_once_smart_should_skip(
 }
 
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
-/// `NativeList` segments when `names_wanted()` is false (#230, #268).
+/// `NativeList` segments when `names_wanted()` is false (#230, #268, #1008).
 pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;

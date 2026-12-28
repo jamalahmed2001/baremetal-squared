@@ -785,6 +785,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     gpu_written: RefCell<CacheSet<usize>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<CacheSet<usize>>,
+    /// Mirrored `Title::budget.limit` for [`Self::any_evicted`] (#1008).
+    budget_limit: Cell<u64>,
+    /// Set on re-placing an evicted key; cleared in `realize_names` (#1008).
+    evicted_placed_again: Cell<bool>,
     #[cfg(target_os = "macos")]
     texture_give_ups: std::cell::Cell<u64>,
     /// Covered placed copies stay null until the title places them again. Unlike budget
@@ -2420,6 +2424,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             written: Default::default(),
             gpu_written: Default::default(),
             evicted: Default::default(),
+            budget_limit: Cell::new(0),
+            evicted_placed_again: Cell::new(false),
             #[cfg(target_os = "macos")]
             texture_give_ups: Default::default(),
             covered: Default::default(),
@@ -8919,8 +8925,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether any texture is given up under the texture budget and not made again.
+    /// Content state, placement lifecycle and residency state are three separate machines;
+    /// bailing out of a clear optimisation must touch content state ONLY and never residency (#1008).
     pub(crate) fn any_evicted(&self) -> bool {
         !self.evicted.borrow().is_empty()
+            && (self.budget_limit.get() > 0 || self.evicted_placed_again.get())
+    }
+
+    pub(crate) fn set_budget_limit(&self, limit: u64) {
+        self.budget_limit.set(limit);
+    }
+
+    pub(crate) fn note_evicted_placed_again(&self) {
+        self.evicted_placed_again.set(true);
+    }
+
+    pub(crate) fn clear_evicted_placed_again(&self) {
+        self.evicted_placed_again.set(false);
     }
 
     /// Mirrors again entries whose record, mapping or resource identity changed since
