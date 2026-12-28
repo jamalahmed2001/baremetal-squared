@@ -73,6 +73,8 @@ impl Union {
 
 pub(super) struct Totals<T> {
     pub tag: T,
+    /// Logical frame id recorded for this window, when one was assigned.
+    pub frame_id: Option<u64>,
     pub wall: u64,
     pub cpu: u64,
     pub gpu: u64,
@@ -91,7 +93,12 @@ pub(super) struct Tracker<T> {
     unknown_gpu: Union,
     active_cpu: BTreeMap<u64, usize>,
     active_gpu: BTreeMap<u64, usize>,
-    windows: VecDeque<(Window, T)>,
+    /// Present windows carry the logical frame id assigned at record time (not a parallel counter).
+    windows: VecDeque<(Window, T, Option<u64>)>,
+    /// Next logical frame id to hand out; advances only in [`Self::record_frame`].
+    next_id: u64,
+    /// Frame recorded and not yet closed by present / abandon.
+    open: Option<u64>,
 }
 
 impl<T> Tracker<T> {
@@ -104,11 +111,33 @@ impl<T> Tracker<T> {
             active_cpu: BTreeMap::new(),
             active_gpu: BTreeMap::new(),
             windows: VecDeque::new(),
+            next_id: 0,
+            open: None,
         }
     }
 
     pub(super) fn start(&mut self, clock: u64) {
         self.last = Some(clock);
+    }
+
+    /// One new logical frame for a frame that will be recorded (not put-off / dropped).
+    pub(super) fn record_frame(&mut self) -> u64 {
+        let id = self.next_id.saturating_add(1);
+        self.next_id = id;
+        self.open = Some(id);
+        id
+    }
+
+    /// The open recorded frame, if any (shared by execution and presentation).
+    pub(super) fn open_frame(&self) -> Option<u64> {
+        self.open
+    }
+
+    /// Put-off / dropped after a speculative record: roll the id back so it is not consumed.
+    pub(super) fn abandon_frame(&mut self) {
+        if self.open.take().is_some() {
+            self.next_id = self.next_id.saturating_sub(1);
+        }
     }
 
     pub(super) fn cpu_start(&mut self, clock: u64) {
@@ -135,7 +164,9 @@ impl<T> Tracker<T> {
         }
     }
 
-    pub(super) fn present(&mut self, end: u64, tag: T) -> Option<Totals<T>> {
+    /// Closes the current present window. Returns `(frame_id just closed, lagged totals)`.
+    /// A put-off that never recorded yields `frame_id = None` and does not advance `next_id`.
+    pub(super) fn present(&mut self, end: u64, tag: T) -> (Option<u64>, Option<Totals<T>>) {
         let start = self.last.replace(end).expect("enabled trace");
         if let Some((&active, _)) = self.active_cpu.first_key_value() {
             self.cpu.insert(Window {
@@ -143,12 +174,13 @@ impl<T> Tracker<T> {
                 end,
             });
         }
-        self.windows.push_back((Window { start, end }, tag));
+        let frame_id = self.open.take();
+        self.windows.push_back((Window { start, end }, tag, frame_id));
         if self.windows.len() <= LAG {
-            return None;
+            return (frame_id, None);
         }
 
-        let (window, tag) = self.windows.pop_front().expect("queued window");
+        let (window, tag, lagged_id) = self.windows.pop_front().expect("queued window");
         let cpu = self.cpu.in_window(window).map(Window::duration).sum();
         let gpu = self.gpu.in_window(window).map(Window::duration).sum();
         let overlap = self.cpu.overlap(&self.gpu, window);
@@ -157,14 +189,18 @@ impl<T> Tracker<T> {
         self.cpu.discard_through(window.end);
         self.gpu.discard_through(window.end);
         self.unknown_gpu.discard_through(window.end);
-        Some(Totals {
-            tag,
-            wall: window.duration(),
-            cpu,
-            gpu,
-            overlap,
-            gpu_complete,
-        })
+        (
+            frame_id,
+            Some(Totals {
+                tag,
+                frame_id: lagged_id,
+                wall: window.duration(),
+                cpu,
+                gpu,
+                overlap,
+                gpu_complete,
+            }),
+        )
     }
 }
 
@@ -190,18 +226,18 @@ mod tests {
         trace.cpu_end(13, 16);
         trace.gpu_start(15);
         trace.gpu_start(16);
-        assert!(trace.present(20, 1).is_none());
+        assert!(trace.present(20, 1).1.is_none());
         trace.cpu_end(12, 23);
         trace.gpu_end(16, 26, Some(Window { start: 18, end: 25 }));
         trace.gpu_end(15, 27, Some(Window { start: 17, end: 21 }));
-        assert!(trace.present(30, 2).is_none());
-        let first = trace.present(40, 3).unwrap();
+        assert!(trace.present(30, 2).1.is_none());
+        let first = trace.present(40, 3).1.unwrap();
         assert_eq!(
             (first.tag, first.wall, first.cpu, first.gpu, first.overlap),
             (1, 10, 8, 3, 3)
         );
         assert!(first.gpu_complete);
-        let second = trace.present(50, 4).unwrap();
+        let second = trace.present(50, 4).1.unwrap();
         assert_eq!(
             (
                 second.tag,
@@ -213,7 +249,7 @@ mod tests {
             (2, 10, 3, 5, 3)
         );
         assert!(second.gpu_complete);
-        assert_eq!(trace.present(60, 5).unwrap().gpu, 0);
+        assert_eq!(trace.present(60, 5).1.unwrap().gpu, 0);
     }
 
     #[test]
@@ -221,15 +257,56 @@ mod tests {
         let mut trace = Tracker::new();
         trace.start(10);
         trace.gpu_start(15);
-        assert!(trace.present(20, ()).is_none());
-        assert!(trace.present(30, ()).is_none());
-        assert!(!trace.present(40, ()).unwrap().gpu_complete);
+        assert!(trace.present(20, ()).1.is_none());
+        assert!(trace.present(30, ()).1.is_none());
+        assert!(!trace.present(40, ()).1.unwrap().gpu_complete);
         trace.gpu_end(15, 41, Some(Window { start: 1, end: 2 }));
         trace.gpu_start(44);
         trace.gpu_end(44, 46, None);
-        assert!(!trace.present(50, ()).unwrap().gpu_complete);
-        assert!(!trace.present(60, ()).unwrap().gpu_complete);
-        assert!(!trace.present(70, ()).unwrap().gpu_complete);
-        assert!(trace.present(80, ()).unwrap().gpu_complete);
+        assert!(!trace.present(50, ()).1.unwrap().gpu_complete);
+        assert!(!trace.present(60, ()).1.unwrap().gpu_complete);
+        assert!(!trace.present(70, ()).1.unwrap().gpu_complete);
+        assert!(trace.present(80, ()).1.unwrap().gpu_complete);
+    }
+
+    #[test]
+    fn logical_frame_id_is_shared_across_record_execute_and_present() {
+        let mut trace = Tracker::new();
+        trace.start(0);
+        let id = trace.record_frame();
+        assert_eq!(id, 1);
+        // Execution observes the same open id (GPU completion has no separate counter).
+        assert_eq!(trace.open_frame(), Some(id));
+        let (presented, unions) = trace.present(10, ());
+        assert_eq!(presented, Some(id));
+        assert!(unions.is_none());
+        assert!(trace.open_frame().is_none());
+
+        let id2 = trace.record_frame();
+        assert_eq!(id2, 2);
+        assert_eq!(trace.open_frame(), Some(id2));
+        let (presented2, _) = trace.present(20, ());
+        assert_eq!(presented2, Some(id2));
+        let (presented3, lagged) = trace.present(30, ());
+        assert!(presented3.is_none());
+        let lagged = lagged.expect("first window after lag");
+        assert_eq!(lagged.frame_id, Some(id));
+    }
+
+    #[test]
+    fn put_off_or_dropped_frame_does_not_consume_a_logical_frame_id() {
+        let mut trace = Tracker::new();
+        trace.start(0);
+        // Put-off that never recorded: present closes a timing window with no id.
+        let (id, _) = trace.present(10, ());
+        assert!(id.is_none());
+        assert_eq!(trace.record_frame(), 1);
+
+        // Speculative record then abandon (put-off after arming): id is rolled back.
+        let speculative = trace.record_frame();
+        assert_eq!(speculative, 2);
+        trace.abandon_frame();
+        assert!(trace.open_frame().is_none());
+        assert_eq!(trace.record_frame(), 2);
     }
 }

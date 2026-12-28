@@ -1,6 +1,10 @@
 //! Optional native-host wall-time accounting. Legacy counters charge a scope at its end
 //! and a GPU buffer at its callback. The interval tracker clips CPU and GPU spans to the
 //! same present boundaries and allows two presents for timestamps to arrive.
+//!
+//! Logical frame ids live on the interval tracker ([`record_frame`]); submissions and the
+//! `frame time:` line reuse that id. Put-off must not record (or must [`abandon_frame`]).
+//! pass_timing / present_interp / glue draw lines cannot see the id without owns-outside wiring.
 
 mod hitch;
 mod intervals;
@@ -676,6 +680,8 @@ pub(crate) struct GpuSubmission {
     submitted: u64,
     /// [`commit_host_time`] (0 with the idle trace off).
     commit: f64,
+    /// Logical frame id open at submit; same value presentation reports when recorded.
+    frame_id: Option<u64>,
 }
 
 impl GpuSubmission {
@@ -683,7 +689,8 @@ impl GpuSubmission {
         let mut tracker = intervals();
         let submitted = host_clock();
         tracker.gpu_start(submitted);
-        Self { started, submitted, commit: commit_host_time() }
+        let frame_id = tracker.open_frame();
+        Self { started, submitted, commit: commit_host_time(), frame_id }
     }
 
     /// Starts interval tracking for a present command buffer whose completion handler calls
@@ -692,12 +699,18 @@ impl GpuSubmission {
         let mut tracker = intervals();
         let submitted = host_clock();
         tracker.gpu_start(submitted);
-        Self { started, submitted, commit: 0.0 }
+        let frame_id = tracker.open_frame();
+        Self { started, submitted, commit: 0.0, frame_id }
     }
 
     /// Same interval registration as [`Self::begin`] for the dedicated AS/RT queue.
     pub(crate) fn begin_rt(started: Instant) -> Self {
         Self::begin(started)
+    }
+
+    /// Logical frame id stamped at submit, when a frame was recorded.
+    pub(crate) fn frame_id(&self) -> Option<u64> {
+        self.frame_id
     }
 
     pub(crate) fn execution(&self, first: f64, last: f64) {
@@ -706,6 +719,26 @@ impl GpuSubmission {
             end: host_nanos(last),
         });
         intervals().gpu_end(self.submitted, host_clock(), execution);
+    }
+}
+
+/// Allocate the next logical frame id for a frame that will be recorded (not put-off).
+/// No-op when frame-time tracing is off.
+pub fn record_frame() -> Option<u64> {
+    enabled().then(|| intervals().record_frame())
+}
+
+/// Open logical frame id, if a frame was recorded and not yet presented or abandoned.
+pub fn logical_frame() -> Option<u64> {
+    enabled()
+        .then(|| intervals().open_frame())
+        .flatten()
+}
+
+/// Roll back a recorded id when the frame is put-off or dropped before presentation.
+pub fn abandon_frame() {
+    if enabled() {
+        intervals().abandon_frame();
     }
 }
 
@@ -760,6 +793,8 @@ pub struct Phase {
 
 struct FrameLine<'a> {
     phase: Option<Phase>,
+    /// Logical frame id closed by this present, when one was recorded.
+    frame_id: Option<u64>,
     now: Instant,
     wall: Duration,
     snapshot: &'a Snapshot,
@@ -769,6 +804,9 @@ struct FrameLine<'a> {
 impl fmt::Display for FrameLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "frame time: wall={:.1}", self.wall.as_secs_f64() * 1e3)?;
+        if let Some(id) = self.frame_id {
+            write!(f, " frame={id}")?;
+        }
         if let Some((phase, settled)) = phase_tag(self.phase, self.now, self.wall) {
             write!(f, " ab_phase={phase} ab_settled={}", u8::from(settled))?;
         }
@@ -781,6 +819,9 @@ impl fmt::Display for FrameLine<'_> {
                 intervals::LAG, ms(totals.wall), ms(totals.cpu), ms(totals.gpu),
                 ms(totals.overlap), u8::from(totals.gpu_complete),
             )?;
+            if let Some(id) = totals.frame_id {
+                write!(f, " union_frame={id}")?;
+            }
             if let Some((phase, settled)) = totals.tag {
                 write!(f, " union_phase={phase} union_settled={}", u8::from(settled))?;
             }
@@ -809,9 +850,16 @@ pub fn report(phase: Option<Phase>) {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     let snapshot = TOTAL.snapshot();
-    let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
+    let (frame_id, unions) = intervals().present(host_clock(), phase_tag(phase, now, wall));
     let idle = if idle_enabled() { idle_report() } else { String::new() };
-    let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
+    let line = FrameLine {
+        phase,
+        frame_id,
+        now,
+        wall,
+        snapshot: &snapshot,
+        unions: unions.as_ref(),
+    };
     tracing::warn!("{line}{idle}");
 }
 
@@ -837,7 +885,15 @@ mod tests {
             let phase = number.map(|number| Phase { number, started });
             let now = started + Duration::from_millis(elapsed_ms);
             let wall = Duration::from_millis(wall_ms);
-            FrameLine { phase, now, wall, snapshot: &snapshot, unions: None }.to_string()
+            FrameLine {
+                phase,
+                frame_id: None,
+                now,
+                wall,
+                snapshot: &snapshot,
+                unions: None,
+            }
+            .to_string()
         };
         assert!(line(None, 0, 16).starts_with("frame time: wall=16.0 lock_held=0.0"));
         assert!(line(Some(1), 5015, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=0 "));
@@ -851,6 +907,7 @@ mod tests {
         let snapshot = Counters::new().snapshot();
         let unions = Totals {
             tag: Some((1, true)),
+            frame_id: Some(7),
             wall: 10_000_000,
             cpu: 8_000_000,
             gpu: 5_000_000,
@@ -859,16 +916,65 @@ mod tests {
         };
         let line = FrameLine {
             phase: Some(Phase { number: 2, started: now }),
+            frame_id: Some(9),
             now,
             wall: Duration::from_millis(11),
             snapshot: &snapshot,
             unions: Some(&unions),
         }
         .to_string();
-        assert!(line.starts_with("frame time: wall=11.0 ab_phase=2 ab_settled=0 "));
+        assert!(line.starts_with("frame time: wall=11.0 frame=9 ab_phase=2 ab_settled=0 "));
         assert!(line.ends_with(
-            " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 union_phase=1 union_settled=1"
+            " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 union_frame=7 union_phase=1 union_settled=1"
         ));
+    }
+
+    #[test]
+    fn simulated_submission_reuses_one_logical_frame_id_through_execute_and_present() {
+        // Local tracker: same contract the global path uses when TRACE_FRAME_TIME is on.
+        let mut trace = intervals::Tracker::<()>::new();
+        trace.start(0);
+        let id = trace.record_frame();
+        let at_record = trace.open_frame();
+        let at_execute = trace.open_frame();
+        assert_eq!(at_record, Some(id));
+        assert_eq!(at_execute, Some(id));
+        let (at_present, _) = trace.present(1, ());
+        assert_eq!(at_present, Some(id));
+
+        let line = FrameLine {
+            phase: None,
+            frame_id: at_present,
+            now: Instant::now(),
+            wall: Duration::from_millis(16),
+            snapshot: &Counters::new().snapshot(),
+            unions: None,
+        }
+        .to_string();
+        assert!(line.starts_with(&format!("frame time: wall=16.0 frame={id} ")), "{line}");
+
+        // Put-off: no record → present carries no id and the next record reuses the sequence.
+        let (put_off_id, _) = trace.present(2, ());
+        assert!(put_off_id.is_none());
+        assert_eq!(trace.record_frame(), id + 1);
+    }
+
+    #[test]
+    fn gpu_submission_stamps_the_open_logical_frame_id() {
+        intervals().start(host_clock());
+        let id = intervals().record_frame();
+        let sub = GpuSubmission::begin_present(Instant::now());
+        assert_eq!(sub.frame_id(), Some(id));
+        sub.execution(0.0, 0.0);
+        assert_eq!(sub.frame_id(), Some(id));
+        let (presented, _) = intervals().present(host_clock(), None);
+        assert_eq!(presented, Some(id));
+        let sub_put_off = GpuSubmission::begin_present(Instant::now());
+        assert!(sub_put_off.frame_id().is_none());
+        sub_put_off.execution(0.0, 0.0);
+        let (put_off_presented, _) = intervals().present(host_clock(), None);
+        assert!(put_off_presented.is_none());
+        assert_eq!(intervals().record_frame(), id + 1);
     }
 
     #[test]
