@@ -262,6 +262,7 @@ pub(crate) enum View {
 /// views, samplers) are kept for the run. Memory views and constant buffers
 /// at moving addresses grow it without bound (#53); `reclaim` frees them
 /// when no view heap names them, behind `BAREMETAL_VIEWS_RECLAIM`.
+/// Fitting CBVs are named whole in the record instead ([`try_record_view_inline`]); other kinds stay here.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -281,6 +282,140 @@ static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock
         reclaim: reclaim::Marks::new(),
     })
 });
+
+/// Kind bits in a record's generation word (WinMac `descriptor/inline.rs`).
+const VIEW_INLINE_KIND_SHIFT: u32 = 30;
+/// Table generations stay below the kind bits.
+const VIEW_INLINE_GENERATIONS: u32 = (1 << VIEW_INLINE_KIND_SHIFT) - 1;
+/// Constant buffer view named whole in its record (no `VIEWS` entry).
+const VIEW_INLINE_CONSTANT: u32 = 1;
+/// Bits of a constant view's address in the 62-bit payload.
+const VIEW_INLINE_CONSTANT_ADDRESS_BITS: u32 = 47;
+
+/// Constants recorded whole in their slot (`try_record_view_inline`).
+static VIEW_INLINE_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resolves that still took the `VIEWS` lock (non-inline kinds, or inline miss).
+static VIEW_LOCKED_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resolves satisfied from an inline constant record without needing table contents.
+static VIEW_INLINE_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn view_inline_recorded() -> u64 {
+    VIEW_INLINE_RECORDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn view_locked_resolves() -> u64 {
+    VIEW_LOCKED_RESOLVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn view_inline_resolves() -> u64 {
+    VIEW_INLINE_RESOLVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+fn view_inline_kind(generation: u32) -> u32 {
+    generation >> VIEW_INLINE_KIND_SHIFT
+}
+
+#[inline]
+fn view_inline_kind_words(kind: u32, payload: u64) -> [u32; 2] {
+    [payload as u32, kind << VIEW_INLINE_KIND_SHIFT | (payload >> 32) as u32]
+}
+
+#[inline]
+fn view_inline_payload(i: u32, generation: u32) -> u64 {
+    u64::from(generation & VIEW_INLINE_GENERATIONS) << 32 | u64::from(i)
+}
+
+/// Record words naming the constant buffer of `size` bytes at `address` whole; `None` if it
+/// cannot fit (address past 47 bits, or a size of 16 KiB+ that is not a multiple of 256 / past 4 MiB).
+fn view_inline_constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
+    if address >> VIEW_INLINE_CONSTANT_ADDRESS_BITS != 0 {
+        return None;
+    }
+    let code = if size < 1 << 14 {
+        u64::from(size)
+    } else if size.is_multiple_of(256) && size >> 8 < 1 << 14 {
+        1 << 14 | u64::from(size >> 8)
+    } else {
+        return None;
+    };
+    Some(view_inline_kind_words(
+        VIEW_INLINE_CONSTANT,
+        code << VIEW_INLINE_CONSTANT_ADDRESS_BITS | address,
+    ))
+}
+
+fn view_inline_constant_of(i: u32, generation: u32) -> View {
+    let payload = view_inline_payload(i, generation);
+    let code = (payload >> VIEW_INLINE_CONSTANT_ADDRESS_BITS) as u32;
+    let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+    View::Constant(payload & ((1 << VIEW_INLINE_CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+/// The view a record names whole without the table, if it is an inline constant.
+#[inline]
+pub(crate) fn view_inline_of_record(record: [u8; 12]) -> Option<View> {
+    let [tag, i, generation] = std::array::from_fn(|n| {
+        u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+    });
+    if tag != VIEW_TAG || view_inline_kind(generation) != VIEW_INLINE_CONSTANT {
+        return None;
+    }
+    // Direct-guest sentinels use index u32::MAX / MAX-1; never collide with a packed address.
+    #[cfg(target_os = "macos")]
+    if i == DIRECT_GUEST_INDEX || i == DIRECT_GUEST_UAV_INDEX {
+        return None;
+    }
+    let view = view_inline_constant_of(i, generation);
+    VIEW_INLINE_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(view)
+}
+
+/// Next table generation, kept below the inline kind bits.
+#[inline]
+fn next_table_generation(generation: u32) -> u32 {
+    let next = generation.wrapping_add(1).max(1);
+    if next <= VIEW_INLINE_GENERATIONS {
+        next
+    } else {
+        1
+    }
+}
+
+/// Names a fitting [`View::Constant`] whole in its record: no `VIEWS` lock. Other kinds return
+/// false so the caller keeps the locked table path.
+fn try_record_view_inline(handle: u64, view: &View, guest: bool) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    let _ = guest;
+    let View::Constant(address, size) = *view else {
+        return false;
+    };
+    let Some([i, generation]) = view_inline_constant_words(address, size) else {
+        return false;
+    };
+    let words = [VIEW_TAG, i, generation];
+    #[cfg(target_os = "macos")]
+    {
+        let (sampler, vsharp) = guest_vsharp(view, guest);
+        let realize = view_realize(view);
+        write_slot_ordered(handle, words, guest, sampler, vsharp);
+        let mut record = [0u8; 12];
+        record[..4].copy_from_slice(&words[0].to_ne_bytes());
+        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
+        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        crate::native::glue::mirror_created(handle, record, realize);
+    }
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe {
+        (handle as *mut [u32; 3]).write_unaligned(words)
+    };
+    VIEW_INLINE_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
 
 /// Sentinel index in bytes 4..8 of a 32-byte descriptor slot for a lock-free single-pool guest
 /// buffer view that bypassed `VIEWS` and `DEFERRED`. The view table never grows to `u32::MAX - 1`
@@ -743,6 +878,7 @@ impl Views {
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
+        VIEW_LOCKED_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (view, current) = self.list.get(i as usize).ok_or(RecordError::Stale)?;
         if *current != generation {
             self.reclaim.stale(i, generation, *current);
@@ -932,10 +1068,13 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
 }
 
 /// [`record_with_guest`] without the kit hook: interns `view` and writes the slot's record (and,
-/// with `guest`, its console V#).
+/// with `guest`, its console V#). Fitting constants are named whole first ([`try_record_view_inline`]).
 fn record_in_views(handle: u64, view: View, guest: bool) {
     #[cfg(not(target_os = "macos"))]
     let _ = guest;
+    if try_record_view_inline(handle, &view, guest) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let (realize, guest_sampler, guest_vsharp) = {
         let (sampler, vsharp) = guest_vsharp(&view, guest);
@@ -991,7 +1130,7 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        views.list[i as usize].1 = next_table_generation(generation);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1036,11 +1175,14 @@ pub(crate) fn view_used(handle: u64, site: &str) -> Option<View> {
     if is_direct_guest_record(&record) {
         return read_direct_guest_view_at(handle);
     }
+    if let Some(v) = view_inline_of_record(record) {
+        return Some(v);
+    }
     view_records().used(record, heap, entry, site).ok().cloned()
 }
 
 /// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
-/// it must not record, forget or look up views itself.
+/// it must not record, forget or look up views itself. Inline constants skip the lock.
 #[cfg(target_os = "macos")]
 pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R {
     if handle == 0 {
@@ -1052,12 +1194,19 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
         let decoded = read_direct_guest_view_at(handle);
         return f(decoded.as_ref());
     }
+    if let Some(v) = view_inline_of_record(record) {
+        return f(Some(&v));
+    }
     f(view_records().get(record).ok())
 }
 
 /// The view table, locked: the views of many records (a bound table's) are read in place under
 /// one lock. Held only to decode: dropped before anything that can record or forget a view.
-pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
+/// Inline constants decode into `inline` without reading the list.
+pub(crate) struct ViewRecords {
+    views: std::sync::MutexGuard<'static, Views>,
+    inline: std::cell::UnsafeCell<Option<View>>,
+}
 
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1073,7 +1222,10 @@ pub(crate) enum RecordError {
 pub(crate) fn view_records() -> ViewRecords {
     #[cfg(test)]
     VIEW_LOCKS.with(|n| n.set(n.get() + 1));
-    ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    ViewRecords {
+        views: VIEWS.lock().unwrap_or_else(|e| e.into_inner()),
+        inline: std::cell::UnsafeCell::new(None),
+    }
 }
 
 #[cfg(test)]
@@ -1085,25 +1237,36 @@ thread_local! {
 impl ViewRecords {
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
-        self.0.get(record)
+        if let Some(view) = view_inline_of_record(record) {
+            // SAFETY: `ViewRecords` is not `Sync`; callers keep at most one `get` borrow live.
+            unsafe {
+                *self.inline.get() = Some(view);
+                return Ok((*self.inline.get()).as_ref().unwrap());
+            }
+        }
+        self.views.get(record)
     }
 
     /// [`get`](Self::get) of a record a draw or clear uses, entry `entry` of the heap at `heap`
     /// (0: not known): a stale one is counted and the first ones logged at `site` (#53).
     #[cfg(target_os = "macos")]
     pub(crate) fn used(&self, record: [u8; 12], heap: u64, entry: u64, site: &str) -> Result<&View, RecordError> {
-        let got = self.0.get(record);
+        let got = self.get(record);
         // A direct guest record (#148) is never in the table: not a dead view.
         if got == Err(RecordError::Stale) && !is_direct_guest_record(&record) {
-            reclaim::dead_view_used(&self.0, record, heap, entry, site);
+            reclaim::dead_view_used(&self.views, record, heap, entry, site);
         }
         got
     }
 }
 
 /// Decode the exact record already read by a native table scan. Re-reading the title's slot
-/// here could pair a newer view with the older bytes saved in its mirror stamp.
+/// here could pair a newer view with the older bytes saved in its mirror stamp. Inline
+/// constants decode without the table lock.
 pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
+    if let Some(v) = view_inline_of_record(record) {
+        return Some(v);
+    }
     view_records().get(record).ok().cloned()
 }
 
@@ -2190,5 +2353,78 @@ pub(crate) mod tests {
         bvh_desc[4] = 0x1000;
         assert!(!is_null_direct_view(&View::Shader(0, Some(bvh_desc))));
         assert!(!try_record_direct_guest_in(handle, &View::Shader(0, Some(bvh_desc)), &pools));
+    }
+
+    /// Constant views are named whole in the record: create and resolve take no `VIEWS` lock, the
+    /// resolved value matches the inputs, and `VIEW_INLINE_RECORDED` / `VIEW_INLINE_RESOLVES` move.
+    #[test]
+    fn view_inline_constant_resolves_without_table_lock() {
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let want = View::Constant(0x1_0000_1000, 256);
+        let views_before = with_views(|list, _| list.len());
+        let recorded_before = view_inline_recorded();
+        let resolves_before = view_inline_resolves();
+        VIEW_LOCKS.set(0);
+
+        record(handle, want.clone());
+        assert_eq!(view_inline_recorded(), recorded_before + 1);
+        assert_eq!(with_views(|list, _| list.len()), views_before, "inline CBV adds no table entry");
+
+        VIEW_LOCKS.set(0);
+        let locked_before = view_locked_resolves();
+        assert_eq!(view(handle), Some(want.clone()));
+        assert_eq!(VIEW_LOCKS.get(), 0, "view() of an inline CBV must not lock VIEWS");
+        assert_eq!(view_locked_resolves(), locked_before, "inline resolve skips locked path");
+        assert!(view_inline_resolves() > resolves_before);
+
+        // SAFETY: `slot` is a 32-byte descriptor.
+        let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+        VIEW_LOCKS.set(0);
+        assert_eq!(view_record(record), Some(want));
+        assert_eq!(VIEW_LOCKS.get(), 0, "view_record of an inline CBV must not lock VIEWS");
+        assert_eq!(view_inline_kind(u32::from_le_bytes(record[8..12].try_into().unwrap())), VIEW_INLINE_CONSTANT);
+    }
+
+    /// Shader views still intern in `VIEWS` and resolve under the table lock (fail-closed).
+    #[test]
+    fn view_inline_shader_still_resolves_under_lock() {
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let want = View::Shader(0xABCD_0001, None);
+        let views_before = with_views(|list, _| list.len());
+        let recorded_before = view_inline_recorded();
+        let locked_before = view_locked_resolves();
+
+        record(handle, want.clone());
+        assert_eq!(view_inline_recorded(), recorded_before, "shader must not take the inline path");
+        assert!(with_views(|list, _| list.len()) > views_before);
+
+        // SAFETY: `slot` is a 32-byte descriptor.
+        let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+        assert!(view_inline_of_record(record).is_none());
+        VIEW_LOCKS.set(0);
+        assert_eq!(view_record(record), Some(want));
+        assert_eq!(VIEW_LOCKS.get(), 1, "shader resolve must take the VIEWS lock");
+        assert_eq!(view_locked_resolves(), locked_before + 1);
+    }
+
+    /// Inline constant decode matches what a table-backed Constant of the same address/size is.
+    #[test]
+    fn view_inline_constant_matches_locked_path_value() {
+        let address = 0x2_6000_0040u64;
+        let size = 512u32;
+        let [i, generation] = view_inline_constant_words(address, size).expect("fits");
+        assert_eq!(view_inline_constant_of(i, generation), View::Constant(address, size));
+
+        // A size that cannot be packed stays on the locked table path and still reads back equal.
+        let mut slot = [0u8; 32];
+        let handle = slot.as_mut_ptr() as u64;
+        let oversized = View::Constant(0x1000, (1 << 14) + 1);
+        assert!(view_inline_constant_words(0x1000, (1 << 14) + 1).is_none());
+        let views_before = with_views(|list, _| list.len());
+        record(handle, oversized.clone());
+        assert!(with_views(|list, _| list.len()) > views_before, "unpacked CBV stays a table entry");
+        assert_eq!(view(handle), Some(oversized));
     }
 }
