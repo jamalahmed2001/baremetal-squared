@@ -368,8 +368,11 @@ pub(super) fn bake_hide_unbaked() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // Explicit opt-in only. Following BAREMETAL_UPLOADS_ASYNC (which the live launcher sets)
+        // turned this on everywhere and measured 23.51 -> 13.09 fps on intro with cpu_union
+        // 29.6 -> 50.9 ms (2026-12-28). The black-texture win is unproven at that price, so the
+        // path stays off until it is measured against a like-for-like run.
         baremetal_core::env_on("BAREMETAL_BAKE_HIDE_UNBAKED")
-            || baremetal_core::env_on("BAREMETAL_UPLOADS_ASYNC")
     })
 }
 
