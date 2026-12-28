@@ -32,6 +32,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::os::fd::AsRawFd;
@@ -249,11 +250,20 @@ const BACKLOG_PAUSE: Duration = Duration::from_millis(50);
 static OPEN: Mutex<Vec<std::sync::Weak<Archive>>> = Mutex::new(Vec::new());
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Same-run reuse when the on-disk / settled archive is not yet searchable (#108: pending, or
+/// writer holding `changing` so `settled` leaves `adding` out) — without this the same crash key
+/// is compiled again and queued twice.
+static SESSION_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline archive lookups since the start that found their entry, and those that missed: the
 /// `from the archive` log line shows only lookups of 20 ms or more, which a hit rarely takes (#19).
 pub fn archive_counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Same-run pipeline reuse that avoided a second Metal compile (see [`SESSION_HITS`]).
+pub fn archive_session_hits() -> u64 {
+    SESSION_HITS.load(Ordering::Relaxed)
 }
 
 /// Adds what every open archive still has queued, for at most about `budget` each, and writes
@@ -326,8 +336,12 @@ pub(crate) struct Archive {
     looked: [AtomicU32; 2],
     /// Of those, the lookups that found `changing` taken and searched `settled` (#108).
     looked_aside: [AtomicU32; 2],
-    /// Cold compute miss: next writer round skips [`WRITE_EVERY`] so a first-sight compile hits disk.
+    /// Cold miss: next writer round skips [`WRITE_EVERY`] so a first-sight compile hits disk.
     early_write: AtomicBool,
+    /// Same-run PSOs by crash key: covers the gap between compile and a searchable archive entry.
+    session_compute: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+    session_render: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
+    session_mesh: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     #[cfg(test)]
     fault: Mutex<Option<Fault>>,
 }
@@ -441,6 +455,9 @@ impl Archive {
             looked: Default::default(),
             looked_aside: Default::default(),
             early_write: AtomicBool::new(false),
+            session_compute: Mutex::default(),
+            session_render: Mutex::default(),
+            session_mesh: Mutex::default(),
             #[cfg(test)]
             fault: Mutex::default(),
         });
@@ -536,7 +553,7 @@ impl Archive {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((what, add));
     }
 
-    /// The pipeline of `d`: from the archive, else compiled and added.
+    /// The pipeline of `d`: from the session or archive, else compiled and added.
     /// Fragment-less render PSOs still compile; archive add is skipped (MacBox #44).
     pub(crate) fn render(
         self: &Arc<Self>,
@@ -545,10 +562,16 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
+        let sk = render_session_key(d, crash_key);
+        if let Some(p) = self.session_get(&self.session_render, &sk) {
+            note(started, "render pipeline from the session");
+            return Ok(p);
+        }
         if let Some(p) = self.lookup(
             |l| d.setBinaryArchives(Some(l)),
             || dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
+            self.session_put(&self.session_render, &sk, p.clone());
             note(started, "render pipeline from the archive");
             return Ok(p);
         }
@@ -563,8 +586,11 @@ impl Archive {
             Box::new(|| {})
         };
         let p = compile_render(dev, d, crash_key, Some(kept))?;
+        self.session_put(&self.session_render, &sk, p.clone());
         if archive_ok {
             self.queue("render pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+            // Skip WRITE_EVERY so a mid-session replace can load what this run just paid for.
+            self.early_write.store(true, Ordering::Relaxed);
         }
         Ok(p)
     }
@@ -574,7 +600,13 @@ impl Archive {
     /// Fragment-less mesh PSOs still compile; archive add is skipped (MacBox #44).
     pub(crate) fn mesh(self: &Arc<Self>, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         let started = Instant::now();
+        let sk = mesh_session_key(d, crash_key);
+        if let Some(p) = self.session_get(&self.session_mesh, &sk) {
+            note(started, "mesh pipeline from the session");
+            return Ok(p);
+        }
         if let Some(p) = self.archived_mesh(dev, d) {
+            self.session_put(&self.session_mesh, &sk, p.clone());
             note(started, "mesh pipeline from the archive");
             return Ok(p);
         }
@@ -587,8 +619,10 @@ impl Archive {
             Box::new(|| {})
         };
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
+        self.session_put(&self.session_mesh, &sk, p.clone());
         if archive_ok {
             self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
+            self.early_write.store(true, Ordering::Relaxed);
         }
         Ok(p)
     }
@@ -608,10 +642,16 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
+        let sk = compute_session_key(d, crash_key);
+        if let Some(p) = self.session_get(&self.session_compute, &sk) {
+            note(started, "compute pipeline from the session");
+            return Ok(p);
+        }
         if let Some(p) = self.lookup(
             |l| d.setBinaryArchives(Some(l)),
             || dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
+            self.session_put(&self.session_compute, &sk, p.clone());
             note(started, "compute pipeline from the archive");
             return Ok(p);
         }
@@ -619,10 +659,28 @@ impl Archive {
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLComputePipelineDescriptor| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_compute(dev, d, crash_key, Some(kept))?;
+        self.session_put(&self.session_compute, &sk, p.clone());
         self.queue("compute pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
-        // First-sight miss: reserve cannot help; skip WRITE_EVERY so the next open can hit.
+        // First-sight miss: skip WRITE_EVERY so the next open / mid-session replace can hit.
         self.early_write.store(true, Ordering::Relaxed);
         Ok(p)
+    }
+
+    fn session_get<P: Clone>(&self, map: &Mutex<HashMap<String, P>>, key: &str) -> Option<P> {
+        let hit = map.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()?;
+        SESSION_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
+    }
+
+    fn session_put<P>(&self, map: &Mutex<HashMap<String, P>>, key: &str, p: P) {
+        map.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned(), p);
+    }
+
+    #[cfg(test)]
+    fn clear_session(&self) {
+        self.session_compute.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.session_render.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.session_mesh.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// What adds the pipeline of `d` to the archive once a compile that passed `COMPILE_DEADLINE`
@@ -1087,6 +1145,43 @@ fn note(started: Instant, what: &str) {
     if ms >= 20 {
         eprintln!("metal: {what}: {ms} ms");
     }
+}
+
+/// Session map key. Production compute crash keys are already DXIL-unique; the name guards tests
+/// that reuse a shared crash-key string across different kernels.
+fn compute_session_key(d: &MTLComputePipelineDescriptor, crash_key: &str) -> String {
+    let name = d.computeFunction().map(|f| f.name().to_string()).unwrap_or_default();
+    format!("{crash_key}\0{name}")
+}
+
+fn render_session_key(d: &MTLRenderPipelineDescriptor, crash_key: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(crash_key.as_bytes());
+    if let Some(f) = d.vertexFunction() {
+        h.update(f.name().to_string().as_bytes());
+    }
+    if let Some(f) = d.fragmentFunction() {
+        h.update(f.name().to_string().as_bytes());
+    }
+    // SAFETY: colour attachment 0 always exists on the descriptor object.
+    let fmt = unsafe { d.colorAttachments().objectAtIndexedSubscript(0).pixelFormat() };
+    h.update(&fmt.0.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn mesh_session_key(d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(crash_key.as_bytes());
+    if let Some(f) = d.meshFunction() {
+        h.update(f.name().to_string().as_bytes());
+    }
+    if let Some(f) = d.fragmentFunction() {
+        h.update(f.name().to_string().as_bytes());
+    }
+    // SAFETY: colour attachment 0 always exists on the descriptor object.
+    let fmt = unsafe { d.colorAttachments().objectAtIndexedSubscript(0).pixelFormat() };
+    h.update(&fmt.0.to_le_bytes());
+    h.finalize().to_hex().to_string()
 }
 
 fn remember_crash<T>(r: &Result<T, String>, key: &str) {
@@ -1847,9 +1942,8 @@ mod tests {
     }
 
     /// While the writer adds, a lookup still finds what this run has already written, beside the
-    /// files loaded: only the archive being added to is left out (#108). Before, it searched the
-    /// files loaded alone, so during a backlog (the writer holds `changing` nearly all the time)
-    /// every pipeline the run had made was a miss, compiled again and queued twice.
+    /// files loaded: only the archive being added to is left out of `settled` (#108). Same-run
+    /// session reuse covers that hole so the not-yet-written key is not compiled again.
     #[test]
     fn a_lookup_during_an_add_finds_what_this_run_wrote() {
         let Some(dev) = test_device() else { return };
@@ -1860,11 +1954,12 @@ mod tests {
         drop(first);
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         assert_eq!(a.loaded.count(), 1);
-        a.compute(&dev, &compute_descriptor(&dev, "written_by_this_run"), "w").unwrap();
+        a.compute(&dev, &compute_descriptor(&dev, "written_by_this_run"), "written_by_this_run").unwrap();
         assert_eq!(a.save_within(Duration::ZERO), 0, "added and written");
-        a.compute(&dev, &compute_descriptor(&dev, "added_not_written"), "n").unwrap();
+        a.compute(&dev, &compute_descriptor(&dev, "added_not_written"), "added_not_written").unwrap();
         assert_eq!(a.round(Duration::MAX, WRITE_EVERY), 0, "added, not written yet");
         assert_eq!(a.looked_counts(), [0, 2, 0, 0], "both new to this run");
+        let session0 = archive_session_hits();
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|s| {
             // What the writer holds while it adds, for as long as a slow add takes.
@@ -1878,9 +1973,53 @@ mod tests {
             drop(adding);
             assert_eq!(made, [Ok(true); 3], "a lookup waited for the add");
         });
-        // Only the one in the archive being added to was missed, compiled again and queued (the
-        // shortcut). The queue itself is not checked: the archive's writer thread may take it.
-        assert_eq!(a.looked_counts(), [2, 3, 2, 1], "both written found during the add; the one added to is left out");
+        // Written files found via settled; same-run keys reuse the session (no second compile).
+        assert_eq!(a.looked_counts(), [1, 2, 1, 0], "earlier-run hit aside; session covers this run's keys");
+        assert!(archive_session_hits() >= session0 + 2, "session prevented recompile of this run's keys");
+    }
+
+    /// A pipeline written to the archive is found on the next lookup without a second compile.
+    /// Revert session insert-on-compile / archive put to fail the pending reuse; clear_session
+    /// then proves the on-disk hit path.
+    #[test]
+    fn archive_written_pipeline_found_on_next_lookup_no_recompile() {
+        let Some(dev) = test_device() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        a.compute(&dev, &compute_descriptor(&dev, "once_only"), "once_only").unwrap();
+        let misses = a.looked[1].load(Ordering::Relaxed);
+        let session0 = archive_session_hits();
+        // Still pending / in adding: must not miss and compile again.
+        a.compute(&dev, &compute_descriptor(&dev, "once_only"), "once_only").unwrap();
+        assert!(archive_session_hits() > session0, "session reuse before the writer flushes");
+        assert_eq!(a.looked[1].load(Ordering::Relaxed), misses, "no second archive miss");
+        a.save();
+        a.clear_session();
+        let hits = a.looked[0].load(Ordering::Relaxed);
+        a.compute(&dev, &compute_descriptor(&dev, "once_only"), "once_only").unwrap();
+        assert!(a.looked[0].load(Ordering::Relaxed) > hits, "written archive hit after session cleared");
+        assert_eq!(a.looked[1].load(Ordering::Relaxed), misses, "still no new miss");
+    }
+
+    /// Beginning another archive mid-session (`write` replaces `adding`) must leave prior pipelines
+    /// searchable in settled / own.list. Revert the settled update in `write` to fail.
+    #[test]
+    fn archive_replace_mid_session_keeps_needed_pipelines() {
+        let Some(dev) = test_device() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = most(&dev, dir.path(), 2);
+        a.compute(&dev, &compute_descriptor(&dev, "keep_after_replace"), "keep_after_replace").unwrap();
+        a.compute(&dev, &compute_descriptor(&dev, "fill_batch"), "fill_batch").unwrap();
+        assert_eq!(a.round(Duration::MAX, WRITE_EVERY), 0, "full batch written, new adding begun");
+        assert!(std::fs::read_dir(dir.path()).unwrap().count() >= 1, "at least one archive file");
+        a.clear_session();
+        assert!(archived_compute(&a, &dev, "keep_after_replace"), "still in settled after replace");
+        assert!(archived_compute(&a, &dev, "fill_batch"), "batch-mate still in settled after replace");
+        let misses = a.looked[1].load(Ordering::Relaxed);
+        let hits = a.looked[0].load(Ordering::Relaxed);
+        a.compute(&dev, &compute_descriptor(&dev, "keep_after_replace"), "keep_after_replace").unwrap();
+        assert!(a.looked[0].load(Ordering::Relaxed) > hits, "public lookup hits after replace");
+        assert_eq!(a.looked[1].load(Ordering::Relaxed), misses, "replace must not force a recompile");
     }
 
     /// A write adds queued pipelines for about its budget only; the rest stay queued, in order,
@@ -2069,8 +2208,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&m.dev, dir.path()).unwrap();
         for n in 0..8 {
-            a.compute(&m.dev, &compute_n(n), "compute").unwrap();
-            a.render(&m.dev, &render_n(n), "render").unwrap();
+            // Unique crash keys: converted entry points are often all `main`, and session
+            // reuse must not collapse distinct DXIL / formats onto the first PSO.
+            a.compute(&m.dev, &compute_n(n), &format!("compute-{n}")).unwrap();
+            a.render(&m.dev, &render_n(n), &format!("render-{n}")).unwrap();
             a.save();
         }
         drop(a);
