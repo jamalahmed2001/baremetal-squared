@@ -195,6 +195,31 @@ pub enum Step {
     },
 }
 
+/// Why history was dropped: one counter per call site for the summary line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetReason {
+    /// First picture, or presented size / format / input geometry changed.
+    Picture,
+    /// Raw frame over the slow limit, or still in slow re-arm hysteresis.
+    Slow,
+    /// No real depth/motion inputs for this frame.
+    NoInputs,
+    /// CPU movie / video plane active.
+    Movie,
+    /// Put-off / held present skipped encoding.
+    PutOff,
+    /// Stale or duplicate capture seq (not a forward multi-capture gap).
+    CaptureHole,
+    /// Hard cut ([`PresentPair::cut`] or GPU cut metric).
+    Cut,
+    /// Upscaler `inputs.reset` accepted by the present-interp filter.
+    Upscale,
+    /// Interpolator build / encode refused the frame.
+    Failed,
+    /// Generic [`PresentPair::reset`] (tests / unspecified caller).
+    Caller,
+}
+
 /// What happened so far, for the periodic log line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -229,6 +254,64 @@ pub struct Counters {
     pub deferred: u64,
     /// Frames the interpolator could not be made or encoded for.
     pub failed: u64,
+    /// Per-site reset attempts (count even when coalesced into one pending drop).
+    pub reset_picture: u64,
+    pub reset_slow: u64,
+    pub reset_no_inputs: u64,
+    pub reset_movie: u64,
+    pub reset_put_off: u64,
+    pub reset_capture_hole: u64,
+    pub reset_cut: u64,
+    pub reset_upscale: u64,
+    pub reset_failed: u64,
+    pub reset_caller: u64,
+}
+
+impl Counters {
+    /// Bump the counter for one reset call site.
+    pub fn note_reset_reason(&mut self, reason: ResetReason) {
+        match reason {
+            ResetReason::Picture => self.reset_picture += 1,
+            ResetReason::Slow => self.reset_slow += 1,
+            ResetReason::NoInputs => self.reset_no_inputs += 1,
+            ResetReason::Movie => self.reset_movie += 1,
+            ResetReason::PutOff => self.reset_put_off += 1,
+            ResetReason::CaptureHole => self.reset_capture_hole += 1,
+            ResetReason::Cut => self.reset_cut += 1,
+            ResetReason::Upscale => self.reset_upscale += 1,
+            ResetReason::Failed => self.reset_failed += 1,
+            ResetReason::Caller => self.reset_caller += 1,
+        }
+    }
+
+    /// Compact `picture:N,…` list of non-zero per-site reset counts for the log line.
+    pub fn reset_reasons_tag(&self) -> Option<String> {
+        let parts: [(&str, u64); 10] = [
+            ("picture", self.reset_picture),
+            ("slow", self.reset_slow),
+            ("no_inputs", self.reset_no_inputs),
+            ("movie", self.reset_movie),
+            ("put_off", self.reset_put_off),
+            ("capture_hole", self.reset_capture_hole),
+            ("cut", self.reset_cut),
+            ("upscale", self.reset_upscale),
+            ("failed", self.reset_failed),
+            ("caller", self.reset_caller),
+        ];
+        let mut out = String::new();
+        for (name, n) in parts {
+            if n == 0 {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(name);
+            out.push(':');
+            out.push_str(&n.to_string());
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 /// The pacing and history state of one surface.
@@ -275,13 +358,14 @@ impl PresentPair {
         if self.mode == Mode::Off {
             return Step::Off;
         }
-        let c = &mut self.counters;
-        c.real += 1;
+        self.counters.real += 1;
         // Paced interval before this gap: used so a slow current frame cannot inflate the bar.
         let paced = self.pace.half_interval().map(|h| h + h);
         let gap = self.pace.note(now);
         if self.picture.replace(picture) != Some(picture) {
-            c.resets += 1;
+            // Always count: initial reset_next is already armed, and a new size/format is a new drop.
+            self.counters.note_reset_reason(ResetReason::Picture);
+            self.counters.resets += 1;
             self.reset_next = true;
             self.slow_bypass = false;
             self.good_since_slow = 0;
@@ -289,7 +373,7 @@ impl PresentPair {
                 && gap > self.slow_frame
             {
                 if gap > STALL {
-                    c.stalls += 1;
+                    self.counters.stalls += 1;
                 }
                 self.pace.clear();
                 self.slow_bypass = true;
@@ -299,19 +383,19 @@ impl PresentPair {
         let gap = gap.unwrap_or_default();
         if gap > self.slow_frame {
             if gap > STALL {
-                c.stalls += 1;
+                self.counters.stalls += 1;
             }
             self.pace.clear();
             self.slow_bypass = true;
             self.good_since_slow = 0;
-            self.reset();
+            self.arm_reset(ResetReason::Slow);
             self.counters.skipped_slow += 1;
             return Step::Bypass;
         }
         if self.slow_bypass {
             self.good_since_slow += 1;
             if self.good_since_slow < SLOW_REARM_FRAMES {
-                self.reset();
+                self.arm_reset(ResetReason::Slow);
                 self.counters.skipped_slow += 1;
                 return Step::Bypass;
             }
@@ -365,7 +449,7 @@ impl PresentPair {
         self.counters.skipped_no_inputs += 1;
         let _ = self.pace.note(now);
         self.pace.clear();
-        self.reset();
+        self.arm_reset(ResetReason::NoInputs);
     }
 
     /// Bypass while a CPU-decoded movie plane is active: keeps frame clock current, drops history,
@@ -376,7 +460,7 @@ impl PresentPair {
         }
         let _ = self.pace.note(now);
         self.pace.clear();
-        self.reset();
+        self.arm_reset(ResetReason::Movie);
     }
 
     /// Fail-closed bypass when a put-off / held present skips encoding: drops history and pace so
@@ -389,22 +473,28 @@ impl PresentPair {
         self.counters.skipped_put_off += 1;
         let _ = self.pace.note(now);
         self.pace.clear();
-        self.reset();
+        self.arm_reset(ResetReason::PutOff);
     }
 
-    /// Capture-seq hole between presented reals (put-off left an untaken snapshot): drop history and
-    /// pace without counting another real — the caller still feeds this frame through [`Self::real_frame`].
+    /// Stale/duplicate capture seq between presented reals: drop history and pace without counting
+    /// another real — the caller still feeds this frame through [`Self::real_frame`].
     pub fn note_capture_hole(&mut self) {
         if self.mode == Mode::Off {
             return;
         }
         self.counters.skipped_put_off += 1;
         self.pace.clear();
-        self.reset();
+        self.arm_reset(ResetReason::CaptureHole);
     }
 
-    /// Drop the history at the next frame (a camera cut, a menu, a refused encode).
+    /// Drop the history at the next frame (unspecified caller; prefer [`Self::arm_reset`]).
     pub fn reset(&mut self) {
+        self.arm_reset(ResetReason::Caller);
+    }
+
+    /// Drop history at the next frame and count `reason` (even when already pending).
+    pub fn arm_reset(&mut self, reason: ResetReason) {
+        self.counters.note_reset_reason(reason);
         if !self.reset_next {
             self.counters.resets += 1;
         }
@@ -415,7 +505,7 @@ impl PresentPair {
     /// the real picture twice): drop the history at the next frame.
     pub fn cut(&mut self) {
         self.counters.cuts += 1;
-        self.reset();
+        self.arm_reset(ResetReason::Cut);
     }
 
     /// A ready picture was put on screen.
@@ -740,6 +830,108 @@ mod latency_bound_tests {
             native_fps(real, 8.0),
             native_fps(real + shown, 8.0),
             "folding shown into native_fps must fail this test"
+        );
+    }
+
+    /// Steady unchanged picture/size/ownership: after warm-up, no further resets.
+    #[test]
+    fn steady_unchanged_inputs_produce_no_reset() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120, 160, 200, 240, 280] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let resets_after_warm = pair.counters.resets;
+        let reasons_after_warm = pair.counters.reset_picture;
+        for at in [320u64, 360, 400, 440, 480, 520] {
+            match pair.real_frame(t + ms(at), pic) {
+                Step::Encode {
+                    reset: false,
+                    ready: Some(_),
+                    ..
+                } => {}
+                other => panic!("steady frame must encode without reset, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            pair.counters.resets, resets_after_warm,
+            "unchanged inputs must not arm another reset"
+        );
+        assert_eq!(pair.counters.reset_picture, reasons_after_warm);
+        assert_eq!(pair.counters.reset_capture_hole, 0);
+        assert_eq!(pair.counters.reset_upscale, 0);
+    }
+
+    /// A real size/format change still drops history; reason counter is picture-only.
+    #[test]
+    fn genuine_picture_change_still_resets_with_picture_reason() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 40, 80, 120, 160] {
+            let _ = pair.real_frame(t + ms(at), pic);
+        }
+        let before = pair.counters.resets;
+        let small = Picture {
+            size: [1280, 720],
+            ..pic
+        };
+        assert_eq!(pair.real_frame(t + ms(200), small), Step::Keep);
+        assert_eq!(pair.counters.resets, before + 1);
+        assert_eq!(pair.counters.reset_picture, before + 1);
+        assert_eq!(pair.counters.reset_cut, 0);
+        assert_eq!(pair.counters.reset_capture_hole, 0);
+        assert!(matches!(
+            pair.real_frame(t + ms(240), small),
+            Step::Encode {
+                reset: true,
+                ready: None,
+                ..
+            }
+        ));
+    }
+
+    /// Each reason counter increments only from its own arm_reset / cut / hole site.
+    #[test]
+    fn reset_reason_counters_are_site_specific() {
+        let mut pair = PresentPair::new(Mode::On);
+        let t = Instant::now();
+        let pic = Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        let _ = pair.real_frame(t, pic); // picture (first)
+        pair.arm_reset(ResetReason::Upscale);
+        pair.arm_reset(ResetReason::Upscale); // coalesced into one pending reset
+        pair.cut();
+        pair.note_capture_hole();
+        assert_eq!(pair.counters.reset_picture, 1);
+        assert_eq!(pair.counters.reset_upscale, 2);
+        assert_eq!(pair.counters.reset_cut, 1);
+        assert_eq!(pair.counters.reset_capture_hole, 1);
+        assert_eq!(pair.counters.reset_slow, 0);
+        assert_eq!(pair.counters.reset_failed, 0);
+        // First picture armed resets; further arms coalesced so resets stays 1.
+        assert_eq!(pair.counters.resets, 1);
+        assert_eq!(
+            pair.counters.reset_reasons_tag().as_deref(),
+            Some("picture:1,capture_hole:1,cut:1,upscale:2")
         );
     }
 }

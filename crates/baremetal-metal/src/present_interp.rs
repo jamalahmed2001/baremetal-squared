@@ -25,7 +25,9 @@
 use crate::frame_time::{Metric, count};
 use crate::metalfx_interpolate::{InterpolateDesc, InterpolateFrame, Interpolator};
 use crate::present_cut::CutDetector;
-use crate::present_pair::{Counters, Mode, Picture, PresentPair, Step, is_cut, native_fps};
+use crate::present_pair::{
+    Counters, Mode, Picture, PresentPair, ResetReason, Step, is_cut, native_fps,
+};
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -228,13 +230,18 @@ pub(crate) struct InterpInputsCapture {
     warned_exhausted: bool,
 }
 
-/// Next capture sequence id; an untaken prior snapshot burns one id so present sees a hole.
+/// Next capture sequence id; an untaken prior snapshot burns one id (forward gaps are not holes).
 fn next_capture_seq(next_seq: &mut u64, had_untaken: bool) -> u64 {
     if had_untaken {
         *next_seq = next_seq.saturating_add(1);
     }
     *next_seq = next_seq.saturating_add(1);
     *next_seq
+}
+
+/// Stale or duplicate capture only: forward gaps from multi-`UpscalePass` overwrites are not holes.
+fn capture_seq_is_stale(prev: u64, cur: u64) -> bool {
+    cur <= prev
 }
 
 /// Whether `on` may show a midpoint this frame.
@@ -753,9 +760,9 @@ impl FrameInterp {
             self.log(now);
             return None;
         }
-        // Untaken capture overwrite burns a seq id: depth/motion no longer matches the prior real.
+        // Stale/duplicate seq only: multi-UpscalePass overwrites burn ids (forward gaps) on purpose.
         if let (Some(prev), Some(cur)) = (self.last_capture_seq, inputs.capture_seq) {
-            if cur != prev + 1 {
+            if capture_seq_is_stale(prev, cur) {
                 if let Some(g) = &mut self.gpu {
                     g.compared = None;
                 }
@@ -781,7 +788,7 @@ impl FrameInterp {
             }
         }
         if self.reset_filter.accept(inputs.reset, inputs.jitter) {
-            self.pair.reset();
+            self.pair.arm_reset(ResetReason::Upscale);
             self.ready_picture = false;
         }
         let step = self.pair.real_frame(now, picture);
@@ -900,7 +907,7 @@ impl FrameInterp {
                     }
                     g.compared = None;
                     self.pair.failed();
-                    self.pair.reset();
+                    self.pair.arm_reset(ResetReason::Failed);
                 }
             }
             inputs.note_consumer(&cb);
@@ -1242,6 +1249,16 @@ fn since(now: &Counters, before: &Counters) -> Counters {
         skipped_no_drawable: now.skipped_no_drawable - before.skipped_no_drawable,
         deferred: now.deferred - before.deferred,
         failed: now.failed - before.failed,
+        reset_picture: now.reset_picture - before.reset_picture,
+        reset_slow: now.reset_slow - before.reset_slow,
+        reset_no_inputs: now.reset_no_inputs - before.reset_no_inputs,
+        reset_movie: now.reset_movie - before.reset_movie,
+        reset_put_off: now.reset_put_off - before.reset_put_off,
+        reset_capture_hole: now.reset_capture_hole - before.reset_capture_hole,
+        reset_cut: now.reset_cut - before.reset_cut,
+        reset_upscale: now.reset_upscale - before.reset_upscale,
+        reset_failed: now.reset_failed - before.reset_failed,
+        reset_caller: now.reset_caller - before.reset_caller,
     }
 }
 
@@ -1256,7 +1273,7 @@ fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: 
         0.0
     };
     let gpu = gpu_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.2}"));
-    format!(
+    let mut line = format!(
         "present interpolation: mode={mode:?} real={} real_fps={:.1} shown={} presented={presented} \
          presented_fps={:.1} encodes={} ready={} warm_up={} resets={} stalls={} cuts={} \
          cut_diff_max={diff_max:.3} skipped_pace={} skipped_slow={} skipped_no_inputs={} \
@@ -1277,7 +1294,13 @@ fn log_line(mode: Mode, c: &Counters, secs: f64, gpu_ms: Option<f64>, diff_max: 
         c.skipped_no_drawable,
         c.deferred,
         c.failed,
-    )
+    );
+    // Append only when a site fired so older exact log-line asserts stay stable at all-zero.
+    if let Some(reasons) = c.reset_reasons_tag() {
+        line.push_str(" reset_by=");
+        line.push_str(&reasons);
+    }
+    line
 }
 
 #[cfg(test)]
@@ -1402,27 +1425,28 @@ mod pacing_cost_tests {
         assert_eq!(pair.counters.ready, 0);
     }
 
-    /// Untaken capture overwrite skips a seq id so present sees a depth/motion hole.
+    /// Untaken overwrite still burns a seq id; forward gaps are not stale.
     #[test]
-    fn untaken_capture_seq_skips_an_id_for_the_hole() {
+    fn untaken_capture_seq_skips_an_id_but_forward_gap_is_not_stale() {
         let mut seq = 0u64;
         assert_eq!(next_capture_seq(&mut seq, false), 1);
         assert_eq!(next_capture_seq(&mut seq, false), 2);
-        // Put-off left latest untaken; next UpscalePass burns id 3 and stamps 4.
+        // Put-off / multi-UpscalePass left latest untaken; next capture burns id 3 and stamps 4.
         assert_eq!(next_capture_seq(&mut seq, true), 4);
-        assert_ne!(
-            4,
-            2 + 1,
-            "present must not treat depth/motion as consecutive with the prior real"
+        assert!(
+            !capture_seq_is_stale(2, 4),
+            "forward gap from overwrite must not reset steady presents"
         );
+        assert!(capture_seq_is_stale(4, 4), "duplicate seq is stale");
+        assert!(capture_seq_is_stale(4, 3), "rewound seq is stale");
         let wait = Some(Duration::from_millis(20));
         assert_eq!(presentable_midpoint(Mode::On, wait), wait);
         assert_eq!(presentable_midpoint(Mode::Check, wait), None);
     }
 
-    /// Capture-seq gap is a put-off hole (`skipped_put_off`); bypass leaves no ready picture.
+    /// Stale capture seq still resets; forward multi-capture gaps and put-off bypass clear ready.
     #[test]
-    fn capture_seq_gap_and_bypass_clear_ready_picture() {
+    fn stale_capture_seq_resets_forward_gap_does_not() {
         let mut pair = PresentPair::new(Mode::On);
         let t = Instant::now();
         let pic = crate::present_pair::Picture {
@@ -1432,16 +1456,14 @@ mod pacing_cost_tests {
             depth_format: 252,
             motion_format: 65,
         };
-        // Clear the initial reset_next so the hole's reset is counted.
         for at in [0u64, 40, 80, 120] {
             let _ = pair.real_frame(t + Duration::from_millis(at), pic);
         }
         let ready_before = pair.counters.ready;
         pair.note_capture_hole();
-        // Counter that shows the hole: skipped_put_off (ready must not advance across it).
         assert_eq!(pair.counters.skipped_put_off, 1);
         assert_eq!(pair.counters.ready, ready_before);
-        assert!(pair.counters.resets >= 1);
+        assert_eq!(pair.counters.reset_capture_hole, 1);
         match pair.real_frame(t + Duration::from_millis(160), pic) {
             Step::Encode {
                 reset: true,
@@ -1453,16 +1475,34 @@ mod pacing_cost_tests {
         let mut fi = FrameInterp::new(Mode::On);
         fi.set_last_capture_seq_for_test(Some(2));
         fi.set_ready_picture_for_test(true);
-        let cur = 4u64; // untaken overwrite after seq 2
-        assert_ne!(
-            cur,
-            fi.last_capture_seq().unwrap() + 1,
-            "depth/motion seq must not match the real it would be halved from"
-        );
+        // Multi-UpscalePass overwrite: seq jumps 2 → 4; must not look stale.
+        assert!(!capture_seq_is_stale(2, 4));
+        assert!(capture_seq_is_stale(
+            fi.last_capture_seq().unwrap(),
+            fi.last_capture_seq().unwrap()
+        ));
         fi.bypass_put_off(Instant::now());
         assert!(!fi.ready_picture(), "bypass must clear ready picture");
         assert_eq!(fi.last_capture_seq(), None);
         assert_eq!(fi.counters().skipped_put_off, 1);
+        assert_eq!(fi.counters().reset_put_off, 1);
+    }
+
+    /// Log line names the dominant reset site when reasons are non-zero.
+    #[test]
+    fn log_line_surfaces_reset_reason_breakdown() {
+        let window = Counters {
+            real: 64,
+            encodes: 64,
+            warm_up: 60,
+            resets: 51,
+            reset_capture_hole: 48,
+            reset_upscale: 3,
+            ..Default::default()
+        };
+        let line = log_line(Mode::On, &window, 8.0, None, 0.0);
+        assert!(line.contains("reset_by=capture_hole:48,upscale:3"), "{line}");
+        assert!(line.contains("resets=51"), "{line}");
     }
 }
 
