@@ -386,10 +386,10 @@ pub(super) fn tex_resource_barriers_enabled() -> bool {
             return v;
         }
     }
-    // Default ON (srt54558 #252); `"0"` restores today's Full-scope emission; PER_TEX_TRACK forces on.
+    // Opt-in `"1"` (default off): today's Full/Textures emission; PER_TEX_TRACK still forces on.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let env_on = *ON.get_or_init(|| {
-        std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() != Ok("0")
+        std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() == Ok("1")
     });
     env_on || per_tex_track_active() || super::compute_barriers::tex_resource_barriers_enabled()
 }
@@ -468,6 +468,63 @@ static SYNTH_PAIRS: SynthPairCounters = SynthPairCounters {
 
 static SYNTH_SAME_PIPE_WAVE_SAVED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Title kept because a prior wave may have written a Metal texture (UAV / TypedBuffer) that a
+/// later wave samples — the unordered-sample path behind boat-deck SPECKLE.
+static UNORDERED_TEX_SAMPLE_KEPT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// `writes_textures` with no named root armed `unbounded_tex_writes` (TypedBuffer UAV fail-closed).
+static WRITES_TEX_UNTRACKED_ARMED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Last texture-RAW keep under concurrent-run, packed as `(tile_x << 32) | tile_y` from the
+/// writer's group dims (dkCut tile coordinates when the writer is a tiled UAV fill).
+static LAST_TEX_RAW_TILE_XY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+pub(crate) fn unordered_tex_sample_kept_for_test() -> u64 {
+    UNORDERED_TEX_SAMPLE_KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn writes_tex_untracked_armed_for_test() -> u64 {
+    WRITES_TEX_UNTRACKED_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn last_tex_raw_tile_xy_for_test() -> Option<(u32, u32)> {
+    let v = LAST_TEX_RAW_TILE_XY.load(std::sync::atomic::Ordering::Relaxed);
+    (v != u64::MAX).then_some(((v >> 32) as u32, v as u32))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_decknoise_counters_for_test() {
+    UNORDERED_TEX_SAMPLE_KEPT.store(0, std::sync::atomic::Ordering::Relaxed);
+    WRITES_TEX_UNTRACKED_ARMED.store(0, std::sync::atomic::Ordering::Relaxed);
+    LAST_TEX_RAW_TILE_XY.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record dkCut tile coordinates when a coverage hole is proven (tile never written).
+pub(crate) fn note_unwritten_tile(tile_x: u32, tile_y: u32) {
+    LAST_TEX_RAW_TILE_XY.store(
+        ((tile_x as u64) << 32) | u64::from(tile_y),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Row-major unwritten tiles from a coverage mask (`false` = never written → dkCut block).
+pub(crate) fn unwritten_tile_coords(written: &[bool], tiles_per_row: usize) -> Vec<(usize, usize)> {
+    assert!(tiles_per_row > 0);
+    let mut out = Vec::new();
+    for (i, &w) in written.iter().enumerate() {
+        if !w {
+            let xy = (i % tiles_per_row, i / tiles_per_row);
+            note_unwritten_tile(xy.0 as u32, xy.1 as u32);
+            out.push(xy);
+        }
+    }
+    out
+}
 
 fn record_synth_pair_and_maybe_log(kind: u8) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2139,6 +2196,10 @@ struct Wave {
     hp_tex_unknown: bool,
     /// Heap-placed buffer placements `(heap_key, offset, end, gpu_lo, gpu_hi)`.
     hp_buf_ranges: Vec<(usize, u64, u64, u64, u64)>,
+    /// Dispatch group dims when this wave wrote textures (`[0,0]` if none) for dkCut tile report.
+    tex_write_groups: [u32; 2],
+    /// `writes_textures` with no KnownRoot (TypedBuffer UAV): only for `can_join` / Title elision.
+    shader_tex_write_untracked: bool,
 }
 
 impl Wave {
@@ -2154,6 +2215,8 @@ impl Wave {
         self.hp_tex_ranges.clear();
         self.hp_tex_unknown = false;
         self.hp_buf_ranges.clear();
+        self.tex_write_groups = [0, 0];
+        self.shader_tex_write_untracked = false;
     }
 
     #[inline]
@@ -2186,9 +2249,13 @@ impl Wave {
         }
         self.unbounded_tex_reads |= other.unbounded_tex_reads;
         self.unbounded_tex_writes |= other.unbounded_tex_writes;
+        self.shader_tex_write_untracked |= other.shader_tex_write_untracked;
         self.hp_tex_unknown |= other.hp_tex_unknown;
         self.hp_tex_ranges.extend_from_slice(&other.hp_tex_ranges);
         self.hp_buf_ranges.extend_from_slice(&other.hp_buf_ranges);
+        if other.tex_write_groups != [0, 0] {
+            self.tex_write_groups = other.tex_write_groups;
+        }
     }
 
     #[inline]
@@ -2327,6 +2394,12 @@ impl Wave {
                 Some(reason)
             }
         };
+        if self.unbounded_tex_writes
+            || self.shader_tex_write_untracked
+            || !self.tex_writes.is_empty()
+        {
+            self.tex_write_groups = [d.groups[0] as u32, d.groups[1] as u32];
+        }
         (reason, has_heap_placed_tex)
     }
 
@@ -2478,6 +2551,12 @@ impl Wave {
                         Access { start: span.start, end: span.end, writes, pool_pairs: false },
                         keep_raw,
                     );
+                    // TypedBuffer UAV is a Metal texture view tracked only as a buffer span —
+                    // without this, CONCURRENT_RUN Title elision races a later image sample (SPECKLE).
+                    if writes && !self.shader_tex_write_untracked {
+                        self.shader_tex_write_untracked = true;
+                        WRITES_TEX_UNTRACKED_ARMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -2518,6 +2597,17 @@ impl Wave {
 
     fn has_texture_conflict(&self, next: &Self) -> bool {
         // Same-root texture RAW / WAW / WAR and unbounded texture hazards must keep the barrier.
+        // Untracked TypedBuffer write → image/named sample (SPECKLE RAW/WAR only).
+        if self.shader_tex_write_untracked
+            && (next.unbounded_tex_reads || !next.tex_reads.is_empty())
+        {
+            return true;
+        }
+        if next.shader_tex_write_untracked
+            && (self.unbounded_tex_reads || !self.tex_reads.is_empty())
+        {
+            return true;
+        }
         if self.unbounded_tex_writes
             && (!next.tex_writes.is_empty()
                 || !next.tex_reads.is_empty()
@@ -2554,6 +2644,9 @@ impl Wave {
     }
 
     fn can_join(&self, next: &Self) -> bool {
+        if std::ptr::eq(self, next) {
+            return true;
+        }
         if ((self.unknown | next.unknown) & HARD_UNKNOWN) != 0 {
             return false;
         }
@@ -7527,13 +7620,37 @@ fn plan_title_waves_with_scratch<T: Copy>(
         let prior_ro_unk = (prior.unknown & (RAW_BINDLESS | WHOLE_BUFFER_READ)) != 0;
         let next_ro_unk = (next.unknown & (RAW_BINDLESS | WHOLE_BUFFER_READ)) != 0;
         let can_elide = if start > 0 && boundary.is_title() {
-            if prior.can_join(next) {
+            let tex_conflict = prior.has_texture_conflict(next);
+            // Concurrent-run must not drop Title around texture producers when Pass 3 is on:
+            // (1) buffer→tex keeps unflushed_raw_buf_start; (2) tex→next keeps a thin wave so
+            // Pass 3 can emit a per-resource list instead of BuffersOnly on a fat merged wave.
+            let pass3_tex_boundary = tex_resource_barriers_enabled()
+                && (( !prior.intervals.writes.is_empty()
+                    && (next.unbounded_tex_reads
+                        || next.unbounded_tex_writes
+                        || !next.tex_reads.is_empty()
+                        || !next.tex_writes.is_empty()
+                        || next.shader_tex_write_untracked))
+                    || prior.unbounded_tex_writes
+                    || !prior.tex_writes.is_empty()
+                    || prior.shader_tex_write_untracked);
+            if tex_conflict {
+                // UAV/TypedBuffer write → sample without Title is the SPECKLE / dkCut path.
+                UNORDERED_TEX_SAMPLE_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Tiled writers: last group is the at-risk tile if Title were elided (dkCut).
+                let gx = prior.tex_write_groups[0].max(1);
+                let gy = prior.tex_write_groups[1].max(1);
+                note_unwritten_tile(gx.saturating_sub(1), gy.saturating_sub(1));
+            }
+            if pass3_tex_boundary {
+                false
+            } else if prior.can_join(next) {
                 true
             } else if boundary == BarrierBefore::TitleBuffers
                 && !prior_elided_wildcard
                 && ((prior.unknown | next.unknown) & HARD_UNKNOWN) == 0
                 && !prior.intervals.conflicts_with(&next.intervals)
-                && !prior.has_texture_conflict(next)
+                && !tex_conflict
                 && (prior_elided_targets.is_empty()
                     || targeted_buffers_disjoint_directional(
                         prior_elided_targets,
@@ -21803,6 +21920,8 @@ mod tests {
                 TEST_DEFER_SYNTH_TEX.with(|c| c.set(Option::None));
                 TEST_SAME_PIPE_WAVE.with(|c| c.set(Option::None));
                 FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+                FORCE_WAVE_NARROW.with(|c| c.set(Option::None));
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
             }
         }
         let _reset = Reset;
@@ -21810,6 +21929,10 @@ mod tests {
         TEST_DEFER_SYNTH_TEX.with(|c| c.set(Some(0)));
         TEST_SAME_PIPE_WAVE.with(|c| c.set(Some(false)));
         FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        // Part 2/3 assume Pass-2 Buffers/ExecOnly on disjoint waves — not CONCURRENT_RUN Title elision.
+        FORCE_WAVE_NARROW.with(|c| c.set(Some(true)));
+        // 300-dispatch runs would otherwise promote Off→Elide (default min 128) and drop Titles.
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(0));
 
         let (p1, p2) = make_test_pipelines(&metal);
         let heap = metal.create_heap(HeapKind::Resource, 64).unwrap();
@@ -23536,6 +23659,186 @@ mod tests {
             off.active.iter().map(|(_, b)| *b).collect::<Vec<_>>()
         );
         assert_eq!(off2.planned_scope, off.planned_scope);
+    }
+
+    /// SPECKLE (a): TypedBuffer-style `writes_textures` without a KnownRoot must not lose Title
+    /// before an image sample under CONCURRENT_RUN. BLOCKS (b): unwritten tile coords reported.
+    #[test]
+    fn concurrent_run_hazard_keeps_untracked_tex_write_before_sample_and_reports_unwritten_tile() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+                set_compute_wave_dag_for_test(Option::None);
+            }
+        }
+        let _reset = Reset;
+        reset_decknoise_counters_for_test();
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Off)));
+        set_compute_wave_dag_for_test(Some(false));
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(2));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        // TypedBuffer UAV: Metal texture view, `writes_textures`, no KnownRoot slot.
+        assert!(metal.write_typed_buffer(&heap, 1, &pool, base, 64, baremetal_backend::resources::Format::R32Uint, true));
+        let resolve = pool_resolver(&[&pool]);
+
+        let typed_uav = [HeapRange {
+            start: 1,
+            end: 2,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        // Empty ranges: bindless image sample with no overlapping buffer span (isolates tex RAW).
+        let image_srv: &[HeapRange] = &[];
+        let buf_w = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, writes_tex: bool, unb_tex: bool, groups: [usize; 3], barrier| {
+            Dispatch {
+                pipeline: pipe,
+                root: RootArgs::default(),
+                resources: Vec::new(),
+                heaps: Heaps {
+                    resource: Some(&heap),
+                    sampler: Option::None,
+                },
+                heap_access: HeapAccess {
+                    all_stages: if unb_tex { 0xff } else { 0 },
+                    all_writes: false,
+                    heap_write_mask: 0,
+                    ranges,
+                    ranges_complete: true,
+                    guest_descriptors: false,
+                    buffer_only: !writes_tex && !unb_tex,
+                    writes_textures: writes_tex,
+                    reads_typed_buffers: writes_tex,
+                    unbounded_typed_buffers: false,
+                    unbounded_buffers: false,
+                    unbounded_textures: unb_tex,
+                    va_aliases: false,
+                    untracked_resources: false,
+                    untracked_writes: false,
+                    root_cbv_reads: &[],
+                },
+                root_heap_views: Option::None,
+                groups,
+                threads_per_group: [1; 3],
+                indirect: Option::None,
+                count: Option::None,
+                barrier_before: barrier,
+            }
+        };
+
+        let armed_before = writes_tex_untracked_armed_for_test();
+        let kept_before = unordered_tex_sample_kept_for_test();
+
+        // (a) Unordered sample: TypedBuffer UAV write → Title → bindless image SRV.
+        let unordered = [
+            mk(&p1, &typed_uav, true, false, [8, 8, 1], BarrierBefore::None),
+            mk(&p2, image_srv, false, true, [1, 1, 1], BarrierBefore::Title),
+        ];
+        let (planned, _) = plan_with_mode(
+            &metal,
+            &unordered,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            planned.active[1].1,
+            BarrierBefore::Title,
+            "writes_textures without KnownRoot must keep Title before image sample"
+        );
+        assert!(
+            writes_tex_untracked_armed_for_test() > armed_before,
+            "TypedBuffer UAV must arm writes_textures fail-closed counter"
+        );
+        assert!(
+            unordered_tex_sample_kept_for_test() > kept_before,
+            "texture conflict must count as unordered-sample keep"
+        );
+        assert_eq!(
+            last_tex_raw_tile_xy_for_test(),
+            Some((7, 7)),
+            "tiled writer at risk tile must be last group (7,7) in 8x8"
+        );
+        assert!(
+            matches!(
+                planned.planned_scope[1],
+                PlannedScope::Textures | PlannedScope::Full
+            ),
+            "Texture L1 must flush after texture-backed write, got {:?}",
+            planned.planned_scope[1]
+        );
+
+        // Ordered control: named buffer-only RAW still keeps Title; independent buffers still elide.
+        let ordered_buf = [
+            mk(&p1, &buf_w, false, false, [1, 1, 1], BarrierBefore::None),
+            mk(&p2, &buf_w, false, false, [1, 1, 1], BarrierBefore::Title),
+        ];
+        let (raw, _) = plan_with_mode(
+            &metal,
+            &ordered_buf,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(raw.active[1].1.is_set(), "overlapping buffer WAW must keep Title");
+
+        let (pool_b, base_b) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 2, &pool_b, base_b, 64);
+        let resolve2 = pool_resolver(&[&pool, &pool_b]);
+        let w2 = [HeapRange {
+            start: 2,
+            end: 3,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let independent = [
+            mk(&p1, &buf_w, false, false, [1, 1, 1], BarrierBefore::None),
+            mk(&p2, &w2, false, false, [1, 1, 1], BarrierBefore::Title),
+        ];
+        let (indep, _) = plan_with_mode(
+            &metal,
+            &independent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve2,
+        );
+        assert_eq!(
+            indep.active[1].1,
+            BarrierBefore::None,
+            "disjoint buffer writers must still elide under concurrent-run"
+        );
+
+        // (b) Coverage hole → dkCut tile coordinates.
+        let mut cover = vec![true; 16];
+        cover[5] = false; // tile (1,1) in a 4-wide row
+        assert_eq!(unwritten_tile_coords(&cover, 4), vec![(1, 1)]);
+        assert_eq!(last_tex_raw_tile_xy_for_test(), Some((1, 1)));
     }
 
     /// Proven named-resource texture RAW narrows; unproven stays Full; switch-off matches today's emission.

@@ -235,13 +235,26 @@ pub(crate) fn metal_concurrent_run_applies(active_len: usize) -> bool {
     min > 0 && active_len >= min
 }
 
+/// Times a long concurrent-run kept today's barrier because independence was unproven (SPECKLE fail-closed).
+static CONCURRENT_RUN_UNPROVEN_KEPT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn concurrent_run_unproven_kept_for_test() -> u64 {
+    CONCURRENT_RUN_UNPROVEN_KEPT.load(Ordering::Relaxed)
+}
+
 /// Fail closed: barrier unless concurrent-run applies and independence is proven.
 #[inline]
 pub(crate) fn metal_concurrent_run_needs_barrier(
     active_len: usize,
     proven_independent: bool,
 ) -> bool {
-    !(metal_concurrent_run_applies(active_len) && proven_independent)
+    let applies = metal_concurrent_run_applies(active_len);
+    let need = !(applies && proven_independent);
+    if need && applies && !proven_independent {
+        CONCURRENT_RUN_UNPROVEN_KEPT.fetch_add(1, Ordering::Relaxed);
+    }
+    need
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -7270,9 +7283,14 @@ mod tests {
             !metal_concurrent_run_needs_barrier(128, true),
             "proven-independent long run drops barrier"
         );
+        let unproven_before = concurrent_run_unproven_kept_for_test();
         assert!(
             metal_concurrent_run_needs_barrier(128, false),
             "unproven independence fail-closes to today's barrier"
+        );
+        assert!(
+            concurrent_run_unproven_kept_for_test() > unproven_before,
+            "unproven long-run keep must bump CONCURRENT_RUN_UNPROVEN_KEPT"
         );
         assert!(
             metal_concurrent_run_needs_barrier(64, true),
