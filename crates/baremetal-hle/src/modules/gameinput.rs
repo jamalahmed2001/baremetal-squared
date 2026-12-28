@@ -107,37 +107,32 @@ const FALLBACK_BUTTONS: [(u8, u32); 16] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// GTA-style PC keyboard layout (`BAREMETAL_KEYMAP=pc`):
-/// Move WASD, Look Mouse (IJKL backup), Shoot/Gas Left-Click (C backup),
-/// Aim/Brake Right-Click (Z backup), Sprint/Confirm Shift/Enter (A),
-/// Jump/Climb Space/X (X), Enter Vehicle F/Y (Y), Crouch/Reload/Back Ctrl/R/Backspace (B),
-/// Weapon Wheel Tab (LB), Cover/Handbrake Q/E (RB), Horn/Click-LS G/Alt (L3),
-/// Look Behind Middle-Click/H (R3), Pause Esc/P (Menu), Camera V (View), D-Pad Arrows.
+/// WinMac PC defaults (`BAREMETAL_KEYMAP=pc`): Space/Enter=A, B=X, Shift=L3, C/MMB=R3, M=View.
 const PC_FALLBACK_BUTTONS: [(u8, u32); 24] = [
-    (0x1B, MENU),           // Esc
-    (b'P', MENU),           // P
-    (b'V', VIEW),           // V
-    (0xA0, A),              // Left Shift
-    (0xA1, A),              // Right Shift
-    (0x0D, A),              // Enter
-    (0xA2, B),              // Left Ctrl (Crouch / B)
-    (0xA3, B),              // Right Ctrl (Crouch / B)
-    (b'R', B),              // R
-    (0x08, B),              // Backspace
-    (0x20, X),              // Space
-    (b'X', X),              // X
-    (b'F', Y),              // F
-    (b'Y', Y),              // Y
-    (0x26, UP),             // arrows
+    (0x1B, MENU),                     // Esc
+    (b'P', MENU),                     // P
+    (b'M', VIEW),                     // M
+    (0x20, A),                        // Space (sprint)
+    (0x0D, A),                        // Enter (confirm)
+    (0xA2, B),                        // Left Ctrl (reload)
+    (0xA3, B),                        // Right Ctrl (reload)
+    (0x08, B),                        // Backspace (cancel)
+    (b'B', X),                        // B (jump)
+    (b'F', Y),                        // F (enter vehicle)
+    (0x26, UP),                       // arrows
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
-    (0x09, LEFT_SHOULDER),  // Tab (LB)
-    (b'Q', RIGHT_SHOULDER), // Q (RB)
-    (b'E', RIGHT_SHOULDER), // E (RB)
-    (b'G', LEFT_STICK),     // G (L3)
-    (0xA4, LEFT_STICK),     // Left Alt (L3)
-    (b'H', RIGHT_STICK),    // H (R3)
+    (b'E', RIGHT),                    // E (interact)
+    (0x09, LEFT_SHOULDER),            // Tab (weapon wheel)
+    (b'Q', RIGHT_SHOULDER),           // Q (cover)
+    (0x06, RIGHT_SHOULDER),           // M5 (cover)
+    (0xA0, LEFT_STICK),               // Left Shift (crouch)
+    (0xA1, LEFT_STICK),               // Right Shift (crouch)
+    (b'X', LEFT_STICK | RIGHT_STICK), // X (focus)
+    (0x14, LEFT_STICK | RIGHT_STICK), // CapsLock (focus)
+    (b'C', RIGHT_STICK),              // C (look behind)
+    (0x04, RIGHT_STICK),              // MMB (look behind)
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,8 +239,9 @@ fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        // PC: LMB/RMB are the triggers (WinMac shoot_key/aim_key); classic keeps Z/C.
+        left_trigger: if pc { on(0x02) } else { on(b'Z') },
+        right_trigger: if pc { on(0x01) } else { on(b'C') },
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -2231,10 +2227,11 @@ mod tests {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         release_live_keys();
         release_live_pad();
-        let pad = fallback_with(&held(vec![0xA0, 0x20, b'F', 0xA2, 0x09, b'Q', b'G', 0x1B]), true);
+        // WinMac PC: Shift=L3, Space=A, F=Y, Ctrl=B, Tab=LB, Q=RB, Esc=Menu.
+        let pad = fallback_with(&held(vec![0xA0, 0x20, b'F', 0xA2, 0x09, b'Q', 0x1B]), true);
         assert_eq!(
             pad.buttons,
-            A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU
+            A | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU
         );
         assert_eq!(keymap_from_env(Some("pc")), Keymap::Pc);
         assert_eq!(keymap_from_env(Some("PC")), Keymap::Pc);
@@ -2243,14 +2240,14 @@ mod tests {
         assert_eq!(keymap_from_env(Some("CLASSIC")), Keymap::Classic);
         let pad_of = |scripted: Vec<u8>| fallback(&held(scripted));
         set_live_key(b'W', true);
-        set_live_key(0x20, true); // Space -> X
+        set_live_key(0x20, true); // Space -> A
         set_live_key(0x1B, true); // Esc -> MENU
         set_live_key(0x09, true); // Tab -> LEFT_SHOULDER
         set_live_key(0x27, true); // Right -> RIGHT
-        set_live_key(b'C', true); // C -> RT
-        // Enter from the script is A, merged with live Space (X), Esc (Menu), Tab (LB), Right.
+        set_live_key(0x01, true); // LMB -> RT
+        // Enter from the script is also A; live Space (A), Esc (Menu), Tab (LB), Right, LMB (RT).
         let pad = pad_of(vec![0x0D]);
-        assert_eq!(pad.buttons, A | X | MENU | LEFT_SHOULDER | RIGHT);
+        assert_eq!(pad.buttons, A | MENU | LEFT_SHOULDER | RIGHT);
         assert_eq!((pad.left_y, pad.right_trigger, pad.left_trigger), (1.0, 1.0, 0.0));
         set_live_key(b'S', true); // W and S cancel
         assert_eq!(pad_of(vec![]).left_y, 0.0);
@@ -2258,7 +2255,13 @@ mod tests {
         set_live_key(b'S', false);
         assert_eq!(pad_of(vec![]).buttons, MENU | LEFT_SHOULDER | RIGHT);
         release_live_keys();
-        assert_eq!(pad_of(vec![b'X']), PadState { buttons: X, ..Default::default() });
+        assert_eq!(
+            pad_of(vec![b'X']),
+            PadState {
+                buttons: LEFT_STICK | RIGHT_STICK,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -2269,10 +2272,10 @@ mod tests {
         let hub = Hub::new(host());
         hub.poll();
 
-        set_live_key(0x0D, true); // Enter
+        set_live_key(0x0D, true); // Enter -> A
         set_live_key(b'W', true); // Left stick up
         set_live_key(0x26, true); // Up arrow (extended)
-        set_live_key(0xA0, true); // Left Shift
+        set_live_key(0xA0, true); // Left Shift -> L3
         hub.poll();
 
         let kr = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -2287,7 +2290,7 @@ mod tests {
 
         let pr = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         let ps = pad(pr);
-        assert_eq!(ps.buttons, A | UP);
+        assert_eq!(ps.buttons, A | UP | LEFT_STICK);
         assert_eq!(ps.left_y, 1.0);
         release(pr);
 
@@ -2458,7 +2461,7 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(0x01)];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
