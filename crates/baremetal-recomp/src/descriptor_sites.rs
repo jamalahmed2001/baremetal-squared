@@ -83,10 +83,13 @@ pub struct Site {
     pub window: Vec<u8>,
 }
 
-/// Destination form of one known fill store (x86 reg numbers, for the mark stub).
+/// Destination form of one known fill store (x86 low-3 SIB bits; emit uses the decoded addr).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SiteDest {
+    /// RVA of the correlated `and` (site window start).
     pub rva: u32,
+    /// RVA of the `vmovups [mem], ymm0` store the Marks note must follow.
+    pub store_rva: u32,
     pub base: u8,
     pub index: u8,
     pub disp: u8,
@@ -94,13 +97,14 @@ pub struct SiteDest {
 
 /// Today's six sites with the store destination the stub needs (fail closed if undecodable).
 pub fn known_site_destinations() -> &'static [SiteDest] {
+    // store_rva = and_rva + store offset inside the known window (see tests::six_windows).
     &[
-        SiteDest { rva: 0x4d9f04f, base: 1, index: 6, disp: 0 },
-        SiteDest { rva: 0x4d9f10d, base: 1, index: 6, disp: 0 },
-        SiteDest { rva: 0x4d9f19d, base: 1, index: 6, disp: 0 },
-        SiteDest { rva: 0x4eec95e, base: 1, index: 0, disp: 0 },
-        SiteDest { rva: 0x4eeca08, base: 7, index: 0, disp: 0 },
-        SiteDest { rva: 0x4eeca83, base: 2, index: 0, disp: 0 },
+        SiteDest { rva: 0x4d9f04f, store_rva: 0x4d9f059, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4d9f10d, store_rva: 0x4d9f117, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4d9f19d, store_rva: 0x4d9f1a8, base: 1, index: 6, disp: 0 },
+        SiteDest { rva: 0x4eec95e, store_rva: 0x4eec968, base: 1, index: 0, disp: 0 },
+        SiteDest { rva: 0x4eeca08, store_rva: 0x4eeca12, base: 7, index: 0, disp: 0 },
+        SiteDest { rva: 0x4eeca83, store_rva: 0x4eeca8d, base: 2, index: 0, disp: 0 },
     ]
 }
 
@@ -123,6 +127,7 @@ pub fn site_destination(site: &Site) -> Option<SiteDest> {
     };
     Some(SiteDest {
         rva: site.rva,
+        store_rva: site.rva.checked_add(site.store as u32)?,
         base: sib & 7,
         index: (sib >> 3) & 7,
         disp,
@@ -420,6 +425,7 @@ mod tests {
         assert_eq!(sites.len(), 6);
         for (site, expect) in sites.iter().zip(known.iter()) {
             assert_eq!(site_destination(site), Some(*expect));
+            assert_eq!(expect.store_rva, site.rva + site.store as u32);
         }
     }
 }

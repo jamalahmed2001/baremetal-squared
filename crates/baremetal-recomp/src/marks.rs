@@ -1,9 +1,20 @@
-//! View-heap Marks: matcher, store+mark stub, shadow verify, separate lift prep.
+//! View-heap Marks: matcher, host-owned note stub, shadow verify, separate lift prep.
+//!
+//! # Lift ↔ host contract (one place)
+//! The host owns the single Marks (`ViewHeapMarks` in the GPU host) and exports
+//! `int baremetal_marks_note(uint64_t dest)` wrapping `note_view_heap_store` (heap
+//! bounds live on the host, not in the call). The lift calls that symbol via
+//! `-Wl,-undefined,dynamic_lookup`. There is no lift-local Marks. `marks_stub.c`
+//! defines `baremetal_marks_note_store` which weak-imports the host symbol and
+//! no-ops when it is absent (fail closed → shadow verify keeps the full scan).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use crate::descriptor_sites::{self, Site, SITE_RVAS, known_site_windows};
+use crate::descriptor_sites::{self, Site, SiteDest, SITE_RVAS, known_site_windows};
 use crate::image::Image;
+
+static LIFT_EMIT: AtomicU8 = AtomicU8::new(0);
 
 /// Bytes in one shader-visible view descriptor (title `vmovups ymm` store).
 pub const SLOT_BYTES: u64 = 32;
@@ -126,31 +137,54 @@ pub fn decode_for_heap(marks: &Marks, heap_first_byte: u64, heap_len_bytes: u64)
     Some(marks)
 }
 
-/// C store+mark stub for a Marks lift (`marks_stub.c`).
-pub const MARKS_STUB_C: &str = r#"/* baremetal_recomp::marks store+mark stub */
+/// C stub linked into a Marks lift (`marks_stub.c`). See module contract above.
+pub const MARKS_STUB_C: &str = r#"/* baremetal_recomp::marks — host owns Marks; lift only reports dest.
+ * Host exports: int baremetal_marks_note(uint64_t dest);
+ * Lift calls baremetal_marks_note_store via dynamic_lookup; weak host import fails closed.
+ */
 #include <stdint.h>
-enum { BM_SLOT_BYTES = 32, BM_CHUNK_SLOTS = 1024, BM_MAX_SLOTS = 1048576 };
-typedef struct {
-  uint64_t heap_first_byte;
-  uint64_t heap_len_bytes;
-  uint64_t chunks[16];
-  uint64_t slots[16384];
-} Marks;
-static inline int baremetal_marks_note(Marks *m, uint64_t heap_first, uint64_t heap_len, uint64_t dest) {
-  if (!m || heap_len == 0 || (heap_len % BM_SLOT_BYTES) != 0) return 0;
-  if (dest < heap_first || dest >= heap_first + heap_len) return 0;
-  uint64_t off = dest - heap_first;
-  if ((off % BM_SLOT_BYTES) != 0) return 0;
-  uint32_t slot = (uint32_t)(off / BM_SLOT_BYTES);
-  if (slot >= BM_MAX_SLOTS || slot >= (uint32_t)(heap_len / BM_SLOT_BYTES)) return 0;
-  m->heap_first_byte = heap_first;
-  m->heap_len_bytes = heap_len;
-  m->slots[slot / 64] |= (uint64_t)1 << (slot % 64);
-  uint32_t chunk = slot / BM_CHUNK_SLOTS;
-  m->chunks[chunk / 64] |= (uint64_t)1 << (chunk % 64);
-  return 1;
+extern int baremetal_marks_note(uint64_t dest) __attribute__((weak_import));
+int baremetal_marks_note_store(uint64_t dest) {
+  if (&baremetal_marks_note == (int (*)(uint64_t))0) return 0;
+  return baremetal_marks_note(dest);
 }
 "#;
+
+/// `BAREMETAL_MARKS_LIFT=1`: emit note calls at the six view-heap stores (off by default).
+pub fn lift_emit_enabled() -> bool {
+    match LIFT_EMIT.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("BAREMETAL_MARKS_LIFT").is_ok_and(|v| v == "1"),
+    }
+}
+
+/// Override [`lift_emit_enabled`] for tests (1=off, 2=on).
+pub fn set_lift_emit(on: bool) {
+    LIFT_EMIT.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+/// Whether `store_rva` is one of today's six Marks store sites.
+pub fn is_marks_store_rva(store_rva: u32) -> bool {
+    known_site_destinations_store_rvas().contains(&store_rva)
+}
+
+fn known_site_destinations_store_rvas() -> [u32; 6] {
+    let d = descriptor_sites::known_site_destinations();
+    [d[0].store_rva, d[1].store_rva, d[2].store_rva, d[3].store_rva, d[4].store_rva, d[5].store_rva]
+}
+
+/// C statement that records `addr_expr` (a `(u8*)…` store destination) with the host.
+pub fn emit_note_call(addr_expr: &str) -> String {
+    format!(
+        "{{ extern int baremetal_marks_note_store(uint64_t); (void)baremetal_marks_note_store((u64)({addr_expr})); }}"
+    )
+}
+
+/// Site list used when emitting; same as [`descriptor_sites::known_site_destinations`].
+pub fn emit_sites() -> &'static [SiteDest] {
+    descriptor_sites::known_site_destinations()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiftMarksError {
@@ -210,13 +244,13 @@ pub fn prepare_marks_lift_dir(src_lift: &Path, dst_lift: &Path) -> Result<PathBu
 }
 
 fn write_site_map(dir: &Path) -> Result<(), LiftMarksError> {
-    let mut text = String::from("# Marks view-heap store sites (rva base index disp)\n");
+    let mut text = String::from("# Marks view-heap store sites (rva store_rva base index disp)\n");
     for site in descriptor_sites::known_site_destinations() {
         use std::fmt::Write as _;
         let _ = writeln!(
             text,
-            "{:#x} {} {} {}",
-            site.rva, site.base, site.index, site.disp
+            "{:#x} {:#x} {} {} {}",
+            site.rva, site.store_rva, site.base, site.index, site.disp
         );
     }
     std::fs::write(dir.join("marks.sites"), text).map_err(|_| LiftMarksError {
@@ -549,13 +583,115 @@ mod tests {
             before
         );
         let stub = std::fs::read_to_string(dst.join("marks_stub.c")).unwrap();
-        assert!(stub.contains("baremetal_marks_note"));
+        assert!(stub.contains("baremetal_marks_note_store"));
+        assert!(stub.contains("weak_import"));
+        assert!(
+            !stub.contains("Marks *"),
+            "lift must not own a Marks instance"
+        );
         let sites = std::fs::read_to_string(dst.join("marks.sites")).unwrap();
         assert!(sites.contains("0x4d9f04f"));
+        assert!(sites.contains("0x4d9f059"));
         assert_eq!(
             prepare_marks_lift_dir(&src, &src).unwrap_err().reason,
             "destination must differ from the untouched source lift"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn marks_stub_c_compiles_without_host_symbol() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bm-marks-stub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("marks_stub.c");
+        std::fs::write(&src, MARKS_STUB_C).unwrap();
+        let obj = tmp.join("marks_stub.o");
+        let st = std::process::Command::new("clang")
+            .args(["-arch", "arm64", "-c", "-o"])
+            .arg(&obj)
+            .arg(&src)
+            .status()
+            .expect("clang");
+        assert!(st.success(), "marks_stub.c must compile alone");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emit_note_call_names_store_helper_only() {
+        let s = emit_note_call("(u8*)(r1 + r6*1 + (u64)(s64)0ll)");
+        assert!(s.contains("baremetal_marks_note_store"));
+        assert!(!s.contains("heap_first"));
+        assert!(!s.contains("Marks"));
+    }
+
+    /// `vmovups [rcx+rsi], ymm0; ret` — same encoding as today's first graphics site store.
+    fn vmovups_rcx_rsi_ret() -> Vec<u8> {
+        vec![0xc5, 0xfc, 0x11, 0x04, 0x31, 0xc3]
+    }
+
+    fn lift_bytes_at(base: u64, rva: u32, bytes: &[u8]) -> String {
+        use crate::lift::{Ctx, FuncIn, lift_function};
+        use iced_x86::{Decoder, DecoderOptions, Instruction};
+        let at = base + rva as u64;
+        let ins: Vec<Instruction> =
+            Decoder::with_ip(64, bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx {
+            image_base: base,
+            is_func: &is_func,
+            is_ro_data: None,
+        };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: Default::default(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        lift_function(&ctx, &f).expect("lift")
+    }
+
+    #[test]
+    fn emit_note_present_at_matched_sites_absent_elsewhere() {
+        let base = 0x1_4000_0000u64;
+        let bytes = vmovups_rcx_rsi_ret();
+        let sites = descriptor_sites::known_site_destinations();
+        set_lift_emit(true);
+        for site in sites {
+            let c = lift_bytes_at(base, site.store_rva, &bytes);
+            assert!(
+                c.contains("baremetal_marks_note_store"),
+                "site {:#x} must emit note: {c}",
+                site.store_rva
+            );
+            assert!(
+                c.contains("(u64)("),
+                "site {:#x} must pass dest addr: {c}",
+                site.store_rva
+            );
+        }
+        // Same bytes at a non-site RVA: no note.
+        let other = sites[0].store_rva ^ 0x1110;
+        assert!(!is_marks_store_rva(other));
+        let c = lift_bytes_at(base, other, &bytes);
+        assert!(
+            !c.contains("baremetal_marks_note"),
+            "non-site must not emit note: {c}"
+        );
+        set_lift_emit(false);
+        let c = lift_bytes_at(base, sites[0].store_rva, &bytes);
+        assert!(
+            !c.contains("baremetal_marks_note"),
+            "emit off must match today's path: {c}"
+        );
     }
 }
