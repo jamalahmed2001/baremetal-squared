@@ -55,6 +55,13 @@ impl ViewHeapMarks {
         let n = self.slot_count();
         (0..n).filter(|&s| self.slot_dirty(s)).collect()
     }
+
+    pub(super) fn clear_slot(&mut self, slot: u32) {
+        if slot >= MARKS_MAX_SLOTS {
+            return;
+        }
+        self.slots[(slot / 64) as usize] &= !(1u64 << (slot % 64));
+    }
 }
 
 /// Store+mark stub effect (allocation-free). False → fall back to the full scan.
@@ -172,6 +179,102 @@ pub(super) fn consume_dirty_slots(
     Some(out)
 }
 
+/// Take Marks dirty slots for `span` and clear those bits (active skip path).
+/// `None` when Marks cannot be decoded (caller keeps the full scan).
+pub(super) fn take_dirty_slots(
+    marks: &mut ViewHeapMarks,
+    heap_first_byte: u64,
+    heap_len_bytes: u64,
+    span: Range<usize>,
+) -> Option<Vec<usize>> {
+    decode_for_heap(marks, heap_first_byte, heap_len_bytes)?;
+    let mut out = Vec::new();
+    for slot in span {
+        let s = slot as u32;
+        if marks.slot_dirty(s) {
+            out.push(slot);
+            marks.clear_slot(s);
+        }
+    }
+    Some(out)
+}
+
+/// Clear Marks bits for `span` after an active-mode shadow verify (streak / cool-off).
+pub(super) fn clear_span_bits(marks: &mut ViewHeapMarks, span: Range<usize>) {
+    for slot in span {
+        marks.clear_slot(slot as u32);
+    }
+}
+
+/// Consecutive agreeing shadow verifies before `BAREMETAL_MARKS=active` may skip the full scan.
+pub(super) const MARKS_SKIP_AGREE_N: u32 = 16;
+/// Submissions that stay on the full scan after any mismatch before the streak can rebuild.
+pub(super) const MARKS_SKIP_COOL_OFF: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarksMode {
+    /// Gate unset: full scan only; Marks adds no work.
+    Off,
+    /// `BAREMETAL_MARKS=1|verify`: full scan always, then shadow verify.
+    Shadow,
+    /// `BAREMETAL_MARKS=active`: skip the full scan only after proof; else scan+verify.
+    Active,
+}
+
+pub(super) fn marks_mode_from_value(value: Option<&str>) -> MarksMode {
+    match value {
+        Some("1") | Some("verify") => MarksMode::Shadow,
+        Some("active") => MarksMode::Active,
+        _ => MarksMode::Off,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct MarksSkipState {
+    agree_streak: u32,
+    cool_off: u32,
+}
+
+impl MarksSkipState {
+    pub(super) fn may_skip(&self) -> bool {
+        self.cool_off == 0 && self.agree_streak >= MARKS_SKIP_AGREE_N
+    }
+
+    pub(super) fn on_agree(&mut self) {
+        if self.cool_off > 0 {
+            self.cool_off -= 1;
+            self.agree_streak = 0;
+            return;
+        }
+        self.agree_streak = (self.agree_streak + 1).min(MARKS_SKIP_AGREE_N);
+    }
+
+    pub(super) fn on_mismatch(&mut self) {
+        self.agree_streak = 0;
+        self.cool_off = MARKS_SKIP_COOL_OFF;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarksSubmission {
+    /// Gate unset: full range scan, no Marks verify or skip.
+    ScanOnly,
+    /// Shadow, or active warmup/cool-off: full range scan then verify.
+    ScanThenVerify,
+    /// Active proven: Marks dirty set replaces the full range scan.
+    MarksSkip,
+}
+
+/// Fail-closed choice for one remirror classify submission.
+pub(super) fn marks_submission(mode: MarksMode, st: &MarksSkipState) -> MarksSubmission {
+    match mode {
+        MarksMode::Off => MarksSubmission::ScanOnly,
+        MarksMode::Shadow => MarksSubmission::ScanThenVerify,
+        MarksMode::Active if st.may_skip() => MarksSubmission::MarksSkip,
+        MarksMode::Active => MarksSubmission::ScanThenVerify,
+    }
+}
+
 #[cold]
 pub(super) fn report_marks_mismatch(heap: u64, missed: u32, invented: u32) {
     static MISMATCHES: AtomicU64 = AtomicU64::new(0);
@@ -182,6 +285,15 @@ pub(super) fn report_marks_mismatch(heap: u64, missed: u32, invented: u32) {
         missed,
         invented,
         "MARKS SHADOW-VERIFY MISMATCH: full scan kept; Marks not trusted this frame"
+    );
+}
+
+#[cold]
+pub(super) fn report_marks_skip_fallback(heap: u64, reason: &'static str) {
+    tracing::error!(
+        heap,
+        reason,
+        "MARKS ACTIVE SKIP FALLBACK: full scan kept; Marks not trusted this frame"
     );
 }
 
@@ -537,5 +649,66 @@ mod tests {
         let marks = ViewHeapMarks::new(0x1000, 64 * MARKS_SLOT_BYTES);
         assert!(decode_for_heap(&marks, 0x2000, 64 * MARKS_SLOT_BYTES).is_none());
         assert!(consume_dirty_slots(&marks, 0x2000, 64 * MARKS_SLOT_BYTES, 0..4).is_none());
+        let mut marks = ViewHeapMarks::new(0x1000, 64 * MARKS_SLOT_BYTES);
+        assert!(take_dirty_slots(&mut marks, 0x2000, 64 * MARKS_SLOT_BYTES, 0..4).is_none());
+    }
+
+    #[test]
+    fn marks_skip_not_taken_before_n_agrees() {
+        let mode = MarksMode::Active;
+        let mut st = MarksSkipState::default();
+        for i in 0..MARKS_SKIP_AGREE_N {
+            assert_eq!(
+                marks_submission(mode, &st),
+                MarksSubmission::ScanThenVerify,
+                "skip must not arm before agree #{i}"
+            );
+            assert!(!st.may_skip());
+            st.on_agree();
+        }
+        assert!(st.may_skip());
+        assert_eq!(marks_submission(mode, &st), MarksSubmission::MarksSkip);
+    }
+
+    #[test]
+    fn marks_skip_mismatch_returns_to_scan_next_submission_correct() {
+        let mode = MarksMode::Active;
+        let mut st = MarksSkipState::default();
+        for _ in 0..MARKS_SKIP_AGREE_N {
+            st.on_agree();
+        }
+        assert_eq!(marks_submission(mode, &st), MarksSubmission::MarksSkip);
+
+        st.on_mismatch();
+        assert!(!st.may_skip());
+        assert_eq!(
+            marks_submission(mode, &st),
+            MarksSubmission::ScanThenVerify,
+            "mismatch must fall back to the full scan immediately"
+        );
+        // Next submission stays on the scan (cool-off); that path is the correct answer.
+        st.on_agree();
+        assert_eq!(marks_submission(mode, &st), MarksSubmission::ScanThenVerify);
+        assert_eq!(st.cool_off, MARKS_SKIP_COOL_OFF - 1);
+        assert_eq!(st.agree_streak, 0);
+    }
+
+    #[test]
+    fn marks_gate_unset_full_scan_marks_adds_no_work() {
+        assert_eq!(marks_mode_from_value(None), MarksMode::Off);
+        assert_eq!(marks_mode_from_value(Some("0")), MarksMode::Off);
+        let mut st = MarksSkipState::default();
+        for _ in 0..MARKS_SKIP_AGREE_N {
+            st.on_agree();
+        }
+        assert_eq!(marks_submission(MarksMode::Off, &st), MarksSubmission::ScanOnly);
+        assert_eq!(
+            marks_submission(MarksMode::Shadow, &st),
+            MarksSubmission::ScanThenVerify,
+            "1|verify stays scan+verify and never skips"
+        );
+        assert_ne!(marks_mode_from_value(Some("1")), MarksMode::Active);
+        assert_ne!(marks_mode_from_value(Some("verify")), MarksMode::Active);
+        assert_eq!(marks_mode_from_value(Some("active")), MarksMode::Active);
     }
 }
