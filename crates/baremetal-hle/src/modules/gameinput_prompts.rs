@@ -93,24 +93,24 @@ impl MouseButton {
     }
 }
 
-/// PC keymap: first key is the preferred hint (mouse ahead of keyboard backups).
+/// WinMac PC defaults (`prompt_keys` over `controls-defaults.txt`, mouse on).
 const PC_PROMPT_KEYS: &[(PadControl, &[u8])] = &[
     (PadControl::Menu, &[0x1B, b'P']),
-    (PadControl::View, &[b'V']),
-    (PadControl::A, &[0xA0, 0x0D]),
-    (PadControl::B, &[0xA2, b'R', 0x08]),
-    (PadControl::X, &[0x20, b'X']),
-    (PadControl::Y, &[b'F', b'Y']),
+    (PadControl::View, &[b'M']),
+    (PadControl::A, &[0x20, 0x0D]),
+    (PadControl::B, &[0x08, 0xA2]),
+    (PadControl::X, &[b'B']),
+    (PadControl::Y, &[b'F']),
     (PadControl::Up, &[0x26]),
     (PadControl::Down, &[0x28]),
     (PadControl::Left, &[0x25]),
-    (PadControl::Right, &[0x27]),
+    (PadControl::Right, &[0x27, b'E']),
     (PadControl::LeftShoulder, &[0x09]),
-    (PadControl::RightShoulder, &[b'Q', b'E']),
-    (PadControl::LeftStick, &[b'G', 0xA4]),
-    (PadControl::RightStick, &[0x04, b'H']),
-    (PadControl::LeftTrigger, &[0x02, b'Z']),
-    (PadControl::RightTrigger, &[0x01, b'C']),
+    (PadControl::RightShoulder, &[b'Q', 0x06]),
+    (PadControl::LeftStick, &[0xA0, b'X', 0x14]),
+    (PadControl::RightStick, &[b'C', 0x04, b'X', 0x14]),
+    (PadControl::LeftTrigger, &[0x02]),
+    (PadControl::RightTrigger, &[0x01]),
     (PadControl::LeftStickUp, &[b'W']),
     (PadControl::LeftStickDown, &[b'S']),
     (PadControl::LeftStickLeft, &[b'A']),
@@ -158,7 +158,7 @@ pub fn bound_prompt_keys(pc: bool) -> &'static [(PadControl, &'static [u8])] {
     }
 }
 
-/// Virtual-key label for a hint; `None` when the key has no short name.
+/// Virtual-key label for a hint; glyphs match WinMac `prompts::key_label`.
 pub fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
@@ -166,18 +166,19 @@ pub fn key_label(virtual_key: u8) -> Option<&'static str> {
         return Some(button.label());
     }
     Some(match virtual_key {
-        0x08 => "Bksp",
+        0x08 => "\u{232B}",
         0x09 => "Tab",
-        0x0D => "Enter",
+        0x0D => "\u{21B5}",
         0x10 | 0xA0 | 0xA1 => "Shift",
         0x11 | 0xA2 | 0xA3 => "Ctrl",
         0x12 | 0xA4 | 0xA5 => "Alt",
+        0x14 => "Caps",
         0x1B => "Esc",
-        0x20 => "Space",
-        0x25 => "Left",
-        0x26 => "Up",
-        0x27 => "Right",
-        0x28 => "Down",
+        0x20 => "\u{2423}",
+        0x25 => "\u{2190}",
+        0x26 => "\u{2191}",
+        0x27 => "\u{2192}",
+        0x28 => "\u{2193}",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             return DIGITS.get(at..=at);
@@ -199,9 +200,60 @@ pub fn prompt_labels(control: PadControl, pc: bool) -> Option<Vec<&'static str>>
     keys.iter().copied().map(key_label).collect()
 }
 
-/// One-line PC hint matching the launcher echo (no Scaleform rewrite available).
+/// One-line PC hint matching the WinMac defaults (no Scaleform rewrite available).
 pub fn pc_control_hint_line() -> &'static str {
-    "WASD=Move | Mouse=Look | LMB=RT(Shoot/Gas) | RMB=LT(Aim/Brake) | Shift/Enter=A(Sprint/OK) | Space=X(Jump) | F=Y(Vehicle) | Ctrl/R/Bksp=B(Crouch/Reload/Back) | Tab=LB(Wheel) | Q/E=RB(Cover) | G/Alt=L3 | MMB/H=R3 | Esc/P=Pause"
+    "WASD=Move | Mouse=Look | LMB=RT(Shoot/Gas) | RMB=LT(Aim/Brake) | Space/Enter=A(Sprint/OK) | B=X(Jump) | F=Y(Vehicle) | Bksp/Ctrl=B(Cancel/Reload) | Tab=LB(Wheel) | Q/M5=RB(Cover) | Shift=L3(Crouch) | C/MMB=R3(LookBehind) | X/Caps=Focus | E=D-PadRight(Interact) | Esc/P=Pause | M=View"
+}
+
+/// Whether the PC layout actually activates `control` when `vk` is held.
+fn pc_layout_binds(control: PadControl, vk: u8) -> bool {
+    use super::{
+        A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PC_FALLBACK_BUTTONS, RIGHT,
+        RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
+    };
+    let bit = match control {
+        PadControl::Menu => Some(MENU),
+        PadControl::View => Some(VIEW),
+        PadControl::A => Some(A),
+        PadControl::B => Some(B),
+        PadControl::X => Some(X),
+        PadControl::Y => Some(Y),
+        PadControl::Up => Some(UP),
+        PadControl::Down => Some(DOWN),
+        PadControl::Left => Some(LEFT),
+        PadControl::Right => Some(RIGHT),
+        PadControl::LeftShoulder => Some(LEFT_SHOULDER),
+        PadControl::RightShoulder => Some(RIGHT_SHOULDER),
+        PadControl::LeftStick => Some(LEFT_STICK),
+        PadControl::RightStick => Some(RIGHT_STICK),
+        PadControl::LeftTrigger | PadControl::RightTrigger => None,
+        PadControl::LeftStickUp
+        | PadControl::LeftStickDown
+        | PadControl::LeftStickLeft
+        | PadControl::LeftStickRight
+        | PadControl::RightStickUp
+        | PadControl::RightStickDown
+        | PadControl::RightStickLeft
+        | PadControl::RightStickRight => None,
+    };
+    if let Some(bit) = bit {
+        return PC_FALLBACK_BUTTONS
+            .iter()
+            .any(|&(bound, bits)| bound == vk && bits & bit != 0);
+    }
+    match control {
+        PadControl::LeftTrigger => vk == 0x02,
+        PadControl::RightTrigger => vk == 0x01,
+        PadControl::LeftStickUp => vk == b'W',
+        PadControl::LeftStickDown => vk == b'S',
+        PadControl::LeftStickLeft => vk == b'A',
+        PadControl::LeftStickRight => vk == b'D',
+        PadControl::RightStickUp => vk == b'I',
+        PadControl::RightStickDown => vk == b'K',
+        PadControl::RightStickLeft => vk == b'J',
+        PadControl::RightStickRight => vk == b'L',
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -227,24 +279,24 @@ mod tests {
     }
 
     #[test]
-    fn pc_prompt_keys_name_each_button() {
+    fn pc_prompt_keys_match_winmac_defaults() {
         let expect: &[(PadControl, &[&str])] = &[
             (PadControl::Menu, &["Esc", "P"]),
-            (PadControl::View, &["V"]),
-            (PadControl::A, &["Shift", "Enter"]),
-            (PadControl::B, &["Ctrl", "R", "Bksp"]),
-            (PadControl::X, &["Space", "X"]),
-            (PadControl::Y, &["F", "Y"]),
-            (PadControl::Up, &["Up"]),
-            (PadControl::Down, &["Down"]),
-            (PadControl::Left, &["Left"]),
-            (PadControl::Right, &["Right"]),
+            (PadControl::View, &["M"]),
+            (PadControl::A, &["\u{2423}", "\u{21B5}"]),
+            (PadControl::B, &["\u{232B}", "Ctrl"]),
+            (PadControl::X, &["B"]),
+            (PadControl::Y, &["F"]),
+            (PadControl::Up, &["\u{2191}"]),
+            (PadControl::Down, &["\u{2193}"]),
+            (PadControl::Left, &["\u{2190}"]),
+            (PadControl::Right, &["\u{2192}", "E"]),
             (PadControl::LeftShoulder, &["Tab"]),
-            (PadControl::RightShoulder, &["Q", "E"]),
-            (PadControl::LeftStick, &["G", "Alt"]),
-            (PadControl::RightStick, &["MMB", "H"]),
-            (PadControl::LeftTrigger, &["RMB", "Z"]),
-            (PadControl::RightTrigger, &["LMB", "C"]),
+            (PadControl::RightShoulder, &["Q", "M5"]),
+            (PadControl::LeftStick, &["Shift", "X", "Caps"]),
+            (PadControl::RightStick, &["C", "MMB", "X", "Caps"]),
+            (PadControl::LeftTrigger, &["RMB"]),
+            (PadControl::RightTrigger, &["LMB"]),
             (PadControl::LeftStickUp, &["W"]),
             (PadControl::LeftStickDown, &["S"]),
             (PadControl::LeftStickLeft, &["A"]),
@@ -265,14 +317,14 @@ mod tests {
         let expect: &[(PadControl, &[&str])] = &[
             (PadControl::Menu, &["Tab"]),
             (PadControl::View, &["V"]),
-            (PadControl::A, &["Enter", "Space"]),
-            (PadControl::B, &["Esc", "Bksp"]),
+            (PadControl::A, &["\u{21B5}", "\u{2423}"]),
+            (PadControl::B, &["Esc", "\u{232B}"]),
             (PadControl::X, &["X"]),
             (PadControl::Y, &["Y"]),
-            (PadControl::Up, &["Up"]),
-            (PadControl::Down, &["Down"]),
-            (PadControl::Left, &["Left"]),
-            (PadControl::Right, &["Right"]),
+            (PadControl::Up, &["\u{2191}"]),
+            (PadControl::Down, &["\u{2193}"]),
+            (PadControl::Left, &["\u{2190}"]),
+            (PadControl::Right, &["\u{2192}"]),
             (PadControl::LeftShoulder, &["Q"]),
             (PadControl::RightShoulder, &["E"]),
             (PadControl::LeftStick, &["F"]),
@@ -306,6 +358,9 @@ mod tests {
         assert_eq!(key_label(0x01), Some("LMB"));
         assert_eq!(key_label(0x02), Some("RMB"));
         assert_eq!(key_label(0x04), Some("MMB"));
+        assert_eq!(key_label(0x0D), Some("\u{21B5}"));
+        assert_eq!(key_label(0x08), Some("\u{232B}"));
+        assert_eq!(key_label(0x20), Some("\u{2423}"));
     }
 
     #[test]
@@ -316,27 +371,79 @@ mod tests {
             "Mouse=Look",
             "LMB=RT",
             "RMB=LT",
-            "Shift/Enter=A",
-            "Space=X",
+            "Space/Enter=A",
+            "B=X",
             "F=Y",
-            "Ctrl/R/Bksp=B",
+            "Bksp/Ctrl=B",
             "Tab=LB",
-            "Q/E=RB",
-            "G/Alt=L3",
-            "MMB/H=R3",
+            "Q/M5=RB",
+            "Shift=L3",
+            "C/MMB=R3",
             "Esc/P=Pause",
+            "M=View",
         ] {
             assert!(line.contains(fragment), "missing {fragment} in {line}");
         }
         assert_eq!(prompt_labels(PadControl::RightTrigger, true).unwrap()[0], "LMB");
         assert_eq!(prompt_labels(PadControl::LeftTrigger, true).unwrap()[0], "RMB");
-        assert_eq!(prompt_labels(PadControl::A, true).unwrap()[0], "Shift");
-        assert_eq!(prompt_labels(PadControl::X, true).unwrap()[0], "Space");
+        assert_eq!(prompt_labels(PadControl::A, true).unwrap()[0], "\u{2423}");
+        assert_eq!(prompt_labels(PadControl::X, true).unwrap()[0], "B");
+    }
+
+    /// Regression: every prompt-named key must be the binding in force for that action.
+    #[test]
+    fn prompt_named_keys_match_the_pc_layout_in_force() {
+        for &control in PadControl::ALL {
+            let keys = bound_prompt_keys(true)
+                .iter()
+                .find(|(c, _)| *c == control)
+                .map(|(_, keys)| *keys)
+                .expect("pc prompt row");
+            for &vk in keys {
+                assert!(
+                    pc_layout_binds(control, vk),
+                    "{control:?} prompt names vk={vk:#04x} ({:?}) but the PC layout does not bind it",
+                    key_label(vk)
+                );
+            }
+        }
+        // Naming an unbound key for an action must fail this guard.
+        assert!(!pc_layout_binds(PadControl::A, 0xA0), "Shift is crouch, not sprint");
+        assert!(!pc_layout_binds(PadControl::X, 0x20), "Space is sprint, not jump");
+        assert!(!pc_layout_binds(PadControl::View, b'V'), "View is M, not V");
+        assert!(!pc_layout_binds(PadControl::RightTrigger, b'C'), "C is look-behind, not RT");
+    }
+
+    #[test]
+    fn pc_table_matches_winmac_reference_actions() {
+        // Reference: controls-defaults.txt + prompt_keys(..., mouse=true) first keys.
+        let reference: &[(PadControl, &[u8])] = &[
+            (PadControl::Menu, &[0x1B, b'P']),
+            (PadControl::View, &[b'M']),
+            (PadControl::A, &[0x20, 0x0D]),
+            (PadControl::B, &[0x08, 0xA2]),
+            (PadControl::X, &[b'B']),
+            (PadControl::Y, &[b'F']),
+            (PadControl::LeftShoulder, &[0x09]),
+            (PadControl::RightShoulder, &[b'Q', 0x06]),
+            (PadControl::LeftStick, &[0xA0, b'X', 0x14]),
+            (PadControl::RightStick, &[b'C', 0x04, b'X', 0x14]),
+            (PadControl::LeftTrigger, &[0x02]),
+            (PadControl::RightTrigger, &[0x01]),
+            (PadControl::Right, &[0x27, b'E']),
+        ];
+        for &(control, keys) in reference {
+            let got = PC_PROMPT_KEYS
+                .iter()
+                .find(|(c, _)| *c == control)
+                .map(|(_, k)| *k)
+                .unwrap();
+            assert_eq!(got, keys, "{control:?}");
+        }
     }
 
     #[test]
     fn swapping_a_pc_binding_fails_the_table() {
-        // Guard: RT must stay LMB-first; a swap to RMB would break shoot hints.
         let rt = PC_PROMPT_KEYS
             .iter()
             .find(|(c, _)| *c == PadControl::RightTrigger)
@@ -349,7 +456,7 @@ mod tests {
             .find(|(c, _)| *c == PadControl::A)
             .unwrap()
             .1;
-        assert_eq!(a[0], 0xA0);
-        assert_ne!(a[0], 0x20);
+        assert_eq!(a[0], 0x20);
+        assert_ne!(a[0], 0xA0);
     }
 }
