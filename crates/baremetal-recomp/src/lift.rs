@@ -1291,6 +1291,31 @@ impl L<'_> {
             self.o.truncate(start);
             self.o.push_str(&tail);
         }
+        self.emit_marks_note_if_site(i)?;
+        Ok(())
+    }
+
+    /// After a matched view-heap store, record dest with the host (see `marks` contract).
+    fn emit_marks_note_if_site(&mut self, i: &Instruction) -> R<()> {
+        if !crate::marks::lift_emit_enabled() {
+            return Ok(());
+        }
+        let rva = (i.ip() - self.ctx.image_base) as u32;
+        if !crate::marks::is_marks_store_rva(rva) {
+            return Ok(());
+        }
+        if i.op0_kind() != OpKind::Memory {
+            return Err(format!(
+                "marks site {rva:#x}: expected memory store destination"
+            ));
+        }
+        if !matches!(i.mnemonic(), Mnemonic::Vmovups | Mnemonic::Vmovaps) {
+            return Err(format!(
+                "marks site {rva:#x}: expected vmovups/vmovaps store"
+            ));
+        }
+        let a = self.addr(i)?;
+        self.emit(&crate::marks::emit_note_call(&a));
         Ok(())
     }
 

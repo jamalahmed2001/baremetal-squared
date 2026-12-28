@@ -86,6 +86,13 @@ shopt -s nullglob
 images=("$GAME"/*.exe "$GAME"/*.dll)
 (( ${#images[@]} > 0 )) || { echo "No input images in $GAME" >&2; exit 2; }
 runtime="$ROOT/crates/baremetal-recomp/src"
+# Marks artifacts (from prepare_marks_lift_dir): emit notes while lifting and link the stub.
+# Absent → today's path (no BAREMETAL_MARKS_LIFT, no marks_stub.o).
+MARKS_STUB=
+if [[ -f "$LIFT/marks_stub.c" ]]; then
+  MARKS_STUB="$LIFT/marks_stub.c"
+  export BAREMETAL_MARKS_LIFT=1
+fi
 # Match lift_input's code patches to the current launcher switches. The patched
 # bytes are the input, so unrelated changes to the host do not invalidate the lift.
 inputs=()
@@ -107,12 +114,14 @@ compiler_key=$({
   if [[ -n $PGO_USE_DIGEST ]]; then printf 'pgo_use=%s\n' "$PGO_USE_DIGEST"; fi
   if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
   if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
+  if [[ -n $MARKS_STUB ]]; then printf 'marks_lift=1\n'; fi
 } | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
   printf '%s\n' "$compiler_key"
   shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
+  if [[ -n $MARKS_STUB ]]; then shasum -a 256 "$MARKS_STUB"; fi
   if [[ -f "$LIFT/runtime-seeds.txt" ]]; then
     awk 'NF >= 2 { print $1, $2 }' "$LIFT/runtime-seeds.txt" | sort -u
   fi
@@ -160,6 +169,17 @@ export MISCHED_MAX_BYTES
 reuse=false
 if [[ -f "$LIFT/.compiler" && $(cat "$LIFT/.compiler") == "$compiler_key" ]]; then reuse=true; fi
 if ! $reuse; then rm -f "$LIFT/.compiler"; fi
+MARKS_OBJ=
+if [[ -n $MARKS_STUB ]]; then
+  MARKS_OBJ="$LIFT/marks_stub.o"
+  if ! $reuse || [[ ! -f "$MARKS_OBJ" || ! "$MARKS_OBJ" -nt "$MARKS_STUB" ]]; then
+    log "compile marks_stub"
+    clang "${CFLAGS[@]}" -c "$MARKS_STUB" -o "$MARKS_OBJ" ||
+      { rm -f "$MARKS_OBJ"; echo "COMPILE FAILED $MARKS_STUB" >&2; exit 1; }
+  fi
+else
+  rm -f "$LIFT/marks_stub.o"
+fi
 {
   for stem in "${stems[@]}"; do
     dir="$LIFT/$stem"
@@ -186,6 +206,7 @@ for stem in "${stems[@]}"; do
   dir="$LIFT/$stem"
   objects=()
   for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do objects+=("${c%.c}.o"); done
+  if [[ -n $MARKS_OBJ ]]; then objects+=("$MARKS_OBJ"); fi
   log "link $stem"
   clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup ${LDFLAGS_EXTRA[@]+"${LDFLAGS_EXTRA[@]}"} "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
