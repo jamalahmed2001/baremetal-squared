@@ -745,11 +745,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     match c.image {
                         Some(key) => {
-                            if images.of.insert(index, key) != Some(key) {
+                            let fresh = images.of.insert(index, key) != Some(key);
+                            if fresh {
                                 let list = images.entries.entry(key).or_default();
                                 if list.last() != Some(&index) {
                                     list.push(index);
                                 }
+                                self.rest_wake_shown(key);
+                            } else {
+                                self.clean_tables.texture_rest().ensure_listed(key);
                             }
                             images_nonempty = true;
                         }
@@ -1278,6 +1282,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
             true,
             key.map(|key| (key, self.resource_version(key))),
         )
+    }
+
+    pub(in crate::native) fn texture_rest(
+        &self,
+    ) -> std::cell::RefMut<'_, super::table_clean::TextureRest> {
+        self.clean_tables.texture_rest()
+    }
+
+    /// Heap entry shows `key`: wake a rested texture for a whole read before work.
+    pub(in crate::native) fn rest_wake_shown(&self, key: usize) {
+        let mut rest = self.clean_tables.texture_rest();
+        if rest.wake_shown(key) {
+            let _ = rest.note_compared(key, true);
+        } else {
+            rest.ensure_listed(key);
+        }
+    }
+
+    /// Second look before work for often-written listed textures.
+    pub(in crate::native) fn rest_late_look(&self, key: usize) -> bool {
+        let mut rest = self.clean_tables.texture_rest();
+        if !rest.late_look_before_work(key) {
+            return false;
+        }
+        rest.note_compared(key, true)
     }
 }
 
@@ -2801,5 +2830,31 @@ mod tests {
             "quick_run EntryCache hits must NOT call count_quick (no false MissUncacheable)"
         );
         let _ = (slots, backing);
+    }
+
+    #[test]
+    fn rest_wake_shown_and_late_look_on_host() {
+        use super::table_clean::{CompareHow, REST_OFTEN};
+        let host = NativeHost::new(Recording::default());
+        {
+            let mut rest = host.texture_rest();
+            rest.list(0x11, 2);
+            rest.consider_rest_eighth(|_| (false, false, false));
+            assert!(rest.is_rested(0x11));
+            assert_eq!(rest.compare_how(0x11), CompareHow::Skip);
+        }
+        host.rest_wake_shown(0x11);
+        assert!(!host.texture_rest().is_rested(0x11));
+        assert_eq!(host.texture_rest().texture_woken, 1);
+        assert_eq!(host.texture_rest().compared_whole, 1);
+        {
+            let mut rest = host.texture_rest();
+            rest.list(0x22, REST_OFTEN);
+            rest.consider_rest_eighth(|_| (false, false, false));
+            assert!(rest.is_rested(0x22));
+        }
+        assert!(host.rest_late_look(0x22));
+        assert_eq!(host.texture_rest().texture_woken_late, 1);
+        assert!(!host.texture_rest().is_rested(0x22));
     }
 }
