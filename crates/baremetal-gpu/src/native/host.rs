@@ -908,6 +908,14 @@ pub(super) type SpanRef = ((usize, usize), u64);
 const SPAN_LIMIT: usize = 1 << 30;
 const IDLE_SPANS: usize = 64;
 
+/// Map / heap-pair / write epochs that stamp a closed-list binding footprint captured off `TITLE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BindingCaptureEpochs {
+    pub map: u64,
+    pub heap: u64,
+    pub write: u64,
+}
+
 pub(super) struct Contract<B: GraphicsBackend> {
     pub(super) pairs: Pairs,
     /// The memory the null view (pair 0) has, with size 0.
@@ -4840,6 +4848,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn resources_epoch(&self) -> u64 {
         self.resources_epoch.get()
+    }
+
+    /// Map / heap-pair / write epochs that stamp an off-lock binding footprint (`list_local`).
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn binding_capture_epochs(&self) -> BindingCaptureEpochs {
+        BindingCaptureEpochs {
+            map: self.memory.generation(),
+            heap: self.contract.borrow().pairs.epoch,
+            write: self.resources_epoch.get(),
+        }
+    }
+
+    /// Fail-closed: the footprint is usable only while all three epochs still match.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn binding_capture_valid(&self, stamped: BindingCaptureEpochs) -> bool {
+        stamped == self.binding_capture_epochs()
+    }
+
+    /// Make off-lock footprint stores visible to `TITLE` (pairs with ARM `dmb ishst`).
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn publish_binding_capture(&self) {
+        std::sync::atomic::fence(Ordering::Release);
     }
 
     #[cfg(target_os = "macos")]
