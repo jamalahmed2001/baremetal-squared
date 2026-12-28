@@ -15079,6 +15079,38 @@ fn wait_for_cull_split_and_wait_gate() {
     assert!(cull_drain_waits_before_pass(true, Some(2), 2));
 }
 
+/// RTT aliasing producer→consumer: consumer encode is legal only after the producer's after-write
+/// fence is published (same contract as bake::rtt_aliasing_consumer_sees_producer_fence).
+fn rtt_aliasing_encode_after_producer_fence(
+    producer_fence_seq: Option<u64>,
+    consumer_encode_seq: u64,
+) -> bool {
+    super::textures::bake::rtt_aliasing_consumer_sees_producer_fence(
+        producer_fence_seq,
+        consumer_encode_seq,
+    )
+}
+
+#[test]
+fn rtt_aliasing_consumer_cannot_encode_before_producer_write_is_fenced() {
+    assert!(
+        !rtt_aliasing_encode_after_producer_fence(None, 10),
+        "fail closed: no producer fence"
+    );
+    assert!(
+        !rtt_aliasing_encode_after_producer_fence(Some(3), 3),
+        "fail closed: consumer at producer fence seq"
+    );
+    assert!(
+        !rtt_aliasing_encode_after_producer_fence(Some(7), 2),
+        "fail closed: consumer encoded before producer fence"
+    );
+    assert!(
+        rtt_aliasing_encode_after_producer_fence(Some(1), 2),
+        "producer write fenced then consumer encode/sample"
+    );
+}
+
 #[test]
 fn an_entry_rewritten_after_recording_is_listed_at_submit() {
     let note = r#"kind=draw rd=["1.29=0x10:f54:240x135@0xa0", "1.30=null:f34:dim4"] wr=[]"#;

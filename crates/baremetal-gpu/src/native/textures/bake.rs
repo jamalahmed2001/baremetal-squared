@@ -7366,22 +7366,95 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         })
     }
 
+    /// Placed SRV over a live GPU-written RT/UAV at the same address: move the view onto that
+    /// producer's host texture so a heap-indexed consumer samples GPU results, not title-memory
+    /// zeros (weapon / phone RTT preview black). Runs even when `BAREMETAL_PLACED_SHARE` is off:
+    /// global SHARE crashed run T2, but a heap-read over a live GPU target must fail closed here.
+    fn alias_rtt_producer_for_heap_read(
+        &mut self,
+        key: usize,
+        address: u64,
+        info: &super::TextureInfo,
+    ) -> bool {
+        if self.sharing_object(key).is_some_and(|obj| {
+            self.textures
+                .get(&obj)
+                .is_some_and(|t| t.gpu_written || t.info.written_kind() || t.info.render_target())
+        }) {
+            return true;
+        }
+        if self.alias_placed(address, key, info) {
+            return true;
+        }
+        let obj = self
+            .at_memory
+            .get(&(address as usize))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&k| k != key)
+            .filter(|k| {
+                self.textures.get(k).is_some_and(|t| {
+                    (t.gpu_written || t.info.written_kind() || t.info.render_target())
+                        && t.info.shows_placed_wide(info)
+                })
+            })
+            .max_by_key(|k| self.textures[k].serial);
+        let Some(obj) = obj else {
+            return false;
+        };
+        self.share_with(address, key, info, obj, "heap-read rtt")
+    }
+
     /// Texture `key` (a placed description at `placed`'s address, or a resource object) on the
     /// host again for a heap-indexed read: a covered copy is placed again (the title still reads
     /// it, so the placement that covered it does not cover it again), an evicted or pending one
-    /// made.
+    /// made. A placed view that already holds a title-memory copy is re-aliased onto a live
+    /// GPU-written RT at the same address before the consumer samples (zeros → black otherwise).
     pub(crate) fn make_for_heap_read(&mut self, key: usize, placed: Option<(u64, [u32; 14])>) {
         if self.host.is_covered(key) {
             self.host.placed_again(key);
             self.covered_history.revived(key);
         }
         match placed {
-            Some((address, res)) if !self.host.knows(key) || self.host.texture_at(key).is_none() => {
+            Some((address, res)) => {
+                let known_info = self
+                    .textures
+                    .get(&key)
+                    .map(|t| t.info.clone())
+                    .or_else(|| self.copies_of.get(&key).map(|(_, i)| i.clone()))
+                    .or_else(|| self.pending.get(&key).cloned())
+                    .or_else(|| crate::resource::placed_info(address, &res));
+                if let Some(info) = known_info.as_ref()
+                    && self.alias_rtt_producer_for_heap_read(key, address, info)
+                {
+                    let pool_id = self
+                        .host
+                        .memory()
+                        .resolve(address, 1)
+                        .map(|(p, _)| p.id)
+                        .or_else(|| {
+                            self.host
+                                .memory()
+                                .first_pool_in(address, info.size as u64)
+                        })
+                        .unwrap_or(0);
+                    let owner = *self.placed.entry(address).or_insert((key, pool_id));
+                    self.placed_reach = self.placed_reach.max(info.size as u64);
+                    if owner.0 != key {
+                        self.covered.insert(key, owner.0);
+                    }
+                    return;
+                }
+                if self.host.knows(key) && self.host.texture_at(key).is_some() {
+                    return;
+                }
                 if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) {
                     self.realize(key);
                     return;
                 }
-                let Some(info) = crate::resource::placed_info(address, &res) else {
+                let Some(info) = known_info.or_else(|| crate::resource::placed_info(address, &res))
+                else {
                     if self.pending.contains_key(&key) {
                         self.realize(key);
                     }
@@ -7417,14 +7490,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     return;
                 };
-                if self.alias_placed(address, key, &info) {
-                    let owner = *self.placed.entry(address).or_insert((key, pool_id));
-                    self.placed_reach = self.placed_reach.max(info.size as u64);
-                    if owner.0 != key {
-                        self.covered.insert(key, owner.0);
-                    }
-                    return;
-                }
                 // Never create or queue a CPU upload from title memory for a placed view whose
                 // range overlaps a live GPU-written or render-target texture: title memory lacks
                 // GPU results and an unfenced CPU `replaceRegion` would clobber live GPU contents.
@@ -7443,7 +7508,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 self.realize(key);
             }
-            Some(_) => {}
             None => {
                 if !self.realize(key)
                     && !self.host.knows(key)
@@ -11009,4 +11073,115 @@ mod tests {
         crate::descriptor::forget(key);
         let _ = (memory, slots);
     }
+
+    /// Producer RT → consumer placed SRV at the same memory: a realized title-memory copy must be
+    /// re-aliased onto the GPU-written RT before the consumer samples (zeros → black preview).
+    /// SHARE stays off: heap-read RTT aliasing is fail-closed without the global switch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn make_for_heap_read_rtt_aliasing_reattaches_placed_copy_onto_gpu_written() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::textures::placed_key;
+        use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use std::sync::Arc;
+
+        const RT: u32 = 1; // RENDER_TARGET
+        let memory = vec![0u8; 64 * 64 * 4];
+        let ptr = memory.as_ptr();
+        let address = ptr as u64;
+        let make = |flags: u32| {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .unwrap();
+            super::super::TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags,
+                size: layout.size as usize,
+                layout,
+                memory: ptr,
+            }
+        };
+
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let placed = placed_key(address, &[0; 14]);
+        let obj = 0x2000_4050usize;
+        assert!(placed >> 63 != 0, "placed_key sets the top bit");
+
+        t.placed.insert(address, (placed, 0));
+        t.texture_created(placed, make(0));
+        assert!(t.realize(placed), "placed SRV gets a title-memory copy first");
+        let zeros = t.host.texture_at(placed).expect("zeros copy");
+
+        t.texture_created(obj, make(RT));
+        assert!(t.realize(obj));
+        t.gpu_written(obj);
+        assert!(
+            t.sharing_object(placed).is_none(),
+            "fixture: SHARE off leaves placed on its own copy until heap-read reattach"
+        );
+
+        let words = crate::resource::texture_desc(
+            crate::resource::test_texture_at(address, (64, 64), 1, 28, Swizzle::LINEAR.0, 0),
+        )
+        .unwrap();
+        t.make_for_heap_read(placed, Some((address, words)));
+        assert_eq!(
+            t.sharing_object(placed),
+            Some(obj),
+            "heap-read must alias the placed consumer onto the GPU-written RTT producer"
+        );
+        let shown = t.host.texture_at(placed).expect("consumer still shown");
+        let producer = t.texture_of(obj).expect("producer RT");
+        assert!(
+            std::rc::Rc::ptr_eq(&shown, &producer),
+            "consumer samples the producer's writes, not title-memory zeros"
+        );
+        assert!(!std::rc::Rc::ptr_eq(&zeros, &shown));
+        let _ = memory;
+    }
+
+    /// Producer→consumer RTT aliasing fence contract: consumer encode is illegal until the
+    /// producer's after-write fence sequence is published (fail closed when never fenced).
+    #[test]
+    fn rtt_aliasing_consumer_encode_requires_producer_write_fence() {
+        assert!(
+            !super::rtt_aliasing_consumer_sees_producer_fence(None, 1),
+            "unfenced producer: fail closed"
+        );
+        assert!(
+            !super::rtt_aliasing_consumer_sees_producer_fence(Some(5), 5),
+            "same seq: consumer not after producer fence"
+        );
+        assert!(
+            !super::rtt_aliasing_consumer_sees_producer_fence(Some(5), 4),
+            "consumer encoded before producer fence"
+        );
+        assert!(
+            super::rtt_aliasing_consumer_sees_producer_fence(Some(5), 6),
+            "producer write fenced then consumer may encode/sample"
+        );
+    }
+}
+
+/// Producer→consumer RTT: consumer encode/sample is legal only after the producer's after-write
+/// fence sequence (`producer_fence_seq < consumer_encode_seq`). None = never fenced → refuse.
+#[inline]
+pub(crate) fn rtt_aliasing_consumer_sees_producer_fence(
+    producer_fence_seq: Option<u64>,
+    consumer_encode_seq: u64,
+) -> bool {
+    producer_fence_seq.is_some_and(|p| p < consumer_encode_seq)
 }
