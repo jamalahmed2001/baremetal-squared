@@ -5569,16 +5569,25 @@ impl Mtl4ClearedColorTracker {
         folded_idxs: &[usize],
     ) {
         if rp.draws.is_empty() {
+            // Only full-extent clears are forwardable; clipped co-binds leave outer texels live.
             for c in &rp.color {
                 if let Some(val) = c.clear {
-                    self.record_clear(c.texture, val);
+                    if parallel_submit::clear_covers_full_texture(rp, c.texture) {
+                        self.record_clear(c.texture, val);
+                    } else {
+                        self.invalidate_root(c.texture);
+                    }
                 }
             }
             for &ci in folded_idxs {
                 if let Pass::Render(clear) = &passes[ci] {
                     for c in &clear.color {
                         if let Some(val) = c.clear {
-                            self.record_clear(c.texture, val);
+                            if parallel_submit::clear_covers_full_texture(clear, c.texture) {
+                                self.record_clear(c.texture, val);
+                            } else {
+                                self.invalidate_root(c.texture);
+                            }
                         }
                     }
                 }
@@ -6050,7 +6059,13 @@ pub(super) fn build_mtl4_prepared_renders(
                                 if tbdr_elide {
                                     for c in &packed.color {
                                         if let Some(val) = c.clear {
-                                            cleared_colors.record_clear(c.texture, val);
+                                            if parallel_submit::clear_covers_full_texture(
+                                                &packed, c.texture,
+                                            ) {
+                                                cleared_colors.record_clear(c.texture, val);
+                                            } else {
+                                                cleared_colors.invalidate_root(c.texture);
+                                            }
                                         }
                                     }
                                 }
@@ -18125,13 +18140,13 @@ fn size3(t: [u32; 3]) -> MTLSize {
 /// A scissor's edges `[left, top, right, bottom]` clamped to a `(width, height)` target:
 /// columns to its width, rows to its height. The residency pass (`active_draw`) and the draw
 /// loop both use it, so a draw the loop issues always has its heaps made resident (#225).
-fn clamped_scissor([l, t, r, b]: [i32; 4], (tw, th): (usize, usize)) -> [usize; 4] {
+pub(super) fn clamped_scissor([l, t, r, b]: [i32; 4], (tw, th): (usize, usize)) -> [usize; 4] {
     let (w, h) = (tw as i32, th as i32);
     [l.clamp(0, w) as usize, t.clamp(0, h) as usize, r.clamp(0, w) as usize, b.clamp(0, h) as usize]
 }
 
 /// Whether a direct draw has a zero vertex, index, instance or mesh-group count.
-fn empty_draw(call: &DrawCall) -> bool {
+pub(super) fn empty_draw(call: &DrawCall) -> bool {
     match *call {
         DrawCall::Arrays { vertex_count, instance_count, .. } => {
             vertex_count == 0 || instance_count == 0

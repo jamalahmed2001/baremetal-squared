@@ -3184,8 +3184,131 @@ fn set_tbdr_load_elide_for_test(on: Option<bool>) {
 }
 
 static TBDR_LOADS_ELIDED: AtomicU64 = AtomicU64::new(0);
+/// Clears skipped for TBDR forward because Metal's render area was smaller than the texture
+/// (co-bound smaller attachment clips `LoadAction::Clear` — outer texels stay live).
+static TBDR_CLIPPED_CLEARS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Render passes whose load is Clear/DontCare but no draw scissor covers the full RT
+/// (hard-edged clear colour left in untouched regions — mechanisms (a)+(d)).
+static PARTIAL_CLEAR_COVERAGE: AtomicU64 = AtomicU64::new(0);
+/// Render passes whose load is Load but no draw scissor covers the full RT
+/// (prior contents show in holes — mechanism (a) alone).
+static PARTIAL_LOAD_COVERAGE: AtomicU64 = AtomicU64::new(0);
 
 const CLEARED_COLOR_CAP: usize = 16;
+
+/// Whether a pass's draws leave some of `rt_size` untouched (axis-aligned scissor/viewport).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PassRtCoverage {
+    /// At least one draw's scissor covers the full render target (or clear-only with no draws).
+    Full,
+    /// Every drawable scissor is strictly smaller than the RT (holes / wedges / tiles).
+    Partial,
+    /// No drawable coverage (empty or all draws statically skipped).
+    Empty,
+}
+
+/// Discriminate sharp-edged holes: Clear/DontCare + Partial → (d)/(a); Load + Partial → (a).
+#[inline]
+pub(super) fn note_pass_rt_coverage(coverage: PassRtCoverage, load_clears_or_discards: bool) {
+    match coverage {
+        PassRtCoverage::Partial if load_clears_or_discards => {
+            let n = PARTIAL_CLEAR_COVERAGE.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    partial_clear_coverage = n,
+                    partial_load_coverage =
+                        PARTIAL_LOAD_COVERAGE.load(AtomicOrdering::Relaxed),
+                    "metal: partial RT coverage after Clear/DontCare (sharp clear holes)"
+                );
+            }
+        }
+        PassRtCoverage::Partial => {
+            let n = PARTIAL_LOAD_COVERAGE.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    partial_load_coverage = n,
+                    partial_clear_coverage =
+                        PARTIAL_CLEAR_COVERAGE.load(AtomicOrdering::Relaxed),
+                    "metal: partial RT coverage after Load (prior contents in holes)"
+                );
+            }
+        }
+        PassRtCoverage::Full | PassRtCoverage::Empty => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn partial_clear_coverage_count() -> u64 {
+    PARTIAL_CLEAR_COVERAGE.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn partial_load_coverage_count() -> u64 {
+    PARTIAL_LOAD_COVERAGE.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn tbdr_clipped_clears_skipped_count() -> u64 {
+    TBDR_CLIPPED_CLEARS_SKIPPED.load(AtomicOrdering::Relaxed)
+}
+
+/// True when `tex` is fully covered by Metal's clear/discard render area for `rp`.
+#[inline]
+pub(super) fn clear_covers_full_texture(rp: &RenderPass<'_, Metal>, tex: &Texture) -> bool {
+    let area = render_pass_min_area(rp);
+    tex.meta.width == area.0 && tex.meta.height == area.1
+}
+
+/// Classify draw scissor/viewport coverage of `(rt_w, rt_h)` (None scissor → full target).
+pub(super) fn classify_pass_rt_coverage(
+    rp: &RenderPass<'_, Metal>,
+    rt_w: usize,
+    rt_h: usize,
+) -> PassRtCoverage {
+    if rt_w == 0 || rt_h == 0 {
+        return PassRtCoverage::Empty;
+    }
+    if rp.draws.is_empty() {
+        // Clear-only / discard-only: the load action itself covers the whole render area.
+        return PassRtCoverage::Full;
+    }
+    let mut any_drawable = false;
+    for d in &rp.draws {
+        if d.indirect.is_none() && empty_draw(&d.call) {
+            continue;
+        }
+        if d.pipeline.cull.is_none() {
+            continue;
+        }
+        let (sw, sh) = match d.state.scissor {
+            Some(s) => {
+                let [l, t, r, b] = clamped_scissor(s, (rt_w, rt_h));
+                (r.saturating_sub(l), b.saturating_sub(t))
+            }
+            None => match d.state.viewport {
+                Some(v) if v.width > 0.0 && v.height > 0.0 => {
+                    // Viewport alone does not clip colour loads; without a scissor Metal still
+                    // rasterizes only inside the viewport — treat as that rectangle's coverage.
+                    (v.width.ceil() as usize, v.height.ceil() as usize)
+                }
+                Some(_) => continue,
+                None => (rt_w, rt_h),
+            },
+        };
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+        any_drawable = true;
+        if sw >= rt_w && sh >= rt_h {
+            return PassRtCoverage::Full;
+        }
+    }
+    if any_drawable {
+        PassRtCoverage::Partial
+    } else {
+        PassRtCoverage::Empty
+    }
+}
 
 /// Exact Metal texture view clear colours still known for this CB (fail-closed TBDR load elision).
 #[derive(Default)]
@@ -3294,8 +3417,20 @@ fn tbdr_after_render_encoded(
     if rp.draws.is_empty() && merged_tail.is_empty() {
         for pass in std::iter::once(rp).chain(folded_clears.iter().copied()) {
             for c in &pass.color {
-                if let Some(val) = c.clear {
+                let Some(val) = c.clear else { continue };
+                // Co-bound smaller attachments clip Metal's clear to min(w,h); outer texels of a
+                // larger target stay live and must not be forwarded as a full-texture Clear.
+                if clear_covers_full_texture(pass, c.texture) {
                     cleared.record_clear(c.texture, val);
+                } else {
+                    let n = TBDR_CLIPPED_CLEARS_SKIPPED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            count = n,
+                            "metal: TBDR clipped clears not forwarded (outer texels stay live)"
+                        );
+                    }
+                    cleared.invalidate_root(c.texture);
                 }
             }
         }
@@ -5425,6 +5560,18 @@ fn encode_render_worker(
             rp.color[i].texture.tex.pixelFormat(),
             *val,
         ));
+    }
+    // Discriminate sharp-edged holes on the next run: Clear/DontCare+Partial vs Load+Partial.
+    {
+        let load_clears = rp.color.iter().enumerate().any(|(i, c)| {
+            c.clear.is_some()
+                || elide_clears.get(i).and_then(|e| e.as_ref()).is_some()
+                || (i < 8 && (rp.discard_color_mask & (1u8 << i)) != 0)
+        }) || folded_clears.iter().any(|c| c.color.iter().any(|a| a.clear.is_some()));
+        note_pass_rt_coverage(
+            classify_pass_rt_coverage(rp, rt_size.0, rt_size.1),
+            load_clears,
+        );
     }
     if drop_color_store && !rp.color.is_empty() {
         // SAFETY: index 0 is valid when `!rp.color.is_empty()`.
@@ -9767,6 +9914,112 @@ mod tbdr_load_elide_tests {
         );
 
         set_tbdr_load_elide_for_test(None);
+    }
+
+    /// Clipped Clear (large co-bound with smaller RT) must not forward as a full-texture Clear:
+    /// otherwise a later Load+partial draw would wipe outer texels that Metal never cleared.
+    #[test]
+    fn clipped_clear_pass_does_not_forward_tbdr_load_elide_onto_larger_target() {
+        set_tbdr_load_elide_for_test(Some(true));
+        let Ok(m) = Metal::new() else {
+            set_tbdr_load_elide_for_test(None);
+            return;
+        };
+        let mut ld = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        ld.render_target = true;
+        let large = m.create_texture(&ld).unwrap();
+        let small = rt_tex(&m); // 4x4
+        let pipe = test_pipe(&m);
+        let color = [0.0, 0.0, 0.2, 1.0];
+
+        let clipped_clear = RenderPass {
+            color: vec![
+                ColorTarget {
+                    texture: &large,
+                    clear: Some(color),
+                },
+                ColorTarget {
+                    texture: &small,
+                    clear: Some(color),
+                },
+            ],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        };
+        assert!(
+            !super::clear_covers_full_texture(&clipped_clear, &large),
+            "co-bound 4x4 clips Metal clear of 16x16"
+        );
+        assert!(super::clear_covers_full_texture(&clipped_clear, &small));
+
+        let skipped_before = super::tbdr_clipped_clears_skipped_count();
+        let mut cleared = ClearedColorTracker::default();
+        tbdr_after_render_encoded(&mut cleared, &clipped_clear, &[], &[]);
+        assert!(
+            super::tbdr_clipped_clears_skipped_count() > skipped_before,
+            "clipped clear must bump TBDR_CLIPPED_CLEARS_SKIPPED"
+        );
+
+        let load_large = load_pass(
+            &large,
+            vec![arrays_draw(&pipe, no_uav_access())],
+        );
+        let elide = tbdr_plan_elide_clears(&cleared, &load_large, &[]);
+        assert_eq!(
+            elide[0], None,
+            "clipped clear must not forward Load→Clear on the larger target"
+        );
+
+        // Full-extent clear of large alone still forwards (regression guard).
+        let mut cleared = ClearedColorTracker::default();
+        let full = clear_pass(&large, color);
+        tbdr_after_render_encoded(&mut cleared, &full, &[], &[]);
+        let elide = tbdr_plan_elide_clears(&cleared, &load_large, &[]);
+        assert_eq!(elide[0], Some(color), "full-extent clear must still forward");
+
+        set_tbdr_load_elide_for_test(None);
+    }
+
+    #[test]
+    fn pass_rt_coverage_classifies_full_partial_and_notes_clear_vs_load() {
+        let Ok(m) = Metal::new() else {
+            return;
+        };
+        let pipe = test_pipe(&m);
+        let tex = rt_tex(&m);
+        let full = load_pass(&tex, vec![arrays_draw(&pipe, no_uav_access())]);
+        assert_eq!(
+            super::classify_pass_rt_coverage(&full, 4, 4),
+            super::PassRtCoverage::Full
+        );
+
+        let mut partial_draw = arrays_draw(&pipe, no_uav_access());
+        partial_draw.state.scissor = Some([0, 0, 2, 2]);
+        let partial = load_pass(&tex, vec![partial_draw]);
+        assert_eq!(
+            super::classify_pass_rt_coverage(&partial, 4, 4),
+            super::PassRtCoverage::Partial
+        );
+
+        let clear_only = clear_pass(&tex, [0.0; 4]);
+        assert_eq!(
+            super::classify_pass_rt_coverage(&clear_only, 4, 4),
+            super::PassRtCoverage::Full,
+            "clear-only pass covers the whole render area via LoadAction"
+        );
+
+        let before_clear = super::partial_clear_coverage_count();
+        let before_load = super::partial_load_coverage_count();
+        super::note_pass_rt_coverage(super::PassRtCoverage::Partial, true);
+        super::note_pass_rt_coverage(super::PassRtCoverage::Partial, false);
+        assert_eq!(super::partial_clear_coverage_count(), before_clear + 1);
+        assert_eq!(super::partial_load_coverage_count(), before_load + 1);
+        // Genuinely full coverage must not bump either counter.
+        super::note_pass_rt_coverage(super::PassRtCoverage::Full, true);
+        assert_eq!(super::partial_clear_coverage_count(), before_clear + 1);
     }
 }
 
