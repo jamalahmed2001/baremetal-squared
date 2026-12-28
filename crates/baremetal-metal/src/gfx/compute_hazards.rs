@@ -3092,11 +3092,16 @@ fn plan_with_mode_scratch_inner<'d, 'r>(
     if dropped != 0 {
         frame_time::count(Metric::ComputeHazardBarriersDropped, dropped);
     }
-    // Unified title-barrier elision (`BAREMETAL_COMPUTE_DEP_BARRIERS`): run BEFORE the scope-
-    // narrowing loop using `compute_hazards::Wave` so `planned_scope`, `owed_tex_write`, and
-    // `resource_barriers` reflect the final merged waves across buffers and textures.
+    // DEP_BARRIERS or long CONCURRENT_RUN: elide proven-independent Title before scope narrowing.
     let dep_mode = if enabled {
-        title_dependency_mode()
+        let base = title_dependency_mode();
+        if base != DependencyMode::Off {
+            base
+        } else if crate::mtl4::metal_concurrent_run_applies(active.len()) {
+            DependencyMode::Elide
+        } else {
+            DependencyMode::Off
+        }
     } else {
         DependencyMode::Off
     };
@@ -23349,6 +23354,188 @@ mod tests {
         assert!(mtl4_barrier_needs_resource_alias(PlannedScope::Textures, Option::None, false));
         assert!(!mtl4_barrier_needs_resource_alias(PlannedScope::Buffers, Option::None, false));
         assert!(!mtl4_barrier_needs_resource_alias(PlannedScope::None, Option::None, false));
+    }
+
+    /// Long concurrent-run: independent Title barriers elide; dependent/unproven keep today's order.
+    #[test]
+    fn concurrent_run_elides_independent_title_keeps_dependent_unproven_switch_off_today() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
+                FORCE_DEPENDENCY_MODE.with(|c| c.set(Option::None));
+                set_compute_wave_dag_for_test(Option::None);
+            }
+        }
+        let _reset = Reset;
+        FORCE_DEPENDENCY_MODE.with(|c| c.set(Some(DependencyMode::Off)));
+        set_compute_wave_dag_for_test(Some(false));
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool_a, base_a) = metal.host_buffer(4096).unwrap();
+        let (pool_b, base_b) = metal.host_buffer(4096).unwrap();
+        let (pool_c, base_c) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 0, &pool_a, base_a, 64);
+        metal.write_buffer(&heap, 1, &pool_b, base_b, 64);
+        metal.write_buffer(&heap, 2, &pool_c, base_c, 64);
+        let resolve = pool_resolver(&[&pool_a, &pool_b, &pool_c]);
+
+        let w0 = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let w1 = [HeapRange {
+            start: 1,
+            end: 2,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let w2 = [HeapRange {
+            start: 2,
+            end: 3,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: false,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Three mutually disjoint writers with Title between them (N independent).
+        let independent = [
+            mk(&p1, &w0, BarrierBefore::None),
+            mk(&p2, &w1, BarrierBefore::Title),
+            mk(&p1, &w2, BarrierBefore::Title),
+        ];
+
+        // Switch-off: today's Title barriers stay.
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(0));
+        let (off, _) = plan_with_mode(
+            &metal,
+            &independent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(off.active[1].1, BarrierBefore::Title);
+        assert_eq!(off.active[2].1, BarrierBefore::Title);
+        assert_eq!(off.planned_scope[1], PlannedScope::Buffers);
+        assert_eq!(off.planned_scope[2], PlannedScope::Buffers);
+
+        // Concurrent-run (>=3): proven-independent Title barriers elide → PlannedScope::None.
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(3));
+        let (on, _) = plan_with_mode(
+            &metal,
+            &independent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(on.active[1].1, BarrierBefore::None);
+        assert_eq!(on.active[2].1, BarrierBefore::None);
+        assert_eq!(on.planned_scope[1], PlannedScope::None);
+        assert_eq!(on.planned_scope[2], PlannedScope::None);
+
+        // Dependent WAW pair keeps ordering.
+        let dependent = [
+            mk(&p1, &w0, BarrierBefore::None),
+            mk(&p2, &w0, BarrierBefore::Title),
+        ];
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(2));
+        let (dep, _) = plan_with_mode(
+            &metal,
+            &dependent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(dep.active[1].1.is_set(), "overlapping WAW must keep a barrier");
+
+        // Unproven (unresolved guest write): fail closed to today's barrier.
+        let mut unproven = [
+            mk(&p1, &w0, BarrierBefore::None),
+            mk(&p2, &w1, BarrierBefore::Title),
+        ];
+        heap.guest.set_resolved(
+            1,
+            crate::gfx::guest::UNKNOWN_SLOT.0,
+            crate::gfx::guest::UNKNOWN_SLOT.1,
+        );
+        unproven[1].heap_access.guest_descriptors = true;
+        let (unk, _) = plan_with_mode(
+            &metal,
+            &unproven,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert!(unk.active[1].1.is_set(), "unproven independence keeps today's barrier");
+
+        // Revert guard: switch-off matches the captured today snapshot.
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(0));
+        let (off2, _) = plan_with_mode(
+            &metal,
+            &independent,
+            true,
+            true,
+            DependencyMode::Off,
+            dispatch_unbounded_buffers,
+            &resolve,
+        );
+        assert_eq!(
+            off2.active.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            off.active.iter().map(|(_, b)| *b).collect::<Vec<_>>()
+        );
+        assert_eq!(off2.planned_scope, off.planned_scope);
     }
 
     /// Proven named-resource texture RAW narrows; unproven stays Full; switch-off matches today's emission.

@@ -637,7 +637,12 @@ impl Metal {
         // 2. Serial Coordinator: pre-plan all compute passes so workers never touch `Heap::guest`
         //    or `Metal::compute_pool_ranges` `RefCell`s.
         let batch_gates = compute_batch_gates();
-        let concurrent = concurrent_compute();
+        // Long passes: Serial→Concurrent (WinMac CONCURRENT_RUN); planner keeps real deps.
+        let concurrent = concurrent_compute()
+            || work.passes.iter().any(|p| match p {
+                Pass::Compute(d) => crate::mtl4::metal_concurrent_run_applies(d.len()),
+                _ => false,
+            });
         let buffer_barriers = compute_buffer_barriers(concurrent);
         let barriers_enabled = batch_gates || concurrent;
         let narrow_mode = narrow_barriers_mode();
@@ -2010,6 +2015,12 @@ fn emit_barrier_before_dispatch(idx: usize, barrier_before: bool, skip_leading: 
     barrier_before && !(skip_leading && idx == 0)
 }
 
+/// Concurrent encoder when base concurrent is on, or WinMac-shaped long-run threshold hits.
+#[inline]
+fn want_concurrent_compute(base_concurrent: bool, dispatch_count: usize) -> bool {
+    base_concurrent || crate::mtl4::metal_concurrent_run_applies(dispatch_count)
+}
+
 /// Whether `encode_compute_dispatches_into_ex` may substitute `memoryBarrierWithResources` for a
 /// scope barrier. When narrowing is explicitly off (`Mode::Off && !wave_narrow`) or in
 /// `Mode::Verify` (which must emit full `Buffers | Textures` scope), `RESOURCE_BARRIERS=1` must
@@ -2383,13 +2394,14 @@ fn encode_compute_planned_worker(
         return Ok(());
     }
     use compute_barriers::{ComputeBarriers, Mode};
-    let dispatch_type = if shared.concurrent {
+    let active = &planned.active;
+    let concurrent = want_concurrent_compute(shared.concurrent, active.len());
+    let dispatch_type = if concurrent {
         MTLDispatchType::Concurrent
     } else {
         MTLDispatchType::Serial
     };
-    let barriers_enabled = shared.batch_gates || shared.concurrent;
-    let active = &planned.active;
+    let barriers_enabled = shared.batch_gates || concurrent;
     let pass_buffer_only = barriers_enabled
         && !matches!(shared.narrow_mode, Mode::Off)
         && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
@@ -8312,6 +8324,37 @@ mod render_pass_merge_tests {
         assert!(
             !super::emit_barrier_before_dispatch(0, false, true),
             "no barrier_before → never emit"
+        );
+    }
+
+    #[test]
+    fn concurrent_run_upgrades_serial_encoder_for_long_dispatch_run() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::mtl4::set_metal_concurrent_run_for_test(Option::None);
+            }
+        }
+        let _reset = Reset;
+
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(0));
+        assert!(
+            !super::want_concurrent_compute(false, 256),
+            "switch-off keeps Serial when base concurrent is off"
+        );
+        assert!(
+            super::want_concurrent_compute(true, 1),
+            "base concurrent stays Concurrent regardless of run length"
+        );
+
+        crate::mtl4::set_metal_concurrent_run_for_test(Some(128));
+        assert!(
+            !super::want_concurrent_compute(false, 127),
+            "short serial run stays Serial"
+        );
+        assert!(
+            super::want_concurrent_compute(false, 128),
+            "long run upgrades Serial→Concurrent like WinMac CONCURRENT_RUN"
         );
     }
 
