@@ -5395,6 +5395,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let pools = self.host.memory();
         let mut remaining = Vec::new();
         let mut read = Vec::new();
+        let mut first_baked = Vec::new();
         if self.probe_buf.len() < CHUNK {
             self.probe_buf.resize(CHUNK, 0);
         }
@@ -5677,10 +5678,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.barrier_mapped.remove(&key);
             t.parts = subresource::Record::after(fresh_parts, hash, true);
             t.last = Some(hash);
+            let first_upload = t.uploads == 0;
             t.uploads += 1;
             self.stats.detiles += 1;
             if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                 t.uploaded_mips = if blank { 0 } else { t.uploaded_mips | detiled_mips };
+            }
+            if first_upload {
+                first_baked.push(key);
             }
             if (t.is_glyph_cache() || t.is_blank_glyph_cache()) && !self.glyph_keys.contains(&key) {
                 self.glyph_keys.push(key);
@@ -5710,6 +5715,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             });
         }
+        #[cfg(target_os = "macos")]
+        if bake::bake_hide_unbaked() && switch::on(switch::REMIRROR) {
+            for key in first_baked {
+                self.host.remirror_shown(key);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = first_baked;
         remaining
     }
 
@@ -5774,6 +5787,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let started = std::time::Instant::now();
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
+        let mut first_baked = Vec::new();
         for r in prepared.ready {
             cost.textures += 1;
             cost.bytes += r.bytes as u64;
@@ -5880,12 +5894,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_mapped.remove(&key);
             t.parts = subresource::Record::after(r.parts, r.hash, detiled.is_ok());
             t.last = Some(r.hash);
+            let first_upload = t.uploads == 0;
             match detiled {
                 Ok(()) => {
                     t.uploads += 1;
                     stats.detiles += 1;
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
+                    }
+                    if first_upload {
+                        first_baked.push(key);
                     }
                 }
                 Err(e) => {
@@ -5900,6 +5918,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 read.push((key, entry, r.hash, r.unreadable));
             }
         }
+        // Under bake-hide, restore slots moved to `gone` once texels are on the host.
+        #[cfg(target_os = "macos")]
+        if bake::bake_hide_unbaked() && switch::on(switch::REMIRROR) {
+            for key in first_baked {
+                host.remirror_shown(key);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = first_baked;
         let pools = host.memory();
         watch(|w| {
             for (key, entry, hash, unreadable) in read {
@@ -6233,10 +6260,12 @@ impl Title<baremetal_metal::metal::Metal> {
             shared,
             ..
         } = self;
+        let mut first_baked = Vec::new();
         for u in pending.uploads {
             let Some(t) = textures.get_mut(&u.key).filter(|t| t.serial == u.serial && !t.kept_from_memory()) else {
                 continue;
             };
+            let first_upload = t.uploads == 0;
             apply_uploaded_metadata(
                 t,
                 barrier_mapped,
@@ -6260,6 +6289,15 @@ impl Title<baremetal_metal::metal::Metal> {
                     comparison: u.comparison,
                 },
             );
+            if first_upload && t.uploads > 0 {
+                first_baked.push(u.key);
+            }
+        }
+        // Under bake-hide, restore slots moved to `gone` once texels are on the host.
+        if bake::bake_hide_unbaked() && switch::on(switch::REMIRROR) {
+            for key in first_baked {
+                host.remirror_shown(key);
+            }
         }
         let pools = host.memory();
         flush_read_watch(&pools, pending.read);
