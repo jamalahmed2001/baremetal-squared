@@ -157,6 +157,7 @@ thread_local! {
     static FORCE_MTL4_HOIST_RENDER_GATES: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_RENDER_DISJOINT_DEFER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_INLINE_COLOR_CLEARS: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_ALIAS_VISIBILITY: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -198,6 +199,11 @@ pub(crate) fn set_mtl4_render_disjoint_defer_for_test(on: Option<bool>) {
 #[allow(dead_code)]
 pub(crate) fn set_mtl4_inline_color_clears_for_test(on: Option<bool>) {
     FORCE_MTL4_INLINE_COLOR_CLEARS.with(|c| c.set(on));
+}
+
+#[cfg(test)]
+pub(crate) fn set_mtl4_alias_visibility_for_test(on: Option<bool>) {
+    FORCE_MTL4_ALIAS_VISIBILITY.with(|c| c.set(on));
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -494,6 +500,44 @@ pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
     });
     ov.unwrap_or(false)
 }
+
+/// Cached queue/intra visibility masks resolved once from `BAREMETAL_MTL4_ALIAS_VISIBILITY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AliasVisMasks {
+    queue: u64,
+    intra: u64,
+}
+
+const DEVICE_ONLY_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
+const DEVICE_ALIAS_VIS: u64 =
+    (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
+
+fn alias_vis_masks_for(on: bool) -> AliasVisMasks {
+    let vis = if on { DEVICE_ALIAS_VIS } else { DEVICE_ONLY_VIS };
+    AliasVisMasks {
+        queue: vis,
+        intra: vis,
+    }
+}
+
+#[cfg(test)]
+static ALIAS_VIS_MASKS_INITS: AtomicUsize = AtomicUsize::new(0);
+
+/// `BAREMETAL_MTL4_ALIAS_VISIBILITY=1`: queue + intra-buffer barriers also use ResourceAlias
+/// (WinMac ON). Default OFF (Device-only); family-9 GPU hangs reported with it on.
+fn alias_vis_masks() -> AliasVisMasks {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_ALIAS_VISIBILITY.with(|c| c.get()) {
+        return alias_vis_masks_for(on);
+    }
+    static MASKS: OnceLock<AliasVisMasks> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        #[cfg(test)]
+        ALIAS_VIS_MASKS_INITS.fetch_add(1, Ordering::Relaxed);
+        alias_vis_masks_for(std::env::var("BAREMETAL_MTL4_ALIAS_VISIBILITY").as_deref() == Ok("1"))
+    })
+}
+
 
 /// `BAREMETAL_MTL4_HOIST_RENDER_GATES`: hoist indirect render-pass `gates_pso` dispatches across
 /// consecutive UAV-free `Pass::Render` runs into ONE compute encoder + ONE barrier.
@@ -3900,20 +3944,24 @@ impl Mtl4Queue {
         }
     }
 
-    /// Queue barrier visibility mask (`Device`-only, matching 0-fault `v21`/`89d83199e`).
-    /// Real heap/VA aliasing transitions use `ALIASING_BARRIER_VIS` (`barrier_after_queue_aliasing`).
-    pub(crate) const QUEUE_BARRIER_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
+    /// Queue barrier visibility (`Device`-only by default; `BAREMETAL_MTL4_ALIAS_VISIBILITY=1`
+    /// adds `ResourceAlias`). Real heap/VA aliasing uses `ALIASING_BARRIER_VIS`.
+    #[inline]
+    pub(crate) fn queue_barrier_vis() -> u64 {
+        alias_vis_masks().queue
+    }
 
     /// Aliasing visibility mask (`Device | ResourceAlias`) for aliased heap VA transitions,
     /// Texture-L1 flushes, overlapping CPU-visible blits, and cross-encoder/CB barriers.
-    pub(crate) const ALIASING_BARRIER_VIS: u64 =
-        (MTL4VisibilityOptions::Device.0 | MTL4VisibilityOptions::ResourceAlias.0) as u64;
+    pub(crate) const ALIASING_BARRIER_VIS: u64 = DEVICE_ALIAS_VIS;
 
-    /// Device-only visibility mask reserved strictly for intra-encoder non-aliasing
-    /// `PlannedScope::Buffers` compute barriers (`barrier_stages`).
-    pub(crate) const INTRA_BUFFER_BARRIER_VIS: u64 = MTL4VisibilityOptions::Device.0 as u64;
+    /// Intra-encoder non-aliasing buffer barrier visibility (same switch as `queue_barrier_vis`).
+    #[inline]
+    pub(crate) fn intra_buffer_barrier_vis() -> u64 {
+        alias_vis_masks().intra
+    }
 
-    /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue` (`Device | ResourceAlias`).
+    /// Consumer barrier against prior encoders/CBs on the same `MTL4CommandQueue`.
     pub(crate) fn barrier_after_queue(
         enc: *mut c_void,
         after_queue_stages: u64,
@@ -3924,7 +3972,7 @@ impl Mtl4Queue {
                 enc,
                 after_queue_stages,
                 before_stages,
-                Self::QUEUE_BARRIER_VIS,
+                Self::queue_barrier_vis(),
             );
         }
     }
@@ -3946,7 +3994,7 @@ impl Mtl4Queue {
     }
 
     /// Producer barrier ordering all work up to `after_stages` before subsequent encoders'
-    /// `before_queue_stages` with Device-only visibility (non-aliasing standalone textures).
+    /// `before_queue_stages` (non-aliasing standalone textures; respects alias-visibility switch).
     pub(crate) fn barrier_producer(
         enc: *mut c_void,
         after_stages: u64,
@@ -3957,7 +4005,7 @@ impl Mtl4Queue {
                 enc,
                 after_stages,
                 before_queue_stages,
-                Self::INTRA_BUFFER_BARRIER_VIS,
+                Self::intra_buffer_barrier_vis(),
             );
         }
     }
@@ -3979,15 +4027,15 @@ impl Mtl4Queue {
         }
     }
 
-    /// Stage-accurate intra-encoder barrier (`barrierAfterEncoderStages` + Device-only visibility,
-    /// reserved strictly for non-aliasing `PlannedScope::Buffers` compute barriers and gate output).
+    /// Stage-accurate intra-encoder barrier (`barrierAfterEncoderStages`, non-aliasing
+    /// `PlannedScope::Buffers` / gate output; respects alias-visibility switch).
     pub(crate) fn barrier_stages(enc: *mut c_void, after_stages: u64, before_stages: u64) {
         unsafe {
             bm_mtl4_enc_barrier(
                 enc,
                 after_stages,
                 before_stages,
-                Self::INTRA_BUFFER_BARRIER_VIS,
+                Self::intra_buffer_barrier_vis(),
             );
         }
     }
@@ -7042,6 +7090,71 @@ mod tests {
     }
 
     #[test]
+    fn mtl4_alias_visibility_switch_masks_and_once_lock() {
+        // Pure mask builder: unset/off → Device-only; on → Device | ResourceAlias.
+        let off = alias_vis_masks_for(false);
+        assert_eq!(off.queue, DEVICE_ONLY_VIS);
+        assert_eq!(off.intra, DEVICE_ONLY_VIS);
+        assert_eq!(
+            off.queue & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            0
+        );
+        assert_eq!(
+            off.intra & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            0
+        );
+        let on = alias_vis_masks_for(true);
+        assert_eq!(on.queue, DEVICE_ALIAS_VIS);
+        assert_eq!(on.intra, DEVICE_ALIAS_VIS);
+        assert_ne!(
+            on.queue & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            0
+        );
+        assert_ne!(
+            on.intra & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            0
+        );
+
+        struct AliasVisReset;
+        impl Drop for AliasVisReset {
+            fn drop(&mut self) {
+                set_mtl4_alias_visibility_for_test(None);
+            }
+        }
+        let _reset = AliasVisReset;
+
+        // Live getters follow the switch (FORCE path; does not touch OnceLock).
+        set_mtl4_alias_visibility_for_test(Some(false));
+        assert_eq!(Mtl4Queue::queue_barrier_vis(), DEVICE_ONLY_VIS);
+        assert_eq!(Mtl4Queue::intra_buffer_barrier_vis(), DEVICE_ONLY_VIS);
+        set_mtl4_alias_visibility_for_test(Some(true));
+        assert_eq!(Mtl4Queue::queue_barrier_vis(), DEVICE_ALIAS_VIS);
+        assert_eq!(Mtl4Queue::intra_buffer_barrier_vis(), DEVICE_ALIAS_VIS);
+
+        // OnceLock path: FORCE cleared → env resolved at most once across many calls.
+        set_mtl4_alias_visibility_for_test(None);
+        let before = ALIAS_VIS_MASKS_INITS.load(Ordering::Relaxed);
+        let m1 = alias_vis_masks();
+        let m2 = alias_vis_masks();
+        let _ = Mtl4Queue::queue_barrier_vis();
+        let _ = Mtl4Queue::intra_buffer_barrier_vis();
+        let after = ALIAS_VIS_MASKS_INITS.load(Ordering::Relaxed);
+        assert_eq!(m1, m2, "cached masks must be stable");
+        assert!(
+            after - before <= 1,
+            "BAREMETAL_MTL4_ALIAS_VISIBILITY must resolve once, not per barrier"
+        );
+        assert_eq!(
+            ALIAS_VIS_MASKS_INITS.load(Ordering::Relaxed),
+            after,
+            "further barrier-vis reads must not re-init"
+        );
+        // Default env (unset) is Device-only fail-closed.
+        assert_eq!(m1.queue, DEVICE_ONLY_VIS);
+        assert_eq!(m1.intra, DEVICE_ONLY_VIS);
+    }
+
+    #[test]
     fn mtl4_barrier_visibility_resource_alias_contract_and_intra_buffer_device_only() {
         use crate::backend::ComputeBackend as _;
         use crate::resources::{
@@ -7049,12 +7162,21 @@ mod tests {
             RenderPass, ResourceBackend as _, TextureDesc,
         };
 
-        // 1. Visibility masks: non-aliasing queue/intra barriers use `Device`-only (v764c 0-fault
-        //    baseline), while aliasing barriers (`ALIASING_BARRIER_VIS`) include `Device | ResourceAlias`.
+        struct AliasVisReset;
+        impl Drop for AliasVisReset {
+            fn drop(&mut self) {
+                set_mtl4_alias_visibility_for_test(None);
+            }
+        }
+        let _alias_vis_reset = AliasVisReset;
+
+        // 1. Default (switch unset/off): queue/intra barriers are Device-only (v764c 0-fault
+        //    baseline). Aliasing barriers always include Device | ResourceAlias.
+        set_mtl4_alias_visibility_for_test(Some(false));
         assert_eq!(
-            Mtl4Queue::QUEUE_BARRIER_VIS,
+            Mtl4Queue::queue_barrier_vis(),
             MTL4VisibilityOptions::Device.0 as u64,
-            "barrier_after_queue must use Device-only visibility"
+            "barrier_after_queue default must be Device-only visibility"
         );
         assert_eq!(
             Mtl4Queue::ALIASING_BARRIER_VIS,
@@ -7062,15 +7184,43 @@ mod tests {
             "aliasing barriers must include Device | ResourceAlias"
         );
         assert_eq!(
-            Mtl4Queue::INTRA_BUFFER_BARRIER_VIS,
+            Mtl4Queue::intra_buffer_barrier_vis(),
             MTL4VisibilityOptions::Device.0 as u64,
-            "intra-encoder non-aliasing buffer barriers must use Device-only visibility"
+            "intra-encoder non-aliasing buffer barriers default must be Device-only"
         );
         assert_eq!(
-            Mtl4Queue::INTRA_BUFFER_BARRIER_VIS & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
+            Mtl4Queue::intra_buffer_barrier_vis()
+                & (MTL4VisibilityOptions::ResourceAlias.0 as u64),
             0,
-            "intra-encoder non-aliasing buffer barriers must not include ResourceAlias"
+            "intra-encoder non-aliasing buffer barriers must not include ResourceAlias by default"
         );
+
+        // Switch on: both queue and intra masks include ResourceAlias (WinMac ON behaviour).
+        set_mtl4_alias_visibility_for_test(Some(true));
+        let alias_bit = MTL4VisibilityOptions::ResourceAlias.0 as u64;
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis() & alias_bit,
+            alias_bit,
+            "BAREMETAL_MTL4_ALIAS_VISIBILITY=1: queue barriers must include ResourceAlias"
+        );
+        assert_eq!(
+            Mtl4Queue::intra_buffer_barrier_vis() & alias_bit,
+            alias_bit,
+            "BAREMETAL_MTL4_ALIAS_VISIBILITY=1: intra barriers must include ResourceAlias"
+        );
+        assert_eq!(
+            Mtl4Queue::queue_barrier_vis(),
+            DEVICE_ALIAS_VIS,
+            "switch-on queue mask must be Device | ResourceAlias"
+        );
+        assert_eq!(
+            Mtl4Queue::intra_buffer_barrier_vis(),
+            DEVICE_ALIAS_VIS,
+            "switch-on intra mask must be Device | ResourceAlias"
+        );
+
+        // Restore default for the GPU exercise below.
+        set_mtl4_alias_visibility_for_test(Some(false));
         assert_eq!(
             STAGE_RENDER_ALL & STAGE_TILE,
             0,
