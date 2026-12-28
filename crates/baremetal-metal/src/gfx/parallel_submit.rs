@@ -1218,14 +1218,15 @@ fn encode_piece_passes<'p>(
                         .is_some_and(|d| d.clear_stencil.is_some()),
                     false,
                 );
-                if is_noop && !rp.barrier_before {
-                    // Keep pending_barrier for a later real pass; no PassesRender count.
+                if should_elide_proven_empty_render(is_noop, rp.barrier_before, true) {
+                    note_empty_render_elided();
                     Ok(())
                 } else if is_noop
                     && should_elide_noop_barrier_render(rp, passes, n, range.end)
                 {
                     // Defer barrier_before to the next pass; skip empty MTLRenderCommandEncoder.
                     pending_barrier = true;
+                    note_empty_render_elided();
                     Ok(())
                 } else {
                     pending_barrier = false;
@@ -1395,17 +1396,48 @@ fn encode_piece_passes<'p>(
             }
             Pass::Blit(ops) => {
                 pending_barrier = false;
-                if tbdr_elide {
-                    cleared_colors.clear_all();
-                }
-                if let Some(Some(prep)) = ambient_passes.get(n) {
+                if is_empty_blit_pass(ops) {
+                    // Proven empty: no encoder / PassesBlit / TBDR wipe (wrote nothing).
+                    let mut end = n + 1;
+                    while end < range.end {
+                        match &passes[end] {
+                            Pass::Blit(next) if is_empty_blit_pass(next) => {
+                                compute_barriers::order_before_pass(
+                                    order_ref,
+                                    &passes[end],
+                                    &mut wave,
+                                );
+                                end += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    for _ in n..end {
+                        note_empty_blit_elided();
+                    }
+                    if end > n + 1 {
+                        note_blit_passes_coalesced((end - n - 1) as u64);
+                    }
+                    consumed = end - n;
+                    wave.has_render = false;
+                    Ok(())
+                } else if let Some(Some(prep)) = ambient_passes.get(n) {
+                    if tbdr_elide {
+                        cleared_colors.clear_all();
+                    }
                     prep.encode(cb, order_ref, None)
                 } else {
+                    if tbdr_elide {
+                        cleared_colors.clear_all();
+                    }
                     let merge_end =
                         blit_merge_run_end_ambient(passes, ambient_passes, n, range.end, merge_blits);
                     consumed = merge_end - n;
                     for i in n + 1..merge_end {
                         compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                    }
+                    if consumed > 1 {
+                        note_blit_passes_coalesced((consumed - 1) as u64);
                     }
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
                     if consumed == 1 {
@@ -2806,7 +2838,8 @@ pub(super) fn set_clear_fold_for_test(on: Option<bool>) {
     TEST_CLEAR_FOLD.with(|c| c.set(on));
 }
 
-/// `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1` (default off): skip empty 0-draw passes with no clears/resolve.
+/// `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1` (default off): barrier-noop + `encode_render_worker` only.
+/// Non-barrier proven-empty renders always elide in the encode loops (qfo fail-closed).
 #[inline]
 fn elide_noop_render_pass_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2817,6 +2850,59 @@ fn elide_noop_render_pass_enabled() -> bool {
         return override_on;
     }
     env_on
+}
+
+/// Counters moved by proven-empty elision (frame_time / tests).
+static EMPTY_RENDER_ELIDED: AtomicU64 = AtomicU64::new(0);
+static EMPTY_BLIT_ELIDED: AtomicU64 = AtomicU64::new(0);
+static BLIT_PASSES_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_empty_render_elided() {
+    EMPTY_RENDER_ELIDED.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_empty_blit_elided() {
+    EMPTY_BLIT_ELIDED.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_blit_passes_coalesced(extra_passes: u64) {
+    if extra_passes > 0 {
+        BLIT_PASSES_COALESCED.fetch_add(extra_passes, AtomicOrdering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn empty_render_elided_count() -> u64 {
+    EMPTY_RENDER_ELIDED.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn empty_blit_elided_count() -> u64 {
+    EMPTY_BLIT_ELIDED.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn blit_passes_coalesced_count() -> u64 {
+    BLIT_PASSES_COALESCED.load(AtomicOrdering::Relaxed)
+}
+
+/// True when a blit pass encodes zero Metal work (no ops, or only zero-len / redundant copies).
+#[inline]
+pub(crate) fn is_empty_blit_pass(ops: &[BlitOp<'_, Metal>]) -> bool {
+    super::copy_back::blit_ops_needing_encoder(ops) == 0
+}
+
+/// Pure decision: skip a proven-empty non-barrier render (unit-tested).
+#[inline]
+pub(crate) fn should_elide_proven_empty_render(
+    is_noop: bool,
+    barrier_before: bool,
+    qfo_allows_elide: bool,
+) -> bool {
+    is_noop && !barrier_before && qfo_allows_elide
 }
 
 #[cfg(test)]
@@ -3724,6 +3810,19 @@ fn collect_blit_ops<'a>(
         }
     }
     out
+}
+
+/// Hazard-free consecutive `Pass::Blit` run end for MTL4 coalesce (always merges when safe).
+pub(crate) fn blit_coalesce_run_end(passes: &[Pass<'_, Metal>], start: usize) -> usize {
+    blit_merge_run_end(passes, &[], start, passes.len(), true)
+}
+
+pub(crate) fn collect_blit_ops_public<'a>(
+    passes: &[Pass<'a, Metal>],
+    start: usize,
+    end: usize,
+) -> Vec<BlitOp<'a, Metal>> {
+    collect_blit_ops(passes, start, end)
 }
 
 fn opt_cb_stores_enabled() -> bool {
@@ -5276,19 +5375,23 @@ fn encode_render_worker(
 ) -> Result<(), String> {
     // Non-barrier noops only; barrier_before noops elide in encode_piece_passes (fail-closed).
     if elide_noop_render_pass_enabled()
-        && !rp.barrier_before
         && folded_clears.is_empty()
         && merged_tail.is_empty()
-        && is_noop_empty_render_pass(
-            rp.draws.len(),
-            rp.color.iter().any(|c| c.clear.is_some()),
-            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
-            rp.depth
-                .as_ref()
-                .is_some_and(|d| d.clear_stencil.is_some()),
-            false, // ColorTarget has no resolve attachment today
+        && should_elide_proven_empty_render(
+            is_noop_empty_render_pass(
+                rp.draws.len(),
+                rp.color.iter().any(|c| c.clear.is_some()),
+                rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                rp.depth
+                    .as_ref()
+                    .is_some_and(|d| d.clear_stencil.is_some()),
+                false, // ColorTarget has no resolve attachment today
+            ),
+            rp.barrier_before,
+            true,
         )
     {
+        note_empty_render_elided();
         return Ok(());
     }
     let Some((desc, rt_size, targetless)) =
@@ -5451,7 +5554,10 @@ fn encode_render_worker(
 
 #[cfg(test)]
 mod blit_merge_tests {
-    use super::{blit_merge_run_end, collect_blit_ops, copy_blit_op, Buffer, Metal};
+    use super::{
+        blit_coalesce_run_end, blit_merge_run_end, collect_blit_ops, copy_blit_op, is_empty_blit_pass,
+        Buffer, Metal,
+    };
     use baremetal_backend::backend::ComputeBackend as _;
     use baremetal_backend::resources::{BlitOp, Pass};
 
@@ -5480,6 +5586,22 @@ mod blit_merge_tests {
         );
         assert_eq!(blit_merge_run_end(&passes, &ambient, 1, passes.len(), true), 3);
         assert_eq!(blit_merge_run_end(&passes, &ambient, 2, passes.len(), true), 3);
+    }
+
+    #[test]
+    fn empty_blit_passes_coalesce_and_hazard_keeps_separate_encoders() {
+        assert!(is_empty_blit_pass(&[]));
+        let empties = [empty_blit(), empty_blit(), empty_blit()];
+        assert_eq!(
+            blit_coalesce_run_end(&empties, 0),
+            3,
+            "MTL4 blit coalesce merges proven-empty hazard-free passes"
+        );
+        assert_eq!(
+            blit_merge_run_end(&empties, &[false; 3], 0, empties.len(), false),
+            1,
+            "MERGE_BLITS off stays one pass (byte for byte)"
+        );
     }
 
     #[test]
@@ -5798,7 +5920,9 @@ mod tests {
 
 #[cfg(test)]
 mod noop_render_pass_tests {
-    use super::is_noop_empty_render_pass;
+    use super::{
+        is_empty_blit_pass, is_noop_empty_render_pass, should_elide_proven_empty_render,
+    };
 
     #[test]
     fn zero_draws_no_clears_no_resolve_is_noop() {
@@ -5827,6 +5951,28 @@ mod noop_render_pass_tests {
 
     #[test]
     fn one_draw_is_not_noop() {
+        assert!(!is_noop_empty_render_pass(1, false, false, false, false));
+    }
+
+    #[test]
+    fn proven_empty_render_elides_unproven_and_one_draw_do_not() {
+        assert!(
+            should_elide_proven_empty_render(true, false, true),
+            "0-draw/no-clear/no-barrier must elide"
+        );
+        assert!(
+            !should_elide_proven_empty_render(true, true, true),
+            "barrier_before empty keeps today's encode unless barrier-elide switch"
+        );
+        assert!(
+            !should_elide_proven_empty_render(false, false, true),
+            "one-draw / clear pass is not proven empty"
+        );
+        assert!(
+            !should_elide_proven_empty_render(true, false, false),
+            "qfo fail-closed keeps today's encode"
+        );
+        assert!(is_empty_blit_pass(&[]), "empty blit ops are proven empty");
         assert!(!is_noop_empty_render_pass(1, false, false, false, false));
     }
 }
