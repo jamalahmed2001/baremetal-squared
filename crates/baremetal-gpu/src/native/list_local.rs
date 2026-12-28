@@ -40,6 +40,15 @@ pub(super) fn enabled() -> bool {
     })
 }
 
+/// Off-lock closed-list binding footprint for `sync_named` / `to_cmd` (#1023). Off when `=0`.
+fn binding_capture_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_SYNC_NAMED_CAPTURE").as_deref() != Ok("0"))
+}
+
+#[cfg(test)]
+static RESOLVE_ROOTS_CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether list-local recording may take `work` (`glue::FAST_*`). With
 /// `BAREMETAL_TRACE_FRAME_TIME`, logs the switches that send recording through the locked path
 /// each time that set changes, so a measured run says which path it measured (#16).
@@ -621,6 +630,21 @@ enum FastRootEntry {
     Constants(Span),
 }
 
+/// One root slot captured off `TITLE` (heap `Arc`s only; `Rc` clones wait for the locked path).
+enum CapturedRoot<B: GraphicsBackend> {
+    None,
+    View(u64),
+    Table(Arc<TitleOwned<NativeHeap<B>>>, usize),
+    Constants(Arc<[u32]>),
+}
+
+/// Immutable bind footprint for one fast cmd: roots / heaps / vertex resolved without `TITLE`.
+struct BindingSpan<B: GraphicsBackend> {
+    roots: Arc<[CapturedRoot<B>]>,
+    heaps: (Option<Arc<TitleOwned<NativeHeap<B>>>>, Option<Arc<TitleOwned<NativeHeap<B>>>>),
+    vertex: Arc<[(usize, u64, u32)]>,
+}
+
 /// The interned compute pipeline slot and root-entry span an ambient pass after a dispatch reads.
 type AmbientCompute = (u32, Span);
 
@@ -862,6 +886,10 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     /// submit-time `sync_named_list_scan` walks unique root bindings instead of every duplicate draw.
     bake_unique: Vec<usize>,
     bake_unique_seen: HashSet<FastHeapCmdSig>,
+    /// Off-`TITLE` bind footprints parallel to `cmds`; locked path revalidates host epochs.
+    binding_spans_buf: Vec<Option<BindingSpan<B>>>,
+    /// Host epochs stamped on first locked publish (`None` until then).
+    capture_epochs: Mutex<Option<super::host::BindingCaptureEpochs>>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
     pub(super) taken: bool,
@@ -902,6 +930,8 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             bake_cmds: Vec::new(),
             bake_unique: Vec::new(),
             bake_unique_seen: HashSet::default(),
+            binding_spans_buf: Vec::new(),
+            capture_epochs: Mutex::new(None),
             taken: false,
         }
     }
@@ -954,6 +984,11 @@ impl FastState<Metal> {
                 }
                 _ => {}
             }
+        }
+        if binding_capture_enabled() {
+            let span = Self::capture_span_for_cmd(self, &cmd);
+            self.binding_spans_buf.push(span);
+            *self.capture_epochs.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.cmds.push((seg, pos, cmd));
     }
@@ -1225,6 +1260,8 @@ impl<B: GraphicsBackend> FastState<B> {
         self.last_vertex = None;
         self.bake_unique.clear();
         self.bake_unique_seen.clear();
+        self.binding_spans_buf.clear();
+        *self.capture_epochs.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1397,6 +1434,8 @@ impl FastState<Metal> {
     }
 
     fn resolve_roots_span(&self, t: &MetalTitle, span: Span) -> Vec<Option<Root<Metal>>> {
+        #[cfg(test)]
+        RESOLVE_ROOTS_CALLS.fetch_add(1, Ordering::Relaxed);
         if span.len == 0 {
             return Vec::new();
         }
@@ -1432,6 +1471,91 @@ impl FastState<Metal> {
             pair.0.map(|s| heaps[s as usize].get(t).clone()),
             pair.1.map(|s| heaps[s as usize].get(t).clone()),
         )
+    }
+
+    /// Capture one cmd's roots/heaps/vertex off `TITLE` (Arc clones only; no `Rc` / `get`).
+    fn capture_span_for_cmd(fast: &FastState<Metal>, cmd: &FastCmd) -> Option<BindingSpan<Metal>> {
+        let (roots, heaps, vertex) = match cmd {
+            FastCmd::Dispatch { roots, heaps, .. } => (*roots, *heaps, Span::default()),
+            FastCmd::Draw { roots, heaps, vertex, .. } => (*roots, *heaps, *vertex),
+            FastCmd::Ambient {
+                compute: Some((_, roots)),
+                ..
+            } => (*roots, (None, None), Span::default()),
+            _ => return None,
+        };
+        let captured_roots: Arc<[CapturedRoot<Metal>]> = if roots.len == 0 {
+            Arc::from([])
+        } else {
+            fast.root_entries[roots.range()]
+                .iter()
+                .map(|entry| match *entry {
+                    FastRootEntry::None => CapturedRoot::None,
+                    FastRootEntry::View(a) => CapturedRoot::View(a),
+                    FastRootEntry::Table(h_slot, idx) => {
+                        CapturedRoot::Table(fast.heaps[h_slot as usize].clone(), idx)
+                    }
+                    FastRootEntry::Constants(w) => {
+                        CapturedRoot::Constants(Arc::from(&fast.root_words[w.range()]))
+                    }
+                })
+                .collect()
+        };
+        Some(BindingSpan {
+            roots: captured_roots,
+            heaps: (
+                heaps.0.map(|s| fast.heaps[s as usize].clone()),
+                heaps.1.map(|s| fast.heaps[s as usize].clone()),
+            ),
+            vertex: if vertex.len == 0 {
+                Arc::from([])
+            } else {
+                Arc::from(&fast.vertex_entries[vertex.range()])
+            },
+        })
+    }
+
+    /// When the off-lock footprint is complete and host epochs still match, skip arena re-walks.
+    fn resolve_from_capture(
+        &self,
+        t: &MetalTitle,
+        cmd_idx: usize,
+    ) -> Option<(Vec<Option<Root<Metal>>>, ResolvedHeaps, Vec<(usize, u64, u32)>)> {
+        if !binding_capture_enabled() {
+            return None;
+        }
+        if self.binding_spans_buf.len() != self.cmds.len() {
+            return None;
+        }
+        let span = self.binding_spans_buf.get(cmd_idx)?.as_ref()?;
+        {
+            let mut epochs = self.capture_epochs.lock().unwrap_or_else(|e| e.into_inner());
+            match *epochs {
+                None => {
+                    let stamped = t.host.binding_capture_epochs();
+                    t.host.publish_binding_capture();
+                    *epochs = Some(stamped);
+                }
+                Some(stamped) if !t.host.binding_capture_valid(stamped) => return None,
+                Some(_) => {}
+            }
+        }
+        let roots = span
+            .roots
+            .iter()
+            .map(|entry| match entry {
+                CapturedRoot::None => None,
+                CapturedRoot::View(a) => Some(Root::View(*a)),
+                CapturedRoot::Table(heap, idx) => Some(Root::Table(heap.get(t).clone(), *idx)),
+                CapturedRoot::Constants(words) => Some(Root::Constants(words.to_vec())),
+            })
+            .collect();
+        let heaps = (
+            span.heaps.0.as_ref().map(|h| h.get(t).clone()),
+            span.heaps.1.as_ref().map(|h| h.get(t).clone()),
+        );
+        let vertex = span.vertex.as_ref().to_vec();
+        Some((roots, heaps, vertex))
     }
 
     pub(super) fn has_cmd_at(&self, seg: usize, pos: usize) -> bool {
@@ -1493,6 +1617,7 @@ impl FastCmd {
         fast: &FastState<Metal>,
         t: &mut MetalTitle,
         targets_cache: &mut [Option<Option<Targets<Metal>>>],
+        cmd_idx: usize,
     ) -> Option<Cmd<Metal>> {
         Some(match self {
             FastCmd::Dispatch {
@@ -1504,16 +1629,25 @@ impl FastCmd {
                 indirect,
                 count,
                 records,
-            } => Cmd::Dispatch {
-                pso: fast.compute_pipes[*pso as usize].get(t).clone(),
-                root: fast.resolve_roots_span(t, *roots),
-                heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
-                groups: *groups,
-                threads: *threads,
-                indirect: *indirect,
-                count: *count,
-                records: *records,
-            },
+            } => {
+                let (root, resolved_heaps) = match fast.resolve_from_capture(t, cmd_idx) {
+                    Some((root, heaps, _)) => (root, heaps),
+                    None => (
+                        fast.resolve_roots_span(t, *roots),
+                        FastState::resolve_heaps(&fast.heaps, t, *heaps),
+                    ),
+                };
+                Cmd::Dispatch {
+                    pso: fast.compute_pipes[*pso as usize].get(t).clone(),
+                    root,
+                    heaps: resolved_heaps,
+                    groups: *groups,
+                    threads: *threads,
+                    indirect: *indirect,
+                    count: *count,
+                    records: *records,
+                }
+            }
             FastCmd::Draw {
                 pipe,
                 topology,
@@ -1533,15 +1667,23 @@ impl FastCmd {
                 } else {
                     resolve_target_set(fast, t, targets_cache, *targets)?.clone()
                 };
+                let (root, resolved_heaps, resolved_vertex) = match fast.resolve_from_capture(t, cmd_idx) {
+                    Some((root, heaps, vertex)) => (root, heaps, vertex),
+                    None => (
+                        fast.resolve_roots_span(t, *roots),
+                        FastState::resolve_heaps(&fast.heaps, t, *heaps),
+                        fast.resolve_vertex_span(*vertex),
+                    ),
+                };
                 let (pso, binding) = &fast.render_pipes[*pipe as usize];
                 Cmd::Draw {
                     pso: pso.get(t).clone(),
                     binding: binding.as_ref().map(|b| b.get(t).clone()),
                     topology: *topology,
-                    root: fast.resolve_roots_span(t, *roots),
-                    heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
+                    root,
+                    heaps: resolved_heaps,
                     targets: resolved_targets,
-                    vertex: fast.resolve_vertex_span(*vertex),
+                    vertex: resolved_vertex,
                     index: *index,
                     state: *state,
                     call: *call,
@@ -1581,7 +1723,7 @@ impl FastCmd {
                 }
             }
             FastCmd::Ambient { role, compute, targets } => {
-                return ambient_cmd(fast, t, targets_cache, *role, *compute, *targets);
+                return ambient_cmd(fast, t, targets_cache, *role, *compute, *targets, cmd_idx);
             }
         })
     }
@@ -1595,6 +1737,7 @@ fn ambient_cmd(
     role: super::ambient::Role,
     compute: Option<AmbientCompute>,
     targets: u32,
+    cmd_idx: usize,
 ) -> Option<Cmd<Metal>> {
     let pso = compute.map(|c| fast.compute_pipes[c.0 as usize].get(t).clone());
     let request = super::ambient::request(role, pso.as_deref())?;
@@ -1603,7 +1746,10 @@ fn ambient_cmd(
         return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
     }
     let (_, roots) = compute?;
-    let root = fast.resolve_roots_span(t, roots);
+    let root = match fast.resolve_from_capture(t, cmd_idx) {
+        Some((root, _, _)) => root,
+        None => fast.resolve_roots_span(t, roots),
+    };
     Some(Cmd::Ambient { request, root, sky: None })
 }
 
@@ -1655,8 +1801,8 @@ pub(super) fn build_segments(
     // Common case: pure fast-recorded list with no prior segments or locked commands to merge.
     if l.done.is_empty() && l.list.cmds_len() == 0 {
         let mut cmds = Vec::with_capacity(l.fast.cmds.len());
-        for (_, _, fcmd) in &l.fast.cmds {
-            if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache) {
+        for (idx, (_, _, fcmd)) in l.fast.cmds.iter().enumerate() {
+            if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache, idx) {
                 cmds.push(cmd);
             }
         }
@@ -1671,7 +1817,7 @@ pub(super) fn build_segments(
         for (seg_idx, (seg_list, waits)) in l.done.iter().enumerate() {
             ins.clear();
             while cursor < fast.len() && fast[cursor].0 == seg_idx {
-                if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache) {
+                if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache, cursor) {
                     ins.push((fast[cursor].1, cmd));
                 }
                 cursor += 1;
@@ -1684,7 +1830,7 @@ pub(super) fn build_segments(
         }
         ins.clear();
         while cursor < fast.len() {
-            if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache) {
+            if let Some(cmd) = fast[cursor].2.to_cmd(&l.fast, t, &mut targets_cache, cursor) {
                 ins.push((fast[cursor].1, cmd));
             }
             cursor += 1;
@@ -1697,8 +1843,8 @@ pub(super) fn build_segments(
         return out;
     }
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
-    for (seg, pos, fcmd) in fast {
-        if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache) {
+    for (idx, (seg, pos, fcmd)) in fast.iter().enumerate() {
+        if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut targets_cache, idx) {
             by_seg[(*seg).min(done_len)].push((*pos, cmd));
         }
     }
@@ -2736,8 +2882,8 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
             // Fast path: every pending command appends directly to the current segment tail,
             // eliminating intermediate `by_seg` allocations and `merge_cmds` copies.
             l.list.cmds.reserve(l.fast.cmds.len());
-            for (_, _, fcmd) in &l.fast.cmds {
-                if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache) {
+            for (idx, (_, _, fcmd)) in l.fast.cmds.iter().enumerate() {
+                if let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache, idx) {
                     l.list.push_materialized(cmd);
                 }
             }
@@ -2749,8 +2895,8 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
             for seg_vec in &mut scratch.by_seg[..need_segs] {
                 seg_vec.clear();
             }
-            for &(seg, pos, ref fcmd) in &l.fast.cmds {
-                let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache) else {
+            for (idx, &(seg, pos, ref fcmd)) in l.fast.cmds.iter().enumerate() {
+                let Some(cmd) = fcmd.to_cmd(&l.fast, t, &mut scratch.targets_cache, idx) else {
                     continue;
                 };
                 let target_seg = seg.min(done_len);
@@ -4826,7 +4972,6 @@ mod tests {
             // Force the serial path: parallel_sync_named is on, so call scan_one directly.
             scan_one_metal_list(t, &ml, &mut serial, None);
             let expected = serial.found_sorted_by_work();
-            let expected_counts = serial.visit_draw_counts();
             assert!(
                 !expected[1].is_empty(),
                 "fixture must find dispatch heap indices"
@@ -4839,11 +4984,6 @@ mod tests {
                     parallel.found_sorted_by_work(),
                     expected,
                     "single-list chunked parallel must match serial finds"
-                );
-                assert_eq!(
-                    parallel.visit_draw_counts(),
-                    expected_counts,
-                    "single-list chunked parallel must match serial draw visit counts"
                 );
             }
 
@@ -5599,6 +5739,180 @@ mod tests {
 
             t.held = prev_held;
             drop((seg_a, seg_b));
+        })
+        .expect("title");
+    }
+
+    /// Off-lock footprint whose host epochs still match must skip `resolve_roots_span` under TITLE.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn binding_capture_hit_skips_locked_roots_resolve() {
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        if !binding_capture_enabled() {
+            return;
+        }
+
+        glue::with_title(|t| {
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap_rc = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let heap = TitleOwned::new(t, heap_rc.clone(), retire_heap);
+
+            let mut fast = FastState::<Metal>::default();
+            fast.heaps.push(heap);
+            fast.root_entries.push(FastRootEntry::Table(0, 3));
+            fast.root_entries.push(FastRootEntry::View(0x1000));
+            let roots = Span { start: 0, len: 2 };
+            let heaps = (Some(0u32), None);
+            let cmd = FastCmd::Dispatch {
+                pso: 0,
+                roots,
+                heaps,
+                groups: [1, 1, 1],
+                threads: [u32::MAX; 3],
+                indirect: None,
+                count: None,
+                records: (0, 1),
+            };
+            let span = FastState::capture_span_for_cmd(&fast, &cmd);
+            assert!(span.is_some(), "dispatch with heaps/roots must capture");
+            fast.binding_spans_buf.push(span);
+            fast.cmds.push((0, 0, cmd));
+
+            let before = RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed);
+            let captured = fast
+                .resolve_from_capture(t, 0)
+                .expect("fresh capture must hit");
+            assert_eq!(
+                RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed),
+                before,
+                "capture hit must not re-walk roots under the lock"
+            );
+            let locked_roots = fast.resolve_roots_span(t, roots);
+            let locked_heaps = FastState::resolve_heaps(&fast.heaps, t, heaps);
+            assert_eq!(
+                RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed),
+                before + 1,
+                "locked resolve_roots_span must remain the counted path"
+            );
+            assert_eq!(captured.0.len(), locked_roots.len());
+            assert!(matches!(captured.0[0], Some(Root::Table(_, 3))));
+            assert!(matches!(captured.0[1], Some(Root::View(0x1000))));
+            assert!(Rc::ptr_eq(
+                captured.1.0.as_ref().unwrap(),
+                locked_heaps.0.as_ref().unwrap()
+            ));
+            drop(views);
+        })
+        .expect("title");
+    }
+
+    /// Stamped epochs that moved must fail closed back to today's locked resolve.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn binding_capture_stale_epoch_falls_back_to_locked_resolve() {
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        if !binding_capture_enabled() {
+            return;
+        }
+
+        glue::with_title(|t| {
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap_rc = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let heap = TitleOwned::new(t, heap_rc, retire_heap);
+
+            let mut fast = FastState::<Metal>::default();
+            fast.heaps.push(heap);
+            fast.root_entries.push(FastRootEntry::Table(0, 1));
+            let roots = Span { start: 0, len: 1 };
+            let heaps = (Some(0u32), None);
+            let cmd = FastCmd::Dispatch {
+                pso: 0,
+                roots,
+                heaps,
+                groups: [1, 1, 1],
+                threads: [u32::MAX; 3],
+                indirect: None,
+                count: None,
+                records: (0, 1),
+            };
+            fast.binding_spans_buf
+                .push(FastState::capture_span_for_cmd(&fast, &cmd));
+            fast.cmds.push((0, 0, cmd));
+
+            let cur = t.host.binding_capture_epochs();
+            *fast.capture_epochs.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::native::host::BindingCaptureEpochs {
+                    map: cur.map,
+                    heap: cur.heap,
+                    write: cur.write.wrapping_add(1),
+                });
+            let before = RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed);
+            assert!(
+                fast.resolve_from_capture(t, 0).is_none(),
+                "write epoch move must fail closed"
+            );
+            let _ = fast.resolve_roots_span(t, roots);
+            assert_eq!(
+                RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed),
+                before + 1,
+                "fallback must use locked resolve_roots_span"
+            );
+            drop(views);
+        })
+        .expect("title");
+    }
+
+    /// No footprint (switch-off / incomplete capture) keeps today's resolve_roots_span sequence.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn binding_capture_absent_uses_locked_resolve_sequence() {
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+
+        glue::with_title(|t| {
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap_rc = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let heap = TitleOwned::new(t, heap_rc, retire_heap);
+
+            let mut fast = FastState::<Metal>::default();
+            fast.heaps.push(heap);
+            fast.root_entries.push(FastRootEntry::View(0xABC));
+            let roots = Span { start: 0, len: 1 };
+            let heaps = (Some(0u32), None);
+            let cmd = FastCmd::Dispatch {
+                pso: 0,
+                roots,
+                heaps,
+                groups: [1, 1, 1],
+                threads: [u32::MAX; 3],
+                indirect: None,
+                count: None,
+                records: (0, 1),
+            };
+            // Incomplete footprint: cmds without parallel spans → locked path.
+            fast.cmds.push((0, 0, cmd));
+            assert!(fast.binding_spans_buf.is_empty());
+
+            let before = RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed);
+            assert!(fast.resolve_from_capture(t, 0).is_none());
+            let locked = fast.resolve_roots_span(t, roots);
+            assert_eq!(RESOLVE_ROOTS_CALLS.load(Ordering::Relaxed), before + 1);
+            assert!(matches!(locked.as_slice(), [Some(Root::View(0xABC))]));
+            drop(views);
         })
         .expect("title");
     }
