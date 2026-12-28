@@ -334,7 +334,9 @@ impl Metal {
                     .ok_or_else(|| render_encoder_error(rp))?,
             );
             if let Some(o) = order {
-                o.wait_render(&e, render_allows_rr_frag_wait(rp));
+                let allow_frag = render_allows_rr_frag_wait(rp)
+                    && rtt_aliasing_consumer_waits_on_producer_fence(o.is_started(), true);
+                o.wait_render(&e, allow_frag);
             }
             if let Some(f) = gate_fence {
                 e.waitForFence_beforeStages(
@@ -378,7 +380,9 @@ impl Metal {
                 .renderCommandEncoder()
                 .ok_or_else(|| render_encoder_error(rp))?;
             if let Some(o) = order {
-                o.wait_render(&sub, render_allows_rr_frag_wait(rp));
+                let allow_frag = render_allows_rr_frag_wait(rp)
+                    && rtt_aliasing_consumer_waits_on_producer_fence(o.is_started(), true);
+                o.wait_render(&sub, allow_frag);
             }
             if let Some(f) = gate_fence {
                 sub.waitForFence_beforeStages(
@@ -4805,6 +4809,16 @@ fn collect_cleared_render_pass_roots(rp: &RenderPass<'_, Metal>, out: &mut [usiz
     len
 }
 
+/// RTT aliasing: a consumer that may sample a prior producer root must wait on the producer's
+/// after-Fragment fence update before encode (fail closed when the producer never updated).
+#[inline]
+pub(super) fn rtt_aliasing_consumer_waits_on_producer_fence(
+    producer_updated_fence: bool,
+    consumer_may_sample_producer: bool,
+) -> bool {
+    !consumer_may_sample_producer || producer_updated_fence
+}
+
 /// Fail-closed MetalWatch (`srt54558 #307`) check: returns `true` unless every draw in `rp` is
 /// proven NOT to sample any texture whose root is in `written_roots`.
 pub(super) fn render_pass_may_sample_roots(
@@ -5351,8 +5365,10 @@ fn encode_render_worker(
             .ok_or_else(|| render_encoder_error(rp))?,
     );
     if let Some(o) = order {
+        // Fragment-only wait needs a prior after-Fragment fence; else widen (RTT sample fail-closed).
         let allow_frag = render_allows_rr_frag_wait(rp)
-            && merged_tail.iter().all(|t| render_allows_rr_frag_wait(t));
+            && merged_tail.iter().all(|t| render_allows_rr_frag_wait(t))
+            && rtt_aliasing_consumer_waits_on_producer_fence(o.is_started(), true);
         o.wait_render(&e, allow_frag);
     }
     if let Some(f) = &gate_fence {
@@ -9694,6 +9710,27 @@ mod watchdog_cb_chunk_tests {
         let passes: [Pass<'_, Metal>; 0] = [];
         assert!(split_pass_chunks_for_watchdog(&passes, 4).is_empty());
         assert_eq!(watchdog_submit_chunk_ranges(&passes, 4), vec![0..0]);
+    }
+}
+
+#[cfg(test)]
+mod rtt_aliasing_fence_tests {
+    use super::rtt_aliasing_consumer_waits_on_producer_fence;
+
+    #[test]
+    fn rtt_aliasing_consumer_encode_waits_for_producer_fence() {
+        assert!(
+            !rtt_aliasing_consumer_waits_on_producer_fence(false, true),
+            "fail closed: consumer samples but producer never updated fence"
+        );
+        assert!(
+            rtt_aliasing_consumer_waits_on_producer_fence(true, true),
+            "producer after-write fence then consumer may sample"
+        );
+        assert!(
+            rtt_aliasing_consumer_waits_on_producer_fence(false, false),
+            "non-sampling pass needs no producer fence"
+        );
     }
 }
 
