@@ -9394,13 +9394,30 @@ pub(super) fn execute_mtl4_submission(
                     batch.cb_ended_render_only = false;
                 }
                 Pass::Blit(ops) => {
-                    inline_clear_batch.flush(&mut batch);
-                    if copy_back::blit_ops_needing_encoder(ops) == 0 {
-                        batch.unbarriered_render_roots.clear();
-                        batch.pending_queue_render_only = false;
+                    if pass_idx < merge_skip_until {
                         continue;
                     }
-                    let needs_alias_before = ops.iter().any(|op| {
+                    // Proven empty: no flush / root wipe / sync — wrote nothing.
+                    if parallel_submit::is_empty_blit_pass(ops) {
+                        parallel_submit::note_empty_blit_elided();
+                        continue;
+                    }
+                    inline_clear_batch.flush(&mut batch);
+                    let coalesce_on = crate::mtl4::mtl4_blit_coalesce_enabled();
+                    let merge_end = if coalesce_on {
+                        parallel_submit::blit_coalesce_run_end(input.passes, pass_idx)
+                    } else {
+                        pass_idx + 1
+                    };
+                    merge_skip_until = merge_end;
+                    if merge_end > pass_idx + 1 {
+                        parallel_submit::note_blit_passes_coalesced((merge_end - pass_idx - 1) as u64);
+                    }
+                    let merged = (merge_end > pass_idx + 1).then(|| {
+                        parallel_submit::collect_blit_ops_public(input.passes, pass_idx, merge_end)
+                    });
+                    let encode_ops: &[BlitOp<'_, Metal>] = merged.as_deref().unwrap_or(ops);
+                    let needs_alias_before = encode_ops.iter().any(|op| {
                         copy_back::blit_op_encodes_work(op)
                             && matches!(
                                 op,
@@ -9423,7 +9440,7 @@ pub(super) fn execute_mtl4_submission(
                         &mut mtl4,
                         &mut batch,
                         enc,
-                        ops,
+                        encode_ops,
                         ctx.depth_scratch,
                     ) else {
                         return Err(());
@@ -9460,6 +9477,24 @@ pub(super) fn execute_mtl4_submission(
                     let Some(mut prep) =
                         input.prepared_renders.get_mut(pass_idx).and_then(Option::take)
                     else {
+                        let is_noop = parallel_submit::is_noop_empty_render_pass(
+                            rp.draws.len(),
+                            rp.color.iter().any(|c| c.clear.is_some()),
+                            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+                            rp.depth.as_ref().is_some_and(|d| d.clear_stencil.is_some()),
+                            false,
+                        );
+                        let carry_barrier = deferred_clear_barrier;
+                        if parallel_submit::should_elide_proven_empty_render(
+                            is_noop,
+                            rp.barrier_before,
+                            true,
+                        ) && !carry_barrier
+                        {
+                            // Proven empty: keep inline clears open; no sync point.
+                            parallel_submit::note_empty_render_elided();
+                            continue;
+                        }
                         inline_clear_batch.flush(&mut batch);
                         let carry_barrier = std::mem::take(&mut deferred_clear_barrier);
                         if rp.barrier_before || carry_barrier {
@@ -12702,15 +12737,16 @@ impl Metal {
                             n,
                             work.passes.len(),
                         );
-                    if is_noop
-                        && !rp.barrier_before
-                        && self.samples.borrow().is_none()
-                        && qfo_allows_elide
-                    {
+                    // Empty has nothing to sample: do not keep a timed encoder for pass timing.
+                    if parallel_submit::should_elide_proven_empty_render(
+                        is_noop,
+                        rp.barrier_before,
+                        qfo_allows_elide,
+                    ) {
+                        parallel_submit::note_empty_render_elided();
                         elided_noop_render = true;
                         Ok(())
                     } else if is_noop
-                        && self.samples.borrow().is_none()
                         && pieces.is_none()
                         && qfo_allows_elide
                         && parallel_submit::should_elide_noop_barrier_render(
@@ -12721,6 +12757,7 @@ impl Metal {
                         )
                     {
                         pending_barrier = true;
+                        parallel_submit::note_empty_render_elided();
                         elided_noop_render = true;
                         Ok(())
                     } else {
@@ -12739,8 +12776,13 @@ impl Metal {
                 }
                 Pass::Blit(ops) => {
                     pending_barrier = false;
-                    let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
-                    self.encode_blit(&cb, ops, order)
+                    if parallel_submit::is_empty_blit_pass(ops) {
+                        parallel_submit::note_empty_blit_elided();
+                        Ok(())
+                    } else {
+                        let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                        self.encode_blit(&cb, ops, order)
+                    }
                 }
                 Pass::ClearColorRects { target, color, rects } => {
                     pending_barrier = false;

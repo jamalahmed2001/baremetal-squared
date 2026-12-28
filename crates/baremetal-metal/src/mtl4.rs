@@ -154,6 +154,7 @@ thread_local! {
     static FORCE_MTL4_RENDER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_BATCH: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_BATCH_KEEP_FILLS: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_MTL4_BLIT_COALESCE: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_HOIST_RENDER_GATES: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_RENDER_DISJOINT_DEFER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_INLINE_COLOR_CLEARS: Cell<Option<bool>> = const { Cell::new(None) };
@@ -478,6 +479,28 @@ pub(crate) fn mtl4_batch_enabled() -> bool {
         _ => None,
     });
     ov.unwrap_or_else(mtl4_render_enabled)
+}
+
+/// `BAREMETAL_MTL4_BLIT_COALESCE`: merge consecutive hazard-free `Pass::Blit` into one encode
+/// (WinMac `MTL4_BLIT_COALESCE 2`). Default ON; `"0"` restores per-pass blit sync points.
+pub(crate) fn mtl4_blit_coalesce_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_MTL4_BLIT_COALESCE.with(|c| c.get()) {
+        return on;
+    }
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| match std::env::var("BAREMETAL_MTL4_BLIT_COALESCE").ok().as_deref()
+    {
+        Some("0") => Some(false),
+        Some("1") | Some("2") => Some(true),
+        _ => None,
+    });
+    ov.unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn set_mtl4_blit_coalesce_for_test(on: Option<bool>) {
+    FORCE_MTL4_BLIT_COALESCE.with(|c| c.set(on));
 }
 
 /// `BAREMETAL_METAL4_BATCH_KEEP_FILLS`: keep `BlitOp::Fill` (`WriteValue` breadcrumbs) coalesced
@@ -7201,6 +7224,26 @@ mod tests {
         // Default env (unset) is Device-only fail-closed.
         assert_eq!(m1.queue, DEVICE_ONLY_VIS);
         assert_eq!(m1.intra, DEVICE_ONLY_VIS);
+    }
+
+    #[test]
+    fn mtl4_blit_coalesce_default_on_switch_off_restores_per_pass_today() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_mtl4_blit_coalesce_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        set_mtl4_blit_coalesce_for_test(None);
+        assert!(mtl4_blit_coalesce_enabled(), "default ON matches WinMac coalesce 2");
+        set_mtl4_blit_coalesce_for_test(Some(false));
+        assert!(
+            !mtl4_blit_coalesce_enabled(),
+            "BAREMETAL_MTL4_BLIT_COALESCE=0 is byte-for-byte per-pass today"
+        );
+        set_mtl4_blit_coalesce_for_test(Some(true));
+        assert!(mtl4_blit_coalesce_enabled());
     }
 
     #[test]
