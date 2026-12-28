@@ -22035,6 +22035,74 @@ pub(crate) fn indirect_trace() -> Option<&'static Vec<String>> {
     FILTER.get_or_init(|| std::env::var("BAREMETAL_TRACE_INDIRECT_GPU").ok().filter(|v| !v.is_empty() && v != "0").map(|v| IndirectTally::filter_of(&v))).as_ref()
 }
 
+/// Meshlet-cull program prefix (WinMac `WINMAC_WAIT_FOR_CULL` / `DRAIN_BEFORE=4fb41636`).
+pub const MESHLET_CULL_HASH_PREFIX: u32 = 0x4fb4_1636;
+
+/// `BAREMETAL_WAIT_FOR_CULL=1`: wait for prior GPU work before the meshlet cull dispatch.
+#[inline]
+pub fn wait_for_cull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_wait_for_cull(std::env::var("BAREMETAL_WAIT_FOR_CULL").ok().as_deref()))
+}
+
+/// Parse `BAREMETAL_WAIT_FOR_CULL` (only `"1"` enables; unset/empty/other stay off).
+#[inline]
+pub fn parse_wait_for_cull(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// Whether `hash` is the meshlet cull WinMac drains before (`4fb41636…`).
+#[inline]
+pub fn is_meshlet_cull_hash(hash: u64) -> bool {
+    (hash >> 32) as u32 == MESHLET_CULL_HASH_PREFIX
+}
+
+#[cfg(test)]
+static WAIT_FOR_CULL_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test counter: how many times [`wait_queue_before_cull`] actually waited.
+#[cfg(test)]
+pub fn wait_for_cull_drain_count() -> u64 {
+    WAIT_FOR_CULL_DRAINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn reset_wait_for_cull_drain_count() {
+    WAIT_FOR_CULL_DRAINS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Queue-local drain used when `BAREMETAL_WAIT_FOR_CULL=1` before encoding the meshlet cull.
+/// No-op when the switch is off (byte-for-byte).
+pub fn wait_queue_before_cull(queue: &crate::metal::Queue) {
+    if !wait_for_cull() {
+        return;
+    }
+    #[cfg(test)]
+    WAIT_FOR_CULL_DRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    queue.wait_idle();
+}
+
+/// Drain previously committed GPU work when WAIT_FOR_CULL=1 and the cull leads the submit.
+/// No-op when the switch is off.
+pub fn wait_prior_gpu_before_cull() {
+    if !wait_for_cull() {
+        return;
+    }
+    #[cfg(test)]
+    WAIT_FOR_CULL_DRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    async_encode::drain();
+    flush_other_mtl4_open_batches_by_id(0);
+    let mark = work_mark();
+    let start = std::time::Instant::now();
+    while !work_done(mark) {
+        if start.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        async_encode::drain();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// `BAREMETAL_TRACE_INDIRECT_GPU`'s count of indirect dispatches as the GPU left them (the record's
 /// group count `x` read when the command buffer completes), by pipeline name: runs, runs with `x`
 /// 0, the sum of `x`; for a filtered trace also the same since the last line and the largest `x`
