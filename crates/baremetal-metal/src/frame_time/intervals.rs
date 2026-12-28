@@ -86,6 +86,13 @@ pub(super) struct Totals<T> {
 /// logs indefinitely. Its window reports partial GPU time and a failed coverage check.
 pub(super) const LAG: usize = 2;
 
+/// Nanoseconds of a present window covered by neither CPU nor GPU unions.
+#[inline]
+pub(super) fn unaccounted_ns(wall: u64, cpu: u64, gpu: u64, overlap: u64) -> u64 {
+    // covered = cpu ∪ gpu = cpu + gpu − overlap
+    wall.saturating_sub(cpu.saturating_add(gpu).saturating_sub(overlap))
+}
+
 pub(super) struct Tracker<T> {
     last: Option<u64>,
     cpu: Union,
@@ -308,5 +315,15 @@ mod tests {
         trace.abandon_frame();
         assert!(trace.open_frame().is_none());
         assert_eq!(trace.record_frame(), 2);
+    }
+
+    #[test]
+    fn unaccounted_union_is_wall_minus_cpu_or_gpu_coverage() {
+        // wall=10, cpu=8, gpu=5, overlap=4 → covered=9 → unaccounted=1
+        assert_eq!(unaccounted_ns(10_000_000, 8_000_000, 5_000_000, 4_000_000), 1_000_000);
+        // Fully covered by CPU alone.
+        assert_eq!(unaccounted_ns(10, 10, 0, 0), 0);
+        // Idle GPU + idle CPU: the whole wall is the #1085 gap.
+        assert_eq!(unaccounted_ns(8_504_000_000, 17_900_000, 2_500_000, 0), 8_483_600_000);
     }
 }

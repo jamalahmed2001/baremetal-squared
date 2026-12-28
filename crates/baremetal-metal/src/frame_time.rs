@@ -345,6 +345,11 @@ metrics! {
     EncGate => ("enc_gate", Ms),
     Gates => ("gates", Count),
     Commit => ("commit", Ms),
+    // #1085: per-CB commit drain stages (outside legacy cpu_union until sampled below).
+    CbCommitGate => ("cb_commit_gate", Ms),
+    CbCommitMetal => ("cb_commit_metal", Ms),
+    CbHeapWalk => ("cb_heap_walk", Ms),
+    CbHeapVisits => ("cb_heap_visits", Count),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),
     Kernel => ("kernel", Ms),
@@ -382,8 +387,97 @@ impl Metric {
             Self::HoldSubmit | Self::HoldSync | Self::HoldTimer | Self::HoldList
                 | Self::HoldMirror | Self::HoldResource | Self::HoldFence
                 | Self::SyncProbe | Self::SyncPrepare | Self::Execute | Self::Backend
+                // #1085: charge submit-path waits/walks into cpu_union so wall gaps are attributed.
+                | Self::CbCommitGate | Self::CbCommitMetal | Self::CbHeapWalk
+                | Self::UploadRoundWait
         )
     }
+}
+
+/// Per-CB submit-path stages that can explain a wall gap with idle GPU (#1085).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CbSubmitStages {
+    pub gate_ns: u64,
+    pub upload_ns: u64,
+    pub metal_ns: u64,
+    pub heap_walk_ns: u64,
+    pub heap_visits: u64,
+    pub reexec: u64,
+    pub set_commits: u64,
+    pub cbs: u64,
+}
+
+/// Which candidate owns the submit-path stall: (a) wait, (b) heap walk, (c) re-prep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CbSubmitStall {
+    /// (a) residency gate, upload-round wait, or Metal `commit()` blocked off the GPU.
+    Wait,
+    /// (b) heap-set walk / dirty commit cost on the coordinator.
+    HeapWalk,
+    /// (c) submission re-executed or residency sets recommitted every CB.
+    Reprep,
+    None,
+}
+
+impl CbSubmitStall {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::HeapWalk => "heap_walk",
+            Self::Reprep => "reprep",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Floor below which a stage is noise (1 ms). Stalled story-save CBs are ~0.7 s.
+pub const CB_SUBMIT_STALL_FLOOR_NS: u64 = 1_000_000;
+
+/// Pick (a)/(b)/(c) from timed stages + reprep counters. Fail closed to [`CbSubmitStall::None`].
+pub fn classify_cb_submit_stall(s: &CbSubmitStages) -> CbSubmitStall {
+    let wait = s
+        .gate_ns
+        .saturating_add(s.upload_ns)
+        .saturating_add(s.metal_ns);
+    let heap = s.heap_walk_ns;
+    let reprep = s.reexec > 0 || (s.cbs > 0 && s.set_commits > s.cbs);
+    let wait_hit = wait >= CB_SUBMIT_STALL_FLOOR_NS;
+    let heap_hit = heap >= CB_SUBMIT_STALL_FLOOR_NS;
+    match (wait_hit, heap_hit, reprep) {
+        (true, true, _) if heap > wait => CbSubmitStall::HeapWalk,
+        (true, _, _) => CbSubmitStall::Wait,
+        (false, true, _) => CbSubmitStall::HeapWalk,
+        (false, false, true) => CbSubmitStall::Reprep,
+        _ => CbSubmitStall::None,
+    }
+}
+
+pub(crate) fn cb_submit_stages_from_snapshot(snapshot: &Snapshot) -> CbSubmitStages {
+    CbSubmitStages {
+        gate_ns: snapshot.values[Metric::CbCommitGate as usize],
+        upload_ns: snapshot.values[Metric::UploadRoundWait as usize],
+        metal_ns: snapshot.values[Metric::CbCommitMetal as usize],
+        heap_walk_ns: snapshot.values[Metric::CbHeapWalk as usize],
+        heap_visits: snapshot.values[Metric::CbHeapVisits as usize],
+        reexec: snapshot.values[Metric::SubmitReexec as usize],
+        set_commits: snapshot.values[Metric::SetCommits as usize],
+        cbs: snapshot.values[Metric::Cbs as usize],
+    }
+}
+
+/// Charge a simulated (or measured) per-CB submit into the process counters.
+pub fn record_cb_submit_stages(s: &CbSubmitStages) {
+    if !enabled() {
+        return;
+    }
+    TOTAL.add(Metric::CbCommitGate, s.gate_ns);
+    TOTAL.add(Metric::UploadRoundWait, s.upload_ns);
+    TOTAL.add(Metric::CbCommitMetal, s.metal_ns);
+    TOTAL.add(Metric::CbHeapWalk, s.heap_walk_ns);
+    TOTAL.add(Metric::CbHeapVisits, s.heap_visits);
+    TOTAL.add(Metric::SubmitReexec, s.reexec);
+    TOTAL.add(Metric::SetCommits, s.set_commits);
+    TOTAL.add(Metric::Cbs, s.cbs);
 }
 
 const N: usize = FIELDS.len();
@@ -813,11 +907,13 @@ impl fmt::Display for FrameLine<'_> {
         write!(f, "{}", self.snapshot)?;
         if let Some(totals) = self.unions {
             let ms = |ns: u64| ns as f64 / 1_000_000.0;
+            // Wall not covered by cpu∨gpu spans: the #1085 submit-path gap lands here.
+            let unaccounted = intervals::unaccounted_ns(totals.wall, totals.cpu, totals.gpu, totals.overlap);
             write!(
                 f,
-                " union_lag={} union_wall={:.1} cpu_union={:.1} gpu_union={:.1} cpu_gpu_overlap={:.1} gpu_union_complete={}",
+                " union_lag={} union_wall={:.1} cpu_union={:.1} gpu_union={:.1} cpu_gpu_overlap={:.1} gpu_union_complete={} unaccounted_union={:.1}",
                 intervals::LAG, ms(totals.wall), ms(totals.cpu), ms(totals.gpu),
-                ms(totals.overlap), u8::from(totals.gpu_complete),
+                ms(totals.overlap), u8::from(totals.gpu_complete), ms(unaccounted),
             )?;
             if let Some(id) = totals.frame_id {
                 write!(f, " union_frame={id}")?;
@@ -827,8 +923,26 @@ impl fmt::Display for FrameLine<'_> {
             }
         }
         write!(f, "{}", hitch::hitch_suffix(self.wall, self.snapshot))?;
+        // #1085: cb_stall fields stay on this owned summary line (not hitch.rs).
+        write!(f, "{}", cb_submit_stall_suffix(self.snapshot))?;
         Ok(())
     }
+}
+
+/// Compact (a)/(b)/(c) fields for the frame-time line from the same snapshot counters.
+fn cb_submit_stall_suffix(snapshot: &Snapshot) -> String {
+    let stages = cb_submit_stages_from_snapshot(snapshot);
+    let stall = classify_cb_submit_stall(&stages);
+    let ms = |ns: u64| ns as f64 / 1_000_000.0;
+    format!(
+        " cb_stall={} cb_commit_gate_ms={:.1} cb_commit_upload_ms={:.1} cb_commit_metal_ms={:.1} cb_heap_walk_ms={:.1} cb_heap_visits={}",
+        stall.as_str(),
+        ms(stages.gate_ns),
+        ms(stages.upload_ns),
+        ms(stages.metal_ns),
+        ms(stages.heap_walk_ns),
+        stages.heap_visits,
+    )
 }
 
 fn phase_tag(phase: Option<Phase>, now: Instant, wall: Duration) -> Option<(u64, bool)> {
@@ -924,9 +1038,130 @@ mod tests {
         }
         .to_string();
         assert!(line.starts_with("frame time: wall=11.0 frame=9 ab_phase=2 ab_settled=0 "));
-        assert!(line.ends_with(
-            " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 union_frame=7 union_phase=1 union_settled=1"
-        ));
+        assert!(line.contains(
+            " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 unaccounted_union=1.0 union_frame=7 union_phase=1 union_settled=1"
+        ), "{line}");
+    }
+
+    #[test]
+    fn classify_cb_submit_stall_charges_wait_stage_on_simulated_submission() {
+        // Stalled CB: Metal commit blocked ~0.7 s; GPU/CPU unions would stay tiny.
+        let stalled = CbSubmitStages {
+            gate_ns: 0,
+            upload_ns: 2_000_000,
+            metal_ns: 700_000_000,
+            heap_walk_ns: 500_000,
+            heap_visits: 4,
+            reexec: 0,
+            set_commits: 1,
+            cbs: 1,
+        };
+        assert_eq!(classify_cb_submit_stall(&stalled), CbSubmitStall::Wait);
+        let counters = Counters::new();
+        counters.add(Metric::CbCommitMetal, stalled.metal_ns);
+        counters.add(Metric::UploadRoundWait, stalled.upload_ns);
+        counters.add(Metric::Cbs, stalled.cbs);
+        let snap = counters.snapshot();
+        let stages = cb_submit_stages_from_snapshot(&snap);
+        assert_eq!(classify_cb_submit_stall(&stages), CbSubmitStall::Wait);
+        assert!(snap.to_string().contains(" cb_commit_metal=700.0"));
+    }
+
+    #[test]
+    fn classify_cb_submit_stall_charges_heap_walk_not_wait() {
+        let walk = CbSubmitStages {
+            gate_ns: 0,
+            upload_ns: 0,
+            metal_ns: 100_000,
+            heap_walk_ns: 650_000_000,
+            heap_visits: 250_000,
+            reexec: 0,
+            set_commits: 1,
+            cbs: 1,
+        };
+        assert_eq!(classify_cb_submit_stall(&walk), CbSubmitStall::HeapWalk);
+    }
+
+    #[test]
+    fn classify_cb_submit_stall_charges_reprep_when_sets_recommit_every_cb() {
+        let reprep = CbSubmitStages {
+            gate_ns: 0,
+            upload_ns: 0,
+            metal_ns: 0,
+            heap_walk_ns: 0,
+            heap_visits: 0,
+            reexec: 3,
+            set_commits: 8,
+            cbs: 2,
+        };
+        assert_eq!(classify_cb_submit_stall(&reprep), CbSubmitStall::Reprep);
+    }
+
+    #[test]
+    fn normal_cb_submit_stays_unclassified() {
+        let normal = CbSubmitStages {
+            gate_ns: 50_000,
+            upload_ns: 20_000,
+            metal_ns: 200_000,
+            heap_walk_ns: 100_000,
+            heap_visits: 2,
+            reexec: 0,
+            set_commits: 1,
+            cbs: 1,
+        };
+        assert_eq!(classify_cb_submit_stall(&normal), CbSubmitStall::None);
+    }
+
+    #[test]
+    fn simulated_submit_stages_land_on_snapshot_line() {
+        // Local counters mirror what `record_cb_submit_stages` charges when tracing is on.
+        let stalled = CbSubmitStages {
+            gate_ns: 1_500_000,
+            upload_ns: 0,
+            metal_ns: 698_000_000,
+            heap_walk_ns: 0,
+            heap_visits: 3,
+            reexec: 0,
+            set_commits: 1,
+            cbs: 1,
+        };
+        assert_eq!(classify_cb_submit_stall(&stalled), CbSubmitStall::Wait);
+        let counters = Counters::new();
+        counters.add(Metric::CbCommitGate, stalled.gate_ns);
+        counters.add(Metric::CbCommitMetal, stalled.metal_ns);
+        counters.add(Metric::CbHeapVisits, stalled.heap_visits);
+        counters.add(Metric::Cbs, stalled.cbs);
+        let snap = counters.snapshot();
+        let line = snap.to_string();
+        assert!(line.contains(" cb_commit_gate=1.5"), "{line}");
+        assert!(line.contains(" cb_commit_metal=698.0"), "{line}");
+        assert!(line.contains(" cb_heap_visits=3 "), "{line}");
+        let summary = FrameLine {
+            phase: None,
+            frame_id: None,
+            now: Instant::now(),
+            wall: Duration::from_millis(16),
+            snapshot: &snap,
+            unions: None,
+        }
+        .to_string();
+        assert!(summary.contains(" cb_stall=wait"), "{summary}");
+        assert!(summary.contains(" cb_commit_metal_ms=698.0"), "{summary}");
+        assert!(summary.contains(" cb_heap_visits=3"), "{summary}");
+        // Quiet path: a normal CB must not flip the classifier.
+        assert_eq!(
+            classify_cb_submit_stall(&CbSubmitStages {
+                metal_ns: 250_000,
+                cbs: 1,
+                set_commits: 1,
+                ..CbSubmitStages::default()
+            }),
+            CbSubmitStall::None
+        );
+        assert!(
+            cb_submit_stall_suffix(&Counters::new().snapshot()).contains(" cb_stall=none"),
+            "normal snapshot must not regress to a stall class"
+        );
     }
 
     #[test]
