@@ -482,10 +482,7 @@ pub(crate) fn mtl4_hoist_compute_gates_enabled() -> bool {
     ov.unwrap_or(true)
 }
 
-/// `BAREMETAL_MTL4_INTRA_ALIASING`: debug override forcing `Device | ResourceAlias` even on
-/// provably standalone non-aliased `MTLTexture` barriers (by default, `mtl4_barrier_needs_resource_alias`
-/// already emits `Device | ResourceAlias` on all `MTLHeap`-placed, `TypeTextureBuffer`/buffer-backed,
-/// `va_aliases`, and unresolved non-`Buffers` barriers while keeping standalone `MTLTexture`s `Device`-only).
+/// `BAREMETAL_MTL4_INTRA_ALIASING=1`: force `Device | ResourceAlias` even on proven standalone textures.
 pub(crate) fn mtl4_intra_aliasing_enabled() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
@@ -4027,6 +4024,16 @@ impl Mtl4Queue {
         }
     }
 
+    /// Device-only when proven standalone; `Device | ResourceAlias` when heap-aliased/unproven.
+    #[inline]
+    pub(crate) fn compute_barrier_visibility(needs_resource_alias: bool) -> u64 {
+        if needs_resource_alias {
+            Self::ALIASING_BARRIER_VIS
+        } else {
+            Self::intra_buffer_barrier_vis()
+        }
+    }
+
     /// Stage-accurate intra-encoder barrier (`barrierAfterEncoderStages`, non-aliasing
     /// `PlannedScope::Buffers` / gate output; respects alias-visibility switch).
     pub(crate) fn barrier_stages(enc: *mut c_void, after_stages: u64, before_stages: u64) {
@@ -4035,7 +4042,7 @@ impl Mtl4Queue {
                 enc,
                 after_stages,
                 before_stages,
-                Self::intra_buffer_barrier_vis(),
+                Self::compute_barrier_visibility(false),
             );
         }
     }
@@ -4056,7 +4063,12 @@ impl Mtl4Queue {
     /// Stage-accurate intra-encoder aliasing barrier (`Device | ResourceAlias` visibility).
     pub(crate) fn barrier_stages_aliasing(enc: *mut c_void, after_stages: u64, before_stages: u64) {
         unsafe {
-            bm_mtl4_enc_barrier(enc, after_stages, before_stages, Self::ALIASING_BARRIER_VIS);
+            bm_mtl4_enc_barrier(
+                enc,
+                after_stages,
+                before_stages,
+                Self::compute_barrier_visibility(true),
+            );
         }
     }
 
@@ -7152,6 +7164,37 @@ mod tests {
         // Default env (unset) is Device-only fail-closed.
         assert_eq!(m1.queue, DEVICE_ONLY_VIS);
         assert_eq!(m1.intra, DEVICE_ONLY_VIS);
+    }
+
+    #[test]
+    fn mtl4_compute_barrier_visibility_narrows_proven_stays_alias_when_unproven() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_mtl4_alias_visibility_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        set_mtl4_alias_visibility_for_test(Some(false));
+        assert_eq!(
+            Mtl4Queue::compute_barrier_visibility(false),
+            DEVICE_ONLY_VIS,
+            "proven standalone compute barrier must be Device-only"
+        );
+        assert_eq!(
+            Mtl4Queue::compute_barrier_visibility(true),
+            DEVICE_ALIAS_VIS,
+            "unproven/heap-aliased compute barrier must stay Device | ResourceAlias"
+        );
+        // Encoder helpers must agree with the visibility helper (byte-for-byte mask).
+        assert_eq!(
+            Mtl4Queue::compute_barrier_visibility(false),
+            Mtl4Queue::intra_buffer_barrier_vis()
+        );
+        assert_eq!(
+            Mtl4Queue::compute_barrier_visibility(true),
+            Mtl4Queue::ALIASING_BARRIER_VIS
+        );
     }
 
     #[test]
