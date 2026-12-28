@@ -839,8 +839,12 @@ kernel void reactive_mask(
     }
     if (n > 0u) {
         float edge = fabs(luma - acc / float(n));
-        // Tiny nudge only — MetalFX reactive kills jitter accumulation if this is large.
-        if (edge > 0.2f) reactive = max(reactive, saturate((edge - 0.2f) * 2.0f) * 0.05f);
+        // Soft edges: tiny nudge. Hard thin contrast (cables vs sky): full reject.
+        if (edge > 0.2f) {
+            float hard = saturate((edge - 0.2f) * 2.0f);
+            float thin = hard > 0.5f ? 1.0f : hard * 0.05f;
+            reactive = max(reactive, thin);
+        }
     }
     mask.write(float4(reactive), gid);
 }
@@ -2342,7 +2346,11 @@ mod motion_edge_clamp_tests {
 #[cfg(test)]
 mod reactive_mask_tests {
     use super::*;
-    use crate::metalfx_temporal::reactive_bind_count;
+    use crate::metalfx_temporal::{
+        reactive_bind_count, reactive_luma_thin, reactive_mask_texel, thin_edge_history_kept,
+        title_jitter_r2, REACTIVE_LUMA_EDGE_FLOOR, REACTIVE_LUMA_EDGE_GAIN,
+        REACTIVE_LUMA_SOFT_SCALE,
+    };
 
     #[test]
     fn all_inputs_set_desc_format_and_bind_once() {
@@ -2407,6 +2415,40 @@ mod reactive_mask_tests {
             [1280, 720],
             MTLPixelFormat::R32Float,
         ));
+    }
+
+    #[test]
+    fn fail_closed_reactive_none_matches_todays_desc() {
+        // Any gate false → no mask format (byte-for-byte today's TemporalDesc path).
+        let closed = reactive_mask_plan(false, true, true);
+        assert!(closed.format.is_none() && !closed.bind);
+        let desc = TemporalDesc {
+            input: [1280, 720],
+            output: [1920, 1080],
+            color: MTLPixelFormat::RGBA16Float,
+            depth: MTLPixelFormat::Depth32Float_Stencil8,
+            motion: MTLPixelFormat::RG16Float,
+            output_format: MTLPixelFormat::RGB9E5Float,
+            auto_exposure: false,
+            reactive_mask_format: closed.format,
+        };
+        assert_eq!(reactive_bind_count(&desc), 0);
+        assert_eq!(TITLE_MOTION_SCALE, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn thin_edge_pixel_rejects_stale_history_and_jitter_set_is_fixed() {
+        let cable = reactive_mask_texel(0.05, 0.80, true, 0.95, 0.95, false);
+        assert_eq!(cable, 1.0);
+        assert!(!thin_edge_history_kept(cable, false));
+        // Reverting the hard cut to *0.05 alone would keep cable history.
+        let reverted = ((0.75 - REACTIVE_LUMA_EDGE_FLOOR) * REACTIVE_LUMA_EDGE_GAIN)
+            .clamp(0.0, 1.0)
+            * REACTIVE_LUMA_SOFT_SCALE;
+        assert!(thin_edge_history_kept(reverted, false));
+        assert!(reactive_luma_thin(0.15) == 0.0);
+        let seq: Vec<_> = (0..8).map(title_jitter_r2).collect();
+        assert_eq!(seq, (0..8).map(title_jitter_r2).collect::<Vec<_>>());
     }
 
     #[test]
