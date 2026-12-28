@@ -15,6 +15,8 @@ super::switches! {
         "Folder of the user's dump of the title";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
+    SELF_QOS: Bool = "off", Host, Experimental, OnlyOne,
+        "1: self-targeting TASK_OVERRIDE_QOS_POLICY with latency/throughput tier 0 so P-cores leave the DVFS floor";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
@@ -767,4 +769,86 @@ super::switches! {
         "Test input: folder of mono/stereo XMA data with reference PCM decodes for the ignored decoder test";
     XMA_STREAMS: String = "unset", Diag, Diagnostic, Value,
         "Test input: folder of saved *.xma streams with *.ctx words for the ignored stream-walk test";
+}
+
+/// `LATENCY_QOS_TIER_0` in `<mach/task_policy.h>`: `((0xFF << 16) | 1)`.
+pub const LATENCY_QOS_TIER_0: i32 = (0xFF << 16) | 1;
+/// `THROUGHPUT_QOS_TIER_0` in `<mach/task_policy.h>`: `((0xFE << 16) | 1)`.
+pub const THROUGHPUT_QOS_TIER_0: i32 = (0xFE << 16) | 1;
+
+/// Latency and throughput tiers for a self-targeting `TASK_OVERRIDE_QOS_POLICY` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelfQosTiers {
+    pub latency: i32,
+    pub throughput: i32,
+}
+
+/// Playbook tiers when the switch is on; `None` when off (no `task_policy_set` call).
+pub fn self_qos_decision(raw: Option<&std::ffi::OsStr>) -> Option<SelfQosTiers> {
+    SELF_QOS.on_for(raw).then_some(SelfQosTiers {
+        latency: LATENCY_QOS_TIER_0,
+        throughput: THROUGHPUT_QOS_TIER_0,
+    })
+}
+
+/// Cache `read` in `cell` so the switch is evaluated once.
+pub fn self_qos_cached(
+    cell: &std::sync::OnceLock<Option<SelfQosTiers>>,
+    read: impl FnOnce() -> Option<SelfQosTiers>,
+) -> Option<SelfQosTiers> {
+    *cell.get_or_init(read)
+}
+
+/// [`self_qos_decision`] for the process environment, read once.
+pub fn self_qos_requested() -> Option<SelfQosTiers> {
+    static TIERS: std::sync::OnceLock<Option<SelfQosTiers>> = std::sync::OnceLock::new();
+    self_qos_cached(&TIERS, || self_qos_decision(SELF_QOS.var_os().as_deref()))
+}
+
+#[cfg(test)]
+mod qos_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    #[test]
+    fn self_qos_unset_makes_no_call() {
+        assert_eq!(self_qos_decision(None), None);
+        assert!(!SELF_QOS.on_for(None));
+        assert_eq!(SELF_QOS.default, "off");
+        assert_eq!(SELF_QOS.rule, crate::switches::Rule::OnlyOne);
+    }
+
+    #[test]
+    fn self_qos_set_requests_playbook_tiers() {
+        let tiers = self_qos_decision(Some(OsStr::new("1"))).expect("on");
+        assert_eq!(tiers.latency, LATENCY_QOS_TIER_0);
+        assert_eq!(tiers.throughput, THROUGHPUT_QOS_TIER_0);
+        assert_eq!(tiers.latency, (0xFF << 16) | 1);
+        assert_eq!(tiers.throughput, (0xFE << 16) | 1);
+        assert_eq!(self_qos_decision(Some(OsStr::new("0"))), None);
+        assert_eq!(self_qos_decision(Some(OsStr::new("on"))), None);
+    }
+
+    #[test]
+    fn self_qos_switch_is_evaluated_once() {
+        let cell = OnceLock::new();
+        let reads = AtomicUsize::new(0);
+        let want = Some(SelfQosTiers {
+            latency: LATENCY_QOS_TIER_0,
+            throughput: THROUGHPUT_QOS_TIER_0,
+        });
+        let first = self_qos_cached(&cell, || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            self_qos_decision(Some(OsStr::new("1")))
+        });
+        let second = self_qos_cached(&cell, || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            self_qos_decision(Some(OsStr::new("1")))
+        });
+        assert_eq!(first, want);
+        assert_eq!(second, want);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
 }

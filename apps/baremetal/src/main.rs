@@ -372,6 +372,44 @@ fn old_switch_names() {
 #[global_allocator]
 static ALLOC: host_alloc::HostAlloc = host_alloc::HostAlloc;
 
+/// Self-targeting `TASK_OVERRIDE_QOS_POLICY` when `BAREMETAL_SELF_QOS=1` (off: no call).
+#[cfg(target_os = "macos")]
+fn apply_self_qos_override() {
+    let Some(tiers) = baremetal_core::switches::self_qos_requested() else {
+        return;
+    };
+    #[repr(C)]
+    struct TaskQosPolicy {
+        task_latency_qos_tier: i32,
+        task_throughput_qos_tier: i32,
+    }
+    unsafe extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_policy_set(task: u32, flavor: u32, policy_info: *mut i32, count: u32) -> i32;
+    }
+    const TASK_OVERRIDE_QOS_POLICY: u32 = 9;
+    const TASK_QOS_POLICY_COUNT: u32 = 2;
+    let mut info = TaskQosPolicy {
+        task_latency_qos_tier: tiers.latency,
+        task_throughput_qos_tier: tiers.throughput,
+    };
+    // Raise process QoS so GPU-bound waits do not pin P-cores at the DVFS floor.
+    let kr = unsafe {
+        task_policy_set(
+            mach_task_self(),
+            TASK_OVERRIDE_QOS_POLICY,
+            (&raw mut info as *mut TaskQosPolicy).cast(),
+            TASK_QOS_POLICY_COUNT,
+        )
+    };
+    tracing::info!(
+        succeeded = kr == 0,
+        latency_tier = tiers.latency,
+        throughput_tier = tiers.throughput,
+        "self-targeting TASK_OVERRIDE_QOS_POLICY"
+    );
+}
+
 fn main() -> Result<()> {
     old_switch_names();
     baremetal_core::logging::init("info");
@@ -381,6 +419,8 @@ fn main() -> Result<()> {
         switch = baremetal_core::switches::MIMALLOC.on(),
         "host allocator"
     );
+    #[cfg(target_os = "macos")]
+    apply_self_qos_override();
     #[cfg(target_os = "macos")]
     {
         baremetal_hle::set_pre_exit_hook(shutdown_gpu);
