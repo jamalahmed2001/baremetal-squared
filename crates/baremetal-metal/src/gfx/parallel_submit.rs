@@ -455,11 +455,14 @@ impl Metal {
         &self,
         passes: &[Pass<'_, Metal>],
     ) -> Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        // #1085: time + count the walk so a quadratic contains/commit shows as `cb_heap_walk`.
+        let _walk = Timer::new(Metric::CbHeapWalk);
         let mut seen: Vec<*const Heap> = Vec::with_capacity(4);
         let mut sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> = Vec::with_capacity(4);
         let mut last_res: *const Heap = std::ptr::null();
         let mut last_smp: *const Heap = std::ptr::null();
         let mut visit = |h: &Heap| {
+            frame_time::count(Metric::CbHeapVisits, 1);
             let ptr = h as *const Heap;
             if !seen.contains(&ptr) {
                 self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
@@ -1792,9 +1795,12 @@ pub(super) fn encode_and_commit_chunk_ex(
             committed,
         },
         |ready| {
+            // #1085: split gate / upload / Metal commit so a wall gap with idle GPU picks (a)/(b)/(c).
+            let gate = Timer::new(Metric::CbCommitGate);
             let Some(commit_gate) = RESIDENCY.changes() else {
                 // `stop_gpu` closed `RESIDENCY` before signaling `STOP_VALUE` on every tracked
                 // event in `wake_and_drain`, so recovering on the CPU leaves no waiter stranded.
+                drop(gate);
                 ready.flight_owed.recover();
                 ready.flight_owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
                 if ready.flight_owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1802,6 +1808,7 @@ pub(super) fn encode_and_commit_chunk_ex(
                 }
                 return;
             };
+            drop(gate);
             // Push `Flight` inside the FIFO reorder ring right before `cb.commit()` so `FLIGHTS`
             // stays strictly sorted by ascending `serial` and the completion handler always finds it.
             {
@@ -1819,8 +1826,12 @@ pub(super) fn encode_and_commit_chunk_ex(
                 let _ = stamp.set(frame_time::GpuSubmission::begin(started));
             }
             // The textures this submission reads may still be uploading on helper threads.
+            // `UploadRoundWait` is charged inside `wait` and now samples cpu_union (#1085).
             super::upload_rounds::wait(super::upload_rounds::started());
-            crate::metal::residency_timed("cb_commit", None, || ready.cb.0.commit());
+            {
+                let _metal = Timer::new(Metric::CbCommitMetal);
+                crate::metal::residency_timed("cb_commit", None, || ready.cb.0.commit());
+            }
             drop(commit_gate);
             drop(commit);
         },
