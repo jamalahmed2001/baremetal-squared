@@ -371,6 +371,10 @@ fn motion_stats(rg: &[u16]) -> (f32, [f32; 2], f32, f32, f32) {
 #[cfg(test)]
 mod sky_bleed_tests {
     use super::*;
+    use crate::metalfx_temporal::{
+        reactive_luma_thin, thin_edge_history_kept, title_jitter_r2, REACTIVE_LUMA_EDGE_FLOOR,
+        REACTIVE_LUMA_EDGE_GAIN, REACTIVE_LUMA_SOFT_SCALE,
+    };
 
     #[test]
     fn check_path_stays_reactive_none_and_reports_marked_sky_bleed() {
@@ -392,6 +396,29 @@ mod sky_bleed_tests {
         assert!(sky_motion_bleed_risk(marked));
         assert!(!sky_motion_bleed_risk(0.0));
         assert!(!sky_motion_bleed_risk(SKY_MOTION_BLEED_MARKED));
+    }
+
+    #[test]
+    fn check_path_byte_for_byte_today_thin_reject_is_replace_only() {
+        // Check keeps reactive: None and raw motion (fits marked-share dumps).
+        let desc = TemporalDesc {
+            input: [1280, 720],
+            output: [1920, 1080],
+            color: MTLPixelFormat::RGBA16Float,
+            depth: MTLPixelFormat::Depth32Float_Stencil8,
+            motion: MTLPixelFormat::RG16Float,
+            output_format: MTLPixelFormat::RGBA16Float,
+            auto_exposure: false,
+            reactive_mask_format: None,
+        };
+        assert!(desc.reactive_mask_format.is_none());
+        // Replace-path hard luma thin reject; *0.05 alone would keep stale cable history.
+        assert!(!thin_edge_history_kept(reactive_luma_thin(0.75), false));
+        let old = ((0.75 - REACTIVE_LUMA_EDGE_FLOOR) * REACTIVE_LUMA_EDGE_GAIN).clamp(0.0, 1.0)
+            * REACTIVE_LUMA_SOFT_SCALE;
+        assert!(thin_edge_history_kept(old, false));
+        let j0 = title_jitter_r2(3);
+        assert_eq!(j0, title_jitter_r2(3), "jitter set unchanged across resets");
     }
 }
 

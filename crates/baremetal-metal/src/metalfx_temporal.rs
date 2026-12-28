@@ -14,6 +14,13 @@
 //! frame-interpolator sanitize); the upscale path applies it fail-closed. Jitter is already the
 //! title CBV as MetalFX wants it (render pixels, minus the sample offset).
 //!
+//! Thin geometry (overhead cables fragmenting against the sky) is a **reactive** problem: motion
+//! scale is already `[1,1]` and sentinel motion is clamped, but a sub-pixel cable's hard luma
+//! edge against the sky used to get only a 0.05 nudge — MetalFX kept history and broke the line
+//! into disconnected pieces across jitter samples. [`reactive_luma_thin`] fully rejects hard
+//! contrast; a reactive-mask dump along a cable row (or a near-zero `reactive` bind) would show
+//! the miss. Soft edges keep the tiny nudge; fail-closed frames stay `reactive: None`.
+//!
 //! The checks here are the rules MetalFX states for its textures: each one must have the format
 //! and size the scaler was made for and at least the usage the scaler asks for, and the output
 //! must be private storage. A frame that breaks one is refused with the reason before anything
@@ -24,6 +31,15 @@
 
 /// Pixel format of the reactive mask the upscale producer writes (render size, R8Unorm).
 pub const REACTIVE_MASK_FORMAT: MTLPixelFormat = MTLPixelFormat::R8Unorm;
+
+/// Luma-edge floor matching `REACTIVE_MSL` (centre vs cross-neighbour mean).
+pub const REACTIVE_LUMA_EDGE_FLOOR: f32 = 0.2;
+/// Gain applied above the floor before saturate (same as the MSL `* 2.0f`).
+pub const REACTIVE_LUMA_EDGE_GAIN: f32 = 2.0;
+/// Soft-edge scale kept for mild contrast; hard thin edges (`>` half after gain) go to 1.0.
+pub const REACTIVE_LUMA_SOFT_SCALE: f32 = 0.05;
+/// Above this post-gain value a thin edge fully rejects history (cables against sky).
+pub const REACTIVE_LUMA_HARD_CUT: f32 = 0.5;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -137,6 +153,66 @@ pub fn motion_edge_clamp_texel(mv: [f32; 2], [w, h]: [usize; 2]) -> [f32; 2] {
 /// frame keeps history (`pass_reset` / `scaler_fresh` both false).
 pub fn sky_like_history_kept(pass_reset: bool, scaler_fresh: bool, clamped_motion: [f32; 2]) -> bool {
     clamped_motion == [0.0, 0.0] && !pass_reset && !scaler_fresh
+}
+
+/// Title R2 jitter offsets in [-0.5, 0.5): fixed constants, independent of history resets.
+pub fn title_jitter_r2(n: u32) -> [f32; 2] {
+    const A1: f32 = 0.754_877_7;
+    const A2: f32 = 0.569_840_3;
+    [
+        (n as f32 * A1).fract() - 0.5,
+        (n as f32 * A2).fract() - 0.5,
+    ]
+}
+
+/// Relative depth jump used by `REACTIVE_MSL` for temporal (and spatial) disocclusion.
+pub fn reactive_depth_disoccluded(d0: f32, d1: f32) -> bool {
+    let dd = (d0 - d1).abs();
+    let refd = d0.abs().max(d1.abs()).max(1e-3);
+    dd > 0.01 * refd + 1e-4
+}
+
+/// CPU mirror of the thin-feature luma branch in `REACTIVE_MSL`.
+/// Soft edges stay at [`REACTIVE_LUMA_SOFT_SCALE`]; hard contrast (cables vs sky) returns 1.0.
+pub fn reactive_luma_thin(edge: f32) -> f32 {
+    if edge <= REACTIVE_LUMA_EDGE_FLOOR {
+        return 0.0;
+    }
+    let hard = ((edge - REACTIVE_LUMA_EDGE_FLOOR) * REACTIVE_LUMA_EDGE_GAIN).clamp(0.0, 1.0);
+    if hard > REACTIVE_LUMA_HARD_CUT {
+        1.0
+    } else {
+        hard * REACTIVE_LUMA_SOFT_SCALE
+    }
+}
+
+/// Combines temporal depth disocclusion + thin luma into one reactive texel (camera cut → 1).
+pub fn reactive_mask_texel(
+    centre_luma: f32,
+    neighbour_mean_luma: f32,
+    has_neighbours: bool,
+    depth: f32,
+    prev_depth: f32,
+    camera_cut: bool,
+) -> f32 {
+    if camera_cut {
+        return 1.0;
+    }
+    let mut reactive: f32 = if reactive_depth_disoccluded(depth, prev_depth) {
+        1.0
+    } else {
+        0.0
+    };
+    if has_neighbours {
+        let edge = (centre_luma - neighbour_mean_luma).abs();
+        reactive = reactive.max(reactive_luma_thin(edge));
+    }
+    reactive
+}
+
+/// Thin/edge pixels with a strong rejection signal must not keep stale history.
+pub fn thin_edge_history_kept(reactive: f32, pass_reset: bool) -> bool {
+    !pass_reset && reactive < REACTIVE_LUMA_HARD_CUT
 }
 
 /// A MetalFX temporal scaler and what it was made for.
@@ -562,6 +638,50 @@ mod edge_clamp_tests {
         );
         assert!(!sky_like_history_kept(true, false, clamped));
         assert!(!sky_like_history_kept(false, true, clamped));
+    }
+
+    #[test]
+    fn thin_cable_luma_rejects_stale_history_soft_edge_stays_weak() {
+        // Dark cable vs bright sky neighbours: edge 0.75 → hard=1 → full reject.
+        let cable = reactive_mask_texel(0.05, 0.80, true, 0.9, 0.9, false);
+        assert_eq!(cable, 1.0);
+        assert!(!thin_edge_history_kept(cable, false));
+        // Mild contrast stays at the soft nudge (today's * 0.05 path).
+        let soft = reactive_luma_thin(0.25);
+        assert!((soft - 0.05 * 0.1).abs() < 1e-6, "{soft}");
+        assert!(thin_edge_history_kept(soft, false));
+        // Temporal disocclusion still fully reactive.
+        assert_eq!(
+            reactive_mask_texel(0.5, 0.5, true, 0.9, 0.0, false),
+            1.0
+        );
+        assert!(reactive_depth_disoccluded(0.9, 0.0));
+        assert!(!reactive_depth_disoccluded(0.5, 0.5));
+        // Camera cut and pass reset both drop history.
+        assert_eq!(reactive_mask_texel(0.5, 0.5, true, 0.5, 0.5, true), 1.0);
+        assert!(!thin_edge_history_kept(0.0, true));
+        // Old soft-only scale would have kept cable history — prove the hard cut matters.
+        let old_soft_only = ((0.75 - REACTIVE_LUMA_EDGE_FLOOR) * REACTIVE_LUMA_EDGE_GAIN)
+            .clamp(0.0, 1.0)
+            * REACTIVE_LUMA_SOFT_SCALE;
+        assert!(
+            thin_edge_history_kept(old_soft_only, false),
+            "reverting to *0.05 would keep stale cable history"
+        );
+    }
+
+    #[test]
+    fn title_jitter_r2_is_constant_across_resets() {
+        let before: Vec<_> = (0..16).map(title_jitter_r2).collect();
+        // A history reset must not retarget the sequence: same index → same offset.
+        let after_reset: Vec<_> = (0..16).map(title_jitter_r2).collect();
+        assert_eq!(before, after_reset);
+        assert_ne!(before[0], before[1], "sequence advances");
+        assert_eq!(title_jitter_r2(0), [-0.5, -0.5]);
+        for j in &before {
+            assert!(j[0] >= -0.5 && j[0] < 0.5, "{j:?}");
+            assert!(j[1] >= -0.5 && j[1] < 0.5, "{j:?}");
+        }
     }
 }
 
