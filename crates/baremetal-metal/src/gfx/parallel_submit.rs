@@ -405,13 +405,9 @@ impl Metal {
             update_fences.push(uf);
         }
         let spawned_fences: Vec<MtlFence> = update_fences.iter().flatten().cloned().collect();
-        let empty_gates_fallback;
-        let parallel_gates = if gates.is_empty() {
-            empty_gates_fallback = vec![None; rp.draws.len()];
-            empty_gates_fallback.as_slice()
-        } else {
-            gates
-        };
+        // Empty gates: pass through (no vec![None; draws.len()] — draw loop treats missing as ungated).
+        let parallel_gates =
+            crate::encode_parallel::parallel_gates_for_draws(gates, rp.draws.len());
         let (total_uses, first_err) = self.encode_workers.borrow_mut().with_threads(|pool| {
             crate::encode_parallel::run_parallel_render_slices(
                 pool,
@@ -2145,11 +2141,12 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
     let mut gates = 0usize;
     let mut wave_end = 0usize;
     let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
-    let mut bound_pso: Option<usize> = None;
+    // Dirty-mask: emit setComputePipelineState / on_heaps only when the value differs (cleared after gate).
+    let mut bound_pso = crate::encode_parallel::StateShadow::<usize>::new();
     let mut bound_heaps: [Option<usize>; 2] = [None, None];
     let mut bound_static: Option<usize> = None;
     let mut held = Held::new(dedup);
-    let mut last_heaps = None;
+    let mut last_heaps = crate::encode_parallel::StateShadow::<[usize; 2]>::new();
     // Hoisted: one `useResources:count:usage:` per dispatch when len > 1 (no per-dispatch alloc).
     let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
     let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
@@ -2284,7 +2281,8 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     }
                     if !batch_records.is_empty() {
                         encode_gate_op(ComputeGateOp::Batch(&batch_records, (out, out_base, gates)))?;
-                        bound_pso = None;
+                        // Gate kernel replaced the encoder's PSO; clear shadow so the next draw rebinds.
+                        bound_pso.clear();
                     }
                 }
                 wave_end = end;
@@ -2303,18 +2301,17 @@ fn encode_compute_dispatches_into_ex<'d, 'r>(
                     let at = out_base + gates * GATE_STRIDE;
                     gates += 1;
                     encode_gate_op(ComputeGateOp::Single(d.count, record, pso_key as u32, (out, at)))?;
-                    bound_pso = None;
+                    bound_pso.clear();
                     Some((out, at))
                 }
                 _ => None,
             }
         };
         on_trace(pso_key, d, gated);
-        if bound_pso != Some(pso_key) {
+        if bound_pso.take_if_changed(pso_key) {
             e.setComputePipelineState(&d.pipeline.0);
-            bound_pso = Some(pso_key);
         }
-        if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
+        if last_heaps.take_if_changed(heap_key(&d.heaps)) {
             on_heaps(&d.heaps);
         }
         bind_root_compute_into(
@@ -5298,24 +5295,44 @@ fn patch_hw_rt_vrt1_fragment_root(
     fragment[off..off + 4].copy_from_slice(&base_slot.to_le_bytes());
 }
 
+/// True when any draw needs a cloned/patched fragment root for parallel VRT1 HW-RT.
+#[inline]
+fn draw_needs_rt_vrt1_root_patch(d: &Draw<'_, Metal>) -> bool {
+    d.pipeline.uses_hw_rt && d.pipeline.tlas_root_offset.is_some()
+}
+
 // Patches HW-RT fragment roots + useResource headers (coordinator already wrote heap slots / CB wait).
+// Avoids a per-draw Draw clone when only the headers `useResource` is required (no root patch).
 fn bind_render_rt_vrt1<'a>(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     draws: &'a [Draw<'a, Metal>],
     rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
 ) -> Option<Vec<Draw<'a, Metal>>> {
     let (headers, ring_idx) = rt_vrt1?;
-    if !draws.iter().any(|d| d.pipeline.uses_hw_rt) {
+    let mut stages = MTLRenderStages(0);
+    let mut needs_patch = false;
+    for d in draws {
+        if d.pipeline.uses_hw_rt {
+            stages = stages | producer_stages_for_pipeline(d.pipeline) | MTLRenderStages::Fragment;
+            needs_patch |= draw_needs_rt_vrt1_root_patch(d);
+        }
+    }
+    if stages.0 == 0 {
         return None;
     }
-    let mut stages = MTLRenderStages(0);
+    e.useResource_usage_stages(
+        ProtocolObject::from_ref(headers),
+        MTLResourceUsage::Read,
+        stages,
+    );
+    // No root bytes to rewrite → keep the caller's draws (zero per-draw alloc on this path).
+    if !needs_patch {
+        return None;
+    }
     let out = draws
         .iter()
         .map(|d| {
-            if d.pipeline.uses_hw_rt {
-                stages = stages | producer_stages_for_pipeline(d.pipeline) | MTLRenderStages::Fragment;
-            }
-            let fragment_root = if d.pipeline.uses_hw_rt
+            let fragment_root = if draw_needs_rt_vrt1_root_patch(d)
                 && let Some(offset) = d.pipeline.tlas_root_offset
             {
                 let mut frag = d.fragment_root.as_ref().unwrap_or(&d.root).0.clone();
@@ -5347,13 +5364,6 @@ fn bind_render_rt_vrt1<'a>(
             }
         })
         .collect();
-    if stages.0 != 0 {
-        e.useResource_usage_stages(
-            ProtocolObject::from_ref(headers),
-            MTLResourceUsage::Read,
-            stages,
-        );
-    }
     Some(out)
 }
 
@@ -5746,6 +5756,91 @@ mod tests {
         let has_hw_rt_compute = false;
         let has_hw_rt_render = true;
         assert!(has_hw_rt_compute || has_hw_rt_render);
+    }
+
+    #[test]
+    fn draw_loop_rt_vrt1_skips_per_draw_clone_without_tlas_root_offset() {
+        // Counter moved: enc_render / execute (no Vec<Draw> clone when only useResource is needed).
+        use baremetal_backend::resources::{Draw, DrawCall, DrawState, Topology};
+        use crate::gfx::RenderPipeline;
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let pipe = RenderPipeline::test_msl({
+            use objc2_foundation::NSString;
+            use objc2_metal::{MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
+            let lib = metal
+                .dev
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(
+                        "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v() { return float4(0,0,0,1); }\nfragment float4 f() { return float4(1); }",
+                    ),
+                    None,
+                )
+                .unwrap();
+            let pd = MTLRenderPipelineDescriptor::new();
+            pd.setVertexFunction(Some(&lib.newFunctionWithName(&NSString::from_str("v")).unwrap()));
+            pd.setFragmentFunction(Some(&lib.newFunctionWithName(&NSString::from_str("f")).unwrap()));
+            // SAFETY: colour attachment 0 is in range.
+            unsafe {
+                pd.colorAttachments()
+                    .objectAtIndexedSubscript(0)
+                    .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            }
+            metal
+                .dev
+                .newRenderPipelineStateWithDescriptor_error(&pd)
+                .unwrap()
+        });
+        // uses_hw_rt without tlas_root_offset → headers useResource only, no Draw clone.
+        let mut pipe_hw = pipe;
+        pipe_hw.uses_hw_rt = true;
+        pipe_hw.tlas_root_offset = None;
+        assert!(!draw_needs_rt_vrt1_root_patch(&Draw {
+            pipeline: &pipe_hw,
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: HeapAccess::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        }));
+        pipe_hw.tlas_root_offset = Some(8);
+        let needs = draw_needs_rt_vrt1_root_patch(&Draw {
+            pipeline: &pipe_hw,
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: HeapAccess::default(),
+            resources: Vec::new(),
+            vertex_buffers: Vec::new(),
+            index_buffer: None,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: None,
+            count: None,
+        });
+        assert!(needs, "tlas_root_offset forces a root patch (clone path)");
     }
 
     #[test]

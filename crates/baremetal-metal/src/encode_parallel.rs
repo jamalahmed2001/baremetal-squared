@@ -40,6 +40,69 @@ pub(crate) const PARALLEL_MIN_PASSES: usize = 4;
 /// Maximum concurrent encode workers (sized for Apple Silicon P-cores without oversubscription).
 pub(crate) const PARALLEL_MAX_WORKERS: usize = 4;
 
+/// Dirty-mask state shadow for one Metal encoder: emit a setter only when the value differs.
+/// Cleared on encoder switch so nothing carries across encoders (fail closed).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StateShadow<T: PartialEq + Copy> {
+    last: Option<T>,
+    emits: u64,
+}
+
+impl<T: PartialEq + Copy> StateShadow<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: None,
+            emits: 0,
+        }
+    }
+
+    /// Forget last value after ending / replacing the encoder.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+
+    /// `true` when the Metal setter must run (value differs from what this encoder last got).
+    #[inline]
+    pub(crate) fn take_if_changed(&mut self, v: T) -> bool {
+        if self.last == Some(v) {
+            return false;
+        }
+        self.last = Some(v);
+        self.emits += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn emits(&self) -> u64 {
+        self.emits
+    }
+}
+
+/// Gates for a draw loop: never allocates a `None` per draw when `gates` is empty
+/// (`encode_render_draws_slice` already treats a missing index as ungated).
+#[inline]
+pub(crate) fn parallel_gates_for_draws<'a>(
+    gates: &'a [Option<usize>],
+    _draw_count: usize,
+) -> &'a [Option<usize>] {
+    gates
+}
+
+/// Subordinate-encoder gates window: empty → empty (no `gates[slice]` panic / no `vec![None; N]`).
+#[inline]
+pub(crate) fn parallel_gates_slice<'a>(
+    gates: &'a [Option<usize>],
+    slice: Range<usize>,
+) -> &'a [Option<usize>] {
+    if gates.is_empty() {
+        gates
+    } else {
+        &gates[slice]
+    }
+}
+
 /// Minimum draw count in a render pass before splitting with `MTLParallelRenderCommandEncoder`.
 pub(crate) fn parallel_render_min_draws() -> usize {
     static MIN_DRAWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -827,10 +890,12 @@ pub(crate) fn run_parallel_render_slices(
                 let _pool = SubmitPool::push();
                 let enc = Encoding::new(sub.into_inner());
                 let mut uses = 0u64;
+                // Empty gates: do not slice (and never allocate vec![None; draws]); draw loop treats missing as ungated.
+                let gate_slice = parallel_gates_slice(gates_ref.get(), slice.clone());
                 let r = encode_render_draws_slice(
                     &enc,
                     &draws_ref.get()[slice.clone()],
-                    &gates_ref.get()[slice],
+                    gate_slice,
                     gated_send.map(|(g, off)| (g.get(), off)),
                     default_depth.get(),
                     rt_size,
@@ -856,10 +921,11 @@ pub(crate) fn run_parallel_render_slices(
         // Encode the last draw slice on the coordinator thread.
         let enc = Encoding::new(last_sub.into_inner());
         let mut uses = 0u64;
+        let gate_slice = parallel_gates_slice(gates_ref.get(), last_slice.clone());
         let r = encode_render_draws_slice(
             &enc,
             &draws_ref.get()[last_slice.clone()],
-            &gates_ref.get()[last_slice],
+            gate_slice,
             gated_send.map(|(g, off)| (g.get(), off)),
             default_depth.get(),
             rt_size,
@@ -898,6 +964,58 @@ pub(crate) fn run_parallel_render_slices(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn draw_loop_state_shadow_skips_unchanged_setter_and_emits_after_encoder_switch() {
+        // Counter moved: enc_compute / execute (redundant setComputePipelineState / heap sets).
+        let mut pso = StateShadow::<usize>::new();
+        assert!(pso.take_if_changed(0xA));
+        assert!(!pso.take_if_changed(0xA), "unchanged value must not emit twice in a row");
+        assert_eq!(pso.emits(), 1);
+        assert!(pso.take_if_changed(0xB));
+        assert_eq!(pso.emits(), 2);
+        pso.clear();
+        assert!(
+            pso.take_if_changed(0xB),
+            "encoder switch must re-emit the same value"
+        );
+        assert_eq!(pso.emits(), 3);
+
+        // ~5k draws sharing one PSO → one emit (not 5k).
+        let mut shared = StateShadow::new();
+        let mut emits = 0u64;
+        for _ in 0..5_000usize {
+            if shared.take_if_changed(0xC) {
+                emits += 1;
+            }
+        }
+        assert_eq!(emits, 1);
+        assert_eq!(shared.emits(), 1);
+    }
+
+    #[test]
+    fn draw_loop_hot_path_avoids_per_draw_empty_gates_allocation() {
+        // Counter moved: enc_render / execute (no vec![None; N] before the draw loop).
+        const N: usize = 5_000;
+        let empty: Vec<Option<usize>> = Vec::new();
+        let gates = parallel_gates_for_draws(&empty, N);
+        assert!(gates.is_empty());
+        assert_eq!(empty.capacity(), 0, "empty gates must not allocate N Option slots");
+        // N draws: missing index is ungated — zero heap growth for a gates fallback.
+        let mut none_hits = 0usize;
+        for k in 0..N {
+            none_hits += usize::from(gates.get(k).copied().flatten().is_none());
+        }
+        assert_eq!(none_hits, N);
+        // Old path: `vec![None; N]` capacity == N; new path keeps capacity 0 across N lookups.
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(parallel_gates_for_draws(&[], N).len(), 0);
+        // Subordinate slice of empty gates stays empty (no panic, no fallback alloc).
+        assert!(parallel_gates_slice(&[], 0..75).is_empty());
+        assert!(parallel_gates_slice(&[], 150..225).is_empty());
+        let filled = vec![None, Some(0), None];
+        assert_eq!(parallel_gates_slice(&filled, 1..3), &[Some(0), None]);
+    }
 
     #[test]
     fn render_threshold_parses_positive_counts_and_falls_back() {
