@@ -634,7 +634,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     note_written_scratch: RefCell<Vec<usize>>,
     /// `BAREMETAL_MARKS=1|verify`: Marks active, full scan still runs; verify compares them.
     marks_shadow: bool,
+    /// `BAREMETAL_MARKS=active`: skip the full scan only after N agreeing verifies (fail closed).
+    marks_active: bool,
     marks: RefCell<Option<Box<note_written::ViewHeapMarks>>>,
+    marks_skip: RefCell<note_written::MarksSkipState>,
     memory_table_fast: super::command_verify::PrepMode,
     pub(super) memory_table_scratch: RefCell<Vec<u32>>,
     typed_indices_scratch: RefCell<Vec<usize>>,
@@ -2258,6 +2261,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
         let pool_chunks = super::pool_chunks::PoolChunks::from_env();
         let pairs_limit = if pool_chunks.enabled() { addr::CHUNKED_PAIRS } else { addr::PAIRS };
+        let marks_mode = note_written::marks_mode_from_value(
+            std::env::var("BAREMETAL_MARKS").ok().as_deref(),
+        );
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
@@ -2326,11 +2332,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),
             note_written_epoch: Cell::new(1),
             note_written_scratch: RefCell::default(),
-            marks_shadow: matches!(
-                std::env::var("BAREMETAL_MARKS").as_deref(),
-                Ok("1") | Ok("verify")
-            ),
+            marks_shadow: marks_mode == note_written::MarksMode::Shadow,
+            marks_active: marks_mode == note_written::MarksMode::Active,
             marks: RefCell::new(None),
+            marks_skip: RefCell::new(note_written::MarksSkipState::default()),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             typed_indices_scratch: RefCell::default(),
@@ -8538,7 +8543,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(n) => *at..(*at + n).min(h.count),
                 None => Self::table_span(h, slot, *at, binding),
             };
-            // Full scan always runs; Marks never replace it in this task.
             self.append_table_written_for_note(h, span, &mut written);
         }
         if !written.is_empty() {
@@ -8610,6 +8614,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Err(msg) = self.shadow_verify_marks_slots(heap.start, heap_len, span, scan_dirty) {
             tracing::error!(heap = heap.start, "{msg}");
         }
+    }
+
+    /// Active-mode verify after a full scan: update skip streak / cool-off; clear span bits.
+    fn shadow_verify_marks_after_scan_active(
+        &self,
+        heap: &NativeHeap<B>,
+        span: std::ops::Range<usize>,
+        scan_dirty: &[u32],
+    ) {
+        if !self.marks_active || self.marks.borrow().is_none() {
+            return;
+        }
+        let heap_len = heap.count as u64 * Self::step(heap.kind);
+        let result = self.shadow_verify_marks_slots(heap.start, heap_len, span.clone(), scan_dirty);
+        if let Some(marks) = self.marks.borrow_mut().as_deref_mut() {
+            note_written::clear_span_bits(marks, span);
+        }
+        match result {
+            Ok(_) => self.marks_skip.borrow_mut().on_agree(),
+            Err(msg) => {
+                tracing::error!(heap = heap.start, "{msg}");
+                self.marks_skip.borrow_mut().on_mismatch();
+            }
+        }
+    }
+
+    /// Marks dirty slots for `span` (clears those bits). `None` → missing/undecodable (keep scan).
+    fn take_marks_dirty_slots(
+        &self,
+        heap: &NativeHeap<B>,
+        span: std::ops::Range<usize>,
+    ) -> Option<Vec<usize>> {
+        let heap_len = heap.count as u64 * Self::step(heap.kind);
+        let mut slot = self.marks.borrow_mut();
+        let marks = slot.as_deref_mut()?;
+        note_written::take_dirty_slots(marks, heap.start, heap_len, span)
     }
 
     /// The entries of the table bound at root `slot` from entry `at` that a submission checks
@@ -9144,7 +9184,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
                 #[cfg(not(target_os = "macos"))]
                 let use_parallel_ordered_guest = false;
-                if use_parallel_tiled_guest {
+                let marks_choice = note_written::marks_submission(
+                    if self.marks_active {
+                        note_written::MarksMode::Active
+                    } else if self.marks_shadow {
+                        note_written::MarksMode::Shadow
+                    } else {
+                        note_written::MarksMode::Off
+                    },
+                    &self.marks_skip.borrow(),
+                );
+                let marks_dirty = if marks_choice == note_written::MarksSubmission::MarksSkip {
+                    match self.take_marks_dirty_slots(h, *at..end) {
+                        Some(dirty) => Some(dirty),
+                        None => {
+                            note_written::report_marks_skip_fallback(
+                                h.start,
+                                "marks missing or undecodable",
+                            );
+                            self.marks_skip.borrow_mut().on_mismatch();
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let used_marks_skip = marks_dirty.is_some();
+                if let Some(dirty) = marks_dirty {
+                    if !dirty.is_empty() {
+                        self.classify_changes(
+                            h,
+                            dirty,
+                            dependencies,
+                            &mut quick,
+                            Some(&mut cached_hits),
+                            saved,
+                            &record_of,
+                        );
+                    }
+                } else if use_parallel_tiled_guest {
                     // Restores 6-thread `classify_changes_tiled_guest` + worker `pre_cached`
                     // `mirror_cache` lookups even when `OFFLOCK_PREP=1` / `TITLE_SPLIT=1` is on
                     // (`classify_changes_tiled_guest_with` unlocks TITLE under `PREP_GATE`).
@@ -9237,6 +9315,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if self.marks_shadow {
                     let scan_dirty: Vec<u32> = quick.iter().map(|(i, _, _)| *i as u32).collect();
                     self.shadow_verify_marks_after_scan(h, *at..end, &scan_dirty);
+                } else if self.marks_active && !used_marks_skip {
+                    let scan_dirty: Vec<u32> = quick.iter().map(|(i, _, _)| *i as u32).collect();
+                    self.shadow_verify_marks_after_scan_active(h, *at..end, &scan_dirty);
                 }
                 exact_from = if quick.is_empty() {
                     end
