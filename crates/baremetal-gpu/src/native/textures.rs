@@ -4001,6 +4001,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_placed(&mut self, address: u64, key: usize, pool: usize, size: usize) {
         // Only a title placement reaches here, never a table scan or descriptor copy. A
         // placement at the same address can now reclaim memory covered since the last one.
+        if self.host.is_evicted(key) {
+            self.host.note_evicted_placed_again();
+        }
         self.host.placed_again(key);
         // Placed again while another placement covers it and its copy is still resident: the
         // title uses both views. The pair is exempt before either is cleared.
@@ -7778,6 +7781,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             bytes
         };
+        self.host.set_budget_limit(self.budget.limit);
     }
 
     /// Whether `t` (title texture `key`) may be given up: a sampled texture filled only from title
@@ -7790,7 +7794,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && Rc::strong_count(&t.texture) <= 2
             && !self.host.texture_in_use(key)
             && !self.heap_read_lately(key)
-            && !self.unloaded.contains(&key)
+            && !(is_placed_key(key) && self.unloaded.contains(&key))
             && !self.is_named(key)
     }
 
@@ -8026,6 +8030,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     fn realize_names(&mut self, named: &FastSet<usize>) {
+        self.host.clear_evicted_placed_again();
         for &key in named {
             if self.host.is_evicted(key) {
                 self.realize(key);
@@ -8427,7 +8432,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 #[cfg(test)]
 mod place_budget_tests {
     use super::{MEASURED_WORKING_SET_TEXTURE_BUDGET, Title};
-    use crate::native::host::mirror_tests::Recording;
+    use crate::native::host::mirror_tests::{CoveredCopies, Recording};
+    use crate::native::list::NativeList;
     use crate::native::memory::PoolTable;
     use super::TextureInfo;
     use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
@@ -8442,6 +8448,67 @@ mod place_budget_tests {
         assert_eq!(t.budget.limit, 1, "tiny test budgets stay tiny");
         t.set_texture_budget(0);
         assert_eq!(t.budget.limit, 0, "0 stays off");
+    }
+
+    /// #1008: covered give-up under `budget.limit == 0` must not sticky-pin `any_evicted()`.
+    #[test]
+    fn covered_give_up_with_budget_off_does_not_sticky_any_evicted() {
+        let mut f = CoveredCopies::new();
+        f.title.covered_clear = false;
+        assert_eq!(f.title.budget.limit, 0);
+        let old = f.place(0, 32);
+        let _new = f.place(0x800, 16);
+        assert!(f.title.covered.contains_key(&old));
+        f.title.give_up_covered();
+        assert!(f.title.host.is_evicted(old), "key stays evicted for remake-on-name");
+        assert!(
+            !f.title.host.any_evicted(),
+            "covered give-up with budget off must not make any_evicted sticky"
+        );
+        assert!(!f.title.names_wanted());
+
+        // Same set under a real budget must still force the conservative path.
+        f.title.set_texture_budget(1);
+        assert!(
+            f.title.host.any_evicted(),
+            "a real budget eviction must force any_evicted"
+        );
+        f.title.set_texture_budget(0);
+        assert!(!f.title.host.any_evicted());
+
+        let address = f
+            .title
+            .placed
+            .iter()
+            .find(|&(_, &(k, _))| k == old)
+            .map(|(&a, _)| a)
+            .expect("placed address for old");
+        f.title.texture_placed(address, old, 1, 32 * 32 * 4);
+        assert!(
+            f.title.host.any_evicted(),
+            "re-placing an evicted key sets evicted_placed_again"
+        );
+        let _ = f.title.keep_named(std::iter::empty::<&NativeList<Recording>>());
+        assert!(
+            !f.title.host.any_evicted(),
+            "realize_names clears evicted_placed_again"
+        );
+    }
+
+    #[test]
+    fn budget_eviction_does_make_any_evicted() {
+        let host = crate::native::host::NativeHost::new(Recording::default());
+        let key = 0x1008usize;
+        host.set_budget_limit(1);
+        host.evict_texture(key);
+        assert!(host.is_evicted(key));
+        assert!(host.any_evicted(), "budget.limit > 0 gates any_evicted on");
+        host.set_budget_limit(0);
+        assert!(!host.any_evicted(), "budget off without re-placement clears the gate");
+        host.note_evicted_placed_again();
+        assert!(host.any_evicted(), "evicted_placed_again restores the gate");
+        host.clear_evicted_placed_again();
+        assert!(!host.any_evicted());
     }
 
     #[test]
@@ -8460,8 +8527,10 @@ mod place_budget_tests {
         })
         .unwrap();
         let mem = vec![0u8; layout.size as usize];
+        let address = mem.as_ptr() as u64;
+        let key = super::placed_key(address, &[0; 14]);
         t.texture_created(
-            1,
+            key,
             TextureInfo {
                 dimension: Dimension::Tex2d,
                 format: 28,
@@ -8474,13 +8543,13 @@ mod place_budget_tests {
                 size: mem.len(),
             },
         );
-        assert!(t.realize(1));
-        assert!(t.unloaded.contains(&1), "realize queues first upload");
+        assert!(t.realize(key));
+        assert!(t.unloaded.contains(&key), "realize queues first upload");
         t.set_texture_budget(1);
         t.budget.next_check = 0;
         t.keep_to_budget();
         assert!(
-            t.textures.contains_key(&1) && t.host.knows(1),
+            t.textures.contains_key(&key) && t.host.knows(key),
             "unloaded placed texture must not be given up before its submission uploads it"
         );
         let _ = mem;
