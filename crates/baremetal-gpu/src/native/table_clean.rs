@@ -1,143 +1,8 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
-//! [`TextureRest`]: listed textures with no shown / held / shared use stop being compared (fail closed).
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::{cell::{Cell, RefCell, RefMut}, collections::{hash_map::Entry, BTreeMap}, ops::Range};
-
-/// Uploads at which every call looks again, including while rested (upstream OFTEN).
-pub(in crate::native) const REST_OFTEN: u64 = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::native) enum CompareHow {
-    Skip,
-    Sample,
-    Whole,
-}
-
-/// Rest/wake list surviving [`CleanTables::begin`]. Counters: texture_rested / texture_woken / texture_woken_late.
-#[derive(Default)]
-pub(in crate::native) struct TextureRest {
-    listed: Vec<usize>,
-    listed_set: HashSet<usize>,
-    rest_cursor: usize,
-    rested: HashSet<usize>,
-    wake_whole: HashSet<usize>,
-    late_whole: HashSet<usize>,
-    uploads: HashMap<usize, u64>,
-    pub texture_rested: u64,
-    pub texture_woken: u64,
-    pub texture_woken_late: u64,
-    pub compared: u64,
-    pub compared_whole: u64,
-}
-
-impl TextureRest {
-    #[inline]
-    pub(in crate::native) fn may_rest(shown: bool, held: bool, shared: bool) -> bool {
-        !shown && !held && !shared
-    }
-
-    pub(in crate::native) fn is_rested(&self, key: usize) -> bool {
-        self.rested.contains(&key)
-    }
-
-    pub(in crate::native) fn list(&mut self, key: usize, uploads: u64) {
-        self.uploads.insert(key, uploads);
-        if self.listed_set.insert(key) {
-            self.listed.push(key);
-        }
-    }
-
-    pub(in crate::native) fn ensure_listed(&mut self, key: usize) {
-        if self.listed_set.insert(key) {
-            self.listed.push(key);
-            self.uploads.entry(key).or_insert(0);
-        }
-    }
-
-    /// An eighth of the list each sync; rest only when shown, held and shared are all clear nos.
-    pub(in crate::native) fn consider_rest_eighth(
-        &mut self,
-        mut use_of: impl FnMut(usize) -> (bool, bool, bool),
-    ) {
-        let n = self.listed.len();
-        if n == 0 {
-            return;
-        }
-        let take = (n + 7) / 8;
-        for _ in 0..take {
-            let i = self.rest_cursor % n;
-            self.rest_cursor = i + 1;
-            let key = self.listed[i];
-            if self.rested.contains(&key) {
-                continue;
-            }
-            let (shown, held, shared) = use_of(key);
-            if Self::may_rest(shown, held, shared) {
-                self.rested.insert(key);
-                self.texture_rested = self.texture_rested.wrapping_add(1);
-            }
-        }
-    }
-
-    pub(in crate::native) fn wake_shown(&mut self, key: usize) -> bool {
-        if !self.rested.remove(&key) {
-            return false;
-        }
-        self.wake_whole.insert(key);
-        self.texture_woken = self.texture_woken.wrapping_add(1);
-        if self.uploads.get(&key).copied().unwrap_or(0) >= REST_OFTEN {
-            self.late_whole.insert(key);
-        }
-        true
-    }
-
-    /// Second look right before work for often-written textures.
-    pub(in crate::native) fn late_look_before_work(&mut self, key: usize) -> bool {
-        let uploads = self.uploads.get(&key).copied().unwrap_or(0);
-        if uploads < REST_OFTEN || !self.listed_set.contains(&key) {
-            return false;
-        }
-        self.late_whole.insert(key);
-        if self.rested.remove(&key) {
-            self.wake_whole.insert(key);
-            self.texture_woken_late = self.texture_woken_late.wrapping_add(1);
-            return true;
-        }
-        self.texture_woken_late = self.texture_woken_late.wrapping_add(1);
-        true
-    }
-
-    pub(in crate::native) fn compare_how(&self, key: usize) -> CompareHow {
-        if self.wake_whole.contains(&key) || self.late_whole.contains(&key) {
-            return CompareHow::Whole;
-        }
-        if self.rested.contains(&key) {
-            CompareHow::Skip
-        } else {
-            CompareHow::Sample
-        }
-    }
-
-    pub(in crate::native) fn note_compared(&mut self, key: usize, whole: bool) -> bool {
-        match self.compare_how(key) {
-            CompareHow::Skip => false,
-            CompareHow::Sample | CompareHow::Whole => {
-                self.wake_whole.remove(&key);
-                if whole {
-                    self.late_whole.remove(&key);
-                    self.compared_whole = self.compared_whole.wrapping_add(1);
-                }
-                self.compared = self.compared.wrapping_add(1);
-                if self.listed_set.insert(key) {
-                    self.listed.push(key);
-                }
-                true
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -182,8 +47,6 @@ pub(super) struct CleanTables {
     written_maps: RefCell<Vec<HashMap<(usize, usize), Written>>>,
     /// Cleared `Written` values recycled across submissions (Vec capacity retained).
     written_vals: RefCell<Vec<Written>>,
-    /// Survives begin/drop; idle listed textures skip compare until woken.
-    rest: RefCell<TextureRest>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -232,10 +95,6 @@ impl CleanTables {
 
     fn take_written_val(&self) -> Written {
         self.written_vals.borrow_mut().pop().unwrap_or_default()
-    }
-
-    pub(super) fn texture_rest(&self) -> RefMut<'_, TextureRest> {
-        self.rest.borrow_mut()
     }
 
     #[cfg(test)]
@@ -1076,82 +935,5 @@ mod tests {
         assert!(w.records.is_empty());
         assert!(w.records.capacity() >= rec_cap);
         assert!(w.keys.capacity() >= key_cap);
-    }
-
-    #[test]
-    fn rest_skips_compare_until_wake_reads_whole() {
-        let clean = CleanTables::default();
-        let mut rest = clean.texture_rest();
-        rest.list(0xA, 2);
-        rest.list(0xB, 2);
-        assert!(TextureRest::may_rest(false, false, false));
-        assert!(!TextureRest::may_rest(true, false, false));
-        assert!(!TextureRest::may_rest(false, true, false));
-        assert!(!TextureRest::may_rest(false, false, true));
-        rest.consider_rest_eighth(|_| (false, false, false));
-        assert!(rest.is_rested(0xA) || rest.is_rested(0xB));
-        let rested = if rest.is_rested(0xA) { 0xA } else { 0xB };
-        assert_eq!(rest.compare_how(rested), CompareHow::Skip);
-        assert!(!rest.note_compared(rested, false), "rested must not compare");
-        assert_eq!(rest.compared, 0);
-        assert_eq!(rest.texture_rested, 1);
-        assert!(rest.wake_shown(rested));
-        assert_eq!(rest.texture_woken, 1);
-        assert_eq!(rest.compare_how(rested), CompareHow::Whole);
-        assert!(rest.note_compared(rested, true), "wake reads whole");
-        assert_eq!(rest.compared_whole, 1);
-        assert_eq!(rest.compare_how(rested), CompareHow::Sample);
-    }
-
-    #[test]
-    fn rest_shown_held_or_shared_is_always_compared() {
-        let clean = CleanTables::default();
-        let mut rest = clean.texture_rest();
-        for (i, flags) in [(0x1, (true, false, false)), (0x2, (false, true, false)), (0x3, (false, false, true))] {
-            rest.list(i, 1);
-        }
-        // Eight syncs cover the whole short list; none may rest.
-        for _ in 0..8 {
-            rest.consider_rest_eighth(|k| match k {
-                0x1 => (true, false, false),
-                0x2 => (false, true, false),
-                _ => (false, false, true),
-            });
-        }
-        assert_eq!(rest.texture_rested, 0);
-        for k in [0x1, 0x2, 0x3] {
-            assert!(!rest.is_rested(k));
-            assert_eq!(rest.compare_how(k), CompareHow::Sample);
-            assert!(rest.note_compared(k, false));
-        }
-        assert_eq!(rest.compared, 3);
-    }
-
-    #[test]
-    fn rest_often_written_gets_second_look_before_work() {
-        let clean = CleanTables::default();
-        let mut rest = clean.texture_rest();
-        rest.list(0xC, REST_OFTEN);
-        rest.consider_rest_eighth(|_| (false, false, false));
-        assert!(rest.is_rested(0xC));
-        assert_eq!(rest.compare_how(0xC), CompareHow::Skip);
-        assert!(rest.late_look_before_work(0xC));
-        assert_eq!(rest.texture_woken_late, 1);
-        assert_eq!(rest.compare_how(0xC), CompareHow::Whole);
-        assert!(rest.note_compared(0xC, true));
-        assert_eq!(rest.compared_whole, 1);
-    }
-
-    #[test]
-    fn rest_survives_clean_table_begin() {
-        let clean = CleanTables::default();
-        {
-            let mut rest = clean.texture_rest();
-            rest.list(0xD, 1);
-            rest.consider_rest_eighth(|_| (false, false, false));
-            assert!(rest.is_rested(0xD));
-        }
-        let _scope = clean.begin(true);
-        assert!(clean.texture_rest().is_rested(0xD), "rest must outlive clean ranges");
     }
 }

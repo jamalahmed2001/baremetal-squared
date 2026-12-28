@@ -2053,7 +2053,6 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
         t.scan_held(&mut scan);
     }
     t.finish_heap_draw_scan(scan);
-    rest_textures_for_lists(t, lists);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2119,54 +2118,6 @@ pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
     t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
-}
-
-/// Shown / held / shared for rest: fail closed treats missing texture as held.
-fn texture_use_flags(t: &MetalTitle, key: usize) -> (bool, bool, bool) {
-    let shown = t.host.texture_in_use(key);
-    let held = match t.textures.get(&key) {
-        Some(tr) => Rc::strong_count(&tr.texture) > 2,
-        None => true,
-    };
-    let shared = t.shared_by_view.contains_key(&key)
-        || t.shared_by_view.values().any(|&obj| obj == key)
-        || t.shared.get(&key).is_some_and(|v| !v.is_empty())
-        || t.copies_of.contains_key(&key);
-    (shown, held, shared)
-}
-
-/// Rest idle listed textures (eighth of the list); wake any a heap entry shows again; late look for often-written.
-pub(in crate::native) fn rest_textures_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
-    let named = scan_names_for_lists(t, lists);
-    let often = super::host::table_clean::REST_OFTEN;
-    {
-        let mut rest = t.host.texture_rest();
-        for &key in &named {
-            let uploads = t.textures.get(&key).map(|tr| tr.uploads).unwrap_or(0);
-            rest.list(key, uploads);
-            if t.host.texture_in_use(key) {
-                let _ = rest.wake_shown(key);
-            }
-        }
-        rest.consider_rest_eighth(|key| texture_use_flags(t, key));
-    }
-    for &key in &named {
-        if t.textures.get(&key).is_some_and(|tr| tr.uploads >= often) {
-            t.host.rest_late_look(key);
-        }
-    }
-    let (rested, woken, late) = {
-        let r = t.host.texture_rest();
-        (r.texture_rested, r.texture_woken, r.texture_woken_late)
-    };
-    if rested != 0 || woken != 0 || late != 0 {
-        tracing::debug!(
-            texture_rested = rested,
-            texture_woken = woken,
-            texture_woken_late = late,
-            "texture rest"
-        );
-    }
 }
 
 #[inline]
