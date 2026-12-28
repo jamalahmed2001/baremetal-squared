@@ -3630,7 +3630,8 @@ impl Metal {
     /// this request does not stop that, and making the set resident again cost 0.1 to 0.3 s: the
     /// fall follows a stall, it does not cause it.
     fn request(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
-        if self.request_residency {
+        // Detach also requests after commits so sets off the queue stay resident for the next submit.
+        if self.request_residency || self.residency_detach {
             let Some(_changes) = RESIDENCY.changes() else { return };
             crate::metal::residency_timed("request", Some(set), || set.requestResidency());
             self.count(|c| c.requests += 1);
@@ -4152,6 +4153,12 @@ fn rt_no_pfv_enabled() -> bool {
     baremetal_core::env_on!("BAREMETAL_RT_NO_PFV")
 }
 
+/// `BAREMETAL_METAL_RT_COMPRESS=1` (off unless set): omit `ShaderWrite` on render targets not made
+/// for unordered access so Apple9 lossless framebuffer compression can activate.
+fn rt_compress_enabled() -> bool {
+    baremetal_core::env_on!("BAREMETAL_METAL_RT_COMPRESS")
+}
+
 fn rt_no_pfv_safe_format(format: Format) -> bool {
     matches!(
         format,
@@ -4203,13 +4210,23 @@ fn texture_usage_for_with_uavs(
     no_pfv: bool,
     private_uavs: bool,
 ) -> MTLTextureUsage {
+    texture_usage_for_with_options(d, sample_count, no_pfv, private_uavs, rt_compress_enabled())
+}
+
+fn texture_usage_for_with_options(
+    d: &TextureDesc,
+    sample_count: usize,
+    no_pfv: bool,
+    private_uavs: bool,
+    rt_compress: bool,
+) -> MTLTextureUsage {
     let mut usage = MTLTextureUsage::ShaderRead;
     if !omits_pixel_format_view_with_uavs(d, sample_count, no_pfv, private_uavs) {
         usage |= MTLTextureUsage::PixelFormatView;
     }
-    if d.unordered_access {
+    if wants_shader_write(d, rt_compress) {
         usage |= MTLTextureUsage::ShaderWrite;
-        if matches!(d.format, Format::R32Uint) {
+        if d.unordered_access && matches!(d.format, Format::R32Uint) {
             usage |= MTLTextureUsage::ShaderAtomic;
         }
     }
@@ -4217,6 +4234,19 @@ fn texture_usage_for_with_uavs(
         usage |= MTLTextureUsage::RenderTarget;
     }
     usage
+}
+
+/// Unordered-access always needs `ShaderWrite`. With `BAREMETAL_METAL_RT_COMPRESS=1`, plain render
+/// targets omit it so Apple9 lossless compression can activate; off matches today's bits.
+fn wants_shader_write(d: &TextureDesc, rt_compress: bool) -> bool {
+    if d.unordered_access {
+        return true;
+    }
+    if rt_compress {
+        return false;
+    }
+    // Today's off path never gave plain RTs upfront ShaderWrite (WinMac's default would).
+    false
 }
 
 impl ResourceBackend for Metal {
@@ -8932,11 +8962,21 @@ pub(super) fn execute_mtl4_submission(
     // and `extra_allocs` copied into `Mtl4ExtraResidency`); recycle their heap capacity.
     collector.clear_scratch();
     mtl4.collector_scratch = collector;
+    // Detach: request after commit instead of queue-attaching (attached set → every submit needs all of it).
+    let detach = baremetal_core::env_on!("BAREMETAL_METAL_RESIDENCY_DETACH");
     for set in ctx.heap_sets {
-        mtl4.ensure_queue_residency_set(set);
+        if detach {
+            crate::metal::residency_timed("request", Some(set), || set.requestResidency());
+        } else {
+            mtl4.ensure_queue_residency_set(set);
+        }
     }
     if let Some(rt_set) = ctx.rt_set {
-        mtl4.ensure_queue_residency_set(rt_set);
+        if detach {
+            crate::metal::residency_timed("request", Some(rt_set), || rt_set.requestResidency());
+        } else {
+            mtl4.ensure_queue_residency_set(rt_set);
+        }
     }
 
     let mut compute_dispatches_count: u64 = 0;
@@ -14367,11 +14407,17 @@ impl Metal {
             }),
         };
         // The pool's set is on the first queue (the encoders then name no title buffer): the
-        // second needs it too.
+        // second needs it too — unless residency-detach keeps sets off queues.
         if set_on_queue && self.pool_sets && !side.pool.get() {
             let pool = self.pool_set.borrow();
             let set = pool.as_ref()?;
-            side.queue.addResidencySet(set);
+            if !self.residency_detach() {
+                side.queue.addResidencySet(set);
+            } else {
+                // Detach: request after commit instead of attaching (attached set → every submit needs all of it).
+                crate::metal::residency_timed("request", Some(set), || set.requestResidency());
+                self.count(|c| c.requests += 1);
+            }
             side.pool.set(true);
         }
         let scb = side.queue.commandBuffer()?;
@@ -19243,6 +19289,106 @@ mod rt_no_pfv_tests {
         mips.mips = 4;
         assert!(!omits_pixel_format_view(&mips, 1, true));
         assert!(make(&m, &mips, 1, true).usage().contains(pfv));
+    }
+}
+
+#[cfg(test)]
+mod residency_detach_rt_compress_tests {
+    use super::*;
+    use crate::mem::{Region, page_size};
+
+    #[test]
+    fn switches_off_keep_todays_texture_usage_bits() {
+        let mut plain_rt = TextureDesc::d2(Format::Rgba8Unorm, 64, 64);
+        plain_rt.render_target = true;
+        let mut uav = plain_rt;
+        uav.unordered_access = true;
+
+        let off_rt = texture_usage_for_with_options(&plain_rt, 1, false, false, false);
+        let off_uav = texture_usage_for_with_options(&uav, 1, false, false, false);
+        let today_rt = MTLTextureUsage::ShaderRead
+            | MTLTextureUsage::PixelFormatView
+            | MTLTextureUsage::RenderTarget;
+        let today_uav = today_rt | MTLTextureUsage::ShaderWrite;
+        assert_eq!(off_rt, today_rt, "detach/compress off: plain RT bits");
+        assert_eq!(off_uav, today_uav, "detach/compress off: UAV RT bits");
+        assert_eq!(
+            texture_usage_for(&plain_rt, 1, false),
+            today_rt,
+            "public helper matches today's off path"
+        );
+    }
+
+    #[test]
+    fn rt_compress_omits_shader_write_only_for_non_uav_target() {
+        let mut plain_rt = TextureDesc::d2(Format::Rgba16Float, 64, 64);
+        plain_rt.render_target = true;
+        let mut uav = plain_rt;
+        uav.unordered_access = true;
+
+        assert!(!wants_shader_write(&plain_rt, true));
+        assert!(wants_shader_write(&uav, true));
+
+        let on_rt = texture_usage_for_with_options(&plain_rt, 1, false, false, true);
+        let on_uav = texture_usage_for_with_options(&uav, 1, false, false, true);
+        assert!(
+            !on_rt.contains(MTLTextureUsage::ShaderWrite),
+            "compress-on omits ShaderWrite on non-UAV RT"
+        );
+        assert!(
+            on_uav.contains(MTLTextureUsage::ShaderWrite),
+            "compress-on keeps ShaderWrite on unordered-access"
+        );
+        assert!(on_rt.contains(MTLTextureUsage::RenderTarget));
+        assert!(on_uav.contains(MTLTextureUsage::RenderTarget));
+    }
+
+    #[test]
+    fn residency_detach_does_not_attach_pool_set_and_still_requests() {
+        let Ok(m) = Metal::new() else { return };
+        let m = m.with_residency_sets(true).with_residency_detach(true);
+        if !m.residency_sets() || !m.pool_sets {
+            eprintln!("skipped: no pool residency sets on this system");
+            return;
+        }
+        let q = m.create_queue().unwrap();
+        let region = Region::new(page_size(), None).expect("title page");
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        assert!(buf.pool);
+        let before_queues = m.residency_counts().queues;
+        let before_requests = m.residency_counts().requests;
+        m.make_resident(&q, &[&buf]).unwrap();
+        assert!(buf.is_resident(), "allocations still join the set");
+        assert_eq!(
+            m.residency_counts().queues,
+            before_queues,
+            "detach must not addResidencySet on the queue"
+        );
+        assert!(
+            m.residency_counts().requests > before_requests,
+            "detach still requestResidency after the set's commit"
+        );
+    }
+
+    #[test]
+    fn residency_attach_path_when_detach_off_still_adds_set_to_queue() {
+        let Ok(m) = Metal::new() else { return };
+        let m = m.with_residency_sets(true).with_residency_detach(false);
+        if !m.residency_sets() || !m.pool_sets {
+            eprintln!("skipped: no pool residency sets on this system");
+            return;
+        }
+        let q = m.create_queue().unwrap();
+        let region = Region::new(page_size(), None).expect("title page");
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let before_queues = m.residency_counts().queues;
+        m.make_resident(&q, &[&buf]).unwrap();
+        assert!(buf.is_resident());
+        assert_eq!(
+            m.residency_counts().queues,
+            before_queues + 1,
+            "detach off must keep today's queue attach"
+        );
     }
 }
 

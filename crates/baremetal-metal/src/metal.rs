@@ -191,6 +191,10 @@ pub struct Metal {
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
     pub(crate) request_residency: bool,
+    /// `BAREMETAL_METAL_RESIDENCY_DETACH=1`: pool set stays off the queue; request residency after
+    /// each of its commits. Attached sets make every submission require the whole set, so the
+    /// driver frees wired memory once wired+required passes its limit. Off by default.
+    pub(crate) residency_detach: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
     /// Pipeline state pointer to name, kept only when tracing.
@@ -1280,6 +1284,7 @@ impl Metal {
             test_encode_counts: Default::default(),
             frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
+            residency_detach: baremetal_core::env_on("BAREMETAL_METAL_RESIDENCY_DETACH"),
             committed: Default::default(),
             ambient: std::cell::RefCell::new(ambient),
             metalfx: Default::default(),
@@ -1469,6 +1474,19 @@ impl Metal {
     pub fn with_requested_residency(mut self, on: bool) -> Metal {
         self.request_residency = on;
         self
+    }
+
+    /// Pool set stays off the queue; residency is requested after each of its commits
+    /// (`BAREMETAL_METAL_RESIDENCY_DETACH`).
+    pub fn with_residency_detach(mut self, on: bool) -> Metal {
+        self.residency_detach = on;
+        self
+    }
+
+    /// Whether the pool set is kept off the command queue (`BAREMETAL_METAL_RESIDENCY_DETACH`).
+    #[inline]
+    pub fn residency_detach(&self) -> bool {
+        self.residency_detach
     }
 
     /// The heaps' sets alone, whatever the Mac's memory: what [`Metal::new`] chooses on a large one.
@@ -2132,7 +2150,8 @@ impl ComputeBackend for Metal {
             *b.resident.borrow_mut() = Some(set.clone());
             self.count(|c| c.added += 1);
         }
-        if !to_add.is_empty() {
+        let committed = !to_add.is_empty();
+        if committed {
             if let Some(ptr) = NonNull::new(to_add.as_mut_ptr()) {
                 // SAFETY: `to_add` holds valid non-null `MTLAllocation` pointers for `buffers`.
                 unsafe { set.addAllocations_count(ptr, to_add.len()) };
@@ -2144,7 +2163,14 @@ impl ComputeBackend for Metal {
                 set_ids.insert(alloc.as_ptr() as *const () as usize);
             }
         }
-        if !queue.1.replace(true) {
+        // Detach: skip queue attach; request after each commit (attached set → every submit needs all of it).
+        let first_on_queue = !queue.1.replace(true);
+        if self.residency_detach {
+            if committed || first_on_queue {
+                residency_timed("request", Some(&set), || set.requestResidency());
+                self.count(|c| c.requests += 1);
+            }
+        } else if first_on_queue {
             queue.0.addResidencySet(&set);
             crate::mtl4::mirror_add_residency(queue, &set);
             self.count(|c| c.queues += 1);
