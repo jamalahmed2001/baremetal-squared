@@ -386,8 +386,12 @@ pub(super) fn tex_resource_barriers_enabled() -> bool {
             return v;
         }
     }
-    // PER_TEX_TRACK also enables exact tex+buf resource barriers on non-narrowed slots (v384 Full cut).
-    per_tex_track_active() || super::compute_barriers::tex_resource_barriers_enabled()
+    // Default ON (srt54558 #252); `"0"` restores today's Full-scope emission; PER_TEX_TRACK forces on.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_COMPUTE_TEX_RESOURCE_BARRIERS").as_deref() != Ok("0")
+    });
+    env_on || per_tex_track_active() || super::compute_barriers::tex_resource_barriers_enabled()
 }
 
 /// `BAREMETAL_COMPUTE_SAME_PIPE_WAVE` (opt-in `"1"`, default OFF): elide synthetic barriers when
@@ -13444,7 +13448,7 @@ mod tests {
         assert!(!planned_off.buffer_only_synthetic[1]);
         assert!(
             planned_off.resource_barriers[1].is_none(),
-            "default OFF must keep full scope (no resource list)"
+            "switch-off must keep full scope (no resource list)"
         );
 
         FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
@@ -23345,6 +23349,192 @@ mod tests {
         assert!(mtl4_barrier_needs_resource_alias(PlannedScope::Textures, Option::None, false));
         assert!(!mtl4_barrier_needs_resource_alias(PlannedScope::Buffers, Option::None, false));
         assert!(!mtl4_barrier_needs_resource_alias(PlannedScope::None, Option::None, false));
+    }
+
+    /// Proven named-resource texture RAW narrows; unproven stays Full; switch-off matches today's emission.
+    #[test]
+    fn proven_named_resource_barrier_narrows_unproven_stays_full_switch_off_matches_today() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Option::None));
+                FORCE_PER_TEX_TRACK.with(|c| c.set(Option::None));
+            }
+        }
+        let _reset = Reset;
+
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        td.unordered_access = true;
+        let tex = metal.create_texture(&td).unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let root_ptr = match root_texture_identity(&heap, 0) {
+            SlotTexId::KnownRoot(p) => p,
+            other => panic!("expected KnownRoot, got {other:?}"),
+        };
+        let resolve = pool_resolver(&[]);
+
+        let w_tex = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let r_tex = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, writes_tex, unb_tex, barrier| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                heap_write_mask: 0,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: writes_tex,
+                reads_typed_buffers: false,
+                unbounded_typed_buffers: false,
+                unbounded_buffers: false,
+                unbounded_textures: unb_tex,
+                va_aliases: false,
+                untracked_resources: false,
+                untracked_writes: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: barrier,
+        };
+
+        // Switch-off: today's Full/Textures scope emission (no per-resource list).
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(false)));
+        FORCE_PER_TEX_TRACK.with(|c| c.set(Some(false)));
+        let named = [
+            mk(&p1, &w_tex, true, false, BarrierBefore::None),
+            mk(&p2, &r_tex, false, false, BarrierBefore::Title),
+        ];
+        let (off_m3, _) = plan_with_mode(
+            &metal,
+            &named,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        let off_m4 = plan_pass_mtl4(&metal, &named, true, true);
+        assert_eq!(off_m3.planned_scope[1], PlannedScope::Textures);
+        assert!(off_m3.resource_barriers[1].is_none());
+        assert_eq!(off_m4.planned_scope[1], PlannedScope::Textures);
+        assert_eq!(
+            off_m4.barrier_needs_alias.as_deref().unwrap()[1],
+            true,
+            "switch-off Textures stays ResourceAlias (today's Metal 4 emission)"
+        );
+
+        // Proven named root: narrow to per-resource / Device-only.
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(true)));
+        let (on_m3, _) = plan_with_mode(
+            &metal,
+            &named,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        let on_m4 = plan_pass_mtl4(&metal, &named, true, true);
+        let res = on_m3.resource_barriers[1]
+            .as_ref()
+            .expect("proven named texture RAW must emit memoryBarrierWithResources");
+        assert!(
+            res.iter()
+                .any(|r| Retained::as_ptr(r) as *const _ as usize == root_ptr),
+            "resource list must name the owed root texture"
+        );
+        assert_eq!(on_m4.planned_scope[1], on_m3.planned_scope[1]);
+        assert_eq!(
+            on_m4.barrier_needs_alias.as_deref().unwrap()[1],
+            false,
+            "proven standalone texture must use Device-only (not ResourceAlias)"
+        );
+
+        // Unproven (untracked reader): stay device-wide / ResourceAlias.
+        let mut unproven = [
+            mk(&p1, &w_tex, true, false, BarrierBefore::None),
+            mk(&p2, &r_tex, false, false, BarrierBefore::Title),
+        ];
+        unproven[1].heap_access.untracked_resources = true;
+        let (fail_m3, _) = plan_with_mode(
+            &metal,
+            &unproven,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        let fail_m4 = plan_pass_mtl4(&metal, &unproven, true, true);
+        assert!(
+            fail_m3.resource_barriers[1].is_none(),
+            "untracked reader must fail closed to scope barrier"
+        );
+        assert!(
+            matches!(
+                fail_m3.planned_scope[1],
+                PlannedScope::Full | PlannedScope::Textures
+            ),
+            "unproven dependency stays device-wide scope"
+        );
+        assert_eq!(
+            fail_m4.barrier_needs_alias.as_deref().unwrap()[1],
+            true,
+            "unproven Metal 4 barrier stays ResourceAlias"
+        );
+
+        // Revert guard: switch-off emission must match the captured today snapshot.
+        FORCE_TEX_RESOURCE_BARRIERS.with(|c| c.set(Some(false)));
+        let (off2, _) = plan_with_mode(
+            &metal,
+            &named,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(off2.planned_scope, off_m3.planned_scope);
+        assert_eq!(
+            off2.resource_barriers.iter().map(Option::is_some).collect::<Vec<_>>(),
+            off_m3
+                .resource_barriers
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
