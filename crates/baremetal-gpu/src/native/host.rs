@@ -14066,11 +14066,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // From here to the backend: the kept commands grouped into passes (`build`).
         #[cfg(target_os = "macos")]
         let build = Timer::new(Metric::Build);
+        // WAIT_FOR_CULL: start the meshlet cull in its own compute pass so prior GPU writes can
+        // be committed and waited before it is encoded (WinMac DRAIN_BEFORE=4fb41636).
+        let drain_cull = wait_for_cull();
         {
             let mut i = 0;
             while i < cmds.len() {
                 let mut j = i + 1;
                 while j < cmds.len() && !arena.prep.cut[j] && same(cmds[i], cmds[j]) {
+                    if drain_cull && dispatch_is_meshlet_cull(cmds[j]) {
+                        break;
+                    }
                     j += 1;
                 }
                 arena.prep.groups.push(match cmds[i] {
@@ -14340,6 +14346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Vec::new()
             };
         let mut passes: Vec<Pass<'_, B>> = pass_slabs.passes.take_as();
+        let mut cull_at_pass: Option<usize> = None;
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
                 #[cfg(target_os = "macos")]
@@ -14351,6 +14358,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut ops = pass_slabs.take_blits::<B>();
                 ops.extend(copies.iter().flat_map(|(t, to_depth, _)| t.copy(*to_depth)));
                 passes.push(Pass::Blit(ops));
+            }
+            if drain_cull
+                && cull_at_pass.is_none()
+                && let Group::Compute(a, b) = g
+                && (*a..*b).any(|k| dispatch_is_meshlet_cull(cmds[k]))
+            {
+                cull_at_pass = Some(passes.len());
             }
             passes.push(match g {
                 #[cfg(target_os = "macos")]
@@ -14704,14 +14718,80 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             None
         };
-        let submitted = self.backend.submit_passes(
-            queue,
-            &PassSubmission {
-                waits: &gpu_waits,
-                passes: &passes,
-                signals,
-            },
-        );
+        let cull_split = cull_drain_split_pass(drain_cull, cull_at_pass);
+        let submitted = if let Some(0) = cull_split {
+            // Cull is first in this submit: wait for previously committed GPU work.
+            #[cfg(target_os = "macos")]
+            baremetal_metal::gfx::wait_prior_gpu_before_cull();
+            self.backend.submit_passes(
+                queue,
+                &PassSubmission {
+                    waits: &gpu_waits,
+                    passes: &passes,
+                    signals,
+                },
+            )
+        } else if let Some(split) = cull_split {
+            // Commit producers, wait, then encode the cull (WinMac DRAIN_BEFORE wait).
+            let drain = match self.backend.create_fence(0) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Some(guard) = targets_guard {
+                        let mut table = guard.into_inner();
+                        table.clear();
+                        self.title_barrier_targets.replace(table);
+                    }
+                    pass_slabs.recycle_passes(passes);
+                    pass_slabs.recycle_dispatches(dispatches);
+                    pass_slabs.gpu_waits.put_from(gpu_waits);
+                    return Err(e);
+                }
+            };
+            match self.backend.submit_passes(
+                queue,
+                &PassSubmission {
+                    waits: &gpu_waits,
+                    passes: &passes[..split],
+                    signals: &[(&drain, 1)],
+                },
+            ) {
+                Err(f) => Err(f),
+                Ok(()) => {
+                    debug_assert!(cull_drain_waits_before_pass(true, Some(split), split));
+                    if !self.backend.wait(&drain, 1, 60_000) {
+                        if let Some(guard) = targets_guard {
+                            let mut table = guard.into_inner();
+                            table.clear();
+                            self.title_barrier_targets.replace(table);
+                        }
+                        pass_slabs.recycle_passes(passes);
+                        pass_slabs.recycle_dispatches(dispatches);
+                        pass_slabs.gpu_waits.put_from(gpu_waits);
+                        return Err(
+                            "BAREMETAL_WAIT_FOR_CULL: GPU did not finish before meshlet cull".into(),
+                        );
+                    }
+                    let drain_wait = [(&drain, 1u64)];
+                    self.backend.submit_passes(
+                        queue,
+                        &PassSubmission {
+                            waits: &drain_wait,
+                            passes: &passes[split..],
+                            signals,
+                        },
+                    )
+                }
+            }
+        } else {
+            self.backend.submit_passes(
+                queue,
+                &PassSubmission {
+                    waits: &gpu_waits,
+                    passes: &passes,
+                    signals,
+                },
+            )
+        };
         if let Some(guard) = targets_guard {
             let mut table = guard.into_inner();
             table.clear();
@@ -14907,6 +14987,57 @@ fn submit_timing_line(
     )
 }
 
+/// WinMac `WINMAC_WAIT_FOR_CULL` / `DRAIN_BEFORE=4fb41636` meshlet-cull hash prefix.
+const MESHLET_CULL_HASH_PREFIX: u32 = 0x4fb4_1636;
+
+/// Parse `BAREMETAL_WAIT_FOR_CULL` (only `"1"` enables).
+#[inline]
+fn parse_wait_for_cull(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// `BAREMETAL_WAIT_FOR_CULL=1`: drain GPU work the meshlet cull depends on before encoding it.
+#[inline]
+fn wait_for_cull() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        baremetal_metal::gfx::wait_for_cull()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| parse_wait_for_cull(std::env::var("BAREMETAL_WAIT_FOR_CULL").ok().as_deref()))
+    }
+}
+
+/// Whether `hash` is the meshlet cull WinMac drains before (`4fb41636…`).
+#[inline]
+fn is_meshlet_cull_hash(hash: u64) -> bool {
+    (hash >> 32) as u32 == MESHLET_CULL_HASH_PREFIX
+}
+
+#[inline]
+fn dispatch_is_meshlet_cull<B: GraphicsBackend>(cmd: &Cmd<B>) -> bool {
+    match cmd {
+        Cmd::Dispatch { pso, .. } => pso
+            .binding
+            .as_ref()
+            .and_then(|b| b.shader_hash)
+            .is_some_and(is_meshlet_cull_hash),
+        _ => false,
+    }
+}
+
+/// Pass index where the meshlet cull begins, when `BAREMETAL_WAIT_FOR_CULL=1`.
+fn cull_drain_split_pass(wait: bool, cull_at_pass: Option<usize>) -> Option<usize> {
+    wait.then_some(()).and(cull_at_pass)
+}
+
+/// Whether encoding `pass_idx` should wait for prior GPU work under WAIT_FOR_CULL.
+fn cull_drain_waits_before_pass(wait: bool, cull_at_pass: Option<usize>, pass_idx: usize) -> bool {
+    wait && cull_at_pass == Some(pass_idx)
+}
+
 #[test]
 fn submit_timing_line_splits_prep_from_encode_commit() {
     use std::time::Duration;
@@ -14918,6 +15049,34 @@ fn submit_timing_line_splits_prep_from_encode_commit() {
         submit_timing_line(0, 0, Duration::ZERO, Duration::ZERO),
         "submit timing: lists=0 cmds=0 prep=0.0ms encode_commit=0.0ms total=0.0ms"
     );
+}
+
+#[test]
+fn wait_for_cull_parse_default_off() {
+    assert!(!parse_wait_for_cull(None));
+    assert!(!parse_wait_for_cull(Some("")));
+    assert!(!parse_wait_for_cull(Some("0")));
+    assert!(!parse_wait_for_cull(Some("2")));
+    assert!(parse_wait_for_cull(Some("1")));
+}
+
+#[test]
+fn meshlet_cull_hash_matches_winmac_drain_before_prefix() {
+    assert!(is_meshlet_cull_hash(0x4fb4_1636_9fc5_0b6e));
+    assert!(is_meshlet_cull_hash(0x4fb4_1636_0000_0000));
+    assert!(!is_meshlet_cull_hash(0x4fb4_1635_9fc5_0b6e));
+    assert!(!is_meshlet_cull_hash(0xeee7_6bf6_265f_33bb));
+}
+
+#[test]
+fn wait_for_cull_split_and_wait_gate() {
+    assert_eq!(cull_drain_split_pass(false, Some(3)), None);
+    assert_eq!(cull_drain_split_pass(true, None), None);
+    assert_eq!(cull_drain_split_pass(true, Some(0)), Some(0));
+    assert_eq!(cull_drain_split_pass(true, Some(4)), Some(4));
+    assert!(!cull_drain_waits_before_pass(false, Some(2), 2));
+    assert!(!cull_drain_waits_before_pass(true, Some(2), 1));
+    assert!(cull_drain_waits_before_pass(true, Some(2), 2));
 }
 
 #[test]

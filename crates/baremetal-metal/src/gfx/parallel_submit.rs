@@ -548,6 +548,10 @@ impl Metal {
             return None;
         }
         let fence_on_barrier = fence_on_barrier();
+        // Host splits+waits before the meshlet cull; keep that submit on the serial encode path.
+        if super::wait_for_cull() {
+            return None;
+        }
         // `BAREMETAL_QUEUE_FENCE_ORDER`: one CB (or watchdog-split FIFO CBs via MAX_PASSES_PER_CB).
         if self.queue_fence_order
             && queue.1.get()
