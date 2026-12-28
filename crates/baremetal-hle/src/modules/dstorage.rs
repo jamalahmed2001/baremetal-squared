@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use baremetal_core::trace_counters::{Totals, totals_clock};
 use baremetal_formats::bcpack::{self, Tables};
@@ -175,6 +175,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         File {
             file,
             path: name,
+            generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "macos")]
             cache,
         },
@@ -313,10 +314,15 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+/// Monotonic id per `OpenFile`; inflate-cache keys include it so a replaced open never serves stale bytes.
+static NEXT_FILE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    /// Open generation for the decoded-zlib cache key.
+    generation: u64,
     #[cfg(target_os = "macos")]
     cache: Option<super::read_cache::BlockCache>,
 }
@@ -1408,7 +1414,8 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = inflate_request(request, request.intermediate_size, &source, &mut packed)
+            .map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
@@ -1419,7 +1426,8 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
             .inspect(|()| dump_bcpack(bc, &source, out))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_request(request, request.destination_size, &source, out)
+            .map_err(|hr| fail(hr, "zlib")),
     })?;
     TOTALS.add_since(DECODE_MS, decoding);
     TOTALS.add(PACKED_BYTES, u64::from(request.source_size));
@@ -1433,16 +1441,211 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
     Ok(())
 }
 
+/// Bound on decoded-zlib bytes retained across all shards (streaming bursts must not grow past this).
+const INFLATE_CACHE_BYTES: usize = 64 << 20;
+const INFLATE_CACHE_SHARDS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InflateKey {
+    generation: u64,
+    offset: u64,
+    source_size: u32,
+    cap: u32,
+}
+
+impl InflateKey {
+    fn shard(self) -> usize {
+        let mut h = self.generation;
+        h ^= self.offset.rotate_left(7);
+        h ^= u64::from(self.source_size).rotate_left(17);
+        h ^= u64::from(self.cap).rotate_left(33);
+        (h as usize) % INFLATE_CACHE_SHARDS
+    }
+}
+
+struct InflateEntry {
+    key: InflateKey,
+    bytes: Arc<[u8]>,
+    marked: bool,
+}
+
+struct InflateShard {
+    entries: Vec<InflateEntry>,
+    hand: usize,
+    bytes: usize,
+}
+
+impl InflateShard {
+    fn get(&mut self, key: InflateKey) -> Option<Arc<[u8]>> {
+        let entry = self.entries.iter_mut().find(|e| e.key == key)?;
+        entry.marked = true;
+        Some(Arc::clone(&entry.bytes))
+    }
+
+    fn put(&mut self, key: InflateKey, bytes: Arc<[u8]>, cap: usize) {
+        if bytes.is_empty() || bytes.len() > cap {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+            entry.marked = true;
+            if entry.bytes.as_ref() != bytes.as_ref() {
+                self.bytes = self.bytes.saturating_sub(entry.bytes.len()).saturating_add(bytes.len());
+                entry.bytes = bytes;
+            }
+            return;
+        }
+        while self.bytes + bytes.len() > cap && !self.entries.is_empty() {
+            self.evict_one();
+        }
+        if self.bytes + bytes.len() > cap {
+            return;
+        }
+        self.bytes += bytes.len();
+        self.entries.push(InflateEntry {
+            key,
+            bytes,
+            marked: true,
+        });
+    }
+
+    /// Second-chance clock: a hit marks; unmarked entries go first so a burst keeps reused ones.
+    fn evict_one(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        loop {
+            if self.hand >= self.entries.len() {
+                self.hand = 0;
+            }
+            if self.entries[self.hand].marked {
+                self.entries[self.hand].marked = false;
+                self.hand += 1;
+                continue;
+            }
+            let entry = self.entries.remove(self.hand);
+            self.bytes = self.bytes.saturating_sub(entry.bytes.len());
+            return;
+        }
+    }
+}
+
+struct InflateCache {
+    shards: [Mutex<InflateShard>; INFLATE_CACHE_SHARDS],
+    cap_per_shard: usize,
+}
+
+impl InflateCache {
+    fn new(total_cap: usize) -> Self {
+        let cap_per_shard = (total_cap / INFLATE_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| {
+                Mutex::new(InflateShard {
+                    entries: Vec::new(),
+                    hand: 0,
+                    bytes: 0,
+                })
+            }),
+            cap_per_shard,
+        }
+    }
+
+    fn get(&self, key: InflateKey) -> Option<Arc<[u8]>> {
+        let mut shard = self.shards[key.shard()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.get(key)
+    }
+
+    fn put(&self, key: InflateKey, bytes: Arc<[u8]>) {
+        let mut shard = self.shards[key.shard()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.put(key, bytes, self.cap_per_shard);
+    }
+
+    #[cfg(test)]
+    fn resident_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn try_lock_shard(&self, key: InflateKey) -> bool {
+        self.shards[key.shard()].try_lock().is_ok()
+    }
+}
+
+fn inflate_cache() -> &'static InflateCache {
+    static CACHE: OnceLock<InflateCache> = OnceLock::new();
+    CACHE.get_or_init(|| InflateCache::new(INFLATE_CACHE_BYTES))
+}
+
+/// File-source zlib key, or `None` when we cannot prove the open generation (fail closed: decode fresh).
+fn inflate_key(request: &Request, cap: u32) -> Option<InflateKey> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() || cap == 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open for the request.
+    let generation = unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .generation;
+    Some(InflateKey {
+        generation,
+        offset: request.offset,
+        source_size: request.source_size,
+        cap,
+    })
+}
+
+/// Inflates with the second-chance cache when keyed; decode runs outside the shard lock.
+fn inflate_request(
+    request: &Request,
+    cap: u32,
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<usize, HRESULT> {
+    match inflate_key(request, cap) {
+        Some(key) => cached_inflate(inflate_cache(), key, source, out, inflate),
+        None => inflate(source, out),
+    }
+}
+
+fn cached_inflate(
+    cache: &InflateCache,
+    key: InflateKey,
+    source: &[u8],
+    out: &mut [u8],
+    decode: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<usize, HRESULT> {
+    if let Some(hit) = cache.get(key) {
+        if hit.len() <= out.len() {
+            out[..hit.len()].copy_from_slice(&hit);
+            return Ok(hit.len());
+        }
+        // Fail closed: cached payload does not fit this destination.
+    }
+    let n = decode(source, out)?;
+    cache.put(key, Arc::<[u8]>::from(&out[..n]));
+    Ok(n)
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    #[cfg(test)]
+    INFLATE_RAW_CALLS.fetch_add(1, Ordering::Relaxed);
     miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
         .map_err(|status| {
             tracing::debug!(?status, "dstorage: zlib stream");
             INVALID_DATA
         })
 }
+
+#[cfg(test)]
+static INFLATE_RAW_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
@@ -3058,5 +3261,131 @@ mod tests {
         // Clean up status array reference held by the test.
         l.lanes.get_mut(&0).unwrap().statuses.clear();
         release(array);
+    }
+
+    #[test]
+    fn inflate_cache_second_decode_is_hit_and_byte_identical() {
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0; plain.len()];
+        let request = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+        INFLATE_RAW_CALLS.store(0, Ordering::Relaxed);
+        execute(&request, None).unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(INFLATE_RAW_CALLS.load(Ordering::Relaxed), 1);
+        out.fill(0x5a);
+        execute(&request, None).unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(
+            INFLATE_RAW_CALLS.load(Ordering::Relaxed),
+            1,
+            "repeat of the same open generation/range/cap must hit the cache"
+        );
+    }
+
+    #[test]
+    fn inflate_cache_changed_generation_never_returns_cached_bytes() {
+        let cache = InflateCache::new(1 << 20);
+        let plain: Arc<[u8]> = Arc::from(pattern(64).into_boxed_slice());
+        let key = InflateKey {
+            generation: 7,
+            offset: 100,
+            source_size: 32,
+            cap: 64,
+        };
+        cache.put(key, Arc::clone(&plain));
+        assert_eq!(cache.get(key).as_deref(), Some(plain.as_ref()));
+        let stale = InflateKey {
+            generation: 8,
+            ..key
+        };
+        assert!(
+            cache.get(stale).is_none(),
+            "a replaced file open generation must not serve cached bytes"
+        );
+    }
+
+    #[test]
+    fn inflate_cache_burst_cannot_grow_past_cap() {
+        let total_cap = 4096;
+        let cache = InflateCache::new(total_cap);
+        for i in 0..200u64 {
+            let key = InflateKey {
+                generation: 1,
+                offset: i * 64,
+                source_size: 32,
+                cap: 64,
+            };
+            cache.put(key, Arc::from(vec![i as u8; 64].into_boxed_slice()));
+            assert!(
+                cache.resident_bytes() <= total_cap,
+                "resident {} after {} inserts exceeds cap {total_cap}",
+                cache.resident_bytes(),
+                i + 1
+            );
+        }
+        assert!(cache.resident_bytes() > 0);
+    }
+
+    #[test]
+    fn inflate_cache_decode_does_not_run_under_shard_lock() {
+        let cache = InflateCache::new(1 << 20);
+        let key = InflateKey {
+            generation: 3,
+            offset: 0,
+            source_size: 8,
+            cap: 16,
+        };
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(b"cached-payload!", 6);
+        let mut out = vec![0u8; 16];
+        let mut unlocked_during_decode = false;
+        let n = cached_inflate(&cache, key, &packed, &mut out, |source, out| {
+            assert!(
+                cache.try_lock_shard(key),
+                "decode must not hold the shard lock (another worker would wait on a duplicate)"
+            );
+            unlocked_during_decode = true;
+            inflate(source, out)
+        })
+        .unwrap();
+        assert!(unlocked_during_decode);
+        assert_eq!(&out[..n], b"cached-payload!");
+        // Second call hits; decode closure must not run.
+        let mut again = vec![0u8; 16];
+        let n2 = cached_inflate(&cache, key, &packed, &mut again, |_, _| {
+            panic!("decode must not run on a cache hit");
+        })
+        .unwrap();
+        assert_eq!(&again[..n2], b"cached-payload!");
+    }
+
+    #[test]
+    fn inflate_cache_reopen_does_not_serve_prior_open() {
+        let plain = pattern(512);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gen.bin");
+        std::fs::write(&path, &packed).unwrap();
+        let file_a = open(&path);
+        let mut out = vec![0; plain.len()];
+        let req_a = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file_a, 0, packed.len());
+        INFLATE_RAW_CALLS.store(0, Ordering::Relaxed);
+        execute(&req_a, None).unwrap();
+        assert_eq!(INFLATE_RAW_CALLS.load(Ordering::Relaxed), 1);
+        let file_b = open(&path);
+        assert_ne!(
+            unsafe { &*file_a.cast::<Instance<File>>() }.state.generation,
+            unsafe { &*file_b.cast::<Instance<File>>() }.state.generation
+        );
+        out.fill(0);
+        let req_b = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file_b, 0, packed.len());
+        execute(&req_b, None).unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(
+            INFLATE_RAW_CALLS.load(Ordering::Relaxed),
+            2,
+            "a new open generation must decode fresh, never reuse the prior open's cache entry"
+        );
     }
 }
