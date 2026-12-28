@@ -11,8 +11,9 @@
 //! cannot overwrite them before present runs. Frames without an `UpscalePass` (menus, loading
 //! screens, 2D frames), movie frames (`MOVIE_PLANE_ACTIVE`), or raw frame intervals over
 //! [`crate::present_pair::SLOW_FRAME`] (default 42 ms, overridable via `BAREMETAL_INTERP_MAX_MS`,
-//! with 2-frame re-arm hysteresis) fail closed and bypass interpolation, resetting history on the
-//! next eligible frame.
+//! with 2-frame re-arm hysteresis) fail closed and bypass midpoint generation. A mere slow hitch
+//! keeps history when the surface is unchanged; only a gap over [`crate::present_pair::STALL`]
+//! (and movie / cut / size / missing-input holes) drops it.
 //!
 //! A hard cut between two pictures is also caught on the GPU ([`crate::present_cut`]): the real
 //! picture is copied over the generated one in the same command buffer, and the history is dropped
@@ -795,9 +796,8 @@ impl FrameInterp {
         match step {
             Step::Off => return None,
             Step::Bypass => {
-                if let Some(g) = &mut self.gpu {
-                    g.compared = None;
-                }
+                // Advance colour history without a midpoint so a mere hitch need not MetalFX-reset.
+                self.advance_colour_history(queue, src, queue_fence, queue_event);
                 self.ready_picture = false;
                 self.log(now);
                 return None;
@@ -813,6 +813,43 @@ impl FrameInterp {
         let shown = self.encode(queue, src, &inputs, step, queue_fence, queue_event, on_commit);
         self.log(now);
         shown
+    }
+
+    /// Copy `src` into the picture ring and flip the slot (no interpolate, no `on_commit`).
+    fn advance_colour_history(
+        &mut self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        src: &ProtocolObject<dyn MTLTexture>,
+        queue_fence: Option<&ProtocolObject<dyn MTLFence>>,
+        queue_event: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
+    ) {
+        let Some(g) = &mut self.gpu else {
+            return;
+        };
+        g.compared = None;
+        let Some(cb) = queue.commandBuffer() else {
+            return;
+        };
+        if let Some((ev, val)) = queue_event
+            && val > 0
+            && ev.signaledValue() < val
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(ev), val);
+        }
+        let Some(blit) = cb.blitCommandEncoder() else {
+            return;
+        };
+        if let Some(qf) = queue_fence {
+            blit.waitForFence(qf);
+        }
+        // SAFETY: same format/size/sample count as when the picture slot was allocated from `src`.
+        unsafe { blit.copyFromTexture_toTexture(src, &g.pictures[g.cur]) };
+        if let Some(qf) = queue_fence {
+            blit.updateFence(qf);
+        }
+        blit.endEncoding();
+        cb.commit();
+        g.cur ^= 1;
     }
 
     /// Copies `src` into the next picture and, for an encode step, encodes the interpolation with
@@ -1503,6 +1540,31 @@ mod pacing_cost_tests {
         let line = log_line(Mode::On, &window, 8.0, None, 0.0);
         assert!(line.contains("reset_by=capture_hole:48,upscale:3"), "{line}");
         assert!(line.contains("resets=51"), "{line}");
+    }
+
+    /// Mere slow hitch: skipped_slow only; reset_slow stays 0 (stalls still use reset_slow).
+    #[test]
+    fn mere_slow_bypass_is_not_counted_as_a_history_reset() {
+        let mut pair = PresentPair::with_slow_frame(Mode::On, Duration::from_millis(42));
+        let t = Instant::now();
+        let pic = crate::present_pair::Picture {
+            size: [1920, 1080],
+            format: 70,
+            input: [1280, 720],
+            depth_format: 252,
+            motion_format: 65,
+        };
+        for at in [0u64, 33, 66, 99] {
+            let _ = pair.real_frame(t + Duration::from_millis(at), pic);
+        }
+        let resets_before = pair.counters.resets;
+        assert!(matches!(
+            pair.real_frame(t + Duration::from_millis(142), pic),
+            Step::Bypass
+        ));
+        assert_eq!(pair.counters.skipped_slow, 1);
+        assert_eq!(pair.counters.reset_slow, 0);
+        assert_eq!(pair.counters.resets, resets_before);
     }
 }
 
