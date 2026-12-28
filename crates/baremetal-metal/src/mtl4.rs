@@ -158,6 +158,8 @@ thread_local! {
     static FORCE_MTL4_RENDER_DISJOINT_DEFER: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_INLINE_COLOR_CLEARS: Cell<Option<bool>> = const { Cell::new(None) };
     static FORCE_MTL4_ALIAS_VISIBILITY: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test override for `BAREMETAL_METAL_CONCURRENT_RUN` (OnceLock is process-latched).
+    static FORCE_METAL_CONCURRENT_RUN: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -204,6 +206,41 @@ pub(crate) fn set_mtl4_inline_color_clears_for_test(on: Option<bool>) {
 #[cfg(test)]
 pub(crate) fn set_mtl4_alias_visibility_for_test(on: Option<bool>) {
     FORCE_MTL4_ALIAS_VISIBILITY.with(|c| c.set(on));
+}
+
+#[cfg(test)]
+pub(crate) fn set_metal_concurrent_run_for_test(min: Option<usize>) {
+    FORCE_METAL_CONCURRENT_RUN.with(|c| c.set(min));
+}
+
+/// `BAREMETAL_METAL_CONCURRENT_RUN` (default 128; `0` off): WinMac long-run concurrent overlap.
+pub(crate) fn metal_concurrent_run_min() -> usize {
+    #[cfg(test)]
+    {
+        if let Some(v) = FORCE_METAL_CONCURRENT_RUN.with(|c| c.get()) {
+            return v;
+        }
+    }
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| match std::env::var("BAREMETAL_METAL_CONCURRENT_RUN") {
+        Ok(s) => s.parse().unwrap_or(128),
+        Err(_) => 128,
+    })
+}
+
+#[inline]
+pub(crate) fn metal_concurrent_run_applies(active_len: usize) -> bool {
+    let min = metal_concurrent_run_min();
+    min > 0 && active_len >= min
+}
+
+/// Fail closed: barrier unless concurrent-run applies and independence is proven.
+#[inline]
+pub(crate) fn metal_concurrent_run_needs_barrier(
+    active_len: usize,
+    proven_independent: bool,
+) -> bool {
+    !(metal_concurrent_run_applies(active_len) && proven_independent)
 }
 
 #[link(name = "baremetal_mtl4_shim", kind = "static")]
@@ -7164,6 +7201,40 @@ mod tests {
         // Default env (unset) is Device-only fail-closed.
         assert_eq!(m1.queue, DEVICE_ONLY_VIS);
         assert_eq!(m1.intra, DEVICE_ONLY_VIS);
+    }
+
+    #[test]
+    fn mtl4_concurrent_run_elides_proven_independent_keeps_unproven_switch_off_today() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_metal_concurrent_run_for_test(Option::None);
+            }
+        }
+        let _reset = Reset;
+
+        set_metal_concurrent_run_for_test(Some(0));
+        assert!(!metal_concurrent_run_applies(256), "switch-off never applies");
+        assert!(
+            metal_concurrent_run_needs_barrier(256, true),
+            "switch-off keeps today's barrier even when proven independent"
+        );
+
+        set_metal_concurrent_run_for_test(Some(128));
+        assert!(!metal_concurrent_run_applies(127), "short runs stay today's ordering");
+        assert!(metal_concurrent_run_applies(128), ">=128 matches WinMac CONCURRENT_RUN");
+        assert!(
+            !metal_concurrent_run_needs_barrier(128, true),
+            "proven-independent long run drops barrier"
+        );
+        assert!(
+            metal_concurrent_run_needs_barrier(128, false),
+            "unproven independence fail-closes to today's barrier"
+        );
+        assert!(
+            metal_concurrent_run_needs_barrier(64, true),
+            "short run keeps barrier even when proven independent"
+        );
     }
 
     #[test]
