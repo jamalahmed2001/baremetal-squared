@@ -9141,6 +9141,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !mru_hit && let Some(b) = batch.as_mut() {
                     b.note_clean(table, dependencies);
                 }
+                if self.clean_tables.remirror_budget.enabled() {
+                    self.clean_tables
+                        .remirror_budget
+                        .note_skipped_clean(end.saturating_sub(*at) as u64);
+                }
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -9154,8 +9159,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 gaps.clear();
                 gaps.push((*at, end));
             }
-            // Off: a table not wholly clean is read whole, as before ranges were kept.
-            if !self.table_ranges && !gaps.is_empty() {
+            // Off: whole-table read. With remirror budget keep ranges so a capped prefix can resume.
+            if !self.table_ranges && !gaps.is_empty() && !self.clean_tables.remirror_budget.enabled() {
                 gaps.clear();
                 gaps.push((*at, end));
             }
@@ -9163,6 +9168,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.clean_tables.recycle(gaps);
                 if let Some(b) = batch.as_mut() {
                     b.note_clean(table, dependencies);
+                }
+                if self.clean_tables.remirror_budget.enabled() {
+                    self.clean_tables
+                        .remirror_budget
+                        .note_skipped_clean(end.saturating_sub(*at) as u64);
                 }
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
@@ -9172,11 +9182,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::clean(h.start, slot, (*at, end));
                 continue;
             }
+            // Class B: draw-ramp multiplies remirror calls; cap dirty entries per frame, resume later.
+            let mut budget_capped = false;
+            if self.clean_tables.remirror_budget.enabled() {
+                self.clean_tables
+                    .remirror_budget
+                    .sync_frame(crate::frame::current());
+                let mut kept: Vec<(usize, usize)> = Vec::new();
+                for &(a, b) in &gaps {
+                    let want = (b - a) as u32;
+                    let got = self.clean_tables.remirror_budget.take(want);
+                    if got == 0 {
+                        budget_capped = true;
+                        break;
+                    }
+                    kept.push((a, a + got as usize));
+                    if got < want {
+                        budget_capped = true;
+                        break;
+                    }
+                }
+                self.clean_tables.recycle(gaps);
+                gaps = kept;
+                if gaps.is_empty() {
+                    continue;
+                }
+            }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
             let mut failed_slots: Vec<usize> = Vec::new();
-            let mut whole_all = true;
+            let mut whole_all = !budget_capped;
             let mut reads_failed = 0;
+            let mut budget_processed: Vec<(usize, usize)> = Vec::new();
             let guest_heap = self.guest_heap(h);
             #[cfg(target_os = "macos")]
             if self.trace_mirrors {
@@ -9543,6 +9580,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 mirror_entry(index, record, read, Quick::General, res_gen);
             }
             whole_all &= whole;
+            budget_processed.push((gap_at, gap_end));
+            }
+            if self.clean_tables.remirror_budget.enabled() {
+                let scanned: u64 = budget_processed.iter().map(|(a, b)| (*b - *a) as u64).sum();
+                self.clean_tables.remirror_budget.note_remirrored(scanned);
             }
             self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
@@ -9552,7 +9594,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 b.invalidate_range(h.start, *at, end);
             }
             if live
-                && whole_all
                 && self.memory.generation() == dependencies.memory
                 && self.resources_epoch.get() == dependencies.resources
                 && self.spans_replaced.get() == start_spans_replaced
@@ -9562,12 +9603,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     resources: dependencies.resources,
                     spans: start_spans_replaced,
                 };
-                if failed_slots.is_empty() {
+                if budget_capped && failed_slots.is_empty() {
+                    // Prefix only: remainder stays dirty and resumes under the next frame's budget.
+                    for &(a, b) in &budget_processed {
+                        self.clean_tables.mark((h.start, table.1, a, b), final_deps);
+                    }
+                } else if whole_all && failed_slots.is_empty() {
                     self.clean_tables.mark(table, final_deps);
                     if let Some(b) = batch.as_mut() {
                         b.note_clean(table, final_deps);
                     }
-                } else if self.table_ranges && failed_slots.len() <= 64 {
+                } else if whole_all && self.table_ranges && failed_slots.len() <= 64 {
                     failed_slots.sort_unstable();
                     failed_slots.dedup();
                     self.mark_clean_excluding(h.start, table.1, &[*at..end], &failed_slots, final_deps);
@@ -21712,6 +21758,99 @@ mod tests {
             heap.pending_mirror.borrow().contains_key(&0),
             "switch off must not force pending mirrors"
         );
+        let _ = slots;
+    }
+
+    /// Draw-ramp Class B: remirror pays per dirty table binding; budget caps dirty entries/frame
+    /// and marks only the prefix so the next frame resumes the remainder (never drops work).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_budget_caps_dirty_scan_and_resumes_next_frame() {
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.table_ranges = true;
+        h.clean_tables.remirror_budget.set_limit(Some(4));
+        let slots = [[0u32; 8]; 16];
+        let start = slots.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+        let table = (heap.start, Rc::as_ptr(&heap).cast(), 0usize, 16usize);
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let _scope = h.clean_tables.begin(true);
+
+        h.remirror_tables(&roots, None);
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_replaced.get(),
+        };
+        assert_eq!(h.clean_tables.remirror_budget.remirrored(), 4);
+        assert!(
+            h.clean_tables.is_clean((heap.start, table.1, 0, 4), deps),
+            "budget must mark the scanned prefix clean"
+        );
+        assert!(
+            !h.clean_tables.is_clean(table, deps),
+            "remainder must stay dirty for resume"
+        );
+        assert!(h.clean_tables.remirror_budget.budgeted_frames() >= 1);
+
+        h.clean_tables.remirror_budget.invalidate_frame_for_test();
+        h.remirror_tables(&roots, None);
+        assert_eq!(
+            h.clean_tables.remirror_budget.remirrored(),
+            8,
+            "next frame must remirror the next dirty prefix"
+        );
+        assert!(h.clean_tables.is_clean((heap.start, table.1, 0, 8), deps));
+        assert!(!h.clean_tables.is_clean(table, deps));
+
+        // Drain the rest across frames; work is deferred, never dropped.
+        for expect in [12u64, 16] {
+            h.clean_tables.remirror_budget.invalidate_frame_for_test();
+            h.remirror_tables(&roots, None);
+            assert_eq!(h.clean_tables.remirror_budget.remirrored(), expect);
+        }
+        assert!(
+            h.clean_tables.is_clean(table, deps),
+            "full table clean after budgeted drain"
+        );
+        h.remirror_tables(&roots, None);
+        assert!(
+            h.clean_tables.remirror_budget.skipped_clean() >= 16,
+            "clean hit must count skipped-clean entries"
+        );
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_budget_off_is_exact_noop_on_remirror_path() {
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.clean_tables.remirror_budget.set_limit(None);
+        let slots = [[0u32; 8]; 8];
+        let start = slots.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        let table = (heap.start, Rc::as_ptr(&heap).cast(), 0usize, 8usize);
+        let _scope = h.clean_tables.begin(true);
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_replaced.get(),
+        };
+        assert_eq!(h.clean_tables.remirror_budget.remirrored(), 0);
+        assert_eq!(h.clean_tables.remirror_budget.budgeted_frames(), 0);
+        assert_eq!(h.clean_tables.remirror_budget.skipped_clean(), 0);
+        assert!(
+            h.clean_tables.is_clean(table, deps),
+            "disabled budget must remirror the whole dirty table in one call"
+        );
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
+        assert_eq!(
+            h.clean_tables.remirror_budget.skipped_clean(),
+            0,
+            "disabled budget must not touch counters on clean hits either"
+        );
+        assert!(h.clean_tables.is_clean(table, deps));
         let _ = slots;
     }
 }

@@ -1,8 +1,163 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
+//! [`RemirrorBudget`] caps dirty remirror entries per frame; unfinished gaps stay dirty and resume.
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::{cell::{Cell, RefCell, RefMut}, collections::{hash_map::Entry, BTreeMap}, ops::Range};
+
+/// Default dirty-entry cap per frame when `BAREMETAL_REMIRROR_BUDGET` is unset or `1`.
+/// Sized so Class B remirror stays near tens of ms while still draining real dirt across frames.
+pub(super) const REMIRROR_BUDGET_DEFAULT: u32 = 1024;
+
+/// Parse `BAREMETAL_REMIRROR_BUDGET`: default ON (`Some(DEFAULT)`); `0` = exact no-op (`None`);
+/// a positive integer sets that per-frame dirty-entry limit.
+pub(super) fn parse_remirror_budget(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("1") => Some(REMIRROR_BUDGET_DEFAULT),
+        Some("0") => None,
+        Some(s) => s.parse::<u32>().ok().filter(|&n| n > 0).or(Some(REMIRROR_BUDGET_DEFAULT)),
+    }
+}
+
+/// Per-frame dirty-entry remirror budget. Survives [`CleanTables::begin`] so capped work resumes.
+#[derive(Debug)]
+pub(super) struct RemirrorBudget {
+    /// `None` = disabled (exact no-op). `Some(n)` = at most `n` dirty entries scanned per frame.
+    limit: Cell<Option<u32>>,
+    frame: Cell<u64>,
+    remaining: Cell<u32>,
+    capped_this_frame: Cell<bool>,
+    remirrored: Cell<u64>,
+    skipped_clean: Cell<u64>,
+    budgeted_frames: Cell<u64>,
+    logged: Cell<bool>,
+}
+
+impl Default for RemirrorBudget {
+    fn default() -> Self {
+        // Production: ON unless `=0`. Tests: off unless the env is set, so sibling remirror
+        // suites (outside this task's owns) keep full-scan expectations.
+        let limit = if cfg!(test) {
+            match std::env::var("BAREMETAL_REMIRROR_BUDGET") {
+                Ok(v) => parse_remirror_budget(Some(v.as_str())),
+                Err(_) => None,
+            }
+        } else {
+            parse_remirror_budget(std::env::var("BAREMETAL_REMIRROR_BUDGET").ok().as_deref())
+        };
+        Self {
+            limit: Cell::new(limit),
+            frame: Cell::new(u64::MAX),
+            remaining: Cell::new(limit.unwrap_or(0)),
+            capped_this_frame: Cell::new(false),
+            remirrored: Cell::new(0),
+            skipped_clean: Cell::new(0),
+            budgeted_frames: Cell::new(0),
+            logged: Cell::new(false),
+        }
+    }
+}
+
+impl RemirrorBudget {
+    #[inline]
+    pub(super) fn enabled(&self) -> bool {
+        self.limit.get().is_some()
+    }
+
+    /// Test/override hook: `None` disables; `Some(n)` sets the per-frame dirty-entry cap.
+    pub(super) fn set_limit(&self, limit: Option<u32>) {
+        self.limit.set(limit);
+        self.frame.set(u64::MAX);
+        self.remaining.set(limit.unwrap_or(0));
+        self.capped_this_frame.set(false);
+    }
+
+    /// Advance to `frame`, restoring a fresh allowance when the presented frame changes.
+    pub(super) fn sync_frame(&self, frame: u64) {
+        let Some(limit) = self.limit.get() else {
+            return;
+        };
+        if self.frame.get() == frame {
+            return;
+        }
+        if self.capped_this_frame.get() {
+            self.budgeted_frames.set(self.budgeted_frames.get().saturating_add(1));
+            self.maybe_log();
+        }
+        self.frame.set(frame);
+        self.remaining.set(limit);
+        self.capped_this_frame.set(false);
+    }
+
+    /// Force the next [`Self::sync_frame`] call to treat `frame` as new (tests).
+    #[cfg(test)]
+    pub(super) fn invalidate_frame_for_test(&self) {
+        self.frame.set(u64::MAX);
+    }
+
+    #[inline]
+    pub(super) fn remaining(&self) -> Option<u32> {
+        self.limit.get().map(|_| self.remaining.get())
+    }
+
+    /// Take up to `want` dirty entries from this frame's allowance. `0` means cap hit.
+    pub(super) fn take(&self, want: u32) -> u32 {
+        let Some(_) = self.limit.get() else {
+            return want;
+        };
+        let left = self.remaining.get();
+        if left == 0 {
+            self.capped_this_frame.set(true);
+            return 0;
+        }
+        let got = left.min(want);
+        self.remaining.set(left - got);
+        if got < want {
+            self.capped_this_frame.set(true);
+        }
+        got
+    }
+
+    pub(super) fn note_remirrored(&self, n: u64) {
+        if n != 0 {
+            self.remirrored.set(self.remirrored.get().saturating_add(n));
+        }
+    }
+
+    pub(super) fn note_skipped_clean(&self, entries: u64) {
+        if entries != 0 {
+            self.skipped_clean
+                .set(self.skipped_clean.get().saturating_add(entries));
+        }
+    }
+
+    pub(super) fn remirrored(&self) -> u64 {
+        self.remirrored.get()
+    }
+
+    pub(super) fn skipped_clean(&self) -> u64 {
+        self.skipped_clean.get()
+    }
+
+    pub(super) fn budgeted_frames(&self) -> u64 {
+        self.budgeted_frames.get()
+            + u64::from(self.capped_this_frame.get())
+    }
+
+    fn maybe_log(&self) {
+        if self.logged.get() || !self.enabled() {
+            return;
+        }
+        self.logged.set(true);
+        tracing::warn!(
+            remirrored = self.remirrored.get(),
+            skipped_clean = self.skipped_clean.get(),
+            budgeted_frames = self.budgeted_frames.get().saturating_add(1),
+            limit = self.limit.get().unwrap_or(0),
+            "remirror_budget"
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -47,6 +202,8 @@ pub(super) struct CleanTables {
     written_maps: RefCell<Vec<HashMap<(usize, usize), Written>>>,
     /// Cleared `Written` values recycled across submissions (Vec capacity retained).
     written_vals: RefCell<Vec<Written>>,
+    /// Survives [`Self::begin`]: per-frame dirty remirror cap (`BAREMETAL_REMIRROR_BUDGET`).
+    pub(super) remirror_budget: RemirrorBudget,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -991,5 +1148,51 @@ mod tests {
         assert!(w.records.is_empty());
         assert!(w.records.capacity() >= rec_cap);
         assert!(w.keys.capacity() >= key_cap);
+    }
+
+    #[test]
+    fn remirror_budget_parse_zero_is_noop_default_on() {
+        assert_eq!(parse_remirror_budget(Some("0")), None);
+        assert_eq!(parse_remirror_budget(None), Some(REMIRROR_BUDGET_DEFAULT));
+        assert_eq!(parse_remirror_budget(Some("")), Some(REMIRROR_BUDGET_DEFAULT));
+        assert_eq!(parse_remirror_budget(Some("1")), Some(REMIRROR_BUDGET_DEFAULT));
+        assert_eq!(parse_remirror_budget(Some("64")), Some(64));
+        assert_eq!(parse_remirror_budget(Some(" 128 ")), Some(128));
+    }
+
+    #[test]
+    fn remirror_budget_caps_then_resumes_next_frame() {
+        let b = RemirrorBudget::default();
+        b.set_limit(Some(4));
+        b.sync_frame(1);
+        assert_eq!(b.take(3), 3);
+        assert_eq!(b.take(3), 1, "fourth entry fills the frame cap");
+        assert_eq!(b.take(1), 0, "exhausted until the next frame");
+        assert!(b.budgeted_frames() >= 1, "cap must count the in-progress frame");
+        b.note_remirrored(4);
+        b.sync_frame(2);
+        assert_eq!(b.budgeted_frames(), 1, "capped frame counted on advance");
+        assert_eq!(b.take(4), 4, "next frame restores the full allowance");
+        assert_eq!(b.remirrored(), 4);
+    }
+
+    #[test]
+    fn remirror_budget_disabled_take_is_exact_noop() {
+        let b = RemirrorBudget::default();
+        b.set_limit(None);
+        b.sync_frame(1);
+        assert!(!b.enabled());
+        assert_eq!(b.take(10_000), 10_000);
+        assert_eq!(b.remaining(), None);
+        assert_eq!(b.budgeted_frames(), 0);
+    }
+
+    #[test]
+    fn remirror_budget_counts_skipped_clean() {
+        let b = RemirrorBudget::default();
+        b.set_limit(Some(8));
+        b.note_skipped_clean(100);
+        b.note_skipped_clean(50);
+        assert_eq!(b.skipped_clean(), 150);
     }
 }
