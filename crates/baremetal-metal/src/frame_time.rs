@@ -355,6 +355,10 @@ metrics! {
     CbCommitMetal => ("cb_commit_metal", Ms),
     CbHeapWalk => ("cb_heap_walk", Ms),
     CbHeapVisits => ("cb_heap_visits", Count),
+    // Serialization cut: mid-submit MIN_IN_FLIGHT publish vs work_done FLIGHTS-mutex drain.
+    SerialCutPublish => ("serial_cut_publish", Count),
+    SerialCutFast => ("serial_cut_fast", Count),
+    SerialCutLock => ("serial_cut_lock", Count),
     HeapSets => ("heap_sets", Ms),
     Gpu => ("gpu", Ms),
     Kernel => ("kernel", Ms),
@@ -1412,5 +1416,26 @@ mod tests {
         assert_eq!(IN_FLIGHT.load(Relaxed), before);
         sub.execution(0.0, 0.0);
         assert_eq!(IN_FLIGHT.load(Relaxed), before);
+    }
+
+    #[test]
+    fn serial_cut_metrics_name_the_flights_drain_cut() {
+        // Boat5: cb_stall=reprep (~88%) via submit_reexec; timed gate/heap/metal/order≈0.
+        // Among commit-gate / heap-walk / order-fence / drain, the flight-machinery drain of
+        // work_done→FLIGHTS is the cut (serial_cut_* counters on the frame line).
+        assert_eq!(FIELDS[Metric::SerialCutPublish as usize].0, "serial_cut_publish");
+        assert_eq!(FIELDS[Metric::SerialCutFast as usize].0, "serial_cut_fast");
+        assert_eq!(FIELDS[Metric::SerialCutLock as usize].0, "serial_cut_lock");
+        let counters = Counters::new();
+        counters.add(Metric::SerialCutPublish, 3);
+        counters.add(Metric::SerialCutFast, 9);
+        counters.add(Metric::SerialCutLock, 1);
+        let line = counters.snapshot().to_string();
+        assert!(line.contains(" serial_cut_publish=3 "), "{line}");
+        assert!(line.contains(" serial_cut_fast=9 "), "{line}");
+        assert!(line.contains(" serial_cut_lock=1 "), "{line}");
+        // Revert of Metric::SerialCut* drops the names from the frame-time line.
+        let empty = counters.snapshot().to_string();
+        assert!(empty.contains(" serial_cut_publish=0 "), "{empty}");
     }
 }

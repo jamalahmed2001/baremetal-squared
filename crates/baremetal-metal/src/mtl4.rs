@@ -318,6 +318,8 @@ pub(crate) fn log_root_bind_slot_stats_once() {
         frame_full_rebuild = frame_rebuild,
         "metal4: root argument-table slot-patch vs full-rebuild"
     );
+    // Same once-per-run site: flight-machinery serial cut counters (unaccounted_union / cb_stall).
+    crate::gfx::log_serial_cut_stats_once();
 }
 
 /// Lifetime `(slot_patch, full_rebuild)` counters (tests / host frame rollup).
@@ -4780,6 +4782,21 @@ mod tests {
             return true;
         }
         false
+    }
+
+    #[test]
+    fn serial_cut_root_bind_once_log_wires_flights_drain_stats() {
+        // log_root_bind_slot_stats_once also emits the serial_cut flights min-publish line.
+        crate::gfx::clear_serial_cut_stats_for_test();
+        clear_root_bind_slot_stats_for_test();
+        log_root_bind_slot_stats_once();
+        // Second call must stay a no-op (one log line per run).
+        log_root_bind_slot_stats_once();
+        let (p, f, l) = crate::gfx::serial_cut_stats();
+        assert_eq!((p, f, l), (0, 0, 0));
+        // Policy under cut: mid-submit non-empty front publishes (revert drops this branch).
+        assert!(crate::gfx::serial_cut_should_publish_min(true, false, 1, false));
+        assert!(!crate::gfx::serial_cut_should_publish_min(false, false, 1, false));
     }
 
     #[test]
