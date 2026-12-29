@@ -3676,6 +3676,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             0
         };
+        if uploaded_mips == 0 {
+            self.host.note_sample_content_unready(key);
+        } else {
+            self.host.clear_sample_content_unready(key);
+        }
         let partial = dropped > info.dropped_levels();
         #[cfg(target_os = "macos")]
         let watch_meta = (!info.written_kind()).then_some((
@@ -3929,10 +3934,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             live,
             SampleDependency::CpuUploaded,
         );
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
         let Some(incomplete) = content.incomplete else {
+            self.host.clear_sample_content_unready(owner);
             return;
         };
-        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
         match incomplete {
             SampleContentStage::Alias => {
                 self.host.mirror_index(heap, index);
@@ -3940,6 +3946,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             SampleContentStage::Upload => {
                 self.unloaded.insert(owner);
+                self.host.note_sample_content_unready(owner);
                 self.host.queue_sample_upload(key);
                 self.host.mirror_index(heap, index);
                 sample_ready::note_mip(key, mip, stage, "upload");
@@ -5298,6 +5305,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.blank_keys.retain(|&k| k != key);
                     watch(|w| w.released(key));
                     self.unloaded.insert(key);
+                    // Remirror heap-Ok path consults this; sample_entry_ready alone would slip.
+                    self.host.note_sample_content_unready(key);
                 }
                 #[cfg(target_os = "macos")]
                 self.write_audit.note_pool_origin(key, new_origin, size);
@@ -6264,6 +6273,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.stats.detiles += 1;
             if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                 t.uploaded_mips = if blank { 0 } else { t.uploaded_mips | detiled_mips };
+                if t.uploaded_mips != 0 {
+                    self.host.clear_sample_content_unready(key);
+                } else {
+                    self.host.note_sample_content_unready(key);
+                }
             }
             if first_upload {
                 first_baked.push(key);
@@ -6482,6 +6496,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     stats.detiles += 1;
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
+                        if t.uploaded_mips != 0 {
+                            host.clear_sample_content_unready(key);
+                        } else {
+                            host.note_sample_content_unready(key);
+                        }
                     }
                     if first_upload {
                         first_baked.push(key);
@@ -8749,9 +8768,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
         let mut all: Vec<&NativeList<B>> = lists.collect();
         all.extend(held.iter().map(|l| &**l));
-        // Before sync_dirty: force not-ready sampled binds so Upload can join this round.
+        // Refresh before readiness so cleared uploaded_mips fail closed into this round
+        // (sync_dirty's refresh alone left remirror heap-Ok after keep_named already passed).
         #[cfg(target_os = "macos")]
-        self.ensure_sample_ready_lists(&all);
+        {
+            self.refresh_pool_aliases();
+            self.ensure_sample_ready_lists(&all);
+        }
         if !self.names_wanted() {
             return FastSet::default();
         }
@@ -9398,6 +9421,110 @@ mod sample_mip_content_tests {
             "bindless pending mirror must be cleared before sync/encode"
         );
         let _ = slots;
+    }
+
+    /// present_1600: after pool-alias invalidate clears uploaded_mips, remirror must see unready.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn magenta_slab_alias_invalidate_marks_unready_for_remirror_gate() {
+        use baremetal_backend::resources::HeapKind;
+        use super::sample_ready;
+        use crate::native::host::MirrorStamp;
+        use crate::native::memory::PoolInfo;
+
+        sample_ready::reset_counts();
+        let _on = sample_ready::force(true);
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem = vec![0xAAu8; size];
+        let pool = PoolInfo {
+            id: 41,
+            base: pool_mem.as_ptr() as usize,
+            len: size,
+            memory_entry: None,
+        };
+        pools.pool_created(&pool);
+        let va = 0x7_2000_0000usize;
+        pools.mapped(va, size, &pool, 0);
+
+        let mut t = Title::new(Recording::default(), pools.clone());
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: va as *const u8,
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            tr.uploaded_mips = 1;
+            tr.blank = false;
+        }
+        t.host.clear_sample_content_unready(1);
+        t.unloaded.remove(&1);
+        t.pool_alias_gen = pools.generation();
+
+        let pool_mem2 = vec![0xBBu8; size];
+        let pool2 = PoolInfo {
+            id: 42,
+            base: pool_mem2.as_ptr() as usize,
+            len: size,
+            memory_entry: None,
+        };
+        pools.pool_created(&pool2);
+        pools.mapped(va, size, &pool2, 0);
+        t.refresh_pool_aliases();
+        assert!(
+            t.host.sample_content_unready(1),
+            "alias invalidate must mark content unready for remirror"
+        );
+        assert_eq!(t.textures[&1].uploaded_mips, 0);
+
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(1));
+        let live = t.host.memory.generation();
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], live, 0, false, false, false, Some((1, 1))),
+        );
+        assert!(heap.sample_entry_ready(0, live).is_ok());
+        let before = sample_ready::mip_upload_attached();
+        t.host
+            .ensure_sample_entry_ready(&heap, 0, live, "table");
+        assert!(
+            sample_ready::mip_upload_attached() > before,
+            "remirror gate must force Upload after alias cleared mips under a heap-Ok bind"
+        );
+        assert!(
+            t.host.take_sample_uploads().contains(&1),
+            "unready key must join the pre-commit upload round"
+        );
+        let _ = (slots, pool_mem, pool_mem2);
     }
 
     // Shown+mirrored with clear uploaded_mips: heap sample_entry_ready is Ok; mip model must Upload.
