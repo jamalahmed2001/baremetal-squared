@@ -2235,28 +2235,47 @@ fn read_texture_raw(
     if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
         return false;
     }
-    if MTLResource::storageMode(&*t.tex) == MTLStorageMode::Private {
-        return stage_texture_raw(&t.tex, (mip, slice), [0, 0], [w, h], row_pitch, StageDir::Read(out));
+    read_mtl_texture_raw(&t.tex, mip, slice, out, row_pitch, slice_pitch)
+}
+
+/// CPU read of a Metal texture: Private via sync blit, Shared via `getBytes`. False leaves `out` alone.
+pub(crate) fn read_mtl_texture_raw(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    mip: usize,
+    slice: usize,
+    out: &mut [u8],
+    row_pitch: usize,
+    slice_pitch: usize,
+) -> bool {
+    let (w, h, d) = (
+        (tex.width() >> mip).max(1),
+        (tex.height() >> mip).max(1),
+        (tex.depth() >> mip).max(1),
+    );
+    if out.len() < row_pitch.saturating_mul(h).max(1) {
+        return false;
+    }
+    if MTLResource::storageMode(tex) == MTLStorageMode::Private {
+        return stage_texture_raw(tex, (mip, slice), [0, 0], [w, h], row_pitch, StageDir::Read(out));
     }
     let region = MTLRegion {
         origin: MTLOrigin { x: 0, y: 0, z: 0 },
         size: size([w, h, d]),
     };
     let is_1d = matches!(
-        t.tex.textureType(),
+        tex.textureType(),
         MTLTextureType::Type1D | MTLTextureType::Type1DArray
     );
     // SAFETY: `out` covers the region at the given pitches.
     unsafe {
-        t.tex
-            .getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
-                NonNull::new(out.as_mut_ptr().cast()).unwrap(),
-                if is_1d { 0 } else { row_pitch },
-                if is_1d { 0 } else { slice_pitch },
-                region,
-                mip,
-                slice,
-            )
+        tex.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+            NonNull::new(out.as_mut_ptr().cast()).unwrap(),
+            if is_1d { 0 } else { row_pitch },
+            if is_1d { 0 } else { slice_pitch },
+            region,
+            mip,
+            slice,
+        )
     };
     true
 }
