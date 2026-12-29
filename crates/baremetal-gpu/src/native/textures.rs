@@ -1914,6 +1914,18 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
             }
         });
     }
+    // TRACE_TEXTURE_SYNC: entries compared vs bytes hashed (default off: no counter, no charge).
+    texture_sync_trace_scan(
+        env_set!("BAREMETAL_TRACE_TEXTURE_SYNC"),
+        count.targets[0] + count.textures[0],
+        count.targets[1] + count.textures[1],
+        |entries, bytes| {
+            SCAN_SPLIT[0].fetch_add(entries, std::sync::atomic::Ordering::Relaxed);
+            SCAN_SPLIT[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::charge_texture_scan(entries, bytes);
+        },
+    );
     count
 }
 
@@ -2015,6 +2027,8 @@ static PLACED_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 const PLACED_WHOLE: usize = 64 << 10;
 /// For the trace: how long the scanner's last round took (ms), and its rounds so far.
 static SCAN_ROUND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `BAREMETAL_TRACE_TEXTURE_SYNC=1`: scanner entries compared and bytes hashed since the last sync line.
+static SCAN_SPLIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Set by [`stop_scanner`] before process exit so the scanner thread exits cleanly instead of
 /// reading `PoolTable::maps` while `std::process::exit()` tears down statics.
@@ -7381,12 +7395,82 @@ struct SyncCost {
     detile: std::time::Duration,
 }
 
+/// Probe/hash/detile/upload totals in microseconds for the TRACE_TEXTURE_SYNC split line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TextureSyncSplitTotals {
+    probe_us: u64,
+    hash_us: u64,
+    detile_us: u64,
+    upload_us: u64,
+}
+
+/// One log line: split totals, per-frame medians, scanner entries vs bytes.
+fn format_texture_sync_split_line(
+    totals: &TextureSyncSplitTotals,
+    medians: &TextureSyncSplitTotals,
+    scan_entries: u64,
+    scan_bytes: u64,
+) -> String {
+    let ms = |us: u64| us as f64 / 1000.0;
+    format!(
+        "split probe={:.1}ms hash={:.1}ms detile={:.1}ms upload={:.1}ms; median_probe={:.1} median_hash={:.1} median_detile={:.1} median_upload={:.1}; scan_entries={} scan_bytes={}",
+        ms(totals.probe_us),
+        ms(totals.hash_us),
+        ms(totals.detile_us),
+        ms(totals.upload_us),
+        ms(medians.probe_us),
+        ms(medians.hash_us),
+        ms(medians.detile_us),
+        ms(medians.upload_us),
+        scan_entries,
+        scan_bytes,
+    )
+}
+
+fn texture_sync_trace_median(samples: &mut [u64]) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+/// Default-off gate: hash/detile charge only when TRACE_TEXTURE_SYNC is on.
+fn texture_sync_trace_charge(on: bool, hash_ns: u64, detile_ns: u64, charge: impl FnOnce(u64, u64)) {
+    if on {
+        charge(hash_ns, detile_ns);
+    }
+}
+
+/// Default-off gate: scanner entries/bytes only when TRACE_TEXTURE_SYNC is on.
+fn texture_sync_trace_scan(on: bool, entries: u64, bytes: u64, charge: impl FnOnce(u64, u64)) {
+    if on && (entries != 0 || bytes != 0) {
+        charge(entries, bytes);
+    }
+}
+
 impl SyncCost {
     fn log(self, aliases: usize) {
-        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 16])>> = std::sync::Mutex::new(None);
+        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 16], Vec<[u64; 4]>)>> =
+            std::sync::Mutex::new(None);
         let mut sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
-        let (since, s) = sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 16]));
+        let (since, s, samples) =
+            sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 16], Vec::new()));
         let us = |d: std::time::Duration| d.as_micros() as u64;
+        let probe_us = us(self.probe[0]) + us(self.probe[1]) + us(self.probe_offlock[0]) + us(self.probe_offlock[1]);
+        let hash_us = us(self.hash);
+        let detile_us = us(self.detile);
+        let upload_us = us(self.upload);
+        // Frame-line sub-timers: same TOTAL plumbing as Timer; gated by TRACE_TEXTURE_SYNC at the call site.
+        texture_sync_trace_charge(true, self.hash.as_nanos() as u64, self.detile.as_nanos() as u64, |h, d| {
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::charge_texture_sync_split(h, d);
+            #[cfg(not(target_os = "macos"))]
+            let _ = (h, d);
+        });
+        if probe_us != 0 || hash_us != 0 || detile_us != 0 || upload_us != 0 {
+            samples.push([probe_us, hash_us, detile_us, upload_us]);
+        }
         let add = [
             self.batches, self.textures, self.first, self.unchanged, self.blank, self.unreadable, self.bytes,
             us(self.probe[0]), us(self.probe[1]), us(self.upload), us(self.prepare), us(self.read), us(self.hash), us(self.detile),
@@ -7403,18 +7487,110 @@ impl SyncCost {
             let (unique_changed, coalesced_dups, write_watch_skipped) = probe_watch::take_stats();
             #[cfg(not(target_os = "macos"))]
             let (unique_changed, coalesced_dups, write_watch_skipped) = (0u64, 0u64, 0u64);
+            let totals = TextureSyncSplitTotals {
+                probe_us: s[7] + s[8] + s[14] + s[15],
+                hash_us: s[12],
+                detile_us: s[13],
+                upload_us: s[9],
+            };
+            let mut probe_s: Vec<u64> = samples.iter().map(|v| v[0]).collect();
+            let mut hash_s: Vec<u64> = samples.iter().map(|v| v[1]).collect();
+            let mut detile_s: Vec<u64> = samples.iter().map(|v| v[2]).collect();
+            let mut upload_s: Vec<u64> = samples.iter().map(|v| v[3]).collect();
+            let medians = TextureSyncSplitTotals {
+                probe_us: texture_sync_trace_median(&mut probe_s),
+                hash_us: texture_sync_trace_median(&mut hash_s),
+                detile_us: texture_sync_trace_median(&mut detile_s),
+                upload_us: texture_sync_trace_median(&mut upload_s),
+            };
+            let scan_entries = take(&SCAN_SPLIT[0]);
+            let scan_bytes = take(&SCAN_SPLIT[1]);
+            let split = format_texture_sync_split_line(&totals, &medians, scan_entries, scan_bytes);
             tracing::info!(
                 unique_changed,
                 coalesced_dups,
                 write_watch_skipped,
-                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: probes of hot {} ms and blank {} ms, reads {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases",
+                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: probes of hot {} ms and blank {} ms, reads {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before), {} live aliases; {}",
                 since.elapsed().as_secs_f32(), s[0], s[1], s[2], s[3], s[4], s[5], s[6] >> 20,
                 take(&HOT), s[7] / 1000, take(&WHOLE_PROBES[0]), take(&WHOLE_PROBES[1]) >> 20, s[8] / 1000, s[9] / 1000,
                 s[14] / 1000, s[15] / 1000, s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
-                take(&REPLACED[0]), take(&REPLACED[1]), aliases
+                take(&REPLACED[0]), take(&REPLACED[1]), aliases, split
             );
             *sum = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod texture_sync_trace_tests {
+    use super::{
+        format_texture_sync_split_line, texture_sync_trace_charge, texture_sync_trace_median,
+        texture_sync_trace_scan, TextureSyncSplitTotals,
+    };
+
+    #[test]
+    fn texture_sync_trace_format_includes_probe_hash_detile_upload_medians_and_scan() {
+        let line = format_texture_sync_split_line(
+            &TextureSyncSplitTotals {
+                probe_us: 12_000,
+                hash_us: 34_000,
+                detile_us: 56_000,
+                upload_us: 7_000,
+            },
+            &TextureSyncSplitTotals {
+                probe_us: 100,
+                hash_us: 200,
+                detile_us: 300,
+                upload_us: 50,
+            },
+            99,
+            1_000_000,
+        );
+        // Sample: split probe=12.0ms hash=34.0ms detile=56.0ms upload=7.0ms; median_probe=0.1 ...
+        assert!(line.contains("probe=12.0ms"), "{line}");
+        assert!(line.contains("hash=34.0ms"), "{line}");
+        assert!(line.contains("detile=56.0ms"), "{line}");
+        assert!(line.contains("upload=7.0ms"), "{line}");
+        assert!(line.contains("median_probe=0.1"), "{line}");
+        assert!(line.contains("median_hash=0.2"), "{line}");
+        assert!(line.contains("median_detile=0.3"), "{line}");
+        assert!(line.contains("median_upload=0.1") || line.contains("median_upload=0.0"), "{line}");
+        assert!(line.contains("scan_entries=99"), "{line}");
+        assert!(line.contains("scan_bytes=1000000"), "{line}");
+    }
+
+    #[test]
+    fn texture_sync_trace_median_picks_middle_sample() {
+        assert_eq!(texture_sync_trace_median(&mut [3, 1, 2]), 2);
+        assert_eq!(texture_sync_trace_median(&mut []), 0);
+        assert_eq!(texture_sync_trace_median(&mut [5]), 5);
+        assert_eq!(texture_sync_trace_median(&mut [4, 1, 3, 2]), 3);
+    }
+
+    #[test]
+    fn texture_sync_trace_charge_gate_skips_when_off() {
+        let mut calls = 0u32;
+        texture_sync_trace_charge(false, 10, 20, |_, _| calls += 1);
+        assert_eq!(calls, 0, "default-off must not charge hash/detile");
+        texture_sync_trace_charge(true, 10, 20, |h, d| {
+            assert_eq!((h, d), (10, 20));
+            calls += 1;
+        });
+        assert_eq!(calls, 1, "switch on must charge the prepare split");
+    }
+
+    #[test]
+    fn texture_sync_trace_scan_gate_skips_when_off() {
+        let mut calls = 0u32;
+        texture_sync_trace_scan(false, 1, 2, |_, _| calls += 1);
+        assert_eq!(calls, 0, "default-off must not count scanner bytes/entries");
+        texture_sync_trace_scan(true, 0, 0, |_, _| calls += 1);
+        assert_eq!(calls, 0, "zero scan must stay a no-op even when on");
+        texture_sync_trace_scan(true, 3, 4, |e, b| {
+            assert_eq!((e, b), (3, 4));
+            calls += 1;
+        });
+        assert_eq!(calls, 1);
     }
 }
 
