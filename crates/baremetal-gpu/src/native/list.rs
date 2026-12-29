@@ -900,6 +900,30 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         self.mirrored.borrow_mut().insert(index, stamp);
     }
 
+    /// Pool generation stamped on a still-pending mirror for `index`, if any.
+    pub fn pending_mirror_pool_gen(&self, index: usize) -> Option<u64> {
+        self.pending_mirror.borrow().get(&index).map(|(_, g, _)| *g)
+    }
+
+    /// Whether heap entry `index` may be sampled at `live_pool_gen`: not pending a mirror for
+    /// that (or an older) generation, and mirrored when it already shows a texture.
+    pub fn sample_entry_ready(
+        &self,
+        index: usize,
+        live_pool_gen: u64,
+    ) -> Result<(), super::textures::SampleContentStage> {
+        if self
+            .pending_mirror_pool_gen(index)
+            .is_some_and(|g| g <= live_pool_gen)
+        {
+            return Err(super::textures::SampleContentStage::Alias);
+        }
+        if self.shows_at(index).is_some() && self.mirrored.borrow().get(&index).is_none() {
+            return Err(super::textures::SampleContentStage::Upload);
+        }
+        Ok(())
+    }
+
     pub fn shown(&self, index: usize) -> Option<usize> {
         self.images.borrow().of.get(&index).copied()
     }
@@ -6867,5 +6891,36 @@ mod title_view_cost {
             NativeList::<Recording>::unwritten_tile_coords(&[true; 4], 2).is_empty(),
             "fully written coverage must report no unwritten tiles"
         );
+    }
+
+    #[test]
+    fn sample_entry_ready_reports_pending_mirror_as_alias() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::PoolTable;
+        use crate::native::textures::SampleContentStage;
+        use crate::native::title::Title;
+        use baremetal_backend::resources::HeapKind;
+        use std::sync::Arc;
+
+        let t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        assert!(heap.sample_entry_ready(0, 1).is_ok());
+        heap.pending_mirror
+            .borrow_mut()
+            .insert(0, ([0u8; 12], 3, 0));
+        assert_eq!(heap.pending_mirror_pool_gen(0), Some(3));
+        assert_eq!(
+            heap.sample_entry_ready(0, 3),
+            Err(SampleContentStage::Alias),
+            "pending mirror at live gen must block sample"
+        );
+        assert_eq!(heap.sample_entry_ready(0, 4), Err(SampleContentStage::Alias));
+        heap.pending_mirror.borrow_mut().remove(&0);
+        assert!(heap.sample_entry_ready(0, 4).is_ok());
+        let _ = slots;
     }
 }
