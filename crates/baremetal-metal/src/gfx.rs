@@ -14149,6 +14149,85 @@ static GLOBAL_FLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TRACE_MAPS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// BAREMETAL_SERIAL_CUT counters: mid-submit MIN_IN_FLIGHT publish vs work_done fast/lock.
+static SERIAL_CUT_PUBLISH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERIAL_CUT_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERIAL_CUT_LOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SERIAL_CUT_STATS_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_SERIAL_CUT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `BAREMETAL_SERIAL_CUT` (default ON; `"0"` legacy no-op): publish oldest in-flight serial mid-submit so `work_done` skips the FLIGHTS mutex.
+pub(crate) fn serial_cut_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_SERIAL_CUT.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_SERIAL_CUT").as_deref() != Ok("0"))
+}
+
+#[cfg(test)]
+pub(crate) fn set_serial_cut_for_test(on: Option<bool>) {
+    FORCE_SERIAL_CUT.with(|c| c.set(on));
+}
+
+/// Publish policy for [`update_min_in_flight`]: non-empty front is always safe; empty stays fail-closed mid-push.
+pub(crate) fn serial_cut_should_publish_min(
+    cut_on: bool,
+    flying_empty: bool,
+    in_submit: usize,
+    include_current: bool,
+) -> bool {
+    if cut_on && !flying_empty {
+        return true;
+    }
+    in_submit <= usize::from(include_current)
+}
+
+pub(crate) fn serial_cut_stats() -> (u64, u64, u64) {
+    (
+        SERIAL_CUT_PUBLISH.load(std::sync::atomic::Ordering::Relaxed),
+        SERIAL_CUT_FAST.load(std::sync::atomic::Ordering::Relaxed),
+        SERIAL_CUT_LOCK.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// One log line per run for serial_cut publish/fast/lock (watch unaccounted_union / cb_stall).
+pub(crate) fn log_serial_cut_stats_once() {
+    if SERIAL_CUT_STATS_LOGGED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let (publish, fast, lock) = serial_cut_stats();
+    tracing::info!(
+        serial_cut = serial_cut_enabled(),
+        publish,
+        fast,
+        lock,
+        "metal: serial_cut flights min-publish (unaccounted_union / cb_stall drain)"
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn clear_serial_cut_stats_for_test() {
+    SERIAL_CUT_PUBLISH.store(0, std::sync::atomic::Ordering::Relaxed);
+    SERIAL_CUT_FAST.store(0, std::sync::atomic::Ordering::Relaxed);
+    SERIAL_CUT_LOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    SERIAL_CUT_STATS_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct SubmittingGuard;
 impl SubmittingGuard {
     fn enter() -> Self {
@@ -14163,14 +14242,23 @@ impl Drop for SubmittingGuard {
 }
 
 fn update_min_in_flight(flying: &std::collections::VecDeque<Flight>, include_current: bool) {
-    use std::sync::atomic::Ordering::{Acquire, Release};
+    use std::sync::atomic::Ordering::{Acquire, Release, Relaxed};
     GLOBAL_FLIGHTS.store(flying.len() as u64, Release);
     frame_pace::GLOBAL_FRAME_PACER.note_in_flight(flying.len() as u64);
     let in_submit = SUBMITTING.load(Acquire);
-    if in_submit <= usize::from(include_current) {
-        let min_s = flying.front().map_or_else(|| SERIAL.load(Acquire), |f| f.serial);
-        MIN_IN_FLIGHT.store(min_s, Release);
+    let empty = flying.is_empty();
+    let cut_on = serial_cut_enabled();
+    if !serial_cut_should_publish_min(cut_on, empty, in_submit, include_current) {
+        return;
     }
+    let min_s = flying.front().map_or_else(|| SERIAL.load(Acquire), |f| f.serial);
+    // Count only the mid-submit front publishes the cut newly enables (legacy already published
+    // when `in_submit <= include_current`).
+    if cut_on && !empty && in_submit > usize::from(include_current) {
+        SERIAL_CUT_PUBLISH.fetch_add(1, Relaxed);
+        crate::frame_time::count(crate::frame_time::Metric::SerialCutPublish, 1);
+    }
+    MIN_IN_FLIGHT.store(min_s, Release);
 }
 
 fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight>> {
@@ -14271,8 +14359,12 @@ pub(crate) fn work_done(mark: u64) -> bool {
         return false;
     }
     if MIN_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) >= mark {
+        SERIAL_CUT_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::frame_time::count(crate::frame_time::Metric::SerialCutFast, 1);
         return RECOVER_PAYING_MIN.load(std::sync::atomic::Ordering::Acquire) >= mark;
     }
+    SERIAL_CUT_LOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::frame_time::count(crate::frame_time::Metric::SerialCutLock, 1);
     let all_past = flights().iter().all(|f| f.serial >= mark);
     all_past && RECOVER_PAYING_MIN.load(std::sync::atomic::Ordering::Acquire) >= mark
 }
@@ -14631,6 +14723,65 @@ mod residency_gate_tests {
             emptied_rx.recv_timeout(Duration::from_secs(5)).expect("cleanup follows the commit");
         });
         assert!(gate.changes().is_none(), "emptied sets cannot use their old membership again");
+    }
+}
+
+#[cfg(test)]
+mod serial_cut_tests {
+    use super::{
+        clear_serial_cut_stats_for_test, serial_cut_should_publish_min, serial_cut_stats,
+        set_serial_cut_for_test,
+    };
+
+    #[test]
+    fn serial_cut_should_publish_min_front_during_submit() {
+        // Mid-submit landing (in_submit=1, include_current=false): legacy skips; cut publishes.
+        assert!(
+            serial_cut_should_publish_min(true, false, 1, false),
+            "cut must publish non-empty front while SUBMITTING"
+        );
+        assert!(
+            !serial_cut_should_publish_min(false, false, 1, false),
+            "BAREMETAL_SERIAL_CUT=0 must match legacy gate"
+        );
+        // Push path (include_current=true, in_submit=1): both publish.
+        assert!(serial_cut_should_publish_min(true, false, 1, true));
+        assert!(serial_cut_should_publish_min(false, false, 1, true));
+    }
+
+    #[test]
+    fn serial_cut_empty_queue_stays_fail_closed() {
+        // Empty + mid-submit: never claim SERIAL (vacuous flights().all would free early).
+        assert!(!serial_cut_should_publish_min(true, true, 1, false));
+        assert!(!serial_cut_should_publish_min(false, true, 1, false));
+        // Empty + idle: both publish SERIAL.
+        assert!(serial_cut_should_publish_min(true, true, 0, false));
+        assert!(serial_cut_should_publish_min(false, true, 0, false));
+    }
+
+    #[test]
+    fn serial_cut_off_is_exact_noop_of_legacy_gate() {
+        set_serial_cut_for_test(Some(false));
+        clear_serial_cut_stats_for_test();
+        for empty in [false, true] {
+            for in_submit in 0..=2usize {
+                for include in [false, true] {
+                    let cut = serial_cut_should_publish_min(true, empty, in_submit, include);
+                    let legacy = serial_cut_should_publish_min(false, empty, in_submit, include);
+                    if empty || in_submit <= usize::from(include) {
+                        assert_eq!(
+                            cut, legacy,
+                            "empty={empty} in_submit={in_submit} include={include}"
+                        );
+                    } else {
+                        assert!(cut && !legacy, "cut-only mid-submit non-empty publish");
+                    }
+                }
+            }
+        }
+        let (p, f, l) = serial_cut_stats();
+        assert_eq!((p, f, l), (0, 0, 0), "policy tests must not bump runtime counters");
+        set_serial_cut_for_test(None);
     }
 }
 
