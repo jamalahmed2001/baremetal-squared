@@ -925,6 +925,9 @@ impl fmt::Display for FrameLine<'_> {
         write!(f, "{}", hitch::hitch_suffix(self.wall, self.snapshot))?;
         // #1085: cb_stall fields stay on this owned summary line (not hitch.rs).
         write!(f, "{}", cb_submit_stall_suffix(self.snapshot))?;
+        // Same #1085 line: archive reuse vs miss, so recurring compiles are visible without a
+        // parallel stall classifier.
+        write!(f, "{}", archive_reuse_suffix())?;
         Ok(())
     }
 }
@@ -942,6 +945,17 @@ fn cb_submit_stall_suffix(snapshot: &Snapshot) -> String {
         ms(stages.metal_ns),
         ms(stages.heap_walk_ns),
         stages.heap_visits,
+    )
+}
+
+/// Process-lifetime archive hit / miss / same-run session reuse on the #1085 summary line.
+fn archive_reuse_suffix() -> String {
+    let (hits, misses) = crate::archive::archive_counts();
+    format!(
+        " archive_hit={} archive_miss={} archive_session={}",
+        hits,
+        misses,
+        crate::archive::archive_session_hits(),
     )
 }
 
@@ -1148,6 +1162,14 @@ mod tests {
         assert!(summary.contains(" cb_stall=wait"), "{summary}");
         assert!(summary.contains(" cb_commit_metal_ms=698.0"), "{summary}");
         assert!(summary.contains(" cb_heap_visits=3"), "{summary}");
+        // #1085 line also carries archive reuse (no parallel stall classifier).
+        assert!(summary.contains(" archive_hit="), "{summary}");
+        assert!(summary.contains(" archive_miss="), "{summary}");
+        assert!(summary.contains(" archive_session="), "{summary}");
+        assert!(
+            archive_reuse_suffix().contains("archive_session="),
+            "revert of archive_reuse_suffix drops session counter from the #1085 line"
+        );
         // Quiet path: a normal CB must not flip the classifier.
         assert_eq!(
             classify_cb_submit_stall(&CbSubmitStages {

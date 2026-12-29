@@ -1144,13 +1144,13 @@ pub(crate) fn bound(this: This) {
     }
 }
 
-/// ≥64 KiB compute containers cold-compile for seconds (live 144734: 166–170 KiB).
-#[cfg(target_os = "macos")]
-const LARGE_COMPUTE_FIRST_BIND: usize = 64 * 1024;
-
+/// Flush any non-empty compute first-bind at once: WRITE_EVERY=64 thinned the manifest so a
+/// later archive replace / warm prewarm never saw kernels this run had already paid for.
+/// (Large ≥64 KiB computes cold-compile for seconds — live 144734: 166–170 KiB — and were the
+/// original urgent case; small computes hit the same thinned-write hole.)
 #[cfg(target_os = "macos")]
 fn first_bind_flush_urgent(stage: &str, size: usize) -> bool {
-    stage == "compute" && size >= LARGE_COMPUTE_FIRST_BIND
+    stage == "compute" && size > 0
 }
 
 /// Shader hashes as printed in the pipeline diagnostics.
@@ -1907,15 +1907,32 @@ mod tests {
         );
     }
 
-    /// Large never-archived compute must flush first-binds at once; revert the threshold to fail.
+    /// Compute first-binds flush at once so a mid-session / warm archive replace still sees them;
+    /// revert to size-only (≥64 KiB) to fail small-compute urgency.
     #[cfg(target_os = "macos")]
     #[test]
     fn large_compute_first_bind_flushes_urgently() {
         assert!(super::first_bind_flush_urgent("compute", 64 * 1024));
         assert!(super::first_bind_flush_urgent("compute", 170_592));
-        assert!(!super::first_bind_flush_urgent("compute", 64 * 1024 - 1));
+        assert!(super::first_bind_flush_urgent("compute", 64 * 1024 - 1), "small compute must not wait for WRITE_EVERY=64");
+        assert!(super::first_bind_flush_urgent("compute", 1), "any compute first-bind is urgent");
+        assert!(!super::first_bind_flush_urgent("compute", 0), "empty container is not a real bind");
         assert!(!super::first_bind_flush_urgent("pixel", 170_592));
         assert!(!super::first_bind_flush_urgent("mesh", 170_592));
+    }
+
+    /// Rewriting the first-binds file must keep earlier hashes (replace must not drop needed ones).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn first_binds_rewrite_keeps_earlier_hashes() {
+        let mut list = crate::prewarm::FirstBinds::parse("aaaaaaaaaaaaaaaa\n");
+        assert!(list.add("bbbbbbbbbbbbbbbb"));
+        let text = list.flush().expect("flush writes the full list, not only the tail");
+        assert!(text.contains("aaaaaaaaaaaaaaaa"), "replace must keep the earlier hash");
+        assert!(text.contains("bbbbbbbbbbbbbbbb"));
+        let again = crate::prewarm::FirstBinds::parse(&text);
+        assert!(again.contains("aaaaaaaaaaaaaaaa"));
+        assert!(again.contains("bbbbbbbbbbbbbbbb"));
     }
 
     /// A description's ES, HS, LS and FS pieces are named when either of their pairs is set.
