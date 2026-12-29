@@ -6944,4 +6944,28 @@ mod title_view_cost {
         assert!(heap.sample_entry_ready(0, 4).is_ok());
         let _ = slots;
     }
+
+    #[test]
+    fn sample_entry_ready_reports_shown_unmirrored_as_upload() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::PoolTable;
+        use crate::native::textures::SampleContentStage;
+        use crate::native::title::Title;
+        use baremetal_backend::resources::HeapKind;
+        use std::sync::Arc;
+
+        let t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(42));
+        assert_eq!(
+            heap.sample_entry_ready(0, 1),
+            Err(SampleContentStage::Upload),
+            "shown without mirror stamp must block sample"
+        );
+        let _ = slots;
+    }
 }
