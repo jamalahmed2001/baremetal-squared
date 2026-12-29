@@ -1,7 +1,32 @@
 //! Coordinator/worker parallel multi-CB and parallel render-pass Metal encoding (`W3-02`).
 use super::*;
+use baremetal_core::fast_hash::HashSet as FastSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+// execute/cb_heap_walk: non-consecutive heap re-visits skipped by O(1) attach dedup.
+static HEAP_ATTACH_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn heap_attach_skips() -> u64 {
+    HEAP_ATTACH_SKIPS.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(test)]
+fn reset_heap_attach_skips() {
+    HEAP_ATTACH_SKIPS.store(0, AtomicOrdering::Relaxed);
+}
+
+/// `true` = first sight (attach); `false` = already attached (skip + count).
+#[inline]
+fn heap_attach_is_new(seen: &mut FastSet<*const Heap>, ptr: *const Heap) -> bool {
+    if seen.insert(ptr) {
+        true
+    } else {
+        HEAP_ATTACH_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+        false
+    }
+}
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
 pub(super) struct WorkerShared<'a> {
@@ -300,9 +325,8 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
-        // Coordinator commits all dirty heap residency sets and attaches them to `cb` serially
-        // before spawning subordinate render encoder workers (dedup per draw so `use_heap_cb`
-        // does not re-time and burn `sweep_countdown` once per draw).
+        // Dedup attach before subordinate encoders; O(1) set (Vec::contains was quadratic on ~5k draws).
+        let mut attached_set: FastSet<*const Heap> = attached_heaps.iter().copied().collect();
         let mut last_res: *const Heap = std::ptr::null();
         let mut last_smp: *const Heap = std::ptr::null();
         for d in &rp.draws {
@@ -310,7 +334,7 @@ impl Metal {
                 let ptr = std::ptr::from_ref(h);
                 if ptr != last_res {
                     last_res = ptr;
-                    if !attached_heaps.contains(&ptr) {
+                    if heap_attach_is_new(&mut attached_set, ptr) {
                         self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
                     }
                 }
@@ -319,7 +343,7 @@ impl Metal {
                 let ptr = std::ptr::from_ref(h);
                 if ptr != last_smp {
                     last_smp = ptr;
-                    if !attached_heaps.contains(&ptr) {
+                    if heap_attach_is_new(&mut attached_set, ptr) {
                         self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
                     }
                 }
@@ -451,16 +475,17 @@ impl Metal {
         &self,
         passes: &[Pass<'_, Metal>],
     ) -> Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> {
-        // #1085: time + count the walk so a quadratic contains/commit shows as `cb_heap_walk`.
+        // #1085: cb_heap_walk; O(1) set (was quadratic Vec::contains over draws).
         let _walk = Timer::new(Metric::CbHeapWalk);
         let mut seen: Vec<*const Heap> = Vec::with_capacity(4);
+        let mut seen_set: FastSet<*const Heap> = FastSet::default();
         let mut sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> = Vec::with_capacity(4);
         let mut last_res: *const Heap = std::ptr::null();
         let mut last_smp: *const Heap = std::ptr::null();
         let mut visit = |h: &Heap| {
             frame_time::count(Metric::CbHeapVisits, 1);
             let ptr = h as *const Heap;
-            if !seen.contains(&ptr) {
+            if heap_attach_is_new(&mut seen_set, ptr) {
                 self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
             }
         };
@@ -5988,6 +6013,32 @@ mod tests {
             count: None,
         });
         assert!(needs, "tlas_root_offset forces a root patch (clone path)");
+    }
+
+    #[test]
+    fn execute_heap_walk_skips_nonconsecutive_repeats_and_counts() {
+        // Counter moved: heap_attach_skips / execute (cb_heap_walk). Revert → skips stay 0.
+        reset_heap_attach_skips();
+        let mut seen = FastSet::default();
+        let a = 0xA0 as *const Heap;
+        let b = 0xB0 as *const Heap;
+        // A, B, A, B, A — consecutive last_* would still visit each change; set skips repeats.
+        let mut attaches = 0u64;
+        for &ptr in &[a, b, a, b, a] {
+            if heap_attach_is_new(&mut seen, ptr) {
+                attaches += 1;
+            }
+        }
+        assert_eq!(attaches, 2, "only first A and first B attach");
+        assert_eq!(
+            heap_attach_skips(),
+            3,
+            "three non-consecutive repeats must increment skip counter"
+        );
+        // Fail closed: a third heap still attaches.
+        let c = 0xC0 as *const Heap;
+        assert!(heap_attach_is_new(&mut seen, c));
+        assert_eq!(heap_attach_skips(), 3);
     }
 
     #[test]
