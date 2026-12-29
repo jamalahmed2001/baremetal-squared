@@ -2122,26 +2122,31 @@ impl WorkPool {
     }
 }
 
-fn new_pool_object(callback: usize, context: usize) -> *mut PoolObject {
-    Box::into_raw(Box::new(PoolObject {
+fn new_pool_object(kind: &str, callback: usize, context: usize) -> *mut PoolObject {
+    let object = Box::into_raw(Box::new(PoolObject {
         callback,
         context,
         state: Mutex::default(),
         changed: Condvar::new(),
-    }))
+    }));
+    super::thread_race::log_pool_create(kind, callback, context, object as usize);
+    object
 }
 
 impl PoolObject {
     fn invoke(&'static self) {
+        let instance = &raw const INSTANCE as u64;
+        super::thread_race::log_pool_invoke(
+            self as *const Self as usize,
+            self.callback,
+            self.context,
+            instance,
+        );
         // SAFETY: the title's `TP_WORK_CALLBACK` or `TP_TIMER_CALLBACK`.
         unsafe {
             native::call_win64(
                 self.callback,
-                &[
-                    &raw const INSTANCE as u64,
-                    self.context as u64,
-                    self as *const Self as u64,
-                ],
+                &[instance, self.context as u64, self as *const Self as u64],
             )
         };
     }
@@ -2161,6 +2166,12 @@ impl PoolObject {
 
     fn submit_work(&'static self) {
         let ticket = lock(&self.state).queue_callback();
+        super::thread_race::log_pool_submit(
+            self as *const Self as usize,
+            self.callback,
+            self.context,
+            ticket,
+        );
         WORK_POOL.submit(self, ticket);
     }
 
@@ -2225,7 +2236,7 @@ pub extern "system" fn CreateThreadpoolWork(
     context: usize,
     _environment: *const c_void,
 ) -> *mut PoolObject {
-    new_pool_object(callback, context)
+    new_pool_object("work", callback, context)
 }
 
 pub extern "system" fn SubmitThreadpoolWork(work: *mut PoolObject) {
@@ -2249,7 +2260,7 @@ pub extern "system" fn CreateThreadpoolTimer(
     context: usize,
     _environment: *const c_void,
 ) -> *mut PoolObject {
-    new_pool_object(callback, context)
+    new_pool_object("timer", callback, context)
 }
 
 pub extern "system" fn SetThreadpoolTimer(

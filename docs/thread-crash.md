@@ -77,7 +77,24 @@ Win32 threadpool (`CreateThreadpoolWork` / `SubmitThreadpoolWork`) is a separate
 Shape A (`f_1d7580` + garbage table base) and Shape B (`f_8eee0` + null args) both show a
 **deterministic pair** of workers with byte-identical argument registers at the scene-transition
 band. That still points at shared bad guest state (or one writer, two consumers), not at a proven
-HLE spawn race.
+HLE spawn race. A third boat-window run with `BAREMETAL_TRACE_IMPORTS=1` (timing perturbation)
+completed 6556 frames with faults 0 — race-shaped, writer still unnamed.
+
+### HLE audit (raceaudit, no game run)
+
+| Path | Finding |
+|---|---|
+| `CreateThread` / `_beginthreadex` | `start`/`param` copied by value into `ThreadObject` and the spawn closure before `thread::spawn`; suspend gate then `call_thread_entry(start, [param])`. No half-published HLE structure between creator and worker. |
+| Shape B callers `f_2eac80` / `f_3adf90` / `f_500770` | Guest descriptor transfer into `f_8eee0(dest,src,mode)`; not a `CreateThread` entry (`r8=0x14` would be 0 on a fresh thread Cpu). Writer of null dest/src is guest (or a dispatcher slot), not visible in HLE. |
+| Win32 threadpool | `CreateThreadpoolWork` stores `callback`/`context` once; submit/invoke read the same fields. ABI is `(instance, context, work)` — not Shape B’s `(0,0,0x14)`. |
+
+**Instrument (no behavioural change):** `BAREMETAL_TRACE_THREAD_RACE` (unset/`0` = zero cost). Lines:
+
+- `raceaudit create-thread creator=… start=… param=… flags=… stack=…`
+- `raceaudit start-thread tid=… start=… param=…` (after the suspend gate)
+- `raceaudit pool-create|pool-submit|pool-invoke … callback=… context=… object=…`
+
+Pair create↔start and pool-create↔pool-invoke on the same `param`/`context`/`object` to name a writer when the next untraced pair faults.
 
 ## Operator trace recipe (frames 1500..1700)
 
@@ -88,8 +105,10 @@ Re-run the same bench under the game lock. Do **not** attach a debugger. Keep GP
 export BAREMETAL_FAULT_STACK=1
 # First load is [rdx+0x20]; also peek the Mode dword use and a nearby caller site once named:
 export BAREMETAL_PEEK=8eee0,8ef0e,8ef12,8ef18
-# Every import create (noisy; pair with a short seconds window or post-filter the log):
-export BAREMETAL_TRACE_IMPORTS=1
+# Create/start and pool writer/reader pairs (prefer over TRACE_IMPORTS for this race):
+export BAREMETAL_TRACE_THREAD_RACE=1
+# Optional (noisy; also perturbs timing):
+# export BAREMETAL_TRACE_IMPORTS=1
 export BAREMETAL_TRACE_HANDLES=1
 # /usr/bin/lockf -k /tmp/baremetal-game.lock nice tools/macos/run-native.sh \
 #   --headless --seconds 150 <game folder>
@@ -99,10 +118,11 @@ At the first `fault` / `call chain` lines around frames **1500..1700**, keep out
 
 1. **Pair identity** — confirm ThreadId pair at `+0x8eee0` still shares `rax/rcx/rdx/r8` and only differs in `rsp`/`r10`.
 2. **`fault stack` `chain=`** — return RVAs above `f_8eee0` (map with `Image::function_at` / lift `table.c`). Replace garbage-only chains with a named caller if `FAULT_STACK` recovers one.
-3. **Every `CreateThread` / `_beginthreadex` in the 1500..1700 window** (from `TRACE_IMPORTS`): log line with **`start` RVA**, **`param` pointer**, flags, new tid. Flag any create whose `start` is `0x8eee0` (unexpected) or whose `param` is null / duplicated across two creates in the same burst.
-4. **First use after create** — for each new tid, the first guest fault or first peeked call into `f_8eee0`: dump `rcx`/`rdx`/`r8` and `[rdx]` / `[rdx+0x20]` if `rdx` is canonical.
-5. **Job/dispatch side** — if a chain names `f_4eea9a0` (or sibling dispatchers), dump the slot that held the function pointer and the object that supplied `rcx`/`rdx` before the call.
-6. **`address=` / `host=` / `hle=`** on the fault line for `info[1]`, and `peak_footprint_mb`.
+3. **`raceaudit create-thread` / `start-thread`** in the window: flag null or duplicated `param` across two creates, or create↔start mismatch on `start`/`param`.
+4. **`raceaudit pool-*`** — if a faulting tid ran a pool invoke, match `pool-create` (writer) to `pool-invoke` (reader) on `object`/`context`.
+5. **First use after create** — for each new tid, the first guest fault or first peeked call into `f_8eee0`: dump `rcx`/`rdx`/`r8` and `[rdx]` / `[rdx+0x20]` if `rdx` is canonical.
+6. **Job/dispatch side** — if a chain names `f_4eea9a0` (or sibling dispatchers), dump the slot that held the function pointer and the object that supplied `rcx`/`rdx` before the call.
+7. **`address=` / `host=` / `hle=`** on the fault line for `info[1]`, and `peak_footprint_mb`.
 
 Pass criteria for a behavioural fix: one named **writer** of the null/`0x14` call (guest store or HLE return), or a demonstrated port path that delivers the same `param`/context to two threads. Until then, do not ship a spawn-path change.
 

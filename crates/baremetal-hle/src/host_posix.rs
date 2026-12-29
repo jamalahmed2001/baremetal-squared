@@ -35,6 +35,7 @@ mod unwinding;
 mod sync;
 pub use sync::set_wait_flush_hook;
 mod system;
+mod thread_race;
 pub(crate) mod ucrt;
 mod winhttp;
 mod winsock;
@@ -987,6 +988,14 @@ pub extern "system" fn CreateThread(
     thread_id: *mut u32,
 ) -> *mut c_void {
     let suspended = flags & CREATE_SUSPENDED != 0;
+    let stack = if stack_size == 0 {
+        DEFAULT_STACK
+    } else {
+        stack_size
+    }
+    .max(MIN_STACK);
+    let param_u = param as usize;
+    thread_race::log_create_thread(start, param_u, flags, stack);
     let object = Arc::new(ThreadObject {
         done: Arc::new(Event::new(true, false).expect("event")),
         gate: Event::new(true, false).expect("event"),
@@ -998,16 +1007,16 @@ pub extern "system" fn CreateThread(
         }),
         tid: std::sync::atomic::AtomicU32::new(0),
         start,
-        param: param as usize,
+        param: param_u,
     });
     let (me, finished) = (object.clone(), object.clone());
     // SAFETY: `start` is the title's own thread routine.
     let started = unsafe {
         native::spawn_title_thread_with(
             "title-thread",
-            if stack_size == 0 { DEFAULT_STACK } else { stack_size }.max(MIN_STACK),
+            stack,
             start,
-            param as usize,
+            param_u,
             // Before anything of the title's runs: park if suspended.
             move || {
                 register_thread_id(thread::current_id(), &me);
@@ -1026,6 +1035,7 @@ pub extern "system" fn CreateThread(
                     drop(state);
                     me.gate.wait(None);
                 }
+                thread_race::log_start_thread(start, param_u);
             },
             move |code| {
                 system::fls_thread_exit();
