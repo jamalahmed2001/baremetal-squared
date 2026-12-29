@@ -68,6 +68,8 @@ At the first `fault` / `fault stack` lines around frames **1500..1700**, dump fr
 
 Pass criteria for the next investigation: one named **writer** of the qword that becomes `rcx` (guest store site or HLE/API that returned it), or a clear HLE region release covering that address. Until then, do not ship a behavioural fix.
 
+Companion Shape B / CreateThread audit: [`thread-crash.md`](thread-crash.md). Prefer `BAREMETAL_TRACE_THREAD_RACE=1` (`raceaudit create-thread` / `start-thread` / `pool-*` lines) over a full `TRACE_IMPORTS` dump when pairing worker args at this band.
+
 ## Lookup commands (offline)
 
 ```bash
