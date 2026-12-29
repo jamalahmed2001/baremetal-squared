@@ -26,12 +26,14 @@ pub(crate) fn log(frame: u64) {
     }
     let shaders_refused = super::glue::with_title(|t| t.shaders.refusals()).unwrap_or_default();
     let unimplemented_zero = baremetal_core::trace_counters::UNIMPLEMENTED_ZEROS.load(Relaxed);
+    let zero_texture_reads = ZERO_TEXTURE_READS.load(Relaxed);
     tracing::info!(
         frame,
         depth_rect_clears = DEPTH_RECT_CLEARS.load(Relaxed),
-        zero_texture_reads = ZERO_TEXTURE_READS.load(Relaxed),
+        zero_texture_reads,
         shaders_refused,
         unimplemented_zero,
         "dropped or zeroed work so far"
     );
+    super::slab_trace::on_present(frame, zero_texture_reads, unimplemented_zero);
 }

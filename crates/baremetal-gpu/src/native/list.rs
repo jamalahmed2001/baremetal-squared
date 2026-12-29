@@ -5176,6 +5176,11 @@ impl<B: GraphicsBackend> NativeList<B> {
             count,
             records: (0, 1),
         });
+        super::slab_trace::note_draw(
+            &self.state.draw,
+            self.state.targets.color.len(),
+            self.state.targets.depth.is_some(),
+        );
         Ok(())
     }
 
