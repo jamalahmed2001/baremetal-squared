@@ -92,7 +92,21 @@ MARKS_STUB=
 if [[ -f "$LIFT/marks_stub.c" ]]; then
   MARKS_STUB="$LIFT/marks_stub.c"
   export BAREMETAL_MARKS_LIFT=1
+  log "marks lift: BAREMETAL_MARKS_LIFT=1 (stub present)"
 fi
+# Fail closed: a marks-prepared lift with zero note calls is the known inert failure mode.
+marks_assert_notes_emitted() {
+  local stem notes=0 n
+  for stem in "${stems[@]}"; do
+    n=$(grep -h -o baremetal_marks_note_store "$LIFT/$stem"/*.c 2>/dev/null | wc -l | tr -d ' ')
+    notes=$((notes + ${n:-0}))
+  done
+  if (( notes <= 0 )); then
+    echo "marks lift: zero baremetal_marks_note_store in lifted C (inert emission)" >&2
+    return 1
+  fi
+  log "marks lift: $notes baremetal_marks_note_store occurrence(s) in lifted C"
+}
 # Match lift_input's code patches to the current launcher switches. The patched
 # bytes are the input, so unrelated changes to the host do not invalidate the lift.
 inputs=()
@@ -133,6 +147,7 @@ done
 if $complete && cmp -s "$stamp" "$LIFT/.inputs"; then
   # The patched inputs are in the stamp, so a current lift has these settings baked in.
   lift_settings > "$LIFT/.settings"
+  if [[ -n $MARKS_STUB ]]; then marks_assert_notes_emitted || exit 1; fi
   log "lift is current"
   exit 0
 fi
@@ -155,6 +170,7 @@ for i in "${!inputs[@]}"; do
   # Only the shared runtime defines rt_host.c.
   rm -f "$dir/rt_host.c"
 done
+if [[ -n $MARKS_STUB ]]; then marks_assert_notes_emitted || exit 1; fi
 
 log "runtime"
 cp "$runtime/rt_host.c" "$LIFT/rt/rt_host.c"

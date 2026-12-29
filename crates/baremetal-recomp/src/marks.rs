@@ -633,6 +633,34 @@ mod tests {
         assert!(!s.contains("Marks"));
     }
 
+    /// Emitter must call the lift stub (not the host symbol) with only the dest addr.
+    #[test]
+    fn markslift_emit_note_call_is_store_helper_only() {
+        let s = emit_note_call("(u8*)(r1 + r6*1 + (u64)(s64)0ll)");
+        assert!(
+            s.contains("baremetal_marks_note_store((u64)("),
+            "must emit a real call: {s}"
+        );
+        assert!(
+            !s.contains("baremetal_marks_note("),
+            "lift must not call the host symbol directly: {s}"
+        );
+        assert!(!s.contains("heap_first"));
+        assert!(!s.contains("Marks"));
+    }
+
+    /// Stub linked by lift-all must weak-import the host note (severed hop if missing).
+    #[test]
+    fn markslift_stub_weak_imports_host_note() {
+        assert!(MARKS_STUB_C.contains("baremetal_marks_note_store"));
+        assert!(MARKS_STUB_C.contains("baremetal_marks_note"));
+        assert!(MARKS_STUB_C.contains("weak_import"));
+        assert!(
+            !MARKS_STUB_C.contains("Marks *"),
+            "lift must not own a Marks instance"
+        );
+    }
+
     /// `vmovups [rcx+rsi], ymm0; ret` — same encoding as today's first graphics site store.
     fn vmovups_rcx_rsi_ret() -> Vec<u8> {
         vec![0xc5, 0xfc, 0x11, 0x04, 0x31, 0xc3]
@@ -695,5 +723,61 @@ mod tests {
             !c.contains("baremetal_marks_note"),
             "emit off must match today's path: {c}"
         );
+    }
+
+    /// All six view-heap stores must emit a note call when Marks lift emit is on.
+    #[test]
+    fn markslift_six_sites_emit_note_store_when_enabled() {
+        let base = 0x1_4000_0000u64;
+        let bytes = vmovups_rcx_rsi_ret();
+        let sites = emit_sites();
+        assert_eq!(sites.len(), 6, "today's Marks sites are exactly six");
+        set_lift_emit(true);
+        let mut emitted = 0usize;
+        for site in sites {
+            assert!(is_marks_store_rva(site.store_rva));
+            let c = lift_bytes_at(base, site.store_rva, &bytes);
+            assert!(
+                c.contains("baremetal_marks_note_store((u64)("),
+                "site {:#x} must emit note call: {c}",
+                site.store_rva
+            );
+            emitted += 1;
+        }
+        assert_eq!(emitted, 6);
+        // Non-site / emit-off stay today's path (no note).
+        let other = sites[0].store_rva ^ 0x1110;
+        assert!(!lift_bytes_at(base, other, &bytes).contains("baremetal_marks_note"));
+        set_lift_emit(false);
+        assert!(!lift_bytes_at(base, sites[0].store_rva, &bytes).contains("baremetal_marks_note"));
+    }
+
+    /// prepare_marks_lift_dir must seed marks_stub.c so lift-all.sh enables emission.
+    #[test]
+    fn markslift_prepare_seeds_stub_for_lift_all() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bm-markslift-prep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = tmp.join("src-lift");
+        let dst = tmp.join("dst-lift-marks");
+        std::fs::create_dir_all(src.join("rt")).unwrap();
+        std::fs::write(src.join("rt").join("x.txt"), b"src").unwrap();
+        prepare_marks_lift_dir(&src, &dst).expect("prepare");
+        let stub = std::fs::read_to_string(dst.join("marks_stub.c")).unwrap();
+        assert_eq!(stub, MARKS_STUB_C);
+        assert!(dst.join("marks.sites").is_file());
+        // Refresh path must rewrite stub even when dst already exists.
+        std::fs::write(dst.join("marks_stub.c"), b"stale").unwrap();
+        prepare_marks_lift_dir(&src, &dst).expect("refresh");
+        assert_eq!(
+            std::fs::read_to_string(dst.join("marks_stub.c")).unwrap(),
+            MARKS_STUB_C
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
