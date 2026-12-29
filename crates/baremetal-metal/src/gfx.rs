@@ -7552,6 +7552,16 @@ pub(crate) fn attach_or_signal_mtl4_event_on_queue(
     Some(crate::metal::SignalEventOutcome::Signaled)
 }
 
+/// One log line per run: lifetime + this-frame slot-patch vs full-rebuild for root arg tables.
+pub fn log_mtl4_root_slot_patch_stats_once() {
+    crate::mtl4::log_root_bind_slot_stats_once();
+}
+
+/// This-frame `(slot_patch, full_rebuild)` counts for root `bind_root_cached` (prep/execute watch).
+pub fn mtl4_root_slot_patch_frame_stats() -> (u64, u64) {
+    crate::mtl4::root_bind_slot_stats_frame()
+}
+
 /// Flushes any open batched Metal 4 command buffer on `queue`, committing it to `queue.5`
 /// and advancing `queue.2` / `queue.3`, and accounts every uncommitted CB into `metal.committed`.
 pub(crate) fn flush_mtl4_open_batch_on_queue_counted(metal: &Metal, queue: &Queue) -> bool {
@@ -7903,6 +7913,7 @@ pub(crate) fn flush_mtl4_batch_commit_with_reason(
     drop(commit);
     crate::mtl4::note_mtl4_commit_count();
     crate::mtl4::note_mtl4_flush(reason, passes_encoded, submits_coalesced, trace_fails);
+    crate::mtl4::log_root_bind_slot_stats_once();
     match first_error {
         Some(e) => Err(SubmitFailure {
             committed: true,
@@ -21009,7 +21020,7 @@ mod heap_set_tests {
         // A command buffer that may read the entry is committed and not yet done.
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed, mark: 0 });
         drop(texture);
         m.clear_entry(&heap, 0);
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
@@ -21547,7 +21558,7 @@ mod heap_set_tests {
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed, mark: 0 });
         drop(buf);
         m.clear_entry(&heap, 0);
         m.flush_heap(&heap);
@@ -21800,7 +21811,7 @@ mod heap_set_tests {
 
             let serial2 = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let owed2 = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-            flights().push_back(Flight { serial: serial2, queue: 0, since: std::time::Instant::now(), owed: owed2 });
+            flights().push_back(Flight { serial: serial2, queue: 0, since: std::time::Instant::now(), owed: owed2, mark: 0 });
 
             let requests_before2 = m.residency_counts().requests;
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 48, Format::Rgba32Uint, true));
@@ -21888,7 +21899,7 @@ mod heap_set_tests {
 
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed, mark: 0 });
         drop(heap1);
         assert_eq!(set1.allocationCount(), 2);
         drop(m1);

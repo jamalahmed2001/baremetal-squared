@@ -15084,6 +15084,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pass_slabs.dropped.put_from(dropped);
         arena.clear();
         arena.record_growth(&caps_before);
+        // One log line per run for MTL4 root slot-patch vs full-rebuild (prep/execute watch).
+        #[cfg(target_os = "macos")]
+        baremetal_metal::gfx::log_mtl4_root_slot_patch_stats_once();
         submitted.map_err(|e| e.to_string())
     }
 
