@@ -48,6 +48,80 @@ pub(super) mod write_watch;
 #[cfg(target_os = "macos")]
 pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
+
+/// Earliest incomplete stage when a draw would sample a mip without host content yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleContentStage {
+    /// Host texels for this mip were never uploaded (or were cleared after an alias remap).
+    Upload,
+    /// Pool/heap-alias generation moved under a still-live binding.
+    Alias,
+    /// Producer write is not yet visible to the consumer encode (fence reorder).
+    Dependency,
+}
+
+/// Per-draw readiness of one sampled mip at a given alias generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleMipContent {
+    pub ready: bool,
+    /// Earliest incomplete stage when `!ready`; `None` when ready.
+    pub incomplete: Option<SampleContentStage>,
+}
+
+/// Producer visibility for [`sample_mip_content`]: CPU uploads skip this stage; GPU producers
+/// require an after-write fence strictly older than the consumer encode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleDependency {
+    CpuUploaded,
+    GpuProducer {
+        fence_seq: Option<u64>,
+        consumer_encode_seq: u64,
+    },
+}
+
+/// Whether a draw may sample `mip` given host upload bits and alias generation. Fail closed;
+/// order is upload → alias → dependency (earliest divergence only).
+#[inline]
+pub fn sample_mip_content(
+    uploaded_mips: u32,
+    mip: u32,
+    content_alias_gen: u64,
+    live_alias_gen: u64,
+    dependency: SampleDependency,
+) -> SampleMipContent {
+    let mip_uploaded =
+        uploaded_mips == u32::MAX || (mip < 32 && uploaded_mips & (1u32 << mip) != 0);
+    if !mip_uploaded {
+        return SampleMipContent {
+            ready: false,
+            incomplete: Some(SampleContentStage::Upload),
+        };
+    }
+    if content_alias_gen != live_alias_gen {
+        return SampleMipContent {
+            ready: false,
+            incomplete: Some(SampleContentStage::Alias),
+        };
+    }
+    if let SampleDependency::GpuProducer {
+        fence_seq,
+        consumer_encode_seq,
+    } = dependency
+    {
+        // Same contract as RTT aliasing: consumer encode only after producer fence.
+        if !fence_seq.is_some_and(|p| p < consumer_encode_seq) {
+            return SampleMipContent {
+                ready: false,
+                incomplete: Some(SampleContentStage::Dependency),
+            };
+        }
+    }
+    SampleMipContent {
+        ready: true,
+        incomplete: None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod memory_trace;
 #[cfg(target_os = "macos")]
@@ -3390,6 +3464,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         tex
     }
 
+    /// Per-draw readiness of `key`'s `mip` at `live_alias_gen` under `dependency`.
+    pub fn sample_mip_content_of(
+        &self,
+        key: usize,
+        mip: u32,
+        content_alias_gen: u64,
+        live_alias_gen: u64,
+        dependency: SampleDependency,
+    ) -> SampleMipContent {
+        let owner = self.sharing_object(self.owner_of(key)).unwrap_or(self.owner_of(key));
+        let Some(t) = self.textures.get(&owner) else {
+            return SampleMipContent {
+                ready: false,
+                incomplete: Some(SampleContentStage::Upload),
+            };
+        };
+        sample_mip_content(
+            t.uploaded_mips,
+            mip,
+            content_alias_gen,
+            live_alias_gen,
+            dependency,
+        )
+    }
+
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
     /// or a prepared dispatch's unordered-access view of it. From now on the host texture is the
     /// GPU's and the CPU-side sync no longer fills it from title memory (which titles change under
@@ -4718,13 +4817,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 } else if !self.budget.alias_index.has_sharers(key) {
                     self.budget.alias_index.remove_owner(key);
                 }
-                let tex = self.textures.get_mut(&key).expect("listed");
-                tex.pool_origin = new_origin;
-                #[cfg(target_os = "macos")]
-                {
+                let (invalidate, size) = {
+                    let tex = self.textures.get_mut(&key).expect("listed");
+                    tex.pool_origin = new_origin;
                     let size = tex.info.size;
-                    self.write_audit.note_pool_origin(key, new_origin, size);
+                    // Had pool pages, now different/none: host mips belong to the old pages.
+                    let invalidate = old_origin.is_some()
+                        && !tex.kept_from_memory()
+                        && !tex.info.render_target();
+                    if invalidate {
+                        (tex.last, tex.probe, tex.uploads, tex.uploaded_mips) = (None, None, 0, 0);
+                        (tex.hot_until, tex.blank, tex.sampled_sees_writes, tex.unchanged_whole, tex.skipped) =
+                            (0, false, false, 0, 0);
+                    }
+                    (invalidate, size)
+                };
+                if invalidate {
+                    self.hot_keys.retain(|&k| k != key);
+                    self.blank_keys.retain(|&k| k != key);
+                    watch(|w| w.released(key));
+                    self.unloaded.insert(key);
                 }
+                #[cfg(target_os = "macos")]
+                self.write_audit.note_pool_origin(key, new_origin, size);
+                #[cfg(not(target_os = "macos"))]
+                let _ = size;
             }
         }
         // A share is checked again when its own range or its owner's changed.
@@ -8426,6 +8543,172 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let serial = self.sync_serial;
             self.heap_read.retain(|_, s| s.saturating_add(HEAP_READ_KEEP) >= serial);
         }
+    }
+}
+
+#[cfg(test)]
+mod sample_mip_content_tests {
+    use super::{
+        SampleContentStage, SampleDependency, SampleMipContent, TextureInfo, sample_mip_content,
+    };
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+    use crate::native::title::Title;
+    use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::sync::Arc;
+
+    #[test]
+    fn sample_before_mip_content_reports_upload_stage() {
+        let miss = sample_mip_content(0, 0, 1, 1, SampleDependency::CpuUploaded);
+        assert_eq!(
+            miss,
+            SampleMipContent {
+                ready: false,
+                incomplete: Some(SampleContentStage::Upload),
+            }
+        );
+        let ready = sample_mip_content(1, 0, 1, 1, SampleDependency::CpuUploaded);
+        assert_eq!(
+            ready,
+            SampleMipContent {
+                ready: true,
+                incomplete: None,
+            },
+            "uploaded mip must not be reported"
+        );
+        let alias = sample_mip_content(1, 0, 1, 2, SampleDependency::CpuUploaded);
+        assert_eq!(alias.incomplete, Some(SampleContentStage::Alias));
+    }
+
+    #[test]
+    fn sample_dependency_holds_under_producer_consumer_reorder() {
+        let uploaded = 1u32;
+        let alias_gen = 3u64;
+        let before = sample_mip_content(
+            uploaded,
+            0,
+            alias_gen,
+            alias_gen,
+            SampleDependency::GpuProducer {
+                fence_seq: Some(5),
+                consumer_encode_seq: 4,
+            },
+        );
+        assert_eq!(before.incomplete, Some(SampleContentStage::Dependency));
+        let same = sample_mip_content(
+            uploaded,
+            0,
+            alias_gen,
+            alias_gen,
+            SampleDependency::GpuProducer {
+                fence_seq: Some(5),
+                consumer_encode_seq: 5,
+            },
+        );
+        assert_eq!(same.incomplete, Some(SampleContentStage::Dependency));
+        let after = sample_mip_content(
+            uploaded,
+            0,
+            alias_gen,
+            alias_gen,
+            SampleDependency::GpuProducer {
+                fence_seq: Some(5),
+                consumer_encode_seq: 6,
+            },
+        );
+        assert!(after.ready, "consumer after producer fence may sample");
+    }
+
+    #[test]
+    fn alias_origin_remap_queues_reupload_before_sample() {
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem1 = vec![0xAAu8; size];
+        let pool_mem2 = vec![0xBBu8; size];
+        let pool1 = PoolInfo {
+            id: 21,
+            base: pool_mem1.as_ptr() as usize,
+            len: size,
+            memory_entry: None,
+        };
+        let pool2 = PoolInfo {
+            id: 22,
+            base: pool_mem2.as_ptr() as usize,
+            len: size,
+            memory_entry: None,
+        };
+        pools.pool_created(&pool1);
+        pools.pool_created(&pool2);
+        let va = 0x7_0000_0000usize;
+        pools.mapped(va, size, &pool1, 0);
+
+        let mut t = Title::new(Recording::default(), pools.clone());
+        t.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: va as *const u8,
+                size,
+            },
+        );
+        assert!(t.realize(1));
+        // Simulate a completed first upload so the texture is live-bound.
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            tr.uploaded_mips = 1;
+            tr.blank = false;
+        }
+        t.unloaded.remove(&1);
+        let alias_gen = t.pool_alias_gen;
+        let ok = t.sample_mip_content_of(1, 0, alias_gen, alias_gen, SampleDependency::CpuUploaded);
+        assert!(ok.ready, "uploaded mip at matching gen must be ready");
+
+        // Remap the owner's VA onto different pool pages (heap reuse under a live binding).
+        pools.mapped(va, size, &pool2, 0);
+        t.refresh_pool_aliases();
+        assert!(
+            t.unloaded.contains(&1),
+            "alias remap must queue re-upload before the next sample"
+        );
+        assert_eq!(t.textures[&1].uploads, 0);
+        assert_eq!(t.textures[&1].uploaded_mips, 0);
+        // Simulated consumer encode before the re-upload completes: report Upload.
+        let early = t.sample_mip_content_of(1, 0, alias_gen, t.pool_alias_gen, SampleDependency::CpuUploaded);
+        assert_eq!(
+            early.incomplete,
+            Some(SampleContentStage::Upload),
+            "sample before re-upload must report Upload"
+        );
+        // Producer upload then consumer: ready again.
+        {
+            let tr = t.textures.get_mut(&1).unwrap();
+            tr.uploads = 1;
+            tr.uploaded_mips = 1;
+        }
+        t.unloaded.remove(&1);
+        let live = t.pool_alias_gen;
+        let late = t.sample_mip_content_of(1, 0, live, live, SampleDependency::CpuUploaded);
+        assert!(late.ready, "after re-upload, sample must not be reported");
+        let _ = (pool_mem1, pool_mem2);
     }
 }
 

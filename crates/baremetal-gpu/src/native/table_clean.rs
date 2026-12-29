@@ -379,6 +379,10 @@ pub(in crate::native) struct HeapPageWatch {
     #[cfg(target_os = "macos")]
     alias_cache_gen: u64,
     #[cfg(target_os = "macos")]
+    alias_cache_start: usize,
+    #[cfg(target_os = "macos")]
+    alias_cache_len: usize,
+    #[cfg(target_os = "macos")]
     alias_cache_hit: bool,
 }
 
@@ -388,7 +392,7 @@ impl HeapPageWatch {
     #[cfg(target_os = "macos")]
     const MAX_COOLDOWN_EXP: u8 = 5; // 4 << 5 = 128 submissions between probes on hot pages
 
-    /// Exact per-heap VA-alias check cached by `memory.generation()` (O(1) steady state).
+    /// Exact per-heap VA-alias check cached by `(memory.generation(), start, len)` (O(1) steady state).
     #[cfg(target_os = "macos")]
     pub(super) fn range_aliased(
         &mut self,
@@ -400,9 +404,14 @@ impl HeapPageWatch {
             return false;
         }
         let mem_gen = memory.generation();
-        if self.alias_cache_gen != mem_gen {
+        if self.alias_cache_gen != mem_gen
+            || self.alias_cache_start != start
+            || self.alias_cache_len != len
+        {
             self.alias_cache_hit = memory.range_has_va_alias(start, len);
             self.alias_cache_gen = mem_gen;
+            self.alias_cache_start = start;
+            self.alias_cache_len = len;
         }
         self.alias_cache_hit
     }
@@ -879,6 +888,53 @@ mod tests {
         assert_eq!(clean.gaps((7, h, 10, 40), deps), [(20, 22)]);
         assert!(clean.is_clean((7, h, 0, 0), deps));
         assert!(clean.gaps((7, h, 0, 0), deps).is_empty());
+    }
+
+    #[test]
+    fn alias_cache_keys_by_range_not_only_generation() {
+        // (start, len) must participate in the cache key: two ranges at one pool generation
+        // must not share a hit/miss.
+        #[cfg(target_os = "macos")]
+        {
+            use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+            use std::sync::Arc;
+
+            let pools = Arc::new(PoolTable::default());
+            let mem_a = vec![0u8; 4096];
+            let mem_b = vec![0u8; 4096];
+            let shared = PoolInfo {
+                id: 9,
+                base: mem_a.as_ptr() as usize,
+                len: 4096,
+                memory_entry: None,
+            };
+            let alone = PoolInfo {
+                id: 10,
+                base: mem_b.as_ptr() as usize,
+                len: 4096,
+                memory_entry: None,
+            };
+            pools.pool_created(&shared);
+            pools.pool_created(&alone);
+            // Two VAs over shared pages + one exclusive VA, all before any query so gen is stable.
+            pools.mapped(0x10_0000, 4096, &shared, 0);
+            pools.mapped(0x20_0000, 4096, &shared, 0);
+            pools.mapped(0x30_0000, 4096, &alone, 0);
+            assert!(pools.has_va_aliases());
+            let pool_gen = pools.generation();
+
+            let mut watch = HeapPageWatch::default();
+            assert!(
+                watch.range_aliased(&pools, 0x10_0000, 4096),
+                "shared pool pages must report aliased"
+            );
+            assert_eq!(pools.generation(), pool_gen, "fixture: queries must not bump generation");
+            assert!(
+                !watch.range_aliased(&pools, 0x30_0000, 4096),
+                "unaliased range at same generation must not inherit prior cache hit"
+            );
+            let _ = (mem_a, mem_b);
+        }
     }
 
     #[test]
