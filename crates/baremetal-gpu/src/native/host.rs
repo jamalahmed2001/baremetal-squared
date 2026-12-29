@@ -4677,6 +4677,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             unread: Default::default(),
         });
         self.heaps.borrow_mut().push(heap.clone());
+        // BEGIN marks-revival install hook
+        if kind == HeapKind::Resource {
+            let heap_len = count as u64 * Self::step(kind);
+            let _ = note_written::install_view_heap(start, heap_len);
+        }
+        // END marks-revival install hook
         Ok(heap)
     }
 
