@@ -924,6 +924,39 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         Ok(())
     }
 
+    /// [`Self::sample_entry_ready`] plus per-mip upload bits and alias generation for the title
+    /// mip the draw will sample (not a hardcoded base mip).
+    pub fn sample_entry_content_ready(
+        &self,
+        index: usize,
+        live_pool_gen: u64,
+        uploaded_mips: u32,
+        content_alias_gen: u64,
+        mip: u32,
+    ) -> Result<(), super::textures::SampleContentStage> {
+        self.sample_entry_ready(index, live_pool_gen)?;
+        let content = super::textures::sample_mip_content(
+            uploaded_mips,
+            mip,
+            content_alias_gen,
+            live_pool_gen,
+            super::textures::SampleDependency::CpuUploaded,
+        );
+        match content.incomplete {
+            Some(stage) => Err(stage),
+            None => Ok(()),
+        }
+    }
+
+    /// Raise a static-sampler MinLOD dword into host mip space after `dropped` leading title mips
+    /// were omitted. Leaves the row unchanged when the adjustment cannot be computed.
+    pub fn apply_honest_sampler_min_lod(words: &mut [u32; 10], dropped: usize) {
+        let min = f32::from_bits(words[8]);
+        if let Some(adj) = super::textures::honest_sampler_min_lod(min, dropped) {
+            words[8] = adj.to_bits();
+        }
+    }
+
     pub fn shown(&self, index: usize) -> Option<usize> {
         self.images.borrow().of.get(&index).copied()
     }
@@ -6967,5 +7000,64 @@ mod title_view_cost {
             "shown without mirror stamp must block sample"
         );
         let _ = slots;
+    }
+
+    #[test]
+    fn mip_lod_sample_entry_content_ready_checks_uploaded_mips() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::host::MirrorStamp;
+        use crate::native::memory::PoolTable;
+        use crate::native::textures::SampleContentStage;
+        use crate::native::title::Title;
+        use baremetal_backend::resources::HeapKind;
+        use std::sync::Arc;
+
+        let t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let slots = [0u32; 8];
+        let heap = t
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 1)
+            .unwrap();
+        heap.shows(0, Some(7));
+        heap.mark_mirrored(
+            0,
+            MirrorStamp::new([0; 12], 1, 0, false, false, false, Some((7, 1))),
+        );
+        assert!(heap.sample_entry_ready(0, 1).is_ok());
+        assert_eq!(
+            heap.sample_entry_content_ready(0, 1, 0, 1, 0),
+            Err(SampleContentStage::Upload),
+            "clear uploaded_mips must fail closed even when heap-mirrored"
+        );
+        assert_eq!(
+            heap.sample_entry_content_ready(0, 1, 1 << 2, 1, 2),
+            Ok(()),
+            "uploaded sampled mip must pass"
+        );
+        assert_eq!(
+            heap.sample_entry_content_ready(0, 2, 1 << 2, 1, 2),
+            Err(SampleContentStage::Alias),
+            "content alias gen behind live must Alias"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn mip_lod_apply_honest_sampler_min_lod_shifts_dword() {
+        use crate::native::textures::trimmed_lod;
+        trimmed_lod::reset_counts();
+        let _on = trimmed_lod::force(true);
+        let mut words = [0u32; 10];
+        words[8] = 3.0f32.to_bits();
+        super::NativeHeap::<crate::native::host::mirror_tests::Recording>::apply_honest_sampler_min_lod(
+            &mut words, 2,
+        );
+        assert_eq!(f32::from_bits(words[8]), 1.0);
+        let _off = trimmed_lod::force(false);
+        words[8] = 3.0f32.to_bits();
+        super::NativeHeap::<crate::native::host::mirror_tests::Recording>::apply_honest_sampler_min_lod(
+            &mut words, 2,
+        );
+        assert_eq!(f32::from_bits(words[8]), 3.0, "kill switch keeps today's MinLOD");
     }
 }
