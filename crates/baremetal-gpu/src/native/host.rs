@@ -444,6 +444,74 @@ mod quick_run;
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 pub(super) mod table_clean;
+
+/// `BAREMETAL_HISTORY_COVER`: never clear a covered copy while a live table names it as UAV or
+/// history SRV (default ON). `=0` keeps today's covered-clear behaviour.
+pub(super) mod history_cover {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static PREVENTED: AtomicU64 = AtomicU64::new(0);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn on() -> bool {
+        #[cfg(test)]
+        if let Some(v) = FORCED.with(|f| f.get()) {
+            return v;
+        }
+        // Production default ON; tests default OFF so covered_clear_* suites keep today's path.
+        if cfg!(test) {
+            match std::env::var("BAREMETAL_HISTORY_COVER") {
+                Ok(v) => v != "0",
+                Err(_) => false,
+            }
+        } else {
+            static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENV.get_or_init(|| baremetal_core::env_flag("BAREMETAL_HISTORY_COVER", true))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn force(on: bool) -> ForceGuard {
+        ForceGuard(FORCED.with(|f| f.replace(Some(on))))
+    }
+
+    #[cfg(test)]
+    pub struct ForceGuard(Option<bool>);
+
+    #[cfg(test)]
+    impl Drop for ForceGuard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
+        }
+    }
+
+    pub fn prevented() -> u64 {
+        PREVENTED.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn reset_counts() {
+        PREVENTED.store(0, Ordering::Relaxed);
+        LOGGED.store(false, Ordering::Relaxed);
+    }
+
+    pub fn note_prevented() {
+        PREVENTED.fetch_add(1, Ordering::Relaxed);
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            clears_prevented = PREVENTED.load(Ordering::Relaxed),
+            "covered_history"
+        );
+    }
+}
+
 #[path = "view_scan.rs"]
 mod view_scan;
 pub use mirror_cache::{DescriptorBackend, DirectHeapWriter, GuestFeedback, GuestJob, HeapWriteSink};
@@ -783,6 +851,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The same keys always, for the title side to stop filling them from title memory
     /// ([`Self::take_gpu_written`]).
     gpu_written: RefCell<CacheSet<usize>>,
+    /// Sticky GPU-written keys for remirror-history bypass: survives [`Self::take_gpu_written`].
+    /// Cleared on release ([`Self::forget_marks`]). Title clears `Tracked.gpu_written` only on
+    /// Unmap after a barrier-owned Map (`Title::cpu_wrote_texture`, `unmapped == true`).
+    gpu_written_sticky: RefCell<CacheSet<usize>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<CacheSet<usize>>,
     /// Mirrored `Title::budget.limit` for [`Self::any_evicted`] (#1008).
@@ -2425,6 +2497,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
+            gpu_written_sticky: Default::default(),
             evicted: Default::default(),
             budget_limit: Cell::new(0),
             evicted_placed_again: Cell::new(false),
@@ -5328,6 +5401,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.evicted.borrow_mut().remove(&key);
         self.covered.borrow_mut().remove(&key);
         self.unordered.borrow_mut().remove(&key);
+        self.gpu_written_sticky.borrow_mut().remove(&key);
+        self.gpu_written.borrow_mut().remove(&key);
     }
 
     /// Gives up the host texture of `key` under the texture budget: as [`Self::release_resource`]
@@ -5343,11 +5418,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// A later placement owns this copy's memory. Keep its records null, including copies of
     /// them into other entries, until an explicit title placement authorizes another copy.
+    ///
+    /// With [`history_cover`] (default ON): refuse while a live table still names `key` as a UAV
+    /// or history SRV — clearing that side nulls TAA / RTGI temporal history.
     pub(crate) fn cover_texture(&self, key: usize) {
+        if history_cover::on() && self.texture_in_use(key) {
+            history_cover::note_prevented();
+            return;
+        }
         self.release_resource_inner(key, true);
         self.covered.borrow_mut().insert(key);
         #[cfg(target_os = "macos")]
         self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
+    }
+
+    /// Whether heap entry `index` shows a history / GPU-written texture (remirror budget bypass).
+    fn slot_is_history(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        let Some(key) = heap.shows_at(index) else {
+            return false;
+        };
+        self.unordered.borrow().contains(&key)
+            || self.gpu_written.borrow().contains(&key)
+            || self.gpu_written_sticky.borrow().contains(&key)
     }
 
     #[cfg(target_os = "macos")]
@@ -8646,6 +8738,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn note_written_key_for_test(&self, key: usize) {
         self.gpu_written.borrow_mut().insert(key);
+        self.gpu_written_sticky.borrow_mut().insert(key);
     }
 
     /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
@@ -8686,6 +8779,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 back.extend(written.iter().copied());
             }
             self.gpu_written.borrow_mut().extend(written.iter().copied());
+            // Sticky for remirror bypass across take_gpu_written; Title keeps Tracked.gpu_written
+            // until Unmap after barrier-owned Map (cpu_wrote_texture, unmapped == true).
+            self.gpu_written_sticky.borrow_mut().extend(written.iter().copied());
             written.clear();
         }
         *self.note_written_scratch.borrow_mut() = written;
@@ -9183,23 +9279,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             // Class B: draw-ramp multiplies remirror calls; cap dirty entries per frame, resume later.
+            // History / gpu_written slots bypass the cap when BAREMETAL_REMIRROR_HISTORY is on.
             let mut budget_capped = false;
             if self.clean_tables.remirror_budget.enabled() {
                 self.clean_tables
                     .remirror_budget
                     .sync_frame(crate::frame::current());
+                let bypass = table_clean::remirror_history::on();
                 let mut kept: Vec<(usize, usize)> = Vec::new();
+                let mut budget_dead = false;
                 for &(a, b) in &gaps {
-                    let want = (b - a) as u32;
-                    let got = self.clean_tables.remirror_budget.take(want);
-                    if got == 0 {
-                        budget_capped = true;
-                        break;
-                    }
-                    kept.push((a, a + got as usize));
-                    if got < want {
-                        budget_capped = true;
-                        break;
+                    let mut cur = a;
+                    while cur < b {
+                        let hist = bypass && self.slot_is_history(h, cur);
+                        let mut end = cur + 1;
+                        while end < b && (bypass && self.slot_is_history(h, end)) == hist {
+                            end += 1;
+                        }
+                        if hist {
+                            let n = (end - cur) as u64;
+                            kept.push((cur, end));
+                            self.clean_tables.remirror_budget.note_history_bypass(n);
+                        } else if !budget_dead {
+                            let want = (end - cur) as u32;
+                            let got = self.clean_tables.remirror_budget.take(want);
+                            if got > 0 {
+                                kept.push((cur, cur + got as usize));
+                            }
+                            if got < want {
+                                budget_dead = true;
+                                budget_capped = true;
+                            }
+                        } else {
+                            budget_capped = true;
+                        }
+                        cur = end;
                     }
                 }
                 self.clean_tables.recycle(gaps);
@@ -21851,6 +21965,180 @@ mod tests {
             "disabled budget must not touch counters on clean hits either"
         );
         assert!(h.clean_tables.is_clean(table, deps));
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn covered_history_skips_cover_while_heap_shows_srv() {
+        use crate::descriptor::{View, record};
+
+        history_cover::reset_counts();
+        let _on = history_cover::force(true);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mut slots = [0u32; 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        let tex = Rc::new(0xC0usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        record(start, View::Shader(tex_key, None));
+        assert_eq!(h.mirror(start), Ok(true));
+        assert!(h.texture_in_use(tex_key));
+        assert!(h.knows(tex_key));
+
+        h.cover_texture(tex_key);
+        assert!(
+            h.knows(tex_key),
+            "live history SRV must not be cleared under HISTORY_COVER"
+        );
+        assert!(!h.is_covered(tex_key));
+        assert!(history_cover::prevented() >= 1);
+        assert_eq!(heap.shows_at(0), Some(tex_key));
+        crate::descriptor::forget(tex_key);
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn covered_history_off_clears_shown_copy_as_today() {
+        use crate::descriptor::{View, record};
+
+        history_cover::reset_counts();
+        let _off = history_cover::force(false);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let mut slots = [0u32; 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        let tex = Rc::new(0xC1usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        record(start, View::Shader(tex_key, None));
+        assert_eq!(h.mirror(start), Ok(true));
+
+        h.cover_texture(tex_key);
+        assert!(!h.knows(tex_key), "HISTORY_COVER=0 must clear as today's path");
+        assert!(h.is_covered(tex_key));
+        assert_eq!(history_cover::prevented(), 0);
+        assert!(!heap.shows_texture(tex_key));
+        crate::descriptor::forget(tex_key);
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn covered_history_protects_unordered_uav_without_heap_show() {
+        history_cover::reset_counts();
+        let _on = history_cover::force(true);
+        let h = NativeHost::new(super::mirror_tests::Recording::default());
+        let tex = Rc::new(0xC2usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        h.unordered.borrow_mut().insert(tex_key);
+        assert!(h.texture_in_use(tex_key));
+        h.cover_texture(tex_key);
+        assert!(h.knows(tex_key), "ever-UAV history must not be covered");
+        assert!(history_cover::prevented() >= 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_budget_history_bypasses_gpu_written_slot() {
+        use crate::descriptor::{View, record};
+
+        table_clean::remirror_history::reset_counts();
+        let _hist = table_clean::remirror_history::force(true);
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.table_ranges = true;
+        h.clean_tables.remirror_budget.set_limit(Some(1));
+        let mut slots = [0u32; 8 * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = Rc::new(0xD0usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        // Slot 7 is history; slots 0..6 are ordinary dirt. Budget of 1 would otherwise stop early.
+        record(start + 7 * 32, View::Shader(tex_key, None));
+        assert_eq!(h.mirror(start + 7 * 32), Ok(true));
+        h.note_written_key_for_test(tex_key);
+        assert!(h.slot_is_history(&heap, 7));
+
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let _scope = h.clean_tables.begin(true);
+        // Invalidate so the whole table is dirty.
+        h.clean_tables.invalidate(heap.start, 0, 8);
+        h.remirror_tables(&roots, None);
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_replaced.get(),
+        };
+        assert!(
+            h.clean_tables.remirror_budget.history_bypassed() >= 1,
+            "gpu_written slot must bypass the remirror budget"
+        );
+        assert!(
+            table_clean::remirror_history::bypassed() >= 1,
+            "global bypass counter must rise"
+        );
+        assert!(
+            h.clean_tables.is_clean((heap.start, Rc::as_ptr(&heap).cast(), 7, 8), deps),
+            "history slot must remirror even when the frame budget is exhausted on earlier dirt"
+        );
+        // Sticky survives take_gpu_written.
+        let drained = h.take_gpu_written();
+        assert!(drained.contains(&tex_key));
+        assert!(h.gpu_written_sticky.borrow().contains(&tex_key));
+        assert!(h.slot_is_history(&heap, 7));
+        crate::descriptor::forget(tex_key);
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_budget_history_off_defers_like_today() {
+        use crate::descriptor::{View, record};
+
+        table_clean::remirror_history::reset_counts();
+        let _hist = table_clean::remirror_history::force(false);
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.table_ranges = true;
+        h.clean_tables.remirror_budget.set_limit(Some(1));
+        let mut slots = [0u32; 8 * 4];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+        let tex = Rc::new(0xD1usize);
+        let tex_key = Rc::as_ptr(&tex) as usize;
+        h.register_texture(tex_key, &tex);
+        record(start + 3 * 32, View::Shader(tex_key, None));
+        assert_eq!(h.mirror(start + 3 * 32), Ok(true));
+        h.note_written_key_for_test(tex_key);
+
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let _scope = h.clean_tables.begin(true);
+        h.clean_tables.invalidate(heap.start, 0, 4);
+        h.remirror_tables(&roots, None);
+        assert_eq!(
+            h.clean_tables.remirror_budget.history_bypassed(),
+            0,
+            "REMIRROR_HISTORY=0 must not bypass"
+        );
+        assert_eq!(table_clean::remirror_history::bypassed(), 0);
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_replaced.get(),
+        };
+        assert!(
+            !h.clean_tables.is_clean((heap.start, Rc::as_ptr(&heap).cast(), 3, 4), deps),
+            "without bypass, budget of 1 leaves later history dirt for the next frame"
+        );
+        crate::descriptor::forget(tex_key);
         let _ = slots;
     }
 }
