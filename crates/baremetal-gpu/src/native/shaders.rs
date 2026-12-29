@@ -16,10 +16,11 @@
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
 use super::title::{why, MeshRefusal, Pipe, Title};
-use std::collections::HashMap;
-use std::rc::Rc;
 use baremetal_backend::resources::*;
 use baremetal_shader::emit::{HostShader, Options};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One policy for dispatch and translation, fixed for the process before prewarm workers run.
 /// Opting in restores the existing builder path; it does not make refused stages supported.
@@ -708,6 +709,72 @@ pub fn mesh_fit() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MESH_FIT").as_deref() != Ok("0"))
 }
 
+/// `BAREMETAL_PREWARM_GFX` (default on; `0` = no-op): cold graphics (render/mesh) pipeline compiles
+/// take a zero frame wait so `pipeline-compile` workers finish them while the frame put_offs,
+/// instead of paying `pso_miss` on the onset bind storm. Compute stays on the existing
+/// `prepare_compute` / before_title path.
+pub fn prewarm_gfx_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| prewarm_gfx_enabled_for(std::env::var("BAREMETAL_PREWARM_GFX").ok().as_deref()))
+}
+
+/// Parse helper for tests: unset / anything but `"0"` keeps the off-frame path on.
+pub(crate) fn prewarm_gfx_enabled_for(raw: Option<&str>) -> bool {
+    raw != Some("0")
+}
+
+/// Frame wait + whether this cold graphics bind takes the off-frame path.
+/// `enabled && !atomic_locks_retry` → zero wait (workers compile; frame put_offs).
+pub(crate) fn prewarm_gfx_select_frame_wait(
+    enabled: bool,
+    atomic_locks_retry: bool,
+    ordinary: std::time::Duration,
+) -> (std::time::Duration, bool) {
+    if enabled && !atomic_locks_retry {
+        (std::time::Duration::ZERO, true)
+    } else {
+        (ordinary, false)
+    }
+}
+
+/// Graphics first-binds selected for the off-frame compile path (coverage of the put_off rule).
+static PREWARM_GFX_COVERAGE: AtomicU64 = AtomicU64::new(0);
+/// Compiles left to `pipeline-compile` workers with a zero frame wait (off-thread).
+static PREWARM_GFX_OFF_THREAD: AtomicU64 = AtomicU64::new(0);
+static PREWARM_GFX_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub fn prewarm_gfx_coverage() -> u64 {
+    PREWARM_GFX_COVERAGE.load(Ordering::Relaxed)
+}
+
+pub fn prewarm_gfx_off_thread_compiles() -> u64 {
+    PREWARM_GFX_OFF_THREAD.load(Ordering::Relaxed)
+}
+
+fn note_prewarm_gfx_coverage() {
+    PREWARM_GFX_COVERAGE.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_prewarm_gfx_off_thread() {
+    let n = PREWARM_GFX_OFF_THREAD.fetch_add(1, Ordering::Relaxed) + 1;
+    // One summary line per run once the off-thread path has evidence (power-of-two snapshot).
+    if n.is_power_of_two() && !PREWARM_GFX_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            coverage = PREWARM_GFX_COVERAGE.load(Ordering::Relaxed),
+            off_thread_compiles = n,
+            "prewarm_gfx: graphics pipeline compiles moved off the frame path"
+        );
+    }
+}
+
+/// Test-only: reset process counters between cases that share the binary.
+#[cfg(test)]
+pub(crate) fn prewarm_gfx_reset_counters_for_test() {
+    PREWARM_GFX_COVERAGE.store(0, Ordering::Relaxed);
+    PREWARM_GFX_OFF_THREAD.store(0, Ordering::Relaxed);
+    PREWARM_GFX_LOGGED.store(false, Ordering::Relaxed);
+}
+
 /// Default on for the native Metal host. The override only bypasses this
 /// size guard; it does not add the missing native mesh dispatch support.
 fn refuse_over_limit_mesh() -> bool {
@@ -1212,24 +1279,40 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        let wait = self.compile_wait;
-        #[cfg(target_os = "macos")]
-        let wait = if allow_atomic_locks_retry() {
-            wait
-        } else {
-            // Console states can leave topology unspecified until the draw. Keep a screen-like
-            // vertex pass on the ordinary budget in either case.
-            const UNDEFINED: u32 = 0;
-            const TRIANGLE: u32 = 3;
-            let screen = !mesh && !rect_strip && g.inputs().is_empty() && attributes.is_empty()
-                && desc.depth_test.is_none() && desc.stencil.is_none()
-                && matches!(g.topology_type, UNDEFINED | TRIANGLE);
-            crate::prewarm::graphics_compile_wait(screen, wait)
+        let (wait, off_frame) = {
+            let (selected, off) = prewarm_gfx_select_frame_wait(
+                prewarm_gfx_enabled(),
+                allow_atomic_locks_retry(),
+                self.compile_wait,
+            );
+            if off {
+                note_prewarm_gfx_coverage();
+                (selected, true)
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    // Console states can leave topology unspecified until the draw. Keep a screen-like
+                    // vertex pass on the ordinary budget in either case.
+                    const UNDEFINED: u32 = 0;
+                    const TRIANGLE: u32 = 3;
+                    let screen = !mesh && !rect_strip && g.inputs().is_empty() && attributes.is_empty()
+                        && desc.depth_test.is_none() && desc.stencil.is_none()
+                        && matches!(g.topology_type, UNDEFINED | TRIANGLE);
+                    (crate::prewarm::graphics_compile_wait(screen, self.compile_wait), false)
+                }
+                #[cfg(not(target_os = "macos"))]
+                (selected, false)
+            }
         };
         match self.host.backend.create_render_pipeline_within(&desc, wait) {
             #[cfg(target_os = "macos")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
-            Ok(None) => self.put_off(),
+            Ok(None) => {
+                if off_frame {
+                    note_prewarm_gfx_off_thread();
+                }
+                self.put_off()
+            }
             Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
                 self.shaders.mesh_split += u64::from(!more.is_empty());
@@ -1692,5 +1775,49 @@ mod sampler_words_gpu_tests {
         assert_eq!(dispatch(&t, None), [0, 0, 0, 0]);
 
         drop((res_records, samp_records, mem));
+    }
+}
+
+#[cfg(test)]
+mod prewarm_gfx_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn prewarm_gfx_enabled_defaults_on_and_zero_is_noop() {
+        assert!(prewarm_gfx_enabled_for(None));
+        assert!(prewarm_gfx_enabled_for(Some("")));
+        assert!(prewarm_gfx_enabled_for(Some("1")));
+        assert!(!prewarm_gfx_enabled_for(Some("0")), "BAREMETAL_PREWARM_GFX=0 must restore today's wait");
+    }
+
+    #[test]
+    fn prewarm_gfx_select_frame_wait_zeros_when_on_and_skips_atomic_retry() {
+        let ordinary = Duration::from_millis(250);
+        let (wait, off) = prewarm_gfx_select_frame_wait(true, false, ordinary);
+        assert!(off);
+        assert_eq!(wait, Duration::ZERO, "off-frame path must not block the frame on pso_miss");
+
+        let (wait, off) = prewarm_gfx_select_frame_wait(false, false, ordinary);
+        assert!(!off);
+        assert_eq!(wait, ordinary, "switch off keeps ordinary frame wait");
+
+        let (wait, off) = prewarm_gfx_select_frame_wait(true, true, ordinary);
+        assert!(!off);
+        assert_eq!(wait, ordinary, "atomic-locks retry keeps ordinary wait");
+    }
+
+    #[test]
+    fn prewarm_gfx_counters_track_coverage_and_off_thread_compiles() {
+        prewarm_gfx_reset_counters_for_test();
+        assert_eq!(prewarm_gfx_coverage(), 0);
+        assert_eq!(prewarm_gfx_off_thread_compiles(), 0);
+        note_prewarm_gfx_coverage();
+        note_prewarm_gfx_coverage();
+        note_prewarm_gfx_off_thread();
+        assert_eq!(prewarm_gfx_coverage(), 2);
+        assert_eq!(prewarm_gfx_off_thread_compiles(), 1);
+        prewarm_gfx_reset_counters_for_test();
+        assert_eq!((prewarm_gfx_coverage(), prewarm_gfx_off_thread_compiles()), (0, 0));
     }
 }
