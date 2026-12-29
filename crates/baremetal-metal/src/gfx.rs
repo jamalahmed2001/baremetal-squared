@@ -7765,6 +7765,7 @@ pub(crate) fn flush_mtl4_batch_commit_with_reason(
             queue: queue_id,
             since: std::time::Instant::now(),
             owed: owed.clone(),
+            mark: batch.mark,
         });
         update_min_in_flight(&flying, true);
     }
@@ -10503,6 +10504,7 @@ impl Metal {
                     queue: queue_id,
                     since: std::time::Instant::now(),
                     owed: bridge_owed.clone(),
+                    mark: 0,
                 });
                 update_min_in_flight(&flying, true);
             }
@@ -10896,6 +10898,7 @@ impl Metal {
                         queue: queue_id,
                         since: std::time::Instant::now(),
                         owed: owed.clone(),
+                        mark: 0,
                     });
                     update_min_in_flight(&flying, true);
                 }
@@ -12992,7 +12995,7 @@ impl Metal {
         };
         {
             let mut flying = flights();
-            flying.push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+            flying.push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone(), mark: 0 });
             update_min_in_flight(&flying, true);
         }
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
@@ -13415,7 +13418,7 @@ impl Metal {
         };
         {
             let mut flying = flights();
-            flying.push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+            flying.push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone(), mark: 0 });
             update_min_in_flight(&flying, true);
         }
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
@@ -14088,6 +14091,8 @@ struct Flight {
     queue: usize,
     since: std::time::Instant,
     owed: std::sync::Arc<Owed>,
+    /// Completion mark this submission holds in the MTL4 allocator ring; 0 when it holds none.
+    mark: u64,
 }
 
 /// Tests only. The list below is the process's, and a recovery with no age pays every command
@@ -14284,6 +14289,36 @@ fn landed(serial: u64, queue: usize, failed: bool) {
     }
 }
 
+/// Pays the oldest in-flight submission's owed events and value writes from the CPU when the
+/// GPU has stopped reporting completions, returning `(serial, age, mark)`. The MTL4 allocator
+/// ring only refills when an in-flight command buffer completes, and macOS kills a queue
+/// workload that waits longer than the system allows (`MTL4CommandQueueErrorTimeout`, observed
+/// at ~508 ms). When the ring is exhausted with no completion progress a GPU wedge and that
+/// kill are imminent; paying the oldest submission is the same CPU payment the failure path
+/// already makes, only earlier. `mark` is the submission's completion mark so the caller can
+/// free the ring slot it holds. A command buffer that completes after the heal repeats signals
+/// and value writes that were paid, exactly as `recover_lost` documents for lost command
+/// buffers.
+pub(crate) fn heal_oldest_stalled_flight(
+    min_age: std::time::Duration,
+) -> Option<(u64, std::time::Duration, u64)> {
+    let flight = {
+        let mut flying = flights();
+        let idx = flying
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.since.elapsed() >= min_age)
+            .min_by_key(|(_, f)| f.serial)
+            .map(|(i, _)| i)?;
+        let flight = flying.remove(idx)?;
+        update_min_in_flight(&flying, false);
+        flight
+    };
+    let age = flight.since.elapsed();
+    flight.owed.recover();
+    Some((flight.serial, age, flight.mark))
+}
+
 /// How long after Metal failed a command buffer the ones committed before it on its queue, and
 /// still not reported on, count as lost; and how long any command buffer may go unreported.
 const LOST_BEHIND_A_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -14419,7 +14454,7 @@ pub(crate) struct Side {
 
 /// Raises `event` to at least `value` from the CPU: the GPU will not, because the command buffer
 /// that should have failed.
-fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+pub(crate) fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
     if event.signaledValue() < value {
         event.setSignaledValue(value);
     }
@@ -21726,7 +21761,7 @@ mod heap_set_tests {
             let requests_before = m.residency_counts().requests;
             let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-            flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+            flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed, mark: 0 });
 
             // Overwrite slot 0 with a raw buffer entry while `buf` remains in slot 1: membership
             // does not change (`!dirty`), only `views_dirty` is set.

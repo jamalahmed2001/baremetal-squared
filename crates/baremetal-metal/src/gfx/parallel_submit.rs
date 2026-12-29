@@ -1851,6 +1851,7 @@ pub(super) fn encode_and_commit_chunk_ex(
                     queue: ready.queue_id,
                     since: std::time::Instant::now(),
                     owed: ready.flight_owed,
+                    mark: 0,
                 });
                 update_min_in_flight(&flying, true);
             }

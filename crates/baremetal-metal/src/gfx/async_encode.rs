@@ -2873,6 +2873,7 @@ fn run_mtl4_zero_pass_job(
             queue: queue_id,
             since: std::time::Instant::now(),
             owed: owed.clone(),
+            mark: 0,
         });
         update_min_in_flight(&flying, true);
     }
@@ -3822,6 +3823,7 @@ fn commit_open_cb(queue_id: usize, open: OpenBatchCb, single_ctx: &mut EncodeCon
                 queue: queue_id,
                 since: std::time::Instant::now(),
                 owed,
+                mark: 0,
             });
         }
         update_min_in_flight(&flying, true);

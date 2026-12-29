@@ -28,6 +28,21 @@ const OVERFLOW_TLAB_MIN_BYTES: usize = 4 * 1024 * 1024;
 /// `ALLOCATOR_RING` × `SLOT_TLAB_BYTES` — one partition per allocator slot (no wrap-around).
 const TLAB_BYTES: usize = ALLOCATOR_RING * SLOT_TLAB_BYTES;
 const TLAB_ALIGN: usize = 16;
+
+/// `BMVI_ALLOC_HEAL_MS`: milliseconds of zero completion progress with the allocator ring
+/// exhausted before the oldest in-flight submission's owed events are paid from the CPU
+/// (0 disables). macOS kills a queue workload that waits longer than the system allows
+/// (`MTL4CommandQueueErrorTimeout`, observed at ~508 ms), so this must stay far below it.
+/// 12 ms by default.
+fn alloc_heal_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("BMVI_ALLOC_HEAL_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12)
+    })
+}
 /// Default pass cap before flushing an open batched Metal 4 command buffer (matches Metal 3 coalesce).
 pub(crate) const OPEN_BATCH_MAX_PASSES: usize = 160;
 /// Minimum remaining primary TLAB headroom required to keep appending into an open batched CB.
@@ -3096,10 +3111,45 @@ impl Mtl4QueueInner {
         // Bounded wait: commit-feedback CPU-signals completion even on GPU Timeout; a hard
         // spin here previously hung the title thread when a mark never landed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        // macOS kills a queue workload that waits longer than the system allows
+        // (`MTL4CommandQueueErrorTimeout`, observed at ~508 ms). The ring only refills when an
+        // in-flight command buffer completes, so a GPU wedge freezes every completion mark and
+        // this spin would otherwise ride into that kill and lose the command buffers. When
+        // progress stops, pay the oldest in-flight submission on the CPU - the same payment the
+        // failure path already makes - so the ring refills and the wedge breaks in milliseconds.
+        let heal_ms = alloc_heal_ms();
+        let mut last_landed = self.completion_event.signaledValue();
+        let mut last_progress = std::time::Instant::now();
         while self.completion_event.signaledValue() < target {
             if std::time::Instant::now() >= deadline {
                 // Fail closed so the caller falls back to Metal 3 instead of wedging forever.
                 return None;
+            }
+            let landed_now = self.completion_event.signaledValue();
+            if landed_now != last_landed {
+                last_landed = landed_now;
+                last_progress = std::time::Instant::now();
+            } else if heal_ms > 0
+                && last_progress.elapsed() >= std::time::Duration::from_millis(heal_ms)
+                && let Some((serial, age, mark)) = crate::gfx::heal_oldest_stalled_flight(
+                    std::time::Duration::from_millis(heal_ms.saturating_mul(4).max(32)),
+                )
+            {
+                // Free the ring slot the healed submission holds: on the GPU its mark will not
+                // land while the queue is wedged, and only the shim raises `completion_event`,
+                // and only when a command buffer completes.
+                if mark > 0 {
+                    crate::gfx::raise_at_least(&*self.completion_event, mark);
+                }
+                tracing::warn!(
+                    serial,
+                    age_ms = age.as_millis() as u64,
+                    mark,
+                    stalled_ms = last_progress.elapsed().as_millis() as u64,
+                    "metal4: allocator ring wedged; paid the oldest in-flight submission on the CPU"
+                );
+                last_landed = self.completion_event.signaledValue();
+                last_progress = std::time::Instant::now();
             }
             std::thread::yield_now();
         }
