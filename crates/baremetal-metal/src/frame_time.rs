@@ -153,6 +153,11 @@ metrics! {
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
+    // TRACE_TEXTURE_SYNC: sync_prepare split (probe/upload already timed separately).
+    SyncHash => ("sync_hash", Ms),
+    SyncDetile => ("sync_detile", Ms),
+    TextureScanEntries => ("texture_scan_entries", Count),
+    TextureScanBytes => ("texture_scan_bytes", Count),
     Pump => ("pump", Ms),
     Pumps => ("pumps", Count),
     Execute => ("execute", Ms),
@@ -549,6 +554,34 @@ impl fmt::Display for Snapshot {
 pub fn count(metric: Metric, n: u64) {
     if enabled() {
         TOTAL.add(metric, n);
+    }
+}
+
+/// Hash/detile nanos into the frame line (Timer TOTAL plumbing); no-op unless frame-time tracing is on.
+#[inline]
+pub fn charge_texture_sync_split(hash_ns: u64, detile_ns: u64) {
+    if !enabled() {
+        return;
+    }
+    if hash_ns != 0 {
+        TOTAL.add(Metric::SyncHash, hash_ns);
+    }
+    if detile_ns != 0 {
+        TOTAL.add(Metric::SyncDetile, detile_ns);
+    }
+}
+
+/// Scanner entries compared / bytes hashed; no-op unless frame-time tracing is on.
+#[inline]
+pub fn charge_texture_scan(entries: u64, bytes: u64) {
+    if !enabled() {
+        return;
+    }
+    if entries != 0 {
+        TOTAL.add(Metric::TextureScanEntries, entries);
+    }
+    if bytes != 0 {
+        TOTAL.add(Metric::TextureScanBytes, bytes);
     }
 }
 
@@ -1352,6 +1385,23 @@ mod tests {
         for metric in timed.into_iter().chain(counted) {
             assert_eq!(TOTAL.values[metric as usize].load(Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn texture_sync_trace_metrics_name_the_prepare_split_and_scan() {
+        assert_eq!(FIELDS[Metric::SyncHash as usize].0, "sync_hash");
+        assert_eq!(FIELDS[Metric::SyncDetile as usize].0, "sync_detile");
+        assert_eq!(FIELDS[Metric::TextureScanEntries as usize].0, "texture_scan_entries");
+        assert_eq!(FIELDS[Metric::TextureScanBytes as usize].0, "texture_scan_bytes");
+        if enabled() {
+            return;
+        }
+        charge_texture_sync_split(1_000_000, 2_000_000);
+        charge_texture_scan(3, 4);
+        assert_eq!(TOTAL.values[Metric::SyncHash as usize].load(Relaxed), 0);
+        assert_eq!(TOTAL.values[Metric::SyncDetile as usize].load(Relaxed), 0);
+        assert_eq!(TOTAL.values[Metric::TextureScanEntries as usize].load(Relaxed), 0);
+        assert_eq!(TOTAL.values[Metric::TextureScanBytes as usize].load(Relaxed), 0);
     }
 
     #[test]
